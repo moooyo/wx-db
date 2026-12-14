@@ -8,12 +8,31 @@ use serde::{Deserialize, Serialize};
 use wx_core::RawMessageEnvelope;
 
 pub use backup::{create_online_backup, BackupFileEntry, BackupManifest};
-pub use http::{build_router, AppState, LiveChangeNotification};
+pub use http::{build_router, build_unix_router, AppState, LiveChangeNotification};
 
 pub async fn serve_tcp(
     listener: tokio::net::TcpListener,
     app: axum::Router,
 ) -> std::io::Result<()> {
+    axum::serve(listener, app).await
+}
+
+/// Bind and serve the local API over a `0600`-permissioned Unix Domain Socket (e.g. `wx-db.sock`).
+#[cfg(unix)]
+pub async fn serve_unix_socket(
+    socket_path: &std::path::Path,
+    app: axum::Router,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Some(parent) = socket_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if socket_path.exists() {
+        let _ = std::fs::remove_file(socket_path);
+    }
+    let listener = tokio::net::UnixListener::bind(socket_path)?;
+    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
     axum::serve(listener, app).await
 }
 pub use mcp::{handle_mcp_request, run_mcp_stdio, McpScopeConfig};

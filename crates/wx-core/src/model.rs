@@ -77,6 +77,28 @@ impl TxKind {
     }
 }
 
+/// Offline multimodal enrichment output (OCR / Whisper ASR / document text) persisted in
+/// `evidence.db` and deduplicated globally by physical `blob_sha256`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MediaEnrichmentEnvelope {
+    pub account_wxid: String,
+    pub blob_sha256: String,
+    pub kind: String, // "ocr" | "asr_whisper" | "doc_text"
+    pub model_version: String,
+    pub text_content: String,
+    pub segments_json: Option<String>,
+    pub confidence: Option<f64>,
+}
+
+impl MediaEnrichmentEnvelope {
+    pub fn evidence_natural_key(&self) -> String {
+        format!(
+            "enrich:{}:{}:{}",
+            self.blob_sha256, self.kind, self.model_version
+        )
+    }
+}
+
 /// Contact and chatroom membership snapshot persisted in `evidence.db`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContactSnapshotEnvelope {

@@ -2,21 +2,26 @@ use std::collections::HashSet;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
+use tokio::sync::watch;
 use wx_collector::{
-    clone_and_decrypt_db, discover_wechat_accounts, sync_account_to_evidence, CollectorSpool,
-    CryptoParams, HttpPusher, KeyStore, PusherConfig, SaltKeyCache, SyncOptions,
-    DEFAULT_SPOOL_MAX_BYTES,
+    build_enrichment_event, clone_and_decrypt_db, derive_v2_aes_key, detect_xor_key,
+    discover_attach_variants, discover_wechat_accounts, read_uin_from_account_dir,
+    run_collector_daemon, run_standalone_sync_loop, sync_account_to_evidence, ArchivePolicy,
+    CollectorDaemonConfig, CollectorSpool, CryptoParams, DatDecryptOptions, HttpPusher, KeyStore,
+    MacOsVisionOcrEnricher, MediaEnricher, PusherConfig, SaltKeyCache, SyncOptions,
+    DEFAULT_FALLBACK_INTERVAL, DEFAULT_SPOOL_MAX_BYTES, DEFAULT_WATCH_DEBOUNCE,
 };
 use wx_core::{export_beancount, export_normalized_csv};
-use wx_search::{SearchEngine, SearchRequest};
+use wx_search::{SearchEngine, SearchMode, SearchRequest};
 use wx_server::{
-    build_router, create_online_backup, run_mcp_stdio, serve_tcp, AppState, McpScopeConfig,
-    SecurityPolicy,
+    build_router, build_unix_router, create_online_backup, run_mcp_stdio, serve_tcp,
+    serve_unix_socket, AppState, LiveChangeNotification, McpScopeConfig, SecurityPolicy,
 };
-use wx_store::{AccountLayout, CoreStore, EvidenceStore, LedgerFilter};
+use wx_store::{AccountLayout, CoreStore, EvidenceStore, LedgerFilter, MediaCas};
 
 #[derive(Parser)]
 #[command(
@@ -57,7 +62,7 @@ enum Commands {
         #[arg(long)]
         db: PathBuf,
     },
-    /// Run standalone three-phase lock-free sync (WeChat -> evidence.db -> core.db -> search/).
+    /// Run a one-shot three-phase lock-free sync (WeChat -> evidence.db -> core.db -> search/).
     Sync {
         #[arg(long)]
         account: String,
@@ -66,17 +71,72 @@ enum Commands {
         #[arg(long, default_value = "local-mac")]
         device_id: String,
     },
-    /// Search archived messages via Tantivy with full-dataset talker facets & exact highlights.
+    /// Run standalone all-in-one daemon (FSEvents live sync + HTTP/SSE Web UI + Unix Socket).
+    Standalone {
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        wechat_root: Option<PathBuf>,
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        bind: SocketAddr,
+        #[arg(long)]
+        unix_socket: Option<PathBuf>,
+        #[arg(long, env = "WX_DB_BEARER_TOKEN")]
+        bearer_token: Option<String>,
+        #[arg(long)]
+        require_auth: bool,
+        #[arg(long, default_value = "local-mac")]
+        device_id: String,
+    },
+    /// Run decoupled two-stage Mac collector daemon (offline FSEvents spool + reliable HTTP pusher).
+    Collector {
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        target_url: String,
+        #[arg(long, env = "WX_DB_BEARER_TOKEN")]
+        bearer_token: Option<String>,
+        #[arg(long)]
+        wechat_root: Option<PathBuf>,
+        #[arg(long)]
+        spool_dir: Option<PathBuf>,
+        #[arg(long, default_value = "local-mac")]
+        device_id: String,
+    },
+    /// Search archived messages via Tantivy + quantized semantic RRF with full talker facets.
     Search {
         #[arg(long)]
         account: String,
         query: String,
         #[arg(long)]
         talker: Option<String>,
+        /// Search mode: `lexical`, `semantic`, or `hybrid`.
+        #[arg(long, default_value = "lexical")]
+        mode: String,
         #[arg(long, default_value_t = 20)]
         limit: usize,
         #[arg(long)]
         include_hidden: bool,
+    },
+    /// Build or refresh the int8 quantized conversation-chunk semantic index (`search/chunks.vec`).
+    BuildSemantic {
+        #[arg(long)]
+        account: String,
+    },
+    /// Decode and archive WeChat `.dat` / `Rec/` / video media into deduplicated CAS (+ optional Vision OCR).
+    ArchiveMedia {
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        wechat_root: Option<PathBuf>,
+        /// Policy: `selective` (default) or `full`.
+        #[arg(long, default_value = "selective")]
+        policy: String,
+        #[arg(long, default_value_t = 500)]
+        limit: usize,
+        /// Run offline macOS Vision OCR on newly archived images and store as `media_enrichment`.
+        #[arg(long)]
+        ocr: bool,
     },
     /// Fetch ±N surrounding context messages around a message ID.
     Context {
@@ -105,20 +165,21 @@ enum Commands {
         #[arg(long)]
         output: Option<PathBuf>,
     },
-    /// Start the hardened local/Linux HTTP + SSE + embedded Web UI + Two-Stage Ingest server.
+    /// Start the hardened local/Linux HTTP + SSE + embedded Web UI + Unix Socket + Ingest server.
     Serve {
         #[arg(long)]
         account: String,
         #[arg(long, default_value = "127.0.0.1:8787")]
         bind: SocketAddr,
-        /// Optional Bearer token required for remote/two-stage collector pushes.
+        /// Optional `0600` Unix Domain Socket path (e.g. `wx-db.sock`) for local CLI / MCP access.
+        #[arg(long)]
+        unix_socket: Option<PathBuf>,
         #[arg(long, env = "WX_DB_BEARER_TOKEN")]
         bearer_token: Option<String>,
-        /// Enforce cookie/bearer auth even on 127.0.0.1 (prints a one-time bootstrap URL).
         #[arg(long)]
         require_auth: bool,
     },
-    /// Drain a local persistent collector spool to a remote Linux `wx-db serve` instance.
+    /// Drain a local persistent collector spool once to a remote Linux `wx-db serve` instance.
     CollectorPush {
         #[arg(long)]
         account: String,
@@ -133,10 +194,8 @@ enum Commands {
     Mcp {
         #[arg(long)]
         account: String,
-        /// Restrict MCP access to specific talker IDs (repeatable).
         #[arg(long = "allow-talker")]
         allowed_talkers: Vec<String>,
-        /// Disable sensitive pattern redaction (enabled by default).
         #[arg(long)]
         no_redact: bool,
     },
@@ -324,17 +383,175 @@ async fn main() -> Result<()> {
                 idx_rep.docs_indexed, idx_rep.last_change_seq
             );
         }
+        Commands::Standalone {
+            account,
+            wechat_root,
+            bind,
+            unix_socket,
+            bearer_token,
+            require_auth,
+            device_id,
+        } => {
+            let root = wechat_root
+                .or_else(wx_collector::wechat_reader::default_macos_xwechat_root)
+                .context("could not determine default WeChat xwechat_files directory")?;
+            let accounts = discover_wechat_accounts(&root)?;
+            let target = accounts
+                .into_iter()
+                .find(|a| a.account_wxid == account || a.dir_name == account)
+                .with_context(|| {
+                    format!("account '{account}' not found under {}", root.display())
+                })?;
+
+            let ks = KeyStore::new(data_dir.join("keys"));
+            let raw_key = ks
+                .get_key(&target.account_wxid)
+                .context("configure your key first with `wx-db key set` or WX_DB_WECHAT_KEY")?;
+
+            let enforce_auth = require_auth || !bind.ip().is_loopback();
+            let policy = SecurityPolicy::local_default(bind.port(), bearer_token);
+            let state = AppState::open(
+                data_dir.clone(),
+                target.account_wxid.clone(),
+                policy,
+                enforce_auth,
+            )?;
+
+            let sock_path = unix_socket.unwrap_or_else(|| data_dir.join("wx-db.sock"));
+            let uds_app = build_unix_router(state.clone());
+            tokio::spawn(async move {
+                if let Err(e) = serve_unix_socket(&sock_path, uds_app).await {
+                    eprintln!("Unix socket server error: {e}");
+                }
+            });
+
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let sync_state = state.clone();
+            let db_storage_dir = target.db_storage_dir.clone();
+            let sync_opts = SyncOptions {
+                device_id,
+                ..Default::default()
+            };
+            let cache = SaltKeyCache::new();
+            tokio::spawn(async move {
+                let res = run_standalone_sync_loop(
+                    &db_storage_dir,
+                    DEFAULT_WATCH_DEBOUNCE,
+                    DEFAULT_FALLBACK_INTERVAL,
+                    shutdown_rx,
+                    move || {
+                        let mut ev = sync_state.evidence.lock().unwrap();
+                        let srep =
+                            sync_account_to_evidence(&target, &raw_key, &cache, &mut ev, &sync_opts)?;
+                        if srep.new_message_events > 0
+                            || srep.hot_window_mutations > 0
+                            || srep.contact_snapshots_written > 0
+                        {
+                            let mut core = sync_state.core.lock().unwrap();
+                            let _ = core.project_all_from_evidence(&ev, 1000);
+                            let search = sync_state.search.lock().unwrap();
+                            let _ = search.sync_from_core(&core);
+                            let epoch = core.db_epoch().unwrap_or_default();
+                            let seq = core.latest_change_seq().unwrap_or(0);
+                            let _ = sync_state.events_tx.send(LiveChangeNotification {
+                                seq,
+                                db_epoch: epoch,
+                                kind: "message".to_string(),
+                            });
+                        }
+                        Ok(())
+                    },
+                )
+                .await;
+                if let Err(e) = res {
+                    eprintln!("Standalone sync loop exited with error: {e}");
+                }
+            });
+
+            let app = build_router(state);
+            let listener = tokio::net::TcpListener::bind(bind).await?;
+            println!("wx-db standalone daemon running on http://{bind}/ (FSEvents live sync active)");
+            tokio::select! {
+                res = serve_tcp(listener, app) => { res?; }
+                _ = tokio::signal::ctrl_c() => {
+                    let _ = shutdown_tx.send(true);
+                    println!("Shutting down standalone daemon cleanly.");
+                }
+            }
+        }
+        Commands::Collector {
+            account,
+            target_url,
+            bearer_token,
+            wechat_root,
+            spool_dir,
+            device_id,
+        } => {
+            let root = wechat_root
+                .or_else(wx_collector::wechat_reader::default_macos_xwechat_root)
+                .context("could not determine default WeChat xwechat_files directory")?;
+            let accounts = discover_wechat_accounts(&root)?;
+            let target = accounts
+                .into_iter()
+                .find(|a| a.account_wxid == account || a.dir_name == account)
+                .with_context(|| {
+                    format!("account '{account}' not found under {}", root.display())
+                })?;
+
+            let ks = KeyStore::new(data_dir.join("keys"));
+            let raw_key = ks
+                .get_key(&target.account_wxid)
+                .context("configure your key first with `wx-db key set` or WX_DB_WECHAT_KEY")?;
+
+            let account_id = target.account_wxid.clone();
+            let cfg = CollectorDaemonConfig {
+                account: target,
+                raw_key,
+                spool_dir: spool_dir.unwrap_or_else(|| data_dir.join("collector_spool")),
+                spool_max_bytes: DEFAULT_SPOOL_MAX_BYTES,
+                watch_debounce: DEFAULT_WATCH_DEBOUNCE,
+                fallback_interval: DEFAULT_FALLBACK_INTERVAL,
+                pusher_poll_interval: Duration::from_secs(30),
+                sync_options: SyncOptions {
+                    device_id,
+                    ..Default::default()
+                },
+                pusher_config: PusherConfig {
+                    base_url: target_url.clone(),
+                    account_wxid: account_id.clone(),
+                    bearer_token,
+                    batch_size: 200,
+                    max_retries: 5,
+                },
+            };
+
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            println!("wx-db two-stage collector daemon active for '{account_id}' -> {target_url}");
+            tokio::select! {
+                res = run_collector_daemon(cfg, shutdown_rx) => { res?; }
+                _ = tokio::signal::ctrl_c() => {
+                    let _ = shutdown_tx.send(true);
+                    println!("Shutting down collector daemon cleanly.");
+                }
+            }
+        }
         Commands::Search {
             account,
             query,
             talker,
+            mode,
             limit,
             include_hidden,
         } => {
             let layout = AccountLayout::for_account(&data_dir, &account);
             let core = CoreStore::open(&layout.core_db, &account)?;
             let engine = SearchEngine::open(&layout.search_dir)?;
-            let res = engine.search(
+            let search_mode = match mode.as_str() {
+                "semantic" => SearchMode::Semantic,
+                "hybrid" => SearchMode::Hybrid,
+                _ => SearchMode::Lexical,
+            };
+            let res = engine.search_with_mode(
                 &core,
                 &SearchRequest {
                     query,
@@ -343,9 +560,10 @@ async fn main() -> Result<()> {
                     include_hidden,
                     ..Default::default()
                 },
+                search_mode,
             )?;
 
-            println!("Total hits: {}", res.total_hits);
+            println!("Total hits: {} (mode={mode})", res.total_hits);
             if !res.facets_by_talker.is_empty() {
                 println!("Facets by talker (top 10):");
                 for f in res.facets_by_talker.iter().take(10) {
@@ -374,6 +592,84 @@ async fn main() -> Result<()> {
                     "  #{} ({}:{}) talker={} ts={}{}\n    {}",
                     h.message_id, h.hit_kind, h.target_ref, h.talker, h.create_time, tag, snippet
                 );
+            }
+        }
+        Commands::BuildSemantic { account } => {
+            let layout = AccountLayout::for_account(&data_dir, &account);
+            let core = CoreStore::open(&layout.core_db, &account)?;
+            let engine = SearchEngine::open(&layout.search_dir)?;
+            let chunks = engine.build_semantic_index(&core)?;
+            println!(
+                "Built int8 quantized semantic index for '{account}': {chunks} conversation chunks"
+            );
+        }
+        Commands::ArchiveMedia {
+            account,
+            wechat_root,
+            policy,
+            limit,
+            ocr,
+        } => {
+            let root = wechat_root
+                .or_else(wx_collector::wechat_reader::default_macos_xwechat_root)
+                .context("could not determine default WeChat xwechat_files directory")?;
+            let accounts = discover_wechat_accounts(&root)?;
+            let target = accounts
+                .into_iter()
+                .find(|a| a.account_wxid == account || a.dir_name == account)
+                .with_context(|| {
+                    format!("account '{account}' not found under {}", root.display())
+                })?;
+
+            let layout = AccountLayout::for_account(&data_dir, &target.account_wxid);
+            layout.ensure_initialized()?;
+            let cas = MediaCas::new(layout.media_dir.clone());
+
+            let attach_dir = target.root_dir.join("msg/attach");
+            let xor_key = detect_xor_key(&attach_dir);
+            let v2_aes_key = read_uin_from_account_dir(&target.root_dir)
+                .ok()
+                .map(|uin| derive_v2_aes_key(&uin, &target.account_wxid));
+            let dat_opts = DatDecryptOptions {
+                v2_aes_key,
+                xor_key,
+            };
+
+            let archive_policy = match policy.as_str() {
+                "full" => ArchivePolicy::FullArchive,
+                _ => ArchivePolicy::default(),
+            };
+            let variants =
+                discover_attach_variants(&target.root_dir, archive_policy, &dat_opts, &cas, limit)?;
+            let newly = variants.iter().filter(|v| v.newly_archived).count();
+            println!(
+                "Media CAS archival for '{}': {} variants processed ({} newly archived)",
+                target.account_wxid,
+                variants.len(),
+                newly
+            );
+
+            if ocr {
+                let enricher = MacOsVisionOcrEnricher::default();
+                let mut ev = EvidenceStore::open(&layout.evidence_db)?;
+                let mut core = CoreStore::open(&layout.core_db, &target.account_wxid)?;
+                let mut ocr_written = 0usize;
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                for v in variants.iter().filter(|v| v.mime_type.starts_with("image/")) {
+                    let abs = cas.abs_path(&v.cas_rel_path);
+                    if let Ok(Some(env)) = enricher.enrich(&target.account_wxid, &v.sha256, &abs) {
+                        let event = build_enrichment_event(&env, "local-mac", now)?;
+                        let (ins, _) = ev.append_events(&[event])?;
+                        ocr_written += ins;
+                    }
+                }
+                if ocr_written > 0 {
+                    let _ = core.project_all_from_evidence(&ev, 500)?;
+                }
+                println!("Vision OCR enrichments recorded: {ocr_written}");
             }
         }
         Commands::Context {
@@ -451,7 +747,11 @@ async fn main() -> Result<()> {
             };
             if let Some(path) = output {
                 fs::write(&path, content)?;
-                println!("Exported {} transactions ({format}) to {}", rows.len(), path.display());
+                println!(
+                    "Exported {} transactions ({format}) to {}",
+                    rows.len(),
+                    path.display()
+                );
             } else {
                 print!("{content}");
             }
@@ -459,6 +759,7 @@ async fn main() -> Result<()> {
         Commands::Serve {
             account,
             bind,
+            unix_socket,
             bearer_token,
             require_auth,
         } => {
@@ -474,6 +775,18 @@ async fn main() -> Result<()> {
                 None
             };
             let state = AppState::open(data_dir, account.clone(), policy, enforce_auth)?;
+
+            if let Some(sock_path) = unix_socket {
+                let uds_app = build_unix_router(state.clone());
+                let p_display = sock_path.display().to_string();
+                tokio::spawn(async move {
+                    if let Err(e) = serve_unix_socket(&sock_path, uds_app).await {
+                        eprintln!("Unix socket server error: {e}");
+                    }
+                });
+                println!("Unix Domain Socket active at {p_display} (mode 0600)");
+            }
+
             let app = build_router(state);
             let listener = tokio::net::TcpListener::bind(bind).await?;
             println!("wx-db server listening on http://{bind} (account={account})");
@@ -534,7 +847,12 @@ async fn main() -> Result<()> {
                 manifest.files.len()
             );
             for f in manifest.files {
-                println!("  {} ({} bytes, sha256={})", f.name, f.byte_size, &f.sha256[..16]);
+                println!(
+                    "  {} ({} bytes, sha256={})",
+                    f.name,
+                    f.byte_size,
+                    &f.sha256[..16]
+                );
             }
         }
         Commands::RebuildSearch { account } => {

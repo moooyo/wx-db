@@ -20,7 +20,7 @@ use tokio::sync::broadcast;
 use wx_core::{
     export_beancount, export_normalized_csv, EvidenceEventKind, TxKind, UserOverrideEnvelope,
 };
-use wx_search::{SearchEngine, SearchRequest};
+use wx_search::{SearchEngine, SearchMode, SearchRequest};
 use wx_store::{
     AccountLayout, CoreStore, EvidenceStore, LedgerFilter, MediaCas, NewEvidenceEvent,
 };
@@ -88,6 +88,20 @@ impl AppState {
 
 /// Build the hardened Axum router (embedded Web UI + Query/Ledger/SSE API + Two-Stage Ingest API).
 pub fn build_router(state: Arc<AppState>) -> Router {
+    base_routes(state.clone())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_guard_middleware,
+        ))
+        .with_state(state)
+}
+
+/// Build the Unix Domain Socket router (`0600` OS-permission-protected local CLI / MCP control plane).
+pub fn build_unix_router(state: Arc<AppState>) -> Router {
+    base_routes(state.clone()).with_state(state)
+}
+
+fn base_routes(_state: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(serve_web_ui))
         .route("/auth/bootstrap", get(auth_bootstrap))
@@ -110,11 +124,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/ingest/media/{sha256}", put(api_ingest_media_put))
         .route("/api/ingest/events", post(api_ingest_events))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            security_guard_middleware,
-        ))
-        .with_state(state)
 }
 
 async fn security_guard_middleware(
@@ -229,6 +238,7 @@ struct SearchApiQuery {
     sender: Option<String>,
     msg_type: Option<u32>,
     hit_kind: Option<String>,
+    mode: Option<String>,
     limit: Option<usize>,
     include_hidden: Option<bool>,
 }
@@ -239,6 +249,11 @@ async fn api_search(
 ) -> Response {
     let core = state.core.lock().unwrap();
     let search = state.search.lock().unwrap();
+    let mode = match q.mode.as_deref() {
+        Some("semantic") => SearchMode::Semantic,
+        Some("hybrid") => SearchMode::Hybrid,
+        _ => SearchMode::Lexical,
+    };
     let req = SearchRequest {
         query: q.q.unwrap_or_default(),
         talker: q.talker.filter(|s| !s.is_empty()),
@@ -249,7 +264,7 @@ async fn api_search(
         include_hidden: q.include_hidden.unwrap_or(false),
         ..Default::default()
     };
-    match search.search(&core, &req) {
+    match search.search_with_mode(&core, &req, mode) {
         Ok(resp) => Json(resp).into_response(),
         Err(e) => err_response(StatusCode::BAD_REQUEST, &e.to_string()),
     }
@@ -634,6 +649,7 @@ async fn api_events_sse(
 async fn api_media_get(
     State(state): State<Arc<AppState>>,
     AxumPath(sha256): AxumPath<String>,
+    headers: HeaderMap,
 ) -> Response {
     if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
         return err_response(StatusCode::BAD_REQUEST, "invalid sha256");
@@ -652,11 +668,70 @@ async fn api_media_get(
         if fname.starts_with(&sha256) {
             if let Ok(bytes) = std::fs::read(entry.path()) {
                 let mime = guess_mime(&fname);
-                return ([(header::CONTENT_TYPE, mime)], bytes).into_response();
+                let total = bytes.len();
+                // Support RFC-7233 HTTP Range requests (`bytes=start-end`) for instant video seeking.
+                if let Some(range_hdr) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                    if let Some((start, end)) = parse_byte_range(range_hdr, total) {
+                        let slice = bytes[start..=end].to_vec();
+                        let content_range = format!("bytes {start}-{end}/{total}");
+                        return (
+                            StatusCode::PARTIAL_CONTENT,
+                            [
+                                (header::CONTENT_TYPE, mime.to_string()),
+                                (header::ACCEPT_RANGES, "bytes".to_string()),
+                                (header::CONTENT_RANGE, content_range),
+                            ],
+                            slice,
+                        )
+                            .into_response();
+                    }
+                    return (
+                        StatusCode::RANGE_NOT_SATISFIABLE,
+                        [(header::CONTENT_RANGE, format!("bytes */{total}"))],
+                    )
+                        .into_response();
+                }
+
+                return (
+                    [
+                        (header::CONTENT_TYPE, mime),
+                        (header::ACCEPT_RANGES, "bytes"),
+                    ],
+                    bytes,
+                )
+                    .into_response();
             }
         }
     }
     err_response(StatusCode::NOT_FOUND, "media not found")
+}
+
+fn parse_byte_range(header_val: &str, total: usize) -> Option<(usize, usize)> {
+    if total == 0 {
+        return None;
+    }
+    let spec = header_val.trim().strip_prefix("bytes=")?;
+    let first = spec.split(',').next()?.trim();
+    let (s_str, e_str) = first.split_once('-')?;
+    if s_str.is_empty() {
+        let suffix: usize = e_str.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total.saturating_sub(suffix);
+        Some((start, total - 1))
+    } else {
+        let start: usize = s_str.parse().ok()?;
+        if start >= total {
+            return None;
+        }
+        let end = if e_str.is_empty() {
+            total - 1
+        } else {
+            e_str.parse::<usize>().ok()?.min(total - 1)
+        };
+        (start <= end).then_some((start, end))
+    }
 }
 
 // --- Two-stage Mac Collector -> Linux Server Ingest API ---
@@ -914,7 +989,41 @@ mod tests {
             .header("authorization", "Bearer test-bearer")
             .body(Body::empty())
             .unwrap();
-        let ctx_resp = app.oneshot(ctx_req).await.unwrap();
+        let ctx_resp = app.clone().oneshot(ctx_req).await.unwrap();
         assert_eq!(ctx_resp.status(), StatusCode::OK);
+
+        // 5. Upload media blob and verify RFC-7233 HTTP Range (206 Partial Content).
+        let payload = b"0123456789abcdef-video-bytes";
+        let mut hasher = Sha256::new();
+        hasher.update(payload);
+        let sha = hex::encode(hasher.finalize());
+
+        let put_req = Request::builder()
+            .method("PUT")
+            .uri(format!("/api/ingest/media/{sha}?account=wxid_owner&ext=mp4"))
+            .header("host", "127.0.0.1:8787")
+            .header("authorization", "Bearer test-bearer")
+            .body(Body::from(&payload[..]))
+            .unwrap();
+        let put_resp = app.clone().oneshot(put_req).await.unwrap();
+        assert_eq!(put_resp.status(), StatusCode::OK);
+
+        let range_req = Request::builder()
+            .uri(format!("/api/media/{sha}"))
+            .header("host", "127.0.0.1:8787")
+            .header("authorization", "Bearer test-bearer")
+            .header("range", "bytes=4-11")
+            .body(Body::empty())
+            .unwrap();
+        let range_resp = app.oneshot(range_req).await.unwrap();
+        assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            range_resp.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 4-11/28"
+        );
+        let slice = axum::body::to_bytes(range_resp.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(&slice[..], b"456789ab");
     }
 }

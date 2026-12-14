@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use wx_core::{
     parse_message_rich, strip_group_sender_prefix, ContactSnapshotEnvelope, CsvRowEnvelope,
-    EvidenceEventKind, RawMessageEnvelope, UserOverrideEnvelope, PAY_PARSER_VERSION,
+    EvidenceEventKind, MediaEnrichmentEnvelope, RawMessageEnvelope, UserOverrideEnvelope,
+    PAY_PARSER_VERSION,
 };
 
 use crate::error::StoreError;
@@ -375,7 +376,10 @@ impl CoreStore {
                     let ovr: UserOverrideEnvelope = serde_json::from_slice(&rec.payload)?;
                     crate::ledger::project_user_override(&tx, rec.seq, rec.observed_at, &ovr)?;
                 }
-                EvidenceEventKind::MediaEnrichment => {}
+                EvidenceEventKind::MediaEnrichment => {
+                    let enrich: MediaEnrichmentEnvelope = serde_json::from_slice(&rec.payload)?;
+                    project_media_enrichment(&tx, rec.seq, rec.observed_at, &enrich)?;
+                }
             }
             summary.events_processed += 1;
             summary.last_evidence_seq = rec.seq;
@@ -663,8 +667,136 @@ impl CoreStore {
                     snippet_source: item.display_text.clone(),
                 });
             }
+
+            // Index linked OCR / Whisper ASR / document enrichments with dedicated hit_kind.
+            for (attachment_id, kind, text_content) in self.fetch_message_enrichments(id)? {
+                if text_content.trim().is_empty() {
+                    continue;
+                }
+                let hit_kind: &'static str = match kind.as_str() {
+                    "ocr" => "ocr",
+                    "asr_whisper" => "voice",
+                    _ => "message",
+                };
+                docs.push(IndexableDocument {
+                    doc_id: format!("enr:{id}:{attachment_id}:{kind}"),
+                    message_id: id,
+                    hit_kind,
+                    target_ref: attachment_id,
+                    talker: msg.talker.clone(),
+                    sender: msg.sender.clone(),
+                    create_time: msg.create_time,
+                    msg_type: msg.msg_type,
+                    is_hidden: msg.is_hidden_privacy,
+                    searchable_text: text_content.clone(),
+                    snippet_source: text_content,
+                });
+            }
         }
         Ok(docs)
+    }
+
+    /// Record a decrypted CAS media blob and link a variant (`thumb` / `original` / `poster`)
+    /// to a message attachment (supporting seamless upgrade from thumbnail to original).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_archived_media_variant(
+        &self,
+        message_id: i64,
+        media_kind: &str,
+        variant_role: &str,
+        wechat_rel_path: &str,
+        sha256: &str,
+        cas_rel_path: &str,
+        mime_type: &str,
+        byte_size: i64,
+    ) -> Result<i64, StoreError> {
+        let now = now_unix();
+        self.conn.execute(
+            "INSERT INTO media_blobs (sha256, mime_type, byte_size, storage_state, cas_rel_path, archived_at)
+             VALUES (?1, ?2, ?3, 'archived_cas', ?4, ?5)
+             ON CONFLICT (sha256) DO UPDATE SET
+               storage_state = 'archived_cas',
+               cas_rel_path = COALESCE(excluded.cas_rel_path, media_blobs.cas_rel_path),
+               archived_at = COALESCE(media_blobs.archived_at, excluded.archived_at)",
+            params![sha256, mime_type, byte_size, cas_rel_path, now],
+        )?;
+
+        let attachment_id: i64 = match self
+            .conn
+            .query_row(
+                "SELECT attachment_id FROM message_attachments WHERE message_id = ?1 AND media_kind = ?2 LIMIT 1",
+                params![message_id, media_kind],
+                |r| r.get(0),
+            )
+            .optional()?
+        {
+            Some(id) => id,
+            None => {
+                self.conn.execute(
+                    "INSERT INTO message_attachments (message_id, media_kind) VALUES (?1, ?2)",
+                    params![message_id, media_kind],
+                )?;
+                self.conn.last_insert_rowid()
+            }
+        };
+
+        self.conn.execute(
+            "INSERT INTO attachment_variants (attachment_id, variant_role, wechat_rel_path, availability, blob_sha256)
+             VALUES (?1, ?2, ?3, 'archived_cas', ?4)
+             ON CONFLICT (attachment_id, variant_role) DO UPDATE SET
+               availability = 'archived_cas',
+               blob_sha256 = excluded.blob_sha256",
+            params![attachment_id, variant_role, wechat_rel_path, sha256],
+        )?;
+        Ok(attachment_id)
+    }
+
+    /// Read messages ordered by `(talker, sort_seq, create_time, id)` for semantic conversation chunking.
+    pub fn read_messages_for_chunking(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(i64, String, String, i64, String, Option<i64>, bool)>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, talker, sender, create_time, display_text, reply_to_message_id, is_hidden_privacy
+             FROM messages
+             ORDER BY talker ASC, sort_seq ASC, create_time ASC, id ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get::<_, i64>(6)? != 0,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    fn fetch_message_enrichments(
+        &self,
+        message_id: i64,
+    ) -> Result<Vec<(i64, String, String)>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT DISTINCT a.attachment_id, e.kind, e.text_content
+             FROM message_attachments a
+             JOIN attachment_variants v ON v.attachment_id = a.attachment_id
+             JOIN media_enrichments e ON e.blob_sha256 = v.blob_sha256
+             WHERE a.message_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![message_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     fn fetch_forwarded_items(&self, root_msg_id: i64) -> Result<Vec<StoredForwardedItem>, StoreError> {
@@ -754,6 +886,58 @@ fn map_stored_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> 
         is_hidden_privacy: r.get::<_, i64>(15)? != 0,
         forwarded_items: Vec::new(),
     })
+}
+
+fn project_media_enrichment(
+    tx: &rusqlite::Transaction<'_>,
+    evidence_seq: i64,
+    observed_at: i64,
+    enrich: &MediaEnrichmentEnvelope,
+) -> Result<(), StoreError> {
+    // Ensure a placeholder media_blobs row exists so FK is satisfied even if enrichment arrives before blob metadata.
+    tx.execute(
+        "INSERT OR IGNORE INTO media_blobs (sha256, mime_type, byte_size, storage_state)
+         VALUES (?1, 'application/octet-stream', 0, 'wechat_only')",
+        params![enrich.blob_sha256],
+    )?;
+
+    tx.execute(
+        "INSERT INTO media_enrichments
+         (blob_sha256, kind, model_version, text_content, segments_json, confidence, evidence_seq, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT (blob_sha256, kind) DO UPDATE SET
+           model_version = excluded.model_version,
+           text_content = excluded.text_content,
+           segments_json = excluded.segments_json,
+           confidence = excluded.confidence,
+           evidence_seq = excluded.evidence_seq,
+           updated_at = excluded.updated_at",
+        params![
+            enrich.blob_sha256,
+            enrich.kind,
+            enrich.model_version,
+            enrich.text_content,
+            enrich.segments_json,
+            enrich.confidence,
+            evidence_seq,
+            observed_at,
+        ],
+    )?;
+
+    // Emit change_log entries for every message referencing this blob so Tantivy picks up OCR/ASR text.
+    let mut stmt = tx.prepare(
+        "SELECT DISTINCT a.message_id
+         FROM message_attachments a
+         JOIN attachment_variants v ON v.attachment_id = a.attachment_id
+         WHERE v.blob_sha256 = ?1",
+    )?;
+    let msg_ids: Vec<i64> = stmt
+        .query_map(params![enrich.blob_sha256], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for mid in msg_ids {
+        append_change(tx, "message", &mid.to_string(), "upsert", observed_at)?;
+    }
+    Ok(())
 }
 
 fn project_contact_snapshot(

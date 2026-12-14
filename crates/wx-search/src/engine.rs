@@ -14,11 +14,24 @@ use wx_store::{CoreStore, IndexableDocument};
 use crate::error::SearchError;
 use crate::highlight::{highlight_snippet, HighlightSpan};
 use crate::query_parser::{compile_search_query, SearchRequest};
+use crate::semantic::{
+    chunk_messages, fuse_rrf, ChunkMessageInput, EmbeddingProvider, LocalCharNgramEmbedder,
+    QuantizedVectorIndex, DEFAULT_MAX_CHARS, DEFAULT_MAX_GAP_SECS,
+};
 use crate::tokenizer::{
     WxCjkBigramTokenizer, WxCjkUnigramTokenizer, BIGRAM_TOKENIZER_NAME, UNIGRAM_TOKENIZER_NAME,
 };
 
 pub const TOKENIZER_VERSION: &str = "wx-cjk-bigram-v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchMode {
+    #[default]
+    Lexical,
+    Semantic,
+    Hybrid,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexState {
@@ -331,6 +344,90 @@ impl SearchEngine {
             total_hits,
             hits,
             facets_by_talker,
+        })
+    }
+
+    /// Build and persist the scalar-quantized int8 conversation-chunk vector index
+    /// (`search/chunks.vec`) from `core.db`.
+    pub fn build_semantic_index(&self, core: &CoreStore) -> Result<usize, SearchError> {
+        let rows = core.read_messages_for_chunking(200_000)?;
+        let inputs: Vec<ChunkMessageInput> = rows
+            .into_iter()
+            .map(
+                |(id, talker, sender, create_time, display_text, reply_to_message_id, is_hidden)| {
+                    ChunkMessageInput {
+                        id,
+                        talker,
+                        sender,
+                        create_time,
+                        display_text,
+                        reply_to_message_id,
+                        is_hidden,
+                    }
+                },
+            )
+            .collect();
+        let chunks = chunk_messages(&inputs, DEFAULT_MAX_GAP_SECS, DEFAULT_MAX_CHARS);
+        let embedder = LocalCharNgramEmbedder::default();
+        let vec_idx = QuantizedVectorIndex::build_from_chunks(chunks, &embedder);
+        let count = vec_idx.len();
+        vec_idx.save_to_file(&self.root_dir.join("chunks.vec"))?;
+        Ok(count)
+    }
+
+    /// Execute lexical, semantic-only, or RRF hybrid search.
+    pub fn search_with_mode(
+        &self,
+        core: &CoreStore,
+        req: &SearchRequest,
+        mode: SearchMode,
+    ) -> Result<SearchResponse, SearchError> {
+        if mode == SearchMode::Lexical {
+            return self.search(core, req);
+        }
+
+        let limit = if req.limit == 0 { 20 } else { req.limit.min(200) };
+        let vec_path = self.root_dir.join("chunks.vec");
+        let semantic_hits = if vec_path.is_file() && !req.query.trim().is_empty() {
+            if let Ok(vec_idx) = QuantizedVectorIndex::load_from_file(&vec_path) {
+                let embedder = LocalCharNgramEmbedder::default();
+                let qvec = embedder.embed(&req.query);
+                vec_idx.search(&qvec, req.talker.as_deref(), req.include_hidden, limit)
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        if mode == SearchMode::Semantic {
+            let hits = fuse_rrf(&[], &semantic_hits, 60.0, 0.0, 1.0, limit);
+            let mut facet_map: HashMap<String, usize> = HashMap::new();
+            for h in &hits {
+                *facet_map.entry(h.talker.clone()).or_insert(0) += 1;
+            }
+            let mut facets_by_talker: Vec<TalkerFacet> = facet_map
+                .into_iter()
+                .map(|(talker, count)| TalkerFacet { talker, count })
+                .collect();
+            facets_by_talker.sort_by(|a, b| b.count.cmp(&a.count));
+            return Ok(SearchResponse {
+                total_hits: hits.len(),
+                hits,
+                facets_by_talker,
+            });
+        }
+
+        // Hybrid mode: run Tantivy lexical search + quantized vector recall, fuse via RRF.
+        let lex_resp = self.search(core, req)?;
+        if semantic_hits.is_empty() {
+            return Ok(lex_resp);
+        }
+        let fused = fuse_rrf(&lex_resp.hits, &semantic_hits, 60.0, 1.0, 0.85, limit);
+        Ok(SearchResponse {
+            total_hits: lex_resp.total_hits.max(fused.len()),
+            hits: fused,
+            facets_by_talker: lex_resp.facets_by_talker,
         })
     }
 }
