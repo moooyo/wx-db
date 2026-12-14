@@ -98,7 +98,7 @@ pub struct Receipt {
     pub inserted: usize,
     pub head: i64,
 }
-#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
     pub uid: String,
     pub account: String,

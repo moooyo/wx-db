@@ -38,7 +38,31 @@ The optional producer journal consumes snapshot rows containing only `generation
 1. `wx-db --root QUEUE producer --account ACCOUNT --producer DEVICE observe SNAPSHOT.jsonl` records changed states; it does not infer the generation from a filename. A snapshot is a set of individually committed rows. A disappearance is not a deletion.
 2. `wx-db --root QUEUE producer --account ACCOUNT --producer DEVICE batch` writes one ordered batch. Stop when output is empty. Do not edit the batch. Feed it to `wx-db --root ARCHIVE receive` on the destination. The receiver must own the archive exclusively; stop its local browser first.
 3. Feed the receiver's intact JSON response to `wx-db --root QUEUE producer --account ACCOUNT --producer DEVICE confirm --destination ARCHIVE_UID --incarnation INSTANCE_UID`. Pin the two values separately from the destination's initialization or status output. Never accept a receipt from an untrusted party. Repeat from the batch step on a lost response. Confirm only after successful receipt, not after writing to a pipe.
-4. Use `producer ... status` for backlog and gaps. After a verified restore the archive UID survives but the runtime incarnation changes. Before resuming use `producer ... reoffer --destination ARCHIVE_UID --incarnation NEW_INSTANCE_UID` to resend retained items; the receiver deduplicates. Review missing ranges separately. CLI confirmation does not purge source data or compact journal payloads. Media bytes are not transported by `batch`; supply them separately via `put` and verify them with `audit`.
+4. Use `producer ... status` for backlog and gaps. After a verified restore the archive UID survives but the runtime incarnation changes. Before resuming use `producer ... reoffer --destination ARCHIVE_UID --incarnation NEW_INSTANCE_UID` to resend retained items; the receiver deduplicates. Review missing ranges separately. CLI confirmation does not purge source data or compact journal payloads. Media bytes are not transported by `batch`; use `stage` and `push` below or separately supply originals via `put` and verify them with `audit`.
+
+## Resumable delivery
+
+Use a private journal directory and an owner-controlled destination. Initialize the receiver first and pin its `uid` and `incarnation` from trusted `init` or `status` output. For the same-host variant, replace the SSH command after `--` with the local receiver binary and its arguments. Use only a trusted transport command: it receives private content and its replies authorize receipts. The protocol does not provide its own authentication or encryption. Never derive command arguments from archive contents. Use absolute, shell-safe paths for the remote command, no PTY, and reserve stdout for the protocol.
+
+```sh
+# Producer: capture message and attachment rows with the declared original hash.
+wx-db --root QUEUE producer --account ACCOUNT --producer DEVICE observe SNAPSHOT.jsonl
+wx-db --root QUEUE producer --account ACCOUNT --producer DEVICE head GENERATION attachment RECORD
+# Use last_observation_uid from the preceding output, not a message anchor.
+wx-db --root QUEUE producer --account ACCOUNT --producer DEVICE stage ATTACHMENT_UID ORIGINAL_FILE
+wx-db --root QUEUE producer --account ACCOUNT --producer DEVICE push \
+  --destination ARCHIVE_UID --incarnation INSTANCE_UID -- \
+  ssh -T -o BatchMode=yes HOST /absolute/path/wx-db --root /absolute/archive receive-stream
+wx-db --root QUEUE producer --account ACCOUNT --producer DEVICE status
+```
+
+`stage` validates the retained attachment, capture policy, slot and content address before recording a delivery obligation. Staging can follow the fact receipt. A changed attachment needs its own observation and staging operation. `status` separates `unstaged_attachments`, `pending_objects` and `missing_objects`; a drained queue is not evidence that all attachments were staged. Originals are retained locally after acknowledgment. The default staged content budget is 2 GiB, counting distinct objects; this protocol also limits each original to 2 GiB. Keep sufficient free space on both machines. Never discard a source based on a fact receipt.
+
+`push` drains eligible work. `--once` limits it to a single round; `--follow` runs in the foreground, checks the local journal every two seconds while idle and retries failed rounds with a delay of 1 to 60 seconds. Set `--timeout SECONDS` for the transport round (default 120). Place these options **before** `--`. Each round opens the specified transport, checks the receiver identity before sending content, sends at most 256 facts / 16 MiB first, then at most one 4 MiB media chunk. No shell is invoked by the local sender. Only one sender may run per journal. Stop it before manual delivery, changing destinations or reconciling a restore. Monitor exit status, stderr and `status`; this is not an installed system service.
+
+For concurrent reads, start `wx-db --root ARCHIVE serve --delivery` on the destination and append `--live` to the receiver's `receive-stream` command. This opt-in mode relays through a private Unix socket under the archive directory to the single archive writer, not through HTTP. Use a short archive path that fits the OS socket path limit. It cannot be combined with `serve --room`. Without `--live`, the receiver requires exclusive ownership. The query projection may lag a durable fact receipt.
+
+The receiver records only complete frames and resumes at the length of its partial file. Partials under `incoming` are not objects and never count toward backup coverage. Only a full length and digest check, durable publication and an exact binding receipt close an obligation. A corrupt partial resets on failed final verification; missing or damaged local staging needs operator repair. A persistent error on one original can delay later originals. A restored archive has a new incarnation: review its identity, stop the sender, run `reoffer` as described above and restart with the new pin. Retained content can repair an incomplete restored cut; run `audit` again. Range history still travels separately. No automatic staging, compaction, orphan deletion or off-site replication is performed by `push`.
 
 ## Inventory and capture policy
 
@@ -62,7 +86,7 @@ wx-db --root QUEUE producer --account ACCOUNT --producer DEVICE coverage --facts
 wx-db --root ARCHIVE coverage
 ```
 
-This is replayable JSONL, not a message delivery or acknowledgment. Use the batch/receive/confirm sequence for messages. The report shows the latest declaration for each producer, generation, relation and exact range. It neither merges overlapping ranges nor asserts that all source data was seen. Archive `coverage` catches up the catalog and index, counts placements separately from unique objects, and opens referenced files. This can be expensive. Use `audit` for byte integrity and `issues` for other rejected interpretations.
+This is replayable JSONL, not a message delivery or acknowledgment. Use `push` or the batch/receive/confirm sequence for messages. The report shows the latest declaration for each producer, generation, relation and exact range. It neither merges overlapping ranges nor asserts that all source data was seen. Archive `coverage` catches up the catalog and index, counts placements separately from unique objects, and opens referenced files. This can be expensive. Use `audit` for byte integrity and `issues` for other rejected interpretations.
 
 ## Media and live views
 

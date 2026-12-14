@@ -31,7 +31,7 @@ async function refreshStatus(){
     el('summary').textContent='Limited to the selected conversation. Source coverage unknown.';
     return;
   }
-  const stamp=[s.epoch,s.archive_head,s.indexed].join(':');
+  const stamp=[s.epoch,s.archive_head,s.indexed,s.media_revision].join(':');
   if(viewStamp && viewStamp!==stamp){
     ++seq;++selection;++lookupSeq;
     el('updates').hidden=false;el('next').hidden=true;

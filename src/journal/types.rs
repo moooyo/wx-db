@@ -493,6 +493,8 @@ pub struct JournalDiagnostics {
     pub rejected_items: usize,
     pub retained_heads: usize,
     pub pending_objects: usize,
+    /// Retained attachment facts with no staged, missing or reclaimed obligation.
+    pub unstaged_attachments: usize,
     pub missing_objects: usize,
     pub staged_object_bytes: u64,
     pub unrecoverable_gap_count: usize,

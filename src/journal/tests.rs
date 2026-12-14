@@ -819,3 +819,406 @@ fn standalone_and_two_stage_modes_converge_to_identical_facts() {
     assert_eq!(local_sink.canonical_facts(), remote_sink.canonical_facts());
     assert_eq!(local_sink.canonical_facts().len(), 6);
 }
+
+fn attachment_payload(room: &str, target: &str, slot: &str, hash: &str) -> Vec<u8> {
+    serde_json::to_vec(&crate::model::Attachment {
+        room: room.into(),
+        target: target.into(),
+        slot: slot.into(),
+        role: "original".into(),
+        media_kind: Some("image".into()),
+        hash: hash.into(),
+    })
+    .unwrap()
+}
+
+fn staged_dir_entries(journal_dir: &std::path::Path) -> Vec<String> {
+    let dir = journal_dir.join("staged");
+    if !dir.exists() {
+        return Vec::new();
+    }
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn stage_attachment_streams_idempotently_and_shares_file_across_independent_obligations() {
+    use std::io::Read;
+
+    let tmp = TempDir::new().unwrap();
+    let mut j = Journal::open(&tmp.path().join("journal"), "acct-1", "prod-1").unwrap();
+
+    // Multi-chunk synthetic payload (> 64 KiB transfer buffer) plus an empty payload.
+    let large_bytes: Vec<u8> = (0..(160 * 1024usize))
+        .map(|i| ((i * 31 + 7) & 0xff) as u8)
+        .collect();
+    let large_hash = sha256_hex(&large_bytes);
+    let large_file = tmp.path().join("photo.bin");
+    fs::write(&large_file, &large_bytes).unwrap();
+
+    let empty_hash = sha256_hex(b"");
+    let empty_file = tmp.path().join("empty.bin");
+    fs::write(&empty_file, b"").unwrap();
+
+    let att1 = j
+        .observe(
+            "g1",
+            "attachment",
+            "att-1",
+            &attachment_payload("room-a", "msg-1", "main", &large_hash),
+        )
+        .unwrap()
+        .unwrap();
+    let att2 = j
+        .observe(
+            "g1",
+            "attachment",
+            "att-2",
+            &attachment_payload("room-a", "msg-2", "main", &large_hash),
+        )
+        .unwrap()
+        .unwrap();
+    let att_empty = j
+        .observe(
+            "g1",
+            "attachment",
+            "att-empty",
+            &attachment_payload("room-a", "msg-3", "empty", &empty_hash),
+        )
+        .unwrap()
+        .unwrap();
+
+    let staged1 = j.stage_attachment(&att1, &large_file).unwrap();
+    assert_eq!(staged1.observation_uid, att1);
+    assert_eq!(staged1.slot, "main");
+    assert_eq!(staged1.object_sha256, large_hash);
+    assert_eq!(staged1.byte_len, large_bytes.len() as u64);
+    assert_eq!(staged_dir_entries(j.dir()), vec![large_hash.clone()]);
+
+    // Re-staging the same observation + slot + hash is idempotent.
+    let staged1_again = j.stage_attachment(&att1, &large_file).unwrap();
+    assert_eq!(staged1_again, staged1);
+    assert_eq!(j.pending_objects(10).unwrap().len(), 1);
+
+    // Distinct observation with the same content shares the staged file with an independent obligation.
+    let staged2 = j.stage_attachment(&att2, &large_file).unwrap();
+    assert_ne!(staged2.obligation_id, staged1.obligation_id);
+    assert_eq!(staged2.object_sha256, large_hash);
+    assert_eq!(staged2.staged_path, staged1.staged_path);
+    assert_eq!(j.pending_objects(10).unwrap().len(), 2);
+    assert_eq!(
+        j.diagnostics().unwrap().staged_object_bytes,
+        large_bytes.len() as u64
+    );
+
+    // Empty regular file also stages cleanly.
+    let staged_empty = j.stage_attachment(&att_empty, &empty_file).unwrap();
+    assert_eq!(staged_empty.byte_len, 0);
+    assert_eq!(staged_empty.object_sha256, empty_hash);
+
+    // Verify open_staged streams exact content.
+    let mut f = j
+        .open_staged(&large_hash, large_bytes.len() as u64)
+        .unwrap();
+    let mut roundtrip = Vec::new();
+    f.read_to_end(&mut roundtrip).unwrap();
+    assert_eq!(roundtrip, large_bytes);
+
+    // Legacy stage_object is also idempotent for same (obs, slot, hash) and distinct per slot.
+    let raw_obs = j
+        .observe("g1", "messages", "m-legacy", b"legacy")
+        .unwrap()
+        .unwrap();
+    let s_a = j.stage_object(&raw_obs, "slot:a", b"inline-blob").unwrap();
+    let s_a2 = j.stage_object(&raw_obs, "slot:a", b"inline-blob").unwrap();
+    let s_b = j.stage_object(&raw_obs, "slot:b", b"inline-blob").unwrap();
+    assert_eq!(s_a, s_a2);
+    assert_ne!(s_a.obligation_id, s_b.obligation_id);
+
+    // Reclaiming after verifying only staged1 must keep the shared file until staged2 is verified.
+    j.ack_objects(
+        "dest",
+        "inc-1",
+        ReceiptClass::ObjectVerified,
+        std::slice::from_ref(&staged1.obligation_id),
+    )
+    .unwrap();
+    let future_ms = schema::now_unix_ms() + 120_000;
+    let r1 = j
+        .reclaim_staged_objects(ReceiptClass::ObjectVerified, 60_000, future_ms)
+        .unwrap();
+    assert_eq!(r1.removed_files, 0);
+    assert!(j.open_staged(&large_hash, large_bytes.len() as u64).is_ok());
+
+    j.ack_objects(
+        "dest",
+        "inc-1",
+        ReceiptClass::ObjectVerified,
+        std::slice::from_ref(&staged2.obligation_id),
+    )
+    .unwrap();
+    let r2 = j
+        .reclaim_staged_objects(ReceiptClass::ObjectVerified, 60_000, future_ms)
+        .unwrap();
+    assert_eq!(r2.reclaimed_obligations, 2);
+    assert_eq!(r2.removed_files, 1);
+    assert!(j
+        .open_staged(&large_hash, large_bytes.len() as u64)
+        .is_err());
+
+    let audit = j.audit().unwrap();
+    assert!(audit.sqlite_integrity_ok);
+    assert!(audit.foreign_keys_ok);
+    assert!(audit.issues.is_empty(), "audit issues: {:?}", audit.issues);
+}
+
+#[test]
+fn stage_attachment_rejects_wrong_files_policy_exclusions_and_invalid_observations_without_obligations(
+) {
+    let tmp = TempDir::new().unwrap();
+    let mut j = Journal::open(&tmp.path().join("journal"), "acct-1", "prod-1").unwrap();
+
+    let good_bytes = b"synthetic-good-attachment-bytes";
+    let good_hash = sha256_hex(good_bytes);
+    let good_file = tmp.path().join("good.bin");
+    fs::write(&good_file, good_bytes).unwrap();
+
+    let wrong_file = tmp.path().join("wrong.bin");
+    fs::write(&wrong_file, b"synthetic-wrong-attachment-bytes").unwrap();
+
+    let att1 = j
+        .observe(
+            "g1",
+            "attachment",
+            "att-1",
+            &attachment_payload("room-1", "m1", "main", &good_hash),
+        )
+        .unwrap()
+        .unwrap();
+    let att2 = j
+        .observe(
+            "g1",
+            "attachment",
+            "att-2",
+            &attachment_payload("room-1", "m2", "main", &good_hash),
+        )
+        .unwrap()
+        .unwrap();
+
+    // 1. Wrong file digest leaves zero obligations and zero staged/temp files.
+    let err = j
+        .stage_attachment(&att1, &wrong_file)
+        .expect_err("must reject wrong file digest");
+    assert!(err.to_string().contains("digest mismatch"));
+    assert!(j.pending_objects(10).unwrap().is_empty());
+    assert_eq!(j.diagnostics().unwrap().staged_object_bytes, 0);
+    assert!(staged_dir_entries(j.dir()).is_empty());
+
+    // 2. Non-regular inputs (missing file, directory, symlink) leave zero obligations.
+    assert!(j
+        .stage_attachment(&att1, &tmp.path().join("does-not-exist.bin"))
+        .is_err());
+    let dir_input = tmp.path().join("a-dir");
+    fs::create_dir(&dir_input).unwrap();
+    assert!(j.stage_attachment(&att1, &dir_input).is_err());
+
+    #[cfg(unix)]
+    {
+        let link_input = tmp.path().join("good-link.bin");
+        std::os::unix::fs::symlink(&good_file, &link_input).unwrap();
+        let err = j
+            .stage_attachment(&att1, &link_input)
+            .expect_err("must reject symlink input");
+        assert!(err.to_string().contains("regular file"));
+    }
+    assert!(j.pending_objects(10).unwrap().is_empty());
+    assert!(staged_dir_entries(j.dir()).is_empty());
+
+    // 3. Policy exclusion added after capture blocks staging and leaves zero obligations.
+    j.set_capture_policy(CapturePolicy {
+        excluded_relations: vec!["attachment".into()],
+    })
+    .unwrap();
+    let err = j
+        .stage_attachment(&att1, &good_file)
+        .expect_err("must reject policy-excluded attachment");
+    assert!(err.to_string().contains("capture policy"));
+    assert!(j.pending_objects(10).unwrap().is_empty());
+    assert!(staged_dir_entries(j.dir()).is_empty());
+
+    // Restore policy to allow attachment staging again.
+    j.set_capture_policy(CapturePolicy::default()).unwrap();
+
+    // 4. Invalid observations: unknown, non-attachment, malformed payload, rejected, compacted.
+    assert!(j.stage_attachment("obs_missing", &good_file).is_err());
+
+    let msg_uid = j
+        .observe("g1", "message", "m-not-att", b"{\"text\":\"hi\"}")
+        .unwrap()
+        .unwrap();
+    assert!(j.stage_attachment(&msg_uid, &good_file).is_err());
+
+    let bad_json_att = j
+        .observe("g1", "attachment", "att-bad-json", b"not-json")
+        .unwrap()
+        .unwrap();
+    assert!(j.stage_attachment(&bad_json_att, &good_file).is_err());
+
+    let bad_claim_att = j
+        .observe(
+            "g1",
+            "attachment",
+            "att-bad-claim",
+            br#"{"room":"r1","target":"t1","slot":"main","role":"original","hash":"NOT_A_HASH"}"#,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(j.stage_attachment(&bad_claim_att, &good_file).is_err());
+
+    let rejected_att = j
+        .observe(
+            "g1",
+            "attachment",
+            "att-rejected",
+            &attachment_payload("room-1", "m-rej", "main", &good_hash),
+        )
+        .unwrap()
+        .unwrap();
+    j.record_rejection("dest", "inc-1", &rejected_att, "bad", "rejected", true)
+        .unwrap();
+    assert!(j.stage_attachment(&rejected_att, &good_file).is_err());
+
+    let compacted_att = j
+        .observe(
+            "g1",
+            "attachment",
+            "att-compacted",
+            &attachment_payload("room-1", "m-cmp", "main", &good_hash),
+        )
+        .unwrap()
+        .unwrap();
+    j.ack("dest", "inc-1", std::slice::from_ref(&compacted_att))
+        .unwrap();
+    j.compact(ReceiptClass::FactReceived).unwrap();
+    assert!(j.stage_attachment(&compacted_att, &good_file).is_err());
+
+    assert!(j.pending_objects(10).unwrap().is_empty());
+    assert!(staged_dir_entries(j.dir()).is_empty());
+
+    // 5. Wrong file MUST still fail even when the claimed hash is already staged by another obs.
+    let staged1 = j.stage_attachment(&att1, &good_file).unwrap();
+    assert_eq!(j.pending_objects(10).unwrap().len(), 1);
+    let err = j
+        .stage_attachment(&att2, &wrong_file)
+        .expect_err("wrong file must be rejected even if claimed hash is already staged");
+    assert!(err.to_string().contains("digest mismatch"));
+    assert_eq!(j.pending_objects(10).unwrap().len(), 1);
+    assert_eq!(
+        j.pending_objects(10).unwrap()[0].obligation_id,
+        staged1.obligation_id
+    );
+
+    // 6. Object space budget enforcement leaves no obligations and no temp/staged files.
+    let mut budget = j.space_budget();
+    budget.max_object_bytes = good_bytes.len() as u64 + 10;
+    j.set_space_budget(budget).unwrap();
+
+    // Sharing an already-staged hash still succeeds under tight remaining budget.
+    let staged2 = j.stage_attachment(&att2, &good_file).unwrap();
+    assert_ne!(staged2.obligation_id, staged1.obligation_id);
+
+    let big_bytes = vec![0x42u8; 64];
+    let big_hash = sha256_hex(&big_bytes);
+    let big_file = tmp.path().join("big.bin");
+    fs::write(&big_file, &big_bytes).unwrap();
+    let att_big = j
+        .observe(
+            "g1",
+            "attachment",
+            "att-big",
+            &attachment_payload("room-1", "m-big", "main", &big_hash),
+        )
+        .unwrap()
+        .unwrap();
+
+    let err = j
+        .stage_attachment(&att_big, &big_file)
+        .expect_err("must enforce max_object_bytes budget");
+    assert!(err.to_string().contains("space budget"));
+    assert_eq!(j.pending_objects(10).unwrap().len(), 2);
+    assert_eq!(staged_dir_entries(j.dir()), vec![good_hash]);
+}
+
+#[test]
+fn open_staged_validates_hash_format_path_and_length_without_rehashing() {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let tmp = TempDir::new().unwrap();
+    let mut j = Journal::open(&tmp.path().join("journal"), "acct-1", "prod-1").unwrap();
+
+    let data = b"chunked-staged-media-payload-0123456789abc";
+    let hash = sha256_hex(data);
+    let input = tmp.path().join("media.bin");
+    fs::write(&input, data).unwrap();
+
+    let att = j
+        .observe(
+            "g1",
+            "attachment",
+            "att-open",
+            &attachment_payload("room-1", "m1", "main", &hash),
+        )
+        .unwrap()
+        .unwrap();
+    let staged = j.stage_attachment(&att, &input).unwrap();
+
+    // Valid open and chunked seek/read.
+    let mut file = j.open_staged(&hash, staged.byte_len).unwrap();
+    file.seek(SeekFrom::Start(8)).unwrap();
+    let mut chunk = [0u8; 6];
+    file.read_exact(&mut chunk).unwrap();
+    assert_eq!(&chunk, b"staged");
+
+    // Hash format checks.
+    assert!(j.open_staged("", staged.byte_len).is_err());
+    assert!(j.open_staged(&hash[..63], staged.byte_len).is_err());
+    assert!(j
+        .open_staged(&hash.to_ascii_uppercase(), staged.byte_len)
+        .is_err());
+    assert!(j.open_staged("../journal.db", 1).is_err());
+    assert!(j.open_staged(&"g".repeat(64), staged.byte_len).is_err());
+
+    // Length checks.
+    assert!(j.open_staged(&hash, staged.byte_len - 1).is_err());
+    assert!(j.open_staged(&hash, staged.byte_len + 1).is_err());
+
+    // Missing hash fails.
+    let missing_hash = "0".repeat(64);
+    assert!(j.open_staged(&missing_hash, 0).is_err());
+
+    // Directory at staged/<hash> fails.
+    let dir_hash = "1".repeat(64);
+    fs::create_dir(j.dir().join("staged").join(&dir_hash)).unwrap();
+    assert!(j.open_staged(&dir_hash, 0).is_err());
+
+    // Symlink at staged/<hash> fails.
+    #[cfg(unix)]
+    {
+        let link_hash = "2".repeat(64);
+        std::os::unix::fs::symlink(&input, j.dir().join("staged").join(&link_hash)).unwrap();
+        assert!(j.open_staged(&link_hash, staged.byte_len).is_err());
+    }
+
+    // Same-length byte flip still opens via open_staged (no per-chunk full-file hash),
+    // while deep audit() detects the digest mismatch.
+    let mut tampered = data.to_vec();
+    tampered[0] ^= 0xff;
+    fs::write(&staged.staged_path, &tampered).unwrap();
+    assert!(j.open_staged(&hash, staged.byte_len).is_ok());
+    let audit = j.audit().unwrap();
+    assert!(!audit.issues.is_empty());
+}

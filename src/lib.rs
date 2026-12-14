@@ -15,6 +15,7 @@ pub mod recovery;
 pub mod search;
 mod services;
 pub mod suggestions;
+pub mod transfer;
 
 pub use archive::{Archive, Fact};
 pub use catalog::Catalog;

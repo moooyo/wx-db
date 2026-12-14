@@ -13,6 +13,7 @@ use wx_db::{
     Archive, Catalog, Fact,
 };
 mod media_http;
+mod relay;
 mod web;
 
 #[derive(Parser)]
@@ -49,6 +50,12 @@ enum Cmd {
     },
     /// Commit one producer batch from stdin and return a machine-readable durable receipt.
     Receive,
+    /// Handle a pinned duplex delivery session over stdin/stdout.
+    ReceiveStream {
+        /// Relay to the current owner started with serve --delivery.
+        #[arg(long)]
+        live: bool,
+    },
     /// Output original envelopes in archive sequence order.
     Export,
     /// Inspect one observation and its stable record anchor.
@@ -137,6 +144,9 @@ enum Cmd {
         /// Process immutable JSONL files only; publish each by atomic rename.
         #[arg(long)]
         inbox: Option<PathBuf>,
+        /// Allow owner-local producer delivery through a private Unix socket.
+        #[arg(long, conflicts_with = "room")]
+        delivery: bool,
         /// Restrict all browser reads to one room. Not authentication.
         #[arg(long)]
         room: Option<String>,
@@ -165,6 +175,16 @@ enum ProducerCommand {
         #[arg(long)]
         clear: bool,
     },
+    /// Resolve the observation UID of the last captured version, even after receipt.
+    Head {
+        generation: String,
+        stream: String,
+        record: String,
+    },
+    /// Stage original bytes for a retained attachment observation.
+    Stage { observation: String, input: PathBuf },
+    /// Send facts and staged originals to a pinned destination through a trusted command.
+    Push(relay::Push),
     /// Read one delivery batch; no journal deletion occurs here.
     Batch,
     /// Inspect delivery backlog and coverage without acknowledging anything.
@@ -191,7 +211,28 @@ fn run_producer(root: &Path, account: &str, producer: &str, op: ProducerCommand)
         "use a separate journal directory"
     );
     let mut journal = Journal::open(root, account, producer)?;
+    let _guard = if matches!(
+        op,
+        ProducerCommand::Reoffer { .. } | ProducerCommand::Batch | ProducerCommand::Confirm { .. }
+    ) {
+        Some(journal.sender_lock()?)
+    } else {
+        None
+    };
     match op {
+        ProducerCommand::Push(args) => args.run(&mut journal),
+        ProducerCommand::Head {
+            generation,
+            stream,
+            record,
+        } => output(
+            journal
+                .record_head(&generation, &stream, &record)?
+                .context("unknown source record")?,
+        ),
+        ProducerCommand::Stage { observation, input } => {
+            output(journal.stage_attachment(&observation, &input)?)
+        }
         ProducerCommand::Observe { input } => output(
             json!({"captured":delivery::capture(&mut journal,BufReader::new(File::open(input)?))?}),
         ),
@@ -275,6 +316,7 @@ fn main() -> Result<()> {
             producer,
             operation,
         } => return run_producer(&root, &account, &producer, operation),
+        Cmd::ReceiveStream { live } => return relay::receive(&root, live),
         Cmd::Init { account } => return output(Archive::init(&root, &account)?.identity()),
         Cmd::Restore { bundle } => return restore(&bundle, &root),
         Cmd::VerifyRestore { bundle } => {
@@ -397,8 +439,20 @@ fn main() -> Result<()> {
                 &s, &c, &filter, &reviewed,
             )?)
         }
-        Cmd::Serve { port, inbox, room } => web::serve(a, port, inbox, room),
-        Cmd::Producer { .. }
+        Cmd::Serve {
+            port,
+            inbox,
+            room,
+            delivery,
+        } => web::serve(
+            a,
+            port,
+            inbox,
+            room,
+            delivery.then(|| wx_db::transfer::socket(&root)),
+        ),
+        Cmd::ReceiveStream { .. }
+        | Cmd::Producer { .. }
         | Cmd::Init { .. }
         | Cmd::Restore { .. }
         | Cmd::VerifyRestore { .. } => unreachable!(),

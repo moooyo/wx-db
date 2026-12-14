@@ -236,6 +236,8 @@ CREATE INDEX idx_object_obligations_obs
     ON object_obligations(observation_uid, slot);
 CREATE INDEX idx_object_obligations_sha
     ON object_obligations(object_sha256, state);
+CREATE INDEX idx_pending_upload_order
+    ON object_obligations(created_at_ms, obligation_id) WHERE state='staged';
 
 CREATE TABLE object_receipts (
     destination TEXT NOT NULL,

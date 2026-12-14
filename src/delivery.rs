@@ -44,7 +44,7 @@ pub fn capture(j: &mut Journal, mut input: impl BufRead) -> Result<usize> {
 pub fn batch(j: &Journal) -> Result<Vec<Vec<u8>>> {
     let mut lines = vec![];
     let mut used = 0;
-    for item in j.pending(256)? {
+    for item in j.pending_bounded(256, 16 * 1024 * 1024)? {
         let f = Fact {
             account: item.account,
             producer: item.producer,
@@ -104,6 +104,7 @@ pub fn confirm(
         destination == receipt.archive && incarnation == receipt.incarnation,
         "receipt for another archive or incarnation"
     );
+    j.check_destination(destination, incarnation)?;
     let pending = batch(j)?;
     ensure!(
         !receipt.accepted.is_empty() && receipt.accepted.len() <= pending.len(),

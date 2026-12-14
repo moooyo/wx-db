@@ -5,7 +5,9 @@
 //! incarnation-change reconciliation, coverage recording, space budgets, and staged
 //! object obligations without live source access or network transport.
 
+mod outbound;
 pub mod schema;
+mod staging;
 pub mod types;
 
 #[cfg(test)]
@@ -13,7 +15,6 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -65,8 +66,16 @@ impl Journal {
                 dir.display()
             );
         } else {
-            fs::create_dir_all(dir)
-                .with_context(|| format!("failed to create journal directory {}", dir.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(dir)?;
+            }
+            #[cfg(not(unix))]
+            fs::create_dir_all(dir)?;
         }
 
         let db_path = dir.join(JOURNAL_DB_FILENAME);
@@ -92,11 +101,12 @@ impl Journal {
                 );
             }
 
+            // Capture and the follower may start together. Only the process
+            // that created the database may clean up a failed initialization.
+            File::create_new(&db_path).context("journal initialization in progress; retry open")?;
             let mut conn = Connection::open_with_flags(
                 &db_path,
-                OpenFlags::SQLITE_OPEN_READ_WRITE
-                    | OpenFlags::SQLITE_OPEN_CREATE
-                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )
             .with_context(|| format!("failed to create journal database {}", db_path.display()))?;
 
@@ -245,6 +255,10 @@ impl Journal {
 
     /// Returns up to `limit` unacknowledged retained items ordered by `producer_seq ASC`.
     pub fn pending(&self, limit: usize) -> Result<Vec<Item>> {
+        self.pending_bounded(limit, usize::MAX)
+    }
+
+    pub(crate) fn pending_bounded(&self, limit: usize, max_bytes: usize) -> Result<Vec<Item>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -256,7 +270,7 @@ impl Journal {
             &self.producer,
             active_dest.as_deref(),
             active_inc.as_deref(),
-            limit,
+            (limit, max_bytes),
             false,
             0,
         )
@@ -284,7 +298,7 @@ impl Journal {
             &self.producer,
             inc.as_deref().map(|_| destination),
             inc.as_deref(),
-            limit,
+            (limit, usize::MAX),
             false,
             0,
         )
@@ -333,7 +347,7 @@ impl Journal {
             &self.producer,
             active_dest.as_deref(),
             active_inc.as_deref(),
-            limit,
+            (limit, usize::MAX),
             true,
             now_ms,
         )?;
@@ -1266,132 +1280,6 @@ impl Journal {
         Ok(row)
     }
 
-    /// Durably stages local object bytes before recording an independent object delivery obligation.
-    ///
-    /// Object obligations are acknowledged independently of fact receipts so slow or large media
-    /// never blocks unrelated messages.
-    pub fn stage_object(
-        &mut self,
-        observation_uid: &str,
-        slot: &str,
-        bytes: &[u8],
-    ) -> Result<StagedObject> {
-        validate_non_empty("observation_uid", observation_uid)?;
-        validate_non_empty("slot", slot)?;
-
-        let exists: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT 1 FROM observations WHERE observation_uid = ?1",
-                params![observation_uid],
-                |r| r.get(0),
-            )
-            .optional()?;
-        ensure!(
-            exists.is_some(),
-            "unknown observation uid: {observation_uid}"
-        );
-
-        let sha = sha256_hex(bytes);
-        let byte_len = bytes.len() as u64;
-
-        let already_staged: bool = self
-            .conn
-            .query_row(
-                "SELECT 1 FROM object_obligations WHERE object_sha256 = ?1 AND state = 'staged' LIMIT 1",
-                params![sha],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()?
-            .is_some();
-
-        let current_staged_bytes = current_staged_object_bytes(&self.conn)?;
-        let additional = if already_staged { 0 } else { byte_len };
-        ensure!(
-            current_staged_bytes.saturating_add(additional) <= self.space_budget.max_object_bytes,
-            "object space budget exceeded ({} + {} > {} bytes): pausing bulk media staging while preserving metadata/facts",
-            current_staged_bytes,
-            additional,
-            self.space_budget.max_object_bytes
-        );
-
-        fs::create_dir_all(&self.staged_dir).with_context(|| {
-            format!("failed to create staged dir {}", self.staged_dir.display())
-        })?;
-
-        let final_path = self.staged_dir.join(&sha);
-        if final_path.exists() {
-            let existing = fs::read(&final_path).with_context(|| {
-                format!(
-                    "failed to verify existing staged object {}",
-                    final_path.display()
-                )
-            })?;
-            ensure!(
-                sha256_hex(&existing) == sha && existing.len() == bytes.len(),
-                "corrupt existing staged object at {}",
-                final_path.display()
-            );
-        } else {
-            let tmp_path = self
-                .staged_dir
-                .join(format!(".tmp_{}", Uuid::new_v4().simple()));
-            let write_res = (|| -> Result<()> {
-                let mut f = File::create(&tmp_path)?;
-                f.write_all(bytes)?;
-                f.sync_all()?;
-                let meta = f.metadata()?;
-                ensure!(
-                    meta.len() == byte_len,
-                    "staged object length mismatch: expected {byte_len}, wrote {}",
-                    meta.len()
-                );
-                Ok(())
-            })();
-            if let Err(err) = write_res {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err).context("failed to durably stage object bytes");
-            }
-            fs::rename(&tmp_path, &final_path).with_context(|| {
-                format!(
-                    "failed to atomically publish staged object {}",
-                    final_path.display()
-                )
-            })?;
-            sync_dir(&self.staged_dir)?;
-        }
-
-        let obligation_id = format!("obj_{}", Uuid::new_v4().simple());
-        let now = now_unix_ms();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO object_obligations (
-                obligation_id, observation_uid, slot, object_sha256, byte_len,
-                state, reason, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, 'staged', NULL, ?6, ?6)",
-            params![
-                obligation_id,
-                observation_uid,
-                slot,
-                sha,
-                i64::try_from(byte_len)?,
-                now,
-            ],
-        )?;
-        tx.commit()?;
-
-        Ok(StagedObject {
-            obligation_id,
-            observation_uid: observation_uid.to_string(),
-            slot: slot.to_string(),
-            object_sha256: sha,
-            byte_len,
-            staged_path: final_path.to_string_lossy().into_owned(),
-        })
-    }
-
     /// Records an explicit missing-object obligation so unavailable media remains visible.
     pub fn declare_missing_object(
         &mut self,
@@ -1915,7 +1803,21 @@ impl Journal {
             self.conn
                 .query_row("SELECT COUNT(*) FROM record_heads", [], |r| r.get(0))?;
 
-        let pending_objects = self.pending_objects(usize::MAX)?.len();
+        let unstaged_attachments = self.conn.query_row(
+            "SELECT COUNT(*) FROM observations f WHERE f.relation='attachment' AND f.retained=1 AND f.rejected=0
+             AND NOT EXISTS (SELECT 1 FROM object_obligations o WHERE o.observation_uid=f.observation_uid)",
+            [], |r| r.get(0))?;
+        let pending_objects = self.conn.query_row(
+            "SELECT COUNT(*) FROM object_obligations o WHERE o.state='staged'
+             AND NOT EXISTS (SELECT 1 FROM object_receipts r WHERE r.obligation_id=o.obligation_id
+                 AND r.destination=?1 AND r.incarnation=?2 AND r.receipt_class_rank>=?3)",
+            params![
+                active_destination,
+                active_incarnation,
+                ReceiptClass::ObjectVerified.rank()
+            ],
+            |r| r.get(0),
+        )?;
         let missing_objects: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM object_obligations WHERE state = 'missing'",
             [],
@@ -1955,6 +1857,7 @@ impl Journal {
             rejected_items: usize::try_from(rejected_items).unwrap_or(0),
             retained_heads: usize::try_from(retained_heads).unwrap_or(0),
             pending_objects,
+            unstaged_attachments,
             missing_objects: usize::try_from(missing_objects).unwrap_or(0),
             staged_object_bytes,
             unrecoverable_gap_count: usize::try_from(unrecoverable_gap_count).unwrap_or(0),
@@ -2042,21 +1945,14 @@ impl Journal {
             let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
             for row in rows {
                 let (sha, expected_len) = row?;
-                let path = self.staged_dir.join(&sha);
-                match fs::read(&path) {
-                    Ok(bytes) => {
-                        let actual = sha256_hex(&bytes);
-                        if actual != sha || bytes.len() as i64 != expected_len {
-                            issues.push(format!(
-                                "staged object {sha} digest/length mismatch on disk"
-                            ));
-                        } else {
-                            verified_staged_objects += 1;
-                        }
-                    }
-                    Err(err) => {
-                        issues.push(format!("missing staged object file {sha}: {err}"));
-                    }
+                match u64::try_from(expected_len) {
+                    Ok(expected_u64) => match self.verify_staged_for_audit(&sha, expected_u64) {
+                        Ok(()) => verified_staged_objects += 1,
+                        Err(err) => issues.push(format!("staged object {sha}: {err}")),
+                    },
+                    Err(_) => issues.push(format!(
+                        "staged object {sha} has negative recorded length {expected_len}"
+                    )),
                 }
             }
         }
@@ -2255,12 +2151,28 @@ fn query_pending_items(
     producer: &str,
     destination: Option<&str>,
     incarnation: Option<&str>,
-    limit: usize,
+    (limit, max_bytes): (usize, usize),
     exclude_active_leases: bool,
     now_ms: i64,
 ) -> Result<Vec<Item>> {
     let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
 
+    fn collect_bounded(
+        rows: impl Iterator<Item = rusqlite::Result<Item>>,
+        mut remaining: usize,
+    ) -> Result<Vec<Item>> {
+        let mut items = Vec::new();
+        for row in rows {
+            let item = row?;
+            if item.payload.len() > remaining {
+                ensure!(!items.is_empty(), "first payload exceeds delivery budget");
+                break;
+            }
+            remaining -= item.payload.len();
+            items.push(item);
+        }
+        Ok(items)
+    }
     let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Item> {
         let attempts_i64: i64 = r.get(11)?;
         Ok(Item {
@@ -2301,7 +2213,7 @@ fn query_pending_items(
                   LIMIT ?3",
             )?;
             let rows = stmt.query_map(params![dest, inc, limit_i64], map_row)?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            collect_bounded(rows, max_bytes)
         }
         (Some(dest), Some(inc), true) => {
             let mut stmt = conn.prepare(
@@ -2327,7 +2239,7 @@ fn query_pending_items(
                   LIMIT ?4",
             )?;
             let rows = stmt.query_map(params![dest, inc, now_ms, limit_i64], map_row)?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            collect_bounded(rows, max_bytes)
         }
         (_, _, false) => {
             let mut stmt = conn.prepare(
@@ -2342,7 +2254,7 @@ fn query_pending_items(
                   LIMIT ?1",
             )?;
             let rows = stmt.query_map(params![limit_i64], map_row)?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            collect_bounded(rows, max_bytes)
         }
         (_, _, true) => {
             let mut stmt = conn.prepare(
@@ -2362,7 +2274,7 @@ fn query_pending_items(
                   LIMIT ?2",
             )?;
             let rows = stmt.query_map(params![now_ms, limit_i64], map_row)?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            collect_bounded(rows, max_bytes)
         }
     }
 }

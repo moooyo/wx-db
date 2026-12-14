@@ -33,7 +33,7 @@ struct Manifest {
     database: Object,
     inventory: Inventory,
 }
-fn transfer(mut r: impl Read, mut w: impl Write) -> Result<Object> {
+pub(crate) fn transfer(mut r: impl Read, mut w: impl Write) -> Result<Object> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 65536];
     let mut bytes = 0;
@@ -150,6 +150,29 @@ fn independent(src: &Path, dest: &Path) -> Result<()> {
 impl Archive {
     pub fn put_object(&mut self, reader: impl Read) -> Result<Object> {
         let obj = publish(&self.root, reader, None)?;
+        self.record_object(obj)
+    }
+    /// Move verified bytes under the exclusive writer lock without copying them.
+    /// A crash before the manifest commit may require a replay from offset zero.
+    pub(crate) fn publish_verified(&mut self, partial: &Path, obj: Object) -> Result<()> {
+        let path = object_path(&self.root, &obj.hash)?;
+        let shard = path.parent().unwrap();
+        fs::create_dir_all(shard)?;
+        File::open(partial)?.sync_all()?;
+        if path.try_exists()? {
+            check_file(&path, &obj)?;
+            fs::remove_file(partial)?;
+        } else {
+            fs::rename(partial, &path)?;
+        }
+        File::open(shard)?.sync_all()?;
+        File::open(partial.parent().unwrap())?.sync_all()?;
+        File::open(self.root.join("objects"))?.sync_all()?;
+        File::open(&self.root)?.sync_all()?;
+        self.record_object(obj)?;
+        Ok(())
+    }
+    fn record_object(&self, obj: Object) -> Result<Object> {
         self.db.execute(
             "INSERT INTO objects VALUES(?,?) ON CONFLICT(hash) DO NOTHING",
             params![obj.hash, obj.bytes],

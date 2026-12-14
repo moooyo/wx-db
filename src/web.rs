@@ -27,6 +27,7 @@ struct View {
     rebuilding: bool,
     rebuild_failed: bool,
     head: i64,
+    media_revision: u64,
     rejected: Option<usize>,
     catalog: Catalog,
     index: Option<Search>,
@@ -63,7 +64,7 @@ async fn status(State(s): State<Shared>) -> Response {
         if let Some(room)=&v.room {
             return Ok(json!({"room":room,"search_available":v.index.is_some(),"coverage":{"source_coverage":"unknown"}}));
         }
-        Ok(json!({"archive_head":v.head,"rejected_inputs":v.rejected,"catalog":v.catalog.health()?,"indexed":v.index.as_ref().map(Search::seq),"epoch":v.catalog.epoch,"rebuilding":v.rebuilding,"rebuild_failed":v.rebuild_failed}))
+        Ok(json!({"archive_head":v.head,"media_revision":v.media_revision,"rejected_inputs":v.rejected,"catalog":v.catalog.health()?,"indexed":v.index.as_ref().map(Search::seq),"epoch":v.catalog.epoch,"rebuilding":v.rebuilding,"rebuild_failed":v.rebuild_failed}))
     })
     .await
 }
@@ -195,7 +196,7 @@ fn notify(v: &View) {
     if v.room.is_some() {
         return;
     }
-    let info=json!({"epoch":v.catalog.epoch,"archive_head":v.head,"indexed":v.index.as_ref().map(Search::seq),"rejected_inputs":v.rejected,"rebuilding":v.rebuilding,"rebuild_failed":v.rebuild_failed}).to_string();
+    let info=json!({"epoch":v.catalog.epoch,"archive_head":v.head,"media_revision":v.media_revision,"indexed":v.index.as_ref().map(Search::seq),"rejected_inputs":v.rejected,"rebuilding":v.rebuilding,"rebuild_failed":v.rebuild_failed}).to_string();
     // None is terminal. Never resurrect a draining SSE response on a late publication.
     v.events.send_if_modified(|last| {
         if let Some(value) = last {
@@ -264,6 +265,10 @@ fn refresh(v: &mut View, archive: &Archive) -> Result<()> {
     Ok(())
 }
 enum Command {
+    Deliver(
+        Box<wx_db::transfer::Request>,
+        tokio::sync::oneshot::Sender<Result<wx_db::transfer::Reply>>,
+    ),
     Rebuild,
     Stop,
 }
@@ -276,15 +281,25 @@ fn follow(
     use std::thread::JoinHandle;
     let mut build: Option<JoinHandle<Result<Candidate>>> = None;
     let mut retry = false;
+    let mut delivered = false;
+    let mut media_changed = false;
     loop {
-        if let Some(inbox) = &mut inbox {
-            let rejected = inbox.scan(&mut archive).ok().map(|scan| scan.rejected);
+        if inbox.is_some() || retry || delivered {
+            delivered = false;
+            let rejected = inbox
+                .as_mut()
+                .and_then(|inbox| inbox.scan(&mut archive).ok())
+                .map(|scan| scan.rejected);
             let Ok(head) = archive.head() else {
                 eprintln!("Archive progress unavailable");
                 break;
             };
             let Ok(mut v) = state.lock() else { break };
-            let changed = v.rejected != rejected;
+            let changed = v.rejected != rejected || media_changed;
+            if media_changed {
+                v.media_revision += 1;
+                media_changed = false;
+            }
             v.rejected = rejected;
             if retry || v.head != head {
                 v.head = head;
@@ -333,6 +348,14 @@ fn follow(
         }
         match rx.recv_timeout(std::time::Duration::from_secs(1)) {
             Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(Command::Deliver(request, reply)) => {
+                let result = wx_db::transfer::apply(&mut archive, *request);
+                media_changed = result.as_ref().is_ok_and(|r| r.published_object());
+                delivered =
+                    media_changed || matches!(result, Ok(wx_db::transfer::Reply::Facts { .. }));
+                // A durable receipt does not wait for a projection or reader reload.
+                let _ = reply.send(result);
+            }
             Ok(Command::Rebuild) if build.is_none() => {
                 let reader = archive.reader();
                 if let Ok(mut v) = state.lock() {
@@ -349,6 +372,62 @@ fn follow(
         let _ = job.join();
     }
 }
+// The archive owner exclusively holds the directory lock. At most one request
+// is outstanding, and the local browser never exposes a write route.
+fn delivery_listener(
+    path: std::path::PathBuf,
+    identity: wx_db::archive::Identity,
+    tx: mpsc::Sender<Command>,
+) -> Result<tokio::task::JoinHandle<()>> {
+    use std::{
+        fs,
+        os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    };
+    use tokio::{io::BufReader, net::UnixListener, sync::oneshot};
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        ensure!(
+            meta.file_type().is_socket(),
+            "delivery socket path occupied"
+        );
+        fs::remove_file(&path)?;
+    }
+    let listener = UnixListener::bind(&path)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    let inode = fs::symlink_metadata(&path)?.ino();
+    struct Cleanup(std::path::PathBuf, u64);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if fs::symlink_metadata(&self.0)
+                .is_ok_and(|m| m.file_type().is_socket() && m.ino() == self.1)
+            {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+    }
+    let cleanup = Cleanup(path, inode);
+    Ok(tokio::spawn(async move {
+        let _cleanup = cleanup;
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                eprintln!("Delivery listener unavailable");
+                return;
+            };
+            let (input, output) = socket.into_split();
+            let session =
+                wx_db::transfer::receive(identity.clone(), BufReader::new(input), output, |req| {
+                    let (reply, rx) = oneshot::channel();
+                    let _ = tx.send(Command::Deliver(Box::new(req), reply));
+                    async move { rx.await? }
+                });
+            match tokio::time::timeout(std::time::Duration::from_secs(300), session).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => eprintln!("Delivery interrupted: {e}"),
+                Err(_) => eprintln!("Delivery session timed out"),
+            }
+        }
+    }))
+}
+
 async fn control(tx: mpsc::Sender<Command>, events: watch::Sender<Option<String>>) {
     #[cfg(unix)]
     {
@@ -380,6 +459,7 @@ pub fn serve(
     port: u16,
     path: Option<std::path::PathBuf>,
     room: Option<String>,
+    delivery: Option<std::path::PathBuf>,
 ) -> Result<()> {
     if let Some(r) = &room {
         ensure!(
@@ -402,6 +482,7 @@ pub fn serve(
     let view = View {
         room,
         head: a.head()?,
+        media_revision: 0,
         reader: a.reader()?,
         events: events.clone(),
         rebuilding: false,
@@ -418,11 +499,18 @@ pub fn serve(
         let port = listener.local_addr()?.port();
         let app = serve_router(state.clone(), port);
         let (tx, rx) = mpsc::channel();
+        let relay = delivery
+            .map(|path| delivery_listener(path, a.identity().clone(), tx.clone()))
+            .transpose()?;
         let worker = std::thread::spawn(move || follow(a, inbox, state, rx));
         eprintln!("Read-only local view: http://127.0.0.1:{port}/");
         let result = axum::serve(listener, app)
             .with_graceful_shutdown(control(tx.clone(), events))
             .await;
+        if let Some(job) = relay {
+            job.abort();
+            let _ = job.await;
+        }
         let _ = tx.send(Command::Stop);
         worker
             .join()
