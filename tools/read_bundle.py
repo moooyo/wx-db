@@ -148,14 +148,88 @@ def resource_claims(row):
     return r['complete'], entries, None
 
 
+def open_snapshot(facts):
+    db = sqlite3.connect(facts.resolve().as_uri() + '?mode=ro&immutable=1', uri=True)
+    db.execute('PRAGMA trusted_schema=OFF')
+    return db
+
+
+def lookup_published_size(db, digest_hex):
+    row = db.execute(
+        'SELECT p.bytes FROM blob_identities b '
+        'JOIN blob_publications p USING(blob_id) WHERE b.digest=?',
+        (bytes.fromhex(digest_hex),),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
+def verify_snapshot_header(db, archive, account, incarnation, cut, object_revision, coverage_revision):
+    require(db.execute('PRAGMA application_id').fetchone() == (ARCHIVE_MAGIC,),
+            'wrong application')
+    require(db.execute('PRAGMA user_version').fetchone() == (ARCHIVE_SCHEMA,),
+            'wrong schema')
+    require(db.execute('PRAGMA integrity_check(1)').fetchone() == ('ok',),
+            'snapshot integrity check failed')
+    require(
+        db.execute('SELECT singleton, uid, account, incarnation FROM identity').fetchall()
+        == [(1, archive, account, incarnation)],
+        'identity mismatch',
+    )
+    require(
+        db.execute('SELECT singleton, revision FROM object_revisions').fetchall()
+        == [(1, object_revision)],
+        'object_revision mismatch',
+    )
+    require(
+        db.execute('SELECT COALESCE(MAX(seq),0) FROM facts').fetchone() == (cut,),
+        'cut mismatch',
+    )
+    require(
+        db.execute("SELECT COALESCE(MAX(seq),0) FROM facts WHERE stream='coverage'").fetchone()
+        == (coverage_revision,),
+        'coverage_revision mismatch',
+    )
+    require(db.execute('SELECT digest, bytes, owner_uid, slot FROM incoming_claims LIMIT 1').fetchone() is None,
+            'unexpected partial in snapshot')
+    require(db.execute('SELECT token, source, digest, bytes, ticket FROM install_intents LIMIT 1').fetchone() is None,
+            'unresolved publication intent')
+    require(db.execute('SELECT 1 FROM blob_publications p LEFT JOIN local_copies c USING(blob_id) '
+                       'WHERE c.blob_id IS NULL OR c.generation < 1 OR c.version < 1 LIMIT 1').fetchone() is None,
+            'missing local copy metadata')
+    require(db.execute("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN "
+                       "('first_copy','copy_blocked','copy_changed','copy_verified')").fetchone() == (4,),
+            'missing local copy guard')
+    require(db.execute('SELECT blob_id, reason, ticket FROM quarantined_objects LIMIT 1').fetchone() is None,
+            'snapshot contains quarantined originals')
+    require(db.execute('PRAGMA foreign_key_check').fetchone() is None, 'invalid foreign key')
+    for table in ('blob_identities', 'blob_publications', 'resource_declarations', 'resource_bindings'):
+        for op in ('update', 'delete'):
+            require(db.execute("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name=? AND name=?",
+                               (table, f'{table}_{op}')).fetchone(), 'missing vault immutability guard')
+    require(db.execute('SELECT 1 FROM blob_identities b '
+                       'WHERE NOT EXISTS(SELECT 1 FROM blob_publications p WHERE p.blob_id=b.blob_id) '
+                       'AND NOT EXISTS(SELECT 1 FROM resource_declarations d WHERE d.expected_blob=b.blob_id) '
+                       'AND NOT EXISTS(SELECT 1 FROM resource_bindings e WHERE e.blob_id=b.blob_id) LIMIT 1'
+                       ).fetchone() is None, 'orphaned content identity')
+
+
 class ResourceCheck:
-    def __init__(self, db, sizes):
-        self.db, self.sizes = db, sizes
+    def __init__(self, db, sizes, fail_fast=False):
+        self.db = db
+        self.size_of = sizes.get if isinstance(sizes, dict) else sizes
+        self.fail_fast = fail_fast
         self.missing, self.gaps = set(), set()
         self.positions = self.bindings = 0
 
     def gap(self, owner, slot, reason):
+        if self.fail_fast:
+            raise ValueError(f'resource gap: {reason}')
         self.gaps.add((owner, slot or '', reason))
+
+    def missing_object(self, digest):
+        if self.fail_fast:
+            raise ValueError('missing published object')
+        self.missing.add(digest)
 
     def observe(self, seq, row):
         uid = row['uid']
@@ -183,9 +257,10 @@ class ResourceCheck:
             else:
                 h = next(iter(keys))
             if h is not None:
-                if h not in self.sizes:
-                    self.missing.add(h)
-                elif n is not None and self.sizes[h] != n:
+                size = self.size_of(h)
+                if size is None:
+                    self.missing_object(h)
+                elif n is not None and size != n:
                     self.gap(uid, slot, 'length_conflict')
         if binding:
             self.bindings += 1
@@ -198,17 +273,80 @@ class ResourceCheck:
                                    'ON f.seq=d.owner_seq WHERE f.uid=? AND d.slot=?',
                                    (owner, slot)).fetchone():
                 self.gap(owner, slot, 'unresolved_target')
-            if h not in self.sizes:
-                self.missing.add(h)
+            if self.size_of(h) is None:
+                self.missing_object(h)
 
-    def check(self, inv):
+    def check_counts(self, expected_positions):
         counts = self.db.execute('SELECT (SELECT count(*) FROM resource_declarations), '
                                  '(SELECT count(*) FROM resource_bindings)').fetchone()
+        require(counts == (self.positions, self.bindings) and self.positions == expected_positions,
+                'resource inventory mismatch')
+
+    def check(self, inv):
+        self.check_counts(inv['resource_positions'])
         gaps = [dict(owner=owner, slot=slot or None, reason=reason)
                 for owner, slot, reason in sorted(self.gaps)]
-        require(counts == (self.positions, self.bindings) and self.positions == inv['resource_positions']
-                and gaps == inv['resource_gaps'] and sorted(self.missing) == inv['missing'],
+        require(gaps == inv['resource_gaps'] and sorted(self.missing) == inv['missing'],
                 'resource inventory mismatch')
+
+
+def verify_facts(db, account, coverage_revision, resources):
+    latest_coverage = 0
+    for seq, uid, producer, generation, stream, record, version, observed, raw in db.execute(
+        'SELECT seq, uid, producer, generation, stream, record, version, observed, raw '
+        'FROM facts ORDER BY seq'
+    ):
+        require(isinstance(raw, bytes) and b'\n' not in raw and b'\r' not in raw,
+                'invalid raw fact bytes')
+        row = json.loads(raw)
+        require(isinstance(row, dict) and isinstance(row.get('payload'), dict),
+                'invalid envelope')
+        require(
+            row.get('uid') == uid
+            and row.get('account') == account
+            and row.get('producer') == producer
+            and row.get('generation') == generation
+            and row.get('stream') == stream
+            and row.get('record') == record
+            and is_exact_int(row.get('version')) and row.get('version') == version
+            and is_exact_int(row.get('observed')) and row.get('observed') == observed,
+            'invalid envelope',
+        )
+        src_ns = row.get('source_namespace')
+        src_sc = row.get('source_schema_version')
+        require((src_ns is None) == (src_sc is None), 'incomplete source binding')
+        ns = 'default' if src_ns is None else src_ns
+        sc = 'v1' if src_sc is None else src_sc
+        require(all(valid_name(x) for x in (uid, producer, generation, stream, record, ns, sc))
+                and version > 0, 'invalid identifiers or version')
+        serial, prior = row.get('producer_seq'), row.get('prior_uid')
+        if serial is not None:
+            require(is_exact_int(serial) and 0 < serial < 2**63
+                    and (version > 1) == (prior is not None), 'invalid observation lineage')
+        if prior is not None:
+            require(serial is not None and valid_name(prior) and prior != uid,
+                    'invalid predecessor')
+        bound = db.execute(
+            'SELECT namespace, source_schema FROM source_bindings '
+            'WHERE producer=? AND generation=?',
+            (producer, generation),
+        ).fetchone()
+        require(bound == (ns, sc), 'source binding mismatch')
+        if stream == 'coverage':
+            latest_coverage = seq
+        resources.observe(seq, row)
+    require(latest_coverage == coverage_revision, 'coverage fact mismatch')
+
+
+def verify_closed_facts(db, account, coverage_revision, resource_positions):
+    resources = ResourceCheck(db, lambda h: lookup_published_size(db, h), fail_fast=True)
+    verify_facts(db, account, coverage_revision, resources)
+    resources.check_counts(resource_positions)
+
+
+def emit_facts(db):
+    for (raw,) in db.execute('SELECT raw FROM facts ORDER BY seq'):
+        sys.stdout.buffer.write(raw + b'\n')
 
 
 def verify_bundle(root, require_complete=False):
@@ -220,63 +358,12 @@ def verify_bundle(root, require_complete=False):
 
     facts = root / 'facts.sqlite'
     verify(facts, manifest['database'])
-    db = sqlite3.connect(facts.resolve().as_uri() + '?mode=ro&immutable=1', uri=True)
+    db = open_snapshot(facts)
     try:
-        db.execute('PRAGMA trusted_schema=OFF')
-        require(db.execute('PRAGMA application_id').fetchone() == (ARCHIVE_MAGIC,),
-                'wrong application')
-        require(db.execute('PRAGMA user_version').fetchone() == (ARCHIVE_SCHEMA,),
-                'wrong schema')
-        require(db.execute('PRAGMA integrity_check(1)').fetchone() == ('ok',),
-                'snapshot integrity check failed')
-        bindings = {
-            (prod, gen): (ns, sc)
-            for prod, gen, ns, sc in db.execute(
-                'SELECT producer, generation, namespace, source_schema FROM source_bindings'
-            )
-        }
-        require(
-            db.execute('SELECT singleton, uid, account, incarnation FROM identity').fetchall()
-            == [(1, inv['archive'], inv['account'], manifest['source_incarnation'])],
-            'identity mismatch',
+        verify_snapshot_header(
+            db, inv['archive'], inv['account'], manifest['source_incarnation'],
+            inv['cut'], inv['object_revision'], inv['coverage_revision'],
         )
-        require(
-            db.execute('SELECT singleton, revision FROM object_revisions').fetchall()
-            == [(1, inv['object_revision'])],
-            'object_revision mismatch',
-        )
-        require(
-            db.execute('SELECT COALESCE(MAX(seq),0) FROM facts').fetchone() == (inv['cut'],),
-            'cut mismatch',
-        )
-        require(
-            db.execute("SELECT COALESCE(MAX(seq),0) FROM facts WHERE stream='coverage'").fetchone()
-            == (inv['coverage_revision'],),
-            'coverage_revision mismatch',
-        )
-
-        require(db.execute('SELECT digest, bytes, owner_uid, slot FROM incoming_claims LIMIT 1').fetchone() is None,
-                'unexpected partial in snapshot')
-        require(db.execute('SELECT token, source, digest, bytes, ticket FROM install_intents LIMIT 1').fetchone() is None,
-                'unresolved publication intent')
-        require(db.execute('SELECT 1 FROM blob_publications p LEFT JOIN local_copies c USING(blob_id) '
-                           'WHERE c.blob_id IS NULL OR c.generation < 1 OR c.version < 1 LIMIT 1').fetchone() is None,
-                'missing local copy metadata')
-        require(db.execute("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN "
-                           "('first_copy','copy_blocked','copy_changed','copy_verified')").fetchone() == (4,),
-                'missing local copy guard')
-        require(db.execute('SELECT blob_id, reason, ticket FROM quarantined_objects LIMIT 1').fetchone() is None,
-                'snapshot contains quarantined originals')
-        require(db.execute('PRAGMA foreign_key_check').fetchone() is None, 'invalid foreign key')
-        for table in ('blob_identities', 'blob_publications', 'resource_declarations', 'resource_bindings'):
-            for op in ('update', 'delete'):
-                require(db.execute("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name=? AND name=?",
-                                   (table, f'{table}_{op}')).fetchone(), 'missing vault immutability guard')
-        require(db.execute('SELECT 1 FROM blob_identities b '
-                           'WHERE NOT EXISTS(SELECT 1 FROM blob_publications p WHERE p.blob_id=b.blob_id) '
-                           'AND NOT EXISTS(SELECT 1 FROM resource_declarations d WHERE d.expected_blob=b.blob_id) '
-                           'AND NOT EXISTS(SELECT 1 FROM resource_bindings e WHERE e.blob_id=b.blob_id) LIMIT 1'
-                           ).fetchone() is None, 'orphaned content identity')
         rows = db.execute('SELECT digest,bytes,revision FROM blob_identities '
                           'JOIN blob_publications USING(blob_id) ORDER BY digest')
         require(len(inv['objects']) == inv['object_revision'], 'wrong object count')
@@ -297,47 +384,7 @@ def verify_bundle(root, require_complete=False):
             verify(shard / digest, item)
 
         resources = ResourceCheck(db, {item['hash']: item['bytes'] for item in inv['objects']})
-        latest_coverage = 0
-        for seq, uid, producer, generation, stream, record, version, observed, raw in db.execute(
-            'SELECT seq, uid, producer, generation, stream, record, version, observed, raw '
-            'FROM facts ORDER BY seq'
-        ):
-            require(isinstance(raw, bytes) and b'\n' not in raw and b'\r' not in raw,
-                    'invalid raw fact bytes')
-            row = json.loads(raw)
-            require(isinstance(row, dict) and isinstance(row.get('payload'), dict),
-                    'invalid envelope')
-            require(
-                row.get('uid') == uid
-                and row.get('account') == inv['account']
-                and row.get('producer') == producer
-                and row.get('generation') == generation
-                and row.get('stream') == stream
-                and row.get('record') == record
-                and is_exact_int(row.get('version')) and row.get('version') == version
-                and is_exact_int(row.get('observed')) and row.get('observed') == observed,
-                'invalid envelope',
-            )
-            src_ns = row.get('source_namespace')
-            src_sc = row.get('source_schema_version')
-            require((src_ns is None) == (src_sc is None), 'incomplete source binding')
-            ns = 'default' if src_ns is None else src_ns
-            sc = 'v1' if src_sc is None else src_sc
-            require(all(valid_name(x) for x in (uid, producer, generation, stream, record, ns, sc))
-                    and version > 0, 'invalid identifiers or version')
-            serial, prior = row.get('producer_seq'), row.get('prior_uid')
-            if serial is not None:
-                require(is_exact_int(serial) and 0 < serial < 2**63
-                        and (version > 1) == (prior is not None), 'invalid observation lineage')
-            if prior is not None:
-                require(serial is not None and valid_name(prior) and prior != uid,
-                        'invalid predecessor')
-            require(bindings.get((producer, generation)) == (ns, sc),
-                    'source binding mismatch')
-            if stream == 'coverage':
-                latest_coverage = seq
-            resources.observe(seq, row)
-        require(latest_coverage == inv['coverage_revision'], 'coverage fact mismatch')
+        verify_facts(db, inv['account'], inv['coverage_revision'], resources)
         resources.check(inv)
     finally:
         db.close()
@@ -350,12 +397,9 @@ def verify_bundle(root, require_complete=False):
 def export(root, require_complete=False):
     manifest = verify_bundle(root, require_complete=require_complete)
     inv = manifest['inventory']
-    facts = root / 'facts.sqlite'
-    db = sqlite3.connect(facts.resolve().as_uri() + '?mode=ro&immutable=1', uri=True)
+    db = open_snapshot(root / 'facts.sqlite')
     try:
-        db.execute('PRAGMA trusted_schema=OFF')
-        for (raw,) in db.execute('SELECT raw FROM facts ORDER BY seq'):
-            sys.stdout.buffer.write(raw + b'\n')
+        emit_facts(db)
         if not manifest['complete']:
             print(
                 f"Warning: incomplete snapshot (not a complete backup cut): "

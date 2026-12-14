@@ -1,0 +1,148 @@
+use super::*;
+use age::{secrecy::ExposeSecret, x25519};
+use std::path::PathBuf;
+
+fn identity(dir: &Path) -> Result<PathBuf> {
+    let path = dir.join("key");
+    fs::write(
+        &path,
+        x25519::Identity::generate().to_string().expose_secret(),
+    )?;
+    Ok(path)
+}
+
+#[test]
+fn append_after_freeze_is_in_next_point_only_and_repairs_are_fenced() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let d = temp.path();
+    let repo = d.join("repo");
+    let key = identity(d)?;
+    let mut a = Archive::init(&d.join("source"), "lab")?;
+    a.put_object(&b"one"[..])?;
+    let reader = a.reader()?;
+    let row=br#"{"account":"lab","producer":"mac","generation":"test","record":"row","uid":"late","stream":"message","observed":1,"version":1,"payload":{}}"#;
+    let before = reader.protect_inner(&repo, &key, || {
+        a.append(&[row.to_vec()])?;
+        a.put_object(&b"two"[..])?;
+        assert!(a.copy_fence.try_write().is_err());
+        Ok(())
+    })?;
+    assert_eq!((before.cut, before.object_revision), (0, 1));
+    assert!(a.copy_fence.try_write().is_ok());
+    let after = a.protect(&repo, &key)?;
+    assert_eq!((after.cut, after.object_revision), (1, 2));
+    let delta = diff(&repo, &before.point, &after.point, &key)?;
+    assert_eq!((delta.facts_added, delta.objects_added), (1, 1));
+    let (old, _) = restore(&repo, &before.point, &key, &d.join("old"))?;
+    assert!(old.raw("late")?.is_none());
+    assert_eq!(old.audit()?.objects.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn segment_boundary_reuses_full_group_and_freezes_different_tails() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = Store::open(&temp.path().join("repo"), &identity(temp.path())?, true)?;
+    let archive = Uuid::new_v4().to_string();
+    let record = Member {
+        revision: 1,
+        hash: "a".repeat(64),
+        bytes: 0,
+        codec: "raw".into(),
+        stored: Ref {
+            id: "b".repeat(64),
+            hash: "a".repeat(64),
+            bytes: 0,
+            cipher: Object {
+                hash: "c".repeat(64),
+                bytes: 222,
+            },
+        },
+    };
+    let mut record = record;
+    let mut first = None;
+    let mut previous_tail = None;
+    for count in [SEGMENT, SEGMENT + 1, SEGMENT + 2] {
+        let mut segments = Segments::new(&store, &archive)?;
+        record.revision = 2;
+        assert!(segments.push(&record).is_err());
+        for n in 1..=count {
+            record.revision = n;
+            segments.push(&record)?;
+            assert!(segments.buffer.len() < (SEGMENT * LINE) as usize);
+        }
+        let index = segments.finish()?;
+        let mut bytes = vec![];
+        store.read(&index, 2 * LINE, &mut bytes)?;
+        let mut rows = bytes.as_slice();
+        let full: Ref = read_line(&mut rows)?;
+        if let Some(prior) = &first {
+            assert_eq!(prior, &full);
+        }
+        let mut data = vec![];
+        store.read(&full, SEGMENT * LINE, &mut data)?;
+        let mut lines = data.as_slice();
+        for n in 1..=SEGMENT {
+            assert_eq!(read_line::<Member>(&mut lines)?.revision, n);
+        }
+        assert!(lines.is_empty());
+        first = Some(full);
+        if count > SEGMENT {
+            let tail: Ref = read_line(&mut rows)?;
+            assert_ne!(previous_tail.as_ref(), Some(&tail));
+            previous_tail = Some(tail);
+        }
+        assert!(rows.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupted_index_publication_does_not_replace_prior_root() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let d = temp.path();
+    let repo = d.join("repo");
+    let id = identity(d)?;
+    let mut a = Archive::init(&d.join("source"), "lab")?;
+    let old = a.protect(&repo, &id)?;
+    let h = a.put_object(&b"first"[..])?.hash;
+    let reader = a.reader()?;
+    let file = object_path(&a.root, &h)?;
+    assert!(reader
+        .protect_inner(&repo, &id, || {
+            fs::write(&file, b"wrong")?;
+            Ok(())
+        })
+        .is_err());
+    assert_eq!(fs::read_dir(repo.join("roots"))?.count(), 1);
+    assert_eq!(verify(&repo, &old.point, &id)?.verified_objects, 0);
+    fs::write(&file, b"first")?;
+    assert_eq!(a.protect(&repo, &id)?.new_objects, 1);
+    Ok(())
+}
+
+#[test]
+fn pending_repair_cannot_switch_pinned_bytes_or_leave_a_permanent_lock() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let d = temp.path();
+    let repo = d.join("repo");
+    let key = identity(d)?;
+    let mut a = Archive::init(&d.join("a"), "lab")?;
+    let hash = a.put_object(&b"original"[..])?.hash;
+    let file = object_path(&a.root, &hash)?;
+    let reader = a.reader()?;
+    let result = reader.protect_inner(&repo, &key, || {
+        fs::write(&file, b"damaged!")?;
+        assert!(a.audit().is_err());
+        let request = a.repair_request(&hash)?;
+        let err = a.repair(&request, &b"original"[..]).unwrap_err();
+        assert!(err.to_string().contains("pinned"));
+        assert_eq!(fs::read(&file)?, b"damaged!");
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(fs::read_dir(repo.join("roots"))?.count(), 0);
+    a.repair(&a.repair_request(&hash)?, &b"original"[..])?;
+    assert_eq!(a.protect(&repo, &key)?.verified_objects, 1);
+    Ok(())
+}

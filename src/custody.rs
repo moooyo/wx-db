@@ -84,6 +84,11 @@ impl Archive {
             self.repair_request(&request.object.hash)? == *request,
             "stale or mismatched repair request"
         );
+        self.resume_installs()?;
+        let fence = self.copy_fence.clone();
+        let _guard = fence
+            .try_write()
+            .map_err(|_| anyhow::anyhow!("store pinned by snapshot"))?;
         self.install_stream(source, Some(request))
     }
 
@@ -96,12 +101,13 @@ impl Archive {
         mut reader: impl Read,
         repair: Option<&RepairRequest>,
     ) -> Result<Object> {
-        self.resume_installs()?;
         if let Some(r) = repair {
             ensure!(
                 self.repair_request(&r.object.hash)? == *r,
                 "repair superseded during recovery"
             );
+        } else {
+            self.resume_installs()?;
         }
         let dir = self.root.join("pending");
         directory(&dir)?;
@@ -286,6 +292,16 @@ impl Archive {
                 .optional()?;
             let Some((token, source, obj, ticket)) = row else {
                 break;
+            };
+            let fence = self.copy_fence.clone();
+            let _guard = if ticket.is_some() {
+                let Ok(lock) = fence.try_write() else {
+                    after = token;
+                    continue;
+                };
+                Some(lock)
+            } else {
+                None
             };
             let temp = if source == "transfer" {
                 let incoming = self.root.join("incoming");

@@ -110,6 +110,9 @@ pub struct Archive {
     pub(crate) db: Connection,
     identity: Identity,
     _owner: File,
+    // The owner never reclaims an original automatically. A protection pass
+    // pins this single store against the only operation replacing live bytes.
+    pub(crate) copy_fence: std::sync::Arc<std::sync::RwLock<()>>,
 }
 
 /// A separate, read-only SQLite connection for snapshots and media reads inside
@@ -136,6 +139,7 @@ impl Archive {
             identity: self.identity.clone(),
             db,
             _owner: self._owner.try_clone()?,
+            copy_fence: self.copy_fence.clone(),
         }))
     }
 }
@@ -249,6 +253,7 @@ impl Archive {
             db,
             identity,
             _owner: owner,
+            copy_fence: Default::default(),
         })
     }
     pub fn open(root: &Path) -> Result<Self> {
@@ -276,6 +281,7 @@ impl Archive {
             db,
             identity,
             _owner: owner,
+            copy_fence: Default::default(),
         };
         archive.resume_installs()?;
         Ok(archive)

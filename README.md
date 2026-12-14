@@ -36,6 +36,7 @@ Open `http://127.0.0.1:8787/` on the same trusted, single-user computer. Stop wi
 - `search` supports `--room`, `--sender`, `--kind`, `--has-image`, `--same-image`, `--after`, `--before`, `--exclude`, `--limit`, `--cursor` and `--relevance`. Chronological continuations expire when the query or index changes. Use `context HANDLE` to navigate. `names TEXT --suggest` explicitly requests a contact spelling alternative on a miss. `suggest TEXT --pairs FILE` reads a JSON array of approved Han phrase pairs.
 - `import-csv FILE` preserves an original UTF-8 statement; `ledger` parses it and outputs a JSON report. Totals are separated by currency. Review unresolved candidates, control differences and parse issues before using `ledger-export csv` or `ledger-export beancount`. This is not certified accounting software.
 - `put FILE` stores original bytes, `object HASH` streams them to stdout. `export` emits unredacted JSONL, **not** a backup. `backup` makes a **plaintext** bundle. Check `complete` and keep its `manifest_id`; the fact cut alone does not identify which originals are present. Use [the age wrapper and recovery instructions](docs/current-format.md#recovery) for an encrypted copy.
+- [Encrypted incremental repository](docs/current-format.md#encrypted-incremental-repository): `protect` publishes a strict, logically full point and reuses verified immutable objects. Keep its `point` identifier separately. `verify-point`, `diff-points`, `restore-point` and `drill-point` work without the source archive. An optional owner-local socket enables `protect --live` without an HTTP write route.
 
 ## Verification
 
@@ -47,6 +48,8 @@ cargo build --release --locked
 python3 -I -B tools/verify_release.py target/release/wx-db
 python3 -I -B tools/verify_views.py target/release/wx-db
 python3 -I -B tools/verify_delivery.py target/release/wx-db
+# Also requires age, age-keygen and zstd in PATH:
+python3 -I -B tools/verify_protection.py target/release/wx-db
 python3 -I -B tools/journal_bench.py target/release/wx-db --drain
 python3 -I -B tools/soak.py target/release/wx-db --seconds 12 --interval 1 --restart-every 3 --check-views
 cargo run --release --locked --example upload_bench

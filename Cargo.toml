@@ -7,12 +7,14 @@ license = "MIT"
 description = "Local-first personal archive and searchable catalog"
 
 [dependencies]
+age = { version = "=0.12.0", default-features = false }
 anyhow = "1"
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
 ego-tree = "=0.10.0"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hex = "0.4"
+hmac = "=0.12.1"
 image = { version = "=0.25.8", default-features = false, features = ["png", "jpeg", "webp"] }
 pinyin = { version = "=0.10.0", default-features = false, features = ["with_tone"] }
 quick-xml = "=0.37.5"
@@ -28,3 +30,4 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal
 tokio-util = { version = "0.7", features = ["io"] }
 url = "=2.5.9"
 uuid = { version = "1", features = ["v4"] }
+zstd = { version = "=0.13.6", default-features = false }

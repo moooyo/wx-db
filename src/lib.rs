@@ -12,6 +12,7 @@ pub mod ledger;
 pub mod lexical;
 pub mod media;
 pub mod model;
+pub mod protection;
 mod provenance;
 pub mod publication;
 pub mod push;

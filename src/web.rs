@@ -916,6 +916,7 @@ pub fn serve(
     path: Option<std::path::PathBuf>,
     room: Option<String>,
     delivery: Option<std::path::PathBuf>,
+    protection: Option<super::protected::Settings>,
 ) -> Result<()> {
     if let Some(r) = &room {
         ensure!(
@@ -964,6 +965,9 @@ pub fn serve(
         let relay = delivery
             .map(|path| delivery_listener(path, a.identity().clone(), tx.clone()))
             .transpose()?;
+        let protection = protection
+            .map(|config| super::protected::listen(&a, config))
+            .transpose()?;
         let worker = std::thread::spawn(move || follow(a, inbox, state, rx));
         eprintln!("Read-only local view: http://127.0.0.1:{port}/");
         startup_logs.0.log("Search");
@@ -972,6 +976,10 @@ pub fn serve(
             .with_graceful_shutdown(control(tx.clone(), events))
             .await;
         if let Some(job) = relay {
+            job.abort();
+            let _ = job.await;
+        }
+        if let Some(job) = protection {
             job.abort();
             let _ = job.await;
         }

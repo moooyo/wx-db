@@ -13,6 +13,7 @@ use wx_db::{
     Archive, Catalog, Fact,
 };
 mod media_http;
+mod protected;
 mod received;
 mod relay;
 mod web;
@@ -147,6 +148,50 @@ enum Cmd {
     Object {
         hash: String,
     },
+    /// Create a strict encrypted point in an owner-selected incremental repository.
+    Protect {
+        #[arg(required_unless_present = "live", conflicts_with = "live")]
+        repository: Option<PathBuf>,
+        #[arg(long, required_unless_present = "live", conflicts_with = "live")]
+        identity: Option<PathBuf>,
+        /// Ask a configured local owner to run its preselected backup, no paths sent.
+        #[arg(long)]
+        live: bool,
+    },
+    /// Verify one externally pinned point without a live archive or previous point.
+    VerifyPoint {
+        repository: PathBuf,
+        point: String,
+        #[arg(long)]
+        identity: PathBuf,
+    },
+    /// Restore to temporary storage and check projections and captured documents.
+    DrillPoint {
+        repository: PathBuf,
+        point: String,
+        #[arg(long)]
+        identity: PathBuf,
+        /// Operator-supplied recovery domain label, not verified independence.
+        #[arg(long)]
+        domain: String,
+        #[arg(long)]
+        valid_seconds: u32,
+    },
+    /// Fully verify two points and compare exact fact and logical object membership.
+    DiffPoints {
+        repository: PathBuf,
+        before: String,
+        after: String,
+        #[arg(long)]
+        identity: PathBuf,
+    },
+    /// Verify and restore a full encrypted point to an empty --root, rebuilding views.
+    RestorePoint {
+        repository: PathBuf,
+        point: String,
+        #[arg(long)]
+        identity: PathBuf,
+    },
     /// Backup to an empty local directory. The resulting bundle is NOT encrypted.
     Backup {
         destination: PathBuf,
@@ -214,6 +259,11 @@ enum Cmd {
         /// Allow owner-local producer delivery through a private Unix socket.
         #[arg(long, conflicts_with = "room")]
         delivery: bool,
+        /// Opt in to the private owner-only backup trigger (never HTTP).
+        #[arg(long, requires = "protection_identity", conflicts_with = "room")]
+        protection_repo: Option<PathBuf>,
+        #[arg(long, requires = "protection_repo", conflicts_with = "room")]
+        protection_identity: Option<PathBuf>,
         /// Restrict all browser reads to one room. Not authentication.
         #[arg(long)]
         room: Option<String>,
@@ -474,6 +524,63 @@ fn main() -> Result<()> {
         Cmd::ParsePush { input } => return received::inspect(&input),
         Cmd::ReceiveStream { live } => return relay::receive(&root, live),
         Cmd::Init { account } => return output(Archive::init(&root, &account)?.identity()),
+        Cmd::Protect {
+            repository,
+            identity,
+            live,
+        } => {
+            if live {
+                return output(protected::trigger(&root)?);
+            }
+            return output(Archive::open(&root)?.protect(
+                &repository.context("missing repository")?,
+                &identity.context("missing identity")?,
+            )?);
+        }
+        Cmd::DrillPoint {
+            repository,
+            point,
+            identity,
+            domain,
+            valid_seconds,
+        } => {
+            return output(wx_db::protection::drill(
+                &repository,
+                &point,
+                &identity,
+                &domain,
+                valid_seconds,
+            )?)
+        }
+        Cmd::DiffPoints {
+            repository,
+            before,
+            after,
+            identity,
+        } => {
+            return output(wx_db::protection::diff(
+                &repository,
+                &before,
+                &after,
+                &identity,
+            )?)
+        }
+        Cmd::VerifyPoint {
+            repository,
+            point,
+            identity,
+        } => return output(wx_db::protection::verify(&repository, &point, &identity)?),
+        Cmd::RestorePoint {
+            repository,
+            point,
+            identity,
+        } => {
+            let (a, report) = wx_db::protection::restore(&repository, &point, &identity, &root)?;
+            let catalog = Catalog::open(&a)?;
+            let search = Search::open(&a, &catalog)?;
+            output(json!({"restored":a.identity(),"verified":report,"search_cut":search.seq()}))?;
+            return Ok(());
+        }
         Cmd::Restore { bundle } => return restore(&bundle, &root),
         Cmd::VerifyBundle { bundle } => {
             let point = Archive::verify_bundle(&bundle)?;
@@ -669,14 +776,24 @@ fn main() -> Result<()> {
             inbox,
             room,
             delivery,
+            protection_repo,
+            protection_identity,
         } => web::serve(
             a,
             port,
             inbox,
             room,
             delivery.then(|| wx_db::transfer::socket(&root)),
+            protection_repo
+                .zip(protection_identity)
+                .map(|paths| (root.clone(), paths)),
         ),
-        Cmd::ParsePush { .. }
+        Cmd::Protect { .. }
+        | Cmd::DrillPoint { .. }
+        | Cmd::DiffPoints { .. }
+        | Cmd::VerifyPoint { .. }
+        | Cmd::RestorePoint { .. }
+        | Cmd::ParsePush { .. }
         | Cmd::ReceiveStream { .. }
         | Cmd::Producer { .. }
         | Cmd::Init { .. }

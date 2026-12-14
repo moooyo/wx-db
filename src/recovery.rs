@@ -92,7 +92,7 @@ impl BackupPoint {
         Ok(())
     }
 }
-fn now_unix_ms() -> Result<i64> {
+pub(crate) fn now_unix_ms() -> Result<i64> {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("system clock precedes Unix epoch")?
@@ -101,7 +101,7 @@ fn now_unix_ms() -> Result<i64> {
     ensure!(ms > 0, "invalid manifest creation timestamp");
     Ok(ms)
 }
-fn validate_uuid(value: &str, label: &str) -> Result<()> {
+pub(crate) fn validate_uuid(value: &str, label: &str) -> Result<()> {
     let parsed = Uuid::parse_str(value).with_context(|| format!("invalid {label}"))?;
     ensure!(parsed.to_string() == value, "non-canonical {label}");
     Ok(())
@@ -132,7 +132,7 @@ fn validate_manifest(manifest: &Manifest) -> Result<()> {
     );
     Ok(())
 }
-fn verify_facts(db: &Connection, account: &str) -> Result<crate::vault::Closure> {
+fn verify_facts(db: &Connection, account: &str, strict: bool) -> Result<crate::vault::Closure> {
     let mut closure = crate::vault::Closure::default();
     let mut s = db.prepare(
         "SELECT uid,producer,generation,stream,record,version,observed,raw,seq FROM facts ORDER BY seq",
@@ -143,6 +143,15 @@ fn verify_facts(db: &Connection, account: &str) -> Result<crate::vault::Closure>
         let f = Fact::parse(raw)?;
         crate::provenance::verify(db, &f, raw)?;
         closure.observe(db, r.get(8)?, &f)?;
+        // Strict repositories abort on the first incomplete observation rather
+        // than accumulating the entire set of gaps in memory.
+        if strict {
+            ensure!(
+                closure.missing.is_empty() && closure.gaps.is_empty(),
+                "incomplete resource inventory at observation {}",
+                f.uid
+            );
+        }
         ensure!(
             f.account == account
                 && f.uid == r.get_ref(0)?.as_str()?
@@ -296,7 +305,7 @@ fn publish(
     }
     Ok(obj)
 }
-fn inventory(db: &Connection, id: &Identity) -> Result<Inventory> {
+fn check_snapshot(db: &Connection) -> Result<()> {
     let ok: String = db.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))?;
     ensure!(ok == "ok", "archive integrity check failed: {ok}");
     ensure!(
@@ -305,6 +314,26 @@ fn inventory(db: &Connection, id: &Identity) -> Result<Inventory> {
         "unresolved publication intent; inspect custody"
     );
     ensure!(!db.prepare("SELECT 1 FROM blob_publications p LEFT JOIN local_copies c USING(blob_id) WHERE c.blob_id IS NULL LIMIT 1")?.exists([])?,"missing local copy metadata");
+    Ok(())
+}
+
+pub(crate) fn strict_positions(db: &Connection, id: &Identity) -> Result<u64> {
+    check_snapshot(db)?;
+    ensure!(
+        !db.prepare("SELECT 1 FROM quarantined_objects LIMIT 1")?
+            .exists([])?,
+        "snapshot contains quarantined originals"
+    );
+    ensure!(
+        !db.prepare("SELECT 1 FROM incoming_claims LIMIT 1")?
+            .exists([])?,
+        "unexpected partial in snapshot"
+    );
+    Ok(verify_facts(db, &id.account, true)?.positions)
+}
+
+fn inventory(db: &Connection, id: &Identity) -> Result<Inventory> {
+    check_snapshot(db)?;
     let cut = head(db)?;
     let obj_rev = object_revision(db)?;
     let cov_rev = coverage_revision(db)?;
@@ -335,7 +364,7 @@ fn inventory(db: &Connection, id: &Identity) -> Result<Inventory> {
         objects.len() as i64 == obj_rev,
         "object revision count mismatch"
     );
-    let closure = verify_facts(db, &id.account)?;
+    let closure = verify_facts(db, &id.account, false)?;
     Ok(Inventory {
         archive: id.uid.clone(),
         account: id.account.clone(),
@@ -372,7 +401,7 @@ fn copy_objects(
     }
     Ok(())
 }
-fn independent(src: &Path, dest: &Path) -> Result<()> {
+pub(crate) fn independent(src: &Path, dest: &Path) -> Result<()> {
     let parent = dest.parent().context("missing destination parent")?;
     let base = if parent.as_os_str().is_empty() {
         Path::new(".")

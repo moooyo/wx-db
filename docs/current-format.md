@@ -202,3 +202,47 @@ python3 -I tools/encrypted_backup.py --binary target/release/wx-db --work-dir SC
 ```
 
 Only run the scratch workflow under an owner account on trusted storage. An abrupt interruption can leave a scratch directory; inspect and remove only that run's temporary files. Schedule independent copies, verify them on a different host, and keep a record of the most recent successfully restored cut.
+
+## Encrypted incremental repository
+
+`wx-protected-1` is a separate, strict repository profile, not a tar archive or an in-place upgrade. It uses Archive 5, Journal 5, Catalog 2 and the existing delivery protocol unchanged. A recovery point names a full SQLite snapshot and the entire object membership at that cut, not a delta against another root. No cache, previous point, original application, network, or running source is needed for verification. The ordinary `backup` command still creates a plaintext, potentially incomplete bundle; the tar.age wrapper above is a separate single-copy option.
+
+### Operator workflow
+
+Use a private, trusted local filesystem with atomic no-clobber creation and directory sync. Separate the primary archive, repository and identity file. Put `TMPDIR` on private encrypted scratch storage outside the repository and archive before starting the CLI or server. Allow space for a plaintext SQLite snapshot, a segment index, an encoded document and, for a restore or drill, a full new archive and rebuilt views. The `diff-points` command needs two database snapshots. Interrupted jobs can leave temporary data; investigate it, never sweep the repository by filename.
+
+Use a **dedicated native X25519 age identity** (one unencrypted identity line with optional comments, e.g. the output of `age-keygen`). Keep an independent offline recovery copy and restrict access. The writer needs the private identity to verify reuse; this is not a public-recipient-only workflow. The Rust binary implements age and Zstd directly. Never pass the actual secret on a command line or store it in the repository. Losing it loses the ability to recover every point using it. Keep the externally trusted `point` from each successful report in a separate, protected record. It is the lowercase SHA-256 of the encrypted root, **not** its internal UUID, the fact sequence or a date. The repository does not authenticate who chose a point and does not prevent rollback to an older valid point.
+
+```sh
+wx-db --root ARCHIVE protect REPOSITORY --identity IDENTITY_FILE
+wx-db verify-point REPOSITORY POINT --identity IDENTITY_FILE
+wx-db diff-points REPOSITORY BEFORE AFTER --identity IDENTITY_FILE
+wx-db --root EMPTY restore-point REPOSITORY POINT --identity IDENTITY_FILE
+wx-db drill-point REPOSITORY POINT --identity IDENTITY_FILE --domain TEST_HOST --valid-seconds 86400
+python3 -I -B tools/read_repository.py REPOSITORY POINT --identity IDENTITY_FILE --work-dir SCRATCH > PRIVATE.jsonl
+```
+
+For online intake, configure both paths at owner startup. In a second terminal use the same root and `protect --live` **without** either path:
+
+```sh
+wx-db --root ARCHIVE serve --protection-repo REPOSITORY --protection-identity IDENTITY_FILE
+wx-db --root ARCHIVE protect --live
+```
+
+The optional `protect.sock` has mode 0600 inside the private archive. It accepts a fixed request, not paths, and is disabled for room-restricted serving. A dedicated worker holds a clone of the owner lock and takes a SQLite WAL read snapshot solely for the database copy. New facts and first publications can continue. Explicit replacement of existing originals is fenced for the protection pass. This is a coarse single-store guard, not a durable multi-volume lease. A busy or incomplete installation can require a retry. Disconnecting a triggering client does not cancel a running job. A long database snapshot can grow the WAL. No periodic scheduler, remote upload or automatic deletion is configured.
+
+### What is guaranteed
+
+Only a strict point with closed historical declarations, no quarantine or unresolved installs, a checked database, and verified stored originals is published. Valid transport prefixes are not recovery members. Missing or corrupt encrypted files fail verification; a damaged member is never silently overwritten. An interrupted attempt may leave unreferenced encrypted members but cannot replace an earlier root. Objects can be shared by multiple points; losing one file can affect several points. Keep multiple independently managed copies. An unchanged original need not be read from the primary when a fully verified repository copy already exists. Use `custody` for source-byte integrity.
+
+`new_objects` and `new_logical_bytes` count newly stored **originals** only. Changed SQLite snapshots are copied in full. Existing encrypted members are read and verified again; incremental writes do not imply constant-time execution or incremental reads. `diff-points` fully verifies both points before comparing raw evidence by observation UID and bytes, and published originals by content key and length. Reported UID conflicts are separate from additions/removals. Equality does not establish that all source data was observed.
+
+`restore-point` verifies each object before activating a new root, preserves the archive UID, assigns a fresh incarnation and resets local copy generations and health versions. The CLI rebuilds Catalog and Tantivy after activation. `drill-point` performs a separate temporary restore, checks projection cuts and document counts, and opens the archived owner HTML representations. Review unresolved, skipped and resource-gap counts. The domain label and expiry (1–31,536,000 seconds) are provided by the operator; the report is not a signed independent-copy attestation, a guarantee of future availability or authorization to reclaim anything.
+
+### Independent format
+
+- `roots/POINT.age` decrypts to a JSON object (≤16 KiB) containing format, manifest UUID, creation time in Unix milliseconds, account, archive UID, source incarnation, fact cut, coverage and object revisions, resource position count, segment size, and database and index references. The `repository` marker binds a writer to its identity; it is not required for recovery.
+- Every reference contains an opaque 64-hex `id`, plaintext `hash` and `bytes`, and a `cipher` object with the encrypted hash and length. Resolve only `data/ID[0:2]/ID[2:4]/ID.age` (the filename uses the full ID). Member IDs are HMAC-SHA-256 locators scoped by kind and archive; independent recovery follows references and does not derive IDs. The encrypted files and roots use binary age v1. File counts, sizes, timing and reuse remain observable.
+- Database plaintext is SQLite. Index plaintext is JSONL, one reference per segment. Segment plaintext is JSONL with strictly consecutive `revision`, original `hash` and `bytes`, `codec` and a `stored` reference. Each record including LF is ≤1,024 bytes. Groups contain 8,192 entries except the final nonempty group. Zero originals means an empty index. Each full group is reusable by checked content, not ordinal. Each partial tail is frozen. Every publication is compared with the database in revision order.
+- `raw` preserves the original bytes. Eligible HTML and structured documents of at least 1 KiB may instead use `zstd` (one independent level-6 frame, no dictionary, chosen only when smaller). Check both stored bytes and decoded logical content. The primary store and media Range reads remain raw.
+- The [independent repository reader](../tools/read_repository.py) uses the [shared snapshot checks](../tools/read_bundle.py), Python with SQLite STRICT support and the `age` and `zstd` executables. It verifies all members before emitting the exact unredacted JSONL. JSONL does not contain original files and is not itself a recovery point. The reader does not need a Rust binary or prior catalog.
