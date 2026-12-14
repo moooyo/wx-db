@@ -139,9 +139,10 @@ fn end_to_end_encrypted_wechat421_doctor_collect_upgrade_and_schema_guard() -> R
             [],
         )?;
         let packed = encode_proto_packed_image_md5(img_md5);
+        let recent_ts = wx_db::db::now_ms() / 1000 - 300;
         c.execute(
             &format!(
-                "INSERT INTO \"{room_tbl}\" VALUES (3, 12, 5003, 3, 1700000110, '', ?1, 4, 0)"
+                "INSERT INTO \"{room_tbl}\" VALUES (3, 12, 5003, 3, {recent_ts}, '', ?1, 4, 0)"
             ),
             [packed],
         )?;

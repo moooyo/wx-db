@@ -1,0 +1,6 @@
+target/
+.git/
+tests/
+*.db
+*.db-wal
+*.db-shm

@@ -70,48 +70,14 @@ pub fn extract_incremental(
         shards_skipped: 0,
     };
 
-    // 1. Contacts & md5(talker) reverse map.
-    let mut md5_to_room: HashMap<String, String> = HashMap::new();
-    let contact_db = db_storage.join("contact/contact.db");
-    if contact_db.exists() {
-        let plain = decrypt_db_with_wal(&contact_db, raw_key, &mut key_cache, temp_dir.path())?;
-        let conn = open_plain_ro(&plain)?;
-        extract_contacts(&conn, &mut md5_to_room, &mut out.records)?;
-    }
-    let session_db = db_storage.join("session/session.db");
-    if session_db.exists() {
-        let plain = decrypt_db_with_wal(&session_db, raw_key, &mut key_cache, temp_dir.path())?;
-        let conn = open_plain_ro(&plain)?;
-        populate_session_talkers(&conn, &mut md5_to_room)?;
-    }
-
-    // 2. Hardlink index & message_resource lookup for physical media resolution.
-    let mut hardlink_map: HashMap<String, Vec<PathBuf>> = HashMap::new();
-    let hardlink_db = db_storage.join("hardlink/hardlink.db");
-    if hardlink_db.exists() {
-        let plain = decrypt_db_with_wal(&hardlink_db, raw_key, &mut key_cache, temp_dir.path())?;
-        let conn = open_plain_ro(&plain)?;
-        load_hardlinks(&conn, wechat_dir, &mut hardlink_map)?;
-    }
-
-    // 3. Embedded SILK voices from media_*.db.
-    let mut voice_by_svrid: HashMap<i64, Vec<u8>> = HashMap::new();
-    for media_db in find_matching_dbs(&db_storage.join("message"), "media_")? {
-        let plain = decrypt_db_with_wal(&media_db, raw_key, &mut key_cache, temp_dir.path())?;
-        let conn = open_plain_ro(&plain)?;
-        load_voices(&conn, &mut voice_by_svrid)?;
-    }
-
-    // 4. Re-check 30-day pending `none`/`thumb` media upgrades on disk.
-    check_pending_upgrades(state, &hardlink_map, v2_key, xor_tail, now_ms, &mut out);
-
-    // 5. Scan message_*.db and biz_message_*.db shards incrementally.
+    // Determine which message shards actually changed before decrypting helper DBs.
     let mut msg_shards = find_matching_dbs(&db_storage.join("message"), "message_")?;
     msg_shards.extend(find_matching_dbs(
         &db_storage.join("message"),
         "biz_message_",
     )?);
 
+    let mut changed_shards = Vec::new();
     for shard_path in msg_shards {
         let shard_name = shard_path
             .file_name()
@@ -123,6 +89,75 @@ pub fn extract_incremental(
             out.shards_skipped += 1;
             continue;
         }
+        changed_shards.push((shard_path, shard_name, stamp));
+    }
+
+    let contact_db = db_storage.join("contact/contact.db");
+    let contact_stamp = if contact_db.exists() {
+        Some(shard_stamp(&contact_db)?)
+    } else {
+        None
+    };
+    let contact_changed =
+        since_ts.is_some() || contact_stamp.as_ref() != state.shard_stamps.get("contact.db");
+
+    // Fast path: nothing changed and no pending media upgrades -> zero decryption I/O!
+    if changed_shards.is_empty() && !contact_changed && state.pending_upgrades.is_empty() {
+        return Ok(out);
+    }
+
+    // 1. Contacts & md5(talker) reverse map.
+    let mut md5_to_room: HashMap<String, String> = HashMap::new();
+    if contact_db.exists() && (contact_changed || !changed_shards.is_empty()) {
+        let plain = decrypt_db_with_wal(&contact_db, raw_key, &mut key_cache, temp_dir.path())?;
+        let conn = open_plain_ro(&plain)?;
+        let mut sink = Vec::new();
+        extract_contacts(
+            &conn,
+            &mut md5_to_room,
+            if contact_changed {
+                &mut out.records
+            } else {
+                &mut sink
+            },
+        )?;
+        if let Some(st) = contact_stamp {
+            state.shard_stamps.insert("contact.db".into(), st);
+        }
+    }
+    let session_db = db_storage.join("session/session.db");
+    if session_db.exists() && !changed_shards.is_empty() {
+        let plain = decrypt_db_with_wal(&session_db, raw_key, &mut key_cache, temp_dir.path())?;
+        let conn = open_plain_ro(&plain)?;
+        populate_session_talkers(&conn, &mut md5_to_room)?;
+    }
+
+    // 2. Physical media lookup: direct scan of msg/attach + msg/video + hardlink.db + msg/file.
+    let mut hardlink_map: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let mut files_by_name: HashMap<String, PathBuf> = HashMap::new();
+    index_msg_media_dirs(wechat_dir, &mut hardlink_map, &mut files_by_name);
+    let hardlink_db = db_storage.join("hardlink/hardlink.db");
+    if hardlink_db.exists() {
+        let plain = decrypt_db_with_wal(&hardlink_db, raw_key, &mut key_cache, temp_dir.path())?;
+        let conn = open_plain_ro(&plain)?;
+        load_hardlinks(&conn, wechat_dir, &mut hardlink_map)?;
+    }
+
+    // 3. Embedded SILK voices from media_*.db.
+    let mut voice_by_svrid: HashMap<i64, Vec<u8>> = HashMap::new();
+    if !changed_shards.is_empty() {
+        for media_db in find_matching_dbs(&db_storage.join("message"), "media_")? {
+            let plain = decrypt_db_with_wal(&media_db, raw_key, &mut key_cache, temp_dir.path())?;
+            let conn = open_plain_ro(&plain)?;
+            load_voices(&conn, &mut voice_by_svrid)?;
+        }
+    }
+
+    // 4. Re-check 30-day pending `none`/`thumb` media upgrades on disk.
+    check_pending_upgrades(state, &hardlink_map, v2_key, xor_tail, now_ms, &mut out);
+
+    // 5. Scan changed message_*.db and biz_message_*.db shards incrementally.
+    for (shard_path, shard_name, stamp) in changed_shards {
         out.shards_scanned += 1;
 
         let plain = decrypt_db_with_wal(&shard_path, raw_key, &mut key_cache, temp_dir.path())?;
@@ -152,6 +187,7 @@ pub fn extract_incremental(
                 now_ms,
                 &voice_by_svrid,
                 &hardlink_map,
+                &files_by_name,
                 v2_key,
                 xor_tail,
                 &mut state.pending_upgrades,
@@ -355,13 +391,75 @@ fn load_hardlinks(
                     if let Some(s) = d2 {
                         rel = rel.join(s);
                     }
-                    rel = rel.join(&fname);
-                    map.entry(md5.to_ascii_lowercase()).or_default().push(rel);
+                    let key = md5.to_ascii_lowercase();
+                    if tbl.starts_with("image_") {
+                        map.entry(key.clone())
+                            .or_default()
+                            .push(rel.join("Img").join(&fname));
+                    }
+                    map.entry(key).or_default().push(rel.join(&fname));
                 }
             }
         }
     }
     Ok(())
+}
+
+/// Fast direct filesystem index of `msg/attach/`, `msg/video/`, and `msg/file/`
+/// so every `.dat` image, `.mp4` video, and downloaded file is resolved by MD5 or filename.
+fn index_msg_media_dirs(
+    wechat_dir: &Path,
+    by_md5: &mut HashMap<String, Vec<PathBuf>>,
+    files_by_name: &mut HashMap<String, PathBuf>,
+) {
+    walk_media_dir(&wechat_dir.join("msg/attach"), by_md5, 0);
+    walk_media_dir(&wechat_dir.join("msg/video"), by_md5, 0);
+    walk_file_dir(&wechat_dir.join("msg/file"), files_by_name, 0);
+}
+
+fn walk_media_dir(dir: &Path, by_md5: &mut HashMap<String, Vec<PathBuf>>, depth: usize) {
+    if depth > 5 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            walk_media_dir(&p, by_md5, depth + 1);
+        } else if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+            let stem = fname
+                .strip_suffix("_t.dat")
+                .or_else(|| fname.strip_suffix("_h.dat"))
+                .or_else(|| fname.strip_suffix(".dat"))
+                .or_else(|| fname.strip_suffix("_thumb.jpg"))
+                .or_else(|| fname.strip_suffix(".mp4"))
+                .or_else(|| fname.strip_suffix(".jpg"));
+            if let Some(s) = stem {
+                if s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    by_md5.entry(s.to_ascii_lowercase()).or_default().push(p);
+                }
+            }
+        }
+    }
+}
+
+fn walk_file_dir(dir: &Path, files: &mut HashMap<String, PathBuf>, depth: usize) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            walk_file_dir(&p, files, depth + 1);
+        } else if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+            files.entry(fname.to_string()).or_insert(p);
+        }
+    }
 }
 
 fn load_voices(conn: &Connection, voices: &mut HashMap<i64, Vec<u8>>) -> Result<()> {
@@ -394,6 +492,7 @@ fn extract_msg_table(
     now_ms: i64,
     voices: &HashMap<i64, Vec<u8>>,
     hardlinks: &HashMap<String, Vec<PathBuf>>,
+    files_by_name: &HashMap<String, PathBuf>,
     v2_key: Option<[u8; 16]>,
     xor_tail: Option<u8>,
     pending_upgrades: &mut Vec<PendingUpgrade>,
@@ -506,13 +605,14 @@ fn extract_msg_table(
             }
         }
 
-        // Image / video media via packed_info_data MD5 -> hardlink.db.
+        // Image / video media via packed_info_data MD5 or XML md5="..." -> disk/hardlink lookup.
         if matches!(msg_type, 3 | 43) {
             clean_text.clear();
             let role = if msg_type == 3 { "image" } else { "video" };
             let media_md5 = packed_info
                 .as_deref()
-                .and_then(|b| extract_media_md5_from_packed(b, msg_type));
+                .and_then(|b| extract_media_md5_from_packed(b, msg_type))
+                .or_else(|| extract_xml_attr_md5(&body_raw));
             if let Some(md5) = media_md5 {
                 let (att, track_upgrade) = resolve_media_attachment(
                     &md5,
@@ -522,7 +622,7 @@ fn extract_msg_table(
                     xor_tail,
                     &mut out.staged_blobs,
                 );
-                if track_upgrade {
+                if track_upgrade && (now_secs - create_time) <= (UPGRADE_WINDOW_MS / 1000) {
                     pending_upgrades.push(PendingUpgrade {
                         msg_key: msg_key.clone(),
                         source_key: source_key.clone(),
@@ -530,6 +630,7 @@ fn extract_msg_table(
                         slot: "main".into(),
                         role: role.into(),
                         media_md5: md5,
+                        current_quality: att.quality.clone(),
                         expires_ms: now_ms + UPGRADE_WINDOW_MS,
                     });
                 }
@@ -537,9 +638,33 @@ fn extract_msg_table(
             }
         }
 
-        // Composite appmsg (type 49): quote (57), forwarded record (19), article push/share (5).
+        // Composite appmsg (type 49): quote (57), forwarded record (19), file (6), article push/share (5).
         if msg_type == 49 {
-            if sub_type == 57 {
+            if sub_type == 6 {
+                if let Some(fname) = extract_appmsg_title(&body_raw) {
+                    clean_text = fname.clone();
+                    if let Some(fp) = files_by_name.get(&fname) {
+                        if let Ok(bytes) = fs::read(fp) {
+                            let sha = objects::sha256_bytes(&bytes);
+                            let len = bytes.len() as u64;
+                            out.staged_blobs.entry(sha.clone()).or_insert(bytes);
+                            attachments.push(AttachmentInput {
+                                slot: "main".into(),
+                                role: "file".into(),
+                                quality: "original".into(),
+                                blob_sha256: Some(sha),
+                                thumb_sha256: None,
+                                bytes: Some(len),
+                                mime: None,
+                                filename: Some(fname),
+                                duration_ms: None,
+                                width: None,
+                                height: None,
+                            });
+                        }
+                    }
+                }
+            } else if sub_type == 57 {
                 if let Some((title, refer_srv)) = extract_quote_fields(&body_raw) {
                     clean_text = title;
                     if let Some(svrid) = refer_srv {
@@ -617,6 +742,33 @@ fn extract_msg_table(
     Ok(next_cur)
 }
 
+fn media_quality_rank(q: &str) -> u8 {
+    match q {
+        "original" => 2,
+        "thumb" => 1,
+        _ => 0,
+    }
+}
+
+fn best_available_quality(md5: &str, hardlinks: &HashMap<String, Vec<PathBuf>>) -> u8 {
+    let Some(paths) = hardlinks.get(&md5.to_ascii_lowercase()) else {
+        return 0;
+    };
+    let mut best = 0u8;
+    for p in paths {
+        if !p.is_file() {
+            continue;
+        }
+        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if fname.ends_with("_t.dat") || fname.ends_with("_thumb.jpg") {
+            best = best.max(1);
+        } else {
+            return 2;
+        }
+    }
+    best
+}
+
 fn check_pending_upgrades(
     state: &mut CollectorState,
     hardlinks: &HashMap<String, Vec<PathBuf>>,
@@ -626,8 +778,15 @@ fn check_pending_upgrades(
     out: &mut ExtractOutput,
 ) {
     let mut keep = Vec::new();
-    for up in state.pending_upgrades.drain(..) {
+    for mut up in state.pending_upgrades.drain(..) {
         if up.expires_ms < now_ms {
+            continue;
+        }
+        let cur_rank = media_quality_rank(&up.current_quality);
+        let avail_rank = best_available_quality(&up.media_md5, hardlinks);
+        if avail_rank <= cur_rank {
+            // Nothing newer on disk yet -> skip decoding completely.
+            keep.push(up);
             continue;
         }
         let (att, still_pending) = resolve_media_attachment(
@@ -638,7 +797,8 @@ fn check_pending_upgrades(
             xor_tail,
             &mut out.staged_blobs,
         );
-        if att.quality != "none" {
+        if media_quality_rank(&att.quality) > cur_rank {
+            up.current_quality = att.quality.clone();
             out.records.push(IngestRecord::Message(MessageInput {
                 msg_key: up.msg_key.clone(),
                 source_key: Some(up.source_key.clone()),
@@ -910,7 +1070,8 @@ fn parse_room_data_proto(buf: &[u8]) -> Vec<(String, String)> {
     out
 }
 
-/// Extract 32-char lowercase media MD5 from `packed_info_data` protobuf (`image`: 3->4, `video`: 4->8).
+/// Extract 32-char lowercase media MD5 from `packed_info_data` protobuf (`image`: 3->4, `video`: 4->8)
+/// or embedded `\x12\x22\x0a\x20` + 32-hex ASCII marker.
 fn extract_media_md5_from_packed(buf: &[u8], msg_type: i64) -> Option<String> {
     let (outer_tag, inner_tag) = if msg_type == 3 { (3, 4) } else { (4, 8) };
     for (f, w) in proto_fields(buf) {
@@ -919,15 +1080,71 @@ fn extract_media_md5_from_packed(buf: &[u8], msg_type: i64) -> Option<String> {
                 for (sf, sw) in proto_fields(sub) {
                     if sf == inner_tag {
                         if let ProtoVal::Bytes(b) = sw {
-                            let s = String::from_utf8_lossy(b);
-                            if s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()) {
-                                return Some(s.to_ascii_lowercase());
+                            if b.len() == 32 && b.iter().all(|c| c.is_ascii_hexdigit()) {
+                                return Some(String::from_utf8_lossy(b).to_ascii_lowercase());
                             }
                         }
                     }
                 }
             }
         }
+    }
+    const MARKER: &[u8; 4] = b"\x12\x22\x0a\x20";
+    if let Some(pos) = buf.windows(4).position(|w| w == MARKER) {
+        let start = pos + 4;
+        if buf.len() >= start + 32 {
+            let cand = &buf[start..start + 32];
+            if cand.iter().all(|c| c.is_ascii_hexdigit()) {
+                return Some(String::from_utf8_lossy(cand).to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
+/// Extract `md5="..."` (or `cdnmidimgurl`/`newmd5`) 32-hex attribute from WeChat image/video XML.
+fn extract_xml_attr_md5(xml: &str) -> Option<String> {
+    for attr in ["md5=\"", "newmd5=\"", "md5='"] {
+        if let Some(pos) = xml.find(attr) {
+            let start = pos + attr.len();
+            if xml.len() >= start + 32 {
+                let cand = &xml[start..start + 32];
+                if cand.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Some(cand.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extract `<appmsg><title>...</title>` for file attachments (`sub_type = 6`).
+fn extract_appmsg_title(xml: &str) -> Option<String> {
+    let mut reader = Reader::from_str(xml);
+    let mut stack = Vec::new();
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                stack.push(String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase());
+            }
+            Ok(Event::End(_)) => {
+                stack.pop();
+            }
+            Ok(Event::Text(e)) => {
+                if stack.ends_with(&["appmsg".into(), "title".into()]) {
+                    if let Ok(t) = e.unescape() {
+                        let s = t.trim();
+                        if !s.is_empty() {
+                            return Some(s.to_string());
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
     }
     None
 }
@@ -1057,8 +1274,10 @@ pub fn find_matching_dbs(dir: &Path, prefix: &str) -> Result<Vec<PathBuf>> {
         let entry = entry?;
         let name = entry.file_name();
         let s = name.to_string_lossy();
-        if s.starts_with(prefix) && s.ends_with(".db") {
-            out.push(entry.path());
+        if let Some(rest) = s.strip_prefix(prefix).and_then(|r| r.strip_suffix(".db")) {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                out.push(entry.path());
+            }
         }
     }
     out.sort();

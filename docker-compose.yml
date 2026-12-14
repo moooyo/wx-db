@@ -1,0 +1,11 @@
+services:
+  wx-db:
+    build: .
+    image: wx-db:latest
+    container_name: wx-db
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    volumes:
+      - /data/wx-db:/data/wx-db
+    command: ["web", "--bind", "0.0.0.0:8787"]

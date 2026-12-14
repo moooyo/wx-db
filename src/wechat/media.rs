@@ -35,8 +35,26 @@ pub fn derive_v2_aes_key(uin: &str, wxid: &str) -> [u8; 16] {
     key
 }
 
-/// Attempt to read `last_uin` from WeChat's `config.ini` and derive the V2 AES key.
+/// Attempt to load the V2 AES-128-ECB key from `WX_DB_WECHAT_V2_KEY` (16-byte ASCII or 32-char hex)
+/// or derive it automatically from WeChat's `config.ini` (`last_uin`).
 pub fn discover_v2_aes_key(wechat_account_dir: &Path, wxid: &str) -> Option<[u8; 16]> {
+    if let Ok(env_val) = std::env::var("WX_DB_WECHAT_V2_KEY") {
+        let s = env_val.trim();
+        if s.len() == 16 {
+            let mut key = [0u8; 16];
+            key.copy_from_slice(s.as_bytes());
+            return Some(key);
+        }
+        if s.len() == 32 {
+            if let Ok(bytes) = hex::decode(s) {
+                if bytes.len() == 16 {
+                    let mut key = [0u8; 16];
+                    key.copy_from_slice(&bytes);
+                    return Some(key);
+                }
+            }
+        }
+    }
     // Walk up to `Documents/app_data/radium/ilink/<hash>/kvcomm/config.ini`.
     let docs_dir = wechat_account_dir.parent()?.parent()?;
     let ilink = docs_dir.join("app_data/radium/ilink");

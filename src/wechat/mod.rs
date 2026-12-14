@@ -45,7 +45,13 @@ pub struct PendingUpgrade {
     pub slot: String,
     pub role: String,
     pub media_md5: String,
+    #[serde(default = "default_none_q")]
+    pub current_quality: String,
     pub expires_ms: i64,
+}
+
+fn default_none_q() -> String {
+    "none".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
