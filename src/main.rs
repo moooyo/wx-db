@@ -92,6 +92,10 @@ enum Cmd {
     Backup {
         destination: PathBuf,
     },
+    /// Check a bundle without rebuilding views. Missing references return non-success.
+    VerifyBundle {
+        bundle: PathBuf,
+    },
     /// Verify a local bundle in a temporary directory without changing an active archive.
     VerifyRestore {
         bundle: PathBuf,
@@ -193,6 +197,12 @@ enum ProducerCommand {
     Batch,
     /// Inspect delivery backlog and coverage without acknowledging anything.
     Status,
+    /// Check journal integrity, logical usage counters, retained payloads and staged bytes.
+    Audit,
+    /// List rejected observations; these are not receipts.
+    Rejections,
+    /// Retry one rejected observation after resolving its conflict; never acknowledge it here.
+    Requeue { uid: String },
     /// List deferred media obligations for the active destination, in ID order.
     Failures {
         #[arg(long,default_value_t=50,value_parser=clap::value_parser!(u16).range(1..=500))]
@@ -225,7 +235,10 @@ fn run_producer(root: &Path, account: &str, producer: &str, op: ProducerCommand)
     let mut journal = Journal::open(root, account, producer)?;
     let _guard = if matches!(
         op,
-        ProducerCommand::Reoffer { .. } | ProducerCommand::Batch | ProducerCommand::Confirm { .. }
+        ProducerCommand::Reoffer { .. }
+            | ProducerCommand::Requeue { .. }
+            | ProducerCommand::Batch
+            | ProducerCommand::Confirm { .. }
     ) {
         Some(journal.sender_lock()?)
     } else {
@@ -249,6 +262,16 @@ fn run_producer(root: &Path, account: &str, producer: &str, op: ProducerCommand)
             json!({"captured":delivery::capture(&mut journal,BufReader::new(File::open(input)?))?}),
         ),
         ProducerCommand::Status => output(journal.diagnostics()?),
+        ProducerCommand::Audit => {
+            let report = journal.audit()?;
+            output(&report)?;
+            ensure!(report.issues.is_empty(), "journal integrity issues");
+            Ok(())
+        }
+        ProducerCommand::Rejections => output(journal.rejected_items()?),
+        ProducerCommand::Requeue { uid } => {
+            output(json!({"requeued":journal.requeue_rejected(&[uid])?}))
+        }
         ProducerCommand::Failures { after, limit } => {
             output(journal.failed_uploads(after.as_deref(), limit)?)
         }
@@ -334,6 +357,11 @@ fn main() -> Result<()> {
         Cmd::ReceiveStream { live } => return relay::receive(&root, live),
         Cmd::Init { account } => return output(Archive::init(&root, &account)?.identity()),
         Cmd::Restore { bundle } => return restore(&bundle, &root),
+        Cmd::VerifyBundle { bundle } => {
+            let point = Archive::verify_bundle(&bundle)?;
+            output(&point)?;
+            return point.require_complete();
+        }
         Cmd::VerifyRestore { bundle } => {
             let temp = tempfile::tempdir()?;
             return restore(&bundle, &temp.path().join("restored"));
@@ -369,7 +397,7 @@ fn main() -> Result<()> {
             io::copy(&mut a.object(&hash)?, &mut io::stdout().lock())?;
             Ok(())
         }
-        Cmd::Backup { destination } => output(a.backup(&destination)?),
+        Cmd::Backup { destination } => output(a.backup_point(&destination)?),
         Cmd::Rebuild => {
             let (catalog, index, _) =
                 wx_db::publication::Candidate::build(a.reader()?)?.publish(&a)?;
@@ -386,7 +414,7 @@ fn main() -> Result<()> {
         Cmd::Media { handle } => output(Catalog::open(&a)?.media(&a.reader()?, &handle)?),
         Cmd::Sync => publish(&a, &Catalog::open(&a)?),
         Cmd::Status => output(
-            json!({"archive":a.identity(),"head":a.head()?,"catalog_after_catch_up":Catalog::open(&a)?.health()?}),
+            json!({"archive":a.identity(),"head":a.head()?,"object_revision":a.object_revision()?,"coverage_revision":a.coverage_revision()?,"catalog_after_catch_up":Catalog::open(&a)?.health()?}),
         ),
         Cmd::Search(f) => {
             let c = Catalog::open(&a)?;
@@ -471,6 +499,7 @@ fn main() -> Result<()> {
         | Cmd::Producer { .. }
         | Cmd::Init { .. }
         | Cmd::Restore { .. }
+        | Cmd::VerifyBundle { .. }
         | Cmd::VerifyRestore { .. } => unreachable!(),
     }
 }

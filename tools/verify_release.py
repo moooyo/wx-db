@@ -59,8 +59,10 @@ def verify(binary):
         check(before['total'] == 1, 'unexpected hit count')
         handle = before['hits'][0]['root']['handle']
         original = archive(binary, src, 'context', handle)
-        archive(binary, src, 'backup', bundle)
+        point = archive(binary, src, 'backup', bundle)
         src.rename(work / 'unavailable')
+        check(point['complete'] and point == archive(binary, src, 'verify-bundle', bundle),
+              'bundle verification did not reproduce the recovery point')
         plain = subprocess.run([sys.executable, '-I', BASE / 'tools/read_bundle.py', bundle],
                                check=True, timeout=60, stdout=subprocess.PIPE).stdout
         check(plain == demo.read_bytes(), 'portable reader did not preserve raw facts')

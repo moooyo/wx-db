@@ -1,6 +1,6 @@
 # wx-db V2 — Implementation and release plan
 
-**Status:** Final implementation baseline · 2026-12-14 · start at M0. No release gate has been signed off.
+**Status:** Implementation in progress · 2026-12-14. No release gate has been signed off. See [long-running work packages](#7-long-running-work-packages) and the [evidence report](v2-progress.md).
 
 **Scope:** Greenfield implementation. `ae167d4` is historical context for the counterexamples only.
 
@@ -159,6 +159,7 @@ Each gate belongs to one specification. These ranges assign work, not completed 
 
 | Register | Fixture / specification | First required | Completion |
 |---|---|---|---|
+| LR01–LR20 / L01–L10 | [Long-running operation](long-running-architecture.md) · [qualification scenarios](#8-operational-acceptance) | M0 fault harness; implement by owning milestone | Gate B for applicable integrity invariants; Gate C for all applicable operations |
 | R01–R24 | [System regressions](#4-regression-register) | M0 oracle; M1 executable checks | Gate C for the base subset, M5 for finance, repeat for enabled extensions |
 | T01–T06 | [Tantivy](tantivy-index-design.md) · [mixed clauses](tantivy-mixed-fixtures.json) | T01–T02 M0, T03 M1 | T04 by M3, T05 by M6, T06 by M7 |
 | P01–P05 | [Contact search](contact-search-design.md) · [names](contact-search-fixtures.json) | P01 M0, P02–P03 M2 | P04 M6, P05 M7 |
@@ -222,4 +223,48 @@ Publish hardware, storage, OS, build, dataset mix, warm-up, concurrency, sample 
 3. **Prove recovery.** Take a complete backup at a declared cut. Restore offline into another empty directory, rebuild the views and compare identities, relationships, actions, object reads and currency totals with the original at that cut.
 4. **Enable unattended operation.** Verify restart, catch-up, backup scheduling and alerts before relying on the service. If qualification fails, stop the affected work, preserve accepted facts and diagnose the failure. Do not reinitialize a populated archive.
 
-**Next action:** execute [0A–0D](#first-implementation-batch), then the M1 text archive drill. No deployed prototype, previous database or live source application is a prerequisite.
+## 7. Long-running work packages
+
+The [long-running contract](long-running-architecture.md) is normative. LR01–LR20 refine M0–M7, not a replacement for the existing regression and search gates. Prioritize the safety wave, then the protection and lifecycle wave, then operational qualification. Runtime scaffolding needed for an earlier wave may land early. Gate B requires the applicable source, delivery and recovery invariants. Gate C requires every applicable LR outcome and the [operational scenarios](#8-operational-acceptance) on the actual release candidate. Record any optional disabled surface separately; a blocked shared invariant is a no-go. No deployment, data deletion or new storage destination is authorized by this plan.
+
+| ID | Milestone | Deliverable and exit evidence |
+|---|---|---|
+| LR01 | M2–M3 | Bind producer, source namespace, schema and generation on both sides. A reused generation cannot conflate sources or advance a cursor. Export version lineage and separate current coverage from history. |
+| LR02 | M3 | Transactional distinct byte counters, independently auditable after duplicates, limits, rollback, compaction and restart. Measure ingestion with growing retained history and zero backlog. |
+| LR03 | M3 | Correlated, permanent fact rejection with independent progress, causal holds, inspectable retry and no acknowledgment on ambiguity or disconnection. |
+| LR04 | M3–M4 | Classify remote object damage separately from transport errors. Retain the good producer copy, continue other uploads, and test recovery without ordinary overwrite. |
+| LR05 | M4 | Identify snapshots by manifest, source instance, fact cut, object and coverage revisions and exact closure. Same cut with a late original must have distinct recovery outcomes. |
+| LR06 | M6–M7 | Independent component retry and readiness. Restore a temporarily unavailable index without new messages, manual rebuild or service restart. |
+| LR07 | M4, M7 | Owner-coordinated online snapshot and pins. Concurrent intake continues; an interrupted job cannot replace the last verified point. |
+| LR08 | M4 | Physically incremental encrypted object repository with logically full manifests. Repeated backup transfers only missing data. |
+| LR09 | M4, M7 | Bind independent-copy and drill attestations to exact items, failure domains, capabilities and expiry. Require LR05, LR07 and LR08 before authorizing protection decisions. |
+| LR10 | M3 | Compact eligible journal payloads only after LR09 and retention approval. Retain heads, lineage and holes. Reconcile a restored target by exact ranges and exceptions. |
+| LR11 | M3–M4 | Fence staging against recovery and cleanup. Prove last-reference checks, grace, quarantine and crash-safe restart before enabling reclamation. |
+| LR12 | M1, M6 | Track active, building, retired, failed, rollback and leased generations; coordinate with LR15. Bound repeated rebuild space without deleting live readers. |
+| LR13 | M4 | Periodic bounded integrity scrub, replica tracking and verified staged repair. Detect same-size corruption; never serve known damaged bytes as healthy. |
+| LR14 | M6 | Separate archive-owner readiness and administration from Web startup. Disable Web or break a replaceable view without stopping durable reception. |
+| LR15 | M6 | Short, cut-matched reads, bounded reader leases, cancellation, expiry and WAL checkpoint monitoring. No transaction spanning a client session. |
+| LR16 | M3, M6 | Fair bounded scheduling by CPU, disk and network. Reuse finite transport sessions; supervise durable jobs and deadlines. Keep Inbox a bounded import surface, not a permanent queue. |
+| LR17 | M3, M7 | Forecast physical headroom and reserved work. Test pressure transitions, admission refusal, no false receipts and safe resumption. |
+| LR18 | M6–M7 | Content-free per-component status, actionable stalled-work alerts, deduplication and recovery notification. Distinguish idle, rejected, waiting and falling behind. |
+| LR19 | M7 | Reviewed launchd/systemd configurations and runbook for start, stop, restart, upgrade, refusal and rollback. Preserve pending input across machine replacement. |
+| LR20 | M7 | Execute L01–L10 on named builds; record a release decision, remaining gaps and measured recovery objectives. Repeat affected tests after material changes. |
+
+## 8. Operational acceptance
+
+The unit of qualification is a build, host, filesystem, policy and enabled workload, not a branch name. Use synthetic data and isolated directories. Record target and actual duration, process lifetimes and restart counts, workload seed, input and recovered cuts, pending age/bytes, gaps, RSS and descriptor trends, CPU, disk/WAL/checkpoints, query tails, commit-to-visible latency and backup/recovery timings. Retain final exit status and discrepancy reports. A smoke run is not a soak pass. Check existing R/T/P/F/S gates separately.
+
+| Test | Workload | Pass criteria |
+|---|---|---|
+| L01 | 72 h with one continuous owner process | No owner restart, unexplained stalls, unbounded RSS/descriptor growth or lost accepted input. Track the owner PID, not only a test wrapper. |
+| L02 | Seven days of mixed reads, capture, media, backup and indexing | Independent progress, no starvation, explainable memory and latency tails. Include two-host delivery. |
+| L03 | Restart, transient unavailable components, interrupted commits and lost receipts | Catch up without fresh inputs; duplicate retries converge; unrelated tasks continue. |
+| L04 | One million initial messages plus incremental writes, distinct new payloads, repeated edits, skew and dense rooms | Compare with full replay, track throughput at increasing history, bound work or explicitly measure fallback. |
+| L05 | Extended offline period, reconnect, permanent conflict, incomplete restore | Preserve unconfirmed content, explain every gap, check capacity, fairness and drain time. |
+| L06 | Constrained test volume and simulated failed writes | No cursor or receipt past durable data, no destructive cleanup, progress resumes after headroom returns. Never fill a shared host volume. |
+| L07 | Missing and equal-length corrupt originals on either side | Identify the damaged location, prevent false verification, isolate unrelated work and repair from a verified independent replica. |
+| L08 | Concurrent writes, snapshot, generation switch and cancellation | An independently readable snapshot matches its frozen cuts and closure. Verify no mixed readers or false complete copies. |
+| L09 | Repeated rebuilds, shared references, active uploads, leases, pins and interrupted cleanup | Enforce grace and proof requirements, no loss of protected bytes and bounded retired storage. |
+| L10 | Empty replacement machine, no source, old projections or original host | Verify bytes, business equivalence, policies and named capabilities; reconcile the new incarnation and measure actual recovery loss and time. |
+
+Existing restart-and-restore loops contribute to L03, not L01. Isolated view probes are not L02 or L08. A manifest written beside the archive is not independent-copy evidence. See the [recovery objectives](long-running-architecture.md#5-online-backup-repair-and-upgrades) before first activation.

@@ -68,6 +68,8 @@ fn declared_ranges_and_exclusion_survive_transfer_and_rebuild() -> Result<()> {
     assert_eq!(r["cursor_advanced"], false);
     assert_eq!(r["mutated_count"], 1);
     arch(&["receive"], &producer(&["batch"])?)?;
+    let status = || -> Result<Value> { Ok(serde_json::from_slice(&producer(&["status"])?)?) };
+    assert_eq!(status()?["incomplete_coverage_ranges"], 1);
     let facts = producer(&["coverage", "--facts"])?;
     assert!(!String::from_utf8_lossy(&facts).contains("excluded label"));
     arch(&["import", "-"], &facts)?;
@@ -79,6 +81,17 @@ fn declared_ranges_and_exclusion_survive_transfer_and_rebuild() -> Result<()> {
     let r = scan(&snapshot)?;
     assert_eq!(r["cursor_advanced"], true);
     assert_eq!(r["unchanged_count"], 1);
+    assert_eq!(status()?["incomplete_coverage_ranges"], 0);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&producer(&["coverage"])?)?
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert!(ranges
+        .iter()
+        .all(|r| r["source_namespace"] == "mock" && r["source_schema_version"] == "v1"));
     assert_eq!(
         arch(&["import", "-"], &producer(&["coverage", "--facts"])?)?["inserted"],
         1

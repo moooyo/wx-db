@@ -25,10 +25,11 @@ fn idle_sleep(now_ms: i64, next_retry_at_ms: Option<i64>) -> Duration {
     Duration::from_millis(wait_ms.max(1))
 }
 
-fn ensure_drained(plan: &OutboundPlan) -> Result<()> {
+fn ensure_drained(j: &Journal, plan: &OutboundPlan) -> Result<()> {
+    let rejected = j.unresolved_rejection_count()?;
     ensure!(
-        plan.failed_objects == 0 && plan.waiting_objects == 0,
-        "{} staged object obligation(s) failed and remain unconfirmed ({} waiting for retry); inspect producer status",
+        rejected == 0 && plan.failed_objects == 0 && plan.waiting_objects == 0,
+        "{rejected} rejected fact(s) and {} failed staged object obligation(s) remain unconfirmed ({} waiting for retry); inspect producer status",
         plan.failed_objects,
         plan.waiting_objects
     );
@@ -83,7 +84,7 @@ impl Push {
                     let plan = j.outbound_plan_at(&expected.uid, &expected.incarnation, now)?;
                     if !plan.has_ready_work() {
                         if !self.follow {
-                            return ensure_drained(&plan);
+                            return ensure_drained(j, &plan);
                         }
                         idle_at = Some(version);
                         next_retry_at = plan.next_retry_at_ms;
@@ -101,6 +102,12 @@ impl Push {
                     Ok(report) => {
                         connected = true;
                         delay = 1;
+                        if report.rejected_facts > 0 {
+                            eprintln!(
+                                "Fact delivery quarantined {} permanently rejected observation(s); unrelated work continues",
+                                report.rejected_facts
+                            );
+                        }
                         if report.failed_objects > 0 {
                             eprintln!(
                                 "Media delivery deferred for {} obligation(s); remaining work continues",
@@ -112,14 +119,16 @@ impl Push {
                         }
                         if self.once {
                             ensure!(
-                                report.failed_objects == 0,
-                                "staged object obligation failed and remains unconfirmed"
+                                report.rejected_facts == 0 && report.failed_objects == 0,
+                                "delivery round left {} rejected fact(s) and {} failed staged object obligation(s) unconfirmed",
+                                report.rejected_facts,
+                                report.failed_objects
                             );
                             return Ok(());
                         }
                         if !self.follow && report.idle() {
                             let plan = j.outbound_plan(&expected.uid, &expected.incarnation)?;
-                            return ensure_drained(&plan);
+                            return ensure_drained(j, &plan);
                         }
                     }
                     Err(error) if self.follow => {

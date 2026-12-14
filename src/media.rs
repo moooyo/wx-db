@@ -46,6 +46,8 @@ pub struct RangeClaim {
 }
 #[derive(Debug, Serialize)]
 pub struct RangeStatus {
+    pub source_namespace: String,
+    pub source_schema_version: String,
     pub producer: String,
     pub generation: String,
     pub observed: i64,
@@ -164,7 +166,12 @@ impl Catalog {
                 .ok_or_else(|| anyhow::anyhow!("missing source range fact"))?;
             let f = crate::Fact::parse(&raw)?;
             if let Claim::Coverage(range) = serde_json::from_str(row.get_ref(1)?.as_str()?)? {
+                let (source_namespace,source_schema_version)=a.db.query_row(
+                    "SELECT namespace,source_schema FROM source_bindings WHERE producer=? AND generation=?",
+                    rusqlite::params![f.producer,f.generation],|r|Ok((r.get(0)?,r.get(1)?)))?;
                 report.declared_ranges.push(RangeStatus {
+                    source_namespace,
+                    source_schema_version,
                     producer: f.producer,
                     generation: f.generation,
                     observed: f.observed,

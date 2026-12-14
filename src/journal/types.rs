@@ -49,6 +49,8 @@ pub struct Item {
     pub payload_sha256: String,
     pub account: String,
     pub producer: String,
+    pub source_namespace: String,
+    pub source_schema_version: String,
     pub generation: String,
     pub relation: String,
     pub local_key: String,
@@ -288,6 +290,8 @@ pub struct CoverageRangeInput {
 /// Persisted coverage range declaration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoverageRange {
+    pub source_namespace: String,
+    pub source_schema_version: String,
     pub range_id: i64,
     pub batch_id: Option<i64>,
     pub generation: String,
@@ -514,6 +518,8 @@ pub struct JournalDiagnostics {
     pub active_incarnation: Option<String>,
     pub total_observations: usize,
     pub retained_observations: usize,
+    /// Distinct retained payloads, not the size of the database or its WAL.
+    pub retained_payload_bytes: u64,
     pub pending_items: usize,
     pub pending_payload_bytes: u64,
     pub oldest_pending_observed_at_ms: Option<i64>,

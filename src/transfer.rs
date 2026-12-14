@@ -11,8 +11,10 @@ use crate::{
     Archive, Fact,
 };
 use anyhow::{ensure, Context, Result};
+use rusqlite::OptionalExtension;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
+    fmt,
     fs::{self, File, OpenOptions},
     future::Future,
     io::{Read, Seek, SeekFrom, Write},
@@ -24,7 +26,23 @@ const CHUNK: u64 = 4 * 1024 * 1024;
 const MAX_BATCH: usize = 16 * 1024 * 1024;
 const MAX_HEADER: u64 = 1024 * 1024;
 const MAX_OBJECT: u64 = 2 * 1024 * 1024 * 1024;
-const PROTOCOL: &str = "wx-delivery-1";
+const MAX_MESSAGE_BYTES: usize = 256;
+pub const PROTOCOL: &str = "wx-delivery-2";
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FactConflictCode {
+    UidConflict,
+    VersionConflict,
+}
+impl FactConflictCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UidConflict => "uid_conflict",
+            Self::VersionConflict => "version_conflict",
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
 pub struct Offer {
@@ -58,16 +76,56 @@ pub struct Request {
     header: Header,
     body: Vec<u8>,
 }
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "result", rename_all = "snake_case")]
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
-    Facts { receipt: Receipt },
-    Progress { next: u64 },
-    Verified { offer: Offer },
+    Facts {
+        receipt: Receipt,
+    },
+    FactConflict {
+        uid: String,
+        code: FactConflictCode,
+        message: String,
+    },
+    Progress {
+        next: u64,
+    },
+    Verified {
+        offer: Offer,
+    },
+    RemoteObjectCorrupt {
+        offer: Offer,
+        message: String,
+    },
+    TransientError {
+        message: String,
+    },
 }
 impl Reply {
     pub fn published_object(&self) -> bool {
         matches!(self, Self::Verified { .. })
+    }
+}
+
+fn sanitize_message(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return fallback.to_string();
+    }
+    let mut end = trimmed.len().min(MAX_MESSAGE_BYTES);
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].to_string()
+}
+
+fn transient_reply(err: impl fmt::Display) -> Reply {
+    Reply::TransientError {
+        message: sanitize_message(&err.to_string(), "transient receiver IO error"),
     }
 }
 
@@ -134,17 +192,110 @@ where
     }
 }
 
+fn is_transient_storage_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.is::<rusqlite::Error>() || cause.is::<std::io::Error>())
+}
+
 pub fn apply(a: &mut Archive, request: Request) -> Result<Reply> {
     ensure!(
         a.identity() == &request.header.target,
         "destination changed"
     );
     match request.header.operation {
-        Operation::Facts { .. } => Ok(Reply::Facts {
-            receipt: delivery::receive(a, request.body.as_slice())?,
-        }),
+        Operation::Facts { .. } => match delivery::receive(a, request.body.as_slice()) {
+            Ok(receipt) => Ok(Reply::Facts { receipt }),
+            Err(err) => {
+                if let Some(conflict) = err.downcast_ref::<crate::provenance::Conflict>() {
+                    let (uid, code) = match conflict {
+                        crate::provenance::Conflict::Uid(uid) => {
+                            (uid.clone(), FactConflictCode::UidConflict)
+                        }
+                        crate::provenance::Conflict::Version(uid) => {
+                            (uid.clone(), FactConflictCode::VersionConflict)
+                        }
+                    };
+                    return Ok(Reply::FactConflict {
+                        uid,
+                        code,
+                        message: sanitize_message(&err.to_string(), "permanent fact conflict"),
+                    });
+                }
+                if is_transient_storage_error(&err) {
+                    return Ok(transient_reply(err));
+                }
+                Err(err)
+            }
+        },
         Operation::Probe { offer } => upload(a, offer, None),
         Operation::Chunk { offer, offset, .. } => upload(a, offer, Some((offset, &request.body))),
+    }
+}
+
+enum ExistingObject {
+    Absent,
+    Verified,
+    Corrupt(String),
+    Transient(anyhow::Error),
+}
+
+fn check_existing_vault_object(
+    vault_path: &Path,
+    expected: &Object,
+    recorded_bytes: Option<u64>,
+) -> ExistingObject {
+    if let Some(db_bytes) = recorded_bytes {
+        if db_bytes != expected.bytes {
+            return ExistingObject::Corrupt(format!(
+                "recorded object size mismatch: expected {}, database has {db_bytes}",
+                expected.bytes
+            ));
+        }
+    }
+    let meta = match fs::symlink_metadata(vault_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return if recorded_bytes.is_some() {
+                ExistingObject::Corrupt(
+                    "existing original is missing from remote object store".into(),
+                )
+            } else {
+                ExistingObject::Absent
+            };
+        }
+        Err(err) => return ExistingObject::Transient(err.into()),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return ExistingObject::Corrupt(
+            "existing original in remote object store is not a regular file".into(),
+        );
+    }
+    if meta.len() != expected.bytes {
+        return ExistingObject::Corrupt(format!(
+            "existing original length mismatch: expected {}, got {}",
+            expected.bytes,
+            meta.len()
+        ));
+    }
+    let file = match File::open(vault_path) {
+        Ok(file) => file,
+        Err(err) => return ExistingObject::Transient(err.into()),
+    };
+    let actual = match transfer(file, std::io::sink()) {
+        Ok(actual) => actual,
+        Err(err) => return ExistingObject::Transient(err),
+    };
+    if actual != *expected {
+        return ExistingObject::Corrupt(format!(
+            "existing original digest mismatch: expected {}, got {}",
+            expected.hash, actual.hash
+        ));
+    }
+    if recorded_bytes.is_some() {
+        ExistingObject::Verified
+    } else {
+        // File exists and matches expected bytes without a DB row; let publish_verified record it.
+        ExistingObject::Absent
     }
 }
 
@@ -152,47 +303,87 @@ fn upload(a: &mut Archive, offer: Offer, chunk: Option<(u64, &[u8])>) -> Result<
     validate_hash(&offer.hash)?;
     crate::archive::validate_name(&offer.obligation)?;
     ensure!(offer.bytes <= MAX_OBJECT, "object exceeds delivery limit");
-    let fact = Fact::parse(
-        &a.raw(&offer.observation)?
-            .context("attachment observation not received")?,
-    )?;
+    let raw_obs = match a.raw(&offer.observation) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => anyhow::bail!("attachment observation not received"),
+        Err(err) => return Ok(transient_reply(err)),
+    };
+    let fact = Fact::parse(&raw_obs)?;
     ensure!(
-        matches!(Claim::parse(&fact)?, Claim::Attachment(d) if d.hash==offer.hash && d.slot==offer.slot),
+        matches!(Claim::parse(&fact)?, Claim::Attachment(d) if d.hash == offer.hash && d.slot == offer.slot),
         "attachment binding mismatch"
     );
     let expected = Object {
         hash: offer.hash.clone(),
         bytes: offer.bytes,
     };
+    let objects_dir = a.root.join("objects");
+    ensure!(
+        !objects_dir.is_symlink(),
+        "unexpected object directory link"
+    );
+    let shard_dir = objects_dir.join(&offer.hash[..2]);
+    ensure!(!shard_dir.is_symlink(), "unexpected object shard link");
+    let vault_path = shard_dir.join(&offer.hash);
+
     let dir = a.root.join("incoming");
     ensure!(!dir.is_symlink(), "unexpected incoming link");
     let path = dir.join(format!("{}.part", offer.hash));
     ensure!(!path.is_symlink(), "unexpected partial link");
-    let verified = || Reply::Verified {
-        offer: offer.clone(),
+
+    let recorded_bytes: Option<u64> = match a
+        .db
+        .query_row(
+            "SELECT bytes FROM objects WHERE hash = ?",
+            [&offer.hash],
+            |r| r.get(0),
+        )
+        .optional()
+    {
+        Ok(row) => row,
+        Err(err) => return Ok(transient_reply(err)),
     };
-    let exists: bool = a.db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM objects WHERE hash=?)",
-        [&offer.hash],
-        |r| r.get(0),
-    )?;
-    if exists {
-        ensure!(
-            transfer(a.object(&offer.hash)?, std::io::sink())? == expected,
-            "existing original failed verification"
-        );
-        if path.try_exists()? {
-            fs::remove_file(&path)?;
+
+    match check_existing_vault_object(&vault_path, &expected, recorded_bytes) {
+        ExistingObject::Absent => {}
+        ExistingObject::Verified => {
+            match path.try_exists() {
+                Ok(true) => {
+                    if let Err(err) = fs::remove_file(&path) {
+                        return Ok(transient_reply(err));
+                    }
+                }
+                Ok(false) => {}
+                Err(err) => return Ok(transient_reply(err)),
+            }
+            return Ok(Reply::Verified { offer });
         }
-        return Ok(verified());
+        ExistingObject::Corrupt(message) => {
+            // Never overwrite or remove a pre-existing damaged remote original.
+            return Ok(Reply::RemoteObjectCorrupt {
+                offer,
+                message: sanitize_message(&message, "existing remote original failed verification"),
+            });
+        }
+        ExistingObject::Transient(err) => return Ok(transient_reply(err)),
     }
-    fs::create_dir_all(&dir)?;
-    let mut file = OpenOptions::new()
+
+    if let Err(err) = fs::create_dir_all(&dir) {
+        return Ok(transient_reply(err));
+    }
+    let mut file = match OpenOptions::new()
         .read(true)
         .append(true)
         .create(true)
-        .open(&path)?;
-    let metadata = file.metadata()?;
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(err) => return Ok(transient_reply(err)),
+    };
+    let metadata = match file.metadata() {
+        Ok(meta) => meta,
+        Err(err) => return Ok(transient_reply(err)),
+    };
     ensure!(metadata.is_file(), "unexpected partial file type");
     let mut next = metadata.len();
     ensure!(next <= offer.bytes, "partial longer than original");
@@ -203,30 +394,53 @@ fn upload(a: &mut Archive, offer: Offer, chunk: Option<(u64, &[u8])>) -> Result<
                 && data.len() as u64 <= CHUNK.min(offer.bytes - next),
             "unexpected object offset or length"
         );
-        file.write_all(data)?;
+        if let Err(err) = (|| -> std::io::Result<()> {
+            file.write_all(data)?;
+            file.sync_all()?;
+            File::open(&dir)?.sync_all()?;
+            File::open(&a.root)?.sync_all()?;
+            Ok(())
+        })() {
+            return Ok(transient_reply(err));
+        }
         next += data.len() as u64;
-        file.sync_all()?;
-        File::open(&dir)?.sync_all()?;
-        File::open(&a.root)?.sync_all()?;
     }
     if next < offer.bytes {
         return Ok(Reply::Progress { next });
     }
-    file.rewind()?;
+    if let Err(err) = file.rewind() {
+        return Ok(transient_reply(err));
+    }
+    let actual = match transfer(&mut file, std::io::sink()) {
+        Ok(actual) => actual,
+        Err(err) => return Ok(transient_reply(err)),
+    };
     // A broken prefix must not poison all future retries. Keep the producer copy pending.
-    if transfer(&mut file, std::io::sink())? != expected {
-        file.set_len(0)?;
-        file.sync_all()?;
+    if actual != expected {
+        if let Err(err) = file.set_len(0).and_then(|_| file.sync_all()) {
+            return Ok(transient_reply(err));
+        }
         anyhow::bail!("original verification failed; partial reset")
     }
     drop(file);
-    a.publish_verified(&path, expected)?;
-    Ok(verified())
+    if let Err(err) = a.publish_verified(&path, expected.clone()) {
+        if let ExistingObject::Corrupt(message) =
+            check_existing_vault_object(&vault_path, &expected, None)
+        {
+            return Ok(Reply::RemoteObjectCorrupt {
+                offer,
+                message: sanitize_message(&message, "existing remote original failed verification"),
+            });
+        }
+        return Ok(transient_reply(err));
+    }
+    Ok(Reply::Verified { offer })
 }
 
 #[derive(Default, Debug, Serialize)]
 pub struct Progress {
     pub facts: usize,
+    pub rejected_facts: usize,
     pub verified: usize,
     pub sent_bytes: u64,
     pub resumed_at: u64,
@@ -234,9 +448,23 @@ pub struct Progress {
 }
 impl Progress {
     pub fn idle(&self) -> bool {
-        self.facts == 0 && self.verified == 0 && self.sent_bytes == 0 && self.failed_objects == 0
+        self.facts == 0
+            && self.rejected_facts == 0
+            && self.verified == 0
+            && self.sent_bytes == 0
+            && self.failed_objects == 0
     }
 }
+
+#[derive(Debug)]
+struct TargetMismatch;
+impl fmt::Display for TargetMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("unexpected receipt target")
+    }
+}
+impl std::error::Error for TargetMismatch {}
+
 struct Channel<R, W> {
     input: R,
     out: W,
@@ -255,7 +483,9 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Channel<R, W> {
         self.out.write_all(body).await?;
         self.out.flush().await?;
         let (target, reply): (Identity, Reply) = line(&mut self.input).await?;
-        ensure!(target == self.target, "unexpected receipt target");
+        if target != self.target {
+            return Err(TargetMismatch.into());
+        }
         Ok(reply)
     }
 }
@@ -304,21 +534,47 @@ pub async fn send_at(
     j.check_destination(uid, inc)?;
     let mut channel = Channel { input, out, target };
     let mut progress = Progress::default();
-    let mut body = Vec::new();
-    delivery::write_batch(j, &mut body)?;
-    if !body.is_empty() {
-        let Reply::Facts { receipt } = channel
+    let batch_lines = delivery::batch(j)?;
+    if !batch_lines.is_empty() {
+        let mut sent_uids = Vec::with_capacity(batch_lines.len());
+        let mut body = Vec::new();
+        for line in &batch_lines {
+            sent_uids.push(Fact::parse(line)?.uid);
+            body.extend_from_slice(line);
+            body.push(b'\n');
+        }
+        match channel
             .send(Operation::Facts { length: body.len() }, &body)
             .await?
-        else {
-            anyhow::bail!("missing fact receipt")
-        };
-        ensure!(
-            receipt.accepted.len() == body.iter().filter(|b| **b == b'\n').count(),
-            "incomplete batch receipt"
-        );
-        delivery::confirm(j, uid, inc, &receipt)?;
-        progress.facts = receipt.accepted.len();
+        {
+            Reply::Facts { receipt } => {
+                ensure!(
+                    receipt.accepted.len() == sent_uids.len(),
+                    "incomplete batch receipt"
+                );
+                delivery::confirm(j, uid, inc, &receipt)?;
+                progress.facts = receipt.accepted.len();
+            }
+            Reply::FactConflict {
+                uid: rejected_uid,
+                code,
+                message,
+            } => {
+                ensure!(
+                    sent_uids.iter().any(|u| u == &rejected_uid),
+                    "fact conflict refers to item outside sent batch"
+                );
+                let detail = sanitize_message(&message, "permanent fact conflict");
+                j.check_destination(uid, inc)?;
+                j.record_rejection(uid, inc, &rejected_uid, code.as_str(), &detail, true)?;
+                progress.rejected_facts = 1;
+                return Ok(progress);
+            }
+            Reply::TransientError { message } => {
+                anyhow::bail!("transient receiver error: {message}");
+            }
+            _ => anyhow::bail!("missing fact receipt"),
+        }
     }
     let Some(item) = j.next_upload_at(uid, inc, now_ms)? else {
         return Ok(progress);
@@ -349,16 +605,18 @@ pub async fn send_at(
     let mut reply = match channel.send(Operation::Probe { offer: offer() }, &[]).await {
         Ok(reply) => reply,
         Err(err) => {
-            if let Err(local) = j.diagnose_staged_obligation(&item, MAX_OBJECT) {
-                j.record_object_failure_at(
-                    uid,
-                    inc,
-                    &item.obligation_id,
-                    &local.to_string(),
-                    now_ms,
-                )?;
-                progress.failed_objects = 1;
-                return Ok(progress);
+            if !err.is::<TargetMismatch>() {
+                if let Err(local) = j.diagnose_staged_obligation(&item, MAX_OBJECT) {
+                    j.record_object_failure_at(
+                        uid,
+                        inc,
+                        &item.obligation_id,
+                        &local.to_string(),
+                        now_ms,
+                    )?;
+                    progress.failed_objects = 1;
+                    return Ok(progress);
+                }
             }
             return Err(err);
         }
@@ -393,45 +651,125 @@ pub async fn send_at(
         {
             Ok(reply) => reply,
             Err(err) => {
-                if let Err(local) = j.diagnose_staged_obligation(&item, MAX_OBJECT) {
-                    j.record_object_failure_at(
-                        uid,
-                        inc,
-                        &item.obligation_id,
-                        &local.to_string(),
-                        now_ms,
-                    )?;
-                    progress.failed_objects = 1;
-                    return Ok(progress);
+                if !err.is::<TargetMismatch>() {
+                    if let Err(local) = j.diagnose_staged_obligation(&item, MAX_OBJECT) {
+                        j.record_object_failure_at(
+                            uid,
+                            inc,
+                            &item.obligation_id,
+                            &local.to_string(),
+                            now_ms,
+                        )?;
+                        progress.failed_objects = 1;
+                        return Ok(progress);
+                    }
                 }
                 return Err(err);
             }
         };
-        progress.resumed_at = next;
-        progress.sent_bytes = length as u64;
         if let Reply::Progress { next: ack } = reply {
             ensure!(
                 ack == next + length as u64 && ack < item.byte_len,
                 "invalid chunk acknowledgment"
             );
+            progress.resumed_at = next;
+            progress.sent_bytes = length as u64;
             return Ok(progress);
         }
+        if matches!(reply, Reply::Verified { .. }) {
+            progress.resumed_at = next;
+            progress.sent_bytes = length as u64;
+        }
     }
-    let Reply::Verified { offer: accepted } = reply else {
-        anyhow::bail!("missing object receipt")
-    };
-    ensure!(offer() == accepted, "wrong object receipt");
-    j.check_destination(uid, inc)?;
-    j.ack_objects(
-        uid,
-        inc,
-        crate::journal::ReceiptClass::ObjectVerified,
-        &[item.obligation_id],
-    )?;
-    progress.verified = 1;
-    Ok(progress)
+    match reply {
+        Reply::Verified { offer: accepted } => {
+            ensure!(offer() == accepted, "wrong object receipt");
+            j.check_destination(uid, inc)?;
+            j.ack_objects(
+                uid,
+                inc,
+                crate::journal::ReceiptClass::ObjectVerified,
+                &[item.obligation_id],
+            )?;
+            progress.verified = 1;
+            Ok(progress)
+        }
+        Reply::RemoteObjectCorrupt {
+            offer: rejected,
+            message,
+        } => {
+            ensure!(offer() == rejected, "wrong remote object rejection");
+            j.check_destination(uid, inc)?;
+            j.record_object_failure_at(
+                uid,
+                inc,
+                &item.obligation_id,
+                &format!("remote existing object corrupt: {message}"),
+                now_ms,
+            )?;
+            progress.failed_objects = 1;
+            Ok(progress)
+        }
+        Reply::TransientError { message } => {
+            anyhow::bail!("transient receiver error: {message}");
+        }
+        _ => anyhow::bail!("missing object receipt"),
+    }
 }
 
 pub fn socket(root: &Path) -> std::path::PathBuf {
     root.join("delivery.sock")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::BufReader;
+
+    #[tokio::test]
+    async fn sqlite_readonly_append_returns_transient_error_without_rejection() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut a = Archive::init(&tmp.path().join("a"), "demo")?;
+        let mut j = Journal::open(&tmp.path().join("j"), "demo", "mac")?;
+        let uid = j
+            .observe("one", "message", "m1", br#"{"text":"hi"}"#)?
+            .unwrap();
+        let target = a.identity().clone();
+
+        a.db.execute_batch("PRAGMA query_only = ON;")?;
+        let (client, server) = tokio::io::duplex(16 * 1024);
+        let (cr, cw) = tokio::io::split(client);
+        let (sr, sw) = tokio::io::split(server);
+        let mut saw_transient = false;
+        let receiver = receive(target.clone(), BufReader::new(sr), sw, |req| {
+            let reply = apply(&mut a, req);
+            if matches!(reply, Ok(Reply::TransientError { .. })) {
+                saw_transient = true;
+            }
+            std::future::ready(reply)
+        });
+        let sender = send(&mut j, &target, BufReader::new(cr), cw);
+        let (sent, recv) = tokio::join!(sender, receiver);
+        recv?;
+        assert!(saw_transient, "expected explicit transient_error reply");
+        assert!(sent.is_err());
+        assert!(j.rejected_items()?.is_empty());
+        assert_eq!(j.unresolved_rejection_count()?, 0);
+        assert_eq!(j.pending(10)?.len(), 1);
+        assert_eq!(j.pending(10)?[0].uid, uid);
+
+        a.db.execute_batch("PRAGMA query_only = OFF;")?;
+        let (client, server) = tokio::io::duplex(16 * 1024);
+        let (cr, cw) = tokio::io::split(client);
+        let (sr, sw) = tokio::io::split(server);
+        let receiver = receive(target.clone(), BufReader::new(sr), sw, |req| {
+            std::future::ready(apply(&mut a, req))
+        });
+        let sender = send(&mut j, &target, BufReader::new(cr), cw);
+        let (sent, recv) = tokio::join!(sender, receiver);
+        recv?;
+        assert_eq!(sent?.facts, 1);
+        assert!(j.pending(10)?.is_empty());
+        Ok(())
+    }
 }

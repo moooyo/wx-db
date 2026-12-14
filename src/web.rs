@@ -13,13 +13,219 @@ use std::sync::mpsc;
 use std::{
     net::Ipv4Addr,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
+use tantivy::directory::error::{LockError, OpenDirectoryError, OpenReadError, OpenWriteError};
+use tantivy::TantivyError;
 use tokio::sync::watch;
 use wx_db::{archive::ArchiveReader, publication::Candidate};
 use wx_db::{
     search::{Filter, Search},
     Archive, Catalog,
 };
+
+const INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+const IDLE_WAIT: Duration = Duration::from_secs(1);
+const REBUILD_POLL_WAIT: Duration = Duration::from_millis(250);
+const MAX_COMMAND_BURST: usize = 16;
+
+fn classify_io(err: &std::io::Error) -> (bool, &'static str) {
+    use std::io::ErrorKind;
+    match err.kind() {
+        ErrorKind::NotFound
+        | ErrorKind::PermissionDenied
+        | ErrorKind::AlreadyExists
+        | ErrorKind::NotADirectory
+        | ErrorKind::IsADirectory
+        | ErrorKind::ReadOnlyFilesystem => (false, "path_unavailable"),
+        ErrorKind::WouldBlock | ErrorKind::ResourceBusy => (false, "locked"),
+        ErrorKind::InvalidData => (true, "corrupt_index"),
+        _ => (false, "io_error"),
+    }
+}
+
+/// Returns `(alert, sanitized_reason)`. Structural corruption halts retries instead of
+/// deleting files or triggering an automatic rebuild.
+fn classify_error(err: &anyhow::Error) -> (bool, &'static str) {
+    use rusqlite::ErrorCode;
+    for cause in err.chain() {
+        if let Some(te) = cause.downcast_ref::<TantivyError>() {
+            return match te {
+                TantivyError::DataCorruption(_)
+                | TantivyError::SchemaError(_)
+                | TantivyError::FieldNotFound(_)
+                | TantivyError::DeserializeError(_)
+                | TantivyError::OpenReadError(OpenReadError::FileDoesNotExist(_))
+                | TantivyError::OpenWriteError(OpenWriteError::FileAlreadyExists(_)) => {
+                    (true, "corrupt_index")
+                }
+                TantivyError::IncompatibleIndex(_)
+                | TantivyError::OpenReadError(OpenReadError::IncompatibleIndex(_)) => {
+                    (true, "incompatible_index")
+                }
+                TantivyError::OpenDirectoryError(
+                    OpenDirectoryError::DoesNotExist(_) | OpenDirectoryError::NotADirectory(_),
+                ) => (false, "path_unavailable"),
+                TantivyError::OpenDirectoryError(
+                    OpenDirectoryError::FailedToCreateTempDir(io)
+                    | OpenDirectoryError::IoError { io_error: io, .. },
+                )
+                | TantivyError::OpenReadError(OpenReadError::IoError { io_error: io, .. })
+                | TantivyError::OpenWriteError(OpenWriteError::IoError { io_error: io, .. })
+                | TantivyError::LockFailure(LockError::IoError(io), _)
+                | TantivyError::IoError(io) => classify_io(io),
+                TantivyError::LockFailure(LockError::LockBusy, _) => (false, "locked"),
+                TantivyError::SystemError(_) => (false, "unavailable"),
+                TantivyError::ErrorInThread(m)
+                    if !m.to_ascii_lowercase().contains("corrupt")
+                        && !m.to_ascii_lowercase().contains("schema") =>
+                {
+                    (false, "io_error")
+                }
+                _ => (true, "corrupt_index"),
+            };
+        }
+        if let Some(dir) = cause.downcast_ref::<OpenDirectoryError>() {
+            return match dir {
+                OpenDirectoryError::DoesNotExist(_) | OpenDirectoryError::NotADirectory(_) => {
+                    (false, "path_unavailable")
+                }
+                OpenDirectoryError::FailedToCreateTempDir(io)
+                | OpenDirectoryError::IoError { io_error: io, .. } => classify_io(io),
+            };
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            return classify_io(io);
+        }
+        if let Some(sql) = cause.downcast_ref::<rusqlite::Error>() {
+            return match sql {
+                rusqlite::Error::SqliteFailure(c, _) => match c.code {
+                    ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => (false, "locked"),
+                    ErrorCode::CannotOpen | ErrorCode::ReadOnly => (false, "path_unavailable"),
+                    ErrorCode::SystemIoFailure | ErrorCode::DiskFull | ErrorCode::OutOfMemory => {
+                        (false, "io_error")
+                    }
+                    _ => (true, "catalog_inconsistent"),
+                },
+                _ => (true, "catalog_inconsistent"),
+            };
+        }
+        if cause.is::<serde_json::Error>() {
+            return (true, "corrupt_index");
+        }
+    }
+    for cause in err.chain() {
+        let lower = cause.to_string().to_ascii_lowercase();
+        if lower.contains("epoch mismatch")
+            || lower.contains("version mismatch")
+            || lower.contains("commit metadata")
+            || lower.contains("format changed")
+        {
+            return (true, "incompatible_index");
+        }
+        if lower.contains("catalog mismatch")
+            || lower.contains("incomplete catalog")
+            || lower.contains("ordinal")
+            || lower.contains("change window")
+            || lower.contains("catalog missing")
+            || lower.contains("reader not current")
+        {
+            return (true, "catalog_inconsistent");
+        }
+        if lower.contains("corrupt")
+            || lower.contains("missing required field")
+            || lower.contains("must be a fast field")
+            || lower.contains("must be indexed")
+        {
+            return (true, "corrupt_index");
+        }
+    }
+    (false, "unavailable")
+}
+
+#[derive(Clone, Default)]
+struct Retry {
+    failures: u32,
+    alert: bool,
+    reason: Option<&'static str>,
+    backoff: Option<Duration>,
+    next: Option<Instant>,
+}
+
+impl Retry {
+    fn clear(&mut self) -> bool {
+        let had = self.failures > 0 || self.alert || self.next.is_some();
+        *self = Self::default();
+        had
+    }
+
+    fn record_failure(&mut self, err: &anyhow::Error, now: Instant) -> bool {
+        let was_alert = self.alert;
+        let (alert, reason) = classify_error(err);
+        self.failures = self.failures.saturating_add(1);
+        self.alert = alert;
+        self.reason = Some(reason);
+        if alert {
+            self.backoff = None;
+            self.next = None;
+        } else {
+            let delay = self
+                .backoff
+                .map_or(INITIAL_BACKOFF, |d| d.saturating_mul(2).min(MAX_BACKOFF));
+            self.backoff = Some(delay);
+            self.next = Some(now + delay);
+        }
+        self.alert != was_alert
+    }
+
+    fn log(&self, name: &str) {
+        let reason = self.reason.unwrap_or("unavailable");
+        if self.alert {
+            eprintln!("ALERT: {name} index unavailable ({reason}); automatic retry halted; inspect archive or run rebuild");
+        } else if let Some(delay) = self.backoff {
+            eprintln!(
+                "{name} index unavailable ({reason}); retrying in {} ms (attempt {})",
+                delay.as_millis(),
+                self.failures
+            );
+        }
+    }
+
+    fn retrying(&self) -> bool {
+        !self.alert && self.next.is_some()
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        self.next.is_some_and(|t| now >= t)
+    }
+
+    fn state(&self, available: bool) -> &'static str {
+        if self.alert {
+            "alert"
+        } else if self.retrying() {
+            "retrying"
+        } else if available {
+            "ready"
+        } else {
+            "unavailable"
+        }
+    }
+
+    fn json(&self, available: bool, now: Instant) -> Value {
+        json!({
+            "state": self.state(available),
+            "available": available,
+            "retrying": self.retrying(),
+            "alert": self.alert,
+            "failures": self.failures,
+            "reason": self.reason,
+            "next_retry_in_ms": self.next.map(|t| t.saturating_duration_since(now).as_millis() as u64),
+            "backoff_ms": self.backoff.map(|d| d.as_millis() as u64),
+        })
+    }
+}
+
 struct View {
     room: Option<String>,
     reader: ArchiveReader,
@@ -32,6 +238,8 @@ struct View {
     catalog: Catalog,
     index: Option<Search>,
     names: Option<wx_db::contacts::Names>,
+    search_retry: Retry,
+    names_retry: Retry,
 }
 impl View {
     fn allows(&self, room: &str) -> bool {
@@ -64,14 +272,37 @@ async fn read(state: Shared, op: impl FnOnce(&View) -> Result<Value> + Send + 's
             .into_response(),
     }
 }
+fn status_payload(v: &View, now: Instant) -> Result<Value> {
+    let indexes = json!({
+        "search": v.search_retry.json(v.index.is_some(), now),
+        "names": v.names_retry.json(v.names.is_some(), now),
+    });
+    if let Some(room) = &v.room {
+        return Ok(json!({
+            "room": room,
+            "search_available": v.index.is_some(),
+            "names_available": v.names.is_some(),
+            "indexes": indexes,
+            "coverage": {"source_coverage": "unknown"},
+        }));
+    }
+    Ok(json!({
+        "archive_head": v.head,
+        "media_revision": v.media_revision,
+        "rejected_inputs": v.rejected,
+        "catalog": v.catalog.health()?,
+        "indexed": v.index.as_ref().map(Search::seq),
+        "search_available": v.index.is_some(),
+        "names_available": v.names.is_some(),
+        "indexes": indexes,
+        "epoch": v.catalog.epoch,
+        "rebuilding": v.rebuilding,
+        "rebuild_failed": v.rebuild_failed,
+    }))
+}
+
 async fn status(State(s): State<Shared>) -> Response {
-    read(s, |v| {
-        if let Some(room)=&v.room {
-            return Ok(json!({"room":room,"search_available":v.index.is_some(),"coverage":{"source_coverage":"unknown"}}));
-        }
-        Ok(json!({"archive_head":v.head,"media_revision":v.media_revision,"rejected_inputs":v.rejected,"catalog":v.catalog.health()?,"indexed":v.index.as_ref().map(Search::seq),"epoch":v.catalog.epoch,"rebuilding":v.rebuilding,"rebuild_failed":v.rebuild_failed}))
-    })
-    .await
+    read(s, |v| status_payload(v, Instant::now())).await
 }
 async fn coverage(State(s): State<Shared>) -> Response {
     read(s, |v| {
@@ -197,11 +428,44 @@ async fn events(State(s): State<Shared>) -> Response {
         .keep_alive(KeepAlive::default())
         .into_response()
 }
-fn notify(v: &View) {
-    if v.room.is_some() {
-        return;
+fn notify_payload(v: &View) -> String {
+    let search_state = v.search_retry.state(v.index.is_some());
+    let names_state = v.names_retry.state(v.names.is_some());
+    if let Some(room) = &v.room {
+        // Keep room-scoped notifications free of global archive cuts or cross-room metadata.
+        return json!({
+            "room": room,
+            "search_available": v.index.is_some(),
+            "names_available": v.names.is_some(),
+            "search_state": search_state,
+            "names_state": names_state,
+            "search_alert": v.search_retry.alert,
+            "names_alert": v.names_retry.alert,
+            "rebuilding": v.rebuilding,
+            "rebuild_failed": v.rebuild_failed,
+        })
+        .to_string();
     }
-    let info=json!({"epoch":v.catalog.epoch,"archive_head":v.head,"media_revision":v.media_revision,"indexed":v.index.as_ref().map(Search::seq),"rejected_inputs":v.rejected,"rebuilding":v.rebuilding,"rebuild_failed":v.rebuild_failed}).to_string();
+    json!({
+        "epoch": v.catalog.epoch,
+        "archive_head": v.head,
+        "media_revision": v.media_revision,
+        "indexed": v.index.as_ref().map(Search::seq),
+        "search_available": v.index.is_some(),
+        "names_available": v.names.is_some(),
+        "search_state": search_state,
+        "names_state": names_state,
+        "search_alert": v.search_retry.alert,
+        "names_alert": v.names_retry.alert,
+        "rejected_inputs": v.rejected,
+        "rebuilding": v.rebuilding,
+        "rebuild_failed": v.rebuild_failed,
+    })
+    .to_string()
+}
+
+fn notify(v: &View) {
+    let info = notify_payload(v);
     // None is terminal. Never resurrect a draining SSE response on a late publication.
     v.events.send_if_modified(|last| {
         if let Some(value) = last {
@@ -248,22 +512,6 @@ async fn local_response(req: Request, next: Next, host: &str) -> Response {
     r.headers_mut().insert(header::CONTENT_SECURITY_POLICY,"default-src 'none'; media-src 'self'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'".parse().unwrap());
     r
 }
-fn refresh(v: &mut View, archive: &Archive) -> Result<()> {
-    let before = v.catalog.name_seq()?;
-    // Retrying an interrupted replay must also finish durable dirty rooms.
-    v.catalog.advance(archive)?;
-    if before != v.catalog.name_seq()? {
-        v.names = None;
-    }
-    if v.names.is_none() {
-        v.names = v.catalog.name_index().ok();
-    }
-    match v.index.as_mut() {
-        Some(index) => index.sync(&v.catalog)?,
-        None => v.index = Some(Search::open(archive, &v.catalog)?),
-    }
-    Ok(())
-}
 enum Command {
     Deliver(
         Box<wx_db::transfer::Request>,
@@ -272,6 +520,63 @@ enum Command {
     Rebuild,
     Stop,
 }
+
+fn handle_command(
+    cmd: Command,
+    archive: &mut Archive,
+    state: &Shared,
+    build: &mut Option<std::thread::JoinHandle<Result<Candidate>>>,
+    delivered: &mut bool,
+    media_changed: &mut bool,
+) -> bool {
+    match cmd {
+        Command::Stop => true,
+        Command::Deliver(request, reply) => {
+            let result = wx_db::transfer::apply(archive, *request);
+            let published = result.as_ref().is_ok_and(|r| r.published_object());
+            *media_changed |= published;
+            *delivered |= published || matches!(result, Ok(wx_db::transfer::Reply::Facts { .. }));
+            // A durable receipt does not wait for a projection or reader reload.
+            let _ = reply.send(result);
+            false
+        }
+        Command::Rebuild => {
+            if build.is_none() {
+                let reader = archive.reader();
+                if let Ok(mut v) = state.lock() {
+                    v.rebuilding = true;
+                    v.rebuild_failed = false;
+                    notify(&v);
+                }
+                *build = Some(std::thread::spawn(move || Candidate::build(reader?)));
+            }
+            false
+        }
+    }
+}
+
+fn drain_commands(
+    rx: &mpsc::Receiver<Command>,
+    archive: &mut Archive,
+    state: &Shared,
+    build: &mut Option<std::thread::JoinHandle<Result<Candidate>>>,
+    delivered: &mut bool,
+    media_changed: &mut bool,
+) -> bool {
+    for _ in 0..MAX_COMMAND_BURST {
+        match rx.try_recv() {
+            Ok(cmd) => {
+                if handle_command(cmd, archive, state, build, delivered, media_changed) {
+                    return true;
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => return true,
+        }
+    }
+    false
+}
+
 fn follow(
     mut archive: Archive,
     mut inbox: Option<wx_db::inbox::Inbox>,
@@ -280,43 +585,165 @@ fn follow(
 ) {
     use std::thread::JoinHandle;
     let mut build: Option<JoinHandle<Result<Candidate>>> = None;
-    let mut retry = false;
+    let mut catalog_retry = Retry::default();
     let mut delivered = false;
     let mut media_changed = false;
+    let mut next_inbox = Instant::now();
     loop {
-        if inbox.is_some() || retry || delivered {
+        if drain_commands(
+            &rx,
+            &mut archive,
+            &state,
+            &mut build,
+            &mut delivered,
+            &mut media_changed,
+        ) {
+            break;
+        }
+        let mut scanned_rejected = None;
+        if inbox.is_some() && Instant::now() >= next_inbox {
+            scanned_rejected = Some(
+                inbox
+                    .as_mut()
+                    .and_then(|i| i.scan(&mut archive).ok())
+                    .map(|s| s.rejected),
+            );
+            next_inbox = Instant::now() + IDLE_WAIT;
+        }
+
+        let mut refresh_names = false;
+        if scanned_rejected.is_some()
+            || delivered
+            || media_changed
+            || catalog_retry.due(Instant::now())
+        {
             delivered = false;
-            let rejected = inbox
-                .as_mut()
-                .and_then(|inbox| inbox.scan(&mut archive).ok())
-                .map(|scan| scan.rejected);
             let Ok(head) = archive.head() else {
                 eprintln!("Archive progress unavailable");
                 break;
             };
-            let Ok(mut v) = state.lock() else { break };
-            let changed = v.rejected != rejected || media_changed;
+            let Ok(mut guard) = state.lock() else { break };
+            let v = &mut *guard;
+            let mut changed = false;
+            if let Some(rejected) = scanned_rejected {
+                changed |= v.rejected != rejected;
+                v.rejected = rejected;
+            }
             if media_changed {
                 v.media_revision += 1;
                 media_changed = false;
+                changed = true;
             }
-            v.rejected = rejected;
-            if retry || v.head != head {
-                v.head = head;
-                retry = match refresh(&mut v, &archive) {
-                    Ok(()) => false,
-                    Err(e) => {
-                        v.index = None;
-                        v.names = None;
-                        eprintln!("Refresh pending: {e}");
-                        true
-                    }
+            let now = Instant::now();
+            let need_catalog = !catalog_retry.alert
+                && if catalog_retry.retrying() {
+                    catalog_retry.due(now)
+                } else {
+                    v.head != head
                 };
-                notify(&v);
-            } else if changed {
-                notify(&v);
+            if need_catalog {
+                let before_names = v.catalog.name_seq().ok();
+                // Retrying an interrupted replay must also finish durable dirty rooms.
+                match v.catalog.advance(&archive) {
+                    Ok(()) => {
+                        catalog_retry.clear();
+                        v.head = head;
+                        changed = true;
+                        if before_names != v.catalog.name_seq().ok() && v.names.is_some() {
+                            refresh_names = true;
+                        }
+                        if let Some(index) = v.index.as_mut() {
+                            if let Err(e) = index.sync(&v.catalog) {
+                                v.index = None;
+                                v.search_retry.record_failure(&e, Instant::now());
+                                v.search_retry.log("Search");
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        catalog_retry.record_failure(&e, now);
+                        catalog_retry.log("Catalog");
+                    }
+                }
+            }
+            if changed {
+                notify(v);
             }
         }
+
+        if drain_commands(
+            &rx,
+            &mut archive,
+            &state,
+            &mut build,
+            &mut delivered,
+            &mut media_changed,
+        ) {
+            break;
+        }
+
+        // Independent search recovery once catalog is clean; never wipes names, deletes files, or auto-rebuilds.
+        if !catalog_retry.retrying() && !catalog_retry.alert {
+            let Ok(mut guard) = state.lock() else { break };
+            let v = &mut *guard;
+            let now = Instant::now();
+            if v.index.is_none() && v.search_retry.due(now) {
+                match Search::open(&archive, &v.catalog) {
+                    Ok(index) => {
+                        v.index = Some(index);
+                        v.search_retry.clear();
+                        eprintln!("Search index recovered");
+                        notify(v);
+                    }
+                    Err(e) => {
+                        let alert_changed = v.search_retry.record_failure(&e, now);
+                        v.search_retry.log("Search");
+                        if alert_changed {
+                            notify(v);
+                        }
+                    }
+                }
+            }
+        }
+
+        if drain_commands(
+            &rx,
+            &mut archive,
+            &state,
+            &mut build,
+            &mut delivered,
+            &mut media_changed,
+        ) {
+            break;
+        }
+
+        // Independent name index refresh or recovery.
+        {
+            let Ok(mut guard) = state.lock() else { break };
+            let v = &mut *guard;
+            let now = Instant::now();
+            if refresh_names || (v.names.is_none() && v.names_retry.due(now)) {
+                match v.catalog.name_index() {
+                    Ok(names) => {
+                        let recovered = v.names.is_none() | v.names_retry.clear();
+                        v.names = Some(names);
+                        if recovered {
+                            eprintln!("Names index recovered");
+                        }
+                        notify(v);
+                    }
+                    Err(e) => {
+                        let was_up = v.names.take().is_some();
+                        let alert_changed = v.names_retry.record_failure(&e, now);
+                        v.names_retry.log("Names");
+                        if was_up || alert_changed {
+                            notify(v);
+                        }
+                    }
+                }
+            }
+        }
+
         if build.as_ref().is_some_and(|job| job.is_finished()) {
             let result = build
                 .take()
@@ -335,7 +762,9 @@ fn follow(
                         v.names.replace(names),
                     );
                     v.head = archive.head().unwrap_or(v.head);
-                    retry = false;
+                    v.search_retry.clear();
+                    v.names_retry.clear();
+                    catalog_retry.clear();
                     notify(&v);
                     drop(v);
                     drop(previous);
@@ -346,26 +775,53 @@ fn follow(
                 }
             }
         }
-        match rx.recv_timeout(std::time::Duration::from_secs(1)) {
-            Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Ok(Command::Deliver(request, reply)) => {
-                let result = wx_db::transfer::apply(&mut archive, *request);
-                media_changed = result.as_ref().is_ok_and(|r| r.published_object());
-                delivered =
-                    media_changed || matches!(result, Ok(wx_db::transfer::Reply::Facts { .. }));
-                // A durable receipt does not wait for a projection or reader reload.
-                let _ = reply.send(result);
+
+        // A delivery handled between refresh stages needs another projection
+        // pass before waiting, even with no inbox or scheduled retries.
+        if delivered || media_changed {
+            continue;
+        }
+        let next_retry = {
+            let Ok(v) = state.lock() else { break };
+            let search_next = (!catalog_retry.retrying() && !catalog_retry.alert)
+                .then_some(v.search_retry.next)
+                .flatten();
+            [catalog_retry.next, search_next, v.names_retry.next]
+                .into_iter()
+                .flatten()
+                .min()
+        };
+        let deadline = [
+            next_retry,
+            inbox.is_some().then_some(next_inbox),
+            build.is_some().then(|| Instant::now() + REBUILD_POLL_WAIT),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+
+        let cmd = match deadline {
+            Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                Ok(cmd) => Some(cmd),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+            None => match rx.recv() {
+                Ok(cmd) => Some(cmd),
+                Err(_) => break,
+            },
+        };
+        if let Some(cmd) = cmd {
+            if handle_command(
+                cmd,
+                &mut archive,
+                &state,
+                &mut build,
+                &mut delivered,
+                &mut media_changed,
+            ) {
+                break;
             }
-            Ok(Command::Rebuild) if build.is_none() => {
-                let reader = archive.reader();
-                if let Ok(mut v) = state.lock() {
-                    v.rebuilding = true;
-                    v.rebuild_failed = false;
-                    notify(&v);
-                }
-                build = Some(std::thread::spawn(move || Candidate::build(reader?)));
-            }
-            _ => {}
         }
     }
     if let Some(job) = build {
@@ -471,13 +927,17 @@ pub fn serve(
         .map(|p| wx_db::inbox::Inbox::open(&p, &a))
         .transpose()?;
     let catalog = Catalog::open(&a)?;
+    let now = Instant::now();
+    let mut search_retry = Retry::default();
     let index = Search::open(&a, &catalog)
-        .map_err(|e| eprintln!("Search unavailable: {e}"))
+        .map_err(|e| search_retry.record_failure(&e, now))
         .ok();
+    let mut names_retry = Retry::default();
     let names = catalog
         .name_index()
-        .map_err(|e| eprintln!("Names unavailable: {e}"))
+        .map_err(|e| names_retry.record_failure(&e, now))
         .ok();
+    let startup_logs = (search_retry.clone(), names_retry.clone());
     let (events, _) = watch::channel(Some("{}".to_string()));
     let view = View {
         room,
@@ -491,6 +951,8 @@ pub fn serve(
         catalog,
         index,
         names,
+        search_retry,
+        names_retry,
     };
     notify(&view);
     let state = Arc::new(Mutex::new(view));
@@ -504,6 +966,8 @@ pub fn serve(
             .transpose()?;
         let worker = std::thread::spawn(move || follow(a, inbox, state, rx));
         eprintln!("Read-only local view: http://127.0.0.1:{port}/");
+        startup_logs.0.log("Search");
+        startup_logs.1.log("Names");
         let result = axum::serve(listener, app)
             .with_graceful_shutdown(control(tx.clone(), events))
             .await;
@@ -518,4 +982,118 @@ pub fn serve(
         result?;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    #[test]
+    fn retry_backoff_is_bounded_and_corruption_halts_retries() {
+        let mut r = Retry::default();
+        let err = anyhow::Error::new(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "/secret/archive/indexes",
+        ));
+        let mut t = Instant::now();
+        for ms in [500_u64, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000] {
+            r.record_failure(&err, t);
+            assert!(r.retrying() && !r.alert && !r.due(t));
+            assert_eq!(r.backoff, Some(Duration::from_millis(ms)));
+            assert!(!r.json(false, t).to_string().contains("/secret/archive"));
+            t += Duration::from_millis(ms);
+            assert!(r.due(t));
+        }
+        assert!(r.clear());
+        assert_eq!(r.state(true), "ready");
+
+        let corrupt = anyhow::Error::new(TantivyError::DataCorruption(
+            tantivy::error::DataCorruption::comment_only("sensitive payload"),
+        ));
+        assert!(r.record_failure(&corrupt, t));
+        assert!(r.alert && !r.retrying() && r.next.is_none());
+        let body = r.json(false, t);
+        assert_eq!(body["state"], "alert");
+        assert_eq!(body["reason"], "corrupt_index");
+        assert!(!body.to_string().contains("sensitive payload"));
+    }
+
+    #[test]
+    fn names_startup_failure_recovers_without_new_input() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut archive = Archive::init(tmp.path(), "demo")?;
+        let fact = |uid: &str, stream: &str, payload: Value| -> Vec<u8> {
+            serde_json::to_vec(&json!({"uid":uid,"account":"demo","producer":"test","generation":"one","stream":stream,"record":uid,"observed":1,"version":1,"payload":payload})).unwrap()
+        };
+        archive.append(&[
+            fact(
+                "m1",
+                "message",
+                json!({"room":"r","sender":"peer","time":1,"order":1,"text":"meeting"}),
+            ),
+            fact(
+                "n1",
+                "name",
+                json!({"handle":"peer","kind":"nick","scope":"global","name":"李明"}),
+            ),
+        ])?;
+        let catalog = Catalog::open(&archive)?;
+        let index = Some(Search::open(&archive, &catalog)?);
+        let mut names_retry = Retry::default();
+        names_retry.record_failure(
+            &anyhow::Error::new(io::Error::new(io::ErrorKind::WouldBlock, "busy")),
+            Instant::now() - INITIAL_BACKOFF,
+        );
+        let (events, mut sub) = watch::channel(Some("{}".to_string()));
+        let view = View {
+            room: None,
+            head: archive.head()?,
+            media_revision: 0,
+            reader: archive.reader()?,
+            events,
+            rebuilding: false,
+            rebuild_failed: false,
+            rejected: None,
+            catalog,
+            index,
+            names: None,
+            search_retry: Retry::default(),
+            names_retry,
+        };
+        notify(&view);
+        let _ = sub.borrow_and_update();
+        let state = Arc::new(Mutex::new(view));
+        let (tx, rx) = mpsc::channel();
+        let worker = {
+            let s = state.clone();
+            std::thread::spawn(move || follow(archive, None, s, rx))
+        };
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until && state.lock().unwrap().names.is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        {
+            let v = state.lock().unwrap();
+            assert_eq!(
+                status_payload(&v, Instant::now())?["indexes"]["names"]["state"],
+                "ready"
+            );
+            assert_eq!(
+                v.names
+                    .as_ref()
+                    .unwrap()
+                    .search("liming", &wx_db::contacts::Options::default())?
+                    .len(),
+                1
+            );
+        }
+        assert!(sub.has_changed()?);
+        let notice: Value = serde_json::from_str(sub.borrow_and_update().as_deref().unwrap())?;
+        assert_eq!(notice["names_available"], true);
+        assert_eq!(notice["names_state"], "ready");
+        let _ = tx.send(Command::Stop);
+        worker.join().unwrap();
+        Ok(())
+    }
 }

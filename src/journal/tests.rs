@@ -439,7 +439,7 @@ fn r09_drain_then_scan_unchanged_source_twice_produces_zero_requeues() {
     // Reopen after restart and confirm heads are still retained.
     let mut j = Journal::open(tmp.path(), "acct-1", "prod-1").unwrap();
     assert_eq!(
-        j.observe("g1", "messages", "k042", b"stable-payload-42")
+        j.observe_source("src", "v1", "g1", "messages", "k042", b"stable-payload-42")
             .unwrap(),
         None
     );
@@ -452,7 +452,7 @@ fn r09_drain_then_scan_unchanged_source_twice_produces_zero_requeues() {
         .unwrap()
         .last_observation_uid;
     let new_uid = j
-        .observe("g1", "messages", "k042", b"edited-payload-42")
+        .observe_source("src", "v1", "g1", "messages", "k042", b"edited-payload-42")
         .unwrap()
         .unwrap();
     let pending = j.pending(10).unwrap();

@@ -9,7 +9,7 @@ use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use uuid::Uuid;
 
 use super::schema::{now_unix_ms, sha256_hex, validate_non_empty};
-use super::{current_staged_object_bytes, sync_dir, Journal, StagedObject};
+use super::{sync_dir, Journal, StagedObject};
 
 struct BoundedWriter<W> {
     inner: W,
@@ -309,11 +309,12 @@ impl Journal {
     ) -> Result<StagedObject> {
         crate::model::validate_hash(expected_hash)?;
 
-        let current_staged_bytes = current_staged_object_bytes(&self.conn)?;
-        let remaining_budget = self
-            .space_budget
-            .max_object_bytes
-            .saturating_sub(current_staged_bytes);
+        let (current_staged_bytes, limit_bytes): (u64, u64) = self.conn.query_row(
+            "SELECT staged_bytes,max_object_bytes FROM journal_metadata",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let remaining_budget = limit_bytes.saturating_sub(current_staged_bytes);
         let already_staged_len: Option<u64> = self
             .conn
             .query_row(
@@ -335,11 +336,11 @@ impl Journal {
         };
         ensure!(
             current_staged_bytes.saturating_add(pre_additional)
-                <= self.space_budget.max_object_bytes,
+                <= limit_bytes,
             "object space budget exceeded ({} + {} > {} bytes): pausing bulk media staging while preserving metadata/facts",
             current_staged_bytes,
             pre_additional,
-            self.space_budget.max_object_bytes
+            limit_bytes
         );
 
         let final_path = self.staged_dir.join(expected_hash);
@@ -357,7 +358,7 @@ impl Journal {
                     "object space budget exceeded ({} + >{} > {} bytes): pausing bulk media staging while preserving metadata/facts",
                     current_staged_bytes,
                     limit,
-                    self.space_budget.max_object_bytes
+                    limit_bytes
                 ),
                 Err(err) => return Err(err).context("failed to verify staged object input"),
             };
@@ -388,7 +389,7 @@ impl Journal {
                     "object space budget exceeded ({} + >{} > {} bytes): pausing bulk media staging while preserving metadata/facts",
                     current_staged_bytes,
                     write_limit,
-                    self.space_budget.max_object_bytes
+                    limit_bytes
                 ),
                 Err(err) => return Err(err).context("failed to durably stage object bytes"),
             };
@@ -454,25 +455,7 @@ impl Journal {
             );
             existing_id
         } else {
-            let tx_already_staged = tx
-                .query_row(
-                    "SELECT 1 FROM object_obligations WHERE object_sha256 = ?1 AND state = 'staged' LIMIT 1",
-                    params![obj.hash],
-                    |r| r.get::<_, i64>(0),
-                )
-                .optional()?
-                .is_some();
-            let tx_staged_bytes = current_staged_object_bytes(&tx)?;
-            let tx_additional = if tx_already_staged { 0 } else { obj.bytes };
-            ensure!(
-                tx_staged_bytes.saturating_add(tx_additional)
-                    <= self.space_budget.max_object_bytes,
-                "object space budget exceeded ({} + {} > {} bytes): pausing bulk media staging while preserving metadata/facts",
-                tx_staged_bytes,
-                tx_additional,
-                self.space_budget.max_object_bytes
-            );
-
+            // The insert trigger checks the latest budget in this write transaction.
             let obligation_id = format!("obj_{}", Uuid::new_v4().simple());
             let now = now_unix_ms();
             tx.execute(

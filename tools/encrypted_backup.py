@@ -10,8 +10,13 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
+
+# Run with -I; import only this repository's validator, never the scratch directory.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import read_bundle
 
 
 OBJECT = re.compile(r'objects/([a-f0-9]{2})/([a-f0-9]{64})')
@@ -22,13 +27,42 @@ def run(binary, root, *args):
     return json.loads(result.stdout)
 
 
+def check_cli_matches_manifest(report, manifest):
+    inv = manifest['inventory']
+    for key in ('archive', 'account', 'cut', 'object_revision', 'coverage_revision',
+                'objects', 'missing'):
+        if report.get(key) != inv[key]:
+            raise ValueError(f'CLI backup output mismatch for {key}')
+    for key in ('manifest_id', 'source_incarnation', 'created_at_ms', 'complete', 'database'):
+        if report.get(key) != manifest[key]:
+            raise ValueError(f'CLI backup output mismatch for {key}')
+
+
+def manifest_summary(manifest):
+    inv = manifest['inventory']
+    return {
+        'manifest_id': manifest['manifest_id'],
+        'archive': inv['archive'],
+        'source_incarnation': manifest['source_incarnation'],
+        'created_at_ms': manifest['created_at_ms'],
+        'complete': manifest['complete'],
+        'cut': inv['cut'],
+        'object_revision': inv['object_revision'],
+        'coverage_revision': inv['coverage_revision'],
+        'objects': len(inv['objects']),
+    }
+
+
 def backup(args, work):
     bundle = work / 'bundle'
-    inventory = run(args.binary, args.root, 'backup', bundle)
-    if inventory['missing']:
+    report = run(args.binary, args.root, 'backup', bundle)
+    if report['missing']:
         raise ValueError('Unresolved object declarations: encrypted copy not published')
+    manifest = read_bundle.verify_bundle(bundle, require_complete=True)
+    check_cli_matches_manifest(report, manifest)
+    inv = manifest['inventory']
     members = ['manifest.json', 'facts.sqlite']
-    for obj in inventory['objects']:
+    for obj in inv['objects']:
         digest = obj['hash']
         members.append(f'objects/{digest[:2]}/{digest}')
     with tempfile.NamedTemporaryFile(dir=args.file.parent) as encrypted:
@@ -47,12 +81,15 @@ def backup(args, work):
             os.fsync(fd)
         finally:
             os.close(fd)
-    return {'encrypted_cut': inventory['cut'], 'objects': len(inventory['objects'])}
+    summary = manifest_summary(manifest)
+    summary['encrypted_cut'] = summary.pop('cut')
+    return summary
 
 
 def unpack(args, work):
     bundle = work / 'bundle'
     bundle.mkdir(mode=0o700)
+    extracted = []
     # Authenticate the entire stream before processing any of the archive bytes.
     with tempfile.TemporaryFile(dir=work) as plain:
         subprocess.run(['age', '-d', '-i', args.identity, args.file], stdout=plain, check=True)
@@ -68,7 +105,15 @@ def unpack(args, work):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 with stream.extractfile(entry) as source, path.open('xb') as dest:
                     shutil.copyfileobj(source, dest, 65536)
-    return bundle
+                extracted.append(entry.name)
+    manifest = read_bundle.verify_bundle(bundle, require_complete=True)
+    expected = {'manifest.json', 'facts.sqlite'}
+    for obj in manifest['inventory']['objects']:
+        digest = obj['hash']
+        expected.add(f'objects/{digest[:2]}/{digest}')
+    if len(extracted) != len(expected) or set(extracted) != expected:
+        raise ValueError('Encrypted archive entries do not match verified manifest')
+    return bundle, manifest
 
 
 def main():
@@ -101,11 +146,12 @@ def main():
         if args.action == 'backup':
             result = backup(args, work)
         else:
-            bundle = unpack(args, work)
+            bundle, manifest = unpack(args, work)
             if args.action == 'verify':
                 result = run(args.binary, work / 'check', 'restore', bundle)
             else:
                 result = run(args.binary, args.root, 'restore', bundle)
+            result['manifest'] = manifest_summary(manifest)
         print(json.dumps(result, ensure_ascii=False))
 
 

@@ -219,6 +219,21 @@ impl Journal {
         local_key: &str,
         payload: &[u8],
     ) -> Result<Option<String>> {
+        self.observe_source("default", "v1", generation, relation, local_key, payload)
+    }
+
+    /// Caller-supplied scope is checked before any record head can be updated.
+    pub fn observe_source(
+        &mut self,
+        namespace: &str,
+        schema: &str,
+        generation: &str,
+        relation: &str,
+        local_key: &str,
+        payload: &[u8],
+    ) -> Result<Option<String>> {
+        validate_non_empty("source_namespace", namespace)?;
+        validate_non_empty("schema_version", schema)?;
         validate_non_empty("generation", generation)?;
         validate_non_empty("relation", relation)?;
         validate_non_empty("local_key", local_key)?;
@@ -229,8 +244,6 @@ impl Journal {
 
         let now = now_unix_ms();
         let account = self.account.clone();
-        let budget = self.space_budget;
-
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -239,16 +252,14 @@ impl Journal {
         ensure_generation_in_tx(
             &tx,
             generation,
-            "default",
+            namespace,
             None,
             &ContinuityReason::Initial,
             false,
-            "v1",
+            schema,
             now,
         )?;
-        let minted = observe_in_tx(
-            &tx, &account, budget, generation, relation, local_key, payload, now,
-        )?;
+        let minted = observe_in_tx(&tx, &account, generation, relation, local_key, payload, now)?;
 
         tx.commit()
             .context("failed to commit observe transaction")?;
@@ -265,13 +276,11 @@ impl Journal {
             return Ok(Vec::new());
         }
 
-        let (active_dest, active_inc) = load_active_destination(&self.conn)?;
         query_pending_items(
             &self.conn,
             &self.account,
             &self.producer,
-            active_dest.as_deref(),
-            active_inc.as_deref(),
+            None,
             (limit, max_bytes),
             false,
             0,
@@ -285,21 +294,11 @@ impl Journal {
             return Ok(Vec::new());
         }
 
-        let inc: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT active_incarnation FROM destinations WHERE destination = ?1",
-                params![destination],
-                |r| r.get(0),
-            )
-            .optional()?;
-
         query_pending_items(
             &self.conn,
             &self.account,
             &self.producer,
-            inc.as_deref().map(|_| destination),
-            inc.as_deref(),
+            Some(destination),
             (limit, usize::MAX),
             false,
             0,
@@ -342,13 +341,11 @@ impl Journal {
             params![now_ms],
         )?;
 
-        let (active_dest, active_inc) = load_active_destination(&tx)?;
         let mut items = query_pending_items(
             &tx,
             &self.account,
             &self.producer,
-            active_dest.as_deref(),
-            active_inc.as_deref(),
+            None,
             (limit, usize::MAX),
             true,
             now_ms,
@@ -483,20 +480,9 @@ impl Journal {
         }
 
         let reoffered_uids: Vec<String> = {
-            let mut stmt = tx.prepare(
-                "SELECT o.observation_uid
-                   FROM observations o
-                  WHERE o.retained = 1
-                    AND o.rejected = 0
-                    AND NOT EXISTS (
-                        SELECT 1 FROM receipts r
-                         WHERE r.destination = ?1
-                           AND r.incarnation = ?2
-                           AND r.observation_uid = o.observation_uid
-                    )
-                  ORDER BY o.producer_seq ASC",
-            )?;
-            let rows = stmt.query_map(params![destination, incarnation], |r| r.get(0))?;
+            let mut stmt =
+                tx.prepare("SELECT observation_uid FROM live_pending ORDER BY producer_seq")?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
             rows.collect::<rusqlite::Result<Vec<String>>>()?
         };
 
@@ -548,6 +534,25 @@ impl Journal {
             )
             .optional()?;
         ensure!(exists.is_some(), "unknown observation uid: {uid}");
+        if permanent {
+            let (dest, inc) = load_active_destination(&tx)?;
+            if dest.is_none() && inc.is_none() {
+                // Even a conflict-only first round pins the receiver, without a receipt.
+                apply_receipts_in_tx(
+                    &tx,
+                    destination,
+                    incarnation,
+                    ReceiptClass::FactReceived,
+                    &[],
+                    now,
+                )?;
+            } else {
+                ensure!(
+                    dest.as_deref() == Some(destination) && inc.as_deref() == Some(incarnation),
+                    "rejection for another destination or incarnation"
+                );
+            }
+        }
 
         tx.execute(
             "INSERT INTO delivery_rejections (
@@ -739,14 +744,14 @@ impl Journal {
             validate_non_empty("predecessor", pred)?;
             let exists: Option<i64> = tx
                 .query_row(
-                    "SELECT 1 FROM source_generations WHERE generation = ?1",
-                    params![pred],
+                    "SELECT 1 FROM source_generations WHERE generation = ?1 AND source_namespace=?2",
+                    params![pred,spec.source_namespace],
                     |r| r.get(0),
                 )
                 .optional()?;
             ensure!(
                 exists.is_some(),
-                "predecessor generation `{pred}` does not exist"
+                "predecessor generation `{pred}` does not exist in this namespace"
             );
         }
 
@@ -901,7 +906,6 @@ impl Journal {
 
         let now = now_unix_ms();
         let account = self.account.clone();
-        let budget = self.space_budget;
         let excluded_by_policy = self.capture_policy.is_relation_excluded(&scan.relation);
 
         let tx = self
@@ -909,16 +913,42 @@ impl Journal {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .context("failed to begin ingest_inventory transaction")?;
 
-        ensure_generation_in_tx(
-            &tx,
-            &scan.generation,
-            &scan.source_namespace,
-            None,
-            &ContinuityReason::Initial,
-            false,
-            &scan.schema_version,
-            now,
-        )?;
+        let stored: Option<(String, String)> = tx
+            .query_row(
+                "SELECT source_namespace,schema_version FROM source_generations WHERE generation=?",
+                [&scan.generation],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let mut schema_changed = false;
+        if let Some((namespace, schema)) = stored {
+            ensure!(
+                namespace == scan.source_namespace,
+                "source namespace mismatch; use a distinct generation"
+            );
+            schema_changed = schema != scan.schema_version;
+            ensure!(
+                !schema_changed
+                    || (scan.detect_replacement
+                        && !excluded_by_policy
+                        && !matches!(
+                            scan.coverage_state,
+                            CoverageState::Failed | CoverageState::Excluded
+                        )),
+                "source schema mismatch; use a distinct generation or request continuity detection"
+            );
+        } else {
+            ensure_generation_in_tx(
+                &tx,
+                &scan.generation,
+                &scan.source_namespace,
+                None,
+                &ContinuityReason::Initial,
+                false,
+                &scan.schema_version,
+                now,
+            )?;
+        }
 
         if excluded_by_policy || scan.coverage_state == CoverageState::Excluded {
             let excluded_count = scan.records.len();
@@ -975,19 +1005,15 @@ impl Journal {
         let mut continuity_reason = None;
 
         if scan.detect_replacement && scan.coverage_state != CoverageState::Failed {
-            let existing_schema: String = tx.query_row(
-                "SELECT schema_version FROM source_generations WHERE generation = ?1",
-                params![scan.generation],
-                |r| r.get(0),
-            )?;
-
-            let prior_heads = load_heads_ordered(&tx, &scan.generation, &scan.relation)?;
-            let detected = if !prior_heads.is_empty() && existing_schema != scan.schema_version {
+            let detected = if schema_changed {
                 Some(ContinuityReason::SchemaChanged)
-            } else if !prior_heads.is_empty() && !scan.records.is_empty() {
-                detect_replacement_reason(&prior_heads, scan)
             } else {
-                None
+                let prior_heads = load_heads_ordered(&tx, &scan.generation, &scan.relation)?;
+                if prior_heads.is_empty() {
+                    None
+                } else {
+                    detect_replacement_reason(&tx, &prior_heads, scan)?
+                }
             };
 
             if let Some(reason) = detected {
@@ -1018,7 +1044,6 @@ impl Journal {
                 if let Some(uid) = observe_in_tx(
                     &tx,
                     &account,
-                    budget,
                     &effective_generation,
                     &scan.relation,
                     &rec.local_key,
@@ -1114,6 +1139,17 @@ impl Journal {
 
     /// Records a standalone coverage declaration (for example a failed or excluded range).
     pub fn record_coverage(&mut self, range: &CoverageRangeInput) -> Result<i64> {
+        self.record_source_coverage("default", "v1", range)
+    }
+
+    pub fn record_source_coverage(
+        &mut self,
+        namespace: &str,
+        schema: &str,
+        range: &CoverageRangeInput,
+    ) -> Result<i64> {
+        validate_non_empty("source_namespace", namespace)?;
+        validate_non_empty("schema_version", schema)?;
         validate_non_empty("generation", &range.generation)?;
         validate_non_empty("relation", &range.relation)?;
         validate_non_empty("policy_version", &range.policy_version)?;
@@ -1125,11 +1161,11 @@ impl Journal {
         ensure_generation_in_tx(
             &tx,
             &range.generation,
-            "default",
+            namespace,
             None,
             &ContinuityReason::Initial,
             false,
-            "v1",
+            schema,
             now,
         )?;
         let range_id = insert_coverage_in_tx(
@@ -1156,8 +1192,9 @@ impl Journal {
         if let Some(gen) = generation {
             let mut stmt = self.conn.prepare(
                 "SELECT range_id, batch_id, generation, relation, range_start, range_end,
-                        state, scanned_count, mutated_count, policy_version, diagnostics, recorded_at_ms
-                   FROM coverage_ranges
+                        state, scanned_count, mutated_count, policy_version, diagnostics, recorded_at_ms,
+                        source_namespace, schema_version
+                   FROM coverage_ranges JOIN source_generations USING(generation)
                   WHERE generation = ?1
                   ORDER BY range_id ASC",
             )?;
@@ -1168,8 +1205,9 @@ impl Journal {
         } else {
             let mut stmt = self.conn.prepare(
                 "SELECT range_id, batch_id, generation, relation, range_start, range_end,
-                        state, scanned_count, mutated_count, policy_version, diagnostics, recorded_at_ms
-                   FROM coverage_ranges
+                        state, scanned_count, mutated_count, policy_version, diagnostics, recorded_at_ms,
+                        source_namespace, schema_version
+                   FROM coverage_ranges JOIN source_generations USING(generation)
                   ORDER BY range_id ASC",
             )?;
             let rows = stmt.query_map([], map_coverage_row)?;
@@ -1757,6 +1795,7 @@ impl Journal {
 
     /// Produces content-free operational diagnostics (pending bytes, oldest item, leases, gaps, objects).
     pub fn diagnostics(&self) -> Result<JournalDiagnostics> {
+        let _snapshot = self.conn.unchecked_transaction()?;
         let (active_destination, active_incarnation) = load_active_destination(&self.conn)?;
 
         let total_observations: i64 =
@@ -1768,34 +1807,12 @@ impl Journal {
             |r| r.get(0),
         )?;
 
-        let (pending_items, pending_payload_bytes, oldest_pending_observed_at_ms): (
-            i64,
-            i64,
-            Option<i64>,
-        ) = if let (Some(dest), Some(inc)) = (&active_destination, &active_incarnation) {
-            self.conn.query_row(
-                "SELECT COUNT(*), COALESCE(SUM(o.payload_len), 0), MIN(o.observed_at_ms)
-                   FROM observations o
-                  WHERE o.retained = 1
-                    AND o.rejected = 0
-                    AND NOT EXISTS (
-                        SELECT 1 FROM receipts r
-                         WHERE r.destination = ?1
-                           AND r.incarnation = ?2
-                           AND r.observation_uid = o.observation_uid
-                    )",
-                params![dest, inc],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?
-        } else {
-            self.conn.query_row(
-                "SELECT COUNT(*), COALESCE(SUM(payload_len), 0), MIN(observed_at_ms)
-                   FROM observations
-                  WHERE retained = 1 AND rejected = 0",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?
-        };
+        let (pending_items, pending_payload_bytes, oldest_pending_observed_at_ms, retained_payload_bytes, space_budget) = self.conn.query_row(
+            "SELECT pending_count,pending_bytes,(SELECT min(observed_at_ms) FROM live_pending),
+                    retained_payload_bytes,max_fact_bytes,max_object_bytes,metadata_reserve_bytes FROM journal_metadata",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?,r.get(3)?, SpaceBudget {
+                max_fact_bytes:r.get(4)?, max_object_bytes:r.get(5)?,metadata_reserve_bytes:r.get(6)?
+            })))?;
 
         let active_leases: i64 =
             self.conn
@@ -1850,7 +1867,10 @@ impl Journal {
         };
 
         let incomplete_coverage_ranges: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM coverage_ranges WHERE state IN ('partial', 'failed')",
+            "SELECT COUNT(*) FROM coverage_ranges c WHERE c.state IN ('partial','failed')
+                AND NOT EXISTS(SELECT 1 FROM coverage_ranges n WHERE n.generation=c.generation
+                    AND n.relation=c.relation AND n.range_start=c.range_start AND n.range_end=c.range_end
+                    AND n.range_id>c.range_id)",
             [],
             |r| r.get(0),
         )?;
@@ -1862,8 +1882,9 @@ impl Journal {
             active_incarnation,
             total_observations: usize::try_from(total_observations).unwrap_or(0),
             retained_observations: usize::try_from(retained_observations).unwrap_or(0),
-            pending_items: usize::try_from(pending_items).unwrap_or(0),
-            pending_payload_bytes: u64::try_from(pending_payload_bytes).unwrap_or(0),
+            retained_payload_bytes,
+            pending_items,
+            pending_payload_bytes,
             oldest_pending_observed_at_ms,
             active_leases: usize::try_from(active_leases).unwrap_or(0),
             rejected_items: usize::try_from(rejected_items).unwrap_or(0),
@@ -1877,12 +1898,14 @@ impl Journal {
             staged_object_bytes,
             unrecoverable_gap_count: usize::try_from(unrecoverable_gap_count).unwrap_or(0),
             incomplete_coverage_ranges: usize::try_from(incomplete_coverage_ranges).unwrap_or(0),
-            space_budget: self.space_budget,
+            space_budget,
         })
     }
 
     /// Deep integrity check: SQLite integrity, foreign keys, retained payload digests, and staged object files.
     pub fn audit(&self) -> Result<AuditReport> {
+        // Keep all counter and membership checks on one SQLite snapshot.
+        let snapshot = self.conn.unchecked_transaction()?;
         let mut issues = Vec::new();
 
         let integrity: String = self
@@ -1905,6 +1928,35 @@ impl Journal {
         };
         let foreign_keys_ok = fk_violations.is_empty();
         issues.extend(fk_violations);
+
+        // The hot path never scans history to determine how much space remains.
+        let (recorded,actual,staged):(u64,u64,u64)=self.conn.query_row(
+            "SELECT retained_payload_bytes,(SELECT coalesce(sum(byte_len),0) FROM payloads),staged_bytes FROM journal_metadata",[],
+            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        if recorded != actual {
+            issues.push(format!(
+                "retained byte counter mismatch: {recorded} vs {actual}"
+            ));
+        }
+        if staged != audited_staged_bytes(&self.conn)? {
+            issues.push("staged byte counter mismatch".into());
+        }
+        let inconsistent: bool = snapshot.query_row(
+            "SELECT pending_count<>(SELECT count(*) FROM live_pending)
+                 OR pending_bytes<>(SELECT coalesce(sum(payload_len),0) FROM live_pending)
+                 OR EXISTS (
+                    SELECT 1 FROM observations o LEFT JOIN live_pending w USING(observation_uid)
+                    WHERE (o.retained=1 AND o.rejected=0 AND NOT EXISTS(
+                        SELECT 1 FROM receipts r WHERE r.destination=m.active_destination
+                        AND r.incarnation=m.active_incarnation AND r.observation_uid=o.observation_uid
+                    )) <> (w.observation_uid IS NOT NULL)
+                    OR w.producer_seq<>o.producer_seq OR w.payload_len<>o.payload_len
+                    OR w.observed_at_ms<>o.observed_at_ms
+                 ) FROM journal_metadata m", [], |r|r.get(0))?;
+        if inconsistent {
+            issues.push("pending queue membership or counter mismatch".into());
+        }
+        snapshot.commit()?;
 
         // Verify every retained observation has a payload row.
         let dangling_retained: i64 = self.conn.query_row(
@@ -1997,7 +2049,7 @@ fn ensure_generation_in_tx(
     schema_version: &str,
     now: i64,
 ) -> Result<()> {
-    tx.execute(
+    let inserted = tx.execute(
         "INSERT OR IGNORE INTO source_generations (
             generation, source_namespace, predecessor, continuity_reason,
             provisional, schema_version, created_at_ms
@@ -2012,14 +2064,20 @@ fn ensure_generation_in_tx(
             now,
         ],
     )?;
+    if inserted == 0 {
+        let matches:bool=tx.query_row("SELECT source_namespace=? AND schema_version=? FROM source_generations WHERE generation=?",
+            params![source_namespace,schema_version,generation],|r|r.get(0))?;
+        ensure!(
+            matches,
+            "source binding mismatch; use a distinct generation"
+        );
+    }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn observe_in_tx(
     tx: &Transaction<'_>,
     account: &str,
-    budget: SpaceBudget,
     generation: &str,
     relation: &str,
     local_key: &str,
@@ -2029,66 +2087,36 @@ fn observe_in_tx(
     let payload_sha256 = sha256_hex(payload);
 
     let existing_head: Option<(String, String, i64)> = tx
-        .query_row(
+        .prepare_cached(
             "SELECT last_observation_uid, last_payload_sha256, record_seq
                FROM record_heads
               WHERE generation = ?1 AND relation = ?2 AND local_key = ?3",
-            params![generation, relation, local_key],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
+        )?
+        .query_row(params![generation, relation, local_key], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
         .optional()?;
 
     if let Some((_, ref last_sha, _)) = existing_head {
         if last_sha == &payload_sha256 {
-            tx.execute(
+            tx.prepare_cached(
                 "UPDATE record_heads
                     SET last_seen_at_ms = ?1
                   WHERE generation = ?2 AND relation = ?3 AND local_key = ?4",
-                params![now, generation, relation, local_key],
-            )?;
+            )?
+            .execute(params![now, generation, relation, local_key])?;
             return Ok(None);
         }
     }
 
-    // Check fact space budget while keeping the metadata reserve protected.
-    let payload_exists: bool = tx
-        .query_row(
-            "SELECT 1 FROM payloads WHERE payload_sha256 = ?1",
-            params![payload_sha256],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()?
-        .is_some();
-
-    if !payload_exists {
-        let current_bytes: i64 =
-            tx.query_row("SELECT COALESCE(SUM(byte_len), 0) FROM payloads", [], |r| {
-                r.get(0)
-            })?;
-        let current_u64 = u64::try_from(current_bytes).unwrap_or(0);
-        let limit = budget.effective_fact_payload_limit();
-        let new_bytes = payload.len() as u64;
-        ensure!(
-            current_u64.saturating_add(new_bytes) <= limit,
-            "fact space budget exceeded ({} + {} > {} effective bytes, metadata reserve {} bytes protected)",
-            current_u64,
-            new_bytes,
-            limit,
-            budget.metadata_reserve_bytes
-        );
-    }
-
-    let producer_seq: i64 = tx.query_row(
-        "SELECT next_producer_seq FROM journal_metadata WHERE singleton = 1",
-        [],
-        |r| r.get(0),
-    )?;
-    tx.execute(
-        "UPDATE journal_metadata SET next_producer_seq = ?1 WHERE singleton = 1",
-        params![producer_seq
+    // The payload_charge trigger checks the persisted budget on actual insertion.
+    let producer_seq: i64 = tx
+        .prepare_cached("SELECT next_producer_seq FROM journal_metadata WHERE singleton = 1")?
+        .query_row([], |r| r.get(0))?;
+    tx.prepare_cached("UPDATE journal_metadata SET next_producer_seq = ?1 WHERE singleton = 1")?
+        .execute(params![producer_seq
             .checked_add(1)
-            .ok_or_else(|| anyhow!("producer_seq overflow"))?],
-    )?;
+            .ok_or_else(|| anyhow!("producer_seq overflow"))?])?;
 
     let uid = format!("obs_{}", Uuid::new_v4().simple());
     let record_uid = derive_record_uid(account, generation, relation, local_key);
@@ -2098,34 +2126,34 @@ fn observe_in_tx(
     };
     let payload_len = i64::try_from(payload.len()).context("payload length exceeds i64")?;
 
-    tx.execute(
+    tx.prepare_cached(
         "INSERT OR IGNORE INTO payloads (payload_sha256, bytes, byte_len, created_at_ms)
          VALUES (?1, ?2, ?3, ?4)",
-        params![payload_sha256, payload, payload_len, now],
-    )?;
+    )?
+    .execute(params![payload_sha256, payload, payload_len, now])?;
 
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO observations (
             observation_uid, producer_seq, prior_uid, record_uid, generation,
             relation, local_key, record_seq, payload_sha256, payload_len,
             observed_at_ms, retained, rejected, attempts
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, 0, 0)",
-        params![
-            uid,
-            producer_seq,
-            prior_uid,
-            record_uid,
-            generation,
-            relation,
-            local_key,
-            record_seq,
-            payload_sha256,
-            payload_len,
-            now,
-        ],
-    )?;
+    )?
+    .execute(params![
+        uid,
+        producer_seq,
+        prior_uid,
+        record_uid,
+        generation,
+        relation,
+        local_key,
+        record_seq,
+        payload_sha256,
+        payload_len,
+        now,
+    ])?;
 
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO record_heads (
             generation, relation, local_key, record_uid, last_observation_uid,
             last_payload_sha256, record_seq, first_seen_at_ms, last_seen_at_ms
@@ -2135,17 +2163,17 @@ fn observe_in_tx(
             last_payload_sha256 = excluded.last_payload_sha256,
             record_seq = excluded.record_seq,
             last_seen_at_ms = excluded.last_seen_at_ms",
-        params![
-            generation,
-            relation,
-            local_key,
-            record_uid,
-            uid,
-            payload_sha256,
-            record_seq,
-            now,
-        ],
-    )?;
+    )?
+    .execute(params![
+        generation,
+        relation,
+        local_key,
+        record_uid,
+        uid,
+        payload_sha256,
+        record_seq,
+        now,
+    ])?;
 
     Ok(Some(uid))
 }
@@ -2159,13 +2187,11 @@ fn load_active_destination(conn: &Connection) -> Result<(Option<String>, Option<
     Ok(row)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn query_pending_items(
     conn: &Connection,
     account: &str,
     producer: &str,
     destination: Option<&str>,
-    incarnation: Option<&str>,
     (limit, max_bytes): (usize, usize),
     exclude_active_leases: bool,
     now_ms: i64,
@@ -2196,6 +2222,8 @@ fn query_pending_items(
             payload_sha256: r.get(2)?,
             account: account.to_string(),
             producer: producer.to_string(),
+            source_namespace: r.get(12)?,
+            source_schema_version: r.get(13)?,
             generation: r.get(3)?,
             relation: r.get(4)?,
             local_key: r.get(5)?,
@@ -2208,90 +2236,45 @@ fn query_pending_items(
         })
     };
 
-    match (destination, incarnation, exclude_active_leases) {
-        (Some(dest), Some(inc), false) => {
-            let mut stmt = conn.prepare(
-                "SELECT o.observation_uid, p.bytes, o.payload_sha256, o.generation,
-                        o.relation, o.local_key, o.record_uid, o.producer_seq,
-                        o.record_seq, o.prior_uid, o.observed_at_ms, o.attempts
-                   FROM observations o
-                   JOIN payloads p ON p.payload_sha256 = o.payload_sha256
-                  WHERE o.retained = 1
-                    AND o.rejected = 0
-                    AND NOT EXISTS (
-                        SELECT 1 FROM receipts r
-                         WHERE r.destination = ?1
-                           AND r.incarnation = ?2
-                           AND r.observation_uid = o.observation_uid
-                    )
-                  ORDER BY o.producer_seq ASC
-                  LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(params![dest, inc, limit_i64], map_row)?;
-            collect_bounded(rows, max_bytes)
-        }
-        (Some(dest), Some(inc), true) => {
-            let mut stmt = conn.prepare(
-                "SELECT o.observation_uid, p.bytes, o.payload_sha256, o.generation,
-                        o.relation, o.local_key, o.record_uid, o.producer_seq,
-                        o.record_seq, o.prior_uid, o.observed_at_ms, o.attempts
-                   FROM observations o
-                   JOIN payloads p ON p.payload_sha256 = o.payload_sha256
-                  WHERE o.retained = 1
-                    AND o.rejected = 0
-                    AND NOT EXISTS (
-                        SELECT 1 FROM receipts r
-                         WHERE r.destination = ?1
-                           AND r.incarnation = ?2
-                           AND r.observation_uid = o.observation_uid
-                    )
-                    AND NOT EXISTS (
-                        SELECT 1 FROM delivery_leases l
-                         WHERE l.observation_uid = o.observation_uid
-                           AND l.expires_at_ms > ?3
-                    )
-                  ORDER BY o.producer_seq ASC
-                  LIMIT ?4",
-            )?;
-            let rows = stmt.query_map(params![dest, inc, now_ms, limit_i64], map_row)?;
-            collect_bounded(rows, max_bytes)
-        }
-        (_, _, false) => {
-            let mut stmt = conn.prepare(
-                "SELECT o.observation_uid, p.bytes, o.payload_sha256, o.generation,
-                        o.relation, o.local_key, o.record_uid, o.producer_seq,
-                        o.record_seq, o.prior_uid, o.observed_at_ms, o.attempts
-                   FROM observations o
-                   JOIN payloads p ON p.payload_sha256 = o.payload_sha256
-                  WHERE o.retained = 1
-                    AND o.rejected = 0
-                  ORDER BY o.producer_seq ASC
-                  LIMIT ?1",
-            )?;
-            let rows = stmt.query_map(params![limit_i64], map_row)?;
-            collect_bounded(rows, max_bytes)
-        }
-        (_, _, true) => {
-            let mut stmt = conn.prepare(
-                "SELECT o.observation_uid, p.bytes, o.payload_sha256, o.generation,
-                        o.relation, o.local_key, o.record_uid, o.producer_seq,
-                        o.record_seq, o.prior_uid, o.observed_at_ms, o.attempts
-                   FROM observations o
-                   JOIN payloads p ON p.payload_sha256 = o.payload_sha256
-                  WHERE o.retained = 1
-                    AND o.rejected = 0
-                    AND NOT EXISTS (
-                        SELECT 1 FROM delivery_leases l
-                         WHERE l.observation_uid = o.observation_uid
-                           AND l.expires_at_ms > ?1
-                    )
-                  ORDER BY o.producer_seq ASC
-                  LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![now_ms, limit_i64], map_row)?;
-            collect_bounded(rows, max_bytes)
-        }
-    }
+    // The sender and leases read only the active queue. A query for an
+    // arbitrary destination instead evaluates that destination's receipts.
+    let (source, order) = match destination {
+        None => (
+            "live_pending w CROSS JOIN observations o ON o.observation_uid=w.observation_uid",
+            "w.producer_seq",
+        ),
+        Some(_) => ("observations o", "o.producer_seq"),
+    };
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT o.observation_uid,p.bytes,o.payload_sha256,o.generation,
+                o.relation,o.local_key,o.record_uid,o.producer_seq,
+                o.record_seq,o.prior_uid,o.observed_at_ms,o.attempts,
+                g.source_namespace,g.schema_version
+           FROM {source}
+           JOIN source_generations g ON g.generation=o.generation
+           JOIN payloads p ON p.payload_sha256=o.payload_sha256
+          WHERE o.retained=1 AND o.rejected=0
+            AND (?1 IS NULL OR NOT EXISTS (
+                SELECT 1 FROM receipts r JOIN destinations d ON d.destination=r.destination
+                AND d.active_incarnation=r.incarnation WHERE r.destination=?1 AND r.observation_uid=o.observation_uid
+            ))
+            AND NOT EXISTS (
+                SELECT 1 FROM observations prev
+                 WHERE prev.generation=o.generation AND prev.relation=o.relation
+                   AND prev.local_key=o.local_key AND prev.record_seq<o.record_seq
+                   AND prev.rejected=1
+            )
+            AND (?2=0 OR NOT EXISTS (
+                SELECT 1 FROM delivery_leases l WHERE l.observation_uid=o.observation_uid
+                  AND l.expires_at_ms>?3
+            ))
+          ORDER BY {order} LIMIT ?4"
+    ))?;
+    let rows = stmt.query_map(
+        params![destination, exclude_active_leases, now_ms, limit_i64],
+        map_row,
+    )?;
+    collect_bounded(rows, max_bytes)
 }
 
 fn apply_receipts_in_tx(
@@ -2307,11 +2290,8 @@ fn apply_receipts_in_tx(
     // Validate all UIDs exist before mutating destination or receipt state.
     for uid in &unique_ids {
         let exists: Option<i64> = tx
-            .query_row(
-                "SELECT 1 FROM observations WHERE observation_uid = ?1",
-                params![uid],
-                |r| r.get(0),
-            )
+            .prepare_cached("SELECT 1 FROM observations WHERE observation_uid = ?1")?
+            .query_row(params![uid], |r| r.get(0))
             .optional()?;
         if exists.is_none() {
             bail!("cannot acknowledge unknown observation uid: {uid}");
@@ -2321,23 +2301,18 @@ fn apply_receipts_in_tx(
     let (prev_active_dest, prev_active_inc) = load_active_destination(tx)?;
 
     let existing_dest_inc: Option<String> = tx
-        .query_row(
-            "SELECT active_incarnation FROM destinations WHERE destination = ?1",
-            params![destination],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT active_incarnation FROM destinations WHERE destination = ?1")?
+        .query_row(params![destination], |r| r.get(0))
         .optional()?;
 
     let (incarnation_changed, previous_incarnation) = match existing_dest_inc {
         None => {
-            tx.execute(
-                "INSERT INTO destinations (destination, active_incarnation, created_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?3)",
+            tx.prepare_cached("INSERT INTO destinations (destination, active_incarnation, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?3)")?.execute(
                 params![destination, incarnation, now],
             )?;
-            tx.execute(
-                "INSERT INTO destination_incarnations (destination, incarnation, predecessor_incarnation, activated_at_ms)
-                 VALUES (?1, ?2, NULL, ?3)",
+            tx.prepare_cached("INSERT INTO destination_incarnations (destination, incarnation, predecessor_incarnation, activated_at_ms)
+                 VALUES (?1, ?2, NULL, ?3)")?.execute(
                 params![destination, incarnation, now],
             )?;
             let replaced_other_dest = prev_active_dest
@@ -2349,44 +2324,41 @@ fn apply_receipts_in_tx(
             )
         }
         Some(prev) if prev == incarnation => {
-            tx.execute(
-                "UPDATE destinations SET updated_at_ms = ?1 WHERE destination = ?2",
-                params![now, destination],
-            )?;
-            (false, Some(prev))
+            tx.prepare_cached("UPDATE destinations SET updated_at_ms = ?1 WHERE destination = ?2")?
+                .execute(params![now, destination])?;
+            (prev_active_dest.as_deref() != Some(destination), Some(prev))
         }
         Some(prev) => {
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT OR IGNORE INTO destination_incarnations (
                     destination, incarnation, predecessor_incarnation, activated_at_ms
                  ) VALUES (?1, ?2, ?3, ?4)",
-                params![destination, incarnation, prev, now],
-            )?;
-            tx.execute(
+            )?
+            .execute(params![destination, incarnation, prev, now])?;
+            tx.prepare_cached(
                 "UPDATE destinations
                     SET active_incarnation = ?1, updated_at_ms = ?2
                   WHERE destination = ?3",
-                params![incarnation, now, destination],
-            )?;
+            )?
+            .execute(params![incarnation, now, destination])?;
             (true, Some(prev))
         }
     };
 
-    tx.execute(
+    tx.prepare_cached(
         "UPDATE journal_metadata
             SET active_destination = ?1, active_incarnation = ?2
           WHERE singleton = 1",
-        params![destination, incarnation],
-    )?;
+    )?
+    .execute(params![destination, incarnation])?;
 
     let mut newly_acked = 0usize;
     let mut already_acked = 0usize;
 
     for uid in &unique_ids {
-        let inserted = tx.execute(
-            "INSERT OR IGNORE INTO receipts (
+        let inserted = tx.prepare_cached("INSERT OR IGNORE INTO receipts (
                 destination, incarnation, observation_uid, receipt_class, receipt_class_rank, acked_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?.execute(
             params![destination, incarnation, uid, class.as_str(), class.rank(), now],
         )?;
         if inserted > 0 {
@@ -2395,23 +2367,19 @@ fn apply_receipts_in_tx(
             already_acked += 1;
         }
 
-        tx.execute(
-            "DELETE FROM delivery_leases WHERE observation_uid = ?1",
-            params![uid],
-        )?;
-        tx.execute(
-            "DELETE FROM delivery_rejections WHERE observation_uid = ?1",
-            params![uid],
-        )?;
-        tx.execute(
+        tx.prepare_cached("DELETE FROM delivery_leases WHERE observation_uid = ?1")?
+            .execute(params![uid])?;
+        tx.prepare_cached("DELETE FROM delivery_rejections WHERE observation_uid = ?1")?
+            .execute(params![uid])?;
+        tx.prepare_cached(
             "UPDATE observations SET rejected = 0 WHERE observation_uid = ?1 AND rejected = 1",
-            params![uid],
-        )?;
-        tx.execute(
+        )?
+        .execute(params![uid])?;
+        tx.prepare_cached(
             "DELETE FROM unrecoverable_gaps
               WHERE destination = ?1 AND incarnation = ?2 AND observation_uid = ?3",
-            params![destination, incarnation, uid],
-        )?;
+        )?
+        .execute(params![destination, incarnation, uid])?;
     }
 
     // On incarnation or destination switch, record any compacted observations previously
@@ -2525,7 +2493,7 @@ fn load_heads_ordered(
         "SELECT local_key, last_payload_sha256
            FROM record_heads
           WHERE generation = ?1 AND relation = ?2
-          ORDER BY first_seen_at_ms ASC, local_key ASC",
+          ORDER BY first_seen_at_ms ASC, local_key ASC LIMIT 16",
     )?;
     let rows = stmt.query_map(params![generation, relation], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -2535,9 +2503,10 @@ fn load_heads_ordered(
 
 /// Evaluates bounded historical anchors and completeness to detect source replacement or shrinkage.
 fn detect_replacement_reason(
+    conn: &Connection,
     prior_heads: &[(String, String)],
     scan: &InventoryScan,
-) -> Option<ContinuityReason> {
+) -> Result<Option<ContinuityReason>> {
     let mut incoming: HashMap<&str, String> = HashMap::with_capacity(scan.records.len());
     for rec in &scan.records {
         incoming.insert(rec.local_key.as_str(), sha256_hex(&rec.payload));
@@ -2570,26 +2539,28 @@ fn detect_replacement_reason(
 
     if overlapping > 0 && mismatched == overlapping && (overlapping >= 2 || prior_heads.len() == 1)
     {
-        return Some(ContinuityReason::Replacement);
+        return Ok(Some(ContinuityReason::Replacement));
     }
     if overlapping >= 4 && mismatched * 2 >= overlapping {
-        return Some(ContinuityReason::AnchorMismatch);
+        return Ok(Some(ContinuityReason::AnchorMismatch));
     }
+    // Even an empty range beyond the sampled prefix can have lost records.
     if scan.coverage_state == CoverageState::Complete
-        && missing_in_full_scan > 0
-        && scan.records.len() < prior_heads.len()
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM record_heads WHERE generation=? AND relation=? AND local_key BETWEEN ? AND ? LIMIT 1 OFFSET ?)",
+            params![scan.generation,scan.relation,scan.range_start,scan.range_end,i64::try_from(scan.records.len())?],|r|r.get::<_,bool>(0))?
     {
-        return Some(ContinuityReason::RangeShrank);
+        return Ok(Some(ContinuityReason::RangeShrank));
     }
     if scan.coverage_state == CoverageState::Complete
         && overlapping == 0
         && missing_in_full_scan == sample_limit
         && sample_limit > 0
     {
-        return Some(ContinuityReason::Replacement);
+        return Ok(Some(ContinuityReason::Replacement));
     }
 
-    None
+    Ok(None)
 }
 
 fn allocate_branched_generation(tx: &Transaction<'_>, base: &str) -> Result<String> {
@@ -2694,6 +2665,8 @@ fn map_coverage_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CoverageRange> {
     let scanned: i64 = r.get(7)?;
     let mutated: i64 = r.get(8)?;
     Ok(CoverageRange {
+        source_namespace: r.get(12)?,
+        source_schema_version: r.get(13)?,
         range_id: r.get(0)?,
         batch_id: r.get(1)?,
         generation: r.get(2)?,
@@ -2736,6 +2709,14 @@ fn map_object_obligation_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ObjectOb
 }
 
 fn current_staged_object_bytes(conn: &Connection) -> Result<u64> {
+    Ok(
+        conn.query_row("SELECT staged_bytes FROM journal_metadata", [], |r| {
+            r.get(0)
+        })?,
+    )
+}
+
+fn audited_staged_bytes(conn: &Connection) -> Result<u64> {
     let bytes: i64 = conn.query_row(
         "SELECT COALESCE(SUM(byte_len), 0)
            FROM (

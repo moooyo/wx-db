@@ -117,9 +117,27 @@ impl Journal {
     ) -> Result<OutboundPlan> {
         self.check_destination(uid, incarnation)?;
         let pending_facts: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM observations o WHERE o.retained=1 AND o.rejected=0
-             AND NOT EXISTS(SELECT 1 FROM receipts r WHERE r.observation_uid=o.observation_uid
-                 AND r.destination=?1 AND r.incarnation=?2))",
+            "SELECT EXISTS(
+                SELECT 1
+                  FROM live_pending w
+                  CROSS JOIN observations o ON o.observation_uid = w.observation_uid
+                 WHERE o.retained = 1
+                   AND o.rejected = 0
+                   AND NOT EXISTS (
+                       SELECT 1 FROM receipts r
+                        WHERE r.observation_uid = o.observation_uid
+                          AND r.destination = ?1
+                          AND r.incarnation = ?2
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM observations prev
+                        WHERE prev.generation = o.generation
+                          AND prev.relation = o.relation
+                          AND prev.local_key = o.local_key
+                          AND prev.record_seq < o.record_seq
+                          AND prev.rejected = 1
+                   )
+            )",
             params![uid, incarnation],
             |r| r.get(0),
         )?;
@@ -133,6 +151,16 @@ impl Journal {
             waiting_objects,
             next_retry_at_ms,
         })
+    }
+
+    /// Counts observations currently quarantined by permanent delivery rejections.
+    pub fn unresolved_rejection_count(&self) -> Result<usize> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM observations WHERE rejected = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(0))
     }
 
     /// Do not offer bytes until the corresponding immutable attachment fact is accepted.

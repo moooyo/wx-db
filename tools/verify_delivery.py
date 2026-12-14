@@ -72,7 +72,9 @@ def run(binary, work):
     check(status['pending_items'] == 0 and status['pending_objects'] == 2, status)
     check(call(*archive, 'coverage')[0]['unavailable_objects'] == 1, 'partial became visible')
     backup = work / 'partial'
-    check(call(*archive, 'backup', backup)[0]['missing'] == [digest], 'partial entered backup')
+    point = call(*archive, 'backup', backup)[0]
+    check(not point['complete'] and point['missing'] == [digest], 'partial entered backup')
+    call(*archive, 'verify-bundle', backup, ok=False)
     observe('message', 'new', room='r', sender='p', time=2, order=2, text='meeting')
     service = subprocess.Popen([*archive, 'serve', '--port', '0', '--delivery'],
                                stderr=subprocess.PIPE, text=True)
@@ -92,7 +94,8 @@ def run(binary, work):
 
         live = [*transport, '--live']
         resume = call(*push, '--once', *live)[0]
-        check(resume == dict(facts=1, verified=1, sent_bytes=11, resumed_at=chunk, failed_objects=0),
+        check(resume == dict(facts=1, rejected_facts=0, verified=1, sent_bytes=11, resumed_at=chunk,
+                             failed_objects=0),
               resume)
         wait_for(lambda: get('status')['media_revision'] > 0, 'object-only notification missing')
         check(get('search?text=meeting')['total'] == 2, 'fact backlog stalled behind media')
@@ -142,7 +145,8 @@ def run(binary, work):
     check(call(*restored, 'audit') == call(*archive, 'audit'), 'restore repair did not converge')
     check(call(*producer, 'status')[0]['pending_objects'] == 0, 'unconfirmed originals')
     verify_media_isolation(binary, work)
-    print('PASS: pinned delivery, 4 MiB restart, shared bytes, live query, follow, sender lock, restore repair and media isolation')
+    verify_conflict_and_remote_corruption(binary, work)
+    print('PASS: pinned delivery, 4 MiB restart, shared bytes, live query, follow, sender lock, restore repair, media isolation, fact conflict quarantine and remote object corruption backoff')
 
 
 def verify_media_isolation(binary, work):
@@ -287,6 +291,176 @@ def verify_media_isolation(binary, work):
     call(*producer, 'push', *pins(alt_id), '--', *alt_archive, 'receive-stream')
     check(call(*producer, 'status')[0]['pending_objects'] == 0, 'switch target drain incomplete')
     check(call(*alt_archive, 'audit')[0]['missing'] == [], 'switch target missing objects')
+
+
+def verify_conflict_and_remote_corruption(binary, work):
+    queue = work / 'lr-queue'
+    root = work / 'lr-vault'
+    snapshot = work / 'lr-rows.jsonl'
+    producer = [binary, '--root', queue, 'producer', '--account', 'test', '--producer', 'mac']
+    archive = [binary, '--root', root]
+
+    def call(*cmd, ok=True):
+        result = subprocess.run(cmd, capture_output=True, timeout=25)
+        if not ok:
+            check(result.returncode != 0, f'expected failure: {cmd}')
+            return
+        check(result.returncode == 0, result.stderr.decode())
+        return [json.loads(s) for s in result.stdout.splitlines()]
+
+    def observe(stream, record, **fields):
+        snapshot.write_text(json.dumps(dict(generation='one', stream=stream, record=record,
+                                            payload=fields)) + '\n', encoding='utf8')
+        call(*producer, 'observe', snapshot)
+        return call(*producer, 'head', 'one', stream, record)[0]['last_observation_uid']
+
+    def pins(identity):
+        return ['--destination', identity['uid'], '--incarnation', identity['incarnation']]
+
+    def wait_for(predicate, detail, limit=15):
+        until = time.monotonic() + limit
+        while time.monotonic() < until:
+            if predicate():
+                return
+            time.sleep(.1)
+        raise RuntimeError(detail)
+
+    ident = call(*archive, 'init', '--account', 'test')[0]
+    push = [*producer, 'push', *pins(ident)]
+    transport = ['--', *archive, 'receive-stream']
+
+    # Pre-seed a conflicting coordinate at (mac, one, message, conflict, v1).
+    pre_file = work / 'pre.jsonl'
+    pre_fact = dict(uid='obs_preexisting_conflict', account='test', producer='mac',
+                    generation='one', stream='message', record='conflict', version=1,
+                    observed=1, payload=dict(room='r', sender='p', time=1, order=1,
+                                             text='preexisting'))
+    pre_file.write_text(json.dumps(pre_fact) + '\n', encoding='utf8')
+    call(*archive, 'import', pre_file)
+
+    # Observe conflicting v1, same-key successor v2, and unrelated healthy message.
+    observe('message', 'conflict', room='r', sender='p', time=2, order=2, text='bad-v1')
+    observe('message', 'conflict', room='r', sender='p', time=3, order=3, text='blocked-v2')
+    good1 = observe('message', 'good1', room='r', sender='p', time=4, order=4, text='good-one')
+
+    # Non-follow drain must quarantine conflict v1, block successor v2, deliver good1, and exit non-zero.
+    call(*push, *transport, ok=False)
+    check(call(*archive, 'status')[0]['head'] == 2, 'expected preexisting + good1 only')
+    check(call(*archive, 'fact', good1)[0]['fact']['uid'] == good1, 'good1 missing')
+    status = call(*producer, 'status')[0]
+    check(status['rejected_items'] == 1 and status['pending_items'] == 1, status)
+
+    # Second immediate non-follow drain must still fail while unresolved rejection remains.
+    call(*push, *transport, ok=False)
+
+    # Follow mode must not busy-poll when only rejected/blocked records remain, must stay quiet
+    # on another same-key successor, and must promptly deliver a new unrelated record.
+    spawn_log = work / 'lr-spawns.log'
+    count_wrapper = ('import os,pathlib,sys; '
+                     'p=pathlib.Path(sys.argv[1]); '
+                     'open(p,"a",encoding="utf8").write("x\\n"); '
+                     'os.execv(sys.argv[2],sys.argv[2:])')
+    follower = subprocess.Popen(
+        [*push, '--follow', '--', sys.executable, '-I', '-c', count_wrapper,
+         spawn_log, *transport[1:]],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        time.sleep(3.5)
+        spawns_idle = len(spawn_log.read_text(encoding='utf8').splitlines())
+        check(spawns_idle <= 2, f'follow busy-polled on quarantined conflict: {spawns_idle}')
+
+        observe('message', 'conflict', room='r', sender='p', time=5, order=5, text='blocked-v3')
+        time.sleep(2.5)
+        spawns_blocked = len(spawn_log.read_text(encoding='utf8').splitlines())
+        check(spawns_blocked == spawns_idle,
+              f'follow spawned transport for blocked same-key successor: {spawns_idle} -> {spawns_blocked}')
+
+        observe('message', 'good2', room='r', sender='p', time=6, order=6, text='good-two')
+        wait_for(lambda: call(*archive, 'status')[0]['head'] == 3,
+                 'follow stalled unrelated message behind quarantined conflict')
+    finally:
+        if follower.poll() is None:
+            follower.send_signal(signal.SIGTERM)
+            try:
+                follower.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                follower.kill()
+                follower.wait()
+                raise
+
+    # LR04: remote pre-existing corrupted object backs off independently without being overwritten
+    # while healthy media continues, and recovers once repaired remotely.
+    m_queue = work / 'lr04-queue'
+    m_root = work / 'lr04-vault'
+    m_producer = [binary, '--root', m_queue, 'producer', '--account', 'test', '--producer', 'mac']
+    m_archive = [binary, '--root', m_root]
+    m_id = call(*m_archive, 'init', '--account', 'test')[0]
+    m_push = [*m_producer, 'push', *pins(m_id)]
+    m_transport = ['--', *m_archive, 'receive-stream']
+
+    def m_observe(stream, record, **fields):
+        snapshot.write_text(json.dumps(dict(generation='one', stream=stream, record=record,
+                                            payload=fields)) + '\n', encoding='utf8')
+        call(*m_producer, 'observe', snapshot)
+        return call(*m_producer, 'head', 'one', stream, record)[0]['last_observation_uid']
+
+    msg_uid = m_observe('message', 'm1', room='r', sender='p', time=1, order=1, text='lr04')
+    call(*m_push, '--once', *m_transport)
+    handle = call(*m_archive, 'fact', msg_uid)[0]['anchor']
+
+    bad_data = b'remote-preexisting-corrupt-original'
+    good_data = b'remote-healthy-original'
+    bad_hash = hashlib.sha256(bad_data).hexdigest()
+    good_hash = hashlib.sha256(good_data).hexdigest()
+    bad_src = work / 'lr04-bad.bin'
+    good_src = work / 'lr04-good.bin'
+    bad_src.write_bytes(bad_data)
+    good_src.write_bytes(good_data)
+
+    # Pre-seed bad_data in archive, then corrupt the stored remote object file on disk.
+    call(*m_archive, 'put', bad_src)
+    remote_bad_path = m_root / 'objects' / bad_hash[:2] / bad_hash
+    corrupt_bytes = bytes([bad_data[0] ^ 0xff]) + bad_data[1:]
+    remote_bad_path.write_bytes(corrupt_bytes)
+
+    bad_uid = m_observe('attachment', 'bad', target=handle, slot='bad', room='r', role='original',
+                        media_kind='file', hash=bad_hash)
+    call(*m_producer, 'stage', bad_uid, bad_src)
+    good_uid = m_observe('attachment', 'good', target=handle, slot='good', room='r', role='original',
+                         media_kind='file', hash=good_hash)
+    call(*m_producer, 'stage', good_uid, good_src)
+
+    # Non-follow drain must isolate bad remote object, deliver good object, leave corrupt bytes untouched, and fail.
+    call(*m_push, *m_transport, ok=False)
+    check(remote_bad_path.read_bytes() == corrupt_bytes, 'remote corrupted original was overwritten')
+    good_remote_path = m_root / 'objects' / good_hash[:2] / good_hash
+    check(good_remote_path.read_bytes() == good_data, 'good object was not delivered')
+    m_status = call(*m_producer, 'status')[0]
+    check(m_status['pending_objects'] == 1 and m_status['failed_objects'] == 1
+          and m_status['waiting_objects'] == 1, m_status)
+    failures = call(*m_producer, 'failures')[0]
+    check(len(failures) == 1 and 'remote existing object corrupt' in failures[0]['last_error'],
+          failures)
+
+    # Repair remote original on disk; follow wakes on backoff schedule and verifies cleanly.
+    remote_bad_path.write_bytes(bad_data)
+    follower2 = subprocess.Popen([*m_push, '--follow', *m_transport],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        wait_for(lambda: call(*m_producer, 'status')[0]['pending_objects'] == 0,
+                 'follow did not verify repaired remote original', limit=20)
+        repaired = call(*m_producer, 'status')[0]
+        check(repaired['failed_objects'] == 0 and repaired['waiting_objects'] == 0, repaired)
+    finally:
+        if follower2.poll() is None:
+            follower2.send_signal(signal.SIGTERM)
+            try:
+                follower2.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                follower2.kill()
+                follower2.wait()
+                raise
+    check(call(*m_archive, 'audit')[0]['missing'] == [], 'archive audit failed after remote repair')
 
 
 if __name__ == '__main__':

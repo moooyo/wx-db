@@ -1,6 +1,8 @@
 # wx-db V2 — Archive architecture
 
-**Status:** Final design baseline · 2026-12-14 · implementation and release qualification pending.
+**Status:** Normative design baseline · 2026-12-14 · implementation in progress, release qualification pending.
+
+**Long-running operation:** The [long-running archive contract](long-running-architecture.md) is part of this design. It governs readiness, workload isolation, multi-dimensional recovery points, protection evidence, storage pressure, safe reclamation and upgrades. It takes precedence over any interpretation of a receipt rank or single high-water mark as permission to delete data.
 
 **Scope:** Greenfield implementation, fresh archives only.
 
@@ -61,7 +63,7 @@ These are responsibility boundaries, not services. Four execution owners are suf
 
 **Standalone macOS:** persist source heads, coverage, progress and new facts in the same local Archive transaction. A local receipt does not require a second queue copy or network hop. Outstanding object obligations still survive restart.
 
-**Mac collector → Linux archive host:** persist observations and delivery obligations in a separate producer journal. Send to the same Archive append contract over a private, authenticated, encrypted channel. Compact acknowledged items only at the configured receipt class. Retain source heads, continuity evidence and pending object obligations. Both modes use the same input model and must converge on the same facts and decisions.
+**Mac collector → Linux archive host:** persist observations and delivery obligations in a separate producer journal. Send to the same Archive append contract over a private, authenticated, encrypted channel. Compaction requires explicit policy and current independent protection evidence for each item, not receipt rank alone. Retain source heads, continuity evidence and pending object obligations. Both modes use the same input model and must converge on the same facts and decisions.
 
 Use one local writer owner for each store, short write transactions, bounded command queues and read-only query connections. Run blocking SQLite and file work off async request executors. A request never holds a journal/database mutex across network I/O, model work or a whole source scan. CLI maintenance goes through the owning service or acquires exclusive offline ownership. Index generation changes belong to that same coordinator.
 

@@ -7,6 +7,8 @@ use std::io::{BufRead, Read, Write};
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceRow {
+    pub source_namespace: Option<String>,
+    pub source_schema_version: Option<String>,
     pub generation: String,
     pub stream: String,
     pub record: String,
@@ -32,8 +34,19 @@ pub fn capture(j: &mut Journal, mut input: impl BufRead) -> Result<usize> {
         }
         ensure!(r.payload.is_object(), "expected object payload");
         let payload = serde_json::to_vec(&r.payload)?;
-        if j.observe(&r.generation, &r.stream, &r.record, &payload)?
-            .is_some()
+        ensure!(
+            r.source_namespace.is_some() == r.source_schema_version.is_some(),
+            "incomplete source binding"
+        );
+        if j.observe_source(
+            r.source_namespace.as_deref().unwrap_or("default"),
+            r.source_schema_version.as_deref().unwrap_or("v1"),
+            &r.generation,
+            &r.stream,
+            &r.record,
+            &payload,
+        )?
+        .is_some()
         {
             n += 1;
         }
@@ -56,7 +69,13 @@ pub fn batch(j: &Journal) -> Result<Vec<Vec<u8>>> {
             observed: item.observed_at_ms,
             payload: serde_json::from_slice(&item.payload)?,
         };
-        let raw = serde_json::to_vec(&f)?;
+        let raw = serde_json::to_vec(&crate::provenance::Envelope {
+            fact: &f,
+            source_namespace: &item.source_namespace,
+            source_schema_version: &item.source_schema_version,
+            producer_seq: Some(item.producer_seq),
+            prior_uid: item.prior_uid.as_deref(),
+        })?;
         Fact::parse(&raw)?;
         used += raw.len() + 1;
         if used > 16 * 1024 * 1024 {
@@ -174,7 +193,16 @@ pub fn write_coverage(j: &Journal, mut out: impl Write) -> Result<()> {
             observed: r.recorded_at_ms,
             payload: serde_json::json!({"relation":r.relation,"start":r.range_start,"end":r.range_end,"state":r.state,"scanned":r.scanned_count,"policy":r.policy_version}),
         };
-        serde_json::to_writer(&mut out, &f)?;
+        serde_json::to_writer(
+            &mut out,
+            &crate::provenance::Envelope {
+                fact: &f,
+                source_namespace: &r.source_namespace,
+                source_schema_version: &r.source_schema_version,
+                producer_seq: None,
+                prior_uid: None,
+            },
+        )?;
         out.write_all(b"\n")?;
     }
     out.flush()?;

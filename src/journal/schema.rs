@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use super::types::{CapturePolicy, SpaceBudget};
 
 pub const JOURNAL_FORMAT_ID: &str = "wx-db-v2-journal";
-pub const JOURNAL_FORMAT_VERSION: i64 = 2;
+pub const JOURNAL_FORMAT_VERSION: i64 = 3;
 pub const JOURNAL_DB_FILENAME: &str = "journal.db";
 pub const STAGED_DIR_NAME: &str = "staged";
 
@@ -19,6 +19,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "source_generations",
     "payloads",
     "observations",
+    "live_pending",
     "record_heads",
     "delivery_leases",
     "destinations",
@@ -48,6 +49,10 @@ CREATE TABLE journal_metadata (
     max_object_bytes INTEGER NOT NULL CHECK (max_object_bytes >= 0),
     metadata_reserve_bytes INTEGER NOT NULL CHECK (metadata_reserve_bytes >= 0),
     excluded_relations_json TEXT NOT NULL,
+    retained_payload_bytes INTEGER NOT NULL DEFAULT 0 CHECK(retained_payload_bytes >= 0),
+    staged_bytes INTEGER NOT NULL DEFAULT 0 CHECK(staged_bytes >= 0),
+    pending_count INTEGER NOT NULL DEFAULT 0 CHECK(pending_count >= 0),
+    pending_bytes INTEGER NOT NULL DEFAULT 0 CHECK(pending_bytes >= 0),
     created_at_ms INTEGER NOT NULL
 ) STRICT;
 
@@ -68,6 +73,17 @@ CREATE TABLE payloads (
     byte_len INTEGER NOT NULL CHECK (byte_len >= 0),
     created_at_ms INTEGER NOT NULL
 ) STRICT;
+
+-- Charge exact content once. Admission uses the persisted budget even if
+-- another process changed it after this journal handle was opened.
+CREATE TRIGGER payload_charge AFTER INSERT ON payloads BEGIN
+    UPDATE journal_metadata SET retained_payload_bytes=retained_payload_bytes+NEW.byte_len;
+    SELECT RAISE(ABORT,'fact space budget exceeded') FROM journal_metadata
+        WHERE retained_payload_bytes > max(0,max_fact_bytes-metadata_reserve_bytes);
+END;
+CREATE TRIGGER payload_release AFTER DELETE ON payloads BEGIN
+    UPDATE journal_metadata SET retained_payload_bytes=retained_payload_bytes-OLD.byte_len;
+END;
 
 CREATE TABLE observations (
     observation_uid TEXT PRIMARY KEY,
@@ -92,6 +108,8 @@ CREATE INDEX idx_observations_record_seq
     ON observations(generation, relation, local_key, record_seq);
 CREATE INDEX idx_observations_pending
     ON observations(retained, rejected, producer_seq);
+CREATE INDEX rejected_predecessors
+    ON observations(generation,relation,local_key,record_seq) WHERE rejected=1;
 CREATE INDEX idx_observations_payload_retained
     ON observations(payload_sha256, retained);
 
@@ -111,7 +129,7 @@ CREATE TABLE record_heads (
 ) STRICT;
 
 CREATE INDEX idx_record_heads_gen_rel
-    ON record_heads(generation, relation);
+    ON record_heads(generation, relation, first_seen_at_ms, local_key);
 
 CREATE TABLE delivery_leases (
     observation_uid TEXT PRIMARY KEY,
@@ -154,6 +172,49 @@ CREATE TABLE receipts (
 
 CREATE INDEX idx_receipts_dest_inc_obs
     ON receipts(destination, incarnation, observation_uid, receipt_class_rank);
+
+-- Active destination only. Blocked successors remain obligations, not receipts.
+CREATE TABLE live_pending (
+    producer_seq INTEGER PRIMARY KEY,
+    observation_uid TEXT UNIQUE NOT NULL REFERENCES observations(observation_uid),
+    payload_len INTEGER NOT NULL,
+    observed_at_ms INTEGER NOT NULL
+) STRICT;
+CREATE INDEX pending_age ON live_pending(observed_at_ms);
+CREATE TRIGGER pending_charge AFTER INSERT ON live_pending BEGIN
+    UPDATE journal_metadata SET pending_count=pending_count+1,pending_bytes=pending_bytes+NEW.payload_len;
+END;
+CREATE TRIGGER pending_release AFTER DELETE ON live_pending BEGIN
+    UPDATE journal_metadata SET pending_count=pending_count-1,pending_bytes=pending_bytes-OLD.payload_len;
+END;
+CREATE TRIGGER pending_capture AFTER INSERT ON observations WHEN NEW.retained=1 AND NEW.rejected=0 BEGIN
+    INSERT INTO live_pending VALUES(NEW.producer_seq,NEW.observation_uid,NEW.payload_len,NEW.observed_at_ms);
+END;
+CREATE TRIGGER pending_state AFTER UPDATE OF rejected,retained ON observations
+WHEN OLD.rejected<>NEW.rejected OR OLD.retained<>NEW.retained BEGIN
+    DELETE FROM live_pending WHERE producer_seq=OLD.producer_seq;
+    INSERT INTO live_pending SELECT NEW.producer_seq,NEW.observation_uid,NEW.payload_len,NEW.observed_at_ms
+        FROM journal_metadata m WHERE NEW.retained=1 AND NEW.rejected=0 AND NOT EXISTS (
+            SELECT 1 FROM receipts r WHERE r.destination=m.active_destination
+                AND r.incarnation=m.active_incarnation AND r.observation_uid=NEW.observation_uid
+        );
+END;
+CREATE TRIGGER pending_receipt AFTER INSERT ON receipts WHEN EXISTS (
+    SELECT 1 FROM journal_metadata WHERE active_destination=NEW.destination AND active_incarnation=NEW.incarnation
+) BEGIN
+    DELETE FROM live_pending WHERE observation_uid=NEW.observation_uid;
+END;
+-- The first binding has no earlier receipts. Only reoffers need to scan history.
+CREATE TRIGGER pending_rebind AFTER UPDATE OF active_destination,active_incarnation ON journal_metadata
+WHEN OLD.active_destination IS NOT NULL AND (OLD.active_destination IS NOT NEW.active_destination
+    OR OLD.active_incarnation IS NOT NEW.active_incarnation) BEGIN
+    DELETE FROM live_pending;
+    INSERT INTO live_pending SELECT producer_seq,observation_uid,payload_len,observed_at_ms
+        FROM observations o WHERE retained=1 AND rejected=0 AND NOT EXISTS (
+            SELECT 1 FROM receipts r WHERE r.destination=NEW.active_destination
+                AND r.incarnation=NEW.active_incarnation AND r.observation_uid=o.observation_uid
+        );
+END;
 
 CREATE TABLE delivery_rejections (
     observation_uid TEXT PRIMARY KEY,
@@ -210,6 +271,8 @@ CREATE TABLE coverage_ranges (
 
 CREATE INDEX idx_coverage_ranges_gen_rel
     ON coverage_ranges(generation, relation, range_id);
+CREATE INDEX idx_coverage_exact_range
+    ON coverage_ranges(generation, relation, range_start, range_end, range_id);
 
 CREATE TABLE extraction_cursors (
     generation TEXT NOT NULL,
@@ -239,6 +302,24 @@ CREATE INDEX idx_object_obligations_sha
     ON object_obligations(object_sha256, state);
 CREATE INDEX idx_pending_upload_order
     ON object_obligations(created_at_ms, obligation_id) WHERE state='staged';
+
+-- Multiple bindings share one physical staged file. A charge is created
+-- on the first live reference and released on the last reclamation.
+CREATE TRIGGER staged_charge AFTER INSERT ON object_obligations
+WHEN NEW.state='staged' AND NOT EXISTS (
+    SELECT 1 FROM object_obligations WHERE object_sha256=NEW.object_sha256
+        AND state='staged' AND obligation_id<>NEW.obligation_id
+) BEGIN
+    UPDATE journal_metadata SET staged_bytes=staged_bytes+NEW.byte_len;
+    SELECT RAISE(ABORT,'object space budget exceeded') FROM journal_metadata
+        WHERE staged_bytes > max_object_bytes;
+END;
+CREATE TRIGGER staged_release AFTER UPDATE OF state ON object_obligations
+WHEN OLD.state='staged' AND NEW.state<>'staged' AND NOT EXISTS (
+    SELECT 1 FROM object_obligations WHERE object_sha256=OLD.object_sha256 AND state='staged'
+) BEGIN
+    UPDATE journal_metadata SET staged_bytes=staged_bytes-OLD.byte_len;
+END;
 
 CREATE TABLE object_receipts (
     destination TEXT NOT NULL,
@@ -362,6 +443,29 @@ pub fn validate_existing_readonly(
         );
     }
 
+    for trigger in [
+        "payload_charge",
+        "payload_release",
+        "staged_charge",
+        "staged_release",
+        "pending_charge",
+        "pending_release",
+        "pending_capture",
+        "pending_receipt",
+        "pending_state",
+        "pending_rebind",
+    ] {
+        let exists: bool = conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name=?)",
+            )?
+            .query_row([trigger], |row| row.get(0))?;
+        ensure!(
+            exists,
+            "refusing incomplete journal: missing trigger `{trigger}`"
+        );
+    }
+
     struct RawMetadataRow {
         format_id: String,
         format_version: i64,
@@ -457,6 +561,7 @@ pub fn configure_and_verify_pragmas(conn: &Connection) -> Result<()> {
 
     conn.execute_batch(
         "PRAGMA synchronous = FULL;
+         PRAGMA fullfsync = ON;
          PRAGMA foreign_keys = ON;",
     )
     .context("failed to set durability pragmas")?;

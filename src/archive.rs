@@ -11,7 +11,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const FORMAT: i64 = 2;
+const FORMAT: i64 = 3;
 const MAGIC: i64 = 0x57584442;
 const MAX_FACT: usize = 16 * 1024 * 1024;
 const SCHEMA: &str = r#"
@@ -25,7 +25,14 @@ CREATE TABLE facts(
 CREATE INDEX by_stream ON facts(stream,seq);
 CREATE TRIGGER immutable_update BEFORE UPDATE ON facts BEGIN SELECT RAISE(ABORT,'immutable fact'); END;
 CREATE TRIGGER immutable_delete BEFORE DELETE ON facts BEGIN SELECT RAISE(ABORT,'immutable fact'); END;
-CREATE TABLE objects(hash TEXT PRIMARY KEY, bytes INTEGER NOT NULL CHECK(bytes>=0)) STRICT;
+CREATE TABLE objects(
+ hash TEXT PRIMARY KEY,
+ bytes INTEGER NOT NULL CHECK(bytes>=0),
+ revision INTEGER NOT NULL UNIQUE CHECK(revision>0)
+) STRICT;
+CREATE TRIGGER immutable_object_update BEFORE UPDATE ON objects BEGIN SELECT RAISE(ABORT,'immutable object'); END;
+CREATE TRIGGER immutable_object_delete BEFORE DELETE ON objects BEGIN SELECT RAISE(ABORT,'immutable object'); END;
+CREATE TABLE object_revisions(singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL CHECK(revision>=0)) STRICT;
 "#;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -208,7 +215,14 @@ pub(crate) fn read_identity(c: &Connection) -> Result<Identity> {
     c.prepare(
         "SELECT seq,uid,producer,generation,stream,record,version,observed,raw FROM facts LIMIT 0",
     )?;
-    c.prepare("SELECT hash,bytes FROM objects LIMIT 0")?;
+    c.prepare("SELECT hash,bytes,revision FROM objects LIMIT 0")?;
+    c.prepare("SELECT producer,generation,namespace,source_schema FROM source_bindings LIMIT 0")?;
+    let rev: i64 = c.query_row(
+        "SELECT revision FROM object_revisions WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    )?;
+    ensure!(rev >= 0, "invalid object publication revision");
     Ok(i)
 }
 impl Archive {
@@ -223,6 +237,7 @@ impl Archive {
         tx.pragma_update(None, "application_id", MAGIC)?;
         tx.pragma_update(None, "user_version", FORMAT)?;
         tx.execute_batch(SCHEMA)?;
+        tx.execute_batch(crate::provenance::SCHEMA)?;
         tx.execute(
             "INSERT INTO identity VALUES(1,?1,?2,?3)",
             params![
@@ -231,6 +246,7 @@ impl Archive {
                 Uuid::new_v4().to_string()
             ],
         )?;
+        tx.execute("INSERT INTO object_revisions VALUES(1,0)", [])?;
         tx.commit()?;
         let identity = read_identity(&db)?;
         owner.sync_all()?;
@@ -274,6 +290,12 @@ impl Archive {
     pub fn head(&self) -> Result<i64> {
         head(&self.db)
     }
+    pub fn object_revision(&self) -> Result<i64> {
+        object_revision(&self.db)
+    }
+    pub fn coverage_revision(&self) -> Result<i64> {
+        coverage_revision(&self.db)
+    }
     pub fn append(&mut self, lines: &[Vec<u8>]) -> Result<Receipt> {
         ensure!(
             lines.len() <= 1024 && lines.iter().map(Vec::len).sum::<usize>() <= 32 * 1024 * 1024,
@@ -285,18 +307,43 @@ impl Archive {
         for raw in lines {
             let f = Fact::parse(raw)?;
             ensure!(f.account == self.identity.account, "account mismatch");
-            let n=tx.prepare_cached("INSERT INTO facts(uid,producer,generation,stream,record,version,observed,raw) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(uid) DO NOTHING")?.execute(params![f.uid,f.producer,f.generation,f.stream,f.record,f.version,f.observed,raw]).context("source version already has a different identity")?;
+            crate::provenance::bind(&tx, &f, raw)?;
+            let n = tx
+                .prepare_cached(
+                    "INSERT INTO facts(uid,producer,generation,stream,record,version,observed,raw)
+                 VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(uid) DO NOTHING
+                 ON CONFLICT(producer,generation,stream,record,version) DO NOTHING",
+                )?
+                .execute(params![
+                    f.uid,
+                    f.producer,
+                    f.generation,
+                    f.stream,
+                    f.record,
+                    f.version,
+                    f.observed,
+                    raw
+                ])?;
             if n == 0 {
-                let equal: bool = tx.query_row(
-                    "SELECT raw=? FROM facts WHERE uid=?",
-                    params![raw, f.uid],
-                    |r| r.get(0),
-                )?;
-                ensure!(
-                    equal,
-                    "observation ID reused with different bytes: {}",
-                    f.uid
-                );
+                use crate::provenance::Conflict;
+                let equal: Option<bool> = tx
+                    .query_row(
+                        "SELECT raw=? FROM facts WHERE uid=?",
+                        params![raw, f.uid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match equal {
+                    Some(true) => {}
+                    Some(false) => bail!(Conflict::Uid(f.uid)),
+                    None => {
+                        let collision:bool=tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM facts WHERE producer=? AND generation=? AND stream=? AND record=? AND version=?)",
+                            params![f.producer,f.generation,f.stream,f.record,f.version],|r|r.get(0))?;
+                        ensure!(collision, "insert did not persist an observation");
+                        bail!(Conflict::Version(f.uid));
+                    }
+                }
             }
             inserted += n;
             accepted.push(f.uid);
@@ -384,4 +431,20 @@ impl Archive {
 }
 pub(crate) fn head(c: &Connection) -> Result<i64> {
     Ok(c.query_row("SELECT COALESCE(MAX(seq),0) FROM facts", [], |r| r.get(0))?)
+}
+pub(crate) fn object_revision(c: &Connection) -> Result<i64> {
+    let rev: i64 = c.query_row(
+        "SELECT revision FROM object_revisions WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    )?;
+    ensure!(rev >= 0, "invalid object publication revision");
+    Ok(rev)
+}
+pub(crate) fn coverage_revision(c: &Connection) -> Result<i64> {
+    Ok(c.query_row(
+        "SELECT COALESCE(MAX(seq),0) FROM facts WHERE stream='coverage'",
+        [],
+        |r| r.get(0),
+    )?)
 }

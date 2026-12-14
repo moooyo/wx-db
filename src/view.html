@@ -30,22 +30,27 @@ async function refreshStatus(){
   const n=++statusSeq;
   const s=await api('/status');
   if(n!==statusSeq)return;
+  const si=s.indexes?.search, ni=s.indexes?.names;
+  const idxText=(label,st,avail)=>st?.alert?label+' alert: rebuild required':st?.retrying?label+' recovering':avail===false?label+' unavailable':'';
   if(s.room){
     el('room').value=s.room;el('room').readOnly=true;
-    el('meta').textContent='Conversation: '+s.room;
+    const notes=[idxText('Search',si,s.search_available),idxText('Names',ni,s.names_available)].filter(Boolean);
+    el('meta').textContent=['Conversation: '+s.room,...notes].join(' · ');
     el('summary').textContent='Limited to the selected conversation. Source coverage unknown.';
     return;
   }
-  const stamp=[s.epoch,s.archive_head,s.indexed,s.media_revision].join(':');
+  const stamp=[s.epoch,s.archive_head,s.indexed,s.media_revision,s.search_available,s.names_available].join(':');
   if(viewStamp && viewStamp!==stamp){
     ++seq;++selection;++lookupSeq;
     el('updates').hidden=false;el('next').hidden=true;
     el('people').replaceChildren();el('context').replaceChildren();
   }
   viewStamp=stamp;
-  const phase=s.rebuilding?'Rebuilding in background':s.rebuild_failed?'Rebuild failed':s.indexed===null?'Search unavailable':'Index cut '+s.indexed;
-  el('meta').textContent=`${s.catalog.messages} messages · ${s.catalog.unresolved} unresolved · ${phase}`;
+  const phase=s.rebuilding?'Rebuilding in background':s.rebuild_failed?'Rebuild failed':idxText('Search',si,s.search_available)||('Index cut '+s.indexed);
+  const nameNote=idxText('Names',ni,s.names_available);
+  el('meta').textContent=`${s.catalog.messages} messages · ${s.catalog.unresolved} unresolved · ${phase}${nameNote?' · '+nameNote:''}`;
   if(!el('gaps').open)return;
+  if(!s.search_available){el('summary').textContent='Coverage unavailable while search index is offline.';return;}
   const c=await api('/coverage');
   if(n!==statusSeq)return;
   const ranges=c.declared_ranges.map(r=>`${r.range.relation} ${r.range.start}–${r.range.end}: ${r.range.state}`).join(' · ');
