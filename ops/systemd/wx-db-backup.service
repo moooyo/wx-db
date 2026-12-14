@@ -1,0 +1,10 @@
+[Unit]
+Description=wx-db daily encrypted Restic backup
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/wx-db/backup.env
+ExecStart=/usr/local/bin/wx-db-backup-restic.sh
+Nice=10
+IOSchedulingClass=idle

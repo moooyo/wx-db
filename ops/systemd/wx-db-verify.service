@@ -1,0 +1,8 @@
+[Unit]
+Description=wx-db monthly blob SHA-256 integrity verification
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/wx-db --root /data/wx-db verify
+Nice=15
+IOSchedulingClass=idle

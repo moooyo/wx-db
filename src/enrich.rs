@@ -1,0 +1,246 @@
+//! Decoupled, resumable optional OCR and Whisper speech transcription runner (`wx-db enrich`).
+//!
+//! Invokes a user-configured local CLI command (`--cmd`) or local HTTP endpoint (`--endpoint`).
+//! No AI model or GPU runtime is compiled into `wx-db`.
+use std::{fs, path::Path, process::Command, time::Duration};
+
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::{db::ArchiveDb, objects, search};
+
+#[derive(Debug, Clone)]
+pub struct EnrichOptions {
+    pub kind: String, // "ocr" | "transcript"
+    pub cmd: Option<String>,
+    pub endpoint: Option<String>,
+    pub model: String,
+    pub since: Option<i64>,
+    pub room: Option<String>,
+    pub limit: usize,
+    pub force: bool,
+    pub min_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct EnrichReport {
+    pub scanned: usize,
+    pub enriched: usize,
+    pub skipped_empty: usize,
+    pub failed: usize,
+    pub messages_reindexed: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct EngineOutput {
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    segments: Option<serde_json::Value>,
+    // Also accept whisper.cpp `--output-json` shape (`transcription: [{offsets:{from,to}, text}]`).
+    #[serde(default)]
+    transcription: Option<Vec<WhisperSegment>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WhisperSegment {
+    offsets: WhisperOffsets,
+    text: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WhisperOffsets {
+    from: i64,
+    to: i64,
+}
+
+pub async fn run_enrich(db: &mut ArchiveDb, opts: &EnrichOptions) -> Result<EnrichReport> {
+    ensure!(
+        matches!(opts.kind.as_str(), "ocr" | "transcript"),
+        "--kind must be 'ocr' or 'transcript'"
+    );
+    ensure!(
+        opts.cmd.is_some() || opts.endpoint.is_some(),
+        "specify either --cmd <command-template-with-{{file}}> or --endpoint <http-url>"
+    );
+
+    let role_filter = if opts.kind == "ocr" { "image" } else { "voice" };
+    let null_col = if opts.kind == "ocr" {
+        "b.ocr_text"
+    } else {
+        "b.transcript_text"
+    };
+
+    let mut sql = "SELECT DISTINCT b.sha256
+         FROM blobs b
+         JOIN message_attachments ma ON ma.blob_sha256 = b.sha256
+         JOIN messages m ON m.id = ma.message_id
+         WHERE b.status = 'present'
+           AND b.bytes >= ?1
+           AND ma.role = ?2"
+        .to_string();
+    if !opts.force {
+        sql.push_str(&format!(" AND {null_col} IS NULL"));
+    }
+    if opts.since.is_some() {
+        sql.push_str(" AND m.sent_ts >= ?3");
+    }
+    if opts.room.is_some() {
+        sql.push_str(" AND m.room_id = ?4");
+    }
+    sql.push_str(" ORDER BY m.sent_ts DESC LIMIT ?5");
+
+    let candidates: Vec<String> = {
+        let mut stmt = db.conn().prepare(&sql)?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![
+                    opts.min_bytes as i64,
+                    role_filter,
+                    opts.since.unwrap_or(0),
+                    opts.room.as_deref().unwrap_or(""),
+                    opts.limit as i64
+                ],
+                |r| r.get::<_, String>(0),
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows
+    };
+
+    let mut state = db.load_local_state()?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()?;
+    let mut report = EnrichReport::default();
+
+    for sha in candidates {
+        let attempt_key = format!("{}:{sha}", opts.kind);
+        if !opts.force && state.enrich_attempts.contains_key(&attempt_key) {
+            continue;
+        }
+        report.scanned += 1;
+        let path = objects::object_path(db.paths(), &sha)?;
+        if !path.is_file() {
+            report.failed += 1;
+            continue;
+        }
+
+        let res = if let Some(cmd_tpl) = &opts.cmd {
+            invoke_cli(cmd_tpl, &path)
+        } else if let Some(ep) = &opts.endpoint {
+            invoke_http(&client, ep, &path).await
+        } else {
+            bail!("no engine configured");
+        };
+
+        match res {
+            Ok((text, segments_json)) => {
+                let clean = text.trim();
+                if clean.is_empty() {
+                    state.enrich_attempts.insert(attempt_key, "empty".into());
+                    report.skipped_empty += 1;
+                    continue;
+                }
+                let affected = if opts.kind == "ocr" {
+                    db.update_blob_enrichment(&sha, Some(clean), None, None, Some(&opts.model))?
+                } else {
+                    db.update_blob_enrichment(
+                        &sha,
+                        None,
+                        Some(clean),
+                        segments_json.as_deref(),
+                        Some(&opts.model),
+                    )?
+                };
+                state.enrich_attempts.insert(attempt_key, "ok".into());
+                report.enriched += 1;
+                report.messages_reindexed += affected;
+            }
+            Err(err) => {
+                state
+                    .enrich_attempts
+                    .insert(attempt_key, format!("err:{err}"));
+                report.failed += 1;
+            }
+        }
+    }
+
+    db.save_local_state(&state)?;
+    let _ = search::sync_dirty(db)?;
+    Ok(report)
+}
+
+fn invoke_cli(template: &str, file_path: &Path) -> Result<(String, Option<String>)> {
+    let file_str = file_path.to_string_lossy();
+    let parts: Vec<String> = template
+        .split_whitespace()
+        .map(|tok| tok.replace("{file}", &file_str))
+        .collect();
+    ensure!(!parts.is_empty(), "empty --cmd template");
+    let mut cmd = Command::new(&parts[0]);
+    for arg in &parts[1..] {
+        cmd.arg(arg);
+    }
+    if !template.contains("{file}") {
+        cmd.arg(file_path);
+    }
+    let out = cmd
+        .output()
+        .with_context(|| format!("failed to execute {}", parts[0]))?;
+    ensure!(
+        out.status.success(),
+        "enrich command exited with {}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    parse_engine_payload(&out.stdout)
+}
+
+async fn invoke_http(
+    client: &reqwest::Client,
+    endpoint: &str,
+    file_path: &Path,
+) -> Result<(String, Option<String>)> {
+    let bytes = fs::read(file_path)?;
+    let resp = client
+        .post(endpoint)
+        .header("content-type", "application/octet-stream")
+        .body(bytes)
+        .send()
+        .await
+        .context("enrich HTTP request failed")?;
+    ensure!(
+        resp.status().is_success(),
+        "enrich endpoint returned HTTP {}",
+        resp.status()
+    );
+    let body = resp.bytes().await?;
+    parse_engine_payload(&body)
+}
+
+fn parse_engine_payload(raw: &[u8]) -> Result<(String, Option<String>)> {
+    if let Ok(parsed) = serde_json::from_slice::<EngineOutput>(raw) {
+        if let Some(segs) = parsed.transcription {
+            let mut full = Vec::with_capacity(segs.len());
+            let mut norm = Vec::with_capacity(segs.len());
+            for s in segs {
+                let t = s.text.trim();
+                if !t.is_empty() {
+                    full.push(t.to_string());
+                    norm.push(serde_json::json!({
+                        "start_ms": s.offsets.from,
+                        "end_ms": s.offsets.to,
+                        "text": t,
+                    }));
+                }
+            }
+            return Ok((full.join(" "), Some(serde_json::to_string(&norm)?)));
+        }
+        let seg_str = parsed
+            .segments
+            .map(|v| serde_json::to_string(&v))
+            .transpose()?;
+        return Ok((parsed.text, seg_str));
+    }
+    Ok((String::from_utf8_lossy(raw).into_owned(), None))
+}

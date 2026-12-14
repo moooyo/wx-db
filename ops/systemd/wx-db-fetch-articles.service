@@ -1,0 +1,8 @@
+[Unit]
+Description=wx-db polite official-account offline article fetcher
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/wx-db --root /data/wx-db fetch-articles --limit 20
+Nice=10

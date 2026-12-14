@@ -1,0 +1,369 @@
+//! macOS WeChat 4.2.1 collector: plain-file spool (`state.json` + transient `outbox/` + `staged/`),
+//! read-only `doctor`, standalone `collect`, and `rsync` + `ssh wx-db ingest` two-step `sync`.
+pub mod crypto;
+pub mod extract;
+pub mod keychain;
+pub mod media;
+
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+use anyhow::{bail, ensure, Context, Result};
+use fs4::FileExt;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::{
+    db::{now_ms, ArchiveDb},
+    objects, search,
+};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardStamp {
+    pub db_mtime: u64,
+    pub db_size: u64,
+    pub wal_mtime: u64,
+    pub wal_size: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableCursor {
+    pub last_sort_seq: i64,
+    pub last_local_id: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingUpgrade {
+    pub msg_key: String,
+    pub source_key: String,
+    pub room_id: String,
+    pub slot: String,
+    pub role: String,
+    pub media_md5: String,
+    pub expires_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollectorState {
+    pub source_batch: String,
+    #[serde(default)]
+    pub shard_stamps: BTreeMap<String, ShardStamp>,
+    #[serde(default)]
+    pub cursors: BTreeMap<String, TableCursor>,
+    #[serde(default)]
+    pub pending_upgrades: Vec<PendingUpgrade>,
+}
+
+impl Default for CollectorState {
+    fn default() -> Self {
+        Self {
+            source_batch: format!("b{}", &Uuid::new_v4().to_string()[..8]),
+            shard_stamps: BTreeMap::new(),
+            cursors: BTreeMap::new(),
+            pending_upgrades: Vec::new(),
+        }
+    }
+}
+
+impl CollectorState {
+    pub fn load(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(path)?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(p) = path.parent() {
+            fs::create_dir_all(p)?;
+        }
+        let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+        tmp.write_all(&serde_json::to_vec_pretty(self)?)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(path)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorReport {
+    pub wechat_dir: String,
+    pub shards_found: usize,
+    pub shards_decrypted: usize,
+    pub v2_key_detected: bool,
+    pub xor_tail_key: Option<u8>,
+    pub errors: Vec<String>,
+}
+
+/// Read-only diagnostic checking key validity, shard decryption, and media key detection.
+pub fn doctor(wechat_dir: &Path, wxid: &str, raw_key: &[u8; 32]) -> Result<DoctorReport> {
+    let db_storage = wechat_dir.join("db_storage");
+    ensure!(
+        db_storage.is_dir(),
+        "db_storage not found under {}",
+        wechat_dir.display()
+    );
+    let mut shards = extract::find_matching_dbs(&db_storage.join("message"), "message_")?;
+    shards.extend(extract::find_matching_dbs(
+        &db_storage.join("message"),
+        "biz_message_",
+    )?);
+    let contact = db_storage.join("contact/contact.db");
+    if contact.exists() {
+        shards.push(contact);
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let mut cache = crypto::DerivedKeyCache::default();
+    let mut decrypted = 0usize;
+    let mut errors = Vec::new();
+    for s in &shards {
+        match crypto::decrypt_db_with_wal(s, raw_key, &mut cache, tmp.path()) {
+            Ok(plain) => match rusqlite::Connection::open_with_flags(
+                &plain,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .and_then(|c| c.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0)))
+            {
+                Ok(ok) if ok.eq_ignore_ascii_case("ok") => decrypted += 1,
+                Ok(other) => errors.push(format!("{}: quick_check={other}", s.display())),
+                Err(e) => errors.push(format!("{}: {e}", s.display())),
+            },
+            Err(e) => errors.push(format!("{}: {e}", s.display())),
+        }
+    }
+
+    Ok(DoctorReport {
+        wechat_dir: wechat_dir.display().to_string(),
+        shards_found: shards.len(),
+        shards_decrypted: decrypted,
+        v2_key_detected: media::discover_v2_aes_key(wechat_dir, wxid).is_some(),
+        xor_tail_key: media::detect_xor_tail_key(&wechat_dir.join("msg/attach")),
+        errors,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CollectReport {
+    pub records_extracted: usize,
+    pub blobs_staged: usize,
+    pub shards_scanned: usize,
+    pub shards_skipped: usize,
+    pub batch_file: Option<String>,
+}
+
+/// Collect into the plain-file Mac spool (`state.json` + `outbox/*.jsonl` + `staged/<xx>/<sha256>`).
+pub fn collect_to_spool(
+    wechat_dir: &Path,
+    wxid: &str,
+    raw_key: &[u8; 32],
+    spool_dir: &Path,
+    since_ts: Option<i64>,
+) -> Result<CollectReport> {
+    fs::create_dir_all(spool_dir)?;
+    let _lock = lock_spool(spool_dir)?;
+    let state_path = spool_dir.join("state.json");
+    let mut state = CollectorState::load(&state_path)?;
+
+    let extracted = extract::extract_incremental(wechat_dir, wxid, raw_key, &mut state, since_ts)?;
+    let outbox_dir = spool_dir.join("outbox");
+    let staged_dir = spool_dir.join("staged");
+    fs::create_dir_all(&outbox_dir)?;
+    fs::create_dir_all(&staged_dir)?;
+
+    let mut blobs_staged = 0usize;
+    for (sha, bytes) in &extracted.staged_blobs {
+        let shard = staged_dir.join(&sha[..2]);
+        fs::create_dir_all(&shard)?;
+        let dst = shard.join(sha);
+        if !dst.exists() {
+            let mut tmp = tempfile::NamedTempFile::new_in(&shard)?;
+            tmp.write_all(bytes)?;
+            tmp.as_file().sync_all()?;
+            let _ = tmp.persist_noclobber(&dst);
+            blobs_staged += 1;
+        }
+    }
+
+    let batch_file = if !extracted.records.is_empty() {
+        let batch_path =
+            outbox_dir.join(format!("batch-{}-{}.jsonl", now_ms(), std::process::id()));
+        let mut tmp = tempfile::NamedTempFile::new_in(&outbox_dir)?;
+        for rec in &extracted.records {
+            serde_json::to_writer(&mut tmp, rec)?;
+            writeln!(tmp)?;
+        }
+        tmp.as_file().sync_all()?;
+        tmp.persist(&batch_path)?;
+        Some(batch_path.display().to_string())
+    } else {
+        None
+    };
+
+    state.save(&state_path)?;
+    Ok(CollectReport {
+        records_extracted: extracted.records.len(),
+        blobs_staged,
+        shards_scanned: extracted.shards_scanned,
+        shards_skipped: extracted.shards_skipped,
+        batch_file,
+    })
+}
+
+/// Standalone single-Mac collect: extract directly into local `archive.db` + `objects/`.
+pub fn collect_standalone(
+    wechat_dir: &Path,
+    wxid: &str,
+    raw_key: &[u8; 32],
+    state_path: &Path,
+    db: &mut ArchiveDb,
+    since_ts: Option<i64>,
+) -> Result<CollectReport> {
+    let mut state = CollectorState::load(state_path)?;
+    let extracted = extract::extract_incremental(wechat_dir, wxid, raw_key, &mut state, since_ts)?;
+    for bytes in extracted.staged_blobs.values() {
+        let _ = objects::put_bytes(db.paths(), bytes)?;
+    }
+    let count = extracted.records.len();
+    if count > 0 {
+        db.ingest_batch(&extracted.records)?;
+        search::sync_dirty(db)?;
+    }
+    state.save(state_path)?;
+    Ok(CollectReport {
+        records_extracted: count,
+        blobs_staged: extracted.staged_blobs.len(),
+        shards_scanned: extracted.shards_scanned,
+        shards_skipped: extracted.shards_skipped,
+        batch_file: None,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncReport {
+    pub collected: CollectReport,
+    pub batches_delivered: usize,
+}
+
+/// Two-step Mac -> Linux sync: collect to spool, `rsync` blobs to `incoming/`, pipe each
+/// `outbox/*.jsonl` batch to `ssh <host> <remote_bin> --root <remote_root> ingest`, and delete
+/// transmitted local files on exit code `0`.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_to_remote(
+    wechat_dir: &Path,
+    wxid: &str,
+    raw_key: &[u8; 32],
+    spool_dir: &Path,
+    ssh_host: &str,
+    remote_root: &str,
+    remote_bin: &str,
+    since_ts: Option<i64>,
+) -> Result<SyncReport> {
+    let collected = collect_to_spool(wechat_dir, wxid, raw_key, spool_dir, since_ts)?;
+    let _lock = lock_spool(spool_dir)?;
+    let outbox_dir = spool_dir.join("outbox");
+    let staged_dir = spool_dir.join("staged");
+
+    let mut batches: Vec<PathBuf> = fs::read_dir(&outbox_dir)?
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+        .collect();
+    batches.sort();
+
+    if batches.is_empty() {
+        return Ok(SyncReport {
+            collected,
+            batches_delivered: 0,
+        });
+    }
+
+    // Step 1: rsync staged blobs using --size-only --partial-dir=.rsync-partial --compare-dest=../objects/.
+    if staged_dir.is_dir() && dir_has_files(&staged_dir) {
+        let src_arg = format!("{}/", staged_dir.display());
+        let dst_arg = format!("{ssh_host}:{remote_root}/incoming/");
+        let status = Command::new("rsync")
+            .args([
+                "-a",
+                "--size-only",
+                "--partial-dir=.rsync-partial",
+                "--compare-dest=../objects/",
+            ])
+            .arg(&src_arg)
+            .arg(&dst_arg)
+            .status()
+            .context("failed to execute `rsync`")?;
+        if !status.success() {
+            bail!("rsync exited with {status}; keeping local spool untouched for next retry");
+        }
+    }
+
+    // Step 2: pipe each outbox JSONL batch into `ssh <host> wx-db --root <remote_root> ingest`.
+    let mut delivered = 0usize;
+    for batch in &batches {
+        let input = File::open(batch)?;
+        let status = Command::new("ssh")
+            .args([
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                ssh_host,
+                remote_bin,
+                "--root",
+                remote_root,
+                "ingest",
+            ])
+            .stdin(Stdio::from(input))
+            .status()
+            .context("failed to execute `ssh`")?;
+        if !status.success() {
+            bail!(
+                "remote ingest failed for {} ({status}); keeping remaining spool for retry",
+                batch.display()
+            );
+        }
+        fs::remove_file(batch)?;
+        delivered += 1;
+    }
+
+    // Step 3: all outbox batches committed cleanly on Linux -> empty transient staged/ directory.
+    if staged_dir.is_dir() {
+        let _ = fs::remove_dir_all(&staged_dir);
+        let _ = fs::create_dir_all(&staged_dir);
+    }
+
+    Ok(SyncReport {
+        collected,
+        batches_delivered: delivered,
+    })
+}
+
+fn lock_spool(spool_dir: &Path) -> Result<File> {
+    let f = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(spool_dir.join("collect.lock"))?;
+    f.lock_exclusive()
+        .context("another wx-db wechat sync/collect is already running")?;
+    Ok(f)
+}
+
+fn dir_has_files(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_file() || (p.is_dir() && dir_has_files(&p)) {
+            return true;
+        }
+    }
+    false
+}

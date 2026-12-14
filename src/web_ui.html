@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>wx-db · Personal Archive</title>
+<style>
+  :root { --bg:#f7f7f5; --panel:#fff; --border:#e4e4e0; --ink:#1d1d1b; --muted:#6e6e68; --accent:#07c160; --warn:#d97706; --danger:#dc2626; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--ink); display:grid; grid-template-columns:280px 1fr; height:100vh; overflow:hidden; }
+  aside { background:var(--panel); border-right:1px solid var(--border); display:flex; flex-direction:column; overflow:hidden; }
+  header.brand { padding:14px 16px; border-bottom:1px solid var(--border); display:flex; align-items:center; justify-content:space-between; font-weight:600; }
+  .tabs { display:flex; border-bottom:1px solid var(--border); }
+  .tabs button { flex:1; padding:10px; border:0; background:none; cursor:pointer; font-weight:500; color:var(--muted); }
+  .tabs button.active { color:var(--accent); border-bottom:2px solid var(--accent); }
+  .sidebar-list { flex:1; overflow-y:auto; }
+  .room-item { padding:10px 14px; border-bottom:1px solid #f0f0ec; cursor:pointer; display:flex; justify-content:space-between; gap:8px; font-size:13px; }
+  .room-item:hover, .room-item.active { background:#eef9f2; }
+  .room-title { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:500; }
+  .room-count { color:var(--muted); font-size:12px; }
+  .health { padding:10px 14px; border-top:1px solid var(--border); font-size:12px; color:var(--muted); display:grid; grid-template-columns:1fr 1fr; gap:4px; }
+  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:5px; background:var(--accent); }
+  .dot.warn { background:var(--warn); }
+  .dot.bad { background:var(--danger); }
+  main { display:flex; flex-direction:column; overflow:hidden; }
+  .search-bar { padding:12px 16px; background:var(--panel); border-bottom:1px solid var(--border); display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  .search-bar input[type=text] { flex:1; min-width:200px; padding:8px 12px; border:1px solid var(--border); border-radius:6px; font-size:14px; }
+  .search-bar select, .search-bar button { padding:8px 12px; border:1px solid var(--border); border-radius:6px; background:var(--panel); cursor:pointer; font-size:13px; }
+  .search-bar button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+  .content { flex:1; overflow-y:auto; padding:16px 22px; }
+  .card { background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:12px 14px; margin-bottom:10px; }
+  .card.anchor { border-color:var(--accent); box-shadow:0 0 0 2px rgba(7,193,96,.18); }
+  .meta { font-size:12px; color:var(--muted); display:flex; gap:10px; flex-wrap:wrap; margin-bottom:6px; align-items:center; }
+  .badge { font-size:11px; padding:1px 6px; border-radius:4px; background:#eee; color:#444; }
+  .badge.recalled { background:#fef3c7; color:#92400e; }
+  .badge.complete { background:#dcfce7; color:#166534; }
+  .badge.pending { background:#fee2e2; color:#991b1b; }
+  mark { background:#fef08a; padding:0 1px; border-radius:2px; }
+  .att img { max-width:320px; max-height:240px; border-radius:6px; margin-top:6px; cursor:pointer; display:block; }
+  .att audio, .att video { max-width:360px; margin-top:6px; display:block; }
+  .seg-btn { border:0; background:#f3f4f6; margin:2px; padding:2px 6px; border-radius:4px; font-size:12px; cursor:pointer; }
+  .actions { margin-top:8px; display:flex; gap:8px; font-size:12px; }
+  .actions button { border:1px solid var(--border); background:#fff; border-radius:4px; padding:3px 8px; cursor:pointer; font-size:12px; }
+  .actions button.danger { color:var(--danger); border-color:#fecaca; }
+  .article-body { max-width:760px; line-height:1.75; }
+  .article-body img { max-width:100%; border-radius:6px; }
+  .dropzone { border:2px dashed var(--border); border-radius:8px; padding:14px; text-align:center; color:var(--muted); margin-bottom:12px; cursor:pointer; }
+  .dropzone.over { border-color:var(--accent); background:#eef9f2; }
+  .contact-pop { position:relative; }
+  .contact-menu { position:absolute; top:38px; left:0; width:260px; background:#fff; border:1px solid var(--border); border-radius:6px; box-shadow:0 6px 20px rgba(0,0,0,.08); z-index:20; max-height:240px; overflow-y:auto; display:none; }
+  .contact-opt { padding:8px 10px; cursor:pointer; font-size:13px; border-bottom:1px solid #f4f4f0; }
+  .contact-opt:hover { background:#eef9f2; }
+</style>
+</head>
+<body>
+<aside>
+  <header class="brand"><span>wx-db Archive</span><span id="accountLabel" style="font-size:12px;color:var(--muted)"></span></header>
+  <div class="tabs">
+    <button id="tabChat" class="active" onclick="switchTab('chat')">聊天</button>
+    <button id="tabArticles" onclick="switchTab('articles')">文章</button>
+  </div>
+  <div class="sidebar-list" id="sidebarList"></div>
+  <div class="health" id="healthBox">Loading status…</div>
+</aside>
+<main>
+  <div class="search-bar">
+    <input id="qInput" type="text" placeholder="搜索消息、OCR、语音转写或文章…" onkeydown="if(event.key==='Enter')runSearch()">
+    <div class="contact-pop">
+      <input id="contactInput" type="text" style="width:150px;min-width:130px" placeholder="按人/拼音筛选…" oninput="lookupContacts()">
+      <div class="contact-menu" id="contactMenu"></div>
+    </div>
+    <select id="kindSel">
+      <option value="">全部内容</option>
+      <option value="body">正文</option>
+      <option value="ocr">图片 OCR</option>
+      <option value="voice">语音转写</option>
+      <option value="forward">合并转发</option>
+    </select>
+    <label style="font-size:12px"><input id="sameImg" type="checkbox"> 同图OCR</label>
+    <button class="primary" onclick="runSearch()">搜索</button>
+  </div>
+  <div class="content" id="content"></div>
+</main>
+<script>
+let activeTab = 'chat', activeRoom = '', selectedSender = '';
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmtTs = ts => ts ? new Date(ts * 1000).toLocaleString() : '';
+
+function renderMarked(text, spans) {
+  if (!spans || !spans.length) return esc(text);
+  const bytes = new TextEncoder().encode(text);
+  const dec = new TextDecoder();
+  let out = '', cur = 0;
+  for (const [s, e] of spans) {
+    if (s > cur) out += esc(dec.decode(bytes.slice(cur, s)));
+    out += '<mark>' + esc(dec.decode(bytes.slice(s, e))) + '</mark>';
+    cur = e;
+  }
+  if (cur < bytes.length) out += esc(dec.decode(bytes.slice(cur)));
+  return out;
+}
+
+async function init() {
+  const st = await (await fetch('/api/status')).json();
+  document.getElementById('accountLabel').textContent = st.account || '';
+  const dot = st.corrupt_blobs > 0 ? 'bad' : (st.articles_pending > 0 ? 'warn' : '');
+  document.getElementById('healthBox').innerHTML =
+    `<div><span class="dot ${dot}"></span>消息 ${st.messages}</div>` +
+    `<div>原件 ${st.blobs_present}</div>` +
+    `<div>待抓文章 ${st.articles_pending}</div>` +
+    `<div>坏块 ${st.corrupt_blobs}</div>`;
+  await loadRooms();
+}
+
+async function loadRooms() {
+  const rooms = await (await fetch('/api/rooms')).json();
+  const el = document.getElementById('sidebarList');
+  el.innerHTML = rooms.map(r =>
+    `<div class="room-item ${r.room_id===activeRoom?'active':''}" onclick="openRoom('${esc(r.room_id)}')">
+      <span class="room-title">${esc(r.title)}</span>
+      <span class="room-count">${r.message_count}</span>
+    </div>`
+  ).join('') || '<div style="padding:14px;color:var(--muted);font-size:13px">暂无会话</div>';
+}
+
+function switchTab(t) {
+  activeTab = t;
+  document.getElementById('tabChat').classList.toggle('active', t==='chat');
+  document.getElementById('tabArticles').classList.toggle('active', t==='articles');
+  if (t === 'articles') loadArticles('');
+  else loadRooms();
+}
+
+async function lookupContacts() {
+  const q = document.getElementById('contactInput').value.trim();
+  const menu = document.getElementById('contactMenu');
+  if (!q) { selectedSender = ''; menu.style.display = 'none'; return; }
+  const hits = await (await fetch('/api/contacts?q=' + encodeURIComponent(q))).json();
+  if (!hits.length) { menu.style.display = 'none'; return; }
+  menu.innerHTML = hits.map(h =>
+    `<div class="contact-opt" onclick="pickContact('${esc(h.handle)}','${esc(h.display_name)}')">
+      <strong>${esc(h.display_name)}</strong> <span style="color:var(--muted)">(${esc(h.matched_name)}${h.is_historical?'·曾用':''})</span>
+    </div>`
+  ).join('');
+  menu.style.display = 'block';
+}
+
+function pickContact(handle, label) {
+  selectedSender = handle;
+  document.getElementById('contactInput').value = label;
+  document.getElementById('contactMenu').style.display = 'none';
+}
+
+async function runSearch() {
+  const q = document.getElementById('qInput').value.trim();
+  if (activeTab === 'articles') return loadArticles(q);
+  if (!q) return activeRoom ? openRoom(activeRoom) : null;
+  const params = new URLSearchParams({ q });
+  if (activeRoom) params.set('room', activeRoom);
+  if (selectedSender) params.set('sender', selectedSender);
+  const kind = document.getElementById('kindSel').value;
+  if (kind) params.set('kind', kind);
+  if (document.getElementById('sameImg').checked) params.set('same_image', 'true');
+  const res = await (await fetch('/api/search?' + params)).json();
+  const facetHtml = Object.entries(res.facets || {}).map(([r, c]) =>
+    `<button class="seg-btn" onclick="activeRoom='${esc(r)}';runSearch()">${esc(r)} (${c})</button>`
+  ).join('');
+  document.getElementById('content').innerHTML =
+    `<div class="meta">命中 <strong>${res.total}</strong> 条 ${activeRoom?`<button class="seg-btn" onclick="activeRoom='';runSearch()">清除群筛选</button>`:''}</div>` +
+    `<div style="margin-bottom:10px">${facetHtml}</div>` +
+    (res.hits || []).map(h => `<div class="card">
+      <div class="meta">
+        <strong>${esc(h.sender)}</strong><span>${esc(h.room_id)}</span><span>${fmtTs(h.sent_ts)}</span>
+        ${h.recalled?'<span class="badge recalled">已撤回</span>':''}
+        <button class="seg-btn" onclick="openContext(${h.id})">查看上下文</button>
+      </div>
+      ${(h.snippets||[]).map(s => `<div><span class="badge">${esc(s.kind)}</span> ${renderMarked(s.text, s.spans)}</div>`).join('')}
+    </div>`).join('');
+}
+
+async function openRoom(roomId) {
+  activeRoom = roomId;
+  loadRooms();
+  const rows = await (await fetch('/api/rooms/' + encodeURIComponent(roomId) + '/messages?limit=60')).json();
+  renderMessages(rows, null);
+}
+
+async function openContext(msgId) {
+  const rows = await (await fetch('/api/messages/' + msgId + '/context?before=20&after=20')).json();
+  renderMessages(rows, msgId);
+  const el = document.getElementById('msg-' + msgId);
+  if (el) el.scrollIntoView({ block: 'center' });
+}
+
+function renderMessages(rows, anchorId) {
+  document.getElementById('content').innerHTML = rows.map(m => {
+    const atts = (m.attachments || []).map(a => {
+      if (a.blob_status === 'purged') return '<div class="badge">原件已由主人清理</div>';
+      if (!a.blob_sha256) return '<div class="badge">附件未下载</div>';
+      const url = '/blob/' + a.blob_sha256;
+      if (a.role === 'image') return `<div class="att"><img src="${url}" loading="lazy">${a.quality==='thumb'?'<span class="badge">仅缩略图</span>':''}</div>`;
+      if (a.role === 'voice') {
+        let segs = '';
+        if (a.transcript_segments_json) {
+          try {
+            segs = JSON.parse(a.transcript_segments_json).map(s =>
+              `<button class="seg-btn" onclick="seekAudio('aud-${m.id}',${(s.start_ms||0)/1000})">${esc(s.text)}</button>`
+            ).join('');
+          } catch {}
+        }
+        return `<div class="att"><audio id="aud-${m.id}" controls src="${url}"></audio><div>${segs || esc(a.transcript_text||'')}</div></div>`;
+      }
+      if (a.role === 'video') return `<div class="att"><video controls src="${url}"></video></div>`;
+      return `<div class="att"><a href="${url}?raw=1" target="_blank">${esc(a.filename || a.blob_sha256.slice(0,12))}</a></div>`;
+    }).join('');
+    const fwd = m.forwarded_json ? `<details style="margin-top:6px"><summary>展开合并转发</summary><pre style="white-space:pre-wrap;font-size:12px">${esc(m.forwarded_json)}</pre></details>` : '';
+    return `<div id="msg-${m.id}" class="card ${m.id===anchorId?'anchor':''}">
+      <div class="meta">
+        <strong>${esc(m.sender)}</strong><span>${fmtTs(m.sent_ts)}</span>
+        ${m.recalled?'<span class="badge recalled">已撤回（已留存原文）</span>':''}
+        ${m.note?`<span class="badge">备注: ${esc(m.note)}</span>`:''}
+      </div>
+      <div style="white-space:pre-wrap">${esc(m.text)}</div>
+      ${atts}${fwd}
+      <div class="actions">
+        <button onclick="annotateMsg(${m.id})">备注</button>
+        <button class="danger" onclick="purgeRecord('message',${m.id})">彻底删除</button>
+      </div>
+    </div>`;
+  }).join('') || '<div class="card">暂无消息</div>';
+}
+
+function seekAudio(id, sec) {
+  const a = document.getElementById(id);
+  if (a) { a.currentTime = sec; a.play(); }
+}
+
+async function annotateMsg(id) {
+  const note = prompt('输入备注（留空清除）:');
+  if (note === null) return;
+  await fetch('/api/annotate', {
+    method: 'POST', headers: {'content-type':'application/json'},
+    body: JSON.stringify({ kind: 'message', id, note: note || null })
+  });
+  openContext(id);
+}
+
+async function purgeRecord(kind, id) {
+  if (!confirm('确认彻底删除该记录？删除后将从数据库与搜索中移除。')) return;
+  await fetch('/api/purge-record', {
+    method: 'POST', headers: {'content-type':'application/json'},
+    body: JSON.stringify({ kind, id, block_rescan: true })
+  });
+  if (activeRoom) openRoom(activeRoom); else loadArticles('');
+}
+
+async function loadArticles(q) {
+  const res = await (await fetch('/api/articles/search?q=' + encodeURIComponent(q))).json();
+  document.getElementById('content').innerHTML =
+    `<div class="dropzone" id="mhtmlDrop" ondragover="event.preventDefault();this.classList.add('over')" ondragleave="this.classList.remove('over')" ondrop="handleMhtmlDrop(event)">拖拽 .mhtml 文件到此处导入/补全离线文章</div>` +
+    (res.hits || []).map(a => `<div class="card" style="cursor:pointer" onclick="openArticle(${a.id})">
+      <div class="meta">
+        <span class="badge ${a.capture_state==='complete'?'complete':'pending'}">${esc(a.capture_state)}</span>
+        <strong>${esc(a.publisher_name || a.publisher_id)}</strong>
+        <span>${fmtTs(a.published_ts)}</span>
+      </div>
+      <div style="font-weight:600;margin-bottom:4px">${esc(a.title || a.canonical_key)}</div>
+      ${(a.snippets||[]).map(s => `<div style="font-size:13px;color:var(--muted)">${renderMarked(s.text, s.spans)}</div>`).join('')}
+    </div>`).join('') || '<div class="card">暂无文章</div>';
+}
+
+async function openArticle(id) {
+  const a = await (await fetch('/api/articles/' + id)).json();
+  document.getElementById('content').innerHTML =
+    `<div style="margin-bottom:10px"><button class="seg-btn" onclick="loadArticles('')">← 返回列表</button></div>` +
+    `<article class="card article-body"><h1>${esc(a.title || a.canonical_key)}</h1>` +
+    `<div class="meta"><span>${esc(a.publisher_name || a.publisher_id)}</span><span>${esc(a.author || '')}</span><span class="badge">${esc(a.capture_state)}</span></div>` +
+    a.safe_html + `</article>`;
+}
+
+async function handleMhtmlDrop(ev) {
+  ev.preventDefault();
+  ev.currentTarget.classList.remove('over');
+  const file = ev.dataTransfer.files[0];
+  if (!file) return;
+  const buf = await file.arrayBuffer();
+  const resp = await fetch('/api/articles/import-mhtml', { method: 'POST', body: buf });
+  if (resp.ok) { alert('MHTML 导入成功'); loadArticles(''); }
+  else { alert('导入失败: ' + await resp.text()); }
+}
+
+init();
+</script>
+</body>
+</html>

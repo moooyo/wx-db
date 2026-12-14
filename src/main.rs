@@ -3,6 +3,7 @@
 use std::{
     fs::File,
     io::{self, BufRead, BufReader, BufWriter, Write},
+    net::SocketAddr,
     path::PathBuf,
 };
 
@@ -11,10 +12,16 @@ use clap::{Parser, Subcommand};
 use serde::Serialize;
 
 use wx_db::{
+    articles::{
+        fetch::{self as article_fetch, FetchPolicy},
+        import as article_import,
+    },
     contacts::ContactIndex,
     db::{ArchiveDb, IngestRecord},
+    enrich::{self, EnrichOptions},
     objects,
     search::{self, ArticleSearchQuery, MessageSearchQuery},
+    web, wechat,
 };
 
 #[derive(Parser)]
@@ -53,6 +60,61 @@ enum Cmd {
         period_end: Option<i64>,
         #[arg(long)]
         note: Option<String>,
+    },
+    /// Import a user-saved `.html` or `.mhtml` official-account article offline.
+    ImportHtml {
+        input: PathBuf,
+        #[arg(long)]
+        mhtml: bool,
+        #[arg(long)]
+        publisher: Option<String>,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Fetch pending/partial official-account articles politely from allowlisted WeChat hosts.
+    FetchArticles {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long, default_value_t = 2000)]
+        min_delay_ms: u64,
+        #[arg(long, default_value_t = 5000)]
+        max_delay_ms: u64,
+    },
+    /// macOS WeChat 4.2.1 read-only collector, diagnostics, and SSH/rsync sync.
+    Wechat {
+        #[command(subcommand)]
+        sub: WechatCmd,
+    },
+    /// Run optional decoupled OCR or Whisper speech transcription via external CLI or local HTTP.
+    Enrich {
+        /// `ocr` or `transcript`.
+        #[arg(long)]
+        kind: String,
+        /// External CLI template (use `{file}` placeholder, e.g. `whisper-cli --output-json {file}`).
+        #[arg(long)]
+        cmd: Option<String>,
+        /// Local HTTP endpoint accepting raw file bytes and returning `{text, segments}`.
+        #[arg(long)]
+        endpoint: Option<String>,
+        #[arg(long, default_value = "external")]
+        model: String,
+        #[arg(long)]
+        since: Option<i64>,
+        #[arg(long)]
+        room: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[arg(long)]
+        force: bool,
+        #[arg(long, default_value_t = 10_240)]
+        min_bytes: u64,
+    },
+    /// Start the optional lightweight local read-only Web UI (loopback only).
+    Web {
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        bind: SocketAddr,
     },
     /// Search archived chat messages via the unified Tantivy index.
     Search {
@@ -159,6 +221,59 @@ enum Cmd {
     },
 }
 
+#[derive(Subcommand)]
+enum WechatCmd {
+    /// Save the user-supplied 64-hex WeChat database key into macOS Keychain.
+    KeySet {
+        #[arg(long)]
+        account: String,
+        /// Read key from stdin if omitted.
+        #[arg(long)]
+        hex: Option<String>,
+    },
+    /// Read-only diagnostic verifying key validity, shard decryption, and media keys.
+    Doctor {
+        #[arg(long)]
+        wechat_dir: PathBuf,
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        wxid: String,
+    },
+    /// Standalone single-Mac collect directly into `--root` archive.db + objects/.
+    Collect {
+        #[arg(long)]
+        wechat_dir: PathBuf,
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        wxid: String,
+        #[arg(long)]
+        state: PathBuf,
+        #[arg(long)]
+        since: Option<i64>,
+    },
+    /// Two-host Mac -> Linux sync (`collect` -> `rsync` -> `ssh wx-db ingest`).
+    Sync {
+        #[arg(long)]
+        wechat_dir: PathBuf,
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        wxid: String,
+        #[arg(long)]
+        spool: PathBuf,
+        #[arg(long)]
+        ssh_host: String,
+        #[arg(long)]
+        remote_root: String,
+        #[arg(long, default_value = "wx-db")]
+        remote_bin: String,
+        #[arg(long)]
+        since: Option<i64>,
+    },
+}
+
 #[cfg(feature = "ledger")]
 #[derive(clap::ValueEnum, Clone)]
 enum LedgerFormat {
@@ -195,7 +310,8 @@ fn read_ingest_records(input: Option<PathBuf>) -> Result<Vec<IngestRecord>> {
     Ok(records)
 }
 
-fn main() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Init { account } => {
@@ -224,6 +340,130 @@ fn main() -> Result<()> {
             let rep = db.import_csv(&input, &source, period_start, period_end, note)?;
             print_json(&rep)
         }
+        Cmd::ImportHtml {
+            input,
+            mhtml,
+            publisher,
+            url,
+            force,
+        } => {
+            let mut db = ArchiveDb::open(&cli.root)?;
+            let rep = article_import::import_file(
+                &mut db,
+                &input,
+                mhtml,
+                publisher.as_deref(),
+                url.as_deref(),
+                force,
+            )?;
+            print_json(&rep)
+        }
+        Cmd::FetchArticles {
+            limit,
+            min_delay_ms,
+            max_delay_ms,
+        } => {
+            let mut db = ArchiveDb::open(&cli.root)?;
+            let policy = FetchPolicy {
+                min_delay_ms,
+                max_delay_ms,
+                ..Default::default()
+            };
+            let rep = article_fetch::fetch_pending(&mut db, &policy, limit).await?;
+            print_json(&rep)
+        }
+        Cmd::Wechat { sub } => match sub {
+            WechatCmd::KeySet { account, hex } => {
+                let key_hex = match hex {
+                    Some(h) => h,
+                    None => {
+                        let mut line = String::new();
+                        io::stdin().read_line(&mut line)?;
+                        line
+                    }
+                };
+                wechat::keychain::store_key(&account, &key_hex)?;
+                print_json(&serde_json::json!({ "ok": true, "account": account }))
+            }
+            WechatCmd::Doctor {
+                wechat_dir,
+                account,
+                wxid,
+            } => {
+                let raw_key = wechat::keychain::load_key(&account)?;
+                let rep = wechat::doctor(&wechat_dir, &wxid, &raw_key)?;
+                print_json(&rep)
+            }
+            WechatCmd::Collect {
+                wechat_dir,
+                account,
+                wxid,
+                state,
+                since,
+            } => {
+                let raw_key = wechat::keychain::load_key(&account)?;
+                let mut db = ArchiveDb::open(&cli.root)?;
+                let rep = wechat::collect_standalone(
+                    &wechat_dir,
+                    &wxid,
+                    &raw_key,
+                    &state,
+                    &mut db,
+                    since,
+                )?;
+                print_json(&rep)
+            }
+            WechatCmd::Sync {
+                wechat_dir,
+                account,
+                wxid,
+                spool,
+                ssh_host,
+                remote_root,
+                remote_bin,
+                since,
+            } => {
+                let raw_key = wechat::keychain::load_key(&account)?;
+                let rep = wechat::sync_to_remote(
+                    &wechat_dir,
+                    &wxid,
+                    &raw_key,
+                    &spool,
+                    &ssh_host,
+                    &remote_root,
+                    &remote_bin,
+                    since,
+                )?;
+                print_json(&rep)
+            }
+        },
+        Cmd::Enrich {
+            kind,
+            cmd,
+            endpoint,
+            model,
+            since,
+            room,
+            limit,
+            force,
+            min_bytes,
+        } => {
+            let mut db = ArchiveDb::open(&cli.root)?;
+            let opts = EnrichOptions {
+                kind,
+                cmd,
+                endpoint,
+                model,
+                since,
+                room,
+                limit,
+                force,
+                min_bytes,
+            };
+            let rep = enrich::run_enrich(&mut db, &opts).await?;
+            print_json(&rep)
+        }
+        Cmd::Web { bind } => web::serve(cli.root, bind).await,
         Cmd::Search {
             text,
             room,

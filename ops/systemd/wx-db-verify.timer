@@ -1,0 +1,9 @@
+[Unit]
+Description=Run wx-db monthly integrity verification
+
+[Timer]
+OnCalendar=monthly
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,11 @@
+[Unit]
+Description=wx-db optional local read-only Web UI (loopback only)
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/wx-db --root /data/wx-db web --bind 127.0.0.1:8787
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,195 @@
+//! Safe, 100%-offline HTML renderer for archived articles (zero external requests).
+use std::{collections::BTreeMap, fs};
+
+use anyhow::{anyhow, Result};
+use rusqlite::OptionalExtension;
+use serde::Serialize;
+
+use crate::{
+    article::{self, NodeKind},
+    db::ArchiveDb,
+    mhtml, objects,
+};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RenderedArticle {
+    pub id: i64,
+    pub canonical_key: String,
+    pub publisher_id: String,
+    pub publisher_name: Option<String>,
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub published_ts: Option<i64>,
+    pub capture_state: String,
+    pub note: Option<String>,
+    pub tags_json: Option<String>,
+    pub safe_html: String,
+}
+
+struct ArticleRow {
+    canonical_key: String,
+    publisher_id: String,
+    publisher_name: Option<String>,
+    title: Option<String>,
+    author: Option<String>,
+    published_ts: Option<i64>,
+    capture_state: String,
+    html_sha256: Option<String>,
+    body_text: String,
+    assets_json: Option<String>,
+    note: Option<String>,
+    tags_json: Option<String>,
+}
+
+/// Render an archived article into sanitized offline HTML referencing only local `/blob/<sha256>` routes.
+pub fn render_offline(db: &ArchiveDb, article_id: i64) -> Result<RenderedArticle> {
+    let row = db
+        .conn()
+        .query_row(
+            "SELECT canonical_key, publisher_id, publisher_name, title, author, published_ts,
+                    capture_state, html_sha256, body_text, assets_json, note, tags_json
+             FROM articles WHERE id = ?1",
+            [article_id],
+            |r| {
+                Ok(ArticleRow {
+                    canonical_key: r.get(0)?,
+                    publisher_id: r.get(1)?,
+                    publisher_name: r.get(2)?,
+                    title: r.get(3)?,
+                    author: r.get(4)?,
+                    published_ts: r.get(5)?,
+                    capture_state: r.get(6)?,
+                    html_sha256: r.get(7)?,
+                    body_text: r.get(8)?,
+                    assets_json: r.get(9)?,
+                    note: r.get(10)?,
+                    tags_json: r.get(11)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| anyhow!("article {article_id} not found"))?;
+
+    let assets: BTreeMap<String, String> = row
+        .assets_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+
+    let safe_html = if let Some(sha) = &row.html_sha256 {
+        let p = objects::object_path(db.paths(), sha)?;
+        if p.exists() {
+            let raw = fs::read(&p)?;
+            let html = match mhtml::parse(&raw) {
+                Ok(pkg) => pkg.html,
+                Err(_) => raw,
+            };
+            match article::extract(&html) {
+                Ok(doc) => render_document(&doc, &assets),
+                Err(_) => render_fallback_text(&row.body_text),
+            }
+        } else {
+            render_fallback_text(&row.body_text)
+        }
+    } else {
+        render_fallback_text(&row.body_text)
+    };
+
+    Ok(RenderedArticle {
+        id: article_id,
+        canonical_key: row.canonical_key,
+        publisher_id: row.publisher_id,
+        publisher_name: row.publisher_name,
+        title: row.title,
+        author: row.author,
+        published_ts: row.published_ts,
+        capture_state: row.capture_state,
+        note: row.note,
+        tags_json: row.tags_json,
+        safe_html,
+    })
+}
+
+fn render_document(doc: &article::Document, assets: &BTreeMap<String, String>) -> String {
+    let img_by_slot: BTreeMap<&str, Option<&str>> = doc
+        .images
+        .iter()
+        .map(|im| (im.slot.as_str(), im.url.as_deref()))
+        .collect();
+
+    let mut out = String::new();
+    for node in &doc.nodes {
+        let txt = escape_html(&node.text);
+        match node.kind {
+            NodeKind::Heading => {
+                let lvl = node.level.unwrap_or(2).clamp(1, 6);
+                out.push_str(&format!("<h{lvl}>{txt}</h{lvl}>\n"));
+            }
+            NodeKind::Paragraph => {
+                out.push_str(&format!("<p>{txt}</p>\n"));
+            }
+            NodeKind::Quote => {
+                out.push_str(&format!("<blockquote>{txt}</blockquote>\n"));
+            }
+            NodeKind::ListItem => {
+                out.push_str(&format!("<li>{txt}</li>\n"));
+            }
+            NodeKind::Code => {
+                out.push_str(&format!("<pre><code>{txt}</code></pre>\n"));
+            }
+            NodeKind::Table => {
+                out.push_str(&format!("<pre class=\"table\">{txt}</pre>\n"));
+            }
+            NodeKind::Figure => {
+                let sha = node
+                    .slot
+                    .as_deref()
+                    .and_then(|s| img_by_slot.get(s).copied().flatten())
+                    .and_then(|u| assets.get(u));
+                out.push_str("<figure>");
+                if let Some(hash) = sha {
+                    out.push_str(&format!(
+                        "<img src=\"/blob/{hash}\" loading=\"lazy\" alt=\"illustration\">"
+                    ));
+                } else {
+                    out.push_str("<div class=\"missing-img\">[Image unavailable offline]</div>");
+                }
+                if !node.text.trim().is_empty() {
+                    out.push_str(&format!("<figcaption>{txt}</figcaption>"));
+                }
+                out.push_str("</figure>\n");
+            }
+            NodeKind::Media | NodeKind::Unknown => {
+                if !node.text.trim().is_empty() {
+                    out.push_str(&format!("<p class=\"muted\">{txt}</p>\n"));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn render_fallback_text(body: &str) -> String {
+    let mut out = String::new();
+    for line in body.lines() {
+        if !line.trim().is_empty() {
+            out.push_str(&format!("<p>{}</p>\n", escape_html(line)));
+        }
+    }
+    out
+}
+
+pub fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}

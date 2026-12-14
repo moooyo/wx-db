@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.wx-db.sync</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/wx-db</string>
+    <string>wechat</string>
+    <string>sync</string>
+    <string>--wechat-dir</string>
+    <string>/Users/YOU/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/WXID_SUFFIX</string>
+    <string>--account</string>
+    <string>personal</string>
+    <string>--wxid</string>
+    <string>WXID</string>
+    <string>--spool</string>
+    <string>/Users/YOU/Library/Application Support/wx-db</string>
+    <string>--ssh-host</string>
+    <string>linux-archive</string>
+    <string>--remote-root</string>
+    <string>/data/wx-db</string>
+  </array>
+  <key>StartInterval</key>
+  <integer>180</integer>
+  <key>StandardOutPath</key>
+  <string>/tmp/wx-db-sync.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/wx-db-sync.err.log</string>
+</dict>
+</plist>
