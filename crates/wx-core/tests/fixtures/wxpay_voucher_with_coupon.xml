@@ -1,0 +1,33 @@
+<msg>
+  <appmsg appid="" sdkver="0">
+    <title>微信支付凭证</title>
+    <mmreader>
+      <template_detail>
+        <line_content>
+          <topline>
+            <key><word>付款金额</word></key>
+            <value><word>￥28.00</word></value>
+          </topline>
+          <lines>
+            <line>
+              <key><word>收款方</word></key>
+              <value><word>Starbucks &amp; Co 咖啡</word></value>
+            </line>
+            <line>
+              <key><word>付款方式</word></key>
+              <value><word>招商银行信用卡(1234)</word></value>
+            </line>
+            <line>
+              <key><word>优惠信息</word></key>
+              <value><word>银行立减金已优惠5.00元</word></value>
+            </line>
+            <line>
+              <key><word>商品详情</word></key>
+              <value><word>美式咖啡大杯</word></value>
+            </line>
+          </lines>
+        </line_content>
+      </template_detail>
+    </mmreader>
+  </appmsg>
+</msg>

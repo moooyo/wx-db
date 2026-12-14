@@ -1,0 +1,11 @@
+<msg>
+  <appmsg appid="" sdkver="0">
+    <title>微信转账</title>
+    <wcpayinfo>
+      <paysubtype>1</paysubtype>
+      <feedesc>￥200.00</feedesc>
+      <transferid>100005000120261214000001</transferid>
+      <pay_memo>午饭AA</pay_memo>
+    </wcpayinfo>
+  </appmsg>
+</msg>

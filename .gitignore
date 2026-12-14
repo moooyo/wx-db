@@ -1,0 +1,11 @@
+/target
+**/*.rs.bk
+.DS_Store
+
+# Local runtime databases & secrets (never commit)
+*.db
+*.db-wal
+*.db-shm
+*.key
+.env
+.env.*

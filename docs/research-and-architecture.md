@@ -34,8 +34,33 @@ Verified on a live macOS WeChat `4.2.1` installation under `~/Library/Containers
 
 ### 1.3 Key Management Boundary & Reuse of `wx-cli`
 
-- **User-supplied key only**: `wx-db` does **not** embed SIP-disabling or LLDB key-extraction flows. Users configure their already-obtained WeChat SQLCipher key via `wx-db key set` (stored in macOS Keychain or local config).
-- **Decryption reference**: SQLCipher open parameters (page size, cipher/KDF settings, raw hex key format) and WeChat 4.x `.dat` image decryption follow `pandorafuture/wx-cli`'s read-only decryption implementation, integrated directly into `wx-db`'s Rust collector crate so no second `wx-cli server` daemon is required.
+- **User-supplied key only**: `wx-db` does **not** embed SIP-disabling or LLDB key-extraction flows. Users configure their already-obtained 32-byte WeChat database key (64 hex chars) via `wx-db key set`.
+- **Pure-Rust decryption (zero `libsqlcipher` C dependency)**: Following `pandorafuture/wx-cli`'s `wx-decrypt` and `wx-media` crates, `wx-db` implements page-level database decryption, WAL patching, and media decoding directly in pure Rust (`aes`, `cbc`, `hmac`, `sha2`, `pbkdf2`) so no second `wx-cli server` daemon or C SQLCipher build is required.
+
+### 1.4 Pure-Rust WeChat 4.x Decryption & Schema Specification
+
+Verified directly against `pandorafuture/wx-cli`:
+
+- **Database Page & WAL Cryptography (macOS WeChat 4.1.7+ / 4.2.1)**:
+  - Fixed parameters: `page_size = 4096`, `salt_size = 16` (first 16 bytes of page 0, unique per `.db` file), `iv_size = 16`, `hmac_size = 64` (SHA-512), `reserve = 80` (`IV || HMAC` at end of every page), `kdf_iter = 256_000`.
+  - Key derivation (cached per 16-byte `salt` to skip repeated 256k-round PBKDF2):
+    - `enc_key = PBKDF2-HMAC-SHA512(raw_key_32B, salt_16B, 256_000)` (32 bytes).
+    - `mac_key = PBKDF2-HMAC-SHA512(enc_key, salt XOR 0x3a, 2)` (32 bytes).
+  - Page verification & decryption: `HMAC-SHA512(mac_key, page[offset..4096-80+16] || (page_num_0 + 1).to_le_bytes())` (`offset = 16` on page 0, `0` otherwise); decrypt `page[offset..4096-80]` with `AES-256-CBC (NoPadding)`; prepend `b"SQLite format 3\0"` on page 0 and preserve the trailing 80-byte reserve.
+  - **Two-phase WAL patching**: WAL header is 32 bytes (magic `0x377f0682/83`, `salt1`, `salt2`), followed by `24B frame header + 4096B encrypted page` frames. Phase 1 locates the last valid frame (`salt1/salt2` match and `commit_size > 0`) to exclude uncommitted partial transactions; Phase 2 decrypts frames `0..=last_commit` and patches target pages into the decrypted database file.
+- **Media Decoding Pipelines**:
+  - **`.dat` images**:
+    - Plain XOR: derive single-byte key from image magic (`wxgf`/`PNG`/`GIF`/`TIFF`/`WEBP`/`JPG`).
+    - V1 (`07 08 V1 08 07`, 15B header: `6B magic + 4B le aes_size + 4B le xor_size + 1B pad`): AES-128-ECB (PKCS7) head using fixed key `cfcd208495d565ef` (`md5("0")[:16]`) + raw middle + single-byte XOR tail (auto-detected via JPEG `FF D9` majority voting across `_t.dat` thumbnails).
+    - V2 (`07 08 V2 08 07`): same layout as V1 with per-account AES-128-ECB key `MD5(format!("{uin}{wxid}")).hex()[..16]` (16 lowercase ASCII hex bytes), where `uin` is read automatically from `Documents/app_data/radium/ilink/<hash>/kvcomm/config.ini` (`last_uin=<base64>`).
+  - **WXGF (`wxgf`)**: Extract embedded JPG/PNG within the first 4 KB, or extract raw HEVC bitstream (`00 00 00 01` / `00 00 01`) for `ffmpeg` transcoding.
+  - **Channels encrypted video**: XOR only the first `128 KB` with an `ISAAC64(seed)` keystream; remainder is plaintext MP4 (`ftyp`).
+  - **Voice (`media_*.db`)**: Table `VoiceInfo(chat_name_id, svr_id, voice_data)` storing SILK audio blobs.
+  - **Path resolution**: Extract 32-char media MD5 from message `packed_info_data` protobuf (`image`: tag `3 -> 4`; `video`: tag `4 -> 8`) or `message_resource.db` (`MessageResourceInfo.packed_info`, marker `\x12\x22\x0a\x20`), then resolve physical paths via `hardlink.db` (`{image|video|file}_hardlink_info_v3/v4` joined with `dir2id`, preferring `_h.dat`).
+- **Core Upstream Tables**:
+  - `message_*.db` & `biz_message_*.db`: per-talker table `Msg_<md5(talker)>` with `local_id`, `sort_seq`, `server_id`, `local_type` (low 32 bits = `msg_type`, high 32 bits = `sub_type`), `create_time`, `message_content`, `packed_info_data`, `status`, optional `WCDB_CT_message_content` (`4` = Zstd) and `compress_content` (also detect Zstd magic `28 B5 2F FD`).
+  - `contact.db`: `contact(username, alias, remark, nick_name, description, extra_buffer)` and `chat_room(username, owner, ext_buffer)` (protobuf `RoomDataProto`: repeated `tag 1 { tag 1: user_name, tag 2: display_name }`).
+  - `session.db`: `SessionTable(username, sort_timestamp, summary, last_msg_type, last_msg_sender, last_sender_display_name)` (`summary` may be Zstd-compressed BLOB).
 
 ---
 
@@ -609,7 +634,7 @@ Ledger rows reuse the same context endpoint via `primary_message_id` for one-cli
 wx-db/
 ├── crates/
 │   ├── wx-core/       # Domain types, projection engine, XML/CSV parsers, financial reconciler + Golden Fixtures
-│   ├── wx-collector/  # macOS APFS clonefile, SQLCipher reader, .dat decoder, 3-phase sync, local spool, Vision OCR
+│   ├── wx-collector/  # macOS APFS clonefile, pure-Rust page/WAL decryptor, .dat/wxgf decoder, 3-phase sync, spool, Vision OCR
 │   ├── wx-store/      # evidence.db & core.db migrations/queries, Zstd dicts, CAS vault, online backup
 │   ├── wx-search/     # WxCjkTokenizer, Tantivy index/FastField facets/aho-corasick highlighter, usearch HNSW, RRF
 │   ├── wx-server/     # axum HTTP/SSE/Range, Unix socket, Ingest API, MCP Server, Beancount/Parquet exports
