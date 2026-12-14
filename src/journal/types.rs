@@ -3,17 +3,19 @@
 use serde::{Deserialize, Serialize};
 
 /// Durability level represented by an archive receipt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+///
+/// Receipt classes are validated per subject (fact vs. object) rather than by a numeric rank.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReceiptClass {
     /// Authoritative structured fact committed by the destination archive.
-    FactReceived = 1,
+    FactReceived,
     /// Referenced immutable object bytes verified and bound at the destination.
-    ObjectVerified = 2,
+    ObjectVerified,
     /// Covered by an independent backup manifest.
-    BackupCovered = 3,
+    BackupCovered,
     /// Verified by an independent restore drill.
-    RestoreVerified = 4,
+    RestoreVerified,
 }
 
 impl ReceiptClass {
@@ -26,8 +28,30 @@ impl ReceiptClass {
         }
     }
 
-    pub fn rank(self) -> i64 {
-        self as i64
+    pub fn ensure_fact_proof(self) -> anyhow::Result<()> {
+        match self {
+            Self::FactReceived => Ok(()),
+            Self::ObjectVerified => {
+                anyhow::bail!("wrong receipt subject: `object_verified` cannot acknowledge facts")
+            }
+            Self::BackupCovered | Self::RestoreVerified => anyhow::bail!(
+                "unproven receipt class `{}`: independent backup/restore proof is not implemented and cannot confirm facts",
+                self.as_str()
+            ),
+        }
+    }
+
+    pub fn ensure_object_proof(self) -> anyhow::Result<()> {
+        match self {
+            Self::ObjectVerified => Ok(()),
+            Self::FactReceived => anyhow::bail!(
+                "wrong receipt subject: `fact_received` cannot acknowledge object obligations"
+            ),
+            Self::BackupCovered | Self::RestoreVerified => anyhow::bail!(
+                "unproven receipt class `{}`: independent backup/restore proof is not implemented and cannot confirm objects",
+                self.as_str()
+            ),
+        }
     }
 
     pub fn from_str_checked(value: &str) -> anyhow::Result<Self> {
@@ -465,11 +489,55 @@ pub struct ObjectObligation {
     pub observation_uid: String,
     pub slot: String,
     pub object_sha256: Option<String>,
-    pub byte_len: u64,
+    /// Optional asserted byte length declared before staging (distinct from measured length).
+    pub expected_byte_len: Option<u64>,
+    /// Measured logical byte length once staged (`None` while missing; `Some(0)` for an empty file).
+    pub measured_byte_len: Option<u64>,
     pub state: ObjectState,
     pub reason: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+}
+
+/// Lifecycle transition recorded for an object obligation (retains prior missing evidence after closure).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectObligationEventKind {
+    DeclaredMissing,
+    Staged,
+    Reclaimed,
+}
+
+impl ObjectObligationEventKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DeclaredMissing => "declared_missing",
+            Self::Staged => "staged",
+            Self::Reclaimed => "reclaimed",
+        }
+    }
+
+    pub fn from_str_checked(value: &str) -> anyhow::Result<Self> {
+        match value {
+            "declared_missing" => Ok(Self::DeclaredMissing),
+            "staged" => Ok(Self::Staged),
+            "reclaimed" => Ok(Self::Reclaimed),
+            other => anyhow::bail!("unknown object obligation event kind: {other}"),
+        }
+    }
+}
+
+/// Append-only evidence record for an object obligation's lifecycle transitions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectObligationEvent {
+    pub event_id: i64,
+    pub obligation_id: String,
+    pub kind: ObjectObligationEventKind,
+    pub object_sha256: Option<String>,
+    pub expected_byte_len: Option<u64>,
+    pub measured_byte_len: Option<u64>,
+    pub reason: Option<String>,
+    pub recorded_at_ms: i64,
 }
 
 /// Persistent per-destination retry state for a failing staged object obligation.

@@ -8,10 +8,11 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from verify_release import check
+from verify_release import check, server
 
 
 def run(binary, work):
@@ -375,8 +376,10 @@ def verify_conflict_and_remote_corruption(binary, work):
         check(spawns_blocked == spawns_idle,
               f'follow spawned transport for blocked same-key successor: {spawns_idle} -> {spawns_blocked}')
 
-        observe('message', 'good2', room='r', sender='p', time=6, order=6, text='good-two')
-        wait_for(lambda: call(*archive, 'status')[0]['head'] == 3,
+        good2 = observe('message', 'good2', room='r', sender='p', time=6, order=6, text='good-two')
+        # Poll the producer, not a second exclusive archive owner competing with receive-stream.
+        # The two blocked successors must remain pending after good2 is acknowledged.
+        wait_for(lambda: call(*producer, 'status')[0]['pending_items'] == 2,
                  'follow stalled unrelated message behind quarantined conflict')
     finally:
         if follower.poll() is None:
@@ -387,6 +390,9 @@ def verify_conflict_and_remote_corruption(binary, work):
                 follower.kill()
                 follower.wait()
                 raise
+
+    check(call(*archive, 'status')[0]['head'] == 3, 'expected preexisting + good1 + good2 only')
+    check(call(*archive, 'fact', good2)[0]['fact']['uid'] == good2, 'good2 missing')
 
     # LR04: remote pre-existing corrupted object backs off independently without being overwritten
     # while healthy media continues, and recovers once repaired remotely.
@@ -442,6 +448,23 @@ def verify_conflict_and_remote_corruption(binary, work):
     check(len(failures) == 1 and 'remote existing object corrupt' in failures[0]['last_error'],
           failures)
 
+    # Damage survives a process restart. Neither direct reads nor a new Range request
+    # may return those bytes; a different healthy binding must remain readable.
+    check(call(*m_archive, 'status')[0]['quarantined_objects'] == 1, 'no persisted quarantine')
+    call(*m_archive, 'object', bad_hash, ok=False)
+    check(call(*m_archive, 'coverage')[0]['unavailable_objects'] == 1, 'quarantine not counted')
+    inbox = work / 'quarantine-inbox'
+    inbox.mkdir()
+    with server(binary, m_root, inbox) as base:
+        client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        for digest, expected in [(bad_hash, 404), (good_hash, 206)]:
+            req = urllib.request.Request(base + f'media/{handle}/{digest}', headers={'Range': 'bytes=0-3'})
+            try:
+                with client.open(req, timeout=5) as r:
+                    check(r.status == expected and r.read() == good_data[:4], 'wrong range response')
+            except urllib.error.HTTPError as error:
+                check(error.code == expected == 404, 'unexpected media failure')
+
     # Repair remote original on disk; follow wakes on backoff schedule and verifies cleanly.
     remote_bad_path.write_bytes(bad_data)
     follower2 = subprocess.Popen([*m_push, '--follow', *m_transport],
@@ -460,6 +483,7 @@ def verify_conflict_and_remote_corruption(binary, work):
                 follower2.kill()
                 follower2.wait()
                 raise
+    check(call(*m_archive, 'status')[0]['quarantined_objects'] == 0, 'reverification did not lift quarantine')
     check(call(*m_archive, 'audit')[0]['missing'] == [], 'archive audit failed after remote repair')
 
 

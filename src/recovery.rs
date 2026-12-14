@@ -1,4 +1,5 @@
 //! Plaintext, portable local recovery bundles. Do not mistake a local snapshot for an independent backup.
+pub use crate::vault::ResourceGap;
 use crate::{
     archive::{
         configure, coverage_revision, head, lock, new_dir, object_revision, read_identity, Archive,
@@ -7,9 +8,7 @@ use crate::{
     model::validate_hash,
 };
 use anyhow::{ensure, Context, Result};
-use rusqlite::{
-    params, Connection, DatabaseName, OpenFlags, OptionalExtension, TransactionBehavior,
-};
+use rusqlite::{params, Connection, DatabaseName, OpenFlags, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -20,7 +19,7 @@ use std::{
 };
 use uuid::Uuid;
 
-pub const BUNDLE_FORMAT: &str = "wx-archive-bundle-3";
+pub const BUNDLE_FORMAT: &str = "wx-archive-bundle-4";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -38,6 +37,13 @@ pub struct Inventory {
     pub coverage_revision: i64,
     pub objects: Vec<Object>,
     pub missing: Vec<String>,
+    pub resource_positions: u64,
+    pub resource_gaps: Vec<ResourceGap>,
+}
+impl Inventory {
+    pub fn is_complete(&self) -> bool {
+        self.missing.is_empty() && self.resource_gaps.is_empty()
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -76,7 +82,7 @@ impl BackupPoint {
         }
     }
     pub fn is_complete(&self) -> bool {
-        self.complete && self.inventory.missing.is_empty()
+        self.complete && self.inventory.is_complete()
     }
     pub fn require_complete(&self) -> Result<()> {
         ensure!(
@@ -121,20 +127,22 @@ fn validate_manifest(manifest: &Manifest) -> Result<()> {
         "invalid coverage_revision"
     );
     ensure!(
-        manifest.complete == manifest.inventory.missing.is_empty(),
+        manifest.complete == manifest.inventory.is_complete(),
         "manifest completeness does not match missing inventory"
     );
     Ok(())
 }
-fn verify_facts(db: &Connection, account: &str) -> Result<()> {
+fn verify_facts(db: &Connection, account: &str) -> Result<crate::vault::Closure> {
+    let mut closure = crate::vault::Closure::default();
     let mut s = db.prepare(
-        "SELECT uid,producer,generation,stream,record,version,observed,raw FROM facts ORDER BY seq",
+        "SELECT uid,producer,generation,stream,record,version,observed,raw,seq FROM facts ORDER BY seq",
     )?;
     let mut rows = s.query([])?;
     while let Some(r) = rows.next()? {
         let raw = r.get_ref(7)?.as_blob()?;
         let f = Fact::parse(raw)?;
         crate::provenance::verify(db, &f, raw)?;
+        closure.observe(db, r.get(8)?, &f)?;
         ensure!(
             f.account == account
                 && f.uid == r.get_ref(0)?.as_str()?
@@ -147,7 +155,8 @@ fn verify_facts(db: &Connection, account: &str) -> Result<()> {
             "fact ownership mismatch"
         );
     }
-    Ok(())
+    closure.check(db)?;
+    Ok(closure)
 }
 fn load_and_verify_bundle(bundle: &Path) -> Result<(Manifest, Connection)> {
     ensure!(
@@ -168,6 +177,14 @@ fn load_and_verify_bundle(bundle: &Path) -> Result<(Manifest, Connection)> {
     source.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
     let id = read_identity(&source)?;
     ensure!(
+        !source.query_row(
+            "SELECT EXISTS(SELECT 1 FROM quarantined_objects)",
+            [],
+            |r| r.get::<_, bool>(0)
+        )?,
+        "snapshot contains quarantined originals"
+    );
+    ensure!(
         id.incarnation == manifest.source_incarnation,
         "manifest source_incarnation does not match snapshot"
     );
@@ -175,7 +192,6 @@ fn load_and_verify_bundle(bundle: &Path) -> Result<(Manifest, Connection)> {
         inventory(&source, &id)? == manifest.inventory,
         "manifest does not match snapshot"
     );
-    verify_facts(&source, &id.account)?;
     Ok((manifest, source))
 }
 pub(crate) fn transfer(mut r: impl Read, mut w: impl Write) -> Result<Object> {
@@ -198,12 +214,39 @@ pub(crate) fn transfer(mut r: impl Read, mut w: impl Write) -> Result<Object> {
     })
 }
 fn check_file(path: &Path, expected: &Object) -> Result<()> {
-    ensure!(
-        path.is_file() && !path.is_symlink(),
-        "required file missing: {}",
-        path.display()
-    );
-    let got = transfer(File::open(path)?, std::io::sink())?;
+    check_copy(path, expected, None)
+}
+
+// Only positive evidence of absence or damage is a health transition.
+// Permission errors, interrupted reads and other transient failures are not.
+fn open_copy(path: &Path, expected: &Object, owner: Option<&Connection>) -> Result<File> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => return Ok(File::open(path)?),
+        Ok(_) => {
+            if let Some(db) = owner {
+                crate::vault::quarantine(db, &expected.hash, "damaged")?;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(db) = owner {
+                crate::vault::quarantine(db, &expected.hash, "missing")?;
+            }
+        }
+        Err(e) => return Err(e.into()),
+    }
+    anyhow::bail!("required file missing or not regular: {}", path.display())
+}
+
+fn check_copy(path: &Path, expected: &Object, owner: Option<&Connection>) -> Result<()> {
+    let file = open_copy(path, expected, owner)?;
+    let got = transfer(file, std::io::sink())?;
+    if let Some(db) = owner {
+        if got != *expected {
+            crate::vault::quarantine(db, &expected.hash, "damaged")?;
+        } else if crate::vault::quarantined(db, &expected.hash)? {
+            crate::vault::verified(db, &expected.hash)?;
+        }
+    }
     ensure!(
         got == *expected,
         "file verification failed: {}",
@@ -219,17 +262,27 @@ fn object_path(root: &Path, hash: &str) -> Result<PathBuf> {
     ensure!(!shard.is_symlink(), "unexpected object shard link");
     Ok(shard.join(hash))
 }
-fn publish(root: &Path, r: impl Read, expected: Option<&Object>) -> Result<Object> {
+fn publish(
+    root: &Path,
+    r: impl Read,
+    expected: Option<&Object>,
+    owner: Option<&Connection>,
+) -> Result<Object> {
     let mut tmp = tempfile::NamedTempFile::new_in(root)?;
     let obj = transfer(r, &mut tmp)?;
     if let Some(e) = expected {
-        ensure!(&obj == e, "object digest or length mismatch");
+        if &obj != e {
+            if let Some(db) = owner {
+                crate::vault::quarantine(db, &e.hash, "damaged")?;
+            }
+            anyhow::bail!("object digest or length mismatch");
+        }
     }
     let p = object_path(root, &obj.hash)?;
     let dir = p.parent().unwrap();
     fs::create_dir_all(dir)?;
     if p.try_exists()? {
-        check_file(&p, &obj)?;
+        check_copy(&p, &obj, owner.filter(|_| expected.is_none()))?;
     } else {
         tmp.as_file().sync_all()?;
         tmp.persist_noclobber(&p)?;
@@ -249,41 +302,30 @@ fn inventory(db: &Connection, id: &Identity) -> Result<Inventory> {
         cov_rev >= 0 && cov_rev <= cut,
         "coverage revision exceeds fact cut"
     );
-    let mut stmt = db.prepare("SELECT hash,bytes,revision FROM objects ORDER BY hash")?;
+    let mut stmt = db.prepare(
+        "SELECT digest,bytes,revision FROM blob_identities JOIN blob_publications USING(blob_id) ORDER BY digest",
+    )?;
     let mut objects = Vec::new();
-    let mut seen_revs = Vec::new();
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
-        let hash: String = r.get(0)?;
-        let bytes: u64 = r.get(1)?;
-        let rev: i64 = r.get(2)?;
+        let hash = hex::encode(r.get_ref(0)?.as_blob()?);
         validate_hash(&hash)?;
-        ensure!(rev >= 1 && rev <= obj_rev, "object revision out of range");
-        seen_revs.push(rev);
-        objects.push(Object { hash, bytes });
+        let revision: i64 = r.get(2)?;
+        ensure!(
+            (1..=obj_rev).contains(&revision),
+            "object revision out of range"
+        );
+        objects.push(Object {
+            hash,
+            bytes: r.get(1)?,
+        });
     }
+    // The revision primary key, bounds and count prove continuity without sorting a second array.
     ensure!(
-        seen_revs.len() as i64 == obj_rev,
+        objects.len() as i64 == obj_rev,
         "object revision count mismatch"
     );
-    seen_revs.sort_unstable();
-    for (idx, rev) in seen_revs.iter().enumerate() {
-        ensure!(
-            *rev == (idx as i64) + 1,
-            "non-contiguous object publication revision"
-        );
-    }
-    let mut stmt = db.prepare(
-        "SELECT DISTINCT json_extract(CAST(raw AS TEXT),'$.payload.hash') AS h \
-         FROM facts \
-         WHERE stream IN ('attachment','statement') \
-           AND typeof(h)='text' \
-           AND h NOT IN (SELECT hash FROM objects) \
-         ORDER BY h",
-    )?;
-    let missing = stmt
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<String>>>()?;
+    let closure = verify_facts(db, &id.account)?;
     Ok(Inventory {
         archive: id.uid.clone(),
         account: id.account.clone(),
@@ -291,17 +333,31 @@ fn inventory(db: &Connection, id: &Identity) -> Result<Inventory> {
         object_revision: obj_rev,
         coverage_revision: cov_rev,
         objects,
-        missing,
+        missing: closure.missing.into_iter().collect(),
+        resource_positions: closure.positions,
+        resource_gaps: closure.gaps,
     })
 }
-fn copy_objects(inv: &Inventory, src: &Path, dest: &Path) -> Result<()> {
+fn copy_objects(
+    inv: &Inventory,
+    src: &Path,
+    dest: &Path,
+    owner: Option<&Connection>,
+) -> Result<()> {
     for obj in &inv.objects {
         let path = object_path(src, &obj.hash)?;
-        ensure!(!path.is_symlink(), "unexpected linked object");
+        if let Some(db) = owner {
+            ensure!(
+                !crate::vault::quarantined(db, &obj.hash)?,
+                "object quarantined; run audit after repair"
+            );
+        }
         publish(
             dest,
-            File::open(&path).with_context(|| format!("missing required object {}", obj.hash))?,
+            open_copy(&path, obj, owner)
+                .with_context(|| format!("opening required object {}", obj.hash))?,
             Some(obj),
+            owner,
         )?;
     }
     Ok(())
@@ -325,7 +381,7 @@ fn independent(src: &Path, dest: &Path) -> Result<()> {
 }
 impl Archive {
     pub fn put_object(&mut self, reader: impl Read) -> Result<Object> {
-        let obj = publish(&self.root, reader, None)?;
+        let obj = publish(&self.root, reader, None, Some(&self.db))?;
         self.record_object(obj)
     }
     /// Move verified bytes under the exclusive writer lock without copying them.
@@ -336,7 +392,7 @@ impl Archive {
         fs::create_dir_all(shard)?;
         File::open(partial)?.sync_all()?;
         if path.try_exists()? {
-            check_file(&path, &obj)?;
+            check_copy(&path, &obj, Some(&self.db))?;
             fs::remove_file(partial)?;
         } else {
             fs::rename(partial, &path)?;
@@ -353,40 +409,42 @@ impl Archive {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(existing) = tx
-            .query_row(
-                "SELECT bytes FROM objects WHERE hash=?1",
-                [&obj.hash],
-                |r| r.get::<_, u64>(0),
-            )
-            .optional()?
-        {
+        if let Some(existing) = crate::vault::published_size(&tx, &obj.hash)? {
             ensure!(
                 existing == obj.bytes,
                 "existing object size mismatch for {}",
                 obj.hash
             );
+            crate::vault::verified(&tx, &obj.hash)?;
+            tx.commit()?;
             return Ok(obj);
         }
+        let blob_id = crate::vault::intern(&tx, &obj.hash)?;
         let next_rev: i64 = tx.query_row(
             "UPDATE object_revisions SET revision = revision + 1 WHERE singleton = 1 RETURNING revision",
             [],
             |r| r.get(0),
         )?;
         tx.execute(
-            "INSERT INTO objects(hash,bytes,revision) VALUES(?1,?2,?3)",
-            params![obj.hash, obj.bytes, next_rev],
+            "INSERT INTO blob_publications(blob_id,bytes,revision) VALUES(?1,?2,?3)",
+            params![blob_id, obj.bytes, next_rev],
         )?;
         tx.commit()?;
         Ok(obj)
     }
+    /// Local copies blocked by a prior verification, not a count of all possible damage.
+    pub fn quarantined_count(&self) -> Result<u64> {
+        Ok(self
+            .db
+            .query_row("SELECT count(*) FROM quarantined_objects", [], |r| r.get(0))?)
+    }
     pub fn object(&self, hash: &str) -> Result<File> {
         let path = object_path(&self.root, hash)?;
-        let size: u64 =
-            self.db
-                .query_row("SELECT bytes FROM objects WHERE hash=?", [hash], |r| {
-                    r.get(0)
-                })?;
+        ensure!(
+            !crate::vault::quarantined(&self.db, hash)?,
+            "object quarantined"
+        );
+        let size = crate::vault::published_size(&self.db, hash)?.context("object not published")?;
         ensure!(
             !path.is_symlink() && path.is_file() && path.metadata()?.len() == size,
             "object missing or damaged"
@@ -395,10 +453,15 @@ impl Archive {
     }
     pub fn audit(&self) -> Result<Inventory> {
         let inv = inventory(&self.db, self.identity())?;
+        let mut first_error = None;
         for obj in &inv.objects {
-            check_file(&object_path(&self.root, &obj.hash)?, obj)?;
+            if let Err(e) = check_copy(&object_path(&self.root, &obj.hash)?, obj, Some(&self.db)) {
+                first_error.get_or_insert(e);
+            }
         }
-        verify_facts(&self.db, &inv.account)?;
+        if let Some(error) = first_error {
+            return Err(error);
+        }
         Ok(inv)
     }
     /// A bundle is valid only after atomic publication of its manifest.
@@ -417,13 +480,12 @@ impl Archive {
         snap.execute_batch("PRAGMA journal_mode=DELETE;")?;
         let id = read_identity(&snap)?;
         let inv = inventory(&snap, &id)?;
-        verify_facts(&snap, &id.account)?;
         drop(snap);
-        copy_objects(&inv, &self.root, dest)?;
+        copy_objects(&inv, &self.root, dest, Some(&self.db))?;
         let f = File::open(p)?;
         f.sync_all()?;
         let database = transfer(f, std::io::sink())?;
-        let complete = inv.missing.is_empty();
+        let complete = inv.is_complete();
         let manifest = Manifest {
             format: BUNDLE_FORMAT.into(),
             manifest_id: Uuid::new_v4().to_string(),
@@ -465,7 +527,7 @@ impl Archive {
         let tmp = tempfile::Builder::new()
             .prefix(".restore-")
             .tempdir_in(parent)?;
-        copy_objects(&manifest.inventory, bundle, tmp.path())?;
+        copy_objects(&manifest.inventory, bundle, tmp.path(), None)?;
         let dbpath = tmp.path().join("archive.db");
         source.backup(DatabaseName::Main, &dbpath, None)?;
         let c = Connection::open(&dbpath)?;

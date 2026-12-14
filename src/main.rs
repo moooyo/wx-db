@@ -13,6 +13,7 @@ use wx_db::{
     Archive, Catalog, Fact,
 };
 mod media_http;
+mod received;
 mod relay;
 mod web;
 
@@ -38,6 +39,14 @@ enum Cmd {
     /// Commit owner-supplied JSONL, leaving the read model for the next sync or query.
     Import {
         input: PathBuf,
+    },
+    /// Inspect one owner-supplied UTF-8 push XML file offline; no archive is opened.
+    ParsePush {
+        input: PathBuf,
+    },
+    /// Interpret a previously archived push by immutable observation UID, without fetching pages.
+    PushItems {
+        uid: String,
     },
     /// Producer-side journal. Here --root identifies the producer journal directory only.
     Producer {
@@ -169,6 +178,18 @@ enum LedgerFormat {
 enum ProducerCommand {
     /// Observe a local snapshot of source rows (JSONL).
     Observe { input: PathBuf },
+    /// Preserve one inline UTF-8 push XML record without fetching any links.
+    CapturePush {
+        input: PathBuf,
+        #[arg(long)]
+        namespace: String,
+        #[arg(long)]
+        schema: String,
+        #[arg(long)]
+        generation: String,
+        #[arg(long)]
+        record: String,
+    },
     /// Atomically record one bounded inventory and its declared coverage.
     Inventory { input: PathBuf },
     /// Inspect producer range history and emit replayable coverage observations when requested.
@@ -189,8 +210,13 @@ enum ProducerCommand {
         stream: String,
         record: String,
     },
-    /// Stage original bytes for a retained attachment observation.
-    Stage { observation: String, input: PathBuf },
+    /// Stage a retained original. Use --slot for a typed resource list.
+    Stage {
+        observation: String,
+        input: PathBuf,
+        #[arg(long)]
+        slot: Option<String>,
+    },
     /// Send facts and staged originals to a pinned destination through a trusted command.
     Push(relay::Push),
     /// Read one delivery batch; no journal deletion occurs here.
@@ -245,6 +271,20 @@ fn run_producer(root: &Path, account: &str, producer: &str, op: ProducerCommand)
         None
     };
     match op {
+        ProducerCommand::CapturePush {
+            input,
+            namespace,
+            schema,
+            generation,
+            record,
+        } => received::capture(
+            &mut journal,
+            &input,
+            &namespace,
+            &schema,
+            &generation,
+            &record,
+        ),
         ProducerCommand::Push(args) => args.run(&mut journal),
         ProducerCommand::Head {
             generation,
@@ -255,9 +295,11 @@ fn run_producer(root: &Path, account: &str, producer: &str, op: ProducerCommand)
                 .record_head(&generation, &stream, &record)?
                 .context("unknown source record")?,
         ),
-        ProducerCommand::Stage { observation, input } => {
-            output(journal.stage_attachment(&observation, &input)?)
-        }
+        ProducerCommand::Stage {
+            observation,
+            input,
+            slot,
+        } => output(journal.stage_resource(&observation, slot.as_deref(), &input)?),
         ProducerCommand::Observe { input } => output(
             json!({"captured":delivery::capture(&mut journal,BufReader::new(File::open(input)?))?}),
         ),
@@ -341,8 +383,8 @@ fn restore(bundle: &Path, root: &Path) -> Result<()> {
     let inventory = a.audit()?;
     publish(&a, &c)?;
     ensure!(
-        inventory.missing.is_empty(),
-        "restored cut has missing objects"
+        inventory.is_complete(),
+        "restored cut has missing objects or unresolved resource claims"
     );
     Ok(())
 }
@@ -354,6 +396,7 @@ fn main() -> Result<()> {
             producer,
             operation,
         } => return run_producer(&root, &account, &producer, operation),
+        Cmd::ParsePush { input } => return received::inspect(&input),
         Cmd::ReceiveStream { live } => return relay::receive(&root, live),
         Cmd::Init { account } => return output(Archive::init(&root, &account)?.identity()),
         Cmd::Restore { bundle } => return restore(&bundle, &root),
@@ -379,6 +422,7 @@ fn main() -> Result<()> {
             output(json!({"inserted":n,"head":a.head()?}))
         }
         Cmd::Receive => output(wx_db::delivery::receive(&mut a, io::stdin().lock())?),
+        Cmd::PushItems { uid } => received::inspect_fact(&a, &uid),
         Cmd::Export => a.export(BufWriter::new(io::stdout().lock())),
         Cmd::Fact { uid } => {
             let bytes = a.raw(&uid)?.context("observation not found")?;
@@ -389,7 +433,10 @@ fn main() -> Result<()> {
         Cmd::Audit => {
             let inv = a.audit()?;
             output(&inv)?;
-            ensure!(inv.missing.is_empty(), "missing referenced objects");
+            ensure!(
+                inv.is_complete(),
+                "missing referenced objects or unresolved resource claims"
+            );
             Ok(())
         }
         Cmd::Put { input } => output(a.put_object(File::open(input)?)?),
@@ -414,7 +461,7 @@ fn main() -> Result<()> {
         Cmd::Media { handle } => output(Catalog::open(&a)?.media(&a.reader()?, &handle)?),
         Cmd::Sync => publish(&a, &Catalog::open(&a)?),
         Cmd::Status => output(
-            json!({"archive":a.identity(),"head":a.head()?,"object_revision":a.object_revision()?,"coverage_revision":a.coverage_revision()?,"catalog_after_catch_up":Catalog::open(&a)?.health()?}),
+            json!({"archive":a.identity(),"head":a.head()?,"object_revision":a.object_revision()?,"quarantined_objects":a.quarantined_count()?,"coverage_revision":a.coverage_revision()?,"catalog_after_catch_up":Catalog::open(&a)?.health()?}),
         ),
         Cmd::Search(f) => {
             let c = Catalog::open(&a)?;
@@ -495,7 +542,8 @@ fn main() -> Result<()> {
             room,
             delivery.then(|| wx_db::transfer::socket(&root)),
         ),
-        Cmd::ReceiveStream { .. }
+        Cmd::ParsePush { .. }
+        | Cmd::ReceiveStream { .. }
         | Cmd::Producer { .. }
         | Cmd::Init { .. }
         | Cmd::Restore { .. }

@@ -576,6 +576,45 @@ fn cross_validation_rejects_tampered_manifests_and_snapshots_in_rust_and_python(
             }),
         ),
         (
+            "quarantined_member",
+            &complete_bundle,
+            Box::new(|b| {
+                let db = Connection::open(b.join("facts.sqlite"))?;
+                db.execute("INSERT INTO quarantined_objects SELECT blob_id,'damaged' FROM blob_publications", [])?;
+                drop(db);
+                resign_database(b)
+            }),
+        ),
+        (
+            "declaration_dropped_after_snapshot",
+            &complete_bundle,
+            Box::new(|b| {
+                let db = Connection::open(b.join("facts.sqlite"))?;
+                db.execute_batch(
+                    "DROP TRIGGER resource_declarations_delete; DELETE FROM resource_declarations;",
+                )?;
+                drop(db);
+                rewrite_manifest(b, |m| m["inventory"]["resource_positions"] = json!(0))?;
+                resign_database(b)
+            }),
+        ),
+        (
+            "changed_resource_slot",
+            &complete_bundle,
+            Box::new(|b| {
+                let db = Connection::open(b.join("facts.sqlite"))?;
+                let guard: String = db.query_row(
+                    "SELECT sql FROM sqlite_schema WHERE name='resource_declarations_update'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                db.execute_batch("DROP TRIGGER resource_declarations_update; UPDATE resource_declarations SET slot='other';")?;
+                db.execute_batch(&guard)?;
+                drop(db);
+                resign_database(b)
+            }),
+        ),
+        (
             "db_object_revision_counter_drift",
             &complete_bundle,
             Box::new(|b| {

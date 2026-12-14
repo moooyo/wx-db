@@ -33,6 +33,7 @@ pub fn capture(j: &mut Journal, mut input: impl BufRead) -> Result<usize> {
             crate::archive::validate_name(name)?;
         }
         ensure!(r.payload.is_object(), "expected object payload");
+        crate::vault::validate_payload(&r.stream, &r.payload)?;
         let payload = serde_json::to_vec(&r.payload)?;
         ensure!(
             r.source_namespace.is_some() == r.source_schema_version.is_some(),
@@ -150,6 +151,7 @@ pub fn inventory(j: &mut Journal, raw: &[u8]) -> Result<crate::journal::Inventor
         crate::archive::validate_name(key)?;
         ensure!(keys.insert(key), "duplicate inventory key");
         ensure!(row["payload"].is_object(), "expected object payload");
+        crate::vault::validate_payload(&scan.relation, &row["payload"])?;
         let bytes = serde_json::to_vec(&row["payload"])?;
         ensure!(bytes.len() <= 4 * 1024 * 1024, "row exceeds size budget");
         scan.records.push(SourceRecordInput {

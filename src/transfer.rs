@@ -6,12 +6,11 @@ use crate::{
         schema::{now_unix_ms, sha256_hex},
         Journal,
     },
-    model::{validate_hash, Claim},
+    model::validate_hash,
     recovery::{transfer, Object},
     Archive, Fact,
 };
 use anyhow::{ensure, Context, Result};
-use rusqlite::OptionalExtension;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     fmt,
@@ -27,7 +26,7 @@ const MAX_BATCH: usize = 16 * 1024 * 1024;
 const MAX_HEADER: u64 = 1024 * 1024;
 const MAX_OBJECT: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_MESSAGE_BYTES: usize = 256;
-pub const PROTOCOL: &str = "wx-delivery-2";
+pub const PROTOCOL: &str = "wx-delivery-3";
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -91,6 +90,12 @@ pub enum Reply {
         next: u64,
     },
     Verified {
+        offer: Offer,
+    },
+    OversizedPartial {
+        offer: Offer,
+    },
+    PartialReset {
         offer: Offer,
     },
     RemoteObjectCorrupt {
@@ -235,6 +240,7 @@ pub fn apply(a: &mut Archive, request: Request) -> Result<Reply> {
 enum ExistingObject {
     Absent,
     Verified,
+    Missing,
     Corrupt(String),
     Transient(anyhow::Error),
 }
@@ -256,9 +262,7 @@ fn check_existing_vault_object(
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return if recorded_bytes.is_some() {
-                ExistingObject::Corrupt(
-                    "existing original is missing from remote object store".into(),
-                )
+                ExistingObject::Missing
             } else {
                 ExistingObject::Absent
             };
@@ -305,13 +309,13 @@ fn upload(a: &mut Archive, offer: Offer, chunk: Option<(u64, &[u8])>) -> Result<
     ensure!(offer.bytes <= MAX_OBJECT, "object exceeds delivery limit");
     let raw_obs = match a.raw(&offer.observation) {
         Ok(Some(raw)) => raw,
-        Ok(None) => anyhow::bail!("attachment observation not received"),
+        Ok(None) => anyhow::bail!("resource observation not received"),
         Err(err) => return Ok(transient_reply(err)),
     };
     let fact = Fact::parse(&raw_obs)?;
     ensure!(
-        matches!(Claim::parse(&fact)?, Claim::Attachment(d) if d.hash == offer.hash && d.slot == offer.slot),
-        "attachment binding mismatch"
+        crate::vault::transfer_key(&fact, Some(&offer.slot), offer.bytes)?.1 == offer.hash,
+        "resource binding mismatch"
     );
     let expected = Object {
         hash: offer.hash.clone(),
@@ -331,15 +335,7 @@ fn upload(a: &mut Archive, offer: Offer, chunk: Option<(u64, &[u8])>) -> Result<
     let path = dir.join(format!("{}.part", offer.hash));
     ensure!(!path.is_symlink(), "unexpected partial link");
 
-    let recorded_bytes: Option<u64> = match a
-        .db
-        .query_row(
-            "SELECT bytes FROM objects WHERE hash = ?",
-            [&offer.hash],
-            |r| r.get(0),
-        )
-        .optional()
-    {
+    let recorded_bytes = match crate::vault::published_size(&a.db, &offer.hash) {
         Ok(row) => row,
         Err(err) => return Ok(transient_reply(err)),
     };
@@ -347,6 +343,9 @@ fn upload(a: &mut Archive, offer: Offer, chunk: Option<(u64, &[u8])>) -> Result<
     match check_existing_vault_object(&vault_path, &expected, recorded_bytes) {
         ExistingObject::Absent => {}
         ExistingObject::Verified => {
+            if crate::vault::quarantined(&a.db, &offer.hash)? {
+                crate::vault::verified(&a.db, &offer.hash)?;
+            }
             match path.try_exists() {
                 Ok(true) => {
                     if let Err(err) = fs::remove_file(&path) {
@@ -358,7 +357,18 @@ fn upload(a: &mut Archive, offer: Offer, chunk: Option<(u64, &[u8])>) -> Result<
             }
             return Ok(Reply::Verified { offer });
         }
+        ExistingObject::Missing => {
+            crate::vault::quarantine(&a.db, &offer.hash, "missing")?;
+            return Ok(Reply::RemoteObjectCorrupt {
+                offer,
+                message: "existing original is missing from remote object store".into(),
+            });
+        }
         ExistingObject::Corrupt(message) => {
+            // An incorrect offered length is not evidence about local health.
+            if recorded_bytes == Some(expected.bytes) {
+                crate::vault::quarantine(&a.db, &offer.hash, "damaged")?;
+            }
             // Never overwrite or remove a pre-existing damaged remote original.
             return Ok(Reply::RemoteObjectCorrupt {
                 offer,
@@ -386,7 +396,10 @@ fn upload(a: &mut Archive, offer: Offer, chunk: Option<(u64, &[u8])>) -> Result<
     };
     ensure!(metadata.is_file(), "unexpected partial file type");
     let mut next = metadata.len();
-    ensure!(next <= offer.bytes, "partial longer than original");
+    if next > offer.bytes {
+        // Keep suspect bytes for inspection. Never truncate on an unproven size claim.
+        return Ok(Reply::OversizedPartial { offer });
+    }
     if let Some((offset, data)) = chunk {
         ensure!(
             offset == next
@@ -420,7 +433,7 @@ fn upload(a: &mut Archive, offer: Offer, chunk: Option<(u64, &[u8])>) -> Result<
         if let Err(err) = file.set_len(0).and_then(|_| file.sync_all()) {
             return Ok(transient_reply(err));
         }
-        anyhow::bail!("original verification failed; partial reset")
+        return Ok(Reply::PartialReset { offer });
     }
     drop(file);
     if let Err(err) = a.publish_verified(&path, expected.clone()) {
@@ -579,13 +592,16 @@ pub async fn send_at(
     let Some(item) = j.next_upload_at(uid, inc, now_ms)? else {
         return Ok(progress);
     };
+    let byte_len = item
+        .measured_byte_len
+        .context("no measured length for staged object")?;
     let hash = match item
         .object_sha256
         .as_deref()
         .context("missing content address")
         .and_then(|hash| {
             validate_hash(hash)?;
-            ensure!(item.byte_len <= MAX_OBJECT, "object exceeds delivery limit");
+            ensure!(byte_len <= MAX_OBJECT, "object exceeds delivery limit");
             Ok(hash)
         }) {
         Ok(hash) => hash,
@@ -600,7 +616,7 @@ pub async fn send_at(
         observation: item.observation_uid.clone(),
         slot: item.slot.clone(),
         hash: hash.to_string(),
-        bytes: item.byte_len,
+        bytes: byte_len,
     };
     let mut reply = match channel.send(Operation::Probe { offer: offer() }, &[]).await {
         Ok(reply) => reply,
@@ -622,8 +638,8 @@ pub async fn send_at(
         }
     };
     if let Reply::Progress { next } = reply {
-        ensure!(next < item.byte_len, "invalid resume offset");
-        let bytes = match read_staged_chunk(j, hash, item.byte_len, next) {
+        ensure!(next < byte_len, "invalid resume offset");
+        let bytes = match read_staged_chunk(j, hash, byte_len, next) {
             Ok(bytes) => bytes,
             Err(local) => {
                 j.record_object_failure_at(
@@ -669,7 +685,7 @@ pub async fn send_at(
         };
         if let Reply::Progress { next: ack } = reply {
             ensure!(
-                ack == next + length as u64 && ack < item.byte_len,
+                ack == next + length as u64 && ack < byte_len,
                 "invalid chunk acknowledgment"
             );
             progress.resumed_at = next;
@@ -692,6 +708,28 @@ pub async fn send_at(
                 &[item.obligation_id],
             )?;
             progress.verified = 1;
+            Ok(progress)
+        }
+        Reply::OversizedPartial {
+            offer: ref rejected,
+        }
+        | Reply::PartialReset {
+            offer: ref rejected,
+        } => {
+            ensure!(&offer() == rejected, "wrong partial rejection");
+            j.check_destination(uid, inc)?;
+            // A failed final hash could come from the saved prefix or the sender.
+            // Re-read local staging only on failure, not after every chunk.
+            let message = if matches!(reply, Reply::OversizedPartial { .. }) {
+                "remote partial longer than original; inspect incoming file".to_owned()
+            } else {
+                match j.diagnose_staged_obligation(&item, MAX_OBJECT) {
+                    Ok(()) => "remote partial failed verification and was reset".to_owned(),
+                    Err(local) => local.to_string(),
+                }
+            };
+            j.record_object_failure_at(uid, inc, &item.obligation_id, &message, now_ms)?;
+            progress.failed_objects = 1;
             Ok(progress)
         }
         Reply::RemoteObjectCorrupt {

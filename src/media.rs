@@ -67,8 +67,8 @@ impl Catalog {
         self.choices_bounded(hash, &mut remaining)
     }
     pub(crate) fn choices_bounded(&self, hash: &str, remaining: &mut usize) -> Result<Choices> {
-        let mut s=self.db.prepare_cached("SELECT uid,value FROM claims WHERE blob=? AND kind IN ('derivation','selection') ORDER BY anchor")?;
-        let mut rs = s.query([hash])?;
+        let mut s=self.db.prepare_cached("SELECT uid,value FROM claims WHERE blob=(SELECT id FROM catalog_blobs WHERE digest=?) AND kind IN ('derivation','selection') ORDER BY anchor")?;
+        let mut rs = s.query([hex::decode(hash)?])?;
         let mut paths = BTreeMap::<String, BTreeMap<String, Derivation>>::new();
         let mut picks = BTreeMap::<String, BTreeSet<String>>::new();
         while let Some(row) = rs.next()? {

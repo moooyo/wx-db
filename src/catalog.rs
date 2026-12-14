@@ -19,9 +19,10 @@ use delta::Delta;
 pub use verify::RoomAudit;
 
 const SCHEMA: &str = r#"
-PRAGMA user_version=1;
+PRAGMA user_version=2;
 CREATE TABLE state(singleton INTEGER PRIMARY KEY CHECK(singleton=1),archive TEXT NOT NULL,incarnation TEXT NOT NULL,epoch TEXT NOT NULL,consumed INTEGER NOT NULL DEFAULT 0,name_seq INTEGER NOT NULL DEFAULT 0) STRICT;
-CREATE TABLE claims(anchor TEXT PRIMARY KEY, version INTEGER NOT NULL, uid TEXT NOT NULL, room TEXT, kind TEXT NOT NULL, blob TEXT, value TEXT NOT NULL) STRICT;
+CREATE TABLE catalog_blobs(id INTEGER PRIMARY KEY, digest BLOB NOT NULL UNIQUE CHECK(length(digest)=32)) STRICT;
+CREATE TABLE claims(anchor TEXT PRIMARY KEY, version INTEGER NOT NULL, uid TEXT NOT NULL, room TEXT, kind TEXT NOT NULL, blob INTEGER REFERENCES catalog_blobs(id), value TEXT NOT NULL) STRICT;
 CREATE INDEX rooms ON claims(room,anchor);
 CREATE INDEX declared_ranges ON claims(anchor) WHERE kind='coverage';
 -- Both directions must use two equality terms; a room-only probe scans the whole chat.
@@ -42,8 +43,8 @@ CREATE TABLE skipped(id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CA
 CREATE TABLE handles(alias TEXT PRIMARY KEY, id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE) STRICT;
 CREATE INDEX owner ON handles(id);
 CREATE TABLE invalid(id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE) STRICT;
-CREATE TABLE binding(id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,hash TEXT NOT NULL,PRIMARY KEY(id,hash)) STRICT;
-CREATE INDEX object_roots ON binding(hash,id);
+CREATE TABLE binding(id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,blob INTEGER NOT NULL REFERENCES catalog_blobs(id),PRIMARY KEY(id,blob)) STRICT, WITHOUT ROWID;
+CREATE INDEX object_roots ON binding(blob,id);
 "#;
 pub struct Catalog {
     pub(crate) db: Connection,
@@ -124,7 +125,7 @@ impl Catalog {
         )
         .context("catalog missing; run rebuild")?;
         let format: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(format == 1, "catalog format changed; run rebuild");
+        ensure!(format == 2, "catalog format changed; run rebuild");
         let mut c = Self { db, epoch };
         c.check(archive)?;
         configure(&c.db, false)?;
@@ -246,9 +247,9 @@ impl Catalog {
     }
     pub fn derivations(&self, hash: &str) -> Result<Vec<Derivation>> {
         let mut s = self.db.prepare(
-            "SELECT value FROM claims WHERE kind='derivation' AND blob=? ORDER BY anchor",
+            "SELECT value FROM claims WHERE kind='derivation' AND blob=(SELECT id FROM catalog_blobs WHERE digest=?) ORDER BY anchor",
         )?;
-        let mut rs = s.query([hash])?;
+        let mut rs = s.query([hex::decode(hash)?])?;
         let mut out = vec![];
         while let Some(r) = rs.next()? {
             if let Claim::Derivation(v) = serde_json::from_str(r.get_ref(0)?.as_str()?)? {
@@ -265,8 +266,37 @@ fn read_roots(rs: &mut rusqlite::Rows<'_>) -> Result<Vec<Root>> {
     }
     Ok(v)
 }
+/// Local to this projection generation. No Archive or Journal integer crosses here.
+fn catalog_blob(tx: &Transaction<'_>, hash: &str) -> Result<i64> {
+    let digest = hex::decode(hash)?;
+    tx.prepare_cached(
+        "INSERT INTO catalog_blobs(digest) VALUES(?) ON CONFLICT(digest) DO NOTHING",
+    )?
+    .execute([&digest])?;
+    Ok(tx
+        .prepare_cached("SELECT id FROM catalog_blobs WHERE digest=?")?
+        .query_row([digest], |row| row.get(0))?)
+}
 fn apply_claim(tx: &Transaction<'_>, f: &Fact, delta: Option<&mut Delta>) -> Result<()> {
-    if matches!(f.stream.as_str(), "statement" | "ledger_decision") {
+    if matches!(
+        f.stream.as_str(),
+        "statement" | "ledger_decision" | "resource_binding"
+    ) {
+        return Ok(());
+    }
+    if f.stream == "received_push" {
+        let issue = match f.payload["xml"]
+            .as_str()
+            .and_then(|xml| crate::push::parse(xml.as_bytes()).ok())
+        {
+            None => "invalid_push",
+            Some(push) if !push.gaps.is_empty() => "push_gaps",
+            Some(_) => return Ok(()),
+        };
+        tx.execute(
+            "INSERT INTO issues(uid,reason) VALUES(?,?)",
+            params![f.uid, issue],
+        )?;
         return Ok(());
     }
     let claim = match Claim::parse(f) {
@@ -287,6 +317,7 @@ fn apply_claim(tx: &Transaction<'_>, f: &Fact, delta: Option<&mut Delta>) -> Res
         Claim::Attachment(m) => Some(&m.hash),
         _ => None,
     };
+    let blob = blob.map(|hash| catalog_blob(tx, hash)).transpose()?;
     if let Claim::Name(n) = &claim {
         tx.execute("UPDATE state SET name_seq=name_seq+1", [])?;
         tx.execute(
@@ -294,7 +325,7 @@ fn apply_claim(tx: &Transaction<'_>, f: &Fact, delta: Option<&mut Delta>) -> Res
             params![a, f.version, f.uid, serde_json::to_string(n)?],
         )?;
     }
-    let old: Option<(i64, Option<String>, Option<String>)> = tx
+    let old: Option<(i64, Option<String>, Option<i64>)> = tx
         .prepare_cached("SELECT version,room,blob FROM claims WHERE anchor=?")?
         .query_row([&a], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?;
@@ -323,7 +354,7 @@ fn apply_claim(tx: &Transaction<'_>, f: &Fact, delta: Option<&mut Delta>) -> Res
         }
         if matches!(f.stream.as_str(), "derivation" | "selection") {
             if let Some(prev) = h {
-                invalidate_object(tx, prev, delta.is_some())?;
+                invalidate_object(tx, *prev, delta.is_some())?;
             }
         }
     }
@@ -349,13 +380,13 @@ fn dirty(tx: &Transaction<'_>, room: &str) -> Result<()> {
         .execute([room])?;
     Ok(())
 }
-fn invalidate_object(tx: &Transaction<'_>, hash: &str, incremental: bool) -> Result<()> {
+fn invalidate_object(tx: &Transaction<'_>, blob: i64, incremental: bool) -> Result<()> {
     tx.execute(
-        "INSERT OR IGNORE INTO invalid SELECT id FROM binding WHERE hash=?",
-        [hash],
+        "INSERT OR IGNORE INTO invalid SELECT id FROM binding WHERE blob=?",
+        [blob],
     )?;
     if !incremental {
-        tx.execute("INSERT OR IGNORE INTO dirty SELECT DISTINCT room FROM claims WHERE kind='attachment' AND blob=?",[hash])?;
+        tx.execute("INSERT OR IGNORE INTO dirty SELECT DISTINCT room FROM claims WHERE kind='attachment' AND blob=?",[blob])?;
     }
     Ok(())
 }
@@ -471,7 +502,7 @@ fn insert_root(tx: &Transaction<'_>, r: &Root) -> Result<()> {
     }
     for a in &r.attachments {
         tx.prepare_cached("INSERT OR IGNORE INTO binding VALUES(?,?)")?
-            .execute(params![id, a.hash])?;
+            .execute(params![id, catalog_blob(tx, &a.hash)?])?;
     }
     Ok(())
 }

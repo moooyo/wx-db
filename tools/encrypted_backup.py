@@ -30,7 +30,7 @@ def run(binary, root, *args):
 def check_cli_matches_manifest(report, manifest):
     inv = manifest['inventory']
     for key in ('archive', 'account', 'cut', 'object_revision', 'coverage_revision',
-                'objects', 'missing'):
+                'objects', 'missing', 'resource_gaps', 'resource_positions'):
         if report.get(key) != inv[key]:
             raise ValueError(f'CLI backup output mismatch for {key}')
     for key in ('manifest_id', 'source_incarnation', 'created_at_ms', 'complete', 'database'):
@@ -56,7 +56,7 @@ def manifest_summary(manifest):
 def backup(args, work):
     bundle = work / 'bundle'
     report = run(args.binary, args.root, 'backup', bundle)
-    if report['missing']:
+    if not report['complete']:
         raise ValueError('Unresolved object declarations: encrypted copy not published')
     manifest = read_bundle.verify_bundle(bundle, require_complete=True)
     check_cli_matches_manifest(report, manifest)

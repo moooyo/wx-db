@@ -695,21 +695,35 @@ fn r19_destination_restore_to_older_cut_reoffers_available_and_reports_unrecover
             uids.push(uid);
         }
 
-        // Primary acknowledges 1..=10 at FactReceived.
-        j.ack("linux-archive", "inc-1", &uids).unwrap();
-        assert!(j.pending(20).unwrap().is_empty());
+        // Items 1..=6 are acknowledged and explicitly compacted at FactReceived;
+        // 7..=10 are acknowledged afterwards and remain retained locally.
+        j.ack("linux-archive", "inc-1", &uids[0..6]).unwrap();
+        // Unproven higher receipt classes cannot confirm or compact facts.
+        assert!(j
+            .ack_with_class(
+                "linux-archive",
+                "inc-1",
+                ReceiptClass::BackupCovered,
+                &uids[0..6]
+            )
+            .is_err());
+        assert!(j
+            .ack_with_class(
+                "linux-archive",
+                "inc-1",
+                ReceiptClass::RestoreVerified,
+                &uids[0..6]
+            )
+            .is_err());
+        assert!(j.compact(ReceiptClass::BackupCovered).is_err());
+        assert!(j.compact(ReceiptClass::ObjectVerified).is_err());
 
-        // Items 1..=6 reach BackupCovered and are compacted; 7..=10 remain retained locally.
-        j.ack_with_class(
-            "linux-archive",
-            "inc-1",
-            ReceiptClass::BackupCovered,
-            &uids[0..6],
-        )
-        .unwrap();
-        let compact = j.compact(ReceiptClass::BackupCovered).unwrap();
+        let compact = j.compact(ReceiptClass::FactReceived).unwrap();
         assert_eq!(compact.compacted_observations, 6);
         assert_eq!(compact.retained_heads, 10);
+
+        j.ack("linux-archive", "inc-1", &uids[6..10]).unwrap();
+        assert!(j.pending(20).unwrap().is_empty());
 
         // Destination is restored to an older cut containing only 1..=4 with fresh incarnation inc-2!
         let report = j

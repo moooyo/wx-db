@@ -1,5 +1,5 @@
 //! Explicit owner diagnostics for correcting a staged original, never included in web queries.
-use super::{Journal, ReceiptClass};
+use super::Journal;
 use anyhow::{ensure, Result};
 use rusqlite::params;
 use serde::Serialize;
@@ -26,27 +26,20 @@ impl Journal {
              WHERE m.singleton=1 AND s.obligation_id>?1 AND o.state='staged'
                 AND NOT EXISTS(SELECT 1 FROM object_receipts r
                     WHERE r.destination=s.destination AND r.incarnation=s.incarnation
-                    AND r.obligation_id=s.obligation_id AND r.receipt_class_rank>=?2)
-             ORDER BY s.obligation_id LIMIT ?3",
+                    AND r.obligation_id=s.obligation_id AND r.receipt_class='object_verified')
+             ORDER BY s.obligation_id LIMIT ?2",
         )?;
-        let rows = stmt.query_map(
-            params![
-                after.unwrap_or(""),
-                ReceiptClass::ObjectVerified.rank(),
-                limit
-            ],
-            |r| {
-                Ok(FailedUpload {
-                    obligation_id: r.get(0)?,
-                    observation_uid: r.get(1)?,
-                    slot: r.get(2)?,
-                    hash: r.get(3)?,
-                    consecutive_failures: r.get(4)?,
-                    next_attempt_at_ms: r.get(5)?,
-                    last_error: r.get(6)?,
-                })
-            },
-        )?;
+        let rows = stmt.query_map(params![after.unwrap_or(""), limit], |r| {
+            Ok(FailedUpload {
+                obligation_id: r.get(0)?,
+                observation_uid: r.get(1)?,
+                slot: r.get(2)?,
+                hash: r.get(3)?,
+                consecutive_failures: r.get(4)?,
+                next_attempt_at_ms: r.get(5)?,
+                last_error: r.get(6)?,
+            })
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }

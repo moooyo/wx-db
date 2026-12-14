@@ -11,7 +11,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const FORMAT: i64 = 3;
+const FORMAT: i64 = 4;
 const MAGIC: i64 = 0x57584442;
 const MAX_FACT: usize = 16 * 1024 * 1024;
 const SCHEMA: &str = r#"
@@ -25,13 +25,6 @@ CREATE TABLE facts(
 CREATE INDEX by_stream ON facts(stream,seq);
 CREATE TRIGGER immutable_update BEFORE UPDATE ON facts BEGIN SELECT RAISE(ABORT,'immutable fact'); END;
 CREATE TRIGGER immutable_delete BEFORE DELETE ON facts BEGIN SELECT RAISE(ABORT,'immutable fact'); END;
-CREATE TABLE objects(
- hash TEXT PRIMARY KEY,
- bytes INTEGER NOT NULL CHECK(bytes>=0),
- revision INTEGER NOT NULL UNIQUE CHECK(revision>0)
-) STRICT;
-CREATE TRIGGER immutable_object_update BEFORE UPDATE ON objects BEGIN SELECT RAISE(ABORT,'immutable object'); END;
-CREATE TRIGGER immutable_object_delete BEFORE DELETE ON objects BEGIN SELECT RAISE(ABORT,'immutable object'); END;
 CREATE TABLE object_revisions(singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL CHECK(revision>=0)) STRICT;
 "#;
 
@@ -215,7 +208,7 @@ pub(crate) fn read_identity(c: &Connection) -> Result<Identity> {
     c.prepare(
         "SELECT seq,uid,producer,generation,stream,record,version,observed,raw FROM facts LIMIT 0",
     )?;
-    c.prepare("SELECT hash,bytes,revision FROM objects LIMIT 0")?;
+    crate::vault::check_schema(c)?;
     c.prepare("SELECT producer,generation,namespace,source_schema FROM source_bindings LIMIT 0")?;
     let rev: i64 = c.query_row(
         "SELECT revision FROM object_revisions WHERE singleton=1",
@@ -238,6 +231,7 @@ impl Archive {
         tx.pragma_update(None, "user_version", FORMAT)?;
         tx.execute_batch(SCHEMA)?;
         tx.execute_batch(crate::provenance::SCHEMA)?;
+        crate::vault::initialize(&tx)?;
         tx.execute(
             "INSERT INTO identity VALUES(1,?1,?2,?3)",
             params![
@@ -344,6 +338,9 @@ impl Archive {
                         bail!(Conflict::Version(f.uid));
                     }
                 }
+            }
+            if n == 1 {
+                crate::vault::register(&tx, tx.last_insert_rowid(), &f)?;
             }
             inserted += n;
             accepted.push(f.uid);

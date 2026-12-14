@@ -139,6 +139,16 @@ impl Journal {
         observation_uid: &str,
         input: &Path,
     ) -> Result<StagedObject> {
+        self.stage_resource(observation_uid, None, input)
+    }
+
+    /// Stage one declared resource. Only native attachment facts can omit the slot.
+    pub fn stage_resource(
+        &mut self,
+        observation_uid: &str,
+        slot: Option<&str>,
+        input: &Path,
+    ) -> Result<StagedObject> {
         validate_non_empty("observation_uid", observation_uid)?;
 
         type AttachmentRow = (String, String, String, i64, i64, i64, i64, Option<Vec<u8>>);
@@ -186,10 +196,6 @@ impl Journal {
             "cannot stage attachment for rejected observation: {observation_uid}"
         );
         ensure!(
-            relation == "attachment",
-            "observation {observation_uid} has relation `{relation}`, expected `attachment`"
-        );
-        ensure!(
             !self.capture_policy.is_relation_excluded(&relation),
             "cannot stage attachment: relation `{relation}` is excluded by capture policy"
         );
@@ -214,21 +220,9 @@ impl Journal {
             observed: observed_at_ms,
             payload,
         };
-        let attachment: crate::model::Attachment = match crate::model::Claim::parse(&fact)
-            .with_context(|| format!("invalid attachment claim in observation {observation_uid}"))?
-        {
-            crate::model::Claim::Attachment(a) => a,
-            _ => bail!("observation {observation_uid} did not parse as an attachment claim"),
-        };
-
         let (file, meta) = open_regular_file(input, "attachment input")?;
-        self.stage_stream(
-            observation_uid,
-            &attachment.slot,
-            &attachment.hash,
-            meta.len(),
-            file,
-        )
+        let (position, hash) = crate::vault::transfer_key(&fact, slot, meta.len())?;
+        self.stage_stream(observation_uid, &position, &hash, meta.len(), file)
     }
 
     /// Opens a staged local object for reading after validating its hash format, non-symlink
@@ -308,6 +302,25 @@ impl Journal {
         reader: impl Read,
     ) -> Result<StagedObject> {
         crate::model::validate_hash(expected_hash)?;
+
+        if let Some(existing) = self.object_obligation(observation_uid, slot)? {
+            ensure!(
+                existing
+                    .object_sha256
+                    .as_deref()
+                    .is_none_or(|h| h == expected_hash),
+                "staged digest mismatch for obligation {}",
+                existing.obligation_id
+            );
+            ensure!(
+                existing
+                    .measured_byte_len
+                    .or(existing.expected_byte_len)
+                    .is_none_or(|n| n == expected_len),
+                "staged length mismatch for obligation {}",
+                existing.obligation_id
+            );
+        }
 
         let (current_staged_bytes, limit_bytes): (u64, u64) = self.conn.query_row(
             "SELECT staged_bytes,max_object_bytes FROM journal_metadata",
@@ -433,47 +446,21 @@ impl Journal {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let obligation_id = if let Some((existing_id, existing_len)) = tx
-            .query_row(
-                "SELECT obligation_id, byte_len
-                   FROM object_obligations
-                  WHERE observation_uid = ?1
-                    AND slot = ?2
-                    AND object_sha256 = ?3
-                    AND state = 'staged'
-                  ORDER BY created_at_ms ASC, obligation_id ASC
-                  LIMIT 1",
-                params![observation_uid, slot, obj.hash],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-            )
-            .optional()?
-        {
-            ensure!(
-                u64::try_from(existing_len).ok() == Some(obj.bytes),
-                "existing staged obligation {existing_id} length mismatch: expected {}, got {existing_len}",
-                obj.bytes
-            );
-            existing_id
-        } else {
-            // The insert trigger checks the latest budget in this write transaction.
-            let obligation_id = format!("obj_{}", Uuid::new_v4().simple());
-            let now = now_unix_ms();
-            tx.execute(
-                "INSERT INTO object_obligations (
-                    obligation_id, observation_uid, slot, object_sha256, byte_len,
-                    state, reason, created_at_ms, updated_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, 'staged', NULL, ?6, ?6)",
-                params![
-                    obligation_id,
-                    observation_uid,
-                    slot,
-                    obj.hash,
-                    i64::try_from(obj.bytes)?,
-                    now,
-                ],
-            )?;
-            obligation_id
-        };
+        let now = now_unix_ms();
+        let measured_len_i64 = i64::try_from(obj.bytes)?;
+        // Recheck identity, length and the shared budget under the write lock. A
+        // concurrent declaration must not be overwritten by an unrelated file.
+        let obligation_id: String = tx.query_row(
+            "INSERT INTO object_obligations (
+                obligation_id, observation_uid, slot, object_sha256, byte_len, state, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'staged', ?6, ?6)
+             ON CONFLICT(observation_uid, slot) DO UPDATE SET
+                object_sha256=excluded.object_sha256, byte_len=excluded.byte_len,
+                state='staged', reason=NULL, updated_at_ms=CASE WHEN state='staged' THEN updated_at_ms ELSE ?6 END
+             RETURNING obligation_id",
+            params![format!("obj_{}", Uuid::new_v4().simple()), observation_uid, slot, obj.hash, measured_len_i64, now],
+            |r| r.get(0),
+        )?;
         tx.commit()?;
 
         Ok(StagedObject {

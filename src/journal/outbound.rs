@@ -3,7 +3,7 @@ use super::{
     load_active_destination, map_object_obligation_row,
     schema::now_unix_ms,
     types::{ObjectRetryState, OutboundPlan},
-    Journal, ObjectObligation, ReceiptClass,
+    Journal, ObjectObligation,
 };
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -45,8 +45,8 @@ pub(super) fn object_retry_counts(
 ) -> Result<(usize, usize, Option<i64>)> {
     let (failed, waiting, next_retry): (i64, i64, Option<i64>) = conn.query_row(
         "SELECT COUNT(*),
-                COALESCE(SUM(CASE WHEN s.next_attempt_at_ms > ?4 THEN 1 ELSE 0 END), 0),
-                MIN(CASE WHEN s.next_attempt_at_ms > ?4 THEN s.next_attempt_at_ms END)
+                COALESCE(SUM(CASE WHEN s.next_attempt_at_ms > ?3 THEN 1 ELSE 0 END), 0),
+                MIN(CASE WHEN s.next_attempt_at_ms > ?3 THEN s.next_attempt_at_ms END)
            FROM object_delivery_state s
            JOIN object_obligations o ON o.obligation_id = s.obligation_id
           WHERE s.destination = ?1
@@ -58,14 +58,9 @@ pub(super) fn object_retry_counts(
                  WHERE r.destination = ?1
                    AND r.incarnation = ?2
                    AND r.obligation_id = o.obligation_id
-                   AND r.receipt_class_rank >= ?3
+                   AND r.receipt_class = 'object_verified'
             )",
-        params![
-            uid,
-            incarnation,
-            ReceiptClass::ObjectVerified.rank(),
-            now_ms
-        ],
+        params![uid, incarnation, now_ms],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     Ok((
@@ -128,6 +123,7 @@ impl Journal {
                         WHERE r.observation_uid = o.observation_uid
                           AND r.destination = ?1
                           AND r.incarnation = ?2
+                          AND r.receipt_class = 'fact_received'
                    )
                    AND NOT EXISTS (
                        SELECT 1 FROM observations prev
@@ -173,8 +169,9 @@ impl Journal {
         now_ms: i64,
     ) -> Result<Option<ObjectObligation>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT o.obligation_id, o.observation_uid, o.slot, o.object_sha256, o.byte_len,
-                    o.state, o.reason, o.created_at_ms, o.updated_at_ms
+            "SELECT o.obligation_id, o.observation_uid, o.slot, o.object_sha256,
+                    o.expected_byte_len, o.byte_len, o.state, o.reason,
+                    o.created_at_ms, o.updated_at_ms
                FROM object_obligations o
                JOIN observations obs
                  ON obs.observation_uid = o.observation_uid
@@ -188,15 +185,16 @@ impl Journal {
                      WHERE f.destination = ?1
                        AND f.incarnation = ?2
                        AND f.observation_uid = o.observation_uid
+                       AND f.receipt_class = 'fact_received'
                 )
                 AND NOT EXISTS (
                     SELECT 1 FROM object_receipts r
                      WHERE r.destination = ?1
                        AND r.incarnation = ?2
                        AND r.obligation_id = o.obligation_id
-                       AND r.receipt_class_rank >= ?3
+                       AND r.receipt_class = 'object_verified'
                 )
-                AND (s.next_attempt_at_ms IS NULL OR s.next_attempt_at_ms <= ?4)
+                AND (s.next_attempt_at_ms IS NULL OR s.next_attempt_at_ms <= ?3)
               ORDER BY COALESCE(s.next_attempt_at_ms, o.created_at_ms) ASC,
                        o.created_at_ms ASC,
                        obs.producer_seq ASC,
@@ -204,15 +202,7 @@ impl Journal {
               LIMIT 1",
         )?;
         Ok(stmt
-            .query_row(
-                params![
-                    uid,
-                    incarnation,
-                    ReceiptClass::ObjectVerified.rank(),
-                    now_ms
-                ],
-                map_object_obligation_row,
-            )
+            .query_row(params![uid, incarnation, now_ms], map_object_obligation_row)
             .optional()?)
     }
 
@@ -314,8 +304,11 @@ impl Journal {
         item: &ObjectObligation,
         max_object_bytes: u64,
     ) -> Result<()> {
+        let byte_len = item
+            .measured_byte_len
+            .context("no measured length for staged object")?;
         ensure!(
-            item.byte_len <= max_object_bytes,
+            byte_len <= max_object_bytes,
             "object exceeds delivery limit"
         );
         let hash = item
@@ -323,7 +316,7 @@ impl Journal {
             .as_deref()
             .context("missing content address")?;
         crate::model::validate_hash(hash)?;
-        self.verify_staged_for_audit(hash, item.byte_len)?;
+        self.verify_staged_for_audit(hash, byte_len)?;
 
         type ObsRow = (String, String, String, i64, i64, i64, Option<Vec<u8>>);
         let row: Option<ObsRow> = self
@@ -373,12 +366,8 @@ impl Journal {
                     payload,
                 };
                 ensure!(
-                    matches!(
-                        crate::model::Claim::parse(&fact)?,
-                        crate::model::Claim::Attachment(d)
-                            if d.hash == hash && d.slot == item.slot
-                    ),
-                    "attachment binding mismatch"
+                    crate::vault::transfer_key(&fact, Some(&item.slot), byte_len)?.1 == hash,
+                    "resource binding mismatch"
                 );
             }
         }

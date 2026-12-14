@@ -173,7 +173,13 @@ fn pending_queue_tracks_exact_receipts_rejection_and_rebinding() -> Result<()> {
     assert_eq!(j.pending(3)?[0].uid, a);
     j.reconcile_destination("d", "restored", std::slice::from_ref(&c))?;
     assert_eq!(j.diagnostics()?.pending_payload_bytes, 3);
-    j.ack("other", "instance", std::slice::from_ref(&a))?;
+    // Low-level ack() against another destination or a stale incarnation fails without rebinding (OI12).
+    assert!(j
+        .ack("other", "instance", std::slice::from_ref(&a))
+        .is_err());
+    assert!(j.ack("d", "first", std::slice::from_ref(&a)).is_err());
+    assert_eq!(j.diagnostics()?.pending_payload_bytes, 3);
+    j.reconcile_destination("other", "instance", std::slice::from_ref(&a))?;
     assert_eq!(j.diagnostics()?.pending_payload_bytes, 5);
     assert_eq!(j.pending_for("unknown", 5)?.len(), 3);
     assert_eq!(j.pending_for("d", 5)?[0].uid, a);

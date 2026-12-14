@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use super::types::{CapturePolicy, SpaceBudget};
 
 pub const JOURNAL_FORMAT_ID: &str = "wx-db-v2-journal";
-pub const JOURNAL_FORMAT_VERSION: i64 = 3;
+pub const JOURNAL_FORMAT_VERSION: i64 = 4;
 pub const JOURNAL_DB_FILENAME: &str = "journal.db";
 pub const STAGED_DIR_NAME: &str = "staged";
 
@@ -31,8 +31,29 @@ const REQUIRED_TABLES: &[&str] = &[
     "coverage_ranges",
     "extraction_cursors",
     "object_obligations",
+    "object_obligation_events",
     "object_receipts",
     "object_delivery_state",
+];
+
+const REQUIRED_TRIGGERS: &[&str] = &[
+    "payload_charge",
+    "payload_release",
+    "staged_charge",
+    "staged_charge_update",
+    "staged_release",
+    "object_obligation_transition_guard",
+    "obligation_created",
+    "obligation_changed",
+    "obligation_event_update",
+    "obligation_event_delete",
+    "object_receipt_guard",
+    "pending_charge",
+    "pending_release",
+    "pending_capture",
+    "pending_receipt",
+    "pending_state",
+    "pending_rebind",
 ];
 
 const SCHEMA_DDL: &str = r#"
@@ -162,16 +183,12 @@ CREATE TABLE receipts (
     destination TEXT NOT NULL,
     incarnation TEXT NOT NULL,
     observation_uid TEXT NOT NULL,
-    receipt_class TEXT NOT NULL,
-    receipt_class_rank INTEGER NOT NULL CHECK (receipt_class_rank BETWEEN 1 AND 4),
+    receipt_class TEXT NOT NULL CHECK (receipt_class = 'fact_received'),
     acked_at_ms INTEGER NOT NULL,
     PRIMARY KEY (destination, incarnation, observation_uid, receipt_class),
     FOREIGN KEY (destination, incarnation) REFERENCES destination_incarnations(destination, incarnation),
     FOREIGN KEY (observation_uid) REFERENCES observations(observation_uid)
 ) STRICT;
-
-CREATE INDEX idx_receipts_dest_inc_obs
-    ON receipts(destination, incarnation, observation_uid, receipt_class_rank);
 
 -- Active destination only. Blocked successors remain obligations, not receipts.
 CREATE TABLE live_pending (
@@ -196,10 +213,13 @@ WHEN OLD.rejected<>NEW.rejected OR OLD.retained<>NEW.retained BEGIN
     INSERT INTO live_pending SELECT NEW.producer_seq,NEW.observation_uid,NEW.payload_len,NEW.observed_at_ms
         FROM journal_metadata m WHERE NEW.retained=1 AND NEW.rejected=0 AND NOT EXISTS (
             SELECT 1 FROM receipts r WHERE r.destination=m.active_destination
-                AND r.incarnation=m.active_incarnation AND r.observation_uid=NEW.observation_uid
+                AND r.incarnation=m.active_incarnation
+                AND r.observation_uid=NEW.observation_uid
+                AND r.receipt_class='fact_received'
         );
 END;
-CREATE TRIGGER pending_receipt AFTER INSERT ON receipts WHEN EXISTS (
+CREATE TRIGGER pending_receipt AFTER INSERT ON receipts
+WHEN NEW.receipt_class='fact_received' AND EXISTS (
     SELECT 1 FROM journal_metadata WHERE active_destination=NEW.destination AND active_incarnation=NEW.incarnation
 ) BEGIN
     DELETE FROM live_pending WHERE observation_uid=NEW.observation_uid;
@@ -212,7 +232,9 @@ WHEN OLD.active_destination IS NOT NULL AND (OLD.active_destination IS NOT NEW.a
     INSERT INTO live_pending SELECT producer_seq,observation_uid,payload_len,observed_at_ms
         FROM observations o WHERE retained=1 AND rejected=0 AND NOT EXISTS (
             SELECT 1 FROM receipts r WHERE r.destination=NEW.active_destination
-                AND r.incarnation=NEW.active_incarnation AND r.observation_uid=o.observation_uid
+                AND r.incarnation=NEW.active_incarnation
+                AND r.observation_uid=o.observation_uid
+                AND r.receipt_class='fact_received'
         );
 END;
 
@@ -287,26 +309,68 @@ CREATE TABLE object_obligations (
     obligation_id TEXT PRIMARY KEY,
     observation_uid TEXT NOT NULL,
     slot TEXT NOT NULL,
-    object_sha256 TEXT,
-    byte_len INTEGER NOT NULL CHECK (byte_len >= 0),
+    object_sha256 TEXT CHECK (
+        object_sha256 IS NULL OR (
+            length(object_sha256) = 64
+            AND NOT (object_sha256 GLOB '*[^0-9a-f]*')
+        )
+    ),
+    expected_byte_len INTEGER CHECK (expected_byte_len IS NULL OR expected_byte_len >= 0),
+    byte_len INTEGER CHECK (byte_len IS NULL OR byte_len >= 0),
     state TEXT NOT NULL CHECK (state IN ('staged', 'missing', 'reclaimed')),
     reason TEXT,
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL,
+    UNIQUE (observation_uid, slot),
+    CHECK (
+        (state = 'missing' AND byte_len IS NULL)
+        OR
+        (state IN ('staged', 'reclaimed') AND object_sha256 IS NOT NULL AND byte_len IS NOT NULL)
+    ),
+    CHECK (
+        expected_byte_len IS NULL OR byte_len IS NULL OR expected_byte_len = byte_len
+    ),
     FOREIGN KEY (observation_uid) REFERENCES observations(observation_uid)
 ) STRICT;
 
-CREATE INDEX idx_object_obligations_obs
-    ON object_obligations(observation_uid, slot);
 CREATE INDEX idx_object_obligations_sha
     ON object_obligations(object_sha256, state);
 CREATE INDEX idx_pending_upload_order
     ON object_obligations(created_at_ms, obligation_id) WHERE state='staged';
 
+CREATE TRIGGER object_obligation_transition_guard BEFORE UPDATE ON object_obligations
+BEGIN
+    SELECT RAISE(ABORT, 'cannot move object obligation')
+     WHERE NEW.obligation_id <> OLD.obligation_id OR NEW.observation_uid <> OLD.observation_uid OR NEW.slot <> OLD.slot;
+    SELECT RAISE(ABORT, 'cannot regress staged or reclaimed obligation to missing')
+     WHERE OLD.state IN ('staged', 'reclaimed') AND NEW.state = 'missing';
+    SELECT RAISE(ABORT, 'cannot change staged object identity')
+     WHERE OLD.state IN ('staged', 'reclaimed')
+       AND (NEW.object_sha256 IS NOT OLD.object_sha256 OR NEW.byte_len IS NOT OLD.byte_len);
+    SELECT RAISE(ABORT, 'cannot satisfy missing obligation with contradictory expected digest')
+     WHERE OLD.state = 'missing'
+       AND OLD.object_sha256 IS NOT NULL
+       AND NEW.object_sha256 IS NOT OLD.object_sha256;
+    SELECT RAISE(ABORT, 'cannot change missing obligation expected length to contradictory value')
+     WHERE OLD.state = 'missing'
+       AND OLD.expected_byte_len IS NOT NULL
+       AND NEW.expected_byte_len IS NOT OLD.expected_byte_len;
+END;
+
 -- Multiple bindings share one physical staged file. A charge is created
--- on the first live reference and released on the last reclamation.
+-- on the first live reference (whether inserted or transitioned from missing)
+-- and released on the last reclamation.
 CREATE TRIGGER staged_charge AFTER INSERT ON object_obligations
 WHEN NEW.state='staged' AND NOT EXISTS (
+    SELECT 1 FROM object_obligations WHERE object_sha256=NEW.object_sha256
+        AND state='staged' AND obligation_id<>NEW.obligation_id
+) BEGIN
+    UPDATE journal_metadata SET staged_bytes=staged_bytes+NEW.byte_len;
+    SELECT RAISE(ABORT,'object space budget exceeded') FROM journal_metadata
+        WHERE staged_bytes > max_object_bytes;
+END;
+CREATE TRIGGER staged_charge_update AFTER UPDATE OF state ON object_obligations
+WHEN OLD.state<>'staged' AND NEW.state='staged' AND NOT EXISTS (
     SELECT 1 FROM object_obligations WHERE object_sha256=NEW.object_sha256
         AND state='staged' AND obligation_id<>NEW.obligation_id
 ) BEGIN
@@ -321,17 +385,69 @@ WHEN OLD.state='staged' AND NEW.state<>'staged' AND NOT EXISTS (
     UPDATE journal_metadata SET staged_bytes=staged_bytes-OLD.byte_len;
 END;
 
+CREATE TABLE object_obligation_events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    obligation_id TEXT NOT NULL,
+    event_kind TEXT NOT NULL CHECK (event_kind IN ('declared_missing', 'staged', 'reclaimed')),
+    object_sha256 TEXT CHECK (
+        object_sha256 IS NULL OR (
+            length(object_sha256) = 64
+            AND NOT (object_sha256 GLOB '*[^0-9a-f]*')
+        )
+    ),
+    expected_byte_len INTEGER CHECK (expected_byte_len IS NULL OR expected_byte_len >= 0),
+    byte_len INTEGER CHECK (byte_len IS NULL OR byte_len >= 0),
+    reason TEXT,
+    recorded_at_ms INTEGER NOT NULL,
+    FOREIGN KEY (obligation_id) REFERENCES object_obligations(obligation_id)
+) STRICT;
+
+CREATE INDEX idx_object_obligation_events_oid
+    ON object_obligation_events(obligation_id, event_id);
+
+CREATE TRIGGER obligation_event_update BEFORE UPDATE ON object_obligation_events BEGIN
+    SELECT RAISE(ABORT, 'immutable obligation event');
+END;
+CREATE TRIGGER obligation_event_delete BEFORE DELETE ON object_obligation_events BEGIN
+    SELECT RAISE(ABORT, 'immutable obligation event');
+END;
+CREATE TRIGGER obligation_created AFTER INSERT ON object_obligations
+BEGIN
+    INSERT INTO object_obligation_events (obligation_id, event_kind, object_sha256,
+        expected_byte_len, byte_len, reason, recorded_at_ms)
+    VALUES (NEW.obligation_id, CASE NEW.state WHEN 'missing' THEN 'declared_missing' ELSE NEW.state END,
+        NEW.object_sha256, NEW.expected_byte_len, NEW.byte_len, NEW.reason, NEW.updated_at_ms);
+END;
+CREATE TRIGGER obligation_changed AFTER UPDATE ON object_obligations
+WHEN OLD.state <> NEW.state OR OLD.object_sha256 IS NOT NEW.object_sha256
+  OR OLD.expected_byte_len IS NOT NEW.expected_byte_len OR OLD.reason IS NOT NEW.reason
+BEGIN
+    INSERT INTO object_obligation_events (obligation_id, event_kind, object_sha256,
+        expected_byte_len, byte_len, reason, recorded_at_ms)
+    VALUES (NEW.obligation_id, CASE NEW.state WHEN 'missing' THEN 'declared_missing' ELSE NEW.state END,
+        NEW.object_sha256, NEW.expected_byte_len, NEW.byte_len, NEW.reason, NEW.updated_at_ms);
+END;
+
 CREATE TABLE object_receipts (
     destination TEXT NOT NULL,
     incarnation TEXT NOT NULL,
     obligation_id TEXT NOT NULL,
-    receipt_class TEXT NOT NULL,
-    receipt_class_rank INTEGER NOT NULL CHECK (receipt_class_rank BETWEEN 1 AND 4),
+    receipt_class TEXT NOT NULL CHECK (receipt_class = 'object_verified'),
     acked_at_ms INTEGER NOT NULL,
     PRIMARY KEY (destination, incarnation, obligation_id, receipt_class),
     FOREIGN KEY (destination, incarnation) REFERENCES destination_incarnations(destination, incarnation),
     FOREIGN KEY (obligation_id) REFERENCES object_obligations(obligation_id)
 ) STRICT;
+
+CREATE TRIGGER object_receipt_guard BEFORE INSERT ON object_receipts
+BEGIN
+    SELECT RAISE(ABORT, 'cannot record object receipt for missing or unstaged obligation')
+     WHERE EXISTS (
+        SELECT 1 FROM object_obligations o
+         WHERE o.obligation_id = NEW.obligation_id
+           AND (o.state <> 'staged' OR o.object_sha256 IS NULL OR o.byte_len IS NULL)
+     );
+END;
 
 CREATE TABLE object_delivery_state (
     destination TEXT NOT NULL,
@@ -421,50 +537,25 @@ pub fn validate_existing_readonly(
         )
     })?;
 
-    // Verify every required table exists before reading metadata.
-    for table in REQUIRED_TABLES {
-        let present: Option<String> = conn
-            .query_row(
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                params![table],
-                |row| row.get(0),
+    // Check journal_metadata first so legacy format versions fail immediately with a clear error.
+    let meta_present: Option<String> = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'journal_metadata'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .with_context(|| {
+            format!(
+                "database at {} is unreadable or unrecognized",
+                db_path.display()
             )
-            .optional()
-            .with_context(|| {
-                format!(
-                    "database at {} is unreadable or unrecognized",
-                    db_path.display()
-                )
-            })?;
-        ensure!(
-            present.is_some(),
-            "refusing partial or unrecognized journal database at {}: missing table `{table}`",
-            db_path.display()
-        );
-    }
-
-    for trigger in [
-        "payload_charge",
-        "payload_release",
-        "staged_charge",
-        "staged_release",
-        "pending_charge",
-        "pending_release",
-        "pending_capture",
-        "pending_receipt",
-        "pending_state",
-        "pending_rebind",
-    ] {
-        let exists: bool = conn
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name=?)",
-            )?
-            .query_row([trigger], |row| row.get(0))?;
-        ensure!(
-            exists,
-            "refusing incomplete journal: missing trigger `{trigger}`"
-        );
-    }
+        })?;
+    ensure!(
+        meta_present.is_some(),
+        "refusing partial or unrecognized journal database at {}: missing table `journal_metadata`",
+        db_path.display()
+    );
 
     struct RawMetadataRow {
         format_id: String,
@@ -522,6 +613,40 @@ pub fn validate_existing_readonly(
         format_id == JOURNAL_FORMAT_ID && format_version == JOURNAL_FORMAT_VERSION,
         "refusing journal with unsupported format `{format_id}` v{format_version} (expected `{JOURNAL_FORMAT_ID}` v{JOURNAL_FORMAT_VERSION})"
     );
+
+    // Verify every required table and enforcement trigger exists for format v4.
+    for table in REQUIRED_TABLES {
+        let present: Option<String> = conn
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                params![table],
+                |row| row.get(0),
+            )
+            .optional()
+            .with_context(|| {
+                format!(
+                    "database at {} is unreadable or unrecognized",
+                    db_path.display()
+                )
+            })?;
+        ensure!(
+            present.is_some(),
+            "refusing partial or unrecognized journal database at {}: missing table `{table}`",
+            db_path.display()
+        );
+    }
+
+    for trigger in REQUIRED_TRIGGERS {
+        let exists: bool = conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name=?)",
+            )?
+            .query_row([trigger], |row| row.get(0))?;
+        ensure!(
+            exists,
+            "refusing incomplete journal: missing trigger `{trigger}`"
+        );
+    }
     ensure!(
         account_uid == expected_account,
         "account binding mismatch: journal belongs to `{account_uid}`, requested `{expected_account}`"

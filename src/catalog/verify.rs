@@ -57,7 +57,7 @@ impl Catalog {
             }
         }
         let mut claims = self.db.prepare(
-            "SELECT anchor,uid,value,version,blob FROM claims WHERE room=? ORDER BY anchor",
+            "SELECT anchor,uid,value,version,lower(hex(b.digest)) FROM claims c LEFT JOIN catalog_blobs b ON c.blob=b.id WHERE room=? ORDER BY anchor",
         )?;
         let mut actual = claims.query([room])?;
         // Missing reverse edges can be invisible in today's messages but break
@@ -157,7 +157,7 @@ impl Catalog {
             .prepare("SELECT alias FROM handles WHERE id=? ORDER BY alias")?;
         let mut objects = self
             .db
-            .prepare("SELECT hash FROM binding WHERE id=? ORDER BY hash")?;
+            .prepare("SELECT lower(hex(b.digest)) FROM binding r JOIN catalog_blobs b ON b.id=r.blob WHERE r.id=? ORDER BY b.digest")?;
         let mut stmt = self.db.prepare(
             "SELECT id,handle,time,ordering,json FROM messages WHERE room=? ORDER BY handle",
         )?;

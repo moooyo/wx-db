@@ -12,11 +12,13 @@ pub mod media;
 pub mod model;
 mod provenance;
 pub mod publication;
+pub mod push;
 pub mod recovery;
 pub mod search;
 mod services;
 pub mod suggestions;
 pub mod transfer;
+mod vault;
 
 pub use archive::{Archive, Fact};
 pub use catalog::Catalog;

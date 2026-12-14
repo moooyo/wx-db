@@ -34,9 +34,9 @@ pub use types::{
     AnchorSample, AuditReport, CapturePolicy, CompactReport, ContinuityCheck, ContinuityReason,
     CoverageRange, CoverageRangeInput, CoverageState, DeliveryLease, DestinationStatus, GapItem,
     GenerationInfo, GenerationSpec, InventoryOutcome, InventoryScan, Item, JournalDiagnostics,
-    ObjectObligation, ObjectState, ObservationMeta, ReceiptClass, ReceiptSummary, ReclaimReport,
-    ReconcileReport, RecordHead, RejectedItem, SourceRecordInput, SpaceBudget, StagedObject,
-    UnrecoverableGap,
+    ObjectObligation, ObjectObligationEvent, ObjectObligationEventKind, ObjectState,
+    ObservationMeta, ReceiptClass, ReceiptSummary, ReclaimReport, ReconcileReport, RecordHead,
+    RejectedItem, SourceRecordInput, SpaceBudget, StagedObject, UnrecoverableGap,
 };
 
 /// Durable producer journal owning `journal.db` and locally staged bytes for one `(account, producer)`.
@@ -412,7 +412,10 @@ impl Journal {
         Ok(())
     }
 
-    /// Applies an exact receipt at a specific [`ReceiptClass`] and returns a summary.
+    /// Applies an exact receipt at a specific fact [`ReceiptClass`] and returns a summary.
+    ///
+    /// Rejects non-fact or unproven receipt classes and stale/non-active destinations or
+    /// incarnations without mutating queues.
     pub fn ack_with_class(
         &mut self,
         destination: &str,
@@ -422,6 +425,7 @@ impl Journal {
     ) -> Result<ReceiptSummary> {
         validate_non_empty("destination", destination)?;
         validate_non_empty("incarnation", incarnation)?;
+        class.ensure_fact_proof()?;
 
         let now = now_unix_ms();
         let tx = self
@@ -430,7 +434,7 @@ impl Journal {
             .context("failed to begin ack transaction")?;
 
         let (summary, _prev_inc) =
-            apply_receipts_in_tx(&tx, destination, incarnation, class, ids, now)?;
+            apply_receipts_in_tx(&tx, destination, incarnation, class, ids, now, false)?;
 
         tx.commit().context("failed to commit ack transaction")?;
         Ok(summary)
@@ -464,6 +468,7 @@ impl Journal {
             ReceiptClass::FactReceived,
             accepted_uids,
             now,
+            true,
         )?;
 
         // Release stale leases on items that are now unacked under the new incarnation so they
@@ -473,7 +478,9 @@ impl Journal {
                 "DELETE FROM delivery_leases
                   WHERE observation_uid NOT IN (
                         SELECT observation_uid FROM receipts
-                         WHERE destination = ?1 AND incarnation = ?2
+                         WHERE destination = ?1
+                           AND incarnation = ?2
+                           AND receipt_class = 'fact_received'
                   )",
                 params![destination, incarnation],
             )?;
@@ -545,6 +552,7 @@ impl Journal {
                     ReceiptClass::FactReceived,
                     &[],
                     now,
+                    false,
                 )?;
             } else {
                 ensure!(
@@ -642,11 +650,12 @@ impl Journal {
         Ok(requeued)
     }
 
-    /// Compacts retained observation payloads that have reached at least `min_receipt_class`
+    /// Compacts retained observation payloads with an exact `FactReceived` receipt
     /// at the active destination incarnation.
     ///
     /// Always retains `record_heads`, observation lineage rows, receipts, generations and coverage.
-    pub fn compact(&mut self, min_receipt_class: ReceiptClass) -> Result<CompactReport> {
+    pub fn compact(&mut self, receipt_class: ReceiptClass) -> Result<CompactReport> {
+        receipt_class.ensure_fact_proof()?;
         let (active_dest, active_inc) = load_active_destination(&self.conn)?;
         let (Some(dest), Some(inc)) = (active_dest, active_inc) else {
             let retained_heads = self.record_head_count(None)?;
@@ -658,23 +667,29 @@ impl Journal {
             });
         };
 
-        self.compact_for(&dest, &inc, min_receipt_class)
+        self.compact_for(&dest, &inc, receipt_class)
     }
 
-    /// Compacts retained payloads acknowledged at `>= min_receipt_class` for a specific `(destination, incarnation)`.
+    /// Compacts retained payloads acknowledged with `receipt_class` for the active `(destination, incarnation)`.
     pub fn compact_for(
         &mut self,
         destination: &str,
         incarnation: &str,
-        min_receipt_class: ReceiptClass,
+        receipt_class: ReceiptClass,
     ) -> Result<CompactReport> {
         validate_non_empty("destination", destination)?;
         validate_non_empty("incarnation", incarnation)?;
-
+        receipt_class.ensure_fact_proof()?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .context("failed to begin compact transaction")?;
+        let (active_dest, active_inc) = load_active_destination(&tx)?;
+        ensure!(
+            active_dest.as_deref() == Some(destination)
+                && active_inc.as_deref() == Some(incarnation),
+            "cannot compact for an inactive destination or incarnation"
+        );
 
         let compacted_observations = tx.execute(
             "UPDATE observations
@@ -685,9 +700,9 @@ impl Journal {
                      WHERE r.destination = ?1
                        AND r.incarnation = ?2
                        AND r.observation_uid = observations.observation_uid
-                       AND r.receipt_class_rank >= ?3
+                       AND r.receipt_class = ?3
                 )",
-            params![destination, incarnation, min_receipt_class.rank()],
+            params![destination, incarnation, receipt_class.as_str()],
         )?;
 
         tx.execute(
@@ -1321,6 +1336,10 @@ impl Journal {
     }
 
     /// Records an explicit missing-object obligation so unavailable media remains visible.
+    ///
+    /// Repeating a compatible declaration for the same `(observation_uid, slot)` is idempotent
+    /// and returns the existing `obligation_id` without creating duplicate gaps. An unknown digest
+    /// (`None`) is valid and can later be refined to a known digest; contradictory digests fail.
     pub fn declare_missing_object(
         &mut self,
         observation_uid: &str,
@@ -1328,11 +1347,31 @@ impl Journal {
         expected_sha256: Option<&str>,
         reason: &str,
     ) -> Result<String> {
+        self.declare_missing_object_with_len(observation_uid, slot, expected_sha256, None, reason)
+    }
+
+    /// Records an explicit missing-object obligation with optional expected digest and optional
+    /// asserted byte length (`None` = unknown size; `Some(0)` = asserted zero; both remain
+    /// distinct from a measured empty staged file whose `measured_byte_len == Some(0)`).
+    pub fn declare_missing_object_with_len(
+        &mut self,
+        observation_uid: &str,
+        slot: &str,
+        expected_sha256: Option<&str>,
+        expected_byte_len: Option<u64>,
+        reason: &str,
+    ) -> Result<String> {
         validate_non_empty("observation_uid", observation_uid)?;
         validate_non_empty("slot", slot)?;
         validate_non_empty("reason", reason)?;
+        if let Some(sha) = expected_sha256 {
+            crate::model::validate_hash(sha)?;
+        }
+        let expected_len_i64 = expected_byte_len
+            .map(|len| i64::try_from(len).context("expected_byte_len exceeds i64"))
+            .transpose()?;
+        validate_expected_empty_consistency(expected_sha256, expected_len_i64)?;
 
-        let obligation_id = format!("obj_{}", Uuid::new_v4().simple());
         let now = now_unix_ms();
         let tx = self
             .conn
@@ -1350,22 +1389,156 @@ impl Journal {
             "unknown observation uid: {observation_uid}"
         );
 
-        tx.execute(
-            "INSERT INTO object_obligations (
-                obligation_id, observation_uid, slot, object_sha256, byte_len,
-                state, reason, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, 0, 'missing', ?5, ?6, ?6)",
-            params![
-                obligation_id,
-                observation_uid,
-                slot,
-                expected_sha256,
-                reason,
-                now
-            ],
-        )?;
+        type ExistingMissingRow = (String, Option<String>, Option<i64>, String, Option<String>);
+        let existing: Option<ExistingMissingRow> = tx
+            .query_row(
+                "SELECT obligation_id, object_sha256, expected_byte_len, state, reason
+                   FROM object_obligations
+                  WHERE observation_uid = ?1 AND slot = ?2",
+                params![observation_uid, slot],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+
+        let obligation_id = match existing {
+            Some((existing_id, existing_sha, existing_exp_len, state, existing_reason)) => {
+                ensure!(
+                    state == "missing",
+                    "cannot declare missing object for ({observation_uid}, {slot}): obligation {existing_id} is already `{state}`"
+                );
+                if let (Some(old), Some(new)) = (existing_sha.as_deref(), expected_sha256) {
+                    ensure!(
+                        old == new,
+                        "contradictory expected sha256 for missing obligation {existing_id} ({observation_uid}, {slot}): existing {old}, declared {new}"
+                    );
+                }
+                if let (Some(old), Some(new)) = (existing_exp_len, expected_len_i64) {
+                    ensure!(
+                        old == new,
+                        "contradictory expected length for missing obligation {existing_id} ({observation_uid}, {slot}): existing {old}, declared {new}"
+                    );
+                }
+                let merged_sha = existing_sha.as_deref().or(expected_sha256);
+                let merged_exp_len = existing_exp_len.or(expected_len_i64);
+                validate_expected_empty_consistency(merged_sha, merged_exp_len)?;
+
+                let refined = merged_sha != existing_sha.as_deref()
+                    || merged_exp_len != existing_exp_len
+                    || existing_reason.as_deref() != Some(reason);
+                if refined {
+                    tx.execute(
+                        "UPDATE object_obligations
+                            SET object_sha256 = ?1,
+                                expected_byte_len = ?2,
+                                reason = ?3,
+                                updated_at_ms = ?4
+                          WHERE obligation_id = ?5",
+                        params![merged_sha, merged_exp_len, reason, now, existing_id],
+                    )?;
+                }
+                existing_id
+            }
+            None => {
+                let obligation_id = format!("obj_{}", Uuid::new_v4().simple());
+                tx.execute(
+                    "INSERT INTO object_obligations (
+                        obligation_id, observation_uid, slot, object_sha256,
+                        expected_byte_len, byte_len, state, reason, created_at_ms, updated_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, 'missing', ?6, ?7, ?7)",
+                    params![
+                        obligation_id,
+                        observation_uid,
+                        slot,
+                        expected_sha256,
+                        expected_len_i64,
+                        reason,
+                        now
+                    ],
+                )?;
+                obligation_id
+            }
+        };
         tx.commit()?;
         Ok(obligation_id)
+    }
+
+    /// Fetches the single object obligation for `(observation_uid, slot)` if declared or staged.
+    pub fn object_obligation(
+        &self,
+        observation_uid: &str,
+        slot: &str,
+    ) -> Result<Option<ObjectObligation>> {
+        validate_non_empty("observation_uid", observation_uid)?;
+        validate_non_empty("slot", slot)?;
+        let row = self
+            .conn
+            .query_row(
+                "SELECT obligation_id, observation_uid, slot, object_sha256,
+                        expected_byte_len, byte_len, state, reason, created_at_ms, updated_at_ms
+                   FROM object_obligations
+                  WHERE observation_uid = ?1 AND slot = ?2",
+                params![observation_uid, slot],
+                map_object_obligation_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Lists up to `limit` outstanding missing-object obligations ordered by creation time.
+    pub fn missing_objects(&self, limit: usize) -> Result<Vec<ObjectObligation>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = self.conn.prepare(
+            "SELECT obligation_id, observation_uid, slot, object_sha256,
+                    expected_byte_len, byte_len, state, reason, created_at_ms, updated_at_ms
+               FROM object_obligations
+              WHERE state = 'missing'
+              ORDER BY created_at_ms ASC, obligation_id ASC
+              LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit_i64], map_object_obligation_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Returns append-only lifecycle evidence events recorded for `obligation_id`.
+    pub fn object_obligation_events(
+        &self,
+        obligation_id: &str,
+    ) -> Result<Vec<ObjectObligationEvent>> {
+        validate_non_empty("obligation_id", obligation_id)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT event_id, obligation_id, event_kind, object_sha256,
+                    expected_byte_len, byte_len, reason, recorded_at_ms
+               FROM object_obligation_events
+              WHERE obligation_id = ?1
+              ORDER BY event_id ASC",
+        )?;
+        let rows = stmt.query_map(params![obligation_id], |r| {
+            let kind_str: String = r.get(2)?;
+            let kind = ObjectObligationEventKind::from_str_checked(&kind_str).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    2,
+                    rusqlite::types::Type::Text,
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        e.to_string(),
+                    )),
+                )
+            })?;
+            Ok(ObjectObligationEvent {
+                event_id: r.get(0)?,
+                obligation_id: r.get(1)?,
+                kind,
+                object_sha256: r.get(3)?,
+                expected_byte_len: r.get(4)?,
+                measured_byte_len: r.get(5)?,
+                reason: r.get(6)?,
+                recorded_at_ms: r.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Reads a staged local object by its SHA-256 content address and verifies its digest.
@@ -1399,8 +1572,8 @@ impl Journal {
         let mut out = Vec::new();
         if let (Some(dest), Some(inc)) = (active_dest, active_inc) {
             let mut stmt = self.conn.prepare(
-                "SELECT obligation_id, observation_uid, slot, object_sha256, byte_len,
-                        state, reason, created_at_ms, updated_at_ms
+                "SELECT obligation_id, observation_uid, slot, object_sha256,
+                        expected_byte_len, byte_len, state, reason, created_at_ms, updated_at_ms
                    FROM object_obligations o
                   WHERE o.state = 'staged'
                     AND NOT EXISTS (
@@ -1408,22 +1581,19 @@ impl Journal {
                          WHERE r.destination = ?1
                            AND r.incarnation = ?2
                            AND r.obligation_id = o.obligation_id
-                           AND r.receipt_class_rank >= ?3
+                           AND r.receipt_class = 'object_verified'
                     )
                   ORDER BY o.created_at_ms ASC, o.obligation_id ASC
-                  LIMIT ?4",
+                  LIMIT ?3",
             )?;
-            let rows = stmt.query_map(
-                params![dest, inc, ReceiptClass::ObjectVerified.rank(), limit_i64],
-                map_object_obligation_row,
-            )?;
+            let rows = stmt.query_map(params![dest, inc, limit_i64], map_object_obligation_row)?;
             for row in rows {
                 out.push(row?);
             }
         } else {
             let mut stmt = self.conn.prepare(
-                "SELECT obligation_id, observation_uid, slot, object_sha256, byte_len,
-                        state, reason, created_at_ms, updated_at_ms
+                "SELECT obligation_id, observation_uid, slot, object_sha256,
+                        expected_byte_len, byte_len, state, reason, created_at_ms, updated_at_ms
                    FROM object_obligations
                   WHERE state = 'staged'
                   ORDER BY created_at_ms ASC, obligation_id ASC
@@ -1437,7 +1607,11 @@ impl Journal {
         Ok(out)
     }
 
-    /// Records distinct object receipts (minimum [`ReceiptClass::ObjectVerified`]).
+    /// Records distinct object receipts (`ReceiptClass::ObjectVerified`).
+    ///
+    /// Rejects non-object or unproven receipt classes, stale/non-active destinations or
+    /// incarnations, and missing/unstaged obligations. Validation runs atomically against
+    /// database state before any queue or destination mutation.
     pub fn ack_objects(
         &mut self,
         destination: &str,
@@ -1447,83 +1621,74 @@ impl Journal {
     ) -> Result<()> {
         validate_non_empty("destination", destination)?;
         validate_non_empty("incarnation", incarnation)?;
-        ensure!(
-            class >= ReceiptClass::ObjectVerified,
-            "object receipt class must be at least object_verified, got {}",
-            class.as_str()
-        );
+        class.ensure_object_proof()?;
 
         let now = now_unix_ms();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        // Ensure destination + incarnation exists for FK integrity without clobbering active fact incarnation.
-        let existing_dest: Option<String> = tx
-            .query_row(
-                "SELECT active_incarnation FROM destinations WHERE destination = ?1",
-                params![destination],
-                |r| r.get(0),
-            )
-            .optional()?;
-        match existing_dest {
-            None => {
-                tx.execute(
-                    "INSERT INTO destinations (destination, active_incarnation, created_at_ms, updated_at_ms)
-                     VALUES (?1, ?2, ?3, ?3)",
-                    params![destination, incarnation, now],
-                )?;
-                tx.execute(
-                    "INSERT INTO destination_incarnations (destination, incarnation, predecessor_incarnation, activated_at_ms)
-                     VALUES (?1, ?2, NULL, ?3)",
-                    params![destination, incarnation, now],
-                )?;
-                // Bind active destination if none was set yet.
-                tx.execute(
-                    "UPDATE journal_metadata
-                        SET active_destination = COALESCE(active_destination, ?1),
-                            active_incarnation = COALESCE(active_incarnation, ?2)
-                      WHERE singleton = 1",
-                    params![destination, incarnation],
-                )?;
-            }
-            Some(prev) => {
-                let pred = if prev == incarnation {
-                    None
-                } else {
-                    Some(prev)
-                };
-                tx.execute(
-                    "INSERT OR IGNORE INTO destination_incarnations (
-                        destination, incarnation, predecessor_incarnation, activated_at_ms
-                     ) VALUES (?1, ?2, ?3, ?4)",
-                    params![destination, incarnation, pred, now],
-                )?;
-            }
-        }
-
         let unique_ids = dedup_preserve_order(obligation_ids);
+        let mut to_insert = Vec::with_capacity(unique_ids.len());
         for oid in &unique_ids {
-            let exists: Option<i64> = tx
+            type ObjCheckRow = (String, Option<String>, Option<i64>);
+            let row: Option<ObjCheckRow> = tx
                 .query_row(
-                    "SELECT 1 FROM object_obligations WHERE obligation_id = ?1",
+                    "SELECT state, object_sha256, byte_len
+                       FROM object_obligations
+                      WHERE obligation_id = ?1",
                     params![oid],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            ensure!(exists.is_some(), "unknown object obligation id: {oid}");
+            let (state_str, sha_opt, byte_len_opt) =
+                row.ok_or_else(|| anyhow!("unknown object obligation id: {oid}"))?;
+            ensure!(
+                state_str != "missing",
+                "cannot acknowledge missing object obligation `{oid}`: bytes are not staged"
+            );
+            let sha = sha_opt
+                .ok_or_else(|| anyhow!("object obligation `{oid}` has no staged content digest"))?;
+            crate::model::validate_hash(&sha)?;
+            let byte_len_i64 = byte_len_opt
+                .ok_or_else(|| anyhow!("object obligation `{oid}` has no measured byte length"))?;
+            let _byte_len = u64::try_from(byte_len_i64)
+                .with_context(|| format!("negative byte_len on object obligation `{oid}`"))?;
+
+            let already_acked: bool = tx.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM object_receipts
+                     WHERE destination = ?1
+                       AND incarnation = ?2
+                       AND obligation_id = ?3
+                       AND receipt_class = ?4
+                )",
+                params![destination, incarnation, oid, class.as_str()],
+                |r| r.get(0),
+            )?;
+            if !already_acked {
+                ensure!(
+                    state_str == "staged",
+                    "cannot record `{}` receipt for non-staged object obligation `{oid}` (state=`{state_str}`)",
+                    class.as_str()
+                );
+                to_insert.push(oid.as_str());
+            }
         }
 
-        for oid in &unique_ids {
+        bind_destination(&tx, destination, incarnation, now, false)?;
+
+        for oid in to_insert {
             tx.execute(
-                "INSERT OR IGNORE INTO object_receipts (
-                    destination, incarnation, obligation_id, receipt_class, receipt_class_rank, acked_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![destination, incarnation, oid, class.as_str(), class.rank(), now],
+                "INSERT INTO object_receipts (
+                    destination, incarnation, obligation_id, receipt_class, acked_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![destination, incarnation, oid, class.as_str(), now],
             )?;
             tx.execute(
-                "DELETE FROM object_delivery_state WHERE destination=? AND incarnation=? AND obligation_id=?",
-                params![destination,incarnation,oid],
+                "DELETE FROM object_delivery_state
+                  WHERE destination = ?1 AND incarnation = ?2 AND obligation_id = ?3",
+                params![destination, incarnation, oid],
             )?;
         }
 
@@ -1532,25 +1697,23 @@ impl Journal {
     }
 
     /// Reclaims staged local object files only after EVERY referencing obligation has achieved
-    /// `>= min_receipt_class` and the configured `grace_ms` has elapsed since receipt.
-    /// Also removes unreferenced orphan files in `<dir>/staged/`.
+    /// `receipt_class` at the active destination incarnation and the configured `grace_ms`
+    /// has elapsed since receipt. Also removes unreferenced orphan files in `<dir>/staged/`.
+    ///
+    /// This method is strictly explicit and never invoked automatically.
     pub fn reclaim_staged_objects(
         &mut self,
-        min_receipt_class: ReceiptClass,
+        receipt_class: ReceiptClass,
         grace_ms: u64,
         now_ms: i64,
     ) -> Result<ReclaimReport> {
-        ensure!(
-            min_receipt_class >= ReceiptClass::ObjectVerified,
-            "cannot reclaim staged objects on fact_received alone; require at least object_verified"
-        );
+        receipt_class.ensure_object_proof()?;
 
         let cutoff_ms = now_ms.saturating_sub(i64::try_from(grace_ms).unwrap_or(i64::MAX));
-        let (active_dest, active_inc) = load_active_destination(&self.conn)?;
-
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (active_dest, active_inc) = load_active_destination(&tx)?;
 
         let mut reclaimed_obligations = 0usize;
         let mut shas_to_remove: Vec<String> = Vec::new();
@@ -1577,10 +1740,10 @@ impl Journal {
                              WHERE r.destination = ?2
                                AND r.incarnation = ?3
                                AND r.obligation_id = o.obligation_id
-                               AND r.receipt_class_rank >= ?4
+                               AND r.receipt_class = ?4
                                AND r.acked_at_ms <= ?5
                         )",
-                    params![sha, dest, inc, min_receipt_class.rank(), cutoff_ms],
+                    params![sha, dest, inc, receipt_class.as_str(), cutoff_ms],
                     |r| r.get(0),
                 )?;
 
@@ -1675,7 +1838,9 @@ impl Journal {
             "SELECT COUNT(DISTINCT r.observation_uid), MAX(o.producer_seq)
                FROM receipts r
                JOIN observations o ON o.observation_uid = r.observation_uid
-              WHERE r.destination = ?1 AND r.incarnation = ?2",
+              WHERE r.destination = ?1
+                AND r.incarnation = ?2
+                AND r.receipt_class = 'fact_received'",
             params![destination, incarnation],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -1688,6 +1853,7 @@ impl Journal {
                      WHERE r.destination = ?1
                        AND r.incarnation = ?2
                        AND r.observation_uid = o.observation_uid
+                       AND r.receipt_class = 'fact_received'
               )",
             params![destination, incarnation],
             |r| r.get(0),
@@ -1701,6 +1867,7 @@ impl Journal {
                        JOIN receipts r ON r.observation_uid = o.observation_uid
                       WHERE r.destination = ?1
                         AND r.incarnation = ?2
+                        AND r.receipt_class = 'fact_received'
                         AND o.producer_seq < ?3",
                 params![destination, incarnation, min_u],
                 |r| r.get(0),
@@ -1718,6 +1885,7 @@ impl Journal {
                          WHERE r.destination = ?1
                            AND r.incarnation = ?2
                            AND r.observation_uid = o.observation_uid
+                           AND r.receipt_class = 'fact_received'
                     )
                   ORDER BY o.producer_seq ASC",
             )?;
@@ -1750,6 +1918,7 @@ impl Journal {
                          WHERE r.destination = ?1
                            AND r.incarnation = ?2
                            AND r.observation_uid = o.observation_uid
+                           AND r.receipt_class = 'fact_received'
                     )",
                 params![destination, incarnation, highest],
                 |r| r.get(0),
@@ -1833,12 +2002,8 @@ impl Journal {
         let pending_objects = self.conn.query_row(
             "SELECT COUNT(*) FROM object_obligations o WHERE o.state='staged'
              AND NOT EXISTS (SELECT 1 FROM object_receipts r WHERE r.obligation_id=o.obligation_id
-                 AND r.destination=?1 AND r.incarnation=?2 AND r.receipt_class_rank>=?3)",
-            params![
-                active_destination,
-                active_incarnation,
-                ReceiptClass::ObjectVerified.rank()
-            ],
+                 AND r.destination=?1 AND r.incarnation=?2 AND r.receipt_class='object_verified')",
+            params![active_destination, active_incarnation],
             |r| r.get(0),
         )?;
         let (failed_objects, waiting_objects, next_object_retry_at_ms) =
@@ -1948,14 +2113,124 @@ impl Journal {
                     SELECT 1 FROM observations o LEFT JOIN live_pending w USING(observation_uid)
                     WHERE (o.retained=1 AND o.rejected=0 AND NOT EXISTS(
                         SELECT 1 FROM receipts r WHERE r.destination=m.active_destination
-                        AND r.incarnation=m.active_incarnation AND r.observation_uid=o.observation_uid
+                        AND r.incarnation=m.active_incarnation
+                        AND r.observation_uid=o.observation_uid
+                        AND r.receipt_class='fact_received'
                     )) <> (w.observation_uid IS NOT NULL)
                     OR w.producer_seq<>o.producer_seq OR w.payload_len<>o.payload_len
                     OR w.observed_at_ms<>o.observed_at_ms
-                 ) FROM journal_metadata m", [], |r|r.get(0))?;
+                 ) FROM journal_metadata m",
+            [],
+            |r| r.get(0),
+        )?;
         if inconsistent {
             issues.push("pending queue membership or counter mismatch".into());
         }
+
+        // Audit active destination/incarnation binding consistency.
+        let invalid_active_binding: bool = snapshot.query_row(
+            "SELECT (m.active_destination IS NULL) <> (m.active_incarnation IS NULL)
+                 OR (m.active_destination IS NOT NULL AND NOT EXISTS (
+                        SELECT 1 FROM destinations d
+                          JOIN destination_incarnations di
+                            ON di.destination = d.destination
+                           AND di.incarnation = d.active_incarnation
+                         WHERE d.destination = m.active_destination
+                           AND d.active_incarnation = m.active_incarnation
+                 ))
+               FROM journal_metadata m
+              WHERE m.singleton = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        if invalid_active_binding {
+            issues.push("active destination/incarnation binding mismatch".into());
+        }
+
+        // Audit receipt subjects: only implemented subject-scoped receipt classes are valid.
+        let invalid_fact_receipts: i64 = snapshot.query_row(
+            "SELECT COUNT(*) FROM receipts WHERE receipt_class <> 'fact_received'",
+            [],
+            |r| r.get(0),
+        )?;
+        if invalid_fact_receipts > 0 {
+            issues.push(format!(
+                "{invalid_fact_receipts} fact receipt rows have invalid or unproven receipt_class"
+            ));
+        }
+
+        let invalid_object_receipts: i64 = snapshot.query_row(
+            "SELECT COUNT(*) FROM object_receipts WHERE receipt_class <> 'object_verified'",
+            [],
+            |r| r.get(0),
+        )?;
+        if invalid_object_receipts > 0 {
+            issues.push(format!(
+                "{invalid_object_receipts} object receipt rows have invalid or unproven receipt_class"
+            ));
+        }
+
+        // Object receipts must never reference missing or unstaged obligations.
+        let missing_object_receipts: i64 = snapshot.query_row(
+            "SELECT COUNT(*)
+               FROM object_receipts r
+               JOIN object_obligations o ON o.obligation_id = r.obligation_id
+              WHERE o.state = 'missing' OR o.object_sha256 IS NULL OR o.byte_len IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        if missing_object_receipts > 0 {
+            issues.push(format!(
+                "{missing_object_receipts} object receipt rows reference missing or unstaged obligations"
+            ));
+        }
+
+        // Audit object_obligations slot uniqueness, digest format, and missing vs. measured size invariants.
+        let dup_slots: i64 = snapshot.query_row(
+            "SELECT COUNT(*) FROM (
+                SELECT observation_uid, slot FROM object_obligations
+                 GROUP BY observation_uid, slot HAVING COUNT(*) > 1
+             )",
+            [],
+            |r| r.get(0),
+        )?;
+        if dup_slots > 0 {
+            issues.push(format!(
+                "{dup_slots} duplicate (observation_uid, slot) entries in object_obligations"
+            ));
+        }
+
+        let invalid_obligations: i64 = snapshot.query_row(
+            "SELECT COUNT(*)
+               FROM object_obligations
+              WHERE (state = 'missing' AND byte_len IS NOT NULL)
+                 OR (state IN ('staged', 'reclaimed') AND (object_sha256 IS NULL OR byte_len IS NULL OR byte_len < 0))
+                 OR (expected_byte_len IS NOT NULL AND byte_len IS NOT NULL AND expected_byte_len <> byte_len)
+                 OR (object_sha256 IS NOT NULL AND (length(object_sha256) <> 64 OR object_sha256 GLOB '*[^0-9a-f]*'))",
+            [],
+            |r| r.get(0),
+        )?;
+        if invalid_obligations > 0 {
+            issues.push(format!(
+                "{invalid_obligations} object obligation rows violate state, digest, or length invariants"
+            ));
+        }
+
+        let stale_events: i64 = snapshot.query_row(
+            "SELECT COUNT(*) FROM object_obligations o
+             LEFT JOIN object_obligation_events e ON e.event_id=(
+                SELECT MAX(event_id) FROM object_obligation_events WHERE obligation_id=o.obligation_id)
+             WHERE e.event_kind IS NOT CASE o.state WHEN 'missing' THEN 'declared_missing' ELSE o.state END
+                OR e.object_sha256 IS NOT o.object_sha256 OR e.byte_len IS NOT o.byte_len
+                OR e.expected_byte_len IS NOT o.expected_byte_len OR e.reason IS NOT o.reason",
+            [], |r| r.get(0),
+        )?;
+        if stale_events != 0 {
+            issues.push(format!(
+                "{stale_events} obligations disagree with their latest event"
+            ));
+        }
+
         snapshot.commit()?;
 
         // Verify every retained observation has a payload row.
@@ -2256,7 +2531,10 @@ fn query_pending_items(
           WHERE o.retained=1 AND o.rejected=0
             AND (?1 IS NULL OR NOT EXISTS (
                 SELECT 1 FROM receipts r JOIN destinations d ON d.destination=r.destination
-                AND d.active_incarnation=r.incarnation WHERE r.destination=?1 AND r.observation_uid=o.observation_uid
+                AND d.active_incarnation=r.incarnation
+                WHERE r.destination=?1
+                  AND r.observation_uid=o.observation_uid
+                  AND r.receipt_class='fact_received'
             ))
             AND NOT EXISTS (
                 SELECT 1 FROM observations prev
@@ -2277,28 +2555,27 @@ fn query_pending_items(
     collect_bounded(rows, max_bytes)
 }
 
-fn apply_receipts_in_tx(
+/// Receipts may establish the first binding. Only reconciliation may replace it.
+fn bind_destination(
     tx: &Transaction<'_>,
     destination: &str,
     incarnation: &str,
-    class: ReceiptClass,
-    ids: &[String],
     now: i64,
-) -> Result<(ReceiptSummary, Option<String>)> {
-    let unique_ids = dedup_preserve_order(ids);
-
-    // Validate all UIDs exist before mutating destination or receipt state.
-    for uid in &unique_ids {
-        let exists: Option<i64> = tx
-            .prepare_cached("SELECT 1 FROM observations WHERE observation_uid = ?1")?
-            .query_row(params![uid], |r| r.get(0))
-            .optional()?;
-        if exists.is_none() {
-            bail!("cannot acknowledge unknown observation uid: {uid}");
+    allow_rebind: bool,
+) -> Result<(bool, Option<String>)> {
+    let (prev_active_dest, prev_active_inc) = load_active_destination(tx)?;
+    ensure!(
+        prev_active_dest.is_some() == prev_active_inc.is_some(),
+        "corrupt active destination metadata"
+    );
+    if !allow_rebind {
+        if let (Some(active_dest), Some(active_inc)) = (&prev_active_dest, &prev_active_inc) {
+            ensure!(
+                active_dest == destination && active_inc == incarnation,
+                "cannot acknowledge for stale or non-active destination/incarnation ({destination}, {incarnation}); active is ({active_dest}, {active_inc}); reconcile explicitly"
+            );
         }
     }
-
-    let (prev_active_dest, prev_active_inc) = load_active_destination(tx)?;
 
     let existing_dest_inc: Option<String> = tx
         .prepare_cached("SELECT active_incarnation FROM destinations WHERE destination = ?1")?
@@ -2352,15 +2629,46 @@ fn apply_receipts_in_tx(
     )?
     .execute(params![destination, incarnation])?;
 
+    Ok((incarnation_changed, previous_incarnation))
+}
+
+fn apply_receipts_in_tx(
+    tx: &Transaction<'_>,
+    destination: &str,
+    incarnation: &str,
+    class: ReceiptClass,
+    ids: &[String],
+    now: i64,
+    allow_rebind: bool,
+) -> Result<(ReceiptSummary, Option<String>)> {
+    class.ensure_fact_proof()?;
+    let unique_ids = dedup_preserve_order(ids);
+
+    // Validate all UIDs exist before mutating destination or receipt state.
+    for uid in &unique_ids {
+        let exists: Option<i64> = tx
+            .prepare_cached("SELECT 1 FROM observations WHERE observation_uid = ?1")?
+            .query_row(params![uid], |r| r.get(0))
+            .optional()?;
+        if exists.is_none() {
+            bail!("cannot acknowledge unknown observation uid: {uid}");
+        }
+    }
+
+    let (incarnation_changed, previous_incarnation) =
+        bind_destination(tx, destination, incarnation, now, allow_rebind)?;
+
     let mut newly_acked = 0usize;
     let mut already_acked = 0usize;
 
     for uid in &unique_ids {
-        let inserted = tx.prepare_cached("INSERT OR IGNORE INTO receipts (
-                destination, incarnation, observation_uid, receipt_class, receipt_class_rank, acked_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?.execute(
-            params![destination, incarnation, uid, class.as_str(), class.rank(), now],
-        )?;
+        let inserted = tx
+            .prepare_cached(
+                "INSERT OR IGNORE INTO receipts (
+                destination, incarnation, observation_uid, receipt_class, acked_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?
+            .execute(params![destination, incarnation, uid, class.as_str(), now])?;
         if inserted > 0 {
             newly_acked += 1;
         } else {
@@ -2398,6 +2706,7 @@ fn apply_receipts_in_tx(
                 AND EXISTS (
                     SELECT 1 FROM receipts r_old
                      WHERE r_old.observation_uid = o.observation_uid
+                       AND r_old.receipt_class = 'fact_received'
                        AND NOT (r_old.destination = ?1 AND r_old.incarnation = ?2)
                 )
                 AND NOT EXISTS (
@@ -2405,6 +2714,7 @@ fn apply_receipts_in_tx(
                      WHERE r_cur.destination = ?1
                        AND r_cur.incarnation = ?2
                        AND r_cur.observation_uid = o.observation_uid
+                       AND r_cur.receipt_class = 'fact_received'
                 )",
             params![destination, incarnation, prev_label, now],
         )?;
@@ -2682,11 +2992,31 @@ fn map_coverage_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CoverageRange> {
     })
 }
 
+fn validate_expected_empty_consistency(
+    expected_sha256: Option<&str>,
+    expected_len: Option<i64>,
+) -> Result<()> {
+    const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    match (expected_sha256, expected_len) {
+        (Some(sha), Some(0)) if sha != EMPTY_SHA256 => {
+            bail!(
+                "contradictory missing declaration: asserted zero length with non-empty digest {sha}"
+            );
+        }
+        (Some(EMPTY_SHA256), Some(len)) if len != 0 => {
+            bail!(
+                "contradictory missing declaration: empty-file digest with non-zero expected length {len}"
+            );
+        }
+        _ => Ok(()),
+    }
+}
+
 fn map_object_obligation_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ObjectObligation> {
-    let state_str: String = r.get(5)?;
+    let state_str: String = r.get(6)?;
     let state = ObjectState::from_str_checked(&state_str).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(
-            5,
+            6,
             rusqlite::types::Type::Text,
             Box::new(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -2694,17 +3024,17 @@ fn map_object_obligation_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ObjectOb
             )),
         )
     })?;
-    let byte_len: i64 = r.get(4)?;
     Ok(ObjectObligation {
         obligation_id: r.get(0)?,
         observation_uid: r.get(1)?,
         slot: r.get(2)?,
         object_sha256: r.get(3)?,
-        byte_len: u64::try_from(byte_len).unwrap_or(0),
+        expected_byte_len: r.get(4)?,
+        measured_byte_len: r.get(5)?,
         state,
-        reason: r.get(6)?,
-        created_at_ms: r.get(7)?,
-        updated_at_ms: r.get(8)?,
+        reason: r.get(7)?,
+        created_at_ms: r.get(8)?,
+        updated_at_ms: r.get(9)?,
     })
 }
 

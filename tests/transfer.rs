@@ -78,7 +78,7 @@ async fn incorrect_identity_and_object_receipts_do_not_advance() -> Result<()> {
     let uid = j.observe("one", "message", "first", b"{}")?.unwrap();
     let target = a.identity().clone();
     // Old protocol versions are rejected immediately before sending any content.
-    let old_greeting = serde_json::to_string(&json!(["wx-delivery-1", target]))? + "\n";
+    let old_greeting = serde_json::to_string(&json!(["wx-delivery-2", target]))? + "\n";
     let mut old_output = Vec::new();
     assert!(
         transfer::send(&mut j, &target, old_greeting.as_bytes(), &mut old_output)
@@ -161,10 +161,6 @@ async fn truncated_frames_and_wrong_bindings_leave_archive_intact() -> Result<()
             json!({"op":"chunk","offer":offer,"offset":0,"length":3}),
             "ab",
         ),
-        frame(
-            json!({"op":"chunk","offer":offer,"offset":0,"length":3}),
-            "bad",
-        ),
     ] {
         let r = transfer::receive(target.clone(), raw.as_bytes(), tokio::io::sink(), |req| {
             std::future::ready(transfer::apply(&mut a, req))
@@ -174,6 +170,21 @@ async fn truncated_frames_and_wrong_bindings_leave_archive_intact() -> Result<()
         assert_eq!(a.head()?, 1);
         assert!(a.audit()?.objects.is_empty());
     }
+    // A valid frame with bad content gets an exact negative reply, not a transport error.
+    let bad = frame(
+        json!({"op":"chunk","offer":offer,"offset":0,"length":3}),
+        "bad",
+    );
+    let mut replies = Vec::new();
+    transfer::receive(target.clone(), bad.as_bytes(), &mut replies, |req| {
+        std::future::ready(transfer::apply(&mut a, req))
+    })
+    .await?;
+    let result: serde_json::Value =
+        serde_json::from_slice(replies.split(|b| *b == b'\n').nth(1).unwrap())?;
+    assert_eq!(result[1], json!({"result":"partial_reset", "offer":offer}));
+    assert_eq!(a.head()?, 1);
+    assert!(a.audit()?.objects.is_empty());
     let raw = frame(
         json!({"op":"chunk","offer":offer,"offset":0,"length":3}),
         "abc",
@@ -225,6 +236,79 @@ fn observe_attachment(
         .unwrap();
     let staged = j.stage_object(&uid, slot, data)?;
     Ok((uid, staged.obligation_id, hash))
+}
+
+#[tokio::test]
+async fn missing_registered_copy_needs_full_verification_before_reuse() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("vault");
+    let mut a = Archive::init(&root, "demo")?;
+    let mut j = Journal::open(&tmp.path().join("queue"), "demo", "mac")?;
+    let bytes = b"lost after publication";
+    let (_, _, h) = observe_attachment(&mut j, "a", "s", bytes)?;
+    a.put_object(&bytes[..])?;
+    let path = root.join("objects").join(&h[..2]).join(&h);
+    let saved = tmp.path().join("saved");
+    fs::rename(&path, &saved)?;
+    let t = now_unix_ms() + 10_000;
+    let (sent, recv) = run_round_at(&mut j, &mut a, t).await;
+    recv?;
+    assert_eq!(sent?.failed_objects, 1);
+    assert_eq!(a.quarantined_count()?, 1);
+    fs::rename(saved, path)?;
+    assert!(a.object(&h).is_err());
+    let (sent, recv) = run_round_at(&mut j, &mut a, t + 2_000).await;
+    recv?;
+    let result = sent?;
+    assert_eq!((result.verified, result.sent_bytes), (1, 0));
+    assert_eq!(a.quarantined_count()?, 0);
+    assert_eq!(a.object_revision()?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn damaged_remote_partials_do_not_block_other_media() -> Result<()> {
+    for prefix in [b"oversized".as_slice(), b"x", b"bad"] {
+        check_bad_partial(prefix).await?;
+    }
+    Ok(())
+}
+
+async fn check_bad_partial(prefix: &[u8]) -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("vault");
+    let mut a = Archive::init(&root, "demo")?;
+    let mut j = Journal::open(&tmp.path().join("queue"), "demo", "mac")?;
+    let (_, bad, h) = observe_attachment(&mut j, "a", "s", b"abc")?;
+    let (_, _, ok) = observe_attachment(&mut j, "b", "s", b"good")?;
+    fs::create_dir(root.join("incoming"))?;
+    let partial = root.join("incoming").join(format!("{h}.part"));
+    fs::write(&partial, prefix)?;
+    let t = now_unix_ms() + 10_000;
+    let (sent, recv) = run_round_at(&mut j, &mut a, t).await;
+    recv?;
+    let r = sent?;
+    assert_eq!((r.facts, r.failed_objects, r.verified), (2, 1, 0));
+    let id = a.identity();
+    let state = j
+        .object_retry_state(&id.uid, &id.incarnation, &bad)?
+        .unwrap();
+    assert!(state.last_error.contains("remote partial"));
+    let (sent, recv) = run_round_at(&mut j, &mut a, t + 1).await;
+    recv?;
+    assert_eq!(sent?.verified, 1);
+    assert!(a.object(&ok).is_ok());
+    assert!(a.object(&h).is_err());
+    assert_eq!(
+        fs::read(&partial)?,
+        if prefix.len() > 3 { prefix } else { b"" }
+    );
+    fs::rename(partial, tmp.path().join("isolated"))?;
+    let (sent, recv) = run_round_at(&mut j, &mut a, t + 2_000).await;
+    recv?;
+    assert_eq!(sent?.verified, 1);
+    assert!(a.audit()?.is_complete());
+    Ok(())
 }
 
 #[tokio::test]
@@ -409,7 +493,7 @@ async fn multichunk_corruption_isolation_and_checkpoint_preservation() -> Result
     // Round 2: final chunk of bad_big fails receiver digest verification; receiver resets
     // partial and sender classifies the local corruption and backs off bad_big.
     let (sent, recv) = run_round_at(&mut j, &mut a, t0 + 100).await;
-    assert!(recv.is_err());
+    recv?;
     let r2 = sent?;
     assert_eq!((r2.verified, r2.sent_bytes, r2.failed_objects), (0, 0, 1));
     assert!(a.object(&bad_hash).is_err());

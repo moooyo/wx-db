@@ -1,4 +1,4 @@
-"""Read a trusted, local V3 bundle without wx-db. Output is raw JSONL, not a filtered export."""
+"""Read a trusted, local V4 bundle without wx-db. Output is raw JSONL, not a filtered export."""
 import argparse
 import hashlib
 import json
@@ -8,9 +8,9 @@ import sqlite3
 import sys
 import uuid
 
-BUNDLE_FORMAT = 'wx-archive-bundle-3'
+BUNDLE_FORMAT = 'wx-archive-bundle-4'
 ARCHIVE_MAGIC = 0x57584442
-ARCHIVE_SCHEMA = 3
+ARCHIVE_SCHEMA = 4
 MANIFEST_KEYS = {
     'format',
     'manifest_id',
@@ -28,6 +28,8 @@ INVENTORY_KEYS = {
     'coverage_revision',
     'objects',
     'missing',
+    'resource_positions',
+    'resource_gaps',
 }
 OBJECT_KEYS = {'hash', 'bytes'}
 HASH_RE = re.compile(r'[a-f0-9]{64}')
@@ -100,9 +102,113 @@ def validate_manifest(manifest):
         require_object_spec(item, 'inventory object')
     require(isinstance(inv['missing'], list) and all(isinstance(h, str) for h in inv['missing']),
             'invalid missing list')
-    require(manifest['complete'] == (len(inv['missing']) == 0),
+    require(is_exact_int(inv['resource_positions']) and inv['resource_positions'] >= 0
+            and isinstance(inv['resource_gaps'], list), 'invalid resource inventory')
+    require(manifest['complete'] == (not inv['missing'] and not inv['resource_gaps']),
             'completeness flag does not match missing inventory')
     return inv
+
+
+def resource_claims(row):
+    """Interpret the resource contract independently of the application and Catalog."""
+    payload, stream = row['payload'], row['stream']
+    if stream in ('attachment', 'statement'):
+        require('resources' not in payload, 'unexpected second resource contract')
+        slot, role = ((payload.get('slot'), payload.get('role')) if stream == 'attachment'
+                      else ('statement', 'original'))
+        h = payload.get('hash')
+        if not (valid_name(slot) and valid_name(role) and isinstance(h, str) and HASH_RE.fullmatch(h)):
+            return False, [], None
+        return True, [(slot, 'root', role, 'source', h, None)], None
+    if stream == 'resource_binding':
+        require(set(payload) == {'owner', 'slot', 'hash'} and valid_name(payload['owner'])
+                and payload['owner'] != row['uid'] and valid_name(payload['slot'])
+                and isinstance(payload['hash'], str) and HASH_RE.fullmatch(payload['hash']),
+                'invalid binding')
+        return True, [], (payload['owner'], payload['slot'], payload['hash'])
+    if 'resources' not in payload:
+        known = stream in ('message', 'name', 'coverage', 'derivation', 'selection',
+                           'ledger_decision', 'decision')
+        return known, [], None
+    r = payload['resources']
+    require(isinstance(r, dict) and set(r) == {'version', 'complete', 'items'}
+            and is_exact_int(r['version']) and r['version'] == 1 and isinstance(r['complete'], bool)
+            and isinstance(r['items'], list) and len(r['items']) <= 4096, 'invalid resource contract')
+    entries, slots = [], set()
+    for item in r['items']:
+        fields = ('slot', 'node', 'role', 'representation')
+        require(isinstance(item, dict) and set(item) <= {*fields, 'hash', 'bytes'}
+                and all(valid_name(item.get(k)) for k in fields)
+                and item['slot'] not in slots, 'invalid resource coordinates')
+        slots.add(item['slot'])
+        h, n = item.get('hash'), item.get('bytes')
+        require(h is None or (isinstance(h, str) and HASH_RE.fullmatch(h)), 'invalid expected hash')
+        require(n is None or (is_exact_int(n) and 0 <= n < 2**63), 'invalid expected length')
+        entries.append((*(item[k] for k in fields), h, n))
+    return r['complete'], entries, None
+
+
+class ResourceCheck:
+    def __init__(self, db, sizes):
+        self.db, self.sizes = db, sizes
+        self.missing, self.gaps = set(), set()
+        self.positions = self.bindings = 0
+
+    def gap(self, owner, slot, reason):
+        self.gaps.add((owner, slot or '', reason))
+
+    def observe(self, seq, row):
+        uid = row['uid']
+        complete, entries, binding = resource_claims(row)
+        if not complete:
+            self.gap(uid, None, 'incomplete_inventory')
+        for entry in entries:
+            self.positions += 1
+            slot, _, _, _, h, n = entry
+            stored = self.db.execute(
+                'SELECT d.slot,d.node,d.role,d.representation,b.digest,d.expected_bytes '
+                'FROM resource_declarations d LEFT JOIN blob_identities b ON b.blob_id=d.expected_blob '
+                'WHERE d.owner_seq=? AND d.slot=?', (seq, slot)).fetchone()
+            require(stored and (*stored[:4], stored[4].hex() if stored[4] is not None else None,
+                                stored[5]) == entry, 'resource declaration mismatch')
+            keys = {k.hex() for k, in self.db.execute(
+                'SELECT DISTINCT b.digest FROM resource_bindings e JOIN blob_identities b USING(blob_id) '
+                'WHERE e.owner_uid=? AND e.slot=? LIMIT 2', (uid, slot))}
+            if h is not None:
+                keys.add(h)
+            if len(keys) > 1:
+                self.gap(uid, slot, 'binding_conflict')
+            elif not keys:
+                self.gap(uid, slot, 'unknown_content')
+            else:
+                h = next(iter(keys))
+            if h is not None:
+                if h not in self.sizes:
+                    self.missing.add(h)
+                elif n is not None and self.sizes[h] != n:
+                    self.gap(uid, slot, 'length_conflict')
+        if binding:
+            self.bindings += 1
+            owner, slot, h = binding
+            stored = self.db.execute(
+                'SELECT e.owner_uid,e.slot,b.digest FROM resource_bindings e '
+                'JOIN blob_identities b USING(blob_id) WHERE evidence_seq=?', (seq,)).fetchone()
+            require(stored == (owner, slot, bytes.fromhex(h)), 'binding evidence mismatch')
+            if not self.db.execute('SELECT 1 FROM resource_declarations d JOIN facts f '
+                                   'ON f.seq=d.owner_seq WHERE f.uid=? AND d.slot=?',
+                                   (owner, slot)).fetchone():
+                self.gap(owner, slot, 'unresolved_target')
+            if h not in self.sizes:
+                self.missing.add(h)
+
+    def check(self, inv):
+        counts = self.db.execute('SELECT (SELECT count(*) FROM resource_declarations), '
+                                 '(SELECT count(*) FROM resource_bindings)').fetchone()
+        gaps = [dict(owner=owner, slot=slot or None, reason=reason)
+                for owner, slot, reason in sorted(self.gaps)]
+        require(counts == (self.positions, self.bindings) and self.positions == inv['resource_positions']
+                and gaps == inv['resource_gaps'] and sorted(self.missing) == inv['missing'],
+                'resource inventory mismatch')
 
 
 def verify_bundle(root, require_complete=False):
@@ -149,36 +255,38 @@ def verify_bundle(root, require_complete=False):
             'coverage_revision mismatch',
         )
 
-        rows = db.execute('SELECT hash, bytes, revision FROM objects ORDER BY hash').fetchall()
-        expected = []
-        revisions = []
-        for digest, size, rev in rows:
-            require(isinstance(digest, str) and HASH_RE.fullmatch(digest) is not None,
-                    'invalid object name')
-            require(is_exact_int(size) and size >= 0, 'invalid object size')
-            require(is_exact_int(rev) and 1 <= rev <= inv['object_revision'],
-                    'object revision out of range')
-            expected.append({'hash': digest, 'bytes': size})
-            revisions.append(rev)
-        require(expected == inv['objects'], 'object inventory mismatch')
-        require(
-            len(revisions) == inv['object_revision']
-            and sorted(revisions) == list(range(1, inv['object_revision'] + 1)),
-            'non-contiguous object revisions',
-        )
+        require(db.execute('SELECT blob_id, reason FROM quarantined_objects LIMIT 1').fetchone() is None,
+                'snapshot contains quarantined originals')
+        require(db.execute('PRAGMA foreign_key_check').fetchone() is None, 'invalid foreign key')
+        for table in ('blob_identities', 'blob_publications', 'resource_declarations', 'resource_bindings'):
+            for op in ('update', 'delete'):
+                require(db.execute("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name=? AND name=?",
+                                   (table, f'{table}_{op}')).fetchone(), 'missing vault immutability guard')
+        require(db.execute('SELECT 1 FROM blob_identities b '
+                           'WHERE NOT EXISTS(SELECT 1 FROM blob_publications p WHERE p.blob_id=b.blob_id) '
+                           'AND NOT EXISTS(SELECT 1 FROM resource_declarations d WHERE d.expected_blob=b.blob_id) '
+                           'AND NOT EXISTS(SELECT 1 FROM resource_bindings e WHERE e.blob_id=b.blob_id) LIMIT 1'
+                           ).fetchone() is None, 'orphaned content identity')
+        rows = db.execute('SELECT digest,bytes,revision FROM blob_identities '
+                          'JOIN blob_publications USING(blob_id) ORDER BY digest')
+        require(len(inv['objects']) == inv['object_revision'], 'wrong object count')
+        for item in inv['objects']:
+            stored = rows.fetchone()
+            require(stored and stored[:2] == (bytes.fromhex(item['hash']), item['bytes'])
+                    and 1 <= stored[2] <= inv['object_revision'], 'object inventory mismatch')
+        require(rows.fetchone() is None, 'extra object publication')
 
         objects_dir = root / 'objects'
         if objects_dir.exists() or objects_dir.is_symlink():
             require(objects_dir.is_dir() and not objects_dir.is_symlink(),
                     'unexpected objects directory')
-        for item in expected:
+        for item in inv['objects']:
             digest = item['hash']
             shard = objects_dir / digest[:2]
             require(shard.is_dir() and not shard.is_symlink(), 'unexpected object shard')
             verify(shard / digest, item)
 
-        present = {item['hash'] for item in expected}
-        declared = set()
+        resources = ResourceCheck(db, {item['hash']: item['bytes'] for item in inv['objects']})
         latest_coverage = 0
         for seq, uid, producer, generation, stream, record, version, observed, raw in db.execute(
             'SELECT seq, uid, producer, generation, stream, record, version, observed, raw '
@@ -218,13 +326,9 @@ def verify_bundle(root, require_complete=False):
                     'source binding mismatch')
             if stream == 'coverage':
                 latest_coverage = seq
-            if stream in ('attachment', 'statement'):
-                h = row['payload'].get('hash')
-                if isinstance(h, str):
-                    declared.add(h)
-
+            resources.observe(seq, row)
         require(latest_coverage == inv['coverage_revision'], 'coverage fact mismatch')
-        require(sorted(declared - present) == inv['missing'], 'missing inventory mismatch')
+        resources.check(inv)
     finally:
         db.close()
 
@@ -245,7 +349,7 @@ def export(root, require_complete=False):
         if not manifest['complete']:
             print(
                 f"Warning: incomplete snapshot (not a complete backup cut): "
-                f"{len(inv['missing'])} declared object(s) missing at cut {inv['cut']}",
+                f"{len(inv['missing'])} missing object(s), {len(inv['resource_gaps'])} other resource gap(s) at cut {inv['cut']}",
                 file=sys.stderr,
             )
     finally:
