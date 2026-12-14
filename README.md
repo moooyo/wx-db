@@ -1,15 +1,15 @@
 # wx-db
 
-A personal lifetime encrypted WeChat archive, financial reconciliation ledger, multimodal hybrid search engine, and Agent-native local data service for macOS, informed by [`pandorafuture/wx-cli`](https://github.com/pandorafuture/wx-cli).
+A performance-first personal lifetime WeChat archive, financial reconciliation ledger, Tantivy + HNSW multimodal hybrid search engine, and Agent-native data service for macOS (standalone) or Mac-collector → Linux-server (two-stage) deployments, referencing [`pandorafuture/wx-cli`](https://github.com/pandorafuture/wx-cli) for WeChat 4.x read-only decryption.
 
 ## Overview
 
-`wx-db` runs as a single Rust core binary (paired with a thin macOS Menu Bar shell) that reads live macOS WeChat databases via lock-free APFS `clonefile` snapshots and maintains an isolated, SQLCipher-encrypted archive (`archive.db`) per account:
+`wx-db` runs as a single Rust binary (`standalone`, `collector`, or `server`) that reads live macOS WeChat `4.2.1` databases via lock-free APFS `clonefile` snapshots (using a user-configured WeChat SQLCipher key) and organizes each account into a clean 3+1 storage architecture:
 
-- **Three-layer immutable archive**: Preserves raw XML/CSV evidence, recalled message originals, identity alias history, and tiered SHA-256 content-addressed encrypted media archival — decoupled from WeChat's local storage lifecycle.
-- **Reconciled financial ledger**: Separates versioned raw observations (WeChat Pay notifications, P2P transfers, red envelopes, and mobile-exported official CSVs) from authoritative double-entry transactions, with a Dead-Letter Queue (DLQ) for unknown XML templates and native Beancount / CSV / Parquet exports.
-- **Multimodal hybrid search**: External-content CJK Bigram FTS5 with inverted-index metadata pushdown, offline Apple Silicon Vision OCR & local Whisper voice transcription, and conversation-chunk semantic retrieval (RRF).
-- **Hardened local & Agent-native interfaces**: Unix Domain Socket + Host-validated authenticated HTTP/SSE with coalesced resumable sync, an embedded Web UI, and a scoped, redaction-protected native MCP Server.
+- **3+1 physical separation**: Append-only Zstd-compressed `evidence.db` (single source of truth), compact native SQLite + `mmap` `core.db` (sessions, slim messages, rich cards, recursive forwarded records, multi-variant media metadata, and reconciled ledger), disposable `search/` (Tantivy + `usearch` HNSW), and native SHA-256 deduplicated `media/` CAS files.
+- **Two-stage zero-loss sync**: Optional Mac lightweight collector (~10 MB steady-state disk) with a bounded persistent offline spool (`collector_spool.db`), media-before-message SHA-256 handshake deduplication, and strict per-talker ACK watermarks pushing to a Linux host or NAS over Tailscale/HTTPS.
+- **Sub-10ms CJK search & exact context**: Zero-dictionary deterministic Bigram/Unigram `WxCjkTokenizer`, `FastField` full-dataset faceting, XSS-safe `aho-corasick` original-text highlighting, `usearch` int8 HNSW semantic RRF fusion, and 2–5 ms ±25 context positioning across text, Vision OCR, Whisper transcripts, and nested forwarded items.
+- **Reconciled ledger & open ecosystem**: Versioned payment XML parsers with a Dead-Letter Queue (DLQ), official CSV multi-source reconciliation, native Beancount / CSV / Parquet exports, scoped & redacted MCP Server, and encrypted off-machine backups (`age` / `restic`).
 
 ## Documentation
 
