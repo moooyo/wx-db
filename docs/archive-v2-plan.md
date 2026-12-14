@@ -1,6 +1,6 @@
 # wx-db V2 — Implementation and release plan
 
-**Status:** Implementation in progress · 2026-12-14. No release gate has been signed off. See [long-running work packages](#7-long-running-work-packages) and the [evidence report](v2-progress.md).
+**Status:** Implementation in progress · 2026-12-15. No release gate has been signed off. Start with [integrated delivery order](#9-integrated-delivery-order), [publication delivery](#10-publication-delivery) and the [evidence report](v2-progress.md).
 
 **Scope:** Greenfield implementation. `ae167d4` is historical context for the counterexamples only.
 
@@ -8,13 +8,14 @@
 
 ## Start here
 
-Use **M0–M8** as the only milestone IDs. They describe deliverables, not nine sequential sprints. The first runnable product is a searchable, independently restorable text archive, not a framework with empty adapters. The first operational release adds continuous capture, names, original media, coverage, Web and CLI. Accounting and intelligent retrieval are separately qualified capabilities.
+Use **M0–M8** as the only milestone IDs. They describe deliverables, not nine sequential sprints. The first runnable product is a searchable, independently restorable text archive, not a framework with empty adapters. The first operational release adds continuous capture, names, original media, coverage, Web and CLI. Accounting, received publications and intelligent retrieval are separately qualified capabilities.
 
 | Release decision | Required evidence | No-go examples |
 |---|---|---|
 | A · Text archive (M0–M2) | From synthetic input to a CLI hit and exact context, then rebuild from a text-only backup in an empty root. Permutations and retries preserve identities, claims and decisions. | Silent overwrite, unresolved action discarded, incorrect count, unstable anchor. |
 | B · Independent archive (A + M3–M4) | Standalone and collector/server converge. Independent restore reproduces retained objects, placements and declared gaps without the source. | Missing acknowledged item, false receipt, unexplained object or coverage gap. |
 | C · Base release (B + core M6 + M7) | Exact Web/CLI reads, independent export, operational checks, two-platform qualification, soak and recovery report. | Stale permissions, incomplete results labeled complete, unverified restore or a failed required gate. |
+| Received publications (M2–M7) | Gate B plus [PA delivery and acceptance](#10-publication-delivery), applicable shared retrieval, policy and operational tests. | Lost head article, preview promoted to full text, stale image evidence, mixed revisions, unexpected reader network access or unreported gaps. |
 | Ledger add-on (M5) | R15–R18 plus R20 extended to finance; client, export and restore checks for the enabled surface. | Unexplained amount, currency mix, lost override or unbalanced posting. |
 | Optional features | Explicitly qualify automated suggestions, MCP, OCR/ASR execution, related discussions or native UI before enabling each. Rerun applicable recovery, scope and client gates. | Any change to exact membership, unapproved scope expansion or a dependency on models for primary archive reads. |
 
@@ -108,7 +109,7 @@ Start 0B–0D in parallel after 0A. In M1, implement the append/retry transactio
 ### M3 — Unify capture and acknowledgments
 
 - Implement a single supported input pipeline. Persist accepted observations, extraction cursor, last observed state, obligations and coverage in one transaction: directly in Archive for standalone, in the producer journal for remote delivery. Retain source heads after queue compaction. Detect continuity changes and reconcile old ranges even when counts match.
-- Add bounded batch leases, destination-bound durable receipts, idempotent retry, capacity reserves, stalled-delivery diagnostics and explicit coverage gaps. Release database ownership before I/O. Separate metadata and object acknowledgments and give independent records fair progress.
+- Add bounded batch leases, destination-bound durable receipts, idempotent retry, capacity reserves, stalled-delivery diagnostics and explicit coverage gaps. Release write transactions before external I/O; keep the single-writer ownership fence. Separate fact, byte and binding acknowledgments and give independent records fair progress.
 - Resume the Catalog builder and independent indexes on startup, periodically, and on notification. Inject failure at journal commit, archive commit, lost response, consumer commit, worker restart and destination replacement. Exercise an offline collector against the identical synthetic source used in local mode.
 
 **Gate:** R08–R11 and R19 pass. A long network stall does not prevent a capture transaction. No additional source change is needed to repair lag. Compare local and two-stage business results, not their archive ingestion sequences.
@@ -119,7 +120,7 @@ Start 0B–0D in parallel after 0A. In M1, implement the append/retry transactio
 - Implement owner-coordinated snapshot, manifest, encrypted independent backup and empty-directory restore. Pin a consistent evidence cut and object closure. A partial manifest must never be promoted as complete. Distinguish verified originals from previews.
 - Provide proposed maintenance operations `audit`, `rebuild`, `backup`, `restore --into <empty-root>`, `verify-restore` and `export-archive`. These names describe the target interface, not commands available on the baseline. Define versioned machine-readable results and actionable nonzero exits.
 
-**Gate:** R12–R14 and the base archive scope of R20 pass. Use a supplied transcript fixture here; invoking a live model is not a prerequisite. With no source, cached projections, indexes or network, restore the fixture and verify object reads, message placement, selected transcript, decisions and documented gaps. A missing required object or incompatible format yields a precise non-success result.
+**Gate:** R12–R14, the base archive scope of R20 and the applicable [object invariants](object-vault-architecture.md#6-object-invariants) pass. Use a supplied transcript fixture here; invoking a live model is not a prerequisite. With no source, cached projections, indexes or network, restore the fixture and verify object reads, message placement, selected transcript, decisions and documented gaps. A missing required object or incompatible format yields a precise non-success result.
 
 ### M5 — Qualify the ledger independently
 
@@ -139,7 +140,7 @@ Start 0B–0D in parallel after 0A. In M1, implement the append/retry transactio
 
 ### M7 — First-install and recovery qualification
 
-- Run full and incremental workloads, mixed read/write tests, a minimum 72-hour synthetic soak and repeated restore drills on supported systems. Record exact versions, environment, latency distribution, memory, disk usage, backlog recovery and outliers. Qualify actual source formats separately with owner-approved data; record unsupported scopes.
+- Run full and incremental workloads, mixed read/write tests, the [continuous-owner and mixed-workload scenarios](#8-operational-acceptance) and separate repeated restore drills on supported systems. Record exact versions, environment, latency distribution, memory, disk usage, backlog recovery and outliers. Qualify actual source formats separately with owner-approved data; record unsupported scopes.
 - Rehearse first installation in an empty root. Compare the resulting archive with an independent restore of the same cut, including unresolved items, named identities, attachment roles, object availability, currency totals and manual actions. Require a disposition for every discrepancy.
 - Refresh the operational runbook, deploy templates, backup schedule, stale-coverage alerts, restore report and release capability matrix. A release must not depend on experimental semantic features.
 
@@ -159,6 +160,8 @@ Each gate belongs to one specification. These ranges assign work, not completed 
 
 | Register | Fixture / specification | First required | Completion |
 |---|---|---|---|
+| OV01–OV22 / OI01–OI20 | [Shared vault](object-vault-architecture.md#6-object-invariants) · [work and dependencies](#9-integrated-delivery-order) | M0 fault cases, M3 delivery, M4 recovery | Gate B for custody and recovery; Gate C for operational safety and lifecycle |
+| PA01–PA22 / AF01–AF20 | [Received publications](publication-archive.md#6-article-acceptance) · [release conditions](#10-publication-delivery) | M2 identity, M3 push fixtures | Separate publication gate; shared invariants remain mandatory without articles |
 | LR01–LR20 / L01–L10 | [Long-running operation](long-running-architecture.md) · [qualification scenarios](#8-operational-acceptance) | M0 fault harness; implement by owning milestone | Gate B for applicable integrity invariants; Gate C for all applicable operations |
 | R01–R24 | [System regressions](#4-regression-register) | M0 oracle; M1 executable checks | Gate C for the base subset, M5 for finance, repeat for enabled extensions |
 | T01–T06 | [Tantivy](tantivy-index-design.md) · [mixed clauses](tantivy-mixed-fixtures.json) | T01–T02 M0, T03 M1 | T04 by M3, T05 by M6, T06 by M7 |
@@ -185,7 +188,7 @@ The earlier experiments were disposable, not committed tests. “Observed” mea
 | R09 | Drain then scan unchanged source twice (observed: 200 rows requeued per scan) | No repeated uploads or false mutation counts |
 | R10 | Stop after evidence commit, before projection (observed); restart with duplicate retry | Catch up without new input; no double application |
 | R11 | Lost ACK, disk full, invalid batch item, long disconnect, slow media | Exact accepted IDs only; pending facts retained; bounded work, surfaced gaps, independent progress |
-| R12 | Same-type originals in two slots (observed); same file in 100 messages | Independent placements; one physical object per byte identity per vault |
+| R12 | Same-type originals in two slots (observed); same file in 100 messages | Independent placements; one account-local logical key per byte identity, shared transfer and intentional replica/encoding generations only |
 | R13 | Message, binding, object and transcript in varied order; fresh rebuild (observed lost link) | Same placement, version, timed text and original object availability |
 | R14 | Interrupted object publish, backup during ingest, missing replica, corrupt required object | No false verified status; prior backup remains valid; explicit recovery failure where applicable |
 | R15 | Different merchants and payment IDs, same merchant order, CNY 33 and 67 (observed) | Two settlements, CNY 100; no fuzzy merge |
@@ -268,3 +271,74 @@ The unit of qualification is a build, host, filesystem, policy and enabled workl
 | L10 | Empty replacement machine, no source, old projections or original host | Verify bytes, business equivalence, policies and named capabilities; reconcile the new incarnation and measure actual recovery loss and time. |
 
 Existing restart-and-restore loops contribute to L03, not L01. Isolated view probes are not L02 or L08. A manifest written beside the archive is not independent-copy evidence. See the [recovery objectives](long-running-architecture.md#5-online-backup-repair-and-upgrades) before first activation.
+
+## 9. Integrated delivery order
+
+One backlog, not three products. M0–M8 remain the only milestones. LR packages specify operating outcomes, OV packages implement the shared vault, and PA packages consume it. Where LR and OV overlap, ship **one** implementation and cite the same evidence against both obligations. The earlier article storage proposals are absorbed here, not a second storage track. OI, AF and L are test registers, not estimates of completion. [Current evidence and open defects](v2-progress.md#design-review-and-open-defects) take precedence over plans when describing availability.
+
+| Sequence | Required work | Parallel work and stop condition |
+|---|---|---|
+| 1. Shared identity and proof | OV01–OV02 and OV11. Freeze portable envelope, typed receipts, the binding oracle and independent reader together. | PA01–PA07 on synthetic pushes; prepare failure fixtures for LR13 and LR16. Do not enable article capture against a backup reader that cannot enumerate its references. |
+| 2. Safe publication and delivery | OV03–OV07, OV12–OV13. Separate logical content, local custody and repair work. | Test PA08–PA10 offline. Bring forward owner, pin and monitoring primitives from LR14–LR18 as needed. No new bulk writer until restart, quarantine and fair-progress cases pass. |
+| 3. Layout and recovery | OV08–OV10, OV14–OV17 with LR07–LR09. Qualify raw and compressed round trips, online pins, streaming inventory and exact independent copies. | PA11–PA18 may use isolated fixtures after their dependencies. No live acquisition or new encoding in a relied-on archive before its recovery path passes. |
+| 4. Operate and qualify | OV18–OV22 and LR10–LR20. Verify independent repair, pressure handling, lifecycle fencing, owner isolation and candidate operation. | PA19–PA22 qualify the enabled article profile. No automatic reclamation without LR09–LR12, L09 and explicit policy approval. No deployment implied. |
+
+Sequence is a dependency order for sign-off, not a requirement to block independent development. At each step repeat affected R/T/P/F/S checks. Gate B needs the implemented custody path, including all applicable OI cases for storage, presentation, restore and concurrent ownership. Gate C additionally needs all OI01–OI20, applicable LR outcomes and L01–L10. A disabled optional feature never exempts its shared storage path. Record exceptions, not a blanket pass for an entire range.
+
+### Shared vault packages
+
+| ID | Owner | Deliverable and exit evidence |
+|---|---|---|
+| OV01 | M4 | Separate binary key dictionary, first publication, encoding, store and replica identity. Unknown size differs from zero. OI01–OI04, OI13. |
+| OV02 | M2–M4 | Common envelope, per-position declaration, candidate and decision constraints, typed proofs and idempotent gap closure. OI05–OI12. |
+| OV03 | M3–M4 | Intent-driven staging and publication. Fail at each file/metadata boundary; replay exactly once and never acknowledge early. |
+| OV04 | M3–M4 | Bidirectional reconciliation including orphan files, unregistered bytes, partials and standalone imports. Demonstrate restart without guessing a binding. |
+| OV05 | M4, M6 | Persist health and fence old checks. Withhold known damage in every reader, including after restart. OI14–OI17, LR13. |
+| OV06 | M3–M4 | Repair a lost confirmed copy on the same instance without deleting receipts or claiming another slot. L07. |
+| OV07 | M3–M4 | Isolate a broken or oversized partial without stopping an unrelated healthy transfer. Distinguish transient I/O. LR04, L05. |
+| OV08 | M4 | Centralized two-level layout and generation locators; bounded enumeration, no direct business paths. |
+| OV09 | M4, M6 | Encoding-independent logical and verified reads. Correct media ranges and explicit unsupported operations. |
+| OV10 | M4 | Lossless standalone Zstd for suitable documents, raw media, declared independent decoder and portable export. OI02. |
+| OV11 | M1–M4 | Indexed compact local keys, reverse bindings and stable exported identities. Measure full dictionary and relationship cost under sharing. |
+| OV12 | M3 | Indexed active byte work with separate waiting, deferred, leased and repair work. Measure idle and one-ready cost against growing retained history. |
+| OV13 | M3 | Coalesce bytes per target, confirm each position, rotate large objects and reserve service for maintenance. LR16, OI10. |
+| OV14 | M4 | Stream checked membership segments, revision continuity and differences. Bound memory in the writer, independent reader and encrypted wrapper. |
+| OV15 | M4, M7 | LR07: freeze snapshot and pin replicas and decoder dependencies; race with switch, interrupted copy and cleanup. OI18, L08. |
+| OV16 | M4 | LR08: encrypted incremental repository, immutable full roots and salvage exceptions. Prove cache-free recovery and no redundant transfer. OI20. |
+| OV17 | M4, M7 | LR09: exact independent membership, expiry and tested capabilities. Revoke protection eligibility when a trusted copy is lost. |
+| OV18 | M4, M7 | LR13: schedule bounded scrubs and verified replacement; test simultaneous damage, stale success and healthy alternatives. L07. |
+| OV19 | M4, M7 | Verify volume identity, offline aggregation and copy-before-switch migration. Preserve rollback, no writes to an absent mount. OI17–OI18. |
+| OV20 | M3, M7 | LR17–LR18: report logical, allocated, temporary, orphan and reserved bytes; stop unsafe admission and resume. L06. |
+| OV21 | M3–M4, M7 | LR10–LR12: fence staged and temporary reclamation against current, historical and pinned use. Rehearse without deleting authority. OI18–OI19, L09. |
+| OV22 | M4, M7 | Independent portable reader, replacement-host restore, new instance reconciliation and exact recovery differences. OI20, L10. |
+
+## 10. Publication delivery
+
+Only pushes actually observed for the owner are the automatic discovery source. No subscription manager, polling publishers, enumeration of unobserved history or client-version workaround. A client supplying full push URLs is a design assumption, not a gate pass. Start with synthetic input, not a live account. [Article acceptance](publication-archive.md#6-article-acceptance) is independent of the base release.
+
+| ID | Owner | Deliverable and exit evidence |
+|---|---|---|
+| PA01 | M2 | Publisher aliases, optional work links, article, push, item and share identities; reversible merge and split. |
+| PA02 | M2 | Separate capture, editorial state, representation and owner decision. Preserve A → B → A and uncertainty. AF13–AF16. |
+| PA03 | M3–M4 | Use OV02 declarations for raw input and every item, including unknown keys and repeated positions. No article-only manifest. |
+| PA04 | M4 | Exercise shared publication, delivery, audit and independent reader with typed article references. AF19. |
+| PA05 | M2–M4 | Reorder, duplicate, conflict and rebuild the same evidence; compare identities, positions, revisions and outstanding work. |
+| PA06 | M3 | Parse single and multi-item pushes, preserving non-article notices and separate chat references. AF15. |
+| PA07 | M2–M3 | Reconcile head, nested articles, wrapper and URL aliases. Preserve distinct items, declared counts and missing links. |
+| PA08 | M3–M4 | Import supported owner-saved HTML, packaged pages and structured inputs with provenance. State the supported formats. |
+| PA09 | M4 | Versioned static extraction and honest completeness for rich text, short posts, galleries and notices. AF01–AF08, AF18. |
+| PA10 | M4 | Bind and repair required illustrations by exact capture; label unsupported, excluded and late candidates. AF04, AF09–AF12. |
+| PA11 | M3–M4 | Policy-limited host acquisition from observed eligible links. Validate identity and stop on access conditions. No session dependency. |
+| PA12 | M3, M7 | Reconcile discovery and bounded retries for known gaps, not historical publisher crawling. Resume without new pushes. AF17, LR16. |
+| PA13 | M2, M6 | Ordered nodes, stable locators, content comparison and version-aware rendering. AF05, AF12–AF14. |
+| PA14 | M6 | Separate Tantivy article documents, scoped publisher resolution, coverage and cut-bound navigation. No drift in message counts. |
+| PA15 | M6 | Correlated and historical filters verified before aggregation and pagination, or rejected explicitly. No cross-version hits. |
+| PA16 | M2, M6 | Navigate authorized message references in both directions; shares do not create duplicate publications or grant wider access. |
+| PA17 | M6 | Offline reader, reading progress, bookmarks and anchored annotations; ambiguous relocation never moves the original. AF05, AF16. |
+| PA18 | M4, M6 | Portable export with local resources, provenance, omissions and supported independent reading paths. |
+| PA19 | M3, M7 | Report scope from observed positions through protected revisions. Verify live assumptions separately on approved data. |
+| PA20 | M6–M7 | Measure skew, long documents, high sharing, media pressure and latency while chat, backups and search progress. L02, L04. |
+| PA21 | M4, M7 | Rehearse unavailable source, deletion, edits, reprints, registration failure, delayed resources and restart. AF12–AF19. |
+| PA22 | M4, M7 | Empty-host offline drill without client or old projections. AF20 and publication scope of L10. |
+
+**Release rule.** Report AF01–AF20 for the declared profile, applicable R12–R14/R20–R24, S01–S05 and L scenarios. Verify zero external requests during offline read and restore. Separate offline import, received-push capture and automatic page acquisition in the capability report. No claim of live capture without approved source comparisons; no automatic fetch without explicit source policy and recovery qualification. A disabled path must be unavailable, not a silent partial success.

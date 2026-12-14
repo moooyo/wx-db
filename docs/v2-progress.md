@@ -1,8 +1,26 @@
-# V2 development checkpoint — 2026-12-14
+# V2 development checkpoint — 2026-12-15
 
 **Decision: usable for isolated trials with owner-supplied inputs; not qualified as a sole archive or production service.** The [architecture](archive-v2-architecture.md) and [plan](archive-v2-plan.md) describe the target. The `ae167d4` prototype is not part of this workspace. There is no migration or compatibility path. See the [implemented format](current-format.md) and [quick start](../README.md).
 
-## Long-running safety checkpoint (LR01–LR06)
+## Design review and open defects
+
+**Design only; runtime baseline `9939fab`.** [Vault](object-vault-architecture.md), [received publications](publication-archive.md) and [long-running operation](long-running-architecture.md) share [one delivery order](archive-v2-plan.md#9-integrated-delivery-order). There is no live push adapter, article fetcher, article reader or article index in this build. Assume URLs for design; actual unread delivery and historical reach remain unverified. Public XML fixtures demonstrate possible shapes, not local account coverage. Static HTML inspection is not a live acquisition success rate.
+
+These are regression inputs for the next implementation, not new passing release gates. Faults below were observed with temporary synthetic data on macOS unless marked otherwise. Do not use private archives to reproduce them.
+
+| Area | Observed boundary | Required follow-up |
+|---|---|---|
+| Declarations | At the Rust library boundary two identical missing declarations produced two gaps; subsequent staging and acknowledgment of the same slot left both. | OV02: one requirement per scoped slot, history separate from outstanding gaps. |
+| Proof types | Low-level calls accepted object verification against a missing-only obligation and against a fact. The latter removed pending fact work. Normal transfer has additional correlation checks. | OI11: enforce subjects at API and storage boundaries and audit invalid evidence. |
+| Custody | Injected registration failure left an installed, uncounted file in both staging and vault experiments. A retry with the original bytes worked. There was no false success receipt. | OV03–OV04: recover intents and reconcile both directions. |
+| Damage and loss | Audit detected equal-length corruption but ordinary reads still returned the bytes. After loss of a confirmed object, reconnecting or reoffering to the same instance did not restore it. | OV05–OV06: persistent quarantine across readers and explicit repair requests. |
+| Scheduling | An oversized partial blocked an unrelated upload on two successive drains. A 20-byte file waited behind a 16 MiB + 1 byte upload. Selection with 100,000 retained obligations took about 55 ms even when drained in a local SQLite probe. | OV07, OV12–OV13: isolate partials, index active work and rotate byte budgets. |
+| Closure | Unknown article declarations survived in raw facts but did not contribute to format 3 missing-object checks. A historical missing attachment remained visible in backup despite healthy current placements. | OV02, OV14–OV16: typed resources, historical and current coverage, bounded manifests. |
+| Cleanup | Code review found a window between committing a staged reference scan and unlinking files. No concurrent deletion trial or automatic cleanup was enabled. | OV21: keep disabled pending ownership, pin, proof, grace and crash tests. |
+
+**Design probes, not production benchmarks.** A temporary SQLite 3.54.0 model with 100,000 synthetic objects, 800,000 references and reverse indexes used 154.98 MB with repeated hexadecimal keys versus 34.18 MB with binary digests and independent integer IDs. A separate 250,000-entry Python inventory experiment reduced peak RSS from 265 to 22.4 MiB by streaming. Five public HTML fixtures totaled 4,116,001 bytes; independent Zstd level 6 frames totaled 514,617 bytes with byte-exact round trips. This does not predict media deduplication or qualify a new storage format. Reproduce on both platforms with representative inputs before choosing thresholds.
+
+## Long-running safety checkpoint (LR01–LR06, `9939fab`)
 
 The [long-running contract](long-running-architecture.md) and [work packages](archive-v2-plan.md#7-long-running-work-packages) are normative. This checkpoint implements the first safety wave, not the whole contract. Archive, journal and bundle are format 3; streaming delivery is `wx-delivery-2`. Earlier test builds and their data are not compatible. Do not overwrite prior queues, archives or backups.
 
@@ -100,4 +118,4 @@ An intermediate 100k run still measured 13.04 ms P95 because SQLite chose a room
 | M7 | Local and Linux smoke tests, synthetic transfer, repeated restore harness | 72-hour result pending, mixed-load qualification, clean-install operations and documented deployment approval |
 | M8 | Imported OCR and transcript passages are searchable without a model | Live OCR/ASR, optional MCP, semantic discussion retrieval, quality evaluation and native UX are not enabled |
 
-Next: LR07 owner-coordinated online snapshots, LR08 incremental independent object copies and LR09 protection evidence before LR10–LR12 reclamation. LR13–LR20 remain open, including scheduled integrity checks, owner isolation, storage pressure, supervision and candidate qualification. Continue tracking the older jobs separately. Coverage opens each referenced object on demand, and regular browser reads and inbox refreshes still share a lock. Measure mixed workloads before expanding readership. Keep unsupported product surfaces disabled; this checkpoint does not claim Gate C.
+Next: freeze shared identities and typed proof constraints, fix publication and repair gaps, then complete LR07–LR09 before LR10–LR12 reclamation. Article fixtures can proceed in parallel; see the [integrated sequence](archive-v2-plan.md#9-integrated-delivery-order). LR13–LR20 remain open, including scheduled integrity checks, owner isolation, storage pressure, supervision and candidate qualification. Continue tracking the older jobs separately. Coverage opens each referenced object on demand, and regular browser reads and inbox refreshes still share a lock. Measure mixed workloads before expanding readership. Keep unsupported product surfaces disabled; this checkpoint does not claim Gate C.

@@ -50,4 +50,8 @@ cargo run --release --locked --example archive_bench -- 100000
 cargo run --release --locked --example lexical_bench -- --docs 100000
 ```
 
-The [delivery report](docs/v2-progress.md) lists tested capabilities, limits, remaining work and the distinction between smoke tests and release qualification. The [architecture](docs/archive-v2-architecture.md), [long-running contract](docs/long-running-architecture.md), [plan](docs/archive-v2-plan.md) and [search contract](docs/search-architecture.md) describe the target, not a checklist of shipped features. The earlier prototype research, handoff and deployment guide are historical only.
+## Architecture and delivery
+
+Start with the [shared architecture and push example](docs/archive-v2-architecture.md#one-archive-three-responsibilities). The [object vault](docs/object-vault-architecture.md) defines what is preserved, the [received-publication contract](docs/publication-archive.md) describes WeChat pushes and offline articles, and the [long-running contract](docs/long-running-architecture.md) covers supervision, repair and protection. The [search contract](docs/search-architecture.md) keeps result sets independent.
+
+These are targets. The current binary does not collect live pushes or fetch articles. See the [integrated delivery order](docs/archive-v2-plan.md#9-integrated-delivery-order), [implemented format](docs/current-format.md) and [verification report](docs/v2-progress.md) before relying on any capability. The earlier prototype research, handoff and deployment guide are historical only.

@@ -1,12 +1,24 @@
 # wx-db V2 — Archive architecture
 
-**Status:** Normative design baseline · 2026-12-14 · implementation in progress, release qualification pending.
+**Status:** Normative design baseline · 2026-12-15 · implementation in progress, release qualification pending.
 
 **Long-running operation:** The [long-running archive contract](long-running-architecture.md) is part of this design. It governs readiness, workload isolation, multi-dimensional recovery points, protection evidence, storage pressure, safe reclamation and upgrades. It takes precedence over any interpretation of a receipt rank or single high-water mark as permission to delete data.
 
 **Scope:** Greenfield implementation, fresh archives only.
 
-**Next:** [Implementation order, test register and release gates](archive-v2-plan.md).
+**Next:** [Integrated delivery order and release gates](archive-v2-plan.md#9-integrated-delivery-order). For what runs today use the [format guide](current-format.md) and [evidence report](v2-progress.md), not the target contracts below.
+
+## One archive, three responsibilities
+
+WeChat manages subscriptions. Capture preserves pushes actually observed. The vault preserves content independently of every feature that references it. The archive owner keeps intake, queries, repair and protection progressing independently. None requires a second article database or a new network service.
+
+| Contract | Owns | Does not decide |
+|---|---|---|
+| [Object vault](object-vault-architecture.md) | Resource declarations, content identity, physical custody, typed proofs, repair and snapshot membership | Which editorial version a reader should see |
+| [Received publications](publication-archive.md) | Push occurrences, article identity, permitted capture, version selection, offline reading and annotations | Whether a file receipt permits cleanup or a publisher's history is complete |
+| [Long-running operation](long-running-architecture.md) | Owner readiness, bounded work, pressure, recovery objectives, supervision and reclamation | Article interpretation or the byte identity of an object |
+
+**Trace one push.** A Mac records a head article and two further items. Linux commits the push and confirms only that observation. One article is a preview, another has an illustration already known from chat, and the third has an unresolved image URL. The owner records the preview without replacing a good body, confirms the shared illustration's new binding without duplicating bytes, and keeps the unknown image as an outstanding requirement. Article text can be searchable while the illustrated profile is incomplete. A backup made now retains those gaps. A later successful acquisition cannot retroactively change the earlier manifest. An empty restore must reproduce the same three positions, decisions and gaps, without contacting WeChat.
 
 ## Decision summary
 
@@ -16,8 +28,8 @@ Build a local-first personal archive that remains intelligible without the origi
 |---|---|---|
 | Authority | Archive SQLite stores observations, owner decisions and retained outcomes; the object vault holds referenced bytes. | Recording every internal operation as an eternal event; a custom database format. |
 | Interpretation | One coordinated Catalog builder maintains replaceable SQLite views. Full replay defines correctness; incremental updates optimize it. | A database or independently scheduled consumer for every domain. |
-| Search | Tantivy is the only full-text engine, benchmarked in M0 and searchable in M1. Separate message and scoped name indexes; SQLite for typed navigation. | FTS5 fallback, search in the receipt path, automatic identity selection, required vector services. |
-| Applications | Web and CLI use one query service. Ledger, optional read-only MCP, model workers and related discussions have separate eligibility gates. | A dependency from Archive to any client, model, accounting rule or ranking engine. |
+| Search | Tantivy is the only full-text engine, benchmarked in M0 and searchable in M1. Separate message, scoped name and enabled article indexes; SQLite for typed navigation. | FTS5 fallback, search in the receipt path, automatic identity selection, required vector services. |
+| Applications | Web and CLI use one query service. Received publications, ledger, optional read-only MCP, model workers and related discussions have separate eligibility gates. | A dependency from Archive to any client, model, accounting rule or ranking engine. |
 | Operation | The base release requires proven capture, replay, exact reads, original media, coverage reporting, portable export and an independent restore drill. | Promoting a benchmark, prototype test or feature checklist into a durability guarantee. |
 
 **End-to-end example:** Capture observes a message referencing a voice recording. Archive commits the observation and attachment declaration, then issues a fact receipt. Catalog can display the message as missing its recording. After the vault publishes verified bytes and Archive records the binding, the object can receive a distinct receipt. A later transcript is linked by its input object and selected version; Catalog invalidates every affected message. Tantivy replaces each root and publishes the new visible cut. Without a model the original remains readable; without a search reader the timeline still works. A restore must reproduce the placements, retained transcript and any outstanding obligations, not just the total message count.
@@ -43,7 +55,7 @@ A personal archive should outlive its source applications, machines, parsers, mo
 | Honest coverage | Coverage is scoped to a supported source, generation, interval, content class and policy. Partial input, unreadable ranges and missing objects are visible. Never equate a caught-up cursor with completeness. |
 | Portability | A documented export can be read without running wx-db. The disaster recovery bundle additionally preserves all inputs needed to rebuild. |
 
-No absolute guarantee is possible for unobserved content, unbounded offline time on bounded storage, unverified independent replicas, or changes occurring entirely between observations. A source disappearing is not an owner instruction to erase archived data. V2 does not add source access methods, a distributed database, multi-writer ledger editing, a graph server, or a mandatory model service.
+No absolute guarantee is possible for unobserved content, unbounded offline time on bounded storage, unverified independent replicas, or changes occurring entirely between observations. A source disappearing is not an owner instruction to erase archived data. This design does not authorize live account access, a distributed database, multi-writer ledger editing, a graph server, or a mandatory model service.
 
 ## 2. Deployment and ownership
 
@@ -54,6 +66,7 @@ Keep a modular Rust monolith, one binary and one authoritative archive writer pe
 | Source adapter | Supported, owner-authorized read-only inputs, source inventory, coverage declarations | Projection IDs, search, network availability |
 | Capture | Durable observation identities, last observed state, extraction cursors, pending deliveries and local object staging | Remote projections or model availability |
 | Archive writer | Validated immutable facts, object manifests, decision log, durable receipts | Catalog, search, OCR, ASR or Web availability |
+| Acquisition worker | Permitted article fetch or owner-supplied input, bounded temporary output, versioned extraction | Direct writes to Archive, Catalog or the final vault namespace |
 | Catalog builder | Typed interpretations, identity and relation resolution, current views and change feed | Live sources, network calls or unrecorded wall-clock choices |
 | Workers | Reconstructible jobs, object verification, derived artifacts and retries | Keeping a database transaction open during external work |
 | Query service | Consistent account-scoped reads, explainability, exact search and optional ranking | Direct modification of projections by clients |
@@ -75,9 +88,9 @@ Use one local writer owner for each store, short write transactions, bounded com
 | Archive SQLite and referenced immutable payloads | Authoritative | Verified backup only |
 | Object vault (content-addressed bytes) | Authoritative originals and retained artifacts | Verified replicas only; some derivatives can be regenerated |
 | Catalog SQLite, including ledger and resolution state | Replaceable **after** replay and restore acceptance | Archive, decisions, retained artifacts and pinned rules |
-| Scheduling state in Catalog or memory | Disposable, never the sole record of outstanding obligations | Reconcile desired work against Archive facts and durable outcomes |
-| Message, name and optional semantic index generations | Independently replaceable | Compatible Catalog generation and versioned build inputs |
-| Backup bundles and manifests | Independent recovery copies | Restore drills, not a live query path |
+| Derived scheduling hints in Catalog or memory | Disposable; custody intents, pins, obligations and active leases stay with their owner | Reconcile against durable state in Archive or Journal |
+| Message, name, article and optional semantic index generations | Independently replaceable | Compatible Catalog generation and versioned build inputs |
+| Backup bundles and manifests | Recovery points; independent only with verified separate custody | Restore drills, not a live query path |
 
 Default to **two SQLite stores per archive host**, `archive.db` and `catalog.db`, plus the immutable object vault. Keep row payloads in SQLite initially; use standard, documented encodings and optional Zstd compression. Use SHA-256 content addresses for objects. External cold segments and a dedicated runtime database require evidence of a size or contention problem. Ledger is an independent application projection with its own table group in Catalog; disabling it must not stop capture or ordinary reads.
 
@@ -89,6 +102,7 @@ objects/sha256/                    immutable originals and retained artifacts
 catalog/<epoch>/catalog.db         rebuildable published views
 indexes/messages/<generation>/     exact text
 indexes/names/<generation>/        scoped aliases
+indexes/articles/<generation>/     selected article revisions when enabled
 indexes/discussions/<generation>/  optional related discussions
 recovery/                          local manifests and drill reports, not a backup copy
 ```
@@ -125,7 +139,7 @@ Use SQLite integer keys inside a projection, compact persistent UIDs at boundari
 | `source_uid`, `generation_uid` | Persistent source instance and continuity interval per source namespace | Device label, path or a row count |
 | `record_uid` | Stable mapping of `(generation, physical relation, typed local key, incarnation)` | Resolved talker or message content |
 | `observation_uid` | Minted once in the capture transaction for a state transition; unique producer sequence and prior observation retained | Payload digest or second-resolution timestamp |
-| `payload_id`, `blob_id` | Digest of exact bytes with a versioned representation; media identity independent of file extension | Message, attachment position or event ID |
+| `payload_id`, `blob_key` | Digest of exact logical bytes; a vault key includes the algorithm. `blob_id` is a store-local integer only | Message, attachment position or event ID |
 | `entity_uid` | Stable source anchor or durable identity assignment; one anchor can acquire external aliases | Current `server_id`, arrival order or Catalog row ID |
 | `revision_uid`, `node_uid` | Stable reference to the supporting observation and a typed source locator; persist mappings where a locator cannot survive reinterpretation | Parser array offset alone |
 | `action_uid` | Minted by the command origin once, retained across retries | Hash of command text plus current second |
@@ -150,8 +164,9 @@ This is a table contract, not final DDL. Keep sparse source-specific fields in v
 | `capture_batches`, `coverage_ranges` | Source cut, membership scope, complete/partial/failed/excluded state, range boundaries, adapter and policy versions, counts and diagnostics |
 | `source_records`, `record_heads` | Physical identity unique within a generation and incarnation; mutable head is a rebuildable acceleration structure, not history |
 | `observations`, `payloads` | Immutable UID, producer sequence, prior UID, batch, raw schema/codec, exact payload reference, all time coordinates and completeness; index by record/version and archive sequence |
-| `delivery_items`, `receipts` | Immutable delivery identities; destination archive/incarnation, accepted IDs, receipt class and acknowledged ranges with explicit gaps |
-| `artifact_claims`, `object_manifests`, `retained_derivations` | Source node/slot, object digest, role, byte size, input/output references, processor, model and parameters; distinguish an expected object from a verified local copy |
+| Delivery | Exact fact, object and binding receipts scoped to destination archive/incarnation; independent protection and verification evidence, never an ordered rank |
+| [Vault custody](object-vault-architecture.md#2-authority-and-keys) | Typed declarations, candidates and decisions; separate known keys, first publications, encodings, stores, replica generations, health, intents and pins. Operational state is mutable, not an edit to evidence. |
+| Publication and derivation evidence | Permitted raw pushes and captures, stable item and node coordinates, retained representations, exact inputs, processor, parameters, owner intent and annotations |
 | `identity_decisions`, `user_actions`, `policy_decisions` | Stable subject, intent, evidence anchors, preconditions, ordered predecessor, actor, supersession or revocation; distinct flags for clearing vs. omitting a field |
 
 Capture-only state stays at the collector; replay-relevant generation descriptors, coverage and source mappings travel with the facts. An evidence envelope has its own format version independent of the SQLite schema, source schema and parser. Persist a specification for canonical typed serialization, including null vs. absent, text encoding, byte order and unambiguous length boundaries. Never reuse a field's meaning under the same format version.
@@ -165,7 +180,8 @@ Capture-only state stays at the collector; replay-relevant generation descriptor
 | People | `principals`, `contacts`, `conversations`, `membership_intervals`, `name_intervals`: account, person, group and display name are not interchangeable. A real-world person grouping is optional and owner-curated. |
 | Messages | `messages`, `message_observations`, `message_revisions`, `message_state_facts`: immutable support for each version and status; compact current text, flags, timeline key and selected revision in the hot row. |
 | Content | `content_nodes`, `message_relation_claims`, `message_relation_resolutions`: typed revision-scoped tree, parent, sibling order, original locator, raw target and current resolution. Keep a flat fast path for plain text. |
-| Media | `attachments`, `representations`, `object_bindings`, `replicas`, `derivations`, `selected_derivations`: never treat media type as a slot or a file path as identity. |
+| Media | `attachments`, `representations`, `object_bindings`, `derivations`, `selected_derivations` and projected availability (authoritative replica health stays in Archive): never treat media type as a slot or a file path as identity. |
+| Publications | Publisher aliases, pushes and items, article handles, revision candidates, selected documents, nodes, scoped references, reading state and coverage |
 | Ledger | `financial_observations`, `external_identifiers`, `payment_orders`, `financial_events`, `settlements`, `match_candidates`, `decisions`, `allocations`, `journal_entries`, `postings`, `accounts`: separate observation, inference, settlement and accounting. |
 | Coordination | `projection_state`, `pending_dependencies`, `action_results`, `change_log`: independent consumer versions/cursors, durable unresolved outcomes and typed invalidations including deletion. |
 
@@ -179,14 +195,14 @@ Key indexes: physical record lookup by generation and typed locator; observation
 4. In one capture transaction, persist changed observations, prior links, delivery items, record heads, covered ranges and cursor updates. Stage required local bytes durably before claiming them as staged. Reclaim unreferenced files only after reconciliation and a grace period.
 5. Claim a bounded batch in a short transaction, release the journal, deliver and apply receipts in a second short transaction. Retry the same immutable IDs. Preserve producer order or explicit predecessors per stream; keep out-of-order gaps. An unavailable large object must not block unrelated messages.
 6. The archive validates account, source, envelope, identity and payload. Same UID and same bytes is a retry; same UID and different bytes is a conflict, never silent success. For an atomic batch, reject invalid items explicitly without implying the rest were accepted. Split and surface persistent errors; never delete an unaccepted item. Return a receipt only after durable commit. A lost response is safe to retry.
-7. Distinguish `fact_received`, `object_verified`, `backup_covered` and `restore_verified`. A fact receipt can cover an attachment reference without covering its bytes. Remove staged irreplaceable bytes only when the configured object durability condition is met. A missing object remains an explicit obligation.
+7. Apply [subject-specific proofs](object-vault-architecture.md#4-work-proof-and-repair). A fact can declare a position without delivering bytes. One successful byte transfer does not acknowledge other bindings. A missing resource remains explicit. Releasing staged content requires independent evidence and the [reclamation gate](long-running-architecture.md#4-resources-and-reclamation).
 8. Declare separate space budgets and a reserve for metadata. Under pressure pause optional derivatives and bulk media, warn about uncovered items, then stop advancing affected cursors before disk exhaustion. A source pointer is not an archived copy. No fixed disk cap promises indefinite offline capture.
 
 A restored or replaced destination gets a fresh delivery incarnation. Compare the restored archive cut with retained producer receipts before resuming; re-offer available items, audit gaps and report unrecoverable intervals. A restore cannot recover changes newer than all independent copies. If zero acknowledged loss on primary-host failure is required, require an independent durable receipt **before** releasing the last producer copy; account for the resulting space/backpressure cost.
 
 ## 6. Projection and convergence rules
 
-Define the reference result as `Catalog = resolve(facts at cut S, decisions at S, pinned rules)`. Incremental maintenance must agree with this result, not reproduce incidental processing order. Compare business identities, relationships, unresolved cases and values, not local integers or file bytes.
+Define semantic replay as `resolve(facts at cut S, decisions at S, pinned rules)`. Join availability and protection separately at their own measured positions; a restored host must reassess its local copies. No replay performs a fresh network fetch. Incremental maintenance must agree with this result, not reproduce incidental processing order. Compare business identities, relationships, unresolved cases and values, not local integers or file bytes.
 
 Use **one coordinated Catalog builder**, not one asynchronous stream per table. In a bounded transaction, interpret changed observations, recompute affected identity sets and reverse dependencies, refresh messages, sessions and supported domain views, persist pending work and decisions, emit invalidations and advance the Catalog checkpoint. A late target re-evaluates its dependent claims. A changed selection invalidates its affected roots. Domain errors become typed issues; a failed transaction advances nothing. Heavy optional tasks consume published inputs, not an open write transaction. A failed optional ledger build retains its own last valid cut and pending obligations without blocking the main view.
 
@@ -210,9 +226,13 @@ On startup, periodically and on wake-up, advance from the durable cursor even wh
 
 An attachment is a **position** inside a versioned content node. Multiple slots may have the same type and role; each representation has a stable identity and may acquire multiple observed objects over time. One object may support many placements. Preserve original declarations even when the object is not yet available. Bindings must be reproducible from Archive, never only through an imperative write to Catalog.
 
-Store objects by digest independent of extension. Write to a unique temporary object, verify its content identity and length, flush, publish atomically and persist the manifest. Reconcile orphan bytes and missing references in both directions. Use bounded streaming reads, uploads and ranges. Track location, latest verification and independent failure domain per replica. Availability, enrichment and backup are separate dimensions, not one linear status.
+Follow the [vault publication protocol](object-vault-architecture.md#publication-and-restart-protocol) for all original and retained bytes, including standalone imports. One content key can have multiple lossless encodings and physical copies. Availability, enrichment and backup are separate dimensions, not one linear status.
 
 Derivation identity includes exact input, task, processor, model, parameters and output version. Retain alternative results, timed segments and manual corrections. Store an explicit selected output and provenance. Completion of either side of a binding must trigger the same downstream update. A missing model cannot block capture or exact text search.
+
+### Received publications
+
+Use the [received-push contract](publication-archive.md). A push is a message occurrence, not an article body. Preserve every declared position, resolve article and publisher identity independently, and bind retained page and media evidence to exact revisions. Never combine a preview with an older full body, or count an article once per share. The host can acquire allowed content after durable intake; failing a page or an image never blocks other deliveries. Archive scope is observed pushes, not all historical posts.
 
 ### Finance
 
@@ -226,7 +246,7 @@ Represent money by checked integer minor units, currency and scale. Reject unsup
 
 ### Search, UI and data access
 
-The [cross-component search contract](search-architecture.md) governs query planning, scope, passage correlation, freshness, coverage and navigation. Exact messages, contact suggestions, spelling alternatives, typed catalog results and related discussions remain separate result sets. Do not rank unlike units together or add their totals. No optional work is on the exact response path.
+The [cross-component search contract](search-architecture.md) governs query planning, scope, passage correlation, freshness, coverage and navigation. Exact messages, articles, publisher results, contact suggestions, spelling alternatives, typed catalog results and related discussions remain separate result sets. Do not rank unlike units together or add their totals. No optional work is on the exact response path.
 
 One typed query plan resolves scope, date semantics, sender, conversation, content kinds and visibility before scoring. Intersect client filters with the owner's permitted scope. Apply equivalent constraints to lexical, vector, hydration, context, aggregate, media, export and assistant results. Restrictive policy changes take effect immediately even when an index is stale. Do not count or return out-of-scope results. Expose exact lexical counts separately from ranked top-K semantic estimates.
 
@@ -248,8 +268,8 @@ Treat SSE as a wake-up mechanism. Consumers advance their **applied** cursor onl
 
 ## 8. Recovery, retention and portability
 
-- Create an immutable Archive snapshot and derive cut `S` from that snapshot. Enumerate required manifests and versions **at S**, pin referenced objects during the copy, include decisions, source schemas, archive metadata and retained derivatives. Record unresolved items at the cut, not as successful copies. Include undelivered capture state in an independent policy if required. A Catalog snapshot is an optional acceleration only when paired to its exact cut and version.
-- Publish the backup manifest only after all claimed objects and archive components are present and verified. Encrypt independent backup copies with owner-controlled recovery material. Keep a local working copy, an independent copy and an off-site copy, including an offline or immutable generation. Never overwrite the last known restorable backup. Report the actual recovery point, duration and remaining exposure.
+- Create an immutable Archive snapshot and derive the [full recovery point](object-vault-architecture.md#5-frozen-cuts-and-recovery) from it, not just fact cut `S`. Pin referenced replica generations and decoder dependencies across the copy. Include decisions, source schemas, archive metadata and retained derivatives. Record unresolved items at the cut, not as successful copies. Include undelivered capture state in an independent policy if required. A Catalog snapshot is an optional acceleration only when paired to its exact cut and version.
+- Publish a strict manifest only after verifying its full declared closure. A salvage manifest must state exact exceptions and cannot replace a verified point. Encrypt independent backup copies with owner-controlled recovery material. Keep a local working copy, an independent copy and an off-site copy, including an offline or immutable generation. Never overwrite the last known restorable backup. Report the actual recovery point, duration and remaining exposure.
 - Restore into an empty location without upstream data or network services. Verify the manifest and SQLite integrity, rebuild all projections, check business equivalence and representative object reads, rebuild exact retrieval and separately verify optional derived coverage. Switch the active archive only after validation and issue a new runtime epoch. Preserve the former archive for rollback under policy.
 - Append-only is not a promise of eternal retention against an owner's wishes. An explicit owner-approved erasure requires a scoped plan for raw data, shared blobs, derivatives, indexes, replicas and backup expiry. A tombstone alone is not physical removal. Rebuild a sanitized generation when needed, retain minimal suppression decisions and reapply them before restored data becomes visible. Never remove a shared object still required by an allowed reference. State any immutable-backup retention delay.
 - Deliver an open export with a versioned schema, typed JSONL, original files and object mappings, UTC/offset semantics, readable messages and accounting exports. Separate a policy-filtered human export from a full recovery bundle. Document the current format and exercise a standalone reader against exported fixtures. The format marker identifies inputs for validation, not a requirement to support older binaries or formats.

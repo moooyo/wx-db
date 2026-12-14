@@ -1,6 +1,6 @@
 # Search architecture: one request contract, distinct result sets
 
-**Status:** Cross-component contract for the [final architecture](archive-v2-architecture.md) and [release gates](archive-v2-plan.md). Not implemented in the current binary. Companion specs cover [message retrieval](tantivy-index-design.md), [name resolution](contact-search-design.md), [optional typo suggestions](fuzzy-search-design.md) and the [release plan](archive-v2-plan.md). This document governs how those components compose. It does not replace their analyzers or introduce a second full-text backend.
+**Status:** Cross-component contract for the [final architecture](archive-v2-architecture.md) and [release gates](archive-v2-plan.md). See [delivery evidence](v2-progress.md) for the implemented subset. The [article reading and retrieval contract](publication-archive.md#5-revision-selection-reading-and-search) applies only when that independently gated domain is enabled. Companion specs cover [message retrieval](tantivy-index-design.md), [name resolution](contact-search-design.md), [optional typo suggestions](fuzzy-search-design.md) and the [release plan](archive-v2-plan.md). This document governs how those components compose. It does not replace their analyzers or introduce a second full-text backend.
 
 ## 1. Ownership and scope
 
@@ -9,6 +9,8 @@ Use one in-process search application service called by CLI, Web and MCP. Keep i
 | Result set | Unit and contract | Failure behavior |
 |---|---|---|
 | Exact messages | One current logical root, exact lexical membership at one published cut. Default order: business time. Relevance is an explicit separate order. | Degraded coverage is labeled. No valid reader means unavailable, not zero. |
+| Received articles | One selected article revision per article. An explicit history query counts revisions. A push or share remains a message occurrence, not another article hit. | Independent article reader, coverage and cursor. Profiles lacking full paragraph, section or image correlation must reject that mode. |
+| Publishers | Distinct permitted publisher handles with name history and provenance. | Do not infer a current subscription or merge with people by display name. |
 | People and conversations | Distinct permitted typed handles with matched name evidence. A room member and a global person have different scope. | An unresolved required handle blocks that query, never silently removes its filter. Known handles remain usable through the catalog. |
 | Structured views | Conversation timeline, media inventory, direct identifiers and confirmed ledger entries have their own units. | Catalog-only navigation remains available without Tantivy. Do not equate a payment mention with a settlement. |
 | Spelling alternatives | Optional extra roots or contact candidates; exact page, count and order remain unchanged. | Never required for exact response. Suppress on an unknown or incomplete zero. |
@@ -26,7 +28,7 @@ A global box can dispatch independent names and exact messages requests concurre
 
 ## 3. Correlation: message, passage, object and time are different units
 
-A message is the unit for default counts, facets, top-K and pagination. A passage is a versioned piece of content inside it. A physical object may be shared across messages. A discussion spans explicit message members. Do not assume these units are interchangeable.
+Within exact message search, a message is the unit for default counts, facets, top-K and pagination. A passage is a versioned piece of content inside it. A physical object may be shared across messages. A discussion spans explicit message members. Do not assume these units are interchangeable.
 
 | User intent | Required semantics |
 |---|---|
