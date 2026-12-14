@@ -85,6 +85,7 @@ pub(super) fn inspect(
     id: &Identity,
     profile: Profile,
     report: Option<(&str, &mut dyn Write)>,
+    progress: &super::Progress,
 ) -> Result<(u64, Option<GapCounts>)> {
     check_repository_snapshot(db)?;
     let mut counts = GapCounts::default();
@@ -93,7 +94,12 @@ pub(super) fn inspect(
         Some((point, writer)) => (point, Some(writer)),
         None => ("", None),
     };
+    let mut rows_seen = 0u64;
     let closure = verify_facts(db, &id.account, |fact, c| {
+        rows_seen += 1;
+        if rows_seen.is_multiple_of(512) {
+            progress.advance()?;
+        }
         if strict {
             ensure!(
                 c.gaps.is_empty() && c.missing.is_empty(),
@@ -187,6 +193,7 @@ pub fn verify_salvage(
         false,
         Profile::Salvage,
         writer.as_mut().map(|f| f as &mut dyn Write),
+        None,
     )?;
     if let (Some(w), Some(path)) = (writer, gap_report) {
         let file = w.into_inner().map_err(|e| e.into_error())?;

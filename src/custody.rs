@@ -445,7 +445,14 @@ impl Archive {
     /// Reverse sweep is deliberately separate from normal object reads and from
     /// ingest. Backups and full audits may not silently ignore orphaned originals.
     pub(crate) fn reverse_scan(&self) -> Result<CustodyReport> {
+        self.reverse_scan_with(&Default::default())
+    }
+    pub(crate) fn reverse_scan_with(
+        &self,
+        progress: &crate::protection::Progress,
+    ) -> Result<CustodyReport> {
         self.require_store()?;
+        let mut visited = 0u64;
         let mut report = CustodyReport {
             pending_installs: self.pending_installs()?,
             ..Default::default()
@@ -465,6 +472,10 @@ impl Archive {
                 return report.unknown(&self.root, &shard);
             }
             walk(&shard.path(), |file| {
+                visited += 1;
+                if visited.is_multiple_of(512) {
+                    progress.advance()?;
+                }
                 let name = file.file_name();
                 if let Some(hash) = name.to_str().filter(|h| validate_hash(h).is_ok()) {
                     if file.file_type()?.is_file()

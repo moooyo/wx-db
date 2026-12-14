@@ -1,7 +1,10 @@
 //! A single durable writer. Delivery, administration and maintenance must not
 //! wait on a browser lock, projection catch-up or index initialization.
+pub(crate) mod monitor;
+mod recheck;
 use crate::web;
 use anyhow::{ensure, Context, Result};
+use monitor::{Job, Monitor};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -25,6 +28,48 @@ use wx_db::{
     transfer::{self, Reply},
     Archive,
 };
+
+#[derive(clap::Args)]
+pub struct Supervision {
+    /// Warn after this many seconds of outstanding work without observed progress.
+    #[arg(long, default_value_t = 300, value_parser=clap::value_parser!(u32).range(1..))]
+    stall_after: u32,
+    /// Revalidate this recorded drill at startup and periodically (read-only).
+    #[arg(long, requires_all=["watch_point","watch_repo","watch_identity"])]
+    watch_drill: Option<uuid::Uuid>,
+    /// Externally retained strict point pin. Never derived from local history.
+    #[arg(long, requires="watch_drill", value_parser=parse_pin)]
+    watch_point: Option<String>,
+    #[arg(long, requires = "watch_drill")]
+    watch_repo: Option<PathBuf>,
+    #[arg(long, requires = "watch_drill")]
+    watch_identity: Option<PathBuf>,
+    /// Seconds between full rechecks after success (default 86400).
+    #[arg(long,requires="watch_drill",value_parser=clap::value_parser!(u32).range(1..))]
+    recheck_interval: Option<u32>,
+}
+fn parse_pin(pin: &str) -> std::result::Result<String, String> {
+    if pin.len() == 64
+        && pin
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    {
+        Ok(pin.to_owned())
+    } else {
+        Err("expected a lowercase 64-digit point pin".into())
+    }
+}
+impl Supervision {
+    fn config(self) -> Option<recheck::Config> {
+        Some(recheck::Config {
+            drill: self.watch_drill?.to_string(),
+            point: self.watch_point?,
+            repo: self.watch_repo?,
+            identity: self.watch_identity?,
+            interval: Duration::from_secs(self.recheck_interval.unwrap_or(86400).into()),
+        })
+    }
+}
 
 #[derive(clap::Args)]
 pub struct Options {
@@ -99,32 +144,60 @@ impl Drop for Socket {
 }
 
 const STATUS: &[u8; 9] = b"status-1\n";
-pub fn status(root: &Path) -> Result<Value> {
+const SUPERVISION: &[u8; 9] = b"watch--1\n";
+pub fn status(root: &Path, supervision: bool) -> Result<Value> {
     let mut socket = UnixStream::connect(root.join("owner.sock")).context("start owner first")?;
     socket.set_read_timeout(Some(Duration::from_secs(5)))?;
-    socket.write_all(STATUS)?;
+    socket.write_all(if supervision { SUPERVISION } else { STATUS })?;
     let mut reply = Vec::new();
     socket.take(16385).read_to_end(&mut reply)?;
     ensure!(reply.len() <= 16384, "oversized owner status");
     Ok(serde_json::from_slice(&reply)?)
 }
 
-async fn admin(socket: Socket, tx: mpsc::Sender<Command>) -> Result<()> {
+// Keep supervision available even if a normal status request is queued behind
+// a long writer operation. This path deliberately does not report durable cuts.
+async fn admin(
+    socket: Socket,
+    tx: mpsc::Sender<Command>,
+    monitor: Monitor,
+    check: watch::Receiver<recheck::Observation>,
+) -> Result<()> {
+    let mut sessions = tokio::task::JoinSet::new();
+    let regular = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
     loop {
-        let (mut stream, _) = socket.listener.accept().await?;
-        let response = async {
-            let mut data = [0; STATUS.len()];
-            stream.read_exact(&mut data).await?;
-            ensure!(data == *STATUS, "unknown owner request");
-            let (reply, rx) = oneshot::channel();
-            tx.send(Command::Status(reply))
-                .await
-                .map_err(|_| anyhow::anyhow!("owner offline"))?;
-            let body = serde_json::to_vec(&rx.await??)?;
-            stream.write_all(&body).await?;
-            Ok::<_, anyhow::Error>(())
+        let (mut stream, _) = tokio::select! {
+            _=sessions.join_next(),if !sessions.is_empty()=>continue,
+            result=socket.listener.accept(),if sessions.len()<8=>result?,
         };
-        let _ = timeout(Duration::from_secs(4), response).await;
+        let tx = tx.clone();
+        let monitor = monitor.clone();
+        let check = check.clone();
+        let regular = regular.clone();
+        sessions.spawn(async move {
+            let response = async {
+                let mut data = [0; STATUS.len()];
+                stream.read_exact(&mut data).await?;
+                let mut payload = if data == *SUPERVISION {
+                    json!({"pid":std::process::id(),"supervision_only":true})
+                } else {
+                    ensure!(data == *STATUS, "unknown owner request");
+                    let _permit = regular.try_acquire_owned()?;
+                    let (reply, rx) = oneshot::channel();
+                    tx.send(Command::Status(reply))
+                        .await
+                        .map_err(|_| anyhow::anyhow!("owner offline"))?;
+                    rx.await??
+                };
+                payload["supervision"] = monitor.snapshot();
+                payload["drill_recheck"] = check.borrow().snapshot();
+                let body = serde_json::to_vec(&payload)?;
+                ensure!(body.len() <= 16384, "oversized owner status");
+                stream.write_all(&body).await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let _ = timeout(Duration::from_secs(4), response).await;
+        });
     }
 }
 
@@ -179,13 +252,22 @@ fn writer(
     web: watch::Receiver<web::Status>,
     protection: watch::Receiver<super::protected::Status>,
     wal_writes: watch::Sender<u64>,
+    monitor: Monitor,
 ) -> Result<()> {
     let mut progress = Progress::default();
     // Each sender waits for its result, including the inbox. The writer does
     // not wait for indexing or poll the disk when no commands are pending.
     while let Some(cmd) = rx.blocking_recv() {
+        let work = !matches!(
+            &cmd,
+            Command::Stop | Command::Status(_) | Command::Scan(_) | Command::ScrubPaused
+        );
+        if work {
+            monitor.start(Job::Writer);
+        }
         let mut refresh = false;
         let mut media = false;
+        let mut intake = None;
         let changes_before = a.total_changes();
         match cmd {
             Command::Stop => break,
@@ -225,6 +307,14 @@ fn writer(
                     progress.last_receipt_ms = Some(wx_db::journal::schema::now_unix_ms());
                 }
                 refresh = matches!(&result,Ok(Reply::Facts{receipt}) if receipt.inserted>0);
+                intake = Some(match &result {
+                    Ok(Reply::Facts { .. }) => Ok(refresh),
+                    Ok(Reply::Verified { .. } | Reply::Progress { .. }) => Ok(true),
+                    Ok(Reply::FactConflict { .. }) => Err("fact_conflict"),
+                    Ok(Reply::TransientError { .. }) => Err("transient"),
+                    Ok(_) => Err("object_deferred"),
+                    Err(_) => Err("delivery_error"),
+                });
                 if matches!(result, Ok(Reply::TransientError { .. })) {
                     progress.transient_errors += 1;
                 }
@@ -235,6 +325,9 @@ fn writer(
                 let result = a.health_revision().and_then(|before| {
                     let report = a.apply_scrub(*batch)?;
                     media = report.status.health_revision != before;
+                    if report.checked > 0 {
+                        monitor.progress(Job::Scrub);
+                    }
                     if !report.inconclusive.is_empty() {
                         eprintln!("Scrub: {} inconclusive checks", report.inconclusive.len());
                     }
@@ -245,6 +338,10 @@ fn writer(
             }
             Command::Append(lines, reply) => {
                 let result = a.append(&lines).map(|r| r.inserted);
+                intake = Some(result.as_ref().map(|n| *n > 0).map_err(|_| "append_error"));
+                if result.as_ref().is_ok_and(|n| *n > 0) {
+                    monitor.progress(Job::Inbox);
+                }
                 refresh = result.as_ref().is_ok_and(|n| *n > 0);
                 let _ = reply.send(result);
             }
@@ -276,6 +373,9 @@ fn writer(
         }
         if refresh || media {
             if refresh {
+                if let Ok(head) = a.head() {
+                    monitor.target(head);
+                }
                 progress.last_commit_ms = Some(wx_db::journal::schema::now_unix_ms());
             }
             updates.send_modify(|n| {
@@ -283,6 +383,9 @@ fn writer(
                     n.media += 1;
                 }
             });
+        }
+        if work {
+            monitor.writer_done(intake);
         }
         if a.total_changes() != changes_before {
             wal_writes.send_modify(|n| *n = n.wrapping_add(1));
@@ -297,10 +400,12 @@ async fn inbox_loop(
     path: PathBuf,
     reader: ArchiveReader,
     mut inbox: Option<wx_db::inbox::Inbox>,
+    monitor: Monitor,
     tx: mpsc::Sender<Command>,
 ) {
     let mut delay = 1;
     loop {
+        monitor.start(Job::Inbox);
         let sender = tx.clone();
         let path = path.clone();
         let batch_reader = inbox.is_none().then(|| reader.archive().reader());
@@ -329,10 +434,16 @@ async fn inbox_loop(
         let (next, scan) =
             job.unwrap_or_else(|_| (None, Err(anyhow::anyhow!("inbox worker interrupted"))));
         inbox = next;
-        if scan.is_ok() {
+        if let Ok(report) = &scan {
             delay = 1;
+            if report.rejected > 0 {
+                monitor.problem(Job::Inbox, "rejected_inputs", None);
+            } else {
+                monitor.success(Job::Inbox, report.finished > 0);
+            }
         } else {
             delay = (delay * 2).min(30);
+            monitor.problem(Job::Inbox, "scan_failed", Some(Duration::from_secs(delay)));
         }
         if tx
             .send(Command::Scan(scan.ok().map(|s| s.rejected)))
@@ -368,8 +479,17 @@ pub fn run(
     port: Option<u16>,
     room: Option<String>,
     delivery_enabled: bool,
-    standalone: bool,
+    supervision: Option<Supervision>,
 ) -> Result<()> {
+    let standalone = supervision.is_some();
+    let monitor = Monitor::new(Duration::from_secs(
+        supervision.as_ref().map_or(300, |s| s.stall_after.into()),
+    ));
+    monitor.enable(Job::Writer);
+    if port.is_some() {
+        monitor.enable(Job::Projection);
+        monitor.target(a.head()?);
+    }
     if let Some(r) = &room {
         ensure!(
             !r.trim().is_empty() && r != "global" && options.inbox.is_none(),
@@ -404,10 +524,37 @@ pub fn run(
             let socket = Socket::bind(transfer::socket(&root))?;
             tasks.spawn(delivery(socket, a.identity().clone(), tx.clone()));
         }
-        if standalone {
-            tasks.spawn(admin(Socket::bind(root.join("owner.sock"))?, tx.clone()));
-        }
         let mut jobs: Vec<JoinHandle<()>> = Vec::new();
+        // One repository-intensive operation per owner. Pass the lease to the
+        // blocking task so dropping the async waiter never frees it early.
+        let repository_lane = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        if let Some(options) = supervision {
+            let config = options.config();
+            let (check, rx) = watch::channel(recheck::Observation::initial(config.is_some()));
+            tasks.spawn(admin(
+                Socket::bind(root.join("owner.sock"))?,
+                tx.clone(),
+                monitor.clone(),
+                rx,
+            ));
+            if let Some(config) = config {
+                monitor.enable(Job::Recheck);
+                match a.reader() {
+                    Ok(reader) => jobs.push(tokio::spawn(recheck::run(
+                        reader,
+                        config,
+                        monitor.clone(),
+                        check,
+                        notices.clone(),
+                        repository_lane.clone(),
+                    ))),
+                    Err(_) => {
+                        check.send_replace(recheck::Observation::unavailable());
+                        monitor.problem(Job::Recheck, "reader_unavailable", None);
+                    }
+                }
+            }
+        }
         let (wal_writes, wal_rx) = watch::channel(0u64);
         jobs.push(tokio::spawn(wal_loop(
             wal_rx,
@@ -415,18 +562,40 @@ pub fn run(
             WAL_SAMPLE_INTERVAL,
         )));
         if let Some((path, reader, input)) = inbox {
-            jobs.push(tokio::spawn(inbox_loop(path, reader, input, tx.clone())));
+            monitor.enable(Job::Inbox);
+            jobs.push(tokio::spawn(inbox_loop(
+                path,
+                reader,
+                input,
+                monitor.clone(),
+                tx.clone(),
+            )));
         }
         if let Some(seconds) = options.scrub_interval {
-            jobs.push(tokio::spawn(scrub_loop(a.reader()?, tx.clone(), seconds)));
+            monitor.enable(Job::Scrub);
+            jobs.push(tokio::spawn(scrub_loop(
+                a.reader()?,
+                tx.clone(),
+                seconds,
+                monitor.clone(),
+            )));
         }
         let paths = options.protection_repo.zip(options.protection_identity);
         let (protection, protection_rx) = watch::channel(super::protected::Status::load(&a, &root));
         if let Some(paths) = paths {
-            match super::protected::listen(&a, (root, paths), protection.clone(), standalone) {
+            monitor.enable(Job::Protection);
+            match super::protected::listen(
+                &a,
+                (root, paths),
+                protection.clone(),
+                standalone,
+                monitor.clone(),
+                repository_lane,
+            ) {
                 Ok(job) => jobs.push(job),
                 Err(_) if standalone => {
                     protection.send_modify(|s| s.state = super::protected::State::Unavailable);
+                    monitor.problem(Job::Protection, "reader_unavailable", None);
                 }
                 Err(e) => return Err(e),
             }
@@ -435,22 +604,43 @@ pub fn run(
             Ok(reader) => reader,
             Err(_) if standalone => {
                 state.send_modify(|s| s.unavailable());
+                monitor.problem(Job::Projection, "reader_unavailable", None);
                 None
             }
             Err(e) => return Err(e),
         };
+        let writer_monitor = monitor.clone();
         let writer_updates = updates.clone();
         let mut worker = tokio::task::spawn_blocking(move || {
-            writer(a, rx, writer_updates, web_status, protection_rx, wal_writes)
+            writer(
+                a,
+                rx,
+                writer_updates,
+                web_status,
+                protection_rx,
+                wal_writes,
+                writer_monitor,
+            )
         });
         if standalone {
             eprintln!("Archive owner ready (private local delivery)");
+            jobs.push(tokio::spawn(monitor.clone().alerts()));
         }
         let browser_status = state.clone();
+        let browser_monitor = monitor.clone();
         let mut browser = tokio::spawn(async move {
             match (view, port) {
                 (Some(reader), Some(port)) => {
-                    web::run(reader, port, room, standalone, notices, state).await
+                    web::run(
+                        reader,
+                        port,
+                        room,
+                        standalone,
+                        notices,
+                        state,
+                        monitor.clone(),
+                    )
+                    .await
                 }
                 _ => std::future::pending().await,
             }
@@ -470,6 +660,7 @@ pub fn run(
                     browser_joined=true;
                     if !standalone {break result.context("browser failed").and_then(|r|r);}
                     browser_status.send_modify(|s|s.unavailable());
+                    browser_monitor.problem(Job::Projection,"server_exit",None);
                     eprintln!("Browser stopped; archive delivery remains available");
                 }
             }
@@ -497,10 +688,16 @@ pub fn run(
 }
 
 // Exactly one batch in flight; neither hashing nor waiting occupies the owner.
-async fn scrub_loop(reader: ArchiveReader, tx: mpsc::Sender<Command>, seconds: u32) {
+async fn scrub_loop(
+    reader: ArchiveReader,
+    tx: mpsc::Sender<Command>,
+    seconds: u32,
+    monitor: Monitor,
+) {
     let mut paused = false;
     loop {
         tokio::time::sleep(Duration::from_secs(seconds.into())).await;
+        monitor.start(Job::Scrub);
         let batch_reader = reader.archive().reader();
         let result = tokio::task::spawn_blocking(move || {
             let reader = batch_reader?;
@@ -512,6 +709,11 @@ async fn scrub_loop(reader: ArchiveReader, tx: mpsc::Sender<Command>, seconds: u
         let batch = match result {
             Ok(b) => b,
             Err(_) => {
+                monitor.problem(
+                    Job::Scrub,
+                    "check_failed",
+                    Some(Duration::from_secs(seconds.into())),
+                );
                 if !paused {
                     eprintln!("Scrub paused; check storage and space");
                     if tx.send(Command::ScrubPaused).await.is_err() {
@@ -532,12 +734,18 @@ async fn scrub_loop(reader: ArchiveReader, tx: mpsc::Sender<Command>, seconds: u
         }
         match rx.await {
             Ok(Ok(())) => {
+                monitor.success(Job::Scrub, false);
                 if paused {
                     eprintln!("Scrub resumed");
                 }
                 paused = false;
             }
             Ok(Err(_)) => {
+                monitor.problem(
+                    Job::Scrub,
+                    "commit_failed",
+                    Some(Duration::from_secs(seconds.into())),
+                );
                 if !paused {
                     eprintln!("Scrub deferred");
                 }

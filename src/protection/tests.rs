@@ -21,7 +21,7 @@ fn append_after_freeze_is_in_next_point_only_and_repairs_are_fenced() -> Result<
     a.put_object(&b"one"[..])?;
     let reader = a.reader()?;
     let row=br#"{"account":"lab","producer":"mac","generation":"test","record":"row","uid":"late","stream":"message","observed":1,"version":1,"payload":{}}"#;
-    let before = reader.protect_inner(&repo, &key, Profile::Strict, || {
+    let before = reader.protect_inner(&repo, &key, Profile::Strict, Progress::default(), || {
         a.append(&[row.to_vec()])?;
         a.put_object(&b"two"[..])?;
         assert!(a.copy_fence.try_write().is_err());
@@ -36,6 +36,74 @@ fn append_after_freeze_is_in_next_point_only_and_repairs_are_fenced() -> Result<
     let (old, _) = restore(&repo, &before.point, &key, &d.join("old"))?;
     assert!(old.raw("late")?.is_none());
     assert_eq!(old.audit()?.objects.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn recheck_drill_needs_every_member_but_never_changes_evidence_or_repairs_the_repo() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let d = temp.path();
+    let source = d.join("source");
+    let repo = d.join("repo");
+    let key = identity(d)?;
+    let mut a = Archive::init(&source, "lab")?;
+    let h = a.put_object(&b"first"[..])?.hash;
+    a.put_object(&b"second"[..])?;
+    let pin = a.protect(&repo, &key)?.point;
+    let drill = a.record_drill(&repo, &pin, &key, "test", 300)?;
+    let id = &drill.drill_id;
+    let head = a.head()?;
+    drop(a);
+
+    let full = Archive::open_owner(&source, u64::MAX)?;
+    let err = full
+        .reader()?
+        .recheck_drill(id, &repo, &pin, &key)
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::StorageFull
+    );
+    drop(full);
+
+    let a = Archive::open_owner(&source, 0)?;
+    let reader = a.reader()?;
+    let check = || reader.recheck_drill(id, &repo, &pin, &key);
+    let store = Store::open(&repo, &key, false)?;
+    assert!(check().is_err()); // Non-blocking repository lock.
+    let root = store.root(&pin)?;
+    let second = member::locate(&store, &root.index, 2, 2)?.stored.id;
+    let path = repo
+        .join("data")
+        .join(&second[..2])
+        .join(&second[2..4])
+        .join(format!("{second}.age"));
+    drop(store);
+    fs::rename(&repo, d.join("offline"))?;
+    assert!(check().is_err());
+    assert!(!repo.exists());
+    fs::rename(d.join("offline"), &repo)?;
+    let original = fs::read(&path)?;
+    let mut damaged = original.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    fs::write(&path, &damaged)?;
+    assert!(a.check_drill_member(id, &repo, &pin, &key, &h).is_ok());
+    assert!(check().is_err());
+    assert_eq!(fs::read(&path)?, damaged);
+    assert_eq!(a.space_status()?.in_flight_bytes, 0);
+    fs::write(path, original)?;
+    let cancelled = reader
+        .recheck_drill_with_progress(id, &repo, &pin, &key, || false)
+        .unwrap_err();
+    assert!(cancelled.to_string().contains("cancelled"));
+    assert_eq!(a.space_status()?.in_flight_bytes, 0);
+    assert_eq!(check()?, drill.point);
+    assert_eq!(a.space_status()?.in_flight_bytes, 0);
+    assert_eq!(a.head()?, head);
+    let evidence = a.drill_status(id)?;
+    assert_eq!(evidence.state, EvidenceState::Current);
+    assert_eq!(evidence.drill.expires_ms, drill.expires_ms);
+    assert!(!evidence.authorizes_reclamation && !evidence.independent_domain_verified);
     Ok(())
 }
 
@@ -114,7 +182,7 @@ fn interrupted_index_publication_does_not_replace_prior_root() -> Result<()> {
     let reader = a.reader()?;
     let file = object_path(&a.root, &h)?;
     assert!(reader
-        .protect_inner(&repo, &id, Profile::Strict, || {
+        .protect_inner(&repo, &id, Profile::Strict, Progress::default(), || {
             fs::write(&file, b"wrong")?;
             Ok(())
         })
@@ -136,7 +204,7 @@ fn pending_repair_cannot_switch_pinned_bytes_or_leave_a_permanent_lock() -> Resu
     let hash = a.put_object(&b"original"[..])?.hash;
     let file = object_path(&a.root, &hash)?;
     let reader = a.reader()?;
-    let result = reader.protect_inner(&repo, &key, Profile::Strict, || {
+    let result = reader.protect_inner(&repo, &key, Profile::Strict, Progress::default(), || {
         fs::write(&file, b"damaged!")?;
         assert!(a.audit().is_err());
         let request = a.repair_request(&hash)?;
@@ -204,12 +272,12 @@ fn late_binding_cannot_close_a_frozen_exception_or_mix_source_cuts() -> Result<(
     let h = crate::journal::schema::sha256_hex(b"late");
     let row = serde_json::json!({"account":"lab","producer":"mac","generation":"one","stream":"custom","record":"one","uid":"first","version":1,"observed":1,"payload":{"resources":{"version":1,"complete":true,"items":[{"node":"root","slot":"file","role":"data","representation":"source","hash":h}]}}});
     a.append(&[serde_json::to_vec(&row)?])?;
-    let before = a
-        .reader()?
-        .protect_inner(&repo, &id, Profile::Salvage, || {
-            a.put_object(&b"late"[..])?;
-            Ok(())
-        })?;
+    let before =
+        a.reader()?
+            .protect_inner(&repo, &id, Profile::Salvage, Progress::default(), || {
+                a.put_object(&b"late"[..])?;
+                Ok(())
+            })?;
     let after = a.protect(&repo, &id)?;
     assert_eq!(before.cut, after.cut);
     assert_eq!(before.gaps.missing_objects, 1);

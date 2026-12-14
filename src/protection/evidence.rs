@@ -1,7 +1,9 @@
 //! Owner-observed drill history, not a trust root. A label cannot prove an
 //! independent failure domain. A member check still needs the external pin,
 //! identity and actual encrypted bytes; no receipt or deletion is authorized.
-use super::{drill, now_unix_ms, verify_member, Drill, Profile, VerifiedMember};
+use super::{
+    drill, now_unix_ms, verify_member, ArchiveReader, Drill, Profile, Report, VerifiedMember,
+};
 use crate::{
     archive::{anchor, validate_name},
     recovery::{independent, validate_uuid},
@@ -61,6 +63,68 @@ fn state(drill: &Drill, incarnation: &str, revoked: bool, now: i64) -> EvidenceS
         EvidenceState::Expired
     } else {
         EvidenceState::Current
+    }
+}
+
+impl ArchiveReader {
+    /// Revalidate the whole strict point under a still-current recorded drill.
+    /// Unlike a member check, every ciphertext must verify. A failed attempt
+    /// provides no positive evidence and never revokes or extends the drill.
+    pub fn recheck_drill(
+        &self,
+        id: &str,
+        repo: &Path,
+        point: &str,
+        identity: &Path,
+    ) -> Result<Report> {
+        self.recheck_drill_with_progress(id, repo, point, identity, || true)
+    }
+
+    /// Return false from a milestone to stop a read-only check. Never publish partial verification.
+    pub fn recheck_drill_with_progress(
+        &self,
+        id: &str,
+        repo: &Path,
+        point: &str,
+        identity: &Path,
+        advance: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Report> {
+        self.recheck_with(id, point, || {
+            super::verify_strict(
+                repo,
+                point,
+                identity,
+                Some(self.archive()),
+                super::Progress::new(advance),
+            )
+        })
+    }
+
+    fn recheck_with(
+        &self,
+        id: &str,
+        point: &str,
+        verify: impl FnOnce() -> Result<Report>,
+    ) -> Result<Report> {
+        let a = self.archive();
+        let before = a.drill_status(id)?;
+        ensure!(
+            before.state == EvidenceState::Current && before.drill.point.point == point,
+            "inactive drill or wrong point"
+        );
+        // Do not pin a source WAL snapshot over verification. A concurrent
+        // revocation or a drill expiring during the walk must be visible.
+        let report = verify()?;
+        let after = a.drill_status(id)?;
+        ensure!(
+            after.state == EvidenceState::Current
+                && before.drill.point == report
+                && after.drill.point == report
+                && after.drill.completed_ms == before.drill.completed_ms
+                && after.drill.expires_ms == before.drill.expires_ms,
+            "inactive drill or changed recovery evidence"
+        );
+        Ok(report)
     }
 }
 
@@ -289,6 +353,8 @@ mod tests {
             state(&event, instance, false, event.expires_ms),
             EvidenceState::Expired
         );
+        assert!(a.reader()?.recheck_drill(id, &repo, &newer, &key).is_err());
+        assert_eq!(a.reader()?.recheck_drill(id, &repo, &p, &key)?, event.point);
         assert!(a
             .check_drill_member(id, &repo, &newer, &key, &hash)
             .is_err());
@@ -302,6 +368,10 @@ mod tests {
         let (restored, _) = protection::restore(&repo, &recorded, &key, &dir.join("b"))?;
         assert_eq!(restored.drill_status(id)?.state, EvidenceState::Historical);
         assert!(restored
+            .reader()?
+            .recheck_drill(id, &repo, &p, &key)
+            .is_err());
+        assert!(restored
             .check_drill_member(id, &repo, &p, &key, &hash)
             .is_err());
         assert!(Catalog::open(&a)?.issues()?.is_empty());
@@ -313,7 +383,15 @@ mod tests {
         drop(a);
         let mut a = Archive::open(&root)?;
         assert_eq!(a.drill_status(id)?.state, EvidenceState::Current);
-        a.revoke_drill(id, "copy lost")?;
+        let reader = a.reader()?;
+        assert!(reader
+            .recheck_with(id, &p, || {
+                let report = protection::verify(&repo, &p, &key)?;
+                a.revoke_drill(id, "copy lost")?;
+                Ok(report)
+            })
+            .is_err());
+        assert!(reader.recheck_drill(id, &repo, &p, &key).is_err());
         assert_eq!(
             a.revoke_drill(id, "copy lost")?.state,
             EvidenceState::Revoked

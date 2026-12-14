@@ -325,10 +325,16 @@ enum Cmd {
         #[arg(long)]
         web_port: Option<u16>,
         #[command(flatten)]
+        supervision: owner::Supervision,
+        #[command(flatten)]
         options: owner::Options,
     },
     /// Read local owner progress and physical admission state without opening Catalog.
-    OwnerStatus,
+    OwnerStatus {
+        /// Read process-local supervision only, without waiting for the writer.
+        #[arg(long)]
+        supervision: bool,
+    },
     /// Loopback UI, optionally following an owner-controlled drop directory.
     Serve {
         #[arg(long, default_value_t = 8787)]
@@ -633,7 +639,7 @@ fn profile(salvage: bool) -> Profile {
 fn main() -> Result<()> {
     let Cli { root, cmd } = Cli::parse();
     match cmd {
-        Cmd::OwnerStatus => return output(owner::status(&root)?),
+        Cmd::OwnerStatus { supervision } => return output(owner::status(&root, supervision)?),
         Cmd::Producer {
             account,
             producer,
@@ -993,16 +999,18 @@ fn main() -> Result<()> {
                 &s, &c, &filter, &reviewed,
             )?)
         }
-        Cmd::Owner { web_port, options } => {
-            owner::run(a, root, options, web_port, None, true, true)
-        }
+        Cmd::Owner {
+            web_port,
+            options,
+            supervision,
+        } => owner::run(a, root, options, web_port, None, true, Some(supervision)),
         Cmd::Serve {
             port,
             options,
             room,
             delivery,
-        } => owner::run(a, root, options, Some(port), room, delivery, false),
-        Cmd::OwnerStatus
+        } => owner::run(a, root, options, Some(port), room, delivery, None),
+        Cmd::OwnerStatus { .. }
         | Cmd::Protect { .. }
         | Cmd::DrillPoint { .. }
         | Cmd::DiffPoints { .. }

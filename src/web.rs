@@ -1,6 +1,7 @@
 //! Local, read-only catalog browser. No external assets, no account discovery.
 mod articles;
 mod readers;
+use crate::owner::monitor::{Job, Monitor};
 use anyhow::{ensure, Result};
 use axum::{
     extract::{Path, Query, Request, State},
@@ -570,6 +571,8 @@ pub struct Notice {
     pub media: u64,
     pub rebuild: u64,
     pub max_generations: Option<u32>,
+    #[cfg(test)]
+    pub interrupt_projection: bool,
     pub rejected: Option<usize>,
 }
 
@@ -584,6 +587,9 @@ pub struct Status {
     search_ready: bool,
     names_ready: bool,
     failures: u64,
+    restarts: u64,
+    #[serde(skip)]
+    accepted_rebuild: u64,
 }
 impl Status {
     pub fn unavailable(&mut self) {
@@ -607,6 +613,8 @@ impl Status {
             search_ready: false,
             names_ready: false,
             failures: 0,
+            restarts: 0,
+            accepted_rebuild: 0,
         }
     }
 }
@@ -665,19 +673,25 @@ fn follow(
     state: Shared,
     mut rx: watch::Receiver<Notice>,
     status: watch::Sender<Status>,
+    monitor: Monitor,
 ) {
     let archive = reader.archive();
     let mut build: Option<std::thread::JoinHandle<Result<Candidate>>> = None;
     let mut catalog_retry = Retry::default();
-    let mut rebuild = 0;
+    let mut rebuild = status.borrow().accepted_rebuild;
     let mut wal = Checkpoint::default();
     loop {
         let notice = *rx.borrow_and_update();
         if notice.stop {
             break;
         }
+        #[cfg(test)]
+        if notice.interrupt_projection {
+            break;
+        }
         if rebuild != notice.rebuild {
             rebuild = notice.rebuild;
+            status.send_modify(|s| s.accepted_rebuild = rebuild);
             if build.is_none() {
                 let Ok(mut v) = state.view.lock() else { break };
                 let r = archive.reader();
@@ -708,6 +722,7 @@ fn follow(
                     v.head != head
                 };
             if need_catalog {
+                monitor.start(Job::Projection);
                 let before_names = v.catalog.name_seq().ok();
                 // Retrying an interrupted replay must also finish durable dirty rooms.
                 match archive
@@ -745,8 +760,15 @@ fn follow(
                     Err(e) => {
                         changed |= v.catalog_ready;
                         v.catalog_ready = false;
-                        catalog_retry.record_failure(&e, now);
-                        catalog_retry.log("Catalog");
+                        catalog_retry.record_failure(&e, Instant::now());
+                        monitor.problem(
+                            Job::Projection,
+                            catalog_retry.reason.unwrap_or("catalog"),
+                            catalog_retry.backoff,
+                        );
+                        if catalog_retry.failures == 1 || catalog_retry.alert {
+                            catalog_retry.log("Catalog");
+                        }
                     }
                 }
             }
@@ -852,6 +874,9 @@ fn follow(
 
         let deadline = {
             let Ok(v) = state.view.lock() else { break };
+            if v.catalog_ready {
+                monitor.published(v.head);
+            }
             let next_wal = wal.observe(&v, Instant::now());
             status.send_modify(|s| {
                 s.catalog_wal = wal.sample;
@@ -953,35 +978,39 @@ async fn stopped(mut rx: watch::Receiver<Notice>) {
 /// The writer is already running. In owner mode neither port contention nor
 /// a broken disposable projection is allowed to take reception down.
 pub async fn run(
-    mut reader: ArchiveReader,
+    reader: ArchiveReader,
     port: u16,
     room: Option<String>,
     retry: bool,
     rx: watch::Receiver<Notice>,
     status: watch::Sender<Status>,
+    monitor: Monitor,
 ) -> Result<()> {
     let mut backoff = INITIAL_BACKOFF;
-    let (listener, (state, articles, events)) = loop {
+    loop {
         if rx.borrow().stop {
             return Ok(());
         }
+        monitor.start(Job::Projection);
         let result = match tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
             Ok(listener) => {
                 let room = room.clone();
-                let (returned, result) = tokio::task::spawn_blocking(move || {
-                    let result = open(reader.archive(), room);
-                    (reader, result)
+                let child = reader.archive().reader();
+                tokio::task::spawn_blocking(move || {
+                    let child = child?;
+                    let view = open(child.archive(), room)?;
+                    Ok((listener, child, view))
                 })
-                .await?;
-                reader = returned;
-                result.map(|v| (listener, v))
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("view startup interrupted")))
             }
             Err(e) => Err(e.into()),
         };
-        match result {
-            Ok(ready) => break ready,
+        let (listener, child, (state, articles, events)) = match result {
+            Ok(ready) => ready,
             Err(e) if !retry => return Err(e),
             Err(_) => {
+                monitor.problem(Job::Projection, "startup", Some(backoff));
                 status.send_modify(|s| {
                     s.state = "retrying";
                     s.failures += 1;
@@ -991,35 +1020,65 @@ pub async fn run(
                 }
                 tokio::select! {_=stopped(rx.clone())=>return Ok(()),_=tokio::time::sleep(backoff)=>{}}
                 backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
+                continue;
             }
+        };
+        let bound = listener.local_addr()?.port();
+        let app = serve_router(state.clone(), bound, articles);
+        eprintln!("Read-only local view: http://127.0.0.1:{bound}/");
+        if let Ok(v) = state.view.lock() {
+            v.search_retry.log("Search");
+            v.names_retry.log("Names");
         }
-    };
-    let port = listener.local_addr()?.port();
-    let app = serve_router(state.clone(), port, articles);
-    eprintln!("Read-only local view: http://127.0.0.1:{port}/");
-    if let Ok(v) = state.view.lock() {
-        v.search_retry.log("Search");
-        v.names_retry.log("Names");
+        let changes = rx.clone();
+        status.send_modify(|s| {
+            s.readers = state.readers.clone();
+            s.port = Some(bound);
+            s.state = "ready";
+        });
+        let started = Instant::now();
+        let worker_status = status.clone();
+        let progress = monitor.clone();
+        let mut worker = tokio::task::spawn_blocking(move || {
+            follow(child, state, changes, worker_status, progress)
+        });
+        let shutdown = rx.clone();
+        let (end, closed) = tokio::sync::oneshot::channel::<()>();
+        let server = std::future::IntoFuture::into_future(
+            axum::serve(listener, app).with_graceful_shutdown(async move {
+                tokio::select! { _=stopped(shutdown)=>{}, _=closed=>{} }
+                events.send_replace(None);
+            }),
+        );
+        tokio::pin!(server);
+        // A stopped projector is restartable only after its server drains.
+        // Never reopen a second publisher over an existing writer or clients.
+        let exit = tokio::select! {
+            result=&mut server=>{result?;worker.await?;return Ok(());}
+            result=&mut worker=>result,
+        };
+        let _ = end.send(());
+        if rx.borrow().stop {
+            exit?;
+            return Ok(());
+        }
+        ensure!(retry, "projection worker stopped");
+        status.send_modify(|s| {
+            s.unavailable();
+            s.restarts += 1;
+            s.consumed = None;
+            s.catalog_wal = None;
+            s.catalog_wal_failed = false;
+        });
+        monitor.problem(Job::Projection, "draining", None);
+        server.await?;
+        if started.elapsed() >= MAX_BACKOFF {
+            backoff = INITIAL_BACKOFF;
+        }
+        monitor.problem(Job::Projection, "worker_exit", Some(backoff));
+        tokio::select! {_=stopped(rx.clone())=>return Ok(()),_=tokio::time::sleep(backoff)=>{}}
+        backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
     }
-    let changes = rx.clone();
-    status.send_modify(|s| {
-        s.readers = state.readers.clone();
-        s.port = Some(port);
-        s.state = "ready";
-    });
-    let worker_status = status.clone();
-    let mut worker =
-        tokio::task::spawn_blocking(move || follow(reader, state, changes, worker_status));
-    let shutdown = rx.clone();
-    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
-        stopped(shutdown).await;
-        events.send_replace(None);
-    });
-    tokio::select! {
-        result=server=>{result?;worker.await?;}
-        result=&mut worker=>{result?;ensure!(rx.borrow().stop,"projection worker stopped");}
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1055,6 +1114,44 @@ mod tests {
         assert_eq!(body["state"], "alert");
         assert_eq!(body["reason"], "corrupt_index");
         assert!(!body.to_string().contains("sensitive payload"));
+    }
+
+    #[tokio::test]
+    async fn stopped_projection_is_reopened_without_replaying_an_old_rebuild() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let archive = Archive::init(dir.path(), "fixture")?;
+        let (notices, rx) = watch::channel(Notice::default());
+        let (state, mut latest) = watch::channel(Status::new(Some(0)));
+        let monitor = Monitor::new(Duration::from_secs(10));
+        monitor.enable(Job::Projection);
+        let job = tokio::spawn(run(
+            archive.reader()?,
+            0,
+            None,
+            true,
+            rx,
+            state,
+            monitor.clone(),
+        ));
+        let control = async {
+            latest.wait_for(|s| s.search_ready).await?;
+            notices.send_modify(|n| n.rebuild += 1);
+            latest.wait_for(|s| s.accepted_rebuild == 1).await?;
+            notices.send_modify(|n| n.interrupt_projection = true);
+            latest.wait_for(|s| s.restarts == 1).await?;
+            notices.send_modify(|n| n.interrupt_projection = false);
+            latest
+                .wait_for(|s| s.restarts == 1 && s.search_ready)
+                .await?;
+            assert_eq!(monitor.snapshot()["projection"]["state"], "idle");
+            assert_eq!(archive.generations()?.count, 2);
+            Ok::<_, anyhow::Error>(())
+        };
+        let result = tokio::time::timeout(Duration::from_secs(12), control).await;
+        notices.send_modify(|n| n.stop = true);
+        job.await??;
+        result??;
+        Ok(())
     }
 
     #[test]
@@ -1111,9 +1208,11 @@ mod tests {
             std::thread::spawn(move || {
                 let rt = tokio::runtime::Runtime::new().unwrap();
                 rt.block_on(async {
-                    tokio::task::spawn_blocking(move || follow(r, s, rx, status))
-                        .await
-                        .unwrap()
+                    tokio::task::spawn_blocking(move || {
+                        follow(r, s, rx, status, Monitor::new(Duration::from_secs(60)))
+                    })
+                    .await
+                    .unwrap()
                 });
             })
         };

@@ -1,5 +1,6 @@
 //! A private, path-free maintenance trigger. Both repository and identity are
 //! chosen by the owner at startup, not by a browser, inbox or client request.
+use crate::owner::monitor::{Job, Monitor};
 use anyhow::{ensure, Context, Result};
 use std::{
     io::{Read, Write},
@@ -97,6 +98,7 @@ fn execute(
     settings: Settings,
     profile: Profile,
     status: watch::Sender<Status>,
+    monitor: Monitor,
 ) -> Result<Report> {
     let (root, (repo, identity)) = settings;
     let a = owner.archive();
@@ -112,10 +114,11 @@ fn execute(
         s.history_error = !saved;
         s.state = State::Running;
     });
-    let result = owner
-        .archive()
-        .reader()
-        .and_then(|current| current.protect_as(&repo, &identity, profile));
+    let result = owner.archive().reader().and_then(|current| {
+        current.protect_with_progress(&repo, &identity, profile, move || {
+            monitor.progress(Job::Protection)
+        })
+    });
     state.finish(&result);
     let saved = writable && state.persist(&root, a).is_ok();
     status.send_modify(|s| {
@@ -135,6 +138,8 @@ pub fn listen(
     settings: Settings,
     status: watch::Sender<Status>,
     retry: bool,
+    monitor: Monitor,
+    repository_lane: std::sync::Arc<tokio::sync::Mutex<()>>,
 ) -> Result<JoinHandle<()>> {
     let reader = std::sync::Arc::new(tokio::sync::Mutex::new(a.reader()?));
     let path = settings.0.join("protect.sock");
@@ -146,10 +151,18 @@ pub fn listen(
         Err(_) if retry => None,
         Err(e) => return Err(e),
     };
+    if matches!(status.borrow().state, State::Failed) {
+        monitor.problem(Job::Protection, "prior_failure", None);
+    }
     Ok(tokio::spawn(async move {
         let mut delay = 500;
         loop {
             let Some(active) = socket.as_ref() else {
+                monitor.problem(
+                    Job::Protection,
+                    "listener_unavailable",
+                    Some(Duration::from_millis(delay)),
+                );
                 status.send_modify(|s| {
                     s.state = State::Unavailable;
                     s.listening = false;
@@ -161,6 +174,11 @@ pub fn listen(
                 socket = crate::owner::Socket::bind(path.clone()).ok();
                 if socket.is_some() {
                     status.send_modify(Status::connected);
+                    if matches!(status.borrow().state, State::Failed) {
+                        monitor.problem(Job::Protection, "prior_failure", None);
+                    } else {
+                        monitor.enable(Job::Protection);
+                    }
                 }
                 continue;
             };
@@ -185,12 +203,17 @@ pub fn listen(
             };
             // One job at a time. A blocking job retains the ownership fence
             // through publication and final telemetry even during shutdown.
+            monitor.waiting(Job::Protection);
+            let permit = repository_lane.clone().lock_owned().await;
+            monitor.start(Job::Protection);
             let paths = settings.clone();
             let updates = status.clone();
+            let progress = monitor.clone();
             let reader = reader.clone();
             let result = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
                 let owner = reader.blocking_lock();
-                execute(&owner, paths, profile, updates)
+                execute(&owner, paths, profile, updates, progress)
             })
             .await
             .unwrap_or_else(|_| {
@@ -202,6 +225,13 @@ pub fn listen(
                 });
                 Err(anyhow::anyhow!("protection job interrupted"))
             });
+            if result.is_err() {
+                monitor.problem(Job::Protection, "backup_failed", None);
+            } else if status.borrow().history_error {
+                monitor.problem(Job::Protection, "telemetry_failed", None);
+            } else {
+                monitor.success(Job::Protection, true);
+            }
             let reply = result.map_err(|err| format!("{err:#}"));
             if let Ok(raw) = serde_json::to_vec(&reply) {
                 let _ = timeout(Duration::from_secs(5), stream.write_all(&raw)).await;

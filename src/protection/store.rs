@@ -22,6 +22,7 @@ use std::{
 use tempfile::NamedTempFile;
 
 pub(super) struct Store {
+    pub(super) progress: super::Progress,
     pub(super) budget: Option<crate::capacity::Budget>,
     base: PathBuf,
     key: x25519::Identity,
@@ -73,9 +74,37 @@ fn load_identity(path: &Path) -> Result<x25519::Identity> {
         .map_err(|_| anyhow::anyhow!("invalid age identity"))
 }
 
-fn measure(file: &mut File) -> Result<Object> {
+/// Long encryption, measurement and decryption passes may spend minutes on
+/// one database member. Signal bytes consumed, not an idle timer tick.
+struct Meter<'a, R> {
+    input: R,
+    progress: &'a super::Progress,
+    bytes: u64,
+}
+impl<R: Read> Read for Meter<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.input.read(buf)?;
+        self.bytes += n as u64;
+        if self.bytes >= 8 * 1024 * 1024 {
+            self.bytes %= 8 * 1024 * 1024;
+            self.progress.advance()?;
+        }
+        Ok(n)
+    }
+}
+impl super::Progress {
+    fn meter<R: Read>(&self, input: R) -> Meter<'_, R> {
+        Meter {
+            input,
+            progress: self,
+            bytes: 0,
+        }
+    }
+}
+
+fn measure(file: &mut File, progress: &super::Progress) -> Result<Object> {
     file.rewind()?;
-    let result = transfer(&mut *file, io::sink())?;
+    let result = transfer(progress.meter(&mut *file), io::sink())?;
     file.rewind()?;
     Ok(result)
 }
@@ -125,6 +154,7 @@ impl Store {
             .expect("HMAC accepts any key size");
         let store = Self {
             budget: None,
+            progress: Default::default(),
             locator,
             base: base.to_path_buf(),
             key,
@@ -178,9 +208,9 @@ impl Store {
         let encryptor =
             age::Encryptor::with_recipients(std::iter::once(&public as &dyn age::Recipient))?;
         let mut writer = encryptor.wrap_output(tmp.as_file_mut())?;
-        let plain = transfer(source, &mut writer)?;
+        let plain = transfer(self.progress.meter(source), &mut writer)?;
         writer.finish()?.sync_all()?;
-        let cipher = measure(tmp.as_file_mut())?;
+        let cipher = measure(tmp.as_file_mut(), &self.progress)?;
         Ok((tmp, plain, cipher))
     }
 
@@ -201,7 +231,8 @@ impl Store {
             bytes: 0,
         };
         let plain = transfer(
-            self.decrypt(&mut reader)?.take(bound.saturating_add(1)),
+            self.decrypt(self.progress.meter(&mut reader))?
+                .take(bound.saturating_add(1)),
             output,
         )?;
         ensure!(
@@ -277,7 +308,7 @@ impl Store {
     }
 
     pub(super) fn metadata(&self, kind: &str, archive: &str, mut file: File) -> Result<Ref> {
-        let expected = measure(&mut file)?;
+        let expected = measure(&mut file, &self.progress)?;
         Ok(self
             .put(self.id(kind, archive, &expected.hash), &expected, file)?
             .0)
@@ -326,11 +357,11 @@ impl Store {
                 let mut temp = tempfile::tempfile()?;
                 let mut encoder = zstd::Encoder::new(&mut temp, 6)?;
                 ensure!(
-                    transfer(&mut source, &mut encoder)? == obj,
+                    transfer(self.progress.meter(&mut source), &mut encoder)? == obj,
                     "source document damaged"
                 );
                 encoder.finish()?;
-                let encoded = measure(&mut temp)?;
+                let encoded = measure(&mut temp, &self.progress)?;
                 if encoded.bytes < obj.bytes {
                     self.put(compressed, &encoded, temp)?
                 } else {
@@ -371,7 +402,10 @@ impl Store {
                 encoded.rewind()?;
                 let mut decoder = zstd::Decoder::new(encoded)?;
                 decoder.window_log_max(25)?;
-                let got = transfer(decoder.take(m.bytes.saturating_add(1)), &mut output)?;
+                let got = transfer(
+                    self.progress.meter(decoder.take(m.bytes.saturating_add(1))),
+                    &mut output,
+                )?;
                 ensure!(
                     got.hash == m.hash && got.bytes == m.bytes,
                     "decoded logical object mismatch"
@@ -386,7 +420,7 @@ impl Store {
         validate_hash(point)?;
         let mut f = file;
         ensure!(
-            f.metadata()?.len() <= MAX_ROOT * 2 && measure(&mut f)?.hash == point,
+            f.metadata()?.len() <= MAX_ROOT * 2 && measure(&mut f, &self.progress)?.hash == point,
             "incorrect root digest"
         );
         let mut bytes = Vec::new();

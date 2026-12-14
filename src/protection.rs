@@ -43,6 +43,22 @@ impl std::fmt::Display for UnresolvedCustody {
 }
 impl std::error::Error for UnresolvedCustody {}
 
+/// Coarse, content-free milestones from a single protection or verification pass.
+/// Not an integrity result. Callbacks must not wait for the writer or do I/O.
+#[derive(Clone, Default)]
+pub(crate) struct Progress(Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>);
+impl Progress {
+    fn new(f: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self(Some(std::sync::Arc::new(f)))
+    }
+    pub(crate) fn advance(&self) -> io::Result<()> {
+        if self.0.as_ref().is_some_and(|f| !f()) {
+            return Err(io::Error::other("verification cancelled"));
+        }
+        Ok(())
+    }
+}
+
 const FORMAT: &str = "wx-protected-2";
 const SEGMENT: u64 = 8192;
 const LINE: u64 = 1024;
@@ -226,7 +242,12 @@ impl<'a> Segments<'a> {
     }
 }
 
-fn snapshot(reader: &ArchiveReader, dest: &Path, profile: Profile) -> Result<Connection> {
+fn snapshot(
+    reader: &ArchiveReader,
+    dest: &Path,
+    profile: Profile,
+    progress: &Progress,
+) -> Result<Connection> {
     // Pin only the SQLite backup phase in the WAL. The long encryption and
     // verification pass uses the private copy, never the owner connection.
     let mut snap = Connection::open(dest)?;
@@ -241,7 +262,10 @@ fn snapshot(reader: &ArchiveReader, dest: &Path, profile: Profile) -> Result<Con
         loop {
             match backup.step(512)? {
                 StepResult::Done => break,
-                StepResult::More => retries = 0,
+                StepResult::More => {
+                    progress.advance()?;
+                    retries = 0;
+                }
                 StepResult::Busy | StepResult::Locked if retries < 100 => {
                     retries += 1;
                     std::thread::sleep(Duration::from_millis(20));
@@ -313,7 +337,25 @@ impl ArchiveReader {
         self.protect_as(repo, identity, Profile::Strict)
     }
     pub fn protect_as(&self, repo: &Path, identity: &Path, profile: Profile) -> Result<Report> {
-        self.protect_inner(repo, identity, profile, || Ok(()))
+        self.protect_inner(repo, identity, profile, Progress::default(), || Ok(()))
+    }
+    pub fn protect_with_progress(
+        &self,
+        repo: &Path,
+        identity: &Path,
+        profile: Profile,
+        advance: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Report> {
+        self.protect_inner(
+            repo,
+            identity,
+            profile,
+            Progress::new(move || {
+                advance();
+                true
+            }),
+            || Ok(()),
+        )
     }
 
     fn protect_inner(
@@ -321,6 +363,7 @@ impl ArchiveReader {
         repo: &Path,
         identity: &Path,
         profile: Profile,
+        progress: Progress,
         after_cut: impl FnOnce() -> Result<()>,
     ) -> Result<Report> {
         let _owner_space = self.0.maintenance(1024 * 1024)?;
@@ -328,7 +371,11 @@ impl ArchiveReader {
         independent(&self.0.root, identity)?;
         // The frozen database, not this preflight sweep, selects members. A
         // concurrent incomplete install can cause a safe retry, never adoption.
-        ensure!(self.0.reverse_scan()?.clean(), UnresolvedCustody);
+        ensure!(
+            self.0.reverse_scan_with(&progress)?.clean(),
+            UnresolvedCustody
+        );
+        progress.advance()?;
         let repo_volume = if repo.try_exists()? {
             repo
         } else {
@@ -339,6 +386,7 @@ impl ArchiveReader {
         let _metadata_space = self.0.reserve_at(repo_volume, 16 * 1024 * 1024)?;
         let mut store = Store::open(repo, identity, true)?;
         store.budget = self.0.budget.clone();
+        store.progress = progress.clone();
         let _pin = self
             .0
             .copy_fence
@@ -356,11 +404,12 @@ impl ArchiveReader {
         let _scratch_space = self
             .0
             .reserve_at(work.path(), database_bytes.saturating_mul(2))?;
-        let snap = snapshot(self, &path, profile)?;
+        let snap = snapshot(self, &path, profile, &progress)?;
+        progress.advance()?;
         let id = read_identity(&snap)?;
         let created_at_ms = now_unix_ms()?;
         after_cut()?;
-        let (positions, gaps) = salvage::inspect(&snap, &id, profile, None)?;
+        let (positions, gaps) = salvage::inspect(&snap, &id, profile, None, &progress)?;
         let cut = head(&snap)?;
         let count = object_revision(&snap)?.try_into()?;
         let coverage = coverage_revision(&snap)?;
@@ -380,6 +429,7 @@ impl ArchiveReader {
             let file = self.object(&obj.hash)?;
             let (m, new) = store.original(&id.uid, revision, obj, file, document)?;
             stats.add(&m, new)?;
+            progress.advance()?;
             segments.push(&m)
         })?;
         self.0.require_store()?;
@@ -433,7 +483,7 @@ fn snapshot_from(
             && id.account == root.account,
         "snapshot source mismatch"
     );
-    let (positions, gaps) = salvage::inspect(&db, &id, profile, report)?;
+    let (positions, gaps) = salvage::inspect(&db, &id, profile, report, &store.progress)?;
     ensure!(
         head(&db)? == root.cut
             && object_revision(&db)? as u64 == root.object_revision
@@ -452,8 +502,23 @@ fn recover(
     install: bool,
     profile: Profile,
     report: Option<&mut dyn Write>,
+    owner: Option<&Archive>,
 ) -> Result<Report> {
     let root = store.root(point)?;
+    // Live rechecks use the authenticated frozen lengths, not the current
+    // size of the source. The database and index coexist during the walk.
+    let _scratch = if let Some(a) = owner {
+        let id = a.identity();
+        ensure!(
+            root.archive == id.uid
+                && root.account == id.account
+                && root.source_incarnation == id.incarnation,
+            "point belongs to another archive instance"
+        );
+        a.reserve_at(work, root.database.bytes.saturating_add(root.index.bytes))?
+    } else {
+        None
+    };
     let path = work.join("archive.db");
     let db = snapshot_from(store, &root, &path, profile, report.map(|out| (point, out)))?;
     let count = root.object_revision;
@@ -498,8 +563,14 @@ fn recover(
             out.sync_all()?;
             sync(shard)?;
         } else {
+            // A compressed member uses its own temporary encoded file.
+            let _encoded = match owner {
+                Some(a) if m.codec == "zstd" => a.reserve_at(work, m.stored.bytes)?,
+                _ => None,
+            };
             store.decode(&m, io::sink())?;
         }
+        store.progress.advance()?;
         stats.add(&m, false)
     })?;
     ensure!(
@@ -533,10 +604,45 @@ fn recover(
 }
 
 pub fn verify(repo: &Path, point: &str, identity: &Path) -> Result<Report> {
-    let store = Store::open(repo, identity, false)?;
+    verify_strict(repo, point, identity, None, Progress::default())
+}
+
+fn verify_strict(
+    repo: &Path,
+    point: &str,
+    identity: &Path,
+    owner: Option<&Archive>,
+    progress: Progress,
+) -> Result<Report> {
+    let _maintenance = if let Some(a) = owner {
+        independent(&a.root, repo)?;
+        independent(&a.root, identity)?;
+        ensure!(
+            !std::env::temp_dir()
+                .canonicalize()?
+                .starts_with(a.root.canonicalize()?),
+            "use a scratch directory outside the archive"
+        );
+        a.maintenance(1024 * 1024)?
+    } else {
+        None
+    };
+    let mut store = Store::open(repo, identity, false)?;
+    store.progress = progress;
     let work = tempfile::tempdir()?;
     independent(repo, work.path())?;
-    recover(&store, point, work.path(), false, Profile::Strict, None)
+    if let Some(a) = owner {
+        independent(&a.root, work.path())?;
+    }
+    recover(
+        &store,
+        point,
+        work.path(),
+        false,
+        Profile::Strict,
+        None,
+        owner,
+    )
 }
 
 pub fn restore(
@@ -564,7 +670,7 @@ pub fn restore_as(
     let tmp = tempfile::Builder::new()
         .prefix(".protected-restore-")
         .tempdir_in(parent)?;
-    let report = recover(&store, point, tmp.path(), true, profile, None)?;
+    let report = recover(&store, point, tmp.path(), true, profile, None, None)?;
     let candidate = Archive::open(tmp.path())?;
     ensure!(
         candidate.identity().uid == report.archive
@@ -623,8 +729,8 @@ pub fn diff_as(
     let right = tempfile::tempdir()?;
     independent(repo, left.path())?;
     independent(repo, right.path())?;
-    let a = recover(&store, before.0, left.path(), false, before.1, None)?;
-    let b = recover(&store, after.0, right.path(), false, after.1, None)?;
+    let a = recover(&store, before.0, left.path(), false, before.1, None, None)?;
+    let b = recover(&store, after.0, right.path(), false, after.1, None, None)?;
     ensure!(a.archive == b.archive, "cannot compare unrelated archives");
     let db = Connection::open_with_flags(
         left.path().join("archive.db"),
