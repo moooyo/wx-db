@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Archive · wx-db</title>
+<style>
+:root{color-scheme:light dark;--bg:#faf9f5;--fg:#242a28;--sub:#626964;--line:#dddcd6;--ink:#195e51;--tint:#e8f1ea;--paper:#fff;--mark:#f6e3a5}
+@media(prefers-color-scheme:dark){:root{--bg:#181d1b;--fg:#eff2ea;--sub:#aeb8b0;--line:#3b4440;--ink:#94d4bf;--tint:#233a34;--paper:#202623;--mark:#66501b}}
+*{box-sizing:border-box}body{background:var(--bg);color:var(--fg);margin:auto;max-width:1180px;padding:0 4vw;font:16px/1.55 system-ui}header,form{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{justify-content:space-between;padding:28px 0 18px}h1{font:600 27px Georgia;margin:0}h1 span{color:var(--ink)}small,#meta,#notice{font-size:13px;color:var(--sub)}form{gap:8px}input,select,button{border-radius:8px;padding:.65em .85em;font:inherit;background:var(--paper);border:1px solid var(--line);color:inherit;min-width:0}button{cursor:pointer}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--ink)}input{width:155px}#text{flex:1 1 250px}#go{background:var(--ink);color:var(--bg);padding-inline:22px}#notice{min-height:24px;margin:12px 0 22px}main{display:grid;grid-template-columns: minmax(0,4fr) minmax(0,6fr);gap:3vw}h2{font:600 19px Georgia;margin:0;padding:0 0 12px;border-bottom:1px solid var(--line)}.list{overflow-y:auto;max-height:calc(100vh - 256px);scrollbar-width:thin}article,.row{border:none;border-bottom:1px solid var(--line);background:none;width:100%;display:block;text-align:left;padding:14px 9px;white-space:pre-wrap;overflow-wrap:anywhere;border-radius:0}.row:hover,.selected{background:var(--tint)}.line{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}small{display:block;margin-bottom:4px}mark{background:var(--mark);color:inherit}p{color:var(--sub)}@media(max-width:750px){main{display:block}input,select{flex:1}#text{flex-basis:100%}#go{width:100%}header{gap:5px}section{margin-bottom:24px}.list{max-height:50vh}}
+</style></head><body>
+<header><h1><span>wx-db</span> / Archive</h1><div id="meta">Opening catalog…</div></header>
+<form><input id="text" placeholder="Search messages" aria-label="Search text" maxlength="200"><input id="room" aria-label="Conversation" placeholder="Conversation"><input id="sender" aria-label="Sender handle" placeholder="Sender handle"><select id="kind" aria-label="Content type"><option value="">All text</option><option value="body">Body</option><option value="forward">Forwards</option><option value="ocr">OCR</option><option value="voice">Voice</option><option value="file">Files</option></select><button id="go">Search</button></form>
+<details><summary>Find a sender by name or pinyin</summary>
+<input id="person" maxlength="120" aria-label="Contact query" placeholder="Name or pinyin"><button id="lookup" type="button">Find</button>
+<div id="people"></div></details>
+<div id="notice" role="status">Read-only · Search imported facts, or enter a conversation alone to browse.</div>
+<main><section><h2>Messages</h2><div class="list" id="results"><p>Search by words, a phrase or a single Han character.</p></div><button id="next" hidden>Next page</button></section><section id="thread"><h2>Conversation</h2><div class="list" id="context"><p>Select a message to see what came before and after.</p></div></section></main>
+<script>
+const el=id=>document.getElementById(id), node=(tag,text)=>{const n=document.createElement(tag);n.textContent=text;return n};
+async function api(path){const r=await fetch(path);if(!r.ok)throw Error('This request could not be completed. Check your query or index status.');return r.json()}
+const note=s=>el('notice').textContent=s, label=m=>[m.room,m.sender,new Date(m.time*1000).toLocaleString()].join(' · ');
+api('/status').then(s=>el('meta').textContent=`${s.catalog.messages} messages · ${s.catalog.unresolved} unresolved · ${s.indexed===null?'Index unavailable':'Index cut '+s.indexed}`).catch(e=>note(e.message));
+let seq=0,selection=0,lookupSeq=0;
+el('lookup').onclick=async()=>{
+  const text=el('person').value.trim(), n=++lookupSeq, box=el('people');
+  box.replaceChildren();
+  if(!text)return;
+  try{
+    const people=await api('/names?'+new URLSearchParams({text}));
+    if(n!==lookupSeq)return;
+    if(!people.length)box.append(node('p','No matching names in this catalog.'));
+    for(const person of people){
+      const b=node('button',person.label+' · '+person.handle+' · '+person.matched_name+' ('+person.period+')');
+      b.onclick=()=>{el('sender').value=person.handle;box.replaceChildren();el('text').focus()};
+      box.append(b);
+    }
+  }catch(e){if(n===lookupSeq)note(e.message)}
+};
+async function show(root,btn){const n=++selection;try{const rows=await api('/context/'+root.handle);if(n!==selection)return;const box=el('context');box.replaceChildren();document.querySelectorAll('.row').forEach(b=>b.classList.toggle('selected',b===btn));let target;
+for(const r of rows){const a=node('article','');a.append(node('small',label(r.message)),node('div',r.message.text));if(r.recalled_by.length)a.append(node('small','Recall recorded'));if(r.handle===root.handle){a.className='selected';target=a}box.append(a)}if(target)target.scrollIntoView({block:'center'})}catch(e){if(n===selection)note(e.message)}}
+function add(root,ev){const b=node('button','');b.className='row';b.append(node('small',label(root.message)));const line=node('span','');line.className='line';if(!ev)line.textContent=root.message.text;else{const bytes=new TextEncoder().encode(ev.text),dec=new TextDecoder();let p=0;if(ev.kind!=='body')line.append(node('small',ev.kind));for(const [a,z] of ev.ranges){line.append(dec.decode(bytes.slice(p,a)),node('mark',dec.decode(bytes.slice(a,z))));p=z}line.append(dec.decode(bytes.slice(p)))}b.append(line);b.onclick=()=>show(root,b);el('results').append(b)}
+async function requestPage(q){
+  const n=++seq;
+  ++selection;
+  el('next').hidden=true;
+  el('results').replaceChildren();
+  el('context').replaceChildren();
+  note('Searching…');
+  try {
+    if(!q.has('text')){
+      if(!q.has('room')||q.size!==1)throw Error('Enter text, or only a conversation.');
+      const rows=await api('/timeline/'+encodeURIComponent(q.get('room')));
+      if(n!==seq)return;
+      rows.forEach(r=>add(r));
+      note('Latest '+rows.length+' messages');
+      return;
+    }
+    const page=await api('/search?'+q);
+    if(n!==seq)return;
+    page.hits.forEach(h=>add(h.root,h.evidence[0]));
+    el('results').scrollTop=0;
+    note(`${page.hits.length} on this page · ${page.total} indexed messages · ${Object.keys(page.facets).length} conversations · ${page.coverage.replaceAll('_',' ')}`);
+    if(page.next_cursor){
+      el('next').hidden=false;
+      el('next').onclick=()=>{q.set('cursor',page.next_cursor);requestPage(q)};
+    }
+  }catch(err){if(n===seq)note(err.message)}
+}
+document.querySelector('form').onsubmit=e=>{
+  e.preventDefault();
+  const q=new URLSearchParams();
+  for(const id of ['text','room','sender','kind']){
+    const value=el(id).value.trim();
+    if(value)q.set(id,value);
+  }
+  requestPage(q);
+};
+</script></body></html>

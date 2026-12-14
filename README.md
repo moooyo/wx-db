@@ -1,35 +1,42 @@
 # wx-db
 
-A local-first personal WeChat archive for standalone macOS or a Mac collector with a Linux archive host.
+A local-first personal archive and searchable catalog. This greenfield Rust implementation is for **fresh, owner-controlled archives**. Do not use it as the only copy of personal data. The prototype's commands, databases and deployment units are not supported. This build reads explicitly provided JSONL, statement CSV and object files. It does not discover, open or modify live WeChat accounts.
 
-## V2 design and delivery
+## Try a complete synthetic archive
 
-- [Final architecture](docs/archive-v2-architecture.md) — what must survive, what can be rebuilt, and how the two deployment modes work.
-- [Implementation and release plan](docs/archive-v2-plan.md) — start at M0, with reproducible tests and explicit release gates.
-- [Search contract](docs/search-architecture.md) — how exact messages, contacts, suggestions and related discussions fit together.
-
-V2 is a fresh implementation for empty archives. The current executable is a **prototype**, not the V2 release. Its behavior, historical performance targets and prior test results are not guarantees of complete capture, correct accounting or recovery. Do not use it as the sole copy of irreplaceable data.
-
-## Prototype quick start
-
-```bash
-# 1. Build the release binary
-cargo build --release -p wx-cli
-
-# 2. Discover local macOS WeChat 4.x accounts and configure your 64-char hex DB key
-./target/release/wx-db inspect-wechat
-./target/release/wx-db key set --account <ACCOUNT_WXID> --hex <64_CHAR_HEX_KEY>
-
-# 3. Verify lock-free snapshot decryption and run an initial sync
-./target/release/wx-db sync --account <ACCOUNT_WXID>
-
-# 4. Launch the standalone daemon (FSEvents live sync + embedded Web UI at http://127.0.0.1:8787/)
-./target/release/wx-db standalone --account <ACCOUNT_WXID> --bind 127.0.0.1:8787
+```sh
+cargo build --release --locked
+bin=target/release/wx-db
+work=$(mktemp -d)
+"$bin" --root "$work/source" init --account sample
+"$bin" --root "$work/source" import tests/fixtures/demo.jsonl
+"$bin" --root "$work/source" search 'iPhone手'
+"$bin" --root "$work/source" names zhangming
+"$bin" --root "$work/source" backup "$work/bundle"
+python3 -I tools/read_bundle.py "$work/bundle"
+"$bin" --root "$work/source" verify-restore "$work/bundle"
+"$bin" --root "$work/restored" restore "$work/bundle"
+"$bin" --root "$work/restored" serve
 ```
 
-## Historical prototype references
+Open `http://127.0.0.1:8787/` on the same trusted, single-user computer. Stop with Ctrl-C. The local UI is read-only, **not authenticated** and never intended for port forwarding or shared hosts. It holds exclusive ownership until stopped. The example writes only to the new temporary directory; retain or remove that directory as appropriate.
 
-The following documents describe earlier research and prototype operations, not the V2 design or release checklist. The prototype referenced [`pandorafuture/wx-cli`](https://github.com/pandorafuture/wx-cli) for WeChat 4.x research.
+- `import` accepts raw [fact envelopes](docs/current-format.md) and commits bounded, independently retryable batches. `sync` advances views. `status` catches up the catalog and `issues` reports pending or unsupported facts. `rebuild` creates a new generation and keeps the previous one on disk. `audit` verifies archived objects and reports missing declarations.
+- `serve --inbox DIR` watches an existing, trusted directory outside the archive for immutable JSONL inputs. Write each file under a temporary name and atomically rename it to a **new** `.jsonl` name. Rejected files remain for inspection; retries are idempotent. Submit a fresh search to see changes.
+- `search` supports `--room`, `--sender`, `--kind`, `--has-image`, `--after`, `--before`, `--exclude`, `--limit`, `--cursor` and `--relevance`. Chronological continuations expire when the query or index changes. Use `context HANDLE` to navigate. `names TEXT --suggest` explicitly requests a contact spelling alternative on a miss. `suggest TEXT --pairs FILE` reads a JSON array of approved Han phrase pairs.
+- `import-csv FILE` preserves an original UTF-8 statement; `ledger` parses it and outputs a JSON report. Totals are separated by currency. Review unresolved candidates, control differences and parse issues. This is not certified accounting software.
+- `put FILE` stores original bytes, `object HASH` streams them to stdout. `export` emits unredacted JSONL, **not** a backup. `backup` makes a **plaintext** bundle. Use [the age wrapper and recovery instructions](docs/current-format.md#recovery) for an encrypted copy.
 
-- [Deployment & Operations Guide](docs/deployment-guide.md)
-- [Research Findings & Lifetime Archive Architecture](docs/research-and-architecture.md)
+## Verification
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --locked --all-targets -- -D warnings
+RUSTFLAGS='-D warnings' cargo test --workspace --locked
+cargo build --release --locked
+python3 -I tools/verify_release.py target/release/wx-db
+cargo run --release --locked --example archive_bench -- 100000
+cargo run --release --locked --example lexical_bench -- --docs 100000
+```
+
+The [delivery report](docs/v2-progress.md) lists tested capabilities, limits, remaining work and the distinction between smoke tests and release qualification. The [architecture](docs/archive-v2-architecture.md), [plan](docs/archive-v2-plan.md) and [search contract](docs/search-architecture.md) describe the target, not a checklist of shipped features. The earlier prototype research, handoff and deployment guide are historical only.

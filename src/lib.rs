@@ -1,0 +1,18 @@
+//! Archive inputs and replaceable views. No live source is required for replay.
+#![forbid(unsafe_code)]
+pub mod archive;
+pub mod catalog;
+pub mod contacts;
+pub mod delivery;
+pub mod inbox;
+pub mod journal;
+pub mod ledger;
+pub mod lexical;
+pub mod model;
+pub mod recovery;
+pub mod search;
+mod services;
+pub mod suggestions;
+
+pub use archive::{Archive, Fact};
+pub use catalog::Catalog;

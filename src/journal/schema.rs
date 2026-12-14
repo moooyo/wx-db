@@ -1,0 +1,510 @@
+//! SQLite schema, format validation, pragmas and deterministic identity helpers for the producer journal.
+
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, ensure, Context, Result};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use sha2::{Digest, Sha256};
+
+use super::types::{CapturePolicy, SpaceBudget};
+
+pub const JOURNAL_FORMAT_ID: &str = "wx-db-v2-journal";
+pub const JOURNAL_FORMAT_VERSION: i64 = 1;
+pub const JOURNAL_DB_FILENAME: &str = "journal.db";
+pub const STAGED_DIR_NAME: &str = "staged";
+
+const REQUIRED_TABLES: &[&str] = &[
+    "journal_metadata",
+    "source_generations",
+    "payloads",
+    "observations",
+    "record_heads",
+    "delivery_leases",
+    "destinations",
+    "destination_incarnations",
+    "receipts",
+    "delivery_rejections",
+    "unrecoverable_gaps",
+    "capture_batches",
+    "coverage_ranges",
+    "extraction_cursors",
+    "object_obligations",
+    "object_receipts",
+];
+
+const SCHEMA_DDL: &str = r#"
+CREATE TABLE journal_metadata (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    format_id TEXT NOT NULL,
+    format_version INTEGER NOT NULL,
+    account_uid TEXT NOT NULL,
+    producer_uid TEXT NOT NULL,
+    next_producer_seq INTEGER NOT NULL CHECK (next_producer_seq >= 1),
+    active_destination TEXT,
+    active_incarnation TEXT,
+    max_fact_bytes INTEGER NOT NULL CHECK (max_fact_bytes >= 0),
+    max_object_bytes INTEGER NOT NULL CHECK (max_object_bytes >= 0),
+    metadata_reserve_bytes INTEGER NOT NULL CHECK (metadata_reserve_bytes >= 0),
+    excluded_relations_json TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE source_generations (
+    generation TEXT PRIMARY KEY,
+    source_namespace TEXT NOT NULL,
+    predecessor TEXT,
+    continuity_reason TEXT NOT NULL,
+    provisional INTEGER NOT NULL CHECK (provisional IN (0, 1)),
+    schema_version TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    FOREIGN KEY (predecessor) REFERENCES source_generations(generation)
+) STRICT;
+
+CREATE TABLE payloads (
+    payload_sha256 TEXT PRIMARY KEY,
+    bytes BLOB NOT NULL,
+    byte_len INTEGER NOT NULL CHECK (byte_len >= 0),
+    created_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE observations (
+    observation_uid TEXT PRIMARY KEY,
+    producer_seq INTEGER NOT NULL UNIQUE CHECK (producer_seq >= 1),
+    prior_uid TEXT,
+    record_uid TEXT NOT NULL,
+    generation TEXT NOT NULL,
+    relation TEXT NOT NULL,
+    local_key TEXT NOT NULL,
+    record_seq INTEGER NOT NULL CHECK (record_seq >= 1),
+    payload_sha256 TEXT NOT NULL,
+    payload_len INTEGER NOT NULL CHECK (payload_len >= 0),
+    observed_at_ms INTEGER NOT NULL,
+    retained INTEGER NOT NULL CHECK (retained IN (0, 1)),
+    rejected INTEGER NOT NULL CHECK (rejected IN (0, 1)),
+    attempts INTEGER NOT NULL CHECK (attempts >= 0),
+    FOREIGN KEY (generation) REFERENCES source_generations(generation),
+    FOREIGN KEY (prior_uid) REFERENCES observations(observation_uid)
+) STRICT;
+
+CREATE INDEX idx_observations_record_seq
+    ON observations(generation, relation, local_key, record_seq);
+CREATE INDEX idx_observations_pending
+    ON observations(retained, rejected, producer_seq);
+CREATE INDEX idx_observations_payload_retained
+    ON observations(payload_sha256, retained);
+
+CREATE TABLE record_heads (
+    generation TEXT NOT NULL,
+    relation TEXT NOT NULL,
+    local_key TEXT NOT NULL,
+    record_uid TEXT NOT NULL,
+    last_observation_uid TEXT NOT NULL,
+    last_payload_sha256 TEXT NOT NULL,
+    record_seq INTEGER NOT NULL CHECK (record_seq >= 1),
+    first_seen_at_ms INTEGER NOT NULL,
+    last_seen_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (generation, relation, local_key),
+    FOREIGN KEY (generation) REFERENCES source_generations(generation),
+    FOREIGN KEY (last_observation_uid) REFERENCES observations(observation_uid)
+) STRICT;
+
+CREATE INDEX idx_record_heads_gen_rel
+    ON record_heads(generation, relation);
+
+CREATE TABLE delivery_leases (
+    observation_uid TEXT PRIMARY KEY,
+    lease_id TEXT NOT NULL,
+    claimed_at_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    FOREIGN KEY (observation_uid) REFERENCES observations(observation_uid)
+) STRICT;
+
+CREATE INDEX idx_delivery_leases_lease_id ON delivery_leases(lease_id);
+CREATE INDEX idx_delivery_leases_expires ON delivery_leases(expires_at_ms);
+
+CREATE TABLE destinations (
+    destination TEXT PRIMARY KEY,
+    active_incarnation TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE destination_incarnations (
+    destination TEXT NOT NULL,
+    incarnation TEXT NOT NULL,
+    predecessor_incarnation TEXT,
+    activated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (destination, incarnation),
+    FOREIGN KEY (destination) REFERENCES destinations(destination)
+) STRICT;
+
+CREATE TABLE receipts (
+    destination TEXT NOT NULL,
+    incarnation TEXT NOT NULL,
+    observation_uid TEXT NOT NULL,
+    receipt_class TEXT NOT NULL,
+    receipt_class_rank INTEGER NOT NULL CHECK (receipt_class_rank BETWEEN 1 AND 4),
+    acked_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (destination, incarnation, observation_uid, receipt_class),
+    FOREIGN KEY (destination, incarnation) REFERENCES destination_incarnations(destination, incarnation),
+    FOREIGN KEY (observation_uid) REFERENCES observations(observation_uid)
+) STRICT;
+
+CREATE INDEX idx_receipts_dest_inc_obs
+    ON receipts(destination, incarnation, observation_uid, receipt_class_rank);
+
+CREATE TABLE delivery_rejections (
+    observation_uid TEXT PRIMARY KEY,
+    destination TEXT NOT NULL,
+    incarnation TEXT NOT NULL,
+    code TEXT NOT NULL,
+    message TEXT NOT NULL,
+    permanent INTEGER NOT NULL CHECK (permanent IN (0, 1)),
+    rejected_at_ms INTEGER NOT NULL,
+    FOREIGN KEY (observation_uid) REFERENCES observations(observation_uid)
+) STRICT;
+
+CREATE TABLE unrecoverable_gaps (
+    destination TEXT NOT NULL,
+    incarnation TEXT NOT NULL,
+    observation_uid TEXT NOT NULL,
+    previous_incarnation TEXT NOT NULL,
+    detected_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (destination, incarnation, observation_uid),
+    FOREIGN KEY (destination, incarnation) REFERENCES destination_incarnations(destination, incarnation),
+    FOREIGN KEY (observation_uid) REFERENCES observations(observation_uid)
+) STRICT;
+
+CREATE TABLE capture_batches (
+    batch_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    generation TEXT NOT NULL,
+    relation TEXT NOT NULL,
+    scanned_count INTEGER NOT NULL CHECK (scanned_count >= 0),
+    mutated_count INTEGER NOT NULL CHECK (mutated_count >= 0),
+    excluded_count INTEGER NOT NULL CHECK (excluded_count >= 0),
+    cursor_value TEXT,
+    coverage_state TEXT NOT NULL,
+    diagnostics TEXT,
+    recorded_at_ms INTEGER NOT NULL,
+    FOREIGN KEY (generation) REFERENCES source_generations(generation)
+) STRICT;
+
+CREATE TABLE coverage_ranges (
+    range_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id INTEGER,
+    generation TEXT NOT NULL,
+    relation TEXT NOT NULL,
+    range_start TEXT NOT NULL,
+    range_end TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('complete', 'partial', 'failed', 'excluded')),
+    scanned_count INTEGER NOT NULL CHECK (scanned_count >= 0),
+    mutated_count INTEGER NOT NULL CHECK (mutated_count >= 0),
+    policy_version TEXT NOT NULL,
+    diagnostics TEXT,
+    recorded_at_ms INTEGER NOT NULL,
+    FOREIGN KEY (batch_id) REFERENCES capture_batches(batch_id),
+    FOREIGN KEY (generation) REFERENCES source_generations(generation)
+) STRICT;
+
+CREATE INDEX idx_coverage_ranges_gen_rel
+    ON coverage_ranges(generation, relation, range_id);
+
+CREATE TABLE extraction_cursors (
+    generation TEXT NOT NULL,
+    relation TEXT NOT NULL,
+    cursor_value TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (generation, relation),
+    FOREIGN KEY (generation) REFERENCES source_generations(generation)
+) STRICT;
+
+CREATE TABLE object_obligations (
+    obligation_id TEXT PRIMARY KEY,
+    observation_uid TEXT NOT NULL,
+    slot TEXT NOT NULL,
+    object_sha256 TEXT,
+    byte_len INTEGER NOT NULL CHECK (byte_len >= 0),
+    state TEXT NOT NULL CHECK (state IN ('staged', 'missing', 'reclaimed')),
+    reason TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    FOREIGN KEY (observation_uid) REFERENCES observations(observation_uid)
+) STRICT;
+
+CREATE INDEX idx_object_obligations_obs
+    ON object_obligations(observation_uid, slot);
+CREATE INDEX idx_object_obligations_sha
+    ON object_obligations(object_sha256, state);
+
+CREATE TABLE object_receipts (
+    destination TEXT NOT NULL,
+    incarnation TEXT NOT NULL,
+    obligation_id TEXT NOT NULL,
+    receipt_class TEXT NOT NULL,
+    receipt_class_rank INTEGER NOT NULL CHECK (receipt_class_rank BETWEEN 1 AND 4),
+    acked_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (destination, incarnation, obligation_id, receipt_class),
+    FOREIGN KEY (destination, incarnation) REFERENCES destination_incarnations(destination, incarnation),
+    FOREIGN KEY (obligation_id) REFERENCES object_obligations(obligation_id)
+) STRICT;
+"#;
+
+pub struct LoadedMetadata {
+    pub space_budget: SpaceBudget,
+    pub capture_policy: CapturePolicy,
+}
+
+/// Validates a non-empty bounded identifier without control characters.
+pub fn validate_non_empty(label: &str, value: &str) -> Result<()> {
+    ensure!(
+        !value.trim().is_empty(),
+        "{label} must be a non-empty string"
+    );
+    ensure!(
+        value.len() <= 512,
+        "{label} exceeds 512-byte identifier limit"
+    );
+    ensure!(
+        !value.chars().any(char::is_control),
+        "{label} must not contain control characters"
+    );
+    Ok(())
+}
+
+/// Returns current wall-clock time in Unix milliseconds.
+pub fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Computes lowercase hex SHA-256 of exact bytes.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+/// Derives a versioned, domain-separated, length-prefixed physical record UID scoped to an account.
+pub fn derive_record_uid(
+    account: &str,
+    generation: &str,
+    relation: &str,
+    local_key: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"wx-db:v2:record_uid:v1");
+    for part in [account, generation, relation, local_key] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    let digest = hex::encode(hasher.finalize());
+    format!("rec_{}", &digest[..32])
+}
+
+/// Validates an existing journal database in READ-ONLY mode so unrecognized or mismatched files are never modified.
+pub fn validate_existing_readonly(
+    db_path: &Path,
+    expected_account: &str,
+    expected_producer: &str,
+) -> Result<LoadedMetadata> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| {
+        format!(
+            "failed to open existing journal read-only at {}",
+            db_path.display()
+        )
+    })?;
+
+    // Verify every required table exists before reading metadata.
+    for table in REQUIRED_TABLES {
+        let present: Option<String> = conn
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                params![table],
+                |row| row.get(0),
+            )
+            .optional()
+            .with_context(|| {
+                format!(
+                    "database at {} is unreadable or unrecognized",
+                    db_path.display()
+                )
+            })?;
+        ensure!(
+            present.is_some(),
+            "refusing partial or unrecognized journal database at {}: missing table `{table}`",
+            db_path.display()
+        );
+    }
+
+    struct RawMetadataRow {
+        format_id: String,
+        format_version: i64,
+        account_uid: String,
+        producer_uid: String,
+        max_fact_bytes: i64,
+        max_object_bytes: i64,
+        metadata_reserve_bytes: i64,
+        excluded_relations_json: String,
+    }
+
+    let row: Option<RawMetadataRow> = conn
+        .query_row(
+            "SELECT format_id, format_version, account_uid, producer_uid,
+                    max_fact_bytes, max_object_bytes, metadata_reserve_bytes,
+                    excluded_relations_json
+               FROM journal_metadata
+              WHERE singleton = 1",
+            [],
+            |r| {
+                Ok(RawMetadataRow {
+                    format_id: r.get(0)?,
+                    format_version: r.get(1)?,
+                    account_uid: r.get(2)?,
+                    producer_uid: r.get(3)?,
+                    max_fact_bytes: r.get(4)?,
+                    max_object_bytes: r.get(5)?,
+                    metadata_reserve_bytes: r.get(6)?,
+                    excluded_relations_json: r.get(7)?,
+                })
+            },
+        )
+        .optional()
+        .context("failed to read journal_metadata")?;
+
+    let RawMetadataRow {
+        format_id,
+        format_version,
+        account_uid,
+        producer_uid,
+        max_fact_bytes,
+        max_object_bytes,
+        metadata_reserve_bytes,
+        excluded_relations_json,
+    } = match row {
+        Some(v) => v,
+        None => bail!(
+            "refusing partial journal database at {}: missing metadata stamp",
+            db_path.display()
+        ),
+    };
+
+    ensure!(
+        format_id == JOURNAL_FORMAT_ID && format_version == JOURNAL_FORMAT_VERSION,
+        "refusing journal with unsupported format `{format_id}` v{format_version} (expected `{JOURNAL_FORMAT_ID}` v{JOURNAL_FORMAT_VERSION})"
+    );
+    ensure!(
+        account_uid == expected_account,
+        "account binding mismatch: journal belongs to `{account_uid}`, requested `{expected_account}`"
+    );
+    ensure!(
+        producer_uid == expected_producer,
+        "producer binding mismatch: journal belongs to `{producer_uid}`, requested `{expected_producer}`"
+    );
+
+    let excluded_relations: Vec<String> = serde_json::from_str(&excluded_relations_json)
+        .context("corrupt excluded_relations_json in journal_metadata")?;
+
+    Ok(LoadedMetadata {
+        space_budget: SpaceBudget {
+            max_fact_bytes: u64::try_from(max_fact_bytes).context("negative max_fact_bytes")?,
+            max_object_bytes: u64::try_from(max_object_bytes)
+                .context("negative max_object_bytes")?,
+            metadata_reserve_bytes: u64::try_from(metadata_reserve_bytes)
+                .context("negative metadata_reserve_bytes")?,
+        },
+        capture_policy: CapturePolicy { excluded_relations },
+    })
+}
+
+/// Applies and verifies durability pragmas required for non-reproducible journal writes.
+pub fn configure_and_verify_pragmas(conn: &Connection) -> Result<()> {
+    conn.busy_timeout(std::time::Duration::from_millis(5_000))
+        .context("failed to set sqlite busy_timeout")?;
+
+    let journal_mode: String = conn
+        .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+        .context("failed to enable WAL mode")?;
+    ensure!(
+        journal_mode.eq_ignore_ascii_case("wal"),
+        "expected SQLite journal_mode=wal, got `{journal_mode}`"
+    );
+
+    conn.execute_batch(
+        "PRAGMA synchronous = FULL;
+         PRAGMA foreign_keys = ON;",
+    )
+    .context("failed to set durability pragmas")?;
+
+    let synchronous: i64 = conn
+        .query_row("PRAGMA synchronous", [], |r| r.get(0))
+        .context("failed to verify PRAGMA synchronous")?;
+    ensure!(
+        synchronous == 2,
+        "expected SQLite synchronous=FULL (2), got {synchronous}"
+    );
+
+    let foreign_keys: i64 = conn
+        .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+        .context("failed to verify PRAGMA foreign_keys")?;
+    ensure!(
+        foreign_keys == 1,
+        "expected SQLite foreign_keys=ON (1), got {foreign_keys}"
+    );
+
+    Ok(())
+}
+
+/// Initializes a brand-new journal schema and metadata stamp in one atomic transaction.
+pub fn initialize_fresh(
+    conn: &mut Connection,
+    account: &str,
+    producer: &str,
+) -> Result<LoadedMetadata> {
+    let budget = SpaceBudget::default();
+    let policy = CapturePolicy::default();
+    let excluded_json = serde_json::to_string(&policy.excluded_relations)?;
+    let now = now_unix_ms();
+
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .context("failed to start journal initialization transaction")?;
+
+    tx.execute_batch(SCHEMA_DDL)
+        .context("failed to initialize journal schema")?;
+
+    tx.execute(
+        "INSERT INTO journal_metadata (
+            singleton, format_id, format_version, account_uid, producer_uid,
+            next_producer_seq, active_destination, active_incarnation,
+            max_fact_bytes, max_object_bytes, metadata_reserve_bytes,
+            excluded_relations_json, created_at_ms
+         ) VALUES (1, ?1, ?2, ?3, ?4, 1, NULL, NULL, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            JOURNAL_FORMAT_ID,
+            JOURNAL_FORMAT_VERSION,
+            account,
+            producer,
+            i64::try_from(budget.max_fact_bytes)?,
+            i64::try_from(budget.max_object_bytes)?,
+            i64::try_from(budget.metadata_reserve_bytes)?,
+            excluded_json,
+            now,
+        ],
+    )
+    .context("failed to stamp journal_metadata")?;
+
+    tx.commit()
+        .context("failed to commit journal initialization transaction")?;
+
+    Ok(LoadedMetadata {
+        space_budget: budget,
+        capture_policy: policy,
+    })
+}
