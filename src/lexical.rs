@@ -208,10 +208,6 @@ impl Lexical {
 
     /// Returns the reader-visible committed sequence number paired with the published snapshot.
     #[inline]
-    pub(crate) fn validate_document(&self, doc: &Document) -> Result<()> {
-        build_tantivy_document(&self.fields, doc).map(|_| ())
-    }
-
     pub fn seq(&self) -> u64 {
         self.published.seq
     }
@@ -335,13 +331,6 @@ impl Lexical {
     ) -> Result<Results> {
         self.snapshot().page(q, dense_budget_bytes, None)
     }
-    pub(crate) fn chronological_page(
-        &self,
-        q: &Query,
-        boundary: Option<(i64, i64, u64)>,
-    ) -> Result<Results> {
-        self.snapshot().chronological_page(q, boundary)
-    }
     pub(crate) fn snapshot(&self) -> LexicalReader {
         LexicalReader {
             fields: self.fields,
@@ -350,17 +339,88 @@ impl Lexical {
     }
 }
 
-impl LexicalReader {
-    pub(crate) fn seq(&self) -> u64 {
+/// Read-only Tantivy lexical reader that never opens an `IndexWriter` or acquires the
+/// exclusive writer lock, suitable for concurrent read-only `wx-db web` and CLI queries.
+pub struct LexicalReadOnly {
+    index: Index,
+    reader: IndexReader,
+    fields: SchemaFields,
+    epoch: String,
+    published: PublishedSnapshot,
+}
+
+impl LexicalReadOnly {
+    /// Opens an existing scoped lexical index read-only and validates its commit metadata.
+    pub fn open(dir: &Path, epoch: &str) -> Result<Self> {
+        if epoch.is_empty() {
+            bail!("lexical index epoch must not be empty");
+        }
+        let directory = MmapDirectory::open(dir)
+            .with_context(|| format!("failed to open lexical index directory {}", dir.display()))?;
+        if !Index::exists(&directory)? {
+            bail!("lexical index does not exist in {}", dir.display());
+        }
+        let index = Index::open(directory)
+            .with_context(|| format!("failed to open Tantivy index in {}", dir.display()))?;
+        let fields = validate_schema(&index.schema())?;
+        let reader = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()?;
+        let published = Self::load_snapshot(&index, &reader, epoch)?;
+        Ok(Self {
+            index,
+            reader,
+            fields,
+            epoch: epoch.to_string(),
+            published,
+        })
+    }
+
+    fn load_snapshot(
+        index: &Index,
+        reader: &IndexReader,
+        epoch: &str,
+    ) -> Result<PublishedSnapshot> {
+        reader.reload()?;
+        let searcher = reader.searcher();
+        let metas = index.load_metas()?;
+        let payload = metas.payload.as_deref().ok_or_else(|| {
+            anyhow!("existing lexical index is missing authoritative commit metadata payload")
+        })?;
+        let meta: CommitMeta = serde_json::from_str(payload)
+            .context("failed to parse lexical index commit metadata payload")?;
+        meta.validate(epoch)?;
+        Ok(PublishedSnapshot {
+            searcher,
+            seq: meta.seq,
+        })
+    }
+
+    /// Reloads the reader to observe new commits and release deleted segment handles.
+    pub fn reload(&mut self) -> Result<()> {
+        self.published = Self::load_snapshot(&self.index, &self.reader, &self.epoch)?;
+        Ok(())
+    }
+
+    pub fn seq(&self) -> u64 {
         self.published.seq
     }
-    pub(crate) fn chronological_page(
-        &self,
-        q: &Query,
-        boundary: Option<(i64, i64, u64)>,
-    ) -> Result<Results> {
-        self.page(q, DEFAULT_DENSE_BUDGET_BYTES, boundary)
+
+    pub fn num_docs(&self) -> u64 {
+        self.published.searcher.num_docs()
     }
+
+    pub fn search(&self, q: &Query) -> Result<Results> {
+        let reader = LexicalReader {
+            fields: self.fields,
+            published: self.published.clone(),
+        };
+        reader.page(q, DEFAULT_DENSE_BUDGET_BYTES, None)
+    }
+}
+
+impl LexicalReader {
     fn page(
         &self,
         q: &Query,

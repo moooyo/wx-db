@@ -1,3 +1,0 @@
-{"uid":"sample:01","account":"sample","producer":"laptop","generation":"first","stream":"message","record":"1","version":1,"observed":1700000001,"payload":{"room":"friends","sender":"peer","time":1700000000,"order":1,"text":"买了iPhone手机壳","server_id":19}}
-{"uid":"sample:02","account":"sample","producer":"laptop","generation":"first","stream":"message","record":"2","version":1,"observed":1700000002,"payload":{"room":"friends","sender":"sample","time":1700000002,"order":2,"text":"收到","reply":19}}
-{"uid":"sample:03","account":"sample","producer":"laptop","generation":"first","stream":"name","record":"3","version":1,"observed":1700000003,"payload":{"handle":"peer","kind":"nick","scope":"global","name":"张明","readings":["zhang ming"]}}

@@ -1,0 +1,2071 @@
+//! Authoritative 11-table `archive.db`, single global `write.lock`, `local_state.json`,
+//! monotonic upserts, snapshot export, and true deletion (`purge`).
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fs::{self, File, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use fs4::FileExt;
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::objects;
+
+pub const SCHEMA_VERSION: i64 = 1;
+const STALE_INCOMING_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+
+const SCHEMA: &str = r#"
+CREATE TABLE meta (
+    singleton   INTEGER PRIMARY KEY CHECK (singleton = 1),
+    archive_uid TEXT NOT NULL,
+    account     TEXT NOT NULL,
+    schema_ver  INTEGER NOT NULL,
+    created_ms  INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE blobs (
+    sha256                   TEXT PRIMARY KEY,
+    bytes                    INTEGER NOT NULL CHECK (bytes >= 0),
+    mime                     TEXT,
+    media_kind               TEXT,
+    status                   TEXT NOT NULL DEFAULT 'missing'
+                             CHECK (status IN ('missing', 'present', 'purged')),
+    ocr_text                 TEXT,
+    transcript_text          TEXT,
+    transcript_segments_json TEXT,
+    enrich_model             TEXT,
+    first_seen_ms            INTEGER NOT NULL,
+    purged_ms                INTEGER,
+    purge_reason             TEXT
+) STRICT;
+
+CREATE TABLE contacts (
+    handle        TEXT PRIMARY KEY,
+    kind          TEXT NOT NULL DEFAULT 'person'
+                  CHECK (kind IN ('person', 'group', 'biz', 'service')),
+    alias_id      TEXT,
+    nickname      TEXT,
+    remark        TEXT,
+    avatar_sha256 TEXT REFERENCES blobs(sha256),
+    raw_json      TEXT,
+    updated_ms    INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE contact_aliases (
+    handle        TEXT NOT NULL,
+    room_id       TEXT NOT NULL DEFAULT '',
+    name          TEXT NOT NULL,
+    first_seen_ms INTEGER NOT NULL,
+    last_seen_ms  INTEGER NOT NULL,
+    PRIMARY KEY (handle, room_id, name)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE messages (
+    id             INTEGER PRIMARY KEY,
+    msg_key        TEXT NOT NULL UNIQUE,
+    source_key     TEXT,
+    room_id        TEXT NOT NULL,
+    sender         TEXT NOT NULL,
+    server_id      INTEGER,
+    msg_type       INTEGER NOT NULL,
+    sub_type       INTEGER NOT NULL DEFAULT 0,
+    sent_ts        INTEGER NOT NULL,
+    sort_seq       INTEGER NOT NULL,
+    outgoing       INTEGER NOT NULL DEFAULT 0,
+    recalled       INTEGER NOT NULL DEFAULT 0,
+    text           TEXT NOT NULL DEFAULT '',
+    reply_to_key   TEXT,
+    forwarded_json TEXT,
+    note           TEXT,
+    tags_json      TEXT,
+    raw_json       TEXT NOT NULL,
+    updated_ms     INTEGER NOT NULL
+) STRICT;
+CREATE INDEX idx_messages_timeline ON messages (room_id, sent_ts, sort_seq, id);
+CREATE INDEX idx_messages_server   ON messages (room_id, server_id) WHERE server_id IS NOT NULL;
+CREATE UNIQUE INDEX idx_messages_source ON messages (source_key) WHERE source_key IS NOT NULL;
+
+CREATE TABLE message_attachments (
+    message_id   INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    slot         TEXT NOT NULL,
+    role         TEXT NOT NULL,
+    quality      TEXT NOT NULL DEFAULT 'none'
+                 CHECK (quality IN ('none', 'thumb', 'original')),
+    blob_sha256  TEXT REFERENCES blobs(sha256),
+    thumb_sha256 TEXT REFERENCES blobs(sha256),
+    filename     TEXT,
+    duration_ms  INTEGER,
+    width        INTEGER,
+    height       INTEGER,
+    PRIMARY KEY (message_id, slot)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX idx_att_blob ON message_attachments (blob_sha256) WHERE blob_sha256 IS NOT NULL;
+
+CREATE TABLE articles (
+    id             INTEGER PRIMARY KEY,
+    canonical_key  TEXT NOT NULL UNIQUE,
+    publisher_id   TEXT NOT NULL,
+    publisher_name TEXT,
+    title          TEXT,
+    author         TEXT,
+    published_ts   INTEGER,
+    canonical_url  TEXT NOT NULL,
+    capture_state  TEXT NOT NULL DEFAULT 'pending'
+                   CHECK (capture_state IN ('pending', 'partial', 'complete', 'blocked', 'deleted', 'failed')),
+    html_sha256    TEXT REFERENCES blobs(sha256),
+    body_text      TEXT NOT NULL DEFAULT '',
+    assets_json    TEXT,
+    note           TEXT,
+    tags_json      TEXT,
+    captured_ms    INTEGER,
+    updated_ms     INTEGER NOT NULL
+) STRICT;
+CREATE INDEX idx_articles_state ON articles (capture_state, updated_ms);
+
+CREATE TABLE article_refs (
+    article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    item_index INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (article_id, message_id, item_index)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE statements (
+    id           INTEGER PRIMARY KEY,
+    blob_sha256  TEXT NOT NULL UNIQUE REFERENCES blobs(sha256),
+    source       TEXT NOT NULL,
+    period_start INTEGER,
+    period_end   INTEGER,
+    filename     TEXT,
+    imported_ms  INTEGER NOT NULL,
+    note         TEXT
+) STRICT;
+
+CREATE TABLE purge_blocklist (
+    entity_kind TEXT NOT NULL,
+    key_hash    TEXT NOT NULL,
+    purged_ms   INTEGER NOT NULL,
+    PRIMARY KEY (entity_kind, key_hash)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE index_dirty (
+    entity_kind TEXT NOT NULL,
+    entity_id   INTEGER NOT NULL,
+    op          TEXT NOT NULL CHECK (op IN ('upsert', 'delete')),
+    PRIMARY KEY (entity_kind, entity_id)
+) STRICT, WITHOUT ROWID;
+"#;
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+/// Canonical directory layout for a single-account archive root.
+#[derive(Debug, Clone)]
+pub struct ArchivePaths {
+    root: PathBuf,
+}
+
+impl ArchivePaths {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.root.join("archive.db")
+    }
+
+    pub fn objects_dir(&self) -> PathBuf {
+        self.root.join("objects")
+    }
+
+    pub fn incoming_dir(&self) -> PathBuf {
+        self.root.join("incoming")
+    }
+
+    pub fn views_dir(&self) -> PathBuf {
+        self.root.join("views")
+    }
+
+    pub fn tantivy_link(&self) -> PathBuf {
+        self.views_dir().join("tantivy")
+    }
+
+    pub fn derivatives_dir(&self) -> PathBuf {
+        self.views_dir().join("derivatives")
+    }
+
+    pub fn local_state_path(&self) -> PathBuf {
+        self.root.join("local_state.json")
+    }
+
+    pub fn write_lock_path(&self) -> PathBuf {
+        self.root.join("write.lock")
+    }
+}
+
+/// Host-local operational state (never backed up; recreated cleanly on a new machine).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LocalState {
+    #[serde(default)]
+    pub last_verify_ms: Option<i64>,
+    #[serde(default)]
+    pub last_backup_ms: Option<i64>,
+    #[serde(default)]
+    pub corrupt_blobs: BTreeSet<String>,
+    #[serde(default)]
+    pub enrich_attempts: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchiveMeta {
+    pub archive_uid: String,
+    pub account: String,
+    pub schema_ver: i64,
+    pub created_ms: i64,
+}
+
+/// Handle to `archive.db`. Read-write instances hold the single global `write.lock`.
+pub struct ArchiveDb {
+    paths: ArchivePaths,
+    conn: Connection,
+    meta: ArchiveMeta,
+    _lock: Option<File>,
+}
+
+impl ArchiveDb {
+    /// Initialize a brand-new archive root. Refuses to overwrite an existing `archive.db`.
+    pub fn init(root: &Path, account: &str) -> Result<Self> {
+        ensure!(!account.trim().is_empty(), "account name must not be empty");
+        let paths = ArchivePaths::new(root);
+        ensure!(
+            !paths.db_path().exists(),
+            "archive already exists at {}",
+            paths.db_path().display()
+        );
+        fs::create_dir_all(paths.objects_dir())?;
+        fs::create_dir_all(paths.incoming_dir())?;
+        fs::create_dir_all(paths.derivatives_dir())?;
+
+        let lock = acquire_write_lock(&paths)?;
+        let conn = Connection::open(paths.db_path())?;
+        configure_conn(&conn, false)?;
+        conn.execute_batch(SCHEMA)?;
+
+        let meta = ArchiveMeta {
+            archive_uid: Uuid::new_v4().to_string(),
+            account: account.trim().to_string(),
+            schema_ver: SCHEMA_VERSION,
+            created_ms: now_ms(),
+        };
+        conn.execute(
+            "INSERT INTO meta (singleton, archive_uid, account, schema_ver, created_ms)
+             VALUES (1, ?1, ?2, ?3, ?4)",
+            params![
+                meta.archive_uid,
+                meta.account,
+                meta.schema_ver,
+                meta.created_ms
+            ],
+        )?;
+
+        let db = Self {
+            paths,
+            conn,
+            meta,
+            _lock: Some(lock),
+        };
+        db.save_local_state(&LocalState::default())?;
+        Ok(db)
+    }
+
+    /// Open an existing archive read-write under the single global `write.lock`.
+    pub fn open(root: &Path) -> Result<Self> {
+        let paths = ArchivePaths::new(root);
+        ensure!(
+            paths.db_path().exists(),
+            "archive not found at {} (run `wx-db init` first)",
+            paths.db_path().display()
+        );
+        let lock = acquire_write_lock(&paths)?;
+        let conn = Connection::open(paths.db_path())?;
+        configure_conn(&conn, false)?;
+        let meta = load_meta(&conn)?;
+        ensure!(
+            meta.schema_ver == SCHEMA_VERSION,
+            "unsupported archive.db schema_ver {} (expected {})",
+            meta.schema_ver,
+            SCHEMA_VERSION
+        );
+        Ok(Self {
+            paths,
+            conn,
+            meta,
+            _lock: Some(lock),
+        })
+    }
+
+    /// Open an existing archive strictly read-only without acquiring `write.lock`.
+    pub fn open_readonly(root: &Path) -> Result<Self> {
+        let paths = ArchivePaths::new(root);
+        ensure!(
+            paths.db_path().exists(),
+            "archive not found at {}",
+            paths.db_path().display()
+        );
+        let conn = Connection::open_with_flags(
+            paths.db_path(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        configure_conn(&conn, true)?;
+        let meta = load_meta(&conn)?;
+        ensure!(
+            meta.schema_ver == SCHEMA_VERSION,
+            "unsupported archive.db schema_ver {} (expected {})",
+            meta.schema_ver,
+            SCHEMA_VERSION
+        );
+        Ok(Self {
+            paths,
+            conn,
+            meta,
+            _lock: None,
+        })
+    }
+
+    pub fn paths(&self) -> &ArchivePaths {
+        &self.paths
+    }
+
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub fn meta(&self) -> &ArchiveMeta {
+        &self.meta
+    }
+
+    pub fn load_local_state(&self) -> Result<LocalState> {
+        let p = self.paths.local_state_path();
+        if !p.exists() {
+            return Ok(LocalState::default());
+        }
+        let raw =
+            fs::read_to_string(&p).with_context(|| format!("failed to read {}", p.display()))?;
+        Ok(serde_json::from_str(&raw).unwrap_or_default())
+    }
+
+    pub fn save_local_state(&self, state: &LocalState) -> Result<()> {
+        let p = self.paths.local_state_path();
+        let parent = p.parent().expect("root dir");
+        fs::create_dir_all(parent)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        let body = serde_json::to_vec_pretty(state)?;
+        tmp.write_all(&body)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&p)?;
+        Ok(())
+    }
+
+    /// Apply a batch of records with monotonic upsert semantics in a single SQLite transaction.
+    pub fn ingest_batch(&mut self, records: &[IngestRecord]) -> Result<IngestStats> {
+        let mut stats = IngestStats::default();
+        if records.is_empty() {
+            return Ok(stats);
+        }
+
+        // 1. Collect all referenced blob hashes and inspect incoming/ outside the write transaction.
+        let mut referenced_blobs: BTreeMap<String, BlobHint> = BTreeMap::new();
+        for rec in records {
+            rec.collect_blob_hints(&mut referenced_blobs);
+        }
+
+        let mut blocked_blobs: BTreeSet<String> = BTreeSet::new();
+        let mut installed_blobs: HashMap<String, u64> = HashMap::new();
+
+        for sha in referenced_blobs.keys() {
+            objects::validate_sha256(sha)?;
+            if self.is_blocklisted("blob", sha)? || self.is_blob_purged(sha)? {
+                objects::remove_incoming(&self.paths, sha);
+                blocked_blobs.insert(sha.clone());
+                stats.skipped_blocklisted += 1;
+                continue;
+            }
+            if let Some(len) = objects::install_from_incoming(&self.paths, sha)? {
+                installed_blobs.insert(sha.clone(), len);
+                stats.blobs_installed += 1;
+            }
+        }
+
+        let now = now_ms();
+        let tx = self.conn.transaction()?;
+
+        // 2. Upsert all referenced blobs FIRST so PRAGMA foreign_keys = ON always succeeds.
+        for (sha, hint) in &referenced_blobs {
+            if blocked_blobs.contains(sha) {
+                continue;
+            }
+            let (status, bytes) = if let Some(&len) = installed_blobs.get(sha) {
+                ("present", len as i64)
+            } else {
+                ("missing", hint.bytes.unwrap_or(0) as i64)
+            };
+            upsert_blob_tx(
+                &tx,
+                sha,
+                bytes,
+                hint.mime.as_deref(),
+                hint.media_kind.as_deref(),
+                status,
+                now,
+            )?;
+        }
+
+        // 3. Apply each record monotonically.
+        for rec in records {
+            match rec {
+                IngestRecord::Blob(b) => {
+                    if blocked_blobs.contains(&b.sha256) {
+                        continue;
+                    }
+                    if b.ocr_text.is_some() || b.transcript_text.is_some() {
+                        update_blob_enrichment_tx(
+                            &tx,
+                            &b.sha256,
+                            b.ocr_text.as_deref(),
+                            b.transcript_text.as_deref(),
+                            b.transcript_segments_json.as_deref(),
+                            b.enrich_model.as_deref(),
+                        )?;
+                    }
+                }
+                IngestRecord::Contact(c) => {
+                    upsert_contact_tx(&tx, c, &blocked_blobs, now)?;
+                    stats.contacts_upserted += 1;
+                }
+                IngestRecord::Message(m) => {
+                    if is_blocklisted_tx(&tx, "message", &m.msg_key)? {
+                        stats.skipped_blocklisted += 1;
+                        continue;
+                    }
+                    upsert_message_tx(&tx, m, &blocked_blobs, now)?;
+                    stats.messages_upserted += 1;
+                }
+                IngestRecord::Recall {
+                    room_id,
+                    target_server_id,
+                } => {
+                    if mark_recalled_by_server_id_tx(&tx, room_id, *target_server_id, now)? {
+                        stats.recalls_applied += 1;
+                    }
+                }
+                IngestRecord::Article(a) => {
+                    if is_blocklisted_tx(&tx, "article", &a.canonical_key)? {
+                        stats.skipped_blocklisted += 1;
+                        continue;
+                    }
+                    upsert_article_tx(&tx, a, &blocked_blobs, now)?;
+                    stats.articles_upserted += 1;
+                }
+                IngestRecord::Statement(s) => {
+                    if blocked_blobs.contains(&s.blob_sha256) {
+                        stats.skipped_blocklisted += 1;
+                        continue;
+                    }
+                    upsert_statement_tx(&tx, s, now)?;
+                    stats.statements_upserted += 1;
+                }
+            }
+        }
+
+        tx.commit()?;
+
+        // Best-effort cleanup of stale unreferenced incoming/ orphans (> 7 days).
+        let _ = objects::sweep_stale_incoming(&self.paths, STALE_INCOMING_AGE);
+
+        Ok(stats)
+    }
+
+    /// Import a local billing CSV directly into `objects/` and `statements`.
+    pub fn import_csv(
+        &mut self,
+        path: &Path,
+        source: &str,
+        period_start: Option<i64>,
+        period_end: Option<i64>,
+        note: Option<String>,
+    ) -> Result<StatementImportReport> {
+        let (sha256, bytes) = objects::put_file(&self.paths, path)?;
+        let filename = path.file_name().map(|s| s.to_string_lossy().to_string());
+        let rec = IngestRecord::Statement(StatementInput {
+            blob_sha256: sha256.clone(),
+            bytes: Some(bytes),
+            source: source.to_string(),
+            period_start,
+            period_end,
+            filename,
+            note,
+        });
+        let stats = self.ingest_batch(&[rec])?;
+        Ok(StatementImportReport {
+            sha256,
+            bytes,
+            inserted: stats.statements_upserted,
+        })
+    }
+
+    /// Update owner note and/or tags on a message or article and enqueue `index_dirty`.
+    pub fn set_annotation(
+        &mut self,
+        entity_kind: &str,
+        id: i64,
+        note: Option<Option<&str>>,
+        tags: Option<&[String]>,
+    ) -> Result<()> {
+        ensure!(
+            matches!(entity_kind, "message" | "article"),
+            "entity_kind must be 'message' or 'article'"
+        );
+        let tx = self.conn.transaction()?;
+        let now = now_ms();
+        let tags_json = tags.map(serde_json::to_string).transpose()?;
+        let table = if entity_kind == "message" {
+            "messages"
+        } else {
+            "articles"
+        };
+        if let Some(note_opt) = note {
+            let changed = tx.execute(
+                &format!("UPDATE {table} SET note = ?1, updated_ms = ?2 WHERE id = ?3"),
+                params![note_opt, now, id],
+            )?;
+            ensure!(changed == 1, "{entity_kind} {id} not found");
+        }
+        if let Some(tj) = tags_json {
+            let changed = tx.execute(
+                &format!("UPDATE {table} SET tags_json = ?1, updated_ms = ?2 WHERE id = ?3"),
+                params![tj, now, id],
+            )?;
+            ensure!(changed == 1, "{entity_kind} {id} not found");
+        }
+        enqueue_dirty_tx(&tx, entity_kind, id, "upsert")?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Export a consistent portable SQLite snapshot via a sibling temp file + atomic rename,
+    /// and optionally write known corrupt object paths for `restic backup --exclude-file`.
+    pub fn snapshot(&self, dest: &Path, corrupt_exclude: Option<&Path>) -> Result<SnapshotReport> {
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+
+        // VACUUM INTO fails if target file exists; create a unique sibling temp path first.
+        let tmp_name = format!(
+            ".archive-snapshot-{}-{}.db",
+            std::process::id(),
+            Uuid::new_v4()
+        );
+        let tmp_path = parent.join(tmp_name);
+        let tmp_str = tmp_path
+            .to_str()
+            .ok_or_else(|| anyhow!("non-UTF-8 snapshot path"))?;
+        let escaped = tmp_str.replace('\'', "''");
+        if let Err(err) = self.conn.execute(&format!("VACUUM INTO '{escaped}'"), []) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+        File::open(&tmp_path)?.sync_all()?;
+        fs::rename(&tmp_path, dest)?;
+
+        let bytes = fs::metadata(dest)?.len();
+        let state = self.load_local_state()?;
+        let corrupt_count = state.corrupt_blobs.len();
+
+        if let Some(excl_path) = corrupt_exclude {
+            if let Some(ep) = excl_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(ep)?;
+            }
+            let mut out = String::new();
+            for sha in &state.corrupt_blobs {
+                out.push_str(&format!("objects/{}/{}\n", &sha[..2], sha));
+            }
+            fs::write(excl_path, out)?;
+        }
+
+        let mut updated = state;
+        updated.last_backup_ms = Some(now_ms());
+        let _ = self.save_local_state(&updated);
+
+        Ok(SnapshotReport {
+            dest: dest.display().to_string(),
+            bytes,
+            corrupt_excluded: corrupt_count,
+        })
+    }
+
+    /// Delete a blob's physical bytes while keeping message text; marks `blobs.status = 'purged'`.
+    pub fn purge_blob(
+        &mut self,
+        sha256: &str,
+        reason: &str,
+        block_rescan: bool,
+    ) -> Result<PurgeBlobReport> {
+        objects::validate_sha256(sha256)?;
+        let now = now_ms();
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE blobs SET status = 'purged', purged_ms = ?1, purge_reason = ?2 WHERE sha256 = ?3",
+            params![now, reason, sha256],
+        )?;
+        ensure!(changed == 1, "blob {sha256} not found in archive.db");
+        if block_rescan {
+            insert_blocklist_tx(&tx, "blob", sha256, now)?;
+        }
+        tx.commit()?;
+
+        objects::remove_object_and_derivatives(&self.paths, sha256)?;
+        objects::remove_incoming(&self.paths, sha256);
+
+        let mut state = self.load_local_state()?;
+        state.corrupt_blobs.remove(sha256);
+        self.save_local_state(&state)?;
+
+        let rel = format!("objects/{}/{}", &sha256[..2], sha256);
+        Ok(PurgeBlobReport {
+            sha256: sha256.to_string(),
+            restic_command: format!(
+                "restic rewrite --exclude \"{rel}\" && restic forget --tag rewrite --prune"
+            ),
+        })
+    }
+
+    /// Completely erase a message or article, enqueue Tantivy deletion, and delete any blobs
+    /// that have zero remaining references across all six reference sites.
+    pub fn purge_record(
+        &mut self,
+        entity_kind: &str,
+        id: i64,
+        block_rescan: bool,
+        vacuum: bool,
+    ) -> Result<PurgeRecordReport> {
+        ensure!(
+            matches!(entity_kind, "message" | "article"),
+            "entity_kind must be 'message' or 'article'"
+        );
+        let now = now_ms();
+        let tx = self.conn.transaction()?;
+
+        let mut candidate_blobs: BTreeSet<String> = BTreeSet::new();
+        let record_key: String;
+
+        if entity_kind == "message" {
+            record_key = tx
+                .query_row("SELECT msg_key FROM messages WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .ok_or_else(|| anyhow!("message {id} not found"))?;
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT blob_sha256, thumb_sha256 FROM message_attachments WHERE message_id = ?1",
+                )?;
+                let mut rows = stmt.query([id])?;
+                while let Some(r) = rows.next()? {
+                    if let Some(s) = r.get::<_, Option<String>>(0)? {
+                        candidate_blobs.insert(s);
+                    }
+                    if let Some(s) = r.get::<_, Option<String>>(1)? {
+                        candidate_blobs.insert(s);
+                    }
+                }
+            }
+            tx.execute("DELETE FROM messages WHERE id = ?1", [id])?;
+        } else {
+            let (ck, html, assets): (String, Option<String>, Option<String>) = tx
+                .query_row(
+                    "SELECT canonical_key, html_sha256, assets_json FROM articles WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?
+                .ok_or_else(|| anyhow!("article {id} not found"))?;
+            record_key = ck;
+            if let Some(h) = html {
+                candidate_blobs.insert(h);
+            }
+            if let Some(ajson) = assets {
+                if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&ajson) {
+                    for v in map.into_values() {
+                        if objects::validate_sha256(&v).is_ok() {
+                            candidate_blobs.insert(v);
+                        }
+                    }
+                }
+            }
+            tx.execute("DELETE FROM articles WHERE id = ?1", [id])?;
+        }
+
+        enqueue_dirty_tx(&tx, entity_kind, id, "delete")?;
+        if block_rescan {
+            insert_blocklist_tx(&tx, entity_kind, &record_key, now)?;
+        }
+
+        // Check ALL 6 blob reference sites before deleting any physical file!
+        let mut deleted_blobs = Vec::new();
+        for sha in candidate_blobs {
+            if blob_ref_count_tx(&tx, &sha)? == 0 {
+                tx.execute("DELETE FROM blobs WHERE sha256 = ?1", [&sha])?;
+                deleted_blobs.push(sha);
+            }
+        }
+
+        tx.commit()?;
+
+        let mut state = self.load_local_state()?;
+        for sha in &deleted_blobs {
+            objects::remove_object_and_derivatives(&self.paths, sha)?;
+            state.corrupt_blobs.remove(sha);
+        }
+        self.save_local_state(&state)?;
+
+        if vacuum {
+            self.conn.execute("VACUUM", [])?;
+        }
+
+        Ok(PurgeRecordReport {
+            entity_kind: entity_kind.to_string(),
+            id,
+            deleted_blobs,
+            blocklisted: block_rescan,
+        })
+    }
+
+    pub fn list_present_blobs(&self) -> Result<Vec<(String, u64)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT sha256, bytes FROM blobs WHERE status = 'present' ORDER BY sha256")?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let sha: String = r.get(0)?;
+            let len: i64 = r.get(1)?;
+            out.push((sha, len as u64));
+        }
+        Ok(out)
+    }
+
+    pub fn blob_status_and_len(&self, sha256: &str) -> Result<Option<(String, u64)>> {
+        let res = self
+            .conn
+            .query_row(
+                "SELECT status, bytes FROM blobs WHERE sha256 = ?1",
+                [sha256],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)),
+            )
+            .optional()?;
+        Ok(res)
+    }
+
+    pub fn update_blob_enrichment(
+        &mut self,
+        sha256: &str,
+        ocr_text: Option<&str>,
+        transcript_text: Option<&str>,
+        transcript_segments_json: Option<&str>,
+        enrich_model: Option<&str>,
+    ) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let affected = update_blob_enrichment_tx(
+            &tx,
+            sha256,
+            ocr_text,
+            transcript_text,
+            transcript_segments_json,
+            enrich_model,
+        )?;
+        tx.commit()?;
+        Ok(affected)
+    }
+
+    pub fn is_blocklisted(&self, entity_kind: &str, key: &str) -> Result<bool> {
+        is_blocklisted_tx(&self.conn, entity_kind, key)
+    }
+
+    fn is_blob_purged(&self, sha256: &str) -> Result<bool> {
+        let status: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT status FROM blobs WHERE sha256 = ?1",
+                [sha256],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(status.as_deref() == Some("purged"))
+    }
+
+    /// Fetch conversation context around `message_id` (up to `before` earlier and `after` later).
+    pub fn message_context(
+        &self,
+        message_id: i64,
+        before: usize,
+        after: usize,
+    ) -> Result<Vec<MessageRow>> {
+        let anchor: Option<(String, i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT room_id, sent_ts, sort_seq FROM messages WHERE id = ?1",
+                [message_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((room_id, sent_ts, sort_seq)) = anchor else {
+            bail!("message {message_id} not found");
+        };
+
+        let mut prev = self.query_messages_sql(
+            "SELECT id, msg_key, room_id, sender, server_id, msg_type, sub_type, sent_ts, sort_seq,
+                    outgoing, recalled, text, reply_to_key, forwarded_json, note, tags_json
+             FROM messages
+             WHERE room_id = ?1
+               AND (sent_ts < ?2 OR (sent_ts = ?2 AND (sort_seq < ?3 OR (sort_seq = ?3 AND id < ?4))))
+             ORDER BY sent_ts DESC, sort_seq DESC, id DESC
+             LIMIT ?5",
+            params![room_id, sent_ts, sort_seq, message_id, before as i64],
+        )?;
+        prev.reverse();
+
+        let center = self.query_messages_sql(
+            "SELECT id, msg_key, room_id, sender, server_id, msg_type, sub_type, sent_ts, sort_seq,
+                    outgoing, recalled, text, reply_to_key, forwarded_json, note, tags_json
+             FROM messages WHERE id = ?1",
+            params![message_id],
+        )?;
+
+        let next = self.query_messages_sql(
+            "SELECT id, msg_key, room_id, sender, server_id, msg_type, sub_type, sent_ts, sort_seq,
+                    outgoing, recalled, text, reply_to_key, forwarded_json, note, tags_json
+             FROM messages
+             WHERE room_id = ?1
+               AND (sent_ts > ?2 OR (sent_ts = ?2 AND (sort_seq > ?3 OR (sort_seq = ?3 AND id > ?4))))
+             ORDER BY sent_ts ASC, sort_seq ASC, id ASC
+             LIMIT ?5",
+            params![room_id, sent_ts, sort_seq, message_id, after as i64],
+        )?;
+
+        prev.extend(center);
+        prev.extend(next);
+        Ok(prev)
+    }
+
+    pub fn room_messages(
+        &self,
+        room_id: &str,
+        before_ts_id: Option<(i64, i64, i64)>,
+        limit: usize,
+    ) -> Result<Vec<MessageRow>> {
+        let mut rows = if let Some((ts, seq, id)) = before_ts_id {
+            self.query_messages_sql(
+                "SELECT id, msg_key, room_id, sender, server_id, msg_type, sub_type, sent_ts, sort_seq,
+                        outgoing, recalled, text, reply_to_key, forwarded_json, note, tags_json
+                 FROM messages
+                 WHERE room_id = ?1
+                   AND (sent_ts < ?2 OR (sent_ts = ?2 AND (sort_seq < ?3 OR (sort_seq = ?3 AND id < ?4))))
+                 ORDER BY sent_ts DESC, sort_seq DESC, id DESC
+                 LIMIT ?5",
+                params![room_id, ts, seq, id, limit as i64],
+            )?
+        } else {
+            self.query_messages_sql(
+                "SELECT id, msg_key, room_id, sender, server_id, msg_type, sub_type, sent_ts, sort_seq,
+                        outgoing, recalled, text, reply_to_key, forwarded_json, note, tags_json
+                 FROM messages
+                 WHERE room_id = ?1
+                 ORDER BY sent_ts DESC, sort_seq DESC, id DESC
+                 LIMIT ?2",
+                params![room_id, limit as i64],
+            )?
+        };
+        rows.reverse();
+        Ok(rows)
+    }
+
+    fn query_messages_sql<P: rusqlite::Params>(
+        &self,
+        sql: &str,
+        params: P,
+    ) -> Result<Vec<MessageRow>> {
+        let mut stmt = self.conn.prepare(sql)?;
+        let mut rows = stmt.query(params)?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let attachments = self.attachments_for_message(id)?;
+            out.push(MessageRow {
+                id,
+                msg_key: r.get(1)?,
+                room_id: r.get(2)?,
+                sender: r.get(3)?,
+                server_id: r.get(4)?,
+                msg_type: r.get(5)?,
+                sub_type: r.get(6)?,
+                sent_ts: r.get(7)?,
+                sort_seq: r.get(8)?,
+                outgoing: r.get::<_, i64>(9)? != 0,
+                recalled: r.get::<_, i64>(10)? != 0,
+                text: r.get(11)?,
+                reply_to_key: r.get(12)?,
+                forwarded_json: r.get(13)?,
+                note: r.get(14)?,
+                tags_json: r.get(15)?,
+                attachments,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn attachments_for_message(&self, message_id: i64) -> Result<Vec<AttachmentRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT ma.slot, ma.role, ma.quality, ma.blob_sha256, ma.thumb_sha256,
+                    ma.filename, ma.duration_ms, ma.width, ma.height,
+                    b.status, b.ocr_text, b.transcript_text, b.transcript_segments_json
+             FROM message_attachments ma
+             LEFT JOIN blobs b ON b.sha256 = ma.blob_sha256
+             WHERE ma.message_id = ?1
+             ORDER BY ma.slot",
+        )?;
+        let mut rows = stmt.query([message_id])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(AttachmentRow {
+                slot: r.get(0)?,
+                role: r.get(1)?,
+                quality: r.get(2)?,
+                blob_sha256: r.get(3)?,
+                thumb_sha256: r.get(4)?,
+                filename: r.get(5)?,
+                duration_ms: r.get(6)?,
+                width: r.get(7)?,
+                height: r.get(8)?,
+                blob_status: r.get(9)?,
+                ocr_text: r.get(10)?,
+                transcript_text: r.get(11)?,
+                transcript_segments_json: r.get(12)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_rooms(&self, limit: usize) -> Result<Vec<RoomSummary>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.room_id,
+                    COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.room_id) AS title,
+                    COALESCE(c.kind, 'person') AS kind,
+                    COUNT(*) AS msg_count,
+                    MAX(m.sent_ts) AS last_ts
+             FROM messages m
+             LEFT JOIN contacts c ON c.handle = m.room_id
+             GROUP BY m.room_id
+             ORDER BY last_ts DESC
+             LIMIT ?1",
+        )?;
+        let mut rows = stmt.query([limit as i64])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(RoomSummary {
+                room_id: r.get(0)?,
+                title: r.get(1)?,
+                kind: r.get(2)?,
+                message_count: r.get(3)?,
+                last_ts: r.get(4)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn status_summary(&self) -> Result<StatusSummary> {
+        let messages: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+        let contacts: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM contacts", [], |r| r.get(0))?;
+        let blobs_present: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM blobs WHERE status = 'present'",
+            [],
+            |r| r.get(0),
+        )?;
+        let blobs_missing: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM blobs WHERE status = 'missing'",
+            [],
+            |r| r.get(0),
+        )?;
+        let blobs_purged: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM blobs WHERE status = 'purged'",
+            [],
+            |r| r.get(0),
+        )?;
+        let articles_total: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM articles", [], |r| r.get(0))?;
+        let articles_pending: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM articles WHERE capture_state IN ('pending', 'partial', 'failed', 'blocked')",
+            [],
+            |r| r.get(0),
+        )?;
+        let statements: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM statements", [], |r| r.get(0))?;
+        let index_dirty: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM index_dirty", [], |r| r.get(0))?;
+        let last_message_ts: Option<i64> =
+            self.conn
+                .query_row("SELECT MAX(sent_ts) FROM messages", [], |r| r.get(0))?;
+        let local = self.load_local_state()?;
+
+        Ok(StatusSummary {
+            archive_uid: self.meta.archive_uid.clone(),
+            account: self.meta.account.clone(),
+            messages,
+            contacts,
+            blobs_present,
+            blobs_missing,
+            blobs_purged,
+            articles_total,
+            articles_pending,
+            statements,
+            index_dirty,
+            last_message_ts,
+            last_verify_ms: local.last_verify_ms,
+            last_backup_ms: local.last_backup_ms,
+            corrupt_blobs: local.corrupt_blobs.len(),
+        })
+    }
+
+    #[cfg(feature = "ledger")]
+    pub fn ledger_report(&self) -> Result<wx_ledger::Report> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT blob_sha256 FROM statements ORDER BY id")?;
+        let mut rows = stmt.query([])?;
+        let mut observations = Vec::new();
+        while let Some(r) = rows.next()? {
+            let sha: String = r.get(0)?;
+            let path = objects::object_path(&self.paths, &sha)?;
+            let bytes = fs::read(&path)
+                .with_context(|| format!("missing statement blob {}", path.display()))?;
+            ensure!(
+                objects::sha256_bytes(&bytes) == sha,
+                "corrupt statement blob {sha}"
+            );
+            observations.extend(wx_ledger::parse_statement(&bytes, &sha)?);
+        }
+        wx_ledger::reconcile(&observations)
+    }
+}
+
+// ============================================================================
+// Input & Output Types
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IngestRecord {
+    Blob(BlobInput),
+    Contact(ContactInput),
+    Message(MessageInput),
+    Recall {
+        room_id: String,
+        target_server_id: i64,
+    },
+    Article(ArticleInput),
+    Statement(StatementInput),
+}
+
+#[derive(Debug, Clone, Default)]
+struct BlobHint {
+    bytes: Option<u64>,
+    mime: Option<String>,
+    media_kind: Option<String>,
+}
+
+impl IngestRecord {
+    fn collect_blob_hints(&self, map: &mut BTreeMap<String, BlobHint>) {
+        let mut add = |sha: &str, bytes: Option<u64>, mime: Option<&str>, mk: Option<&str>| {
+            let e = map.entry(sha.to_string()).or_default();
+            if e.bytes.is_none() {
+                e.bytes = bytes;
+            }
+            if e.mime.is_none() {
+                e.mime = mime.map(str::to_string);
+            }
+            if e.media_kind.is_none() {
+                e.media_kind = mk.map(str::to_string);
+            }
+        };
+        match self {
+            IngestRecord::Blob(b) => {
+                add(
+                    &b.sha256,
+                    b.bytes,
+                    b.mime.as_deref(),
+                    b.media_kind.as_deref(),
+                );
+            }
+            IngestRecord::Contact(c) => {
+                if let Some(av) = &c.avatar_sha256 {
+                    add(av, None, None, Some("image"));
+                }
+            }
+            IngestRecord::Message(m) => {
+                for a in &m.attachments {
+                    if let Some(s) = &a.blob_sha256 {
+                        add(s, a.bytes, a.mime.as_deref(), Some(&a.role));
+                    }
+                    if let Some(t) = &a.thumb_sha256 {
+                        add(t, None, None, Some("image"));
+                    }
+                }
+            }
+            IngestRecord::Article(a) => {
+                if let Some(h) = &a.html_sha256 {
+                    add(h, None, None, Some("html"));
+                }
+                for sha in a.assets.values() {
+                    add(sha, None, None, Some("image"));
+                }
+            }
+            IngestRecord::Statement(s) => {
+                add(&s.blob_sha256, s.bytes, Some("text/csv"), Some("csv"));
+            }
+            IngestRecord::Recall { .. } => {}
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlobInput {
+    pub sha256: String,
+    #[serde(default)]
+    pub bytes: Option<u64>,
+    #[serde(default)]
+    pub mime: Option<String>,
+    #[serde(default)]
+    pub media_kind: Option<String>,
+    #[serde(default)]
+    pub ocr_text: Option<String>,
+    #[serde(default)]
+    pub transcript_text: Option<String>,
+    #[serde(default)]
+    pub transcript_segments_json: Option<String>,
+    #[serde(default)]
+    pub enrich_model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContactInput {
+    pub handle: String,
+    #[serde(default = "default_person_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub alias_id: Option<String>,
+    #[serde(default)]
+    pub nickname: Option<String>,
+    #[serde(default)]
+    pub remark: Option<String>,
+    #[serde(default)]
+    pub avatar_sha256: Option<String>,
+    #[serde(default)]
+    pub room_nicknames: Vec<(String, String)>,
+    #[serde(default)]
+    pub raw_json: Option<String>,
+}
+
+fn default_person_kind() -> String {
+    "person".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttachmentInput {
+    pub slot: String,
+    pub role: String,
+    #[serde(default = "default_none_quality")]
+    pub quality: String,
+    #[serde(default)]
+    pub blob_sha256: Option<String>,
+    #[serde(default)]
+    pub thumb_sha256: Option<String>,
+    #[serde(default)]
+    pub bytes: Option<u64>,
+    #[serde(default)]
+    pub mime: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<i64>,
+    #[serde(default)]
+    pub width: Option<i64>,
+    #[serde(default)]
+    pub height: Option<i64>,
+}
+
+fn default_none_quality() -> String {
+    "none".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageInput {
+    pub msg_key: String,
+    #[serde(default)]
+    pub source_key: Option<String>,
+    pub room_id: String,
+    pub sender: String,
+    #[serde(default)]
+    pub server_id: Option<i64>,
+    pub msg_type: i64,
+    #[serde(default)]
+    pub sub_type: i64,
+    pub sent_ts: i64,
+    pub sort_seq: i64,
+    #[serde(default)]
+    pub outgoing: bool,
+    #[serde(default)]
+    pub recalled: bool,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub reply_to_key: Option<String>,
+    #[serde(default)]
+    pub forwarded_json: Option<String>,
+    #[serde(default)]
+    pub recall_target_server_id: Option<i64>,
+    #[serde(default = "default_raw_json")]
+    pub raw_json: String,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentInput>,
+}
+
+fn default_raw_json() -> String {
+    "{}".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArticleInput {
+    pub canonical_key: String,
+    pub publisher_id: String,
+    #[serde(default)]
+    pub publisher_name: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub published_ts: Option<i64>,
+    pub canonical_url: String,
+    #[serde(default = "default_pending_state")]
+    pub capture_state: String,
+    #[serde(default)]
+    pub html_sha256: Option<String>,
+    #[serde(default)]
+    pub body_text: String,
+    #[serde(default)]
+    pub assets: BTreeMap<String, String>,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub ref_msg_key: Option<String>,
+    #[serde(default)]
+    pub ref_item_index: i64,
+}
+
+fn default_pending_state() -> String {
+    "pending".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatementInput {
+    pub blob_sha256: String,
+    #[serde(default)]
+    pub bytes: Option<u64>,
+    pub source: String,
+    #[serde(default)]
+    pub period_start: Option<i64>,
+    #[serde(default)]
+    pub period_end: Option<i64>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct IngestStats {
+    pub blobs_installed: usize,
+    pub contacts_upserted: usize,
+    pub messages_upserted: usize,
+    pub recalls_applied: usize,
+    pub articles_upserted: usize,
+    pub statements_upserted: usize,
+    pub skipped_blocklisted: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StatementImportReport {
+    pub sha256: String,
+    pub bytes: u64,
+    pub inserted: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SnapshotReport {
+    pub dest: String,
+    pub bytes: u64,
+    pub corrupt_excluded: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PurgeBlobReport {
+    pub sha256: String,
+    pub restic_command: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PurgeRecordReport {
+    pub entity_kind: String,
+    pub id: i64,
+    pub deleted_blobs: Vec<String>,
+    pub blocklisted: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AttachmentRow {
+    pub slot: String,
+    pub role: String,
+    pub quality: String,
+    pub blob_sha256: Option<String>,
+    pub thumb_sha256: Option<String>,
+    pub filename: Option<String>,
+    pub duration_ms: Option<i64>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub blob_status: Option<String>,
+    pub ocr_text: Option<String>,
+    pub transcript_text: Option<String>,
+    pub transcript_segments_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MessageRow {
+    pub id: i64,
+    pub msg_key: String,
+    pub room_id: String,
+    pub sender: String,
+    pub server_id: Option<i64>,
+    pub msg_type: i64,
+    pub sub_type: i64,
+    pub sent_ts: i64,
+    pub sort_seq: i64,
+    pub outgoing: bool,
+    pub recalled: bool,
+    pub text: String,
+    pub reply_to_key: Option<String>,
+    pub forwarded_json: Option<String>,
+    pub note: Option<String>,
+    pub tags_json: Option<String>,
+    pub attachments: Vec<AttachmentRow>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RoomSummary {
+    pub room_id: String,
+    pub title: String,
+    pub kind: String,
+    pub message_count: i64,
+    pub last_ts: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StatusSummary {
+    pub archive_uid: String,
+    pub account: String,
+    pub messages: i64,
+    pub contacts: i64,
+    pub blobs_present: i64,
+    pub blobs_missing: i64,
+    pub blobs_purged: i64,
+    pub articles_total: i64,
+    pub articles_pending: i64,
+    pub statements: i64,
+    pub index_dirty: i64,
+    pub last_message_ts: Option<i64>,
+    pub last_verify_ms: Option<i64>,
+    pub last_backup_ms: Option<i64>,
+    pub corrupt_blobs: usize,
+}
+
+// ============================================================================
+// Internal SQLite & Monotonic Upsert Helpers
+// ============================================================================
+
+fn acquire_write_lock(paths: &ArchivePaths) -> Result<File> {
+    fs::create_dir_all(paths.root())?;
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(paths.write_lock_path())?;
+    file.lock_exclusive()
+        .context("failed to acquire write.lock")?;
+    Ok(file)
+}
+
+fn configure_conn(conn: &Connection, readonly: bool) -> Result<()> {
+    conn.busy_timeout(Duration::from_secs(5))?;
+    if !readonly {
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;",
+        )?;
+    } else {
+        conn.execute_batch("PRAGMA query_only = ON;")?;
+    }
+    Ok(())
+}
+
+fn load_meta(conn: &Connection) -> Result<ArchiveMeta> {
+    conn.query_row(
+        "SELECT archive_uid, account, schema_ver, created_ms FROM meta WHERE singleton = 1",
+        [],
+        |r| {
+            Ok(ArchiveMeta {
+                archive_uid: r.get(0)?,
+                account: r.get(1)?,
+                schema_ver: r.get(2)?,
+                created_ms: r.get(3)?,
+            })
+        },
+    )
+    .context("missing or corrupt archive.db meta table")
+}
+
+fn is_blocklisted_tx(conn: &Connection, entity_kind: &str, key: &str) -> Result<bool> {
+    let key_hash = objects::sha256_bytes(key.as_bytes());
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM purge_blocklist WHERE entity_kind = ?1 AND key_hash = ?2",
+            params![entity_kind, key_hash],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(exists.is_some())
+}
+
+fn insert_blocklist_tx(tx: &Transaction<'_>, entity_kind: &str, key: &str, now: i64) -> Result<()> {
+    let key_hash = objects::sha256_bytes(key.as_bytes());
+    tx.execute(
+        "INSERT OR IGNORE INTO purge_blocklist (entity_kind, key_hash, purged_ms)
+         VALUES (?1, ?2, ?3)",
+        params![entity_kind, key_hash, now],
+    )?;
+    Ok(())
+}
+
+fn enqueue_dirty_tx(tx: &Transaction<'_>, entity_kind: &str, id: i64, op: &str) -> Result<()> {
+    tx.execute(
+        "INSERT INTO index_dirty (entity_kind, entity_id, op) VALUES (?1, ?2, ?3)
+         ON CONFLICT(entity_kind, entity_id) DO UPDATE SET op = excluded.op",
+        params![entity_kind, id, op],
+    )?;
+    Ok(())
+}
+
+fn upsert_blob_tx(
+    tx: &Transaction<'_>,
+    sha256: &str,
+    bytes: i64,
+    mime: Option<&str>,
+    media_kind: Option<&str>,
+    status: &str,
+    now: i64,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO blobs (sha256, bytes, mime, media_kind, status, first_seen_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(sha256) DO UPDATE SET
+           bytes = CASE WHEN excluded.status = 'present' THEN excluded.bytes
+                        WHEN blobs.bytes = 0 THEN excluded.bytes
+                        ELSE blobs.bytes END,
+           mime = COALESCE(blobs.mime, excluded.mime),
+           media_kind = COALESCE(blobs.media_kind, excluded.media_kind),
+           status = CASE WHEN blobs.status = 'purged' THEN 'purged'
+                         WHEN blobs.status = 'present' OR excluded.status = 'present' THEN 'present'
+                         ELSE 'missing' END",
+        params![sha256, bytes, mime, media_kind, status, now],
+    )?;
+    Ok(())
+}
+
+fn update_blob_enrichment_tx(
+    tx: &Transaction<'_>,
+    sha256: &str,
+    ocr_text: Option<&str>,
+    transcript_text: Option<&str>,
+    transcript_segments_json: Option<&str>,
+    enrich_model: Option<&str>,
+) -> Result<usize> {
+    tx.execute(
+        "UPDATE blobs SET
+           ocr_text = COALESCE(?2, ocr_text),
+           transcript_text = COALESCE(?3, transcript_text),
+           transcript_segments_json = COALESCE(?4, transcript_segments_json),
+           enrich_model = COALESCE(?5, enrich_model)
+         WHERE sha256 = ?1",
+        params![
+            sha256,
+            ocr_text,
+            transcript_text,
+            transcript_segments_json,
+            enrich_model
+        ],
+    )?;
+    // Mark every message referencing this blob dirty so Tantivy picks up OCR/transcript.
+    let mut stmt =
+        tx.prepare("SELECT DISTINCT message_id FROM message_attachments WHERE blob_sha256 = ?1")?;
+    let ids: Vec<i64> = stmt
+        .query_map([sha256], |r| r.get(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(stmt);
+    for id in &ids {
+        enqueue_dirty_tx(tx, "message", *id, "upsert")?;
+    }
+    Ok(ids.len())
+}
+
+fn upsert_contact_tx(
+    tx: &Transaction<'_>,
+    c: &ContactInput,
+    blocked_blobs: &BTreeSet<String>,
+    now: i64,
+) -> Result<()> {
+    let avatar = c
+        .avatar_sha256
+        .as_deref()
+        .filter(|s| !blocked_blobs.contains(*s));
+    let kind = match c.kind.as_str() {
+        "person" | "group" | "biz" | "service" => c.kind.as_str(),
+        _ => "person",
+    };
+    tx.execute(
+        "INSERT INTO contacts (handle, kind, alias_id, nickname, remark, avatar_sha256, raw_json, updated_ms)
+         VALUES (?1, ?2, NULLIF(?3, ''), NULLIF(?4, ''), NULLIF(?5, ''), ?6, ?7, ?8)
+         ON CONFLICT(handle) DO UPDATE SET
+           kind = excluded.kind,
+           alias_id = COALESCE(excluded.alias_id, contacts.alias_id),
+           nickname = COALESCE(excluded.nickname, contacts.nickname),
+           remark = COALESCE(excluded.remark, contacts.remark),
+           avatar_sha256 = COALESCE(excluded.avatar_sha256, contacts.avatar_sha256),
+           raw_json = COALESCE(excluded.raw_json, contacts.raw_json),
+           updated_ms = excluded.updated_ms",
+        params![
+            c.handle,
+            kind,
+            c.alias_id.as_deref().unwrap_or(""),
+            c.nickname.as_deref().unwrap_or(""),
+            c.remark.as_deref().unwrap_or(""),
+            avatar,
+            c.raw_json,
+            now
+        ],
+    )?;
+
+    for name in [
+        c.nickname.as_deref(),
+        c.remark.as_deref(),
+        c.alias_id.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !name.trim().is_empty() {
+            record_alias_tx(tx, &c.handle, "", name, now)?;
+        }
+    }
+    for (room_id, rname) in &c.room_nicknames {
+        if !room_id.is_empty() && !rname.trim().is_empty() {
+            record_alias_tx(tx, &c.handle, room_id, rname, now)?;
+        }
+    }
+    Ok(())
+}
+
+fn record_alias_tx(
+    tx: &Transaction<'_>,
+    handle: &str,
+    room_id: &str,
+    name: &str,
+    now: i64,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO contact_aliases (handle, room_id, name, first_seen_ms, last_seen_ms)
+         VALUES (?1, ?2, ?3, ?4, ?4)
+         ON CONFLICT(handle, room_id, name) DO UPDATE SET
+           last_seen_ms = MAX(contact_aliases.last_seen_ms, excluded.last_seen_ms)",
+        params![handle, room_id, name, now],
+    )?;
+    Ok(())
+}
+
+fn upsert_message_tx(
+    tx: &Transaction<'_>,
+    m: &MessageInput,
+    blocked_blobs: &BTreeSet<String>,
+    now: i64,
+) -> Result<i64> {
+    // 1. Resolve existing message by msg_key, or fallback to source_key for late server_id backfill.
+    let existing: Option<(i64, String, i64, String, Option<String>)> = tx
+        .query_row(
+            "SELECT id, msg_key, recalled, text, forwarded_json FROM messages WHERE msg_key = ?1",
+            [&m.msg_key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+
+    let existing = match existing {
+        Some(row) => Some(row),
+        None => match m.source_key.as_deref() {
+            Some(sk) => tx
+                .query_row(
+                    "SELECT id, msg_key, recalled, text, forwarded_json FROM messages WHERE source_key = ?1",
+                    [sk],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?,
+            None => None,
+        },
+    };
+
+    let msg_id = if let Some((id, _old_key, old_recalled, old_text, old_fwd)) = existing {
+        let merged_recalled = (old_recalled != 0 || m.recalled) as i64;
+        // Never overwrite non-empty archived text with a recall notice or empty string.
+        let merged_text = if !old_text.is_empty() && (m.recalled || m.text.is_empty()) {
+            old_text
+        } else if !m.text.is_empty() {
+            m.text.clone()
+        } else {
+            old_text
+        };
+        let merged_fwd = m.forwarded_json.as_deref().or(old_fwd.as_deref());
+
+        tx.execute(
+            "UPDATE messages SET
+               msg_key = ?2,
+               source_key = COALESCE(?3, source_key),
+               server_id = COALESCE(?4, server_id),
+               recalled = ?5,
+               text = ?6,
+               reply_to_key = COALESCE(?7, reply_to_key),
+               forwarded_json = ?8,
+               raw_json = CASE WHEN ?9 = 1 AND length(raw_json) > 2 THEN raw_json ELSE ?10 END,
+               updated_ms = ?11
+             WHERE id = ?1",
+            params![
+                id,
+                m.msg_key,
+                m.source_key,
+                m.server_id,
+                merged_recalled,
+                merged_text,
+                m.reply_to_key,
+                merged_fwd,
+                m.recalled as i64,
+                m.raw_json,
+                now
+            ],
+        )?;
+        id
+    } else {
+        tx.execute(
+            "INSERT INTO messages (
+               msg_key, source_key, room_id, sender, server_id, msg_type, sub_type,
+               sent_ts, sort_seq, outgoing, recalled, text, reply_to_key, forwarded_json,
+               raw_json, updated_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![
+                m.msg_key,
+                m.source_key,
+                m.room_id,
+                m.sender,
+                m.server_id,
+                m.msg_type,
+                m.sub_type,
+                m.sent_ts,
+                m.sort_seq,
+                m.outgoing as i64,
+                m.recalled as i64,
+                m.text,
+                m.reply_to_key,
+                m.forwarded_json,
+                m.raw_json,
+                now
+            ],
+        )?;
+        tx.last_insert_rowid()
+    };
+
+    for att in &m.attachments {
+        upsert_attachment_tx(tx, msg_id, att, blocked_blobs)?;
+    }
+    enqueue_dirty_tx(tx, "message", msg_id, "upsert")?;
+
+    // Handle independent recall notice (msg_type = 10002 with <revokemsg><newmsgid>).
+    if let Some(target_srv) = m
+        .recall_target_server_id
+        .or_else(|| extract_recall_newmsgid(m.msg_type, &m.raw_json, &m.text))
+    {
+        let _ = mark_recalled_by_server_id_tx(tx, &m.room_id, target_srv, now)?;
+    }
+
+    Ok(msg_id)
+}
+
+fn mark_recalled_by_server_id_tx(
+    tx: &Transaction<'_>,
+    room_id: &str,
+    server_id: i64,
+    now: i64,
+) -> Result<bool> {
+    let target: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM messages WHERE room_id = ?1 AND server_id = ?2",
+            params![room_id, server_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(id) = target else {
+        return Ok(false);
+    };
+    tx.execute(
+        "UPDATE messages SET recalled = 1, updated_ms = ?1 WHERE id = ?2",
+        params![now, id],
+    )?;
+    enqueue_dirty_tx(tx, "message", id, "upsert")?;
+    Ok(true)
+}
+
+fn extract_recall_newmsgid(msg_type: i64, raw_json: &str, text: &str) -> Option<i64> {
+    if msg_type != 10002 && msg_type != 10000 {
+        return None;
+    }
+    for haystack in [raw_json, text] {
+        if let Some(start) = haystack.find("<newmsgid>") {
+            let rest = &haystack[start + "<newmsgid>".len()..];
+            if let Some(end) = rest.find("</newmsgid>") {
+                if let Ok(v) = rest[..end].trim().parse::<i64>() {
+                    if v > 0 {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn quality_rank(q: &str) -> u8 {
+    match q {
+        "original" => 2,
+        "thumb" => 1,
+        _ => 0,
+    }
+}
+
+fn upsert_attachment_tx(
+    tx: &Transaction<'_>,
+    message_id: i64,
+    att: &AttachmentInput,
+    blocked_blobs: &BTreeSet<String>,
+) -> Result<()> {
+    let blob_sha = att
+        .blob_sha256
+        .as_deref()
+        .filter(|s| !blocked_blobs.contains(*s));
+    let thumb_sha = att
+        .thumb_sha256
+        .as_deref()
+        .filter(|s| !blocked_blobs.contains(*s));
+    let new_q = match att.quality.as_str() {
+        "original" | "thumb" | "none" => att.quality.as_str(),
+        _ => "none",
+    };
+
+    let existing: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT quality, blob_sha256 FROM message_attachments WHERE message_id = ?1 AND slot = ?2",
+            params![message_id, att.slot],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+
+    if let Some((old_q, old_blob)) = existing {
+        let upgrade = quality_rank(new_q) >= quality_rank(&old_q);
+        let final_q = if upgrade { new_q } else { old_q.as_str() };
+        let final_blob = if upgrade && blob_sha.is_some() {
+            blob_sha
+        } else {
+            old_blob.as_deref()
+        };
+        tx.execute(
+            "UPDATE message_attachments SET
+               quality = ?3,
+               blob_sha256 = ?4,
+               thumb_sha256 = COALESCE(thumb_sha256, ?5),
+               filename = COALESCE(filename, ?6),
+               duration_ms = COALESCE(duration_ms, ?7),
+               width = COALESCE(width, ?8),
+               height = COALESCE(height, ?9)
+             WHERE message_id = ?1 AND slot = ?2",
+            params![
+                message_id,
+                att.slot,
+                final_q,
+                final_blob,
+                thumb_sha,
+                att.filename,
+                att.duration_ms,
+                att.width,
+                att.height
+            ],
+        )?;
+    } else {
+        tx.execute(
+            "INSERT INTO message_attachments (
+               message_id, slot, role, quality, blob_sha256, thumb_sha256,
+               filename, duration_ms, width, height
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                message_id,
+                att.slot,
+                att.role,
+                new_q,
+                blob_sha,
+                thumb_sha,
+                att.filename,
+                att.duration_ms,
+                att.width,
+                att.height
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn article_state_rank(s: &str) -> u8 {
+    match s {
+        "complete" => 4,
+        "partial" => 3,
+        "blocked" | "deleted" => 2,
+        "failed" => 1,
+        _ => 0,
+    }
+}
+
+fn upsert_article_tx(
+    tx: &Transaction<'_>,
+    a: &ArticleInput,
+    blocked_blobs: &BTreeSet<String>,
+    now: i64,
+) -> Result<i64> {
+    let html_sha = a
+        .html_sha256
+        .as_deref()
+        .filter(|s| !blocked_blobs.contains(*s));
+    let filtered_assets: BTreeMap<String, String> = a
+        .assets
+        .iter()
+        .filter(|(_, v)| !blocked_blobs.contains(v.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    let existing: Option<(i64, String, Option<String>)> = tx
+        .query_row(
+            "SELECT id, capture_state, assets_json FROM articles WHERE canonical_key = ?1",
+            [&a.canonical_key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+
+    let article_id = if let Some((id, old_state, old_assets_json)) = existing {
+        let mut merged_assets: BTreeMap<String, String> = old_assets_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        for (k, v) in filtered_assets {
+            merged_assets.entry(k).or_insert(v);
+        }
+        let assets_str = if merged_assets.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&merged_assets)?)
+        };
+
+        let allow_overwrite = a.force
+            || (old_state != "complete"
+                && article_state_rank(&a.capture_state) >= article_state_rank(&old_state));
+
+        if allow_overwrite {
+            let captured_ms = if a.capture_state == "complete" || a.capture_state == "partial" {
+                Some(now)
+            } else {
+                None
+            };
+            tx.execute(
+                "UPDATE articles SET
+                   publisher_name = COALESCE(?2, publisher_name),
+                   title = COALESCE(?3, title),
+                   author = COALESCE(?4, author),
+                   published_ts = COALESCE(?5, published_ts),
+                   capture_state = ?6,
+                   html_sha256 = COALESCE(?7, html_sha256),
+                   body_text = CASE WHEN length(?8) > 0 THEN ?8 ELSE body_text END,
+                   assets_json = COALESCE(?9, assets_json),
+                   captured_ms = COALESCE(?10, captured_ms),
+                   updated_ms = ?11
+                 WHERE id = ?1",
+                params![
+                    id,
+                    a.publisher_name,
+                    a.title,
+                    a.author,
+                    a.published_ts,
+                    a.capture_state,
+                    html_sha,
+                    a.body_text,
+                    assets_str,
+                    captured_ms,
+                    now
+                ],
+            )?;
+        } else {
+            // Keep complete body/HTML protected; still backfill missing metadata if helpful.
+            tx.execute(
+                "UPDATE articles SET
+                   publisher_name = COALESCE(publisher_name, ?2),
+                   title = COALESCE(title, ?3),
+                   author = COALESCE(author, ?4),
+                   published_ts = COALESCE(published_ts, ?5)
+                 WHERE id = ?1",
+                params![id, a.publisher_name, a.title, a.author, a.published_ts],
+            )?;
+        }
+        id
+    } else {
+        let assets_str = if filtered_assets.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&filtered_assets)?)
+        };
+        let captured_ms = if a.capture_state == "complete" || a.capture_state == "partial" {
+            Some(now)
+        } else {
+            None
+        };
+        tx.execute(
+            "INSERT INTO articles (
+               canonical_key, publisher_id, publisher_name, title, author, published_ts,
+               canonical_url, capture_state, html_sha256, body_text, assets_json,
+               captured_ms, updated_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                a.canonical_key,
+                a.publisher_id,
+                a.publisher_name,
+                a.title,
+                a.author,
+                a.published_ts,
+                a.canonical_url,
+                a.capture_state,
+                html_sha,
+                a.body_text,
+                assets_str,
+                captured_ms,
+                now
+            ],
+        )?;
+        tx.last_insert_rowid()
+    };
+
+    if let Some(ref_key) = &a.ref_msg_key {
+        let msg_id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM messages WHERE msg_key = ?1",
+                [ref_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(mid) = msg_id {
+            tx.execute(
+                "INSERT OR IGNORE INTO article_refs (article_id, message_id, item_index)
+                 VALUES (?1, ?2, ?3)",
+                params![article_id, mid, a.ref_item_index],
+            )?;
+        }
+    }
+
+    enqueue_dirty_tx(tx, "article", article_id, "upsert")?;
+    Ok(article_id)
+}
+
+fn upsert_statement_tx(tx: &Transaction<'_>, s: &StatementInput, now: i64) -> Result<()> {
+    tx.execute(
+        "INSERT INTO statements (blob_sha256, source, period_start, period_end, filename, imported_ms, note)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(blob_sha256) DO UPDATE SET
+           period_start = COALESCE(excluded.period_start, statements.period_start),
+           period_end = COALESCE(excluded.period_end, statements.period_end),
+           filename = COALESCE(excluded.filename, statements.filename),
+           note = COALESCE(excluded.note, statements.note)",
+        params![
+            s.blob_sha256,
+            s.source,
+            s.period_start,
+            s.period_end,
+            s.filename,
+            now,
+            s.note
+        ],
+    )?;
+    Ok(())
+}
+
+/// Count references to `sha256` across ALL 6 reference sites in `archive.db`.
+fn blob_ref_count_tx(tx: &Transaction<'_>, sha256: &str) -> Result<i64> {
+    let count: i64 = tx.query_row(
+        "SELECT
+           (SELECT COUNT(*) FROM message_attachments WHERE blob_sha256 = ?1) +
+           (SELECT COUNT(*) FROM message_attachments WHERE thumb_sha256 = ?1) +
+           (SELECT COUNT(*) FROM contacts WHERE avatar_sha256 = ?1) +
+           (SELECT COUNT(*) FROM articles WHERE html_sha256 = ?1) +
+           (SELECT COUNT(*) FROM articles, json_each(articles.assets_json)
+             WHERE articles.assets_json IS NOT NULL AND json_each.value = ?1) +
+           (SELECT COUNT(*) FROM statements WHERE blob_sha256 = ?1)",
+        [sha256],
+        |r| r.get(0),
+    )?;
+    Ok(count)
+}

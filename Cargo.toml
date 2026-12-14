@@ -11,14 +11,15 @@ license = "MIT"
 description = "Local-first personal archive and searchable catalog"
 
 [features]
-default = ["ledger"]
+default = []
 ledger = ["dep:wx-ledger"]
 
 [dependencies]
-age = { version = "=0.12.0", default-features = false }
+aes = "0.8"
 anyhow = "1"
 axum = "0.8"
 base64 = "=0.22.1"
+cbc = "0.1"
 clap = { version = "4", features = ["derive"] }
 ego-tree = "=0.10.0"
 fs4 = "=0.8.4"
@@ -26,9 +27,12 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hex = "0.4"
 hmac = "=0.12.1"
 image = { version = "=0.25.8", default-features = false, features = ["png", "jpeg", "webp"] }
+md-5 = "0.10"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 pinyin = { version = "=0.10.0", default-features = false, features = ["with_tone"] }
 quick-xml = "=0.37.5"
 regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 rusqlite = { version = "0.32", features = ["bundled", "backup", "hooks"] }
 scraper = { version = "=0.24.0", default-features = false }
 serde = { version = "1", features = ["derive"] }

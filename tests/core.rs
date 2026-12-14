@@ -1,0 +1,490 @@
+use std::{collections::BTreeMap, fs};
+
+use anyhow::Result;
+use wx_db::{
+    contacts::ContactIndex,
+    db::{
+        ArchiveDb, ArticleInput, AttachmentInput, BlobInput, ContactInput, IngestRecord,
+        MessageInput,
+    },
+    objects,
+    search::{self, ArticleSearchQuery, MessageSearchQuery},
+};
+
+#[test]
+fn monotonic_upserts_recall_backfill_and_quality_lattice() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut db = ArchiveDb::init(tmp.path(), "owner")?;
+
+    let thumb_bytes = b"thumbnail-bytes";
+    let orig_bytes = b"full-original-image-bytes";
+    let (thumb_sha, thumb_len) = objects::put_bytes(db.paths(), thumb_bytes)?;
+    let (orig_sha, orig_len) = objects::put_bytes(db.paths(), orig_bytes)?;
+
+    // 1. Initial local message without server_id, with thumbnail attachment.
+    db.ingest_batch(&[
+        IngestRecord::Contact(ContactInput {
+            handle: "wxid_alice".into(),
+            kind: "person".into(),
+            alias_id: Some("alice_id".into()),
+            nickname: Some("陈晓明".into()),
+            remark: Some("老陈".into()),
+            avatar_sha256: None,
+            room_nicknames: vec![("room_1".into(), "群主陈".into())],
+            raw_json: None,
+        }),
+        IngestRecord::Message(MessageInput {
+            msg_key: "loc:b1:room_1:42".into(),
+            source_key: Some("b1:room_1:42".into()),
+            room_id: "room_1".into(),
+            sender: "wxid_alice".into(),
+            server_id: None,
+            msg_type: 3,
+            sub_type: 0,
+            sent_ts: 1_700_000_000,
+            sort_seq: 100,
+            outgoing: false,
+            recalled: false,
+            text: "报销单原图已发 iPhone手机".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: r#"{"orig":true}"#.into(),
+            attachments: vec![AttachmentInput {
+                slot: "main".into(),
+                role: "image".into(),
+                quality: "thumb".into(),
+                blob_sha256: Some(thumb_sha.clone()),
+                thumb_sha256: Some(thumb_sha.clone()),
+                bytes: Some(thumb_len),
+                mime: Some("image/jpeg".into()),
+                filename: None,
+                duration_ms: None,
+                width: Some(120),
+                height: Some(90),
+            }],
+        }),
+    ])?;
+
+    // 2. Late server_id backfill + original image upgrade + owner annotation.
+    db.ingest_batch(&[IngestRecord::Message(MessageInput {
+        msg_key: "srv:room_1:9001".into(),
+        source_key: Some("b1:room_1:42".into()),
+        room_id: "room_1".into(),
+        sender: "wxid_alice".into(),
+        server_id: Some(9001),
+        msg_type: 3,
+        sub_type: 0,
+        sent_ts: 1_700_000_000,
+        sort_seq: 100,
+        outgoing: false,
+        recalled: false,
+        text: "报销单原图已发 iPhone手机".into(),
+        reply_to_key: None,
+        forwarded_json: None,
+        recall_target_server_id: None,
+        raw_json: r#"{"backfilled":true}"#.into(),
+        attachments: vec![AttachmentInput {
+            slot: "main".into(),
+            role: "image".into(),
+            quality: "original".into(),
+            blob_sha256: Some(orig_sha.clone()),
+            thumb_sha256: None,
+            bytes: Some(orig_len),
+            mime: Some("image/jpeg".into()),
+            filename: None,
+            duration_ms: None,
+            width: Some(1920),
+            height: Some(1080),
+        }],
+    })])?;
+
+    let msg_count: i64 = db
+        .conn()
+        .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+    assert_eq!(
+        msg_count, 1,
+        "late server_id backfill must upgrade in place"
+    );
+
+    let msg_id: i64 = db.conn().query_row(
+        "SELECT id FROM messages WHERE msg_key = 'srv:room_1:9001'",
+        [],
+        |r| r.get(0),
+    )?;
+    db.set_annotation(
+        "message",
+        msg_id,
+        Some(Some("重点凭证")),
+        Some(&["合同".into()]),
+    )?;
+
+    // 3. Independent recall notice (msg_type 10002) AND a late thumbnail downgrade attempt.
+    db.ingest_batch(&[
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_1:9002".into(),
+            source_key: None,
+            room_id: "room_1".into(),
+            sender: "system".into(),
+            server_id: Some(9002),
+            msg_type: 10002,
+            sub_type: 0,
+            sent_ts: 1_700_000_010,
+            sort_seq: 101,
+            outgoing: false,
+            recalled: false,
+            text: "老陈撤回了一条消息".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: r#"<sysmsg><revokemsg><newmsgid>9001</newmsgid></revokemsg></sysmsg>"#.into(),
+            attachments: vec![],
+        }),
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_1:9001".into(),
+            source_key: Some("b1:room_1:42".into()),
+            room_id: "room_1".into(),
+            sender: "wxid_alice".into(),
+            server_id: Some(9001),
+            msg_type: 3,
+            sub_type: 0,
+            sent_ts: 1_700_000_000,
+            sort_seq: 100,
+            outgoing: false,
+            recalled: true,
+            text: String::new(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![AttachmentInput {
+                slot: "main".into(),
+                role: "image".into(),
+                quality: "thumb".into(),
+                blob_sha256: Some(thumb_sha.clone()),
+                thumb_sha256: None,
+                bytes: Some(thumb_len),
+                mime: None,
+                filename: None,
+                duration_ms: None,
+                width: None,
+                height: None,
+            }],
+        }),
+    ])?;
+
+    let ctx = db.message_context(msg_id, 5, 5)?;
+    let target = ctx.iter().find(|m| m.id == msg_id).expect("target message");
+    assert!(target.recalled, "recall flag must be set");
+    assert_eq!(
+        target.text, "报销单原图已发 iPhone手机",
+        "recalled message must retain original text"
+    );
+    assert_eq!(target.note.as_deref(), Some("重点凭证"));
+    assert_eq!(target.attachments[0].quality, "original");
+    assert_eq!(
+        target.attachments[0].blob_sha256.as_deref(),
+        Some(orig_sha.as_str()),
+        "thumbnail must never downgrade an original"
+    );
+
+    // 4. Rename contact; old nickname stays searchable in ContactIndex.
+    db.ingest_batch(&[IngestRecord::Contact(ContactInput {
+        handle: "wxid_alice".into(),
+        kind: "person".into(),
+        alias_id: None,
+        nickname: Some("陈新名".into()),
+        remark: Some("陈总".into()),
+        avatar_sha256: None,
+        room_nicknames: vec![],
+        raw_json: None,
+    })])?;
+    let cidx = ContactIndex::load(db.conn())?;
+    assert_eq!(cidx.search("chenxiaoming", None, 5)[0].handle, "wxid_alice");
+    assert_eq!(cidx.search("cxm", None, 5)[0].handle, "wxid_alice");
+    assert_eq!(
+        cidx.search("群主陈", Some("room_1"), 5)[0].handle,
+        "wxid_alice"
+    );
+
+    // 5. Article monotonic protection: complete body survives later 404/deleted.
+    let (html_sha, _) = objects::put_bytes(db.paths(), b"<html><body>Complete</body></html>")?;
+    db.ingest_batch(&[IngestRecord::Article(ArticleInput {
+        canonical_key: "mp:biz1:mid1:1".into(),
+        publisher_id: "gh_press".into(),
+        publisher_name: Some("Signal Desk".into()),
+        title: Some("离线存档指南".into()),
+        author: Some("Lin".into()),
+        published_ts: Some(1_700_000_000),
+        canonical_url: "https://mp.weixin.qq.com/s?__biz=biz1&mid=mid1&idx=1".into(),
+        capture_state: "complete".into(),
+        html_sha256: Some(html_sha.clone()),
+        body_text: "完整离线正文 Rust 存档".into(),
+        assets: BTreeMap::new(),
+        force: false,
+        ref_msg_key: Some("srv:room_1:9001".into()),
+        ref_item_index: 0,
+    })])?;
+    db.ingest_batch(&[IngestRecord::Article(ArticleInput {
+        canonical_key: "mp:biz1:mid1:1".into(),
+        publisher_id: "gh_press".into(),
+        publisher_name: None,
+        title: None,
+        author: None,
+        published_ts: None,
+        canonical_url: "https://mp.weixin.qq.com/s?__biz=biz1&mid=mid1&idx=1".into(),
+        capture_state: "deleted".into(),
+        html_sha256: None,
+        body_text: String::new(),
+        assets: BTreeMap::new(),
+        force: false,
+        ref_msg_key: None,
+        ref_item_index: 0,
+    })])?;
+
+    let (state, body): (String, String) = db.conn().query_row(
+        "SELECT capture_state, body_text FROM articles WHERE canonical_key = 'mp:biz1:mid1:1'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(state, "complete");
+    assert_eq!(body, "完整离线正文 Rust 存档");
+
+    // 6. Unified Tantivy incremental sync & full symlink-swapped rebuild.
+    search::sync_dirty(&db)?;
+    let ro = ArchiveDb::open_readonly(tmp.path())?;
+    let mres = search::search_messages(
+        &ro,
+        &MessageSearchQuery {
+            text: "iPhone手".into(),
+            limit: 10,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(mres.total, 1);
+    assert_eq!(mres.facets.get("room_1"), Some(&1));
+
+    let ares = search::search_articles(
+        &ro,
+        &ArticleSearchQuery {
+            text: "离线存档".into(),
+            limit: 10,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(ares.total, 1);
+
+    let rep = search::rebuild(&db)?;
+    assert_eq!(rep.messages_indexed, 2);
+    assert_eq!(rep.articles_indexed, 1);
+    assert!(fs::symlink_metadata(db.paths().tantivy_link())?
+        .file_type()
+        .is_symlink());
+
+    Ok(())
+}
+
+#[test]
+fn same_image_ocr_incoming_verify_snapshot_repair_and_purge() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut db = ArchiveDb::init(tmp.path(), "owner")?;
+
+    // Stage files into incoming/ just like rsync does.
+    let img1_bytes = b"image-one-payload";
+    let img2_bytes = b"image-two-payload";
+    let img1_sha = objects::sha256_bytes(img1_bytes);
+    let img2_sha = objects::sha256_bytes(img2_bytes);
+    for (sha, data) in [
+        (&img1_sha, img1_bytes.as_slice()),
+        (&img2_sha, img2_bytes.as_slice()),
+    ] {
+        let p = objects::incoming_path(db.paths(), sha)?;
+        fs::create_dir_all(p.parent().unwrap())?;
+        fs::write(&p, data)?;
+    }
+
+    // Message 1 has "报销" and "发票" split across TWO different images.
+    // Message 2 has BOTH "报销" and "发票" inside img1 (shared with an article's assets_json).
+    let mut assets = BTreeMap::new();
+    assets.insert("https://mmbiz.qpic.cn/shared".into(), img1_sha.clone());
+
+    db.ingest_batch(&[
+        IngestRecord::Blob(BlobInput {
+            sha256: img1_sha.clone(),
+            bytes: Some(img1_bytes.len() as u64),
+            mime: Some("image/png".into()),
+            media_kind: Some("image".into()),
+            ocr_text: Some("差旅报销电子发票".into()),
+            transcript_text: None,
+            transcript_segments_json: None,
+            enrich_model: Some("vision-1".into()),
+        }),
+        IngestRecord::Blob(BlobInput {
+            sha256: img2_sha.clone(),
+            bytes: Some(img2_bytes.len() as u64),
+            mime: Some("image/png".into()),
+            media_kind: Some("image".into()),
+            ocr_text: Some("纯报销单".into()),
+            transcript_text: None,
+            transcript_segments_json: None,
+            enrich_model: Some("vision-1".into()),
+        }),
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:r1:1".into(),
+            source_key: None,
+            room_id: "r1".into(),
+            sender: "u1".into(),
+            server_id: Some(1),
+            msg_type: 3,
+            sub_type: 0,
+            sent_ts: 100,
+            sort_seq: 1,
+            outgoing: false,
+            recalled: false,
+            text: String::new(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![AttachmentInput {
+                slot: "img1".into(),
+                role: "image".into(),
+                quality: "original".into(),
+                blob_sha256: Some(img1_sha.clone()),
+                thumb_sha256: None,
+                bytes: None,
+                mime: None,
+                filename: None,
+                duration_ms: None,
+                width: None,
+                height: None,
+            }],
+        }),
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:r1:2".into(),
+            source_key: None,
+            room_id: "r1".into(),
+            sender: "u1".into(),
+            server_id: Some(2),
+            msg_type: 3,
+            sub_type: 0,
+            sent_ts: 101,
+            sort_seq: 2,
+            outgoing: false,
+            recalled: false,
+            text: String::new(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![AttachmentInput {
+                slot: "img2".into(),
+                role: "image".into(),
+                quality: "original".into(),
+                blob_sha256: Some(img2_sha.clone()),
+                thumb_sha256: None,
+                bytes: None,
+                mime: None,
+                filename: None,
+                duration_ms: None,
+                width: None,
+                height: None,
+            }],
+        }),
+        IngestRecord::Article(ArticleInput {
+            canonical_key: "mp:shared:1:1".into(),
+            publisher_id: "gh_1".into(),
+            publisher_name: None,
+            title: Some("Shared Asset".into()),
+            author: None,
+            published_ts: Some(102),
+            canonical_url: "https://mp.weixin.qq.com/s/shared".into(),
+            capture_state: "complete".into(),
+            html_sha256: None,
+            body_text: "body".into(),
+            assets,
+            force: false,
+            ref_msg_key: None,
+            ref_item_index: 0,
+        }),
+    ])?;
+    search::sync_dirty(&db)?;
+
+    // Same-image OCR matches only message 1.
+    let res = search::search_messages(
+        &db,
+        &MessageSearchQuery {
+            text: "报销 发票".into(),
+            same_image: true,
+            limit: 10,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(res.total, 1);
+    assert_eq!(res.hits[0].msg_key, "srv:r1:1");
+
+    // Simulate bit-rot on img2, verify -> snapshot (with existing target file!) -> repair.
+    let img2_obj = objects::object_path(db.paths(), &img2_sha)?;
+    fs::write(&img2_obj, b"CORRUPTED-PAYLOAD")?;
+    let vrep = objects::verify_all(&db)?;
+    assert_eq!(vrep.corrupt, vec![img2_sha.clone()]);
+
+    let snap_dest = tmp.path().join("snap/archive.db");
+    let excl = tmp.path().join("snap/corrupt.exclude");
+    fs::create_dir_all(snap_dest.parent().unwrap())?;
+    fs::write(&snap_dest, b"stale-previous-snapshot")?;
+    let srep = db.snapshot(&snap_dest, Some(&excl))?;
+    assert_eq!(srep.corrupt_excluded, 1);
+    assert!(fs::read_to_string(&excl)?.contains(&img2_sha));
+
+    let good_copy = tmp.path().join("restored-img2");
+    fs::write(&good_copy, img2_bytes)?;
+    let rrep = objects::repair_blob(&db, &good_copy)?;
+    assert_eq!(rrep.sha256, img2_sha);
+    assert!(rrep.parked_suspect.is_some());
+    assert!(objects::verify_all(&db)?.corrupt.is_empty());
+
+    // Purge message 1 with blocklist: img1 is STILL referenced by article.assets_json -> MUST survive!
+    let msg1_id: i64 = db.conn().query_row(
+        "SELECT id FROM messages WHERE msg_key = 'srv:r1:1'",
+        [],
+        |r| r.get(0),
+    )?;
+    let prep = db.purge_record("message", msg1_id, true, false)?;
+    assert!(
+        prep.deleted_blobs.is_empty(),
+        "img1 shared in articles.assets_json must NOT be deleted"
+    );
+    assert!(objects::object_path(db.paths(), &img1_sha)?.exists());
+
+    // Attempting to re-ingest purged msg_key is blocked by purge_blocklist.
+    let st = db.ingest_batch(&[IngestRecord::Message(MessageInput {
+        msg_key: "srv:r1:1".into(),
+        source_key: None,
+        room_id: "r1".into(),
+        sender: "u1".into(),
+        server_id: Some(1),
+        msg_type: 1,
+        sub_type: 0,
+        sent_ts: 100,
+        sort_seq: 1,
+        outgoing: false,
+        recalled: false,
+        text: "resurrected?".into(),
+        reply_to_key: None,
+        forwarded_json: None,
+        recall_target_server_id: None,
+        raw_json: "{}".into(),
+        attachments: vec![],
+    })])?;
+    assert_eq!(st.messages_upserted, 0);
+    assert_eq!(st.skipped_blocklisted, 1);
+
+    // Purge blob img2 directly: deletes file, marks purged, verify stays clean.
+    let pblob = db.purge_blob(&img2_sha, "junk video", true)?;
+    assert!(pblob.restic_command.contains("restic rewrite --exclude"));
+    assert!(!objects::object_path(db.paths(), &img2_sha)?.exists());
+    assert!(objects::verify_all(&db)?.missing.is_empty());
+
+    Ok(())
+}
