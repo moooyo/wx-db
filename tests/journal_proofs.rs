@@ -603,8 +603,8 @@ fn oi12_old_incarnation_cannot_acknowledge_or_reclaim_new_incarnation_obligation
 }
 
 #[test]
-fn journal_format_v4_refuses_legacy_v3_without_modification() -> Result<()> {
-    assert_eq!(JOURNAL_FORMAT_VERSION, 4);
+fn journal_format_v5_refuses_v4_without_modification() -> Result<()> {
+    assert_eq!(JOURNAL_FORMAT_VERSION, 5);
     let tmp = TempDir::new()?;
     {
         let _j = Journal::open(tmp.path(), "acct-1", "prod-1")?;
@@ -613,7 +613,7 @@ fn journal_format_v4_refuses_legacy_v3_without_modification() -> Result<()> {
     {
         let conn = Connection::open(&db_path)?;
         conn.execute(
-            "UPDATE journal_metadata SET format_version = 3 WHERE singleton = 1",
+            "UPDATE journal_metadata SET format_version = 4 WHERE singleton = 1",
             [],
         )?;
         // Flush WAL into main DB file so exact byte comparison checks the full file.
@@ -622,10 +622,10 @@ fn journal_format_v4_refuses_legacy_v3_without_modification() -> Result<()> {
     let before = fs::read(&db_path)?;
     let err = Journal::open(tmp.path(), "acct-1", "prod-1")
         .err()
-        .expect("v4 journal must refuse v3 format");
+        .expect("v5 journal must refuse v4 format");
     let msg = err.to_string();
     assert!(
-        msg.contains("v3") && msg.contains("v4"),
+        msg.contains("v4") && msg.contains("v5"),
         "expected format version mismatch error, got: {msg}"
     );
     assert_eq!(fs::read(&db_path)?, before);

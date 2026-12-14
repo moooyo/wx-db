@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use super::types::{CapturePolicy, SpaceBudget};
 
 pub const JOURNAL_FORMAT_ID: &str = "wx-db-v2-journal";
-pub const JOURNAL_FORMAT_VERSION: i64 = 4;
+pub const JOURNAL_FORMAT_VERSION: i64 = 5;
 pub const JOURNAL_DB_FILENAME: &str = "journal.db";
 pub const STAGED_DIR_NAME: &str = "staged";
 
@@ -30,10 +30,12 @@ const REQUIRED_TABLES: &[&str] = &[
     "capture_batches",
     "coverage_ranges",
     "extraction_cursors",
+    "stage_intents",
     "object_obligations",
     "object_obligation_events",
     "object_receipts",
     "object_delivery_state",
+    "live_uploads",
 ];
 
 const REQUIRED_TRIGGERS: &[&str] = &[
@@ -54,6 +56,15 @@ const REQUIRED_TRIGGERS: &[&str] = &[
     "pending_receipt",
     "pending_state",
     "pending_rebind",
+    "upload_stage_insert",
+    "upload_stage_update",
+    "upload_unstage",
+    "upload_fact_receipt",
+    "upload_object_receipt",
+    "upload_failure_insert",
+    "upload_failure_update",
+    "upload_failure_clear",
+    "upload_rebind",
 ];
 
 const SCHEMA_DDL: &str = r#"
@@ -464,6 +475,234 @@ CREATE TABLE object_delivery_state (
 
 CREATE INDEX idx_object_delivery_state_due
     ON object_delivery_state(destination, incarnation, next_attempt_at_ms, obligation_id);
+
+-- Active destination only: unverified staged obligations, their fact-receipt prerequisite,
+-- retry backoff state, and fair-rotation schedule.
+CREATE TABLE live_uploads (
+    obligation_id TEXT PRIMARY KEY REFERENCES object_obligations(obligation_id),
+    observation_uid TEXT NOT NULL REFERENCES observations(observation_uid),
+    producer_seq INTEGER NOT NULL CHECK (producer_seq >= 1),
+    created_at_ms INTEGER NOT NULL,
+    fact_ready INTEGER NOT NULL CHECK (fact_ready IN (0, 1)),
+    failed INTEGER NOT NULL DEFAULT 0 CHECK (failed IN (0, 1)),
+    next_attempt_at_ms INTEGER,
+    ready_at_ms INTEGER NOT NULL,
+    turn_seq INTEGER NOT NULL DEFAULT 0 CHECK (turn_seq >= 0),
+    CHECK (
+        (failed = 0 AND next_attempt_at_ms IS NULL)
+        OR
+        (failed = 1 AND next_attempt_at_ms IS NOT NULL)
+    )
+) STRICT;
+
+CREATE INDEX idx_live_uploads_ready
+    ON live_uploads(ready_at_ms, turn_seq, created_at_ms, producer_seq, obligation_id)
+    WHERE fact_ready = 1 AND failed = 0;
+CREATE INDEX idx_live_uploads_due_retry
+    ON live_uploads(ready_at_ms, turn_seq, created_at_ms, producer_seq, obligation_id)
+    WHERE fact_ready = 1 AND failed = 1;
+CREATE INDEX idx_live_uploads_obs
+    ON live_uploads(observation_uid);
+CREATE INDEX idx_live_uploads_failed
+    ON live_uploads(next_attempt_at_ms, obligation_id)
+    WHERE failed = 1;
+CREATE INDEX idx_live_uploads_failed_id
+    ON live_uploads(obligation_id)
+    WHERE failed = 1;
+CREATE INDEX idx_live_uploads_turn
+    ON live_uploads(turn_seq);
+
+CREATE TRIGGER upload_stage_insert AFTER INSERT ON object_obligations
+WHEN NEW.state = 'staged'
+BEGIN
+    INSERT INTO live_uploads (
+        obligation_id, observation_uid, producer_seq, created_at_ms,
+        fact_ready, failed, next_attempt_at_ms, ready_at_ms, turn_seq
+    )
+    SELECT NEW.obligation_id,
+           NEW.observation_uid,
+           obs.producer_seq,
+           NEW.created_at_ms,
+           EXISTS (
+               SELECT 1 FROM journal_metadata m
+               JOIN receipts f
+                 ON f.destination = m.active_destination
+                AND f.incarnation = m.active_incarnation
+                AND f.observation_uid = NEW.observation_uid
+                AND f.receipt_class = 'fact_received'
+              WHERE m.singleton = 1
+           ),
+           0,
+           NULL,
+           NEW.created_at_ms,
+           0
+      FROM observations obs
+     WHERE obs.observation_uid = NEW.observation_uid;
+END;
+
+CREATE TRIGGER upload_stage_update AFTER UPDATE OF state ON object_obligations
+WHEN OLD.state <> 'staged' AND NEW.state = 'staged'
+ AND NOT EXISTS (
+     SELECT 1 FROM journal_metadata m
+     JOIN object_receipts r
+       ON r.destination = m.active_destination
+      AND r.incarnation = m.active_incarnation
+      AND r.obligation_id = NEW.obligation_id
+      AND r.receipt_class = 'object_verified'
+    WHERE m.singleton = 1
+ )
+BEGIN
+    INSERT INTO live_uploads (
+        obligation_id, observation_uid, producer_seq, created_at_ms,
+        fact_ready, failed, next_attempt_at_ms, ready_at_ms, turn_seq
+    )
+    SELECT NEW.obligation_id,
+           NEW.observation_uid,
+           obs.producer_seq,
+           NEW.created_at_ms,
+           EXISTS (
+               SELECT 1 FROM journal_metadata m
+               JOIN receipts f
+                 ON f.destination = m.active_destination
+                AND f.incarnation = m.active_incarnation
+                AND f.observation_uid = NEW.observation_uid
+                AND f.receipt_class = 'fact_received'
+              WHERE m.singleton = 1
+           ),
+           CASE WHEN s.obligation_id IS NOT NULL THEN 1 ELSE 0 END,
+           s.next_attempt_at_ms,
+           COALESCE(s.next_attempt_at_ms, NEW.created_at_ms),
+           0
+      FROM observations obs
+      LEFT JOIN journal_metadata m ON m.singleton = 1
+      LEFT JOIN object_delivery_state s
+        ON s.destination = m.active_destination
+       AND s.incarnation = m.active_incarnation
+       AND s.obligation_id = NEW.obligation_id
+     WHERE obs.observation_uid = NEW.observation_uid;
+END;
+
+CREATE TRIGGER upload_unstage AFTER UPDATE OF state ON object_obligations
+WHEN OLD.state = 'staged' AND NEW.state <> 'staged'
+BEGIN
+    DELETE FROM live_uploads WHERE obligation_id = OLD.obligation_id;
+END;
+
+CREATE TRIGGER upload_fact_receipt AFTER INSERT ON receipts
+WHEN NEW.receipt_class = 'fact_received'
+ AND EXISTS (
+     SELECT 1 FROM journal_metadata
+      WHERE singleton = 1
+        AND active_destination = NEW.destination
+        AND active_incarnation = NEW.incarnation
+ )
+BEGIN
+    UPDATE live_uploads
+       SET fact_ready = 1
+     WHERE observation_uid = NEW.observation_uid
+       AND fact_ready = 0;
+END;
+
+CREATE TRIGGER upload_object_receipt AFTER INSERT ON object_receipts
+WHEN NEW.receipt_class = 'object_verified'
+ AND EXISTS (
+     SELECT 1 FROM journal_metadata
+      WHERE singleton = 1
+        AND active_destination = NEW.destination
+        AND active_incarnation = NEW.incarnation
+ )
+BEGIN
+    DELETE FROM live_uploads WHERE obligation_id = NEW.obligation_id;
+END;
+
+CREATE TRIGGER upload_failure_insert AFTER INSERT ON object_delivery_state
+WHEN EXISTS (
+    SELECT 1 FROM journal_metadata
+     WHERE singleton = 1
+       AND active_destination = NEW.destination
+       AND active_incarnation = NEW.incarnation
+)
+BEGIN
+    UPDATE live_uploads
+       SET failed = 1,
+           next_attempt_at_ms = NEW.next_attempt_at_ms,
+           ready_at_ms = NEW.next_attempt_at_ms,
+           turn_seq = 0
+     WHERE obligation_id = NEW.obligation_id;
+END;
+
+CREATE TRIGGER upload_failure_update AFTER UPDATE OF consecutive_failures, next_attempt_at_ms ON object_delivery_state
+WHEN EXISTS (
+    SELECT 1 FROM journal_metadata
+     WHERE singleton = 1
+       AND active_destination = NEW.destination
+       AND active_incarnation = NEW.incarnation
+)
+BEGIN
+    UPDATE live_uploads
+       SET failed = 1,
+           next_attempt_at_ms = NEW.next_attempt_at_ms,
+           ready_at_ms = NEW.next_attempt_at_ms,
+           turn_seq = 0
+     WHERE obligation_id = NEW.obligation_id;
+END;
+
+CREATE TRIGGER upload_failure_clear AFTER DELETE ON object_delivery_state
+WHEN EXISTS (
+    SELECT 1 FROM journal_metadata
+     WHERE singleton = 1
+       AND active_destination = OLD.destination
+       AND active_incarnation = OLD.incarnation
+)
+BEGIN
+    UPDATE live_uploads
+       SET failed = 0,
+           next_attempt_at_ms = NULL,
+           ready_at_ms = created_at_ms
+     WHERE obligation_id = OLD.obligation_id;
+END;
+
+-- The first binding has no earlier receipts. Only reoffers need to scan staged obligations.
+CREATE TRIGGER upload_rebind AFTER UPDATE OF active_destination, active_incarnation ON journal_metadata
+WHEN OLD.active_destination IS NOT NULL
+ AND (OLD.active_destination IS NOT NEW.active_destination
+      OR OLD.active_incarnation IS NOT NEW.active_incarnation)
+BEGIN
+    DELETE FROM live_uploads;
+    INSERT INTO live_uploads (
+        obligation_id, observation_uid, producer_seq, created_at_ms,
+        fact_ready, failed, next_attempt_at_ms, ready_at_ms, turn_seq
+    )
+    SELECT o.obligation_id,
+           o.observation_uid,
+           obs.producer_seq,
+           o.created_at_ms,
+           EXISTS (
+               SELECT 1 FROM receipts f
+                WHERE f.destination = NEW.active_destination
+                  AND f.incarnation = NEW.active_incarnation
+                  AND f.observation_uid = o.observation_uid
+                  AND f.receipt_class = 'fact_received'
+           ),
+           CASE WHEN s.obligation_id IS NOT NULL THEN 1 ELSE 0 END,
+           s.next_attempt_at_ms,
+           COALESCE(s.next_attempt_at_ms, o.created_at_ms),
+           0
+      FROM object_obligations o
+      JOIN observations obs ON obs.observation_uid = o.observation_uid
+      LEFT JOIN object_delivery_state s
+        ON s.destination = NEW.active_destination
+       AND s.incarnation = NEW.active_incarnation
+       AND s.obligation_id = o.obligation_id
+     WHERE o.state = 'staged'
+       AND NOT EXISTS (
+           SELECT 1 FROM object_receipts r
+            WHERE r.destination = NEW.active_destination
+              AND r.incarnation = NEW.active_incarnation
+              AND r.obligation_id = o.obligation_id
+              AND r.receipt_class = 'object_verified'
+       );
+END;
 "#;
 
 pub struct LoadedMetadata {
@@ -727,6 +966,7 @@ pub fn initialize_fresh(
 
     tx.execute_batch(SCHEMA_DDL)
         .context("failed to initialize journal schema")?;
+    tx.execute_batch(super::staging::INTENT_SCHEMA)?;
 
     tx.execute(
         "INSERT INTO journal_metadata (

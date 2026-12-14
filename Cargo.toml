@@ -10,12 +10,15 @@ description = "Local-first personal archive and searchable catalog"
 anyhow = "1"
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
+ego-tree = "=0.10.0"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hex = "0.4"
+image = { version = "=0.25.8", default-features = false, features = ["png", "jpeg", "webp"] }
 pinyin = { version = "=0.10.0", default-features = false, features = ["with_tone"] }
 quick-xml = "=0.37.5"
 regex = "1"
 rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+scraper = { version = "=0.24.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

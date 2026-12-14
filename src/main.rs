@@ -48,6 +48,45 @@ enum Cmd {
     PushItems {
         uid: String,
     },
+    /// Preserve an owner-saved page and its static interpretation without fetching URLs.
+    ImportHtml {
+        input: PathBuf,
+        #[arg(long)]
+        publisher: String,
+        #[arg(long)]
+        publication: String,
+        #[arg(long)]
+        capture: String,
+        #[arg(long)]
+        observed_ms: i64,
+        #[arg(long)]
+        editorial_order: Option<i64>,
+        /// Owner attests the source body is complete. Preview and notice pages remain ineligible.
+        #[arg(long)]
+        attested_full: bool,
+        #[arg(long, requires = "item")]
+        push_uid: Option<String>,
+        /// Zero-based candidate order in push-items, not a publisher identifier.
+        #[arg(long, requires = "push_uid")]
+        item: Option<usize>,
+    },
+    /// Return the preserved static document JSON for one immutable capture.
+    ReadCapture {
+        uid: String,
+    },
+    /// List captures under an explicit publisher-scoped article identity.
+    ArticleHistory {
+        publisher: String,
+        publication: String,
+    },
+    /// Assert supplied original bytes belong to this exact illustration position.
+    BindIllustration {
+        uid: String,
+        slot: String,
+        input: PathBuf,
+        #[arg(long)]
+        observed_ms: i64,
+    },
     /// Producer-side journal. Here --root identifies the producer journal directory only.
     Producer {
         #[arg(long)]
@@ -89,6 +128,17 @@ enum Cmd {
     },
     /// Check source envelopes, object bytes, and missing references.
     Audit,
+    /// Scan registered bytes and filesystem entries in both directions without deletion.
+    Custody,
+    /// Export a fenced repair request for a quarantined original.
+    RepairRequest {
+        hash: String,
+    },
+    /// Verify replacement bytes against the active request and retain damaged evidence.
+    Repair {
+        request: PathBuf,
+        input: PathBuf,
+    },
     /// Stream an original object into the local vault.
     Put {
         input: PathBuf,
@@ -219,6 +269,14 @@ enum ProducerCommand {
     },
     /// Send facts and staged originals to a pinned destination through a trusted command.
     Push(relay::Push),
+    /// Stream previously confirmed bytes for a trusted repair request to stdout.
+    RepairSource {
+        request: PathBuf,
+        #[arg(long)]
+        destination: String,
+        #[arg(long)]
+        incarnation: String,
+    },
     /// Read one delivery batch; no journal deletion occurs here.
     Batch,
     /// Inspect delivery backlog and coverage without acknowledging anything.
@@ -263,6 +321,7 @@ fn run_producer(root: &Path, account: &str, producer: &str, op: ProducerCommand)
         op,
         ProducerCommand::Reoffer { .. }
             | ProducerCommand::Requeue { .. }
+            | ProducerCommand::RepairSource { .. }
             | ProducerCommand::Batch
             | ProducerCommand::Confirm { .. }
     ) {
@@ -303,6 +362,16 @@ fn run_producer(root: &Path, account: &str, producer: &str, op: ProducerCommand)
         ProducerCommand::Observe { input } => output(
             json!({"captured":delivery::capture(&mut journal,BufReader::new(File::open(input)?))?}),
         ),
+        ProducerCommand::RepairSource {
+            request,
+            destination,
+            incarnation,
+        } => {
+            let mut file =
+                journal.repair_source(&read_request(&request)?, &destination, &incarnation)?;
+            io::copy(&mut file, &mut io::stdout().lock())?;
+            Ok(())
+        }
         ProducerCommand::Status => output(journal.diagnostics()?),
         ProducerCommand::Audit => {
             let report = journal.audit()?;
@@ -364,6 +433,12 @@ fn run_producer(root: &Path, account: &str, producer: &str, op: ProducerCommand)
         }
     }
 }
+fn read_request(path: &Path) -> Result<wx_db::custody::RepairRequest> {
+    let mut bytes = Vec::new();
+    File::open(path)?.take(16385).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 16384, "oversized repair request");
+    Ok(serde_json::from_slice(&bytes)?)
+}
 fn output(data: impl Serialize) -> Result<()> {
     let mut w = BufWriter::new(io::stdout().lock());
     serde_json::to_writer(&mut w, &data)?;
@@ -423,6 +498,50 @@ fn main() -> Result<()> {
         }
         Cmd::Receive => output(wx_db::delivery::receive(&mut a, io::stdin().lock())?),
         Cmd::PushItems { uid } => received::inspect_fact(&a, &uid),
+        Cmd::ImportHtml {
+            input,
+            publisher,
+            publication,
+            capture,
+            observed_ms,
+            editorial_order,
+            attested_full,
+            push_uid,
+            item,
+        } => {
+            let origin = wx_db::snapshots::Origin {
+                publisher,
+                publication,
+                capture,
+                observed_ms,
+                editorial_order,
+                attested_full,
+                push_uid,
+                item,
+            };
+            let mut bytes = Vec::new();
+            File::open(input)?
+                .take(wx_db::article::MAX_INPUT_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            output(a.capture_html(origin, &bytes)?)
+        }
+        Cmd::ReadCapture { uid } => output(a.reading(&uid)?),
+        Cmd::ArticleHistory {
+            publisher,
+            publication,
+        } => output(a.article_history(&publisher, &publication)?),
+        Cmd::BindIllustration {
+            uid,
+            slot,
+            input,
+            observed_ms,
+        } => {
+            let mut bytes = Vec::new();
+            File::open(input)?
+                .take(32 * 1024 * 1024 + 1)
+                .read_to_end(&mut bytes)?;
+            output(json!({"hash":a.bind_illustration(&uid,&slot,observed_ms,&bytes)?}))
+        }
         Cmd::Export => a.export(BufWriter::new(io::stdout().lock())),
         Cmd::Fact { uid } => {
             let bytes = a.raw(&uid)?.context("observation not found")?;
@@ -438,6 +557,21 @@ fn main() -> Result<()> {
                 "missing referenced objects or unresolved resource claims"
             );
             Ok(())
+        }
+        Cmd::Custody => {
+            let result = a.custody()?;
+            output(&result)?;
+            ensure!(result.clean(), "unresolved object custody");
+            Ok(())
+        }
+        Cmd::RepairRequest { hash } => output(a.repair_request(&hash)?),
+        Cmd::Repair { request, input } => {
+            let req = read_request(&request)?;
+            if input == Path::new("-") {
+                output(a.repair(&req, io::stdin().lock())?)
+            } else {
+                output(a.repair(&req, File::open(input)?)?)
+            }
         }
         Cmd::Put { input } => output(a.put_object(File::open(input)?)?),
         Cmd::Object { hash } => {
@@ -461,7 +595,7 @@ fn main() -> Result<()> {
         Cmd::Media { handle } => output(Catalog::open(&a)?.media(&a.reader()?, &handle)?),
         Cmd::Sync => publish(&a, &Catalog::open(&a)?),
         Cmd::Status => output(
-            json!({"archive":a.identity(),"head":a.head()?,"object_revision":a.object_revision()?,"quarantined_objects":a.quarantined_count()?,"coverage_revision":a.coverage_revision()?,"catalog_after_catch_up":Catalog::open(&a)?.health()?}),
+            json!({"archive":a.identity(),"head":a.head()?,"object_revision":a.object_revision()?,"quarantined_objects":a.quarantined_count()?,"pending_installs":a.pending_installs()?,"coverage_revision":a.coverage_revision()?,"catalog_after_catch_up":Catalog::open(&a)?.health()?}),
         ),
         Cmd::Search(f) => {
             let c = Catalog::open(&a)?;

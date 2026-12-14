@@ -284,6 +284,17 @@ fn apply_claim(tx: &Transaction<'_>, f: &Fact, delta: Option<&mut Delta>) -> Res
     ) {
         return Ok(());
     }
+    if f.stream == "article_capture" && f.producer == "owner-html" && f.generation == "offline-1" {
+        if serde_json::from_value::<crate::snapshots::Capture>(f.payload["capture"].clone())
+            .is_err()
+        {
+            tx.execute(
+                "INSERT INTO issues(uid,reason) VALUES(?,'invalid_capture')",
+                [&f.uid],
+            )?;
+        }
+        return Ok(());
+    }
     if f.stream == "received_push" {
         let issue = match f.payload["xml"]
             .as_str()

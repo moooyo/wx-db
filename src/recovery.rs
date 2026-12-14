@@ -19,7 +19,7 @@ use std::{
 };
 use uuid::Uuid;
 
-pub const BUNDLE_FORMAT: &str = "wx-archive-bundle-4";
+pub const BUNDLE_FORMAT: &str = "wx-archive-bundle-5";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -177,6 +177,12 @@ fn load_and_verify_bundle(bundle: &Path) -> Result<(Manifest, Connection)> {
     source.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
     let id = read_identity(&source)?;
     ensure!(
+        !source
+            .prepare("SELECT 1 FROM incoming_claims LIMIT 1")?
+            .exists([])?,
+        "unexpected partial in snapshot"
+    );
+    ensure!(
         !source.query_row(
             "SELECT EXISTS(SELECT 1 FROM quarantined_objects)",
             [],
@@ -213,7 +219,7 @@ pub(crate) fn transfer(mut r: impl Read, mut w: impl Write) -> Result<Object> {
         hash: hex::encode(hasher.finalize()),
     })
 }
-fn check_file(path: &Path, expected: &Object) -> Result<()> {
+pub(crate) fn check_file(path: &Path, expected: &Object) -> Result<()> {
     check_copy(path, expected, None)
 }
 
@@ -237,7 +243,7 @@ fn open_copy(path: &Path, expected: &Object, owner: Option<&Connection>) -> Resu
     anyhow::bail!("required file missing or not regular: {}", path.display())
 }
 
-fn check_copy(path: &Path, expected: &Object, owner: Option<&Connection>) -> Result<()> {
+pub(crate) fn check_copy(path: &Path, expected: &Object, owner: Option<&Connection>) -> Result<()> {
     let file = open_copy(path, expected, owner)?;
     let got = transfer(file, std::io::sink())?;
     if let Some(db) = owner {
@@ -254,7 +260,7 @@ fn check_copy(path: &Path, expected: &Object, owner: Option<&Connection>) -> Res
     );
     Ok(())
 }
-fn object_path(root: &Path, hash: &str) -> Result<PathBuf> {
+pub(crate) fn object_path(root: &Path, hash: &str) -> Result<PathBuf> {
     validate_hash(hash)?;
     let dir = root.join("objects");
     ensure!(!dir.is_symlink(), "unexpected object directory link");
@@ -265,24 +271,22 @@ fn object_path(root: &Path, hash: &str) -> Result<PathBuf> {
 fn publish(
     root: &Path,
     r: impl Read,
-    expected: Option<&Object>,
+    expected: &Object,
     owner: Option<&Connection>,
 ) -> Result<Object> {
     let mut tmp = tempfile::NamedTempFile::new_in(root)?;
     let obj = transfer(r, &mut tmp)?;
-    if let Some(e) = expected {
-        if &obj != e {
-            if let Some(db) = owner {
-                crate::vault::quarantine(db, &e.hash, "damaged")?;
-            }
-            anyhow::bail!("object digest or length mismatch");
+    if &obj != expected {
+        if let Some(db) = owner {
+            crate::vault::quarantine(db, &expected.hash, "damaged")?;
         }
+        anyhow::bail!("object digest or length mismatch");
     }
     let p = object_path(root, &obj.hash)?;
     let dir = p.parent().unwrap();
     fs::create_dir_all(dir)?;
     if p.try_exists()? {
-        check_copy(&p, &obj, owner.filter(|_| expected.is_none()))?;
+        check_file(&p, &obj)?;
     } else {
         tmp.as_file().sync_all()?;
         tmp.persist_noclobber(&p)?;
@@ -295,6 +299,12 @@ fn publish(
 fn inventory(db: &Connection, id: &Identity) -> Result<Inventory> {
     let ok: String = db.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))?;
     ensure!(ok == "ok", "archive integrity check failed: {ok}");
+    ensure!(
+        !db.prepare("SELECT 1 FROM install_intents LIMIT 1")?
+            .exists([])?,
+        "unresolved publication intent; inspect custody"
+    );
+    ensure!(!db.prepare("SELECT 1 FROM blob_publications p LEFT JOIN local_copies c USING(blob_id) WHERE c.blob_id IS NULL LIMIT 1")?.exists([])?,"missing local copy metadata");
     let cut = head(db)?;
     let obj_rev = object_revision(db)?;
     let cov_rev = coverage_revision(db)?;
@@ -356,7 +366,7 @@ fn copy_objects(
             dest,
             open_copy(&path, obj, owner)
                 .with_context(|| format!("opening required object {}", obj.hash))?,
-            Some(obj),
+            obj,
             owner,
         )?;
     }
@@ -380,36 +390,28 @@ fn independent(src: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 impl Archive {
-    pub fn put_object(&mut self, reader: impl Read) -> Result<Object> {
-        let obj = publish(&self.root, reader, None, Some(&self.db))?;
-        self.record_object(obj)
-    }
-    /// Move verified bytes under the exclusive writer lock without copying them.
-    /// A crash before the manifest commit may require a replay from offset zero.
-    pub(crate) fn publish_verified(&mut self, partial: &Path, obj: Object) -> Result<()> {
-        let path = object_path(&self.root, &obj.hash)?;
-        let shard = path.parent().unwrap();
-        fs::create_dir_all(shard)?;
-        File::open(partial)?.sync_all()?;
-        if path.try_exists()? {
-            check_copy(&path, &obj, Some(&self.db))?;
-            fs::remove_file(partial)?;
-        } else {
-            fs::rename(partial, &path)?;
-        }
-        File::open(shard)?.sync_all()?;
-        File::open(partial.parent().unwrap())?.sync_all()?;
-        File::open(self.root.join("objects"))?.sync_all()?;
-        File::open(&self.root)?.sync_all()?;
-        self.record_object(obj)?;
-        Ok(())
-    }
-    fn record_object(&mut self, obj: Object) -> Result<Object> {
+    pub(crate) fn record_object(
+        &mut self,
+        obj: Object,
+        token: &str,
+        replaced: bool,
+    ) -> Result<Object> {
         validate_hash(&obj.hash)?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let is_transfer:bool=tx.query_row("DELETE FROM install_intents WHERE token=? AND digest=? AND bytes=? RETURNING source='transfer'",
+            params![token, hex::decode(&obj.hash)?, obj.bytes],|r|r.get(0)).context("publication intent mismatch")?;
+        if is_transfer {
+            tx.execute(
+                "DELETE FROM incoming_claims WHERE digest=?",
+                [hex::decode(&obj.hash)?],
+            )?;
+        }
         if let Some(existing) = crate::vault::published_size(&tx, &obj.hash)? {
+            if replaced {
+                tx.execute("UPDATE local_copies SET generation=generation+1,version=version+1 WHERE blob_id=(SELECT blob_id FROM blob_identities WHERE digest=?)", [hex::decode(&obj.hash)?])?;
+            }
             ensure!(
                 existing == obj.bytes,
                 "existing object size mismatch for {}",
@@ -462,6 +464,10 @@ impl Archive {
         if let Some(error) = first_error {
             return Err(error);
         }
+        ensure!(
+            self.reverse_scan()?.clean(),
+            "unregistered files; inspect custody"
+        );
         Ok(inv)
     }
     /// A bundle is valid only after atomic publication of its manifest.
@@ -471,6 +477,10 @@ impl Archive {
     /// Publish a local snapshot bundle and return its manifest identifier and cut metadata.
     pub fn backup_point(&self, dest: &Path) -> Result<BackupPoint> {
         independent(&self.root, dest)?;
+        ensure!(
+            self.reverse_scan()?.clean(),
+            "unresolved custody; inspect custody before backup"
+        );
         new_dir(dest)?;
         let guard = lock(dest)?;
         ensure!(fs::read_dir(dest)?.next().is_none(), "destination changed");
@@ -478,6 +488,8 @@ impl Archive {
         self.db.backup(DatabaseName::Main, &p, None)?;
         let snap = Connection::open(&p)?;
         snap.execute_batch("PRAGMA journal_mode=DELETE;")?;
+        // In-flight byte claims are local work, not portable recovery evidence.
+        snap.execute("DELETE FROM incoming_claims", [])?;
         let id = read_identity(&snap)?;
         let inv = inventory(&snap, &id)?;
         drop(snap);

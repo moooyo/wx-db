@@ -580,7 +580,7 @@ fn cross_validation_rejects_tampered_manifests_and_snapshots_in_rust_and_python(
             &complete_bundle,
             Box::new(|b| {
                 let db = Connection::open(b.join("facts.sqlite"))?;
-                db.execute("INSERT INTO quarantined_objects SELECT blob_id,'damaged' FROM blob_publications", [])?;
+                db.execute("INSERT INTO quarantined_objects(blob_id,reason) SELECT blob_id,'damaged' FROM blob_publications", [])?;
                 drop(db);
                 resign_database(b)
             }),

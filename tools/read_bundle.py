@@ -8,9 +8,9 @@ import sqlite3
 import sys
 import uuid
 
-BUNDLE_FORMAT = 'wx-archive-bundle-4'
+BUNDLE_FORMAT = 'wx-archive-bundle-5'
 ARCHIVE_MAGIC = 0x57584442
-ARCHIVE_SCHEMA = 4
+ARCHIVE_SCHEMA = 5
 MANIFEST_KEYS = {
     'format',
     'manifest_id',
@@ -255,7 +255,17 @@ def verify_bundle(root, require_complete=False):
             'coverage_revision mismatch',
         )
 
-        require(db.execute('SELECT blob_id, reason FROM quarantined_objects LIMIT 1').fetchone() is None,
+        require(db.execute('SELECT digest, bytes, owner_uid, slot FROM incoming_claims LIMIT 1').fetchone() is None,
+                'unexpected partial in snapshot')
+        require(db.execute('SELECT token, source, digest, bytes, ticket FROM install_intents LIMIT 1').fetchone() is None,
+                'unresolved publication intent')
+        require(db.execute('SELECT 1 FROM blob_publications p LEFT JOIN local_copies c USING(blob_id) '
+                           'WHERE c.blob_id IS NULL OR c.generation < 1 OR c.version < 1 LIMIT 1').fetchone() is None,
+                'missing local copy metadata')
+        require(db.execute("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN "
+                           "('first_copy','copy_blocked','copy_changed','copy_verified')").fetchone() == (4,),
+                'missing local copy guard')
+        require(db.execute('SELECT blob_id, reason, ticket FROM quarantined_objects LIMIT 1').fetchone() is None,
                 'snapshot contains quarantined originals')
         require(db.execute('PRAGMA foreign_key_check').fetchone() is None, 'invalid foreign key')
         for table in ('blob_identities', 'blob_publications', 'resource_declarations', 'resource_bindings'):

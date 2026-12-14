@@ -1,8 +1,10 @@
 //! Archive inputs and replaceable views. No live source is required for replay.
 #![forbid(unsafe_code)]
 pub mod archive;
+pub mod article;
 pub mod catalog;
 pub mod contacts;
+pub mod custody;
 pub mod delivery;
 pub mod inbox;
 pub mod journal;
@@ -16,6 +18,7 @@ pub mod push;
 pub mod recovery;
 pub mod search;
 mod services;
+pub mod snapshots;
 pub mod suggestions;
 pub mod transfer;
 mod vault;

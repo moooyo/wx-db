@@ -1,7 +1,12 @@
 //! Streaming local media staging and content-addressed staged file access.
 
+use crate::{
+    custody::{scratch, RepairRequest},
+    model::validate_hash,
+    recovery::{transfer, Object},
+};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::Path;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -10,6 +15,12 @@ use uuid::Uuid;
 
 use super::schema::{now_unix_ms, sha256_hex, validate_non_empty};
 use super::{sync_dir, Journal, StagedObject};
+
+pub(super) const INTENT_SCHEMA: &str = "CREATE TABLE stage_intents(
+    token TEXT PRIMARY KEY, observation_uid TEXT NOT NULL REFERENCES observations(observation_uid),
+    slot TEXT NOT NULL, hash TEXT NOT NULL CHECK(length(hash)=64 AND hash NOT GLOB '*[^0-9a-f]*'), bytes INTEGER NOT NULL CHECK(bytes>=0),
+    ready INTEGER NOT NULL CHECK(ready IN (0,1)), UNIQUE(observation_uid,slot)
+) STRICT;";
 
 struct BoundedWriter<W> {
     inner: W,
@@ -303,6 +314,15 @@ impl Journal {
     ) -> Result<StagedObject> {
         crate::model::validate_hash(expected_hash)?;
 
+        let _guard = self.staging_lock()?;
+        self.replay_staging()?;
+        ensure!(
+            !self
+                .conn
+                .prepare("SELECT 1 FROM stage_intents LIMIT 1")?
+                .exists([])?,
+            "staging intent needs review before new reservations"
+        );
         if let Some(existing) = self.object_obligation(observation_uid, slot)? {
             ensure!(
                 existing
@@ -357,53 +377,35 @@ impl Journal {
         );
 
         let final_path = self.staged_dir.join(expected_hash);
-        let obj = if fs::symlink_metadata(&final_path).is_ok() {
-            self.ensure_staged_dir()?;
-            let limit = if already_staged_len.is_some() {
+        let token = Uuid::new_v4().simple().to_string();
+        let temp = scratch(&self.staged_dir, &token)?;
+        self.conn.execute(
+            "INSERT INTO stage_intents VALUES(?,?,?,?,?,0)",
+            params![token, observation_uid, slot, expected_hash, expected_len],
+        )?;
+        let mut created = false;
+        let prepared = (|| -> Result<Object> {
+            let existing = final_path.try_exists()? || final_path.is_symlink();
+            let dest = if existing {
+                None
+            } else {
+                let scratch = File::create_new(&temp)?;
+                created = true;
+                Some(scratch)
+            };
+            let limit = if existing {
                 u64::MAX
             } else {
-                remaining_budget
+                already_staged_len.unwrap_or(remaining_budget)
             };
-            let mut sink = BoundedWriter::new(std::io::sink(), limit);
-            let obj = match crate::recovery::transfer(reader, &mut sink) {
-                Ok(obj) => obj,
-                Err(_) if sink.exceeded => bail!(
-                    "object space budget exceeded ({} + >{} > {} bytes): pausing bulk media staging while preserving metadata/facts",
-                    current_staged_bytes,
-                    limit,
-                    limit_bytes
-                ),
-                Err(err) => return Err(err).context("failed to verify staged object input"),
+            let output: Box<dyn Write + '_> = match &dest {
+                Some(f) => Box::new(f),
+                None => Box::new(std::io::sink()),
             };
-            ensure!(
-                obj.hash == expected_hash,
-                "attachment digest mismatch: claimed {expected_hash}, got {}",
-                obj.hash
-            );
-            verify_staged_file(&final_path, &obj)?;
-            obj
-        } else {
-            self.ensure_staged_dir()?;
-            let write_limit = already_staged_len.unwrap_or(remaining_budget);
-            let tmp = tempfile::Builder::new()
-                .prefix(".tmp_")
-                .tempfile_in(&self.staged_dir)
-                .with_context(|| {
-                    format!(
-                        "failed to create temporary staged file in {}",
-                        self.staged_dir.display()
-                    )
-                })?;
-
-            let mut writer = BoundedWriter::new(tmp.as_file(), write_limit);
-            let obj = match crate::recovery::transfer(reader, &mut writer) {
+            let mut writer = BoundedWriter::new(output, limit);
+            let obj = match transfer(reader, &mut writer) {
                 Ok(obj) => obj,
-                Err(_) if writer.exceeded => bail!(
-                    "object space budget exceeded ({} + >{} > {} bytes): pausing bulk media staging while preserving metadata/facts",
-                    current_staged_bytes,
-                    write_limit,
-                    limit_bytes
-                ),
+                Err(_) if writer.exceeded => bail!("object space budget exceeded"),
                 Err(err) => return Err(err).context("failed to durably stage object bytes"),
             };
             ensure!(
@@ -411,38 +413,73 @@ impl Journal {
                 "attachment digest mismatch: claimed {expected_hash}, got {}",
                 obj.hash
             );
-
-            tmp.as_file()
-                .sync_all()
-                .context("failed to sync staged object file")?;
-            let meta = tmp.as_file().metadata()?;
-            ensure!(
-                meta.len() == obj.bytes,
-                "staged object length mismatch: expected {}, wrote {}",
-                obj.bytes,
-                meta.len()
-            );
-
-            match tmp.persist_noclobber(&final_path) {
-                Ok(_) => sync_dir(&self.staged_dir)?,
-                Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    drop(err.file);
-                    verify_staged_file(&final_path, &obj)?;
-                }
-                Err(err) => {
-                    return Err(err.error).with_context(|| {
-                        format!(
-                            "failed to atomically publish staged object {}",
-                            final_path.display()
-                        )
-                    });
-                }
+            ensure!(obj.bytes == expected_len, "staged object length mismatch");
+            if let Some(f) = &dest {
+                f.sync_all()?;
+                sync_dir(&self.staged_dir)?;
+            } else {
+                verify_staged_file(&final_path, &obj)?;
             }
-            obj
+            Ok(obj)
+        })();
+        let obj = match prepared {
+            Err(err) => {
+                if created && temp.is_file() && !temp.is_symlink() {
+                    fs::remove_file(&temp)?;
+                }
+                self.conn.execute(
+                    "DELETE FROM stage_intents WHERE token=? AND ready=0",
+                    [&token],
+                )?;
+                return Err(err);
+            }
+            Ok(obj) => obj,
         };
+        ensure!(
+            self.conn
+                .execute("UPDATE stage_intents SET ready=1 WHERE token=?", [&token])?
+                == 1,
+            "lost stage intent"
+        );
+        let obligation_id = self.finish_stage(&token, observation_uid, slot, &obj, false)?;
+        Ok(StagedObject {
+            obligation_id,
+            observation_uid: observation_uid.to_string(),
+            slot: slot.to_string(),
+            object_sha256: obj.hash,
+            byte_len: obj.bytes,
+            staged_path: final_path.to_string_lossy().into_owned(),
+        })
+    }
 
-        // Leave any published content-addressed file intact if the DB transaction fails;
-        // explicit reclaim/audit handles unreferenced files without risking active obligations.
+    fn finish_stage(
+        &mut self,
+        token: &str,
+        observation_uid: &str,
+        slot: &str,
+        obj: &Object,
+        replay: bool,
+    ) -> Result<String> {
+        validate_hash(&obj.hash)?;
+        let final_path = self.staged_dir.join(&obj.hash);
+        let temp = scratch(&self.staged_dir, token)?;
+        if replay && temp.try_exists()? {
+            verify_staged_file(&temp, obj)?;
+        }
+        if !final_path.try_exists()? {
+            ensure!(
+                !temp.is_symlink() && temp.is_file(),
+                "missing staged intent bytes"
+            );
+            fs::hard_link(&temp, &final_path)?;
+        } else if replay || temp.try_exists()? {
+            verify_staged_file(&final_path, obj)?;
+        }
+        sync_dir(&self.staged_dir)?;
+        if temp.try_exists()? {
+            fs::remove_file(temp)?;
+            sync_dir(&self.staged_dir)?;
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -461,15 +498,108 @@ impl Journal {
             params![format!("obj_{}", Uuid::new_v4().simple()), observation_uid, slot, obj.hash, measured_len_i64, now],
             |r| r.get(0),
         )?;
+        ensure!(tx.execute("DELETE FROM stage_intents WHERE token=? AND ready=1 AND hash=? AND bytes=? AND observation_uid=? AND slot=?",params![token,obj.hash,obj.bytes,observation_uid,slot])?==1,"stage intent mismatch");
         tx.commit()?;
+        Ok(obligation_id)
+    }
 
-        Ok(StagedObject {
-            obligation_id,
-            observation_uid: observation_uid.to_string(),
-            slot: slot.to_string(),
-            object_sha256: obj.hash,
-            byte_len: obj.bytes,
-            staged_path: final_path.to_string_lossy().into_owned(),
-        })
+    pub(super) fn staging_lock(&self) -> Result<File> {
+        self.ensure_staged_dir()?;
+        let guard = File::open(&self.staged_dir)?;
+        guard.try_lock().context("staging is busy")?;
+        Ok(guard)
+    }
+
+    pub(super) fn resume_staging(&mut self) -> Result<()> {
+        if !self
+            .conn
+            .prepare("SELECT 1 FROM stage_intents LIMIT 1")?
+            .exists([])?
+        {
+            return Ok(());
+        }
+        self.ensure_staged_dir()?;
+        let guard = File::open(&self.staged_dir)?;
+        match guard.try_lock() {
+            Ok(()) => self.replay_staging(),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn replay_staging(&mut self) -> Result<()> {
+        // This lock excludes an active streaming writer or explicit reclamation.
+        if !self
+            .conn
+            .prepare_cached("SELECT 1 FROM stage_intents LIMIT 1")?
+            .exists([])?
+        {
+            return Ok(());
+        }
+        self.conn
+            .execute("DELETE FROM stage_intents WHERE ready=0", [])?;
+        let mut after = String::new();
+        loop {
+            let row = self
+                .conn
+                .query_row(
+                    "SELECT token,observation_uid,slot,hash,bytes FROM stage_intents
+                 WHERE token>? ORDER BY token LIMIT 1",
+                    [&after],
+                    |r| {
+                        let obj = Object {
+                            hash: r.get(3)?,
+                            bytes: r.get(4)?,
+                        };
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            obj,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((token, uid, slot, obj)) = row else {
+                break;
+            };
+            if let Err(err) = self.finish_stage(&token, &uid, &slot, &obj, true) {
+                eprintln!("Stage {token} requires review: {err:#}");
+            }
+            after = token;
+        }
+        Ok(())
+    }
+}
+
+impl Journal {
+    /// Returns only previously acknowledged bytes for the pinned archive. A repair
+    /// never inserts, erases or transfers receipts to a different slot.
+    pub fn repair_source(
+        &self,
+        request: &RepairRequest,
+        destination: &str,
+        incarnation: &str,
+    ) -> Result<File> {
+        ensure!(
+            request.archive.uid == destination
+                && request.archive.incarnation == incarnation
+                && request.archive.account == self.account(),
+            "repair destination mismatch"
+        );
+        self.check_destination(destination, incarnation)?;
+        let obj = &request.object;
+        validate_hash(&obj.hash)?;
+        ensure!(self.conn.prepare("SELECT 1 FROM object_obligations o JOIN object_receipts r USING(obligation_id)
+            JOIN receipts f ON f.destination=r.destination AND f.incarnation=r.incarnation AND f.observation_uid=o.observation_uid
+            WHERE o.object_sha256=? AND o.byte_len=? AND o.state='staged' AND r.destination=? AND r.incarnation=?
+            AND r.receipt_class='object_verified' AND f.receipt_class='fact_received' LIMIT 1")?.exists(params![obj.hash,obj.bytes,destination,incarnation])?,"no retained and confirmed repair source");
+        let mut file = self.open_staged(&obj.hash, obj.bytes)?;
+        ensure!(
+            transfer(&mut file, std::io::sink())? == *obj,
+            "damaged repair source"
+        );
+        file.rewind()?;
+        Ok(file)
     }
 }

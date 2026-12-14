@@ -26,7 +26,7 @@ const MAX_BATCH: usize = 16 * 1024 * 1024;
 const MAX_HEADER: u64 = 1024 * 1024;
 const MAX_OBJECT: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_MESSAGE_BYTES: usize = 256;
-pub const PROTOCOL: &str = "wx-delivery-3";
+pub const PROTOCOL: &str = "wx-delivery-4";
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -93,6 +93,9 @@ pub enum Reply {
         offer: Offer,
     },
     OversizedPartial {
+        offer: Offer,
+    },
+    UnownedPartial {
         offer: Offer,
     },
     PartialReset {
@@ -333,8 +336,24 @@ fn upload(a: &mut Archive, offer: Offer, chunk: Option<(u64, &[u8])>) -> Result<
     let dir = a.root.join("incoming");
     ensure!(!dir.is_symlink(), "unexpected incoming link");
     let path = dir.join(format!("{}.part", offer.hash));
-    ensure!(!path.is_symlink(), "unexpected partial link");
+    match fs::symlink_metadata(&path) {
+        Ok(m) if !m.is_file() => return Ok(Reply::UnownedPartial { offer }),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Ok(transient_reply(e)),
+        _ => {}
+    }
 
+    if a.db
+        .prepare_cached("SELECT 1 FROM install_intents WHERE digest=?")?
+        .exists([hex::decode(&offer.hash)?])?
+    {
+        a.resume_installs()?;
+        if a.db
+            .prepare_cached("SELECT 1 FROM install_intents WHERE digest=?")?
+            .exists([hex::decode(&offer.hash)?])?
+        {
+            return Ok(Reply::UnownedPartial { offer });
+        }
+    }
     let recorded_bytes = match crate::vault::published_size(&a.db, &offer.hash) {
         Ok(row) => row,
         Err(err) => return Ok(transient_reply(err)),
@@ -346,14 +365,16 @@ fn upload(a: &mut Archive, offer: Offer, chunk: Option<(u64, &[u8])>) -> Result<
             if crate::vault::quarantined(&a.db, &offer.hash)? {
                 crate::vault::verified(&a.db, &offer.hash)?;
             }
-            match path.try_exists() {
-                Ok(true) => {
-                    if let Err(err) = fs::remove_file(&path) {
-                        return Ok(transient_reply(err));
-                    }
+            // Never delete an unclaimed file just because an original is available.
+            let digest = hex::decode(&offer.hash)?;
+            if a.db
+                .prepare_cached("SELECT 1 FROM incoming_claims WHERE digest=?")?
+                .exists([&digest])?
+            {
+                if path.try_exists()? {
+                    fs::remove_file(&path)?;
                 }
-                Ok(false) => {}
-                Err(err) => return Ok(transient_reply(err)),
+                a.db.execute("DELETE FROM incoming_claims WHERE digest=?", [&digest])?;
             }
             return Ok(Reply::Verified { offer });
         }
@@ -380,6 +401,29 @@ fn upload(a: &mut Archive, offer: Offer, chunk: Option<(u64, &[u8])>) -> Result<
 
     if let Err(err) = fs::create_dir_all(&dir) {
         return Ok(transient_reply(err));
+    }
+    if let Some((offset, _)) = chunk {
+        ensure!(
+            offset == 0 || path.try_exists()?,
+            "unexpected initial object offset"
+        );
+    }
+    let digest = hex::decode(&offer.hash)?;
+    let claimed =
+        a.db.prepare_cached("SELECT 1 FROM incoming_claims WHERE digest=? AND bytes=?")?
+            .exists(rusqlite::params![digest, offer.bytes])?;
+    if !claimed {
+        if path.try_exists()?
+            || a.db
+                .prepare_cached("SELECT 1 FROM incoming_claims WHERE digest=?")?
+                .exists([&digest])?
+        {
+            return Ok(Reply::UnownedPartial { offer });
+        }
+        a.db.execute(
+            "INSERT INTO incoming_claims VALUES(?,?,?,?)",
+            rusqlite::params![digest, offer.bytes, offer.observation, offer.slot],
+        )?;
     }
     let mut file = match OpenOptions::new()
         .read(true)
@@ -688,6 +732,7 @@ pub async fn send_at(
                 ack == next + length as u64 && ack < byte_len,
                 "invalid chunk acknowledgment"
             );
+            j.rotate_upload(uid, inc, &item.obligation_id, now_ms)?;
             progress.resumed_at = next;
             progress.sent_bytes = length as u64;
             return Ok(progress);
@@ -708,6 +753,18 @@ pub async fn send_at(
                 &[item.obligation_id],
             )?;
             progress.verified = 1;
+            Ok(progress)
+        }
+        Reply::UnownedPartial { offer: rejected } => {
+            ensure!(offer() == rejected, "wrong partial rejection");
+            j.record_object_failure_at(
+                uid,
+                inc,
+                &item.obligation_id,
+                "remote partial has no matching claim; inspect incoming file",
+                now_ms,
+            )?;
+            progress.failed_objects = 1;
             Ok(progress)
         }
         Reply::OversizedPartial {

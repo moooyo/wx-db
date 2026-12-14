@@ -662,7 +662,11 @@ fn r11_space_budget_invalid_item_disconnect_and_independent_media_progress() {
         .unwrap();
     assert_eq!(r2.reclaimed_obligations, 2);
     assert_eq!(r2.removed_files, 1);
-    assert_eq!(r2.removed_orphan_files, 1);
+    assert_eq!(r2.removed_orphan_files, 0);
+    let orphan = j.dir().join("staged/orphan_blob");
+    assert_eq!(fs::read(&orphan).unwrap(), b"junk");
+    assert!(!j.audit().unwrap().issues.is_empty());
+    fs::remove_file(orphan).unwrap();
     assert!(j.pending_objects(10).unwrap().is_empty());
 
     let diag = j.diagnostics().unwrap();

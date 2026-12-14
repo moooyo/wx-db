@@ -607,6 +607,8 @@ pub struct JournalDiagnostics {
     pub unstaged_attachments: usize,
     pub missing_objects: usize,
     pub staged_object_bytes: u64,
+    pub staging_intents: u64,
+    pub reserved_object_bytes: u64,
     pub unrecoverable_gap_count: usize,
     pub incomplete_coverage_ranges: usize,
     pub space_budget: SpaceBudget,

@@ -130,7 +130,7 @@ impl Journal {
             }
         };
 
-        Ok(Self {
+        let mut journal = Self {
             dir: dir.to_path_buf(),
             db_path,
             staged_dir,
@@ -139,7 +139,9 @@ impl Journal {
             conn,
             space_budget: loaded.space_budget,
             capture_policy: loaded.capture_policy,
-        })
+        };
+        journal.resume_staging()?;
+        Ok(journal)
     }
 
     pub fn account(&self) -> &str {
@@ -1698,7 +1700,7 @@ impl Journal {
 
     /// Reclaims staged local object files only after EVERY referencing obligation has achieved
     /// `receipt_class` at the active destination incarnation and the configured `grace_ms`
-    /// has elapsed since receipt. Also removes unreferenced orphan files in `<dir>/staged/`.
+    /// has elapsed since receipt. Unknown files are preserved for operator review.
     ///
     /// This method is strictly explicit and never invoked automatically.
     pub fn reclaim_staged_objects(
@@ -1709,6 +1711,14 @@ impl Journal {
     ) -> Result<ReclaimReport> {
         receipt_class.ensure_object_proof()?;
 
+        let _guard = self.staging_lock()?;
+        ensure!(
+            !self
+                .conn
+                .prepare("SELECT 1 FROM stage_intents LIMIT 1")?
+                .exists([])?,
+            "unresolved staging intent"
+        );
         let cutoff_ms = now_ms.saturating_sub(i64::try_from(grace_ms).unwrap_or(i64::MAX));
         let tx = self
             .conn
@@ -1760,59 +1770,27 @@ impl Journal {
             }
         }
 
-        let still_referenced: HashSet<String> = {
-            let mut stmt = tx.prepare(
-                "SELECT DISTINCT object_sha256
-                   FROM object_obligations
-                  WHERE state = 'staged' AND object_sha256 IS NOT NULL",
-            )?;
-            let rows = stmt.query_map([], |r| r.get(0))?;
-            rows.collect::<rusqlite::Result<HashSet<String>>>()?
-        };
-
         tx.commit()?;
 
         let mut removed_files = 0usize;
-        let mut removed_orphan_files = 0usize;
         let mut freed_bytes = 0u64;
 
         for sha in &shas_to_remove {
             let path = self.staged_dir.join(sha);
-            if path.exists() {
-                if let Ok(meta) = fs::metadata(&path) {
-                    freed_bytes = freed_bytes.saturating_add(meta.len());
-                }
-                if fs::remove_file(&path).is_ok() {
-                    removed_files += 1;
-                }
+            if path.try_exists()? {
+                let meta = fs::symlink_metadata(&path)?;
+                ensure!(meta.is_file(), "unexpected staged file type");
+                fs::remove_file(&path)?;
+                removed_files += 1;
+                freed_bytes = freed_bytes.saturating_add(meta.len());
             }
         }
 
-        if self.staged_dir.exists() {
-            for entry in fs::read_dir(&self.staged_dir)? {
-                let entry = entry?;
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
-                }
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if !still_referenced.contains(name) {
-                    if let Ok(meta) = fs::metadata(&path) {
-                        freed_bytes = freed_bytes.saturating_add(meta.len());
-                    }
-                    if fs::remove_file(&path).is_ok() {
-                        removed_orphan_files += 1;
-                    }
-                }
-            }
-        }
-
+        sync_dir(&self.staged_dir)?;
         Ok(ReclaimReport {
             reclaimed_obligations,
             removed_files,
-            removed_orphan_files,
+            removed_orphan_files: 0,
             freed_bytes,
         })
     }
@@ -1999,13 +1977,9 @@ impl Journal {
             "SELECT COUNT(*) FROM observations f WHERE f.relation='attachment' AND f.retained=1 AND f.rejected=0
              AND NOT EXISTS (SELECT 1 FROM object_obligations o WHERE o.observation_uid=f.observation_uid)",
             [], |r| r.get(0))?;
-        let pending_objects = self.conn.query_row(
-            "SELECT COUNT(*) FROM object_obligations o WHERE o.state='staged'
-             AND NOT EXISTS (SELECT 1 FROM object_receipts r WHERE r.obligation_id=o.obligation_id
-                 AND r.destination=?1 AND r.incarnation=?2 AND r.receipt_class='object_verified')",
-            params![active_destination, active_incarnation],
-            |r| r.get(0),
-        )?;
+        let pending_objects =
+            self.conn
+                .query_row("SELECT count(*) FROM live_uploads", [], |r| r.get(0))?;
         let (failed_objects, waiting_objects, next_object_retry_at_ms) =
             if let (Some(dest), Some(inc)) = (&active_destination, &active_incarnation) {
                 outbound::object_retry_counts(&self.conn, dest, inc, now_unix_ms())?
@@ -2061,6 +2035,8 @@ impl Journal {
             unstaged_attachments,
             missing_objects: usize::try_from(missing_objects).unwrap_or(0),
             staged_object_bytes,
+            staging_intents:self.conn.query_row("SELECT count(*) FROM stage_intents",[],|r|r.get(0))?,
+            reserved_object_bytes:self.conn.query_row("SELECT coalesce(sum(bytes),0) FROM stage_intents t WHERE NOT EXISTS(SELECT 1 FROM object_obligations o WHERE o.state='staged' AND o.object_sha256=t.hash)",[],|r|r.get(0))?,
             unrecoverable_gap_count: usize::try_from(unrecoverable_gap_count).unwrap_or(0),
             incomplete_coverage_ranges: usize::try_from(incomplete_coverage_ranges).unwrap_or(0),
             space_budget,
@@ -2216,6 +2192,22 @@ impl Journal {
             ));
         }
 
+        let wrong_uploads: bool = snapshot.query_row(
+            "SELECT EXISTS(SELECT 1 FROM object_obligations o CROSS JOIN journal_metadata m
+             LEFT JOIN live_uploads u USING(obligation_id)
+             LEFT JOIN object_delivery_state s ON s.obligation_id=o.obligation_id
+                AND s.destination=m.active_destination AND s.incarnation=m.active_incarnation
+             WHERE (u.obligation_id IS NOT NULL) <> (o.state='staged' AND NOT EXISTS (
+                SELECT 1 FROM object_receipts r WHERE r.destination=m.active_destination
+                AND r.incarnation=m.active_incarnation AND r.obligation_id=o.obligation_id))
+             OR u.observation_uid<>o.observation_uid OR u.created_at_ms<>o.created_at_ms
+             OR u.failed<>(s.obligation_id IS NOT NULL)
+             OR (u.failed AND (u.next_attempt_at_ms IS NOT s.next_attempt_at_ms OR u.ready_at_ms IS NOT s.next_attempt_at_ms))
+             OR u.fact_ready <> EXISTS(SELECT 1 FROM receipts f WHERE f.destination=m.active_destination
+                AND f.incarnation=m.active_incarnation AND f.observation_uid=o.observation_uid))", [],|r|r.get(0))?;
+        if wrong_uploads {
+            issues.push("active upload membership or fact readiness mismatch".into());
+        }
         let stale_events: i64 = snapshot.query_row(
             "SELECT COUNT(*) FROM object_obligations o
              LEFT JOIN object_obligation_events e ON e.event_id=(
@@ -2276,7 +2268,32 @@ impl Journal {
             }
         }
 
-        // Verify staged object files on disk.
+        // Avoid mistaking a live writer's scratch file for an orphan.
+        let _guard = self.staging_lock()?;
+        let unresolved: u64 =
+            self.conn
+                .query_row("SELECT count(*) FROM stage_intents", [], |r| r.get(0))?;
+        if unresolved > 0 {
+            issues.push(format!("{unresolved} unresolved stage intents"));
+        }
+        let mut orphaned = 0u64;
+        let mut orphan_bytes = 0u64;
+        crate::custody::walk(&self.staged_dir, |e| {
+            let name = e.file_name();
+            let hash = name.to_string_lossy();
+            let regular = e.file_type()?.is_file();
+            if !regular || !self.conn.prepare_cached("SELECT 1 FROM object_obligations WHERE object_sha256=? AND state='staged' LIMIT 1")?.exists([hash.as_ref()])? {
+                orphaned+=1;
+                if regular {orphan_bytes+=e.metadata()?.len();}
+                if orphaned<=16 {issues.push(format!("unregistered staged entry: {hash}"));}
+            }
+            Ok(())
+        })?;
+        if orphaned > 0 {
+            issues.push(format!(
+                "{orphaned} unregistered staged entries ({orphan_bytes} bytes)"
+            ));
+        }
         let mut verified_staged_objects = 0usize;
         {
             let mut stmt = self.conn.prepare(

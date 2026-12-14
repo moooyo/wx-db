@@ -43,25 +43,25 @@ pub(super) fn object_retry_counts(
     incarnation: &str,
     now_ms: i64,
 ) -> Result<(usize, usize, Option<i64>)> {
-    let (failed, waiting, next_retry): (i64, i64, Option<i64>) = conn.query_row(
-        "SELECT COUNT(*),
-                COALESCE(SUM(CASE WHEN s.next_attempt_at_ms > ?3 THEN 1 ELSE 0 END), 0),
-                MIN(CASE WHEN s.next_attempt_at_ms > ?3 THEN s.next_attempt_at_ms END)
-           FROM object_delivery_state s
-           JOIN object_obligations o ON o.obligation_id = s.obligation_id
-          WHERE s.destination = ?1
-            AND s.incarnation = ?2
-            AND s.consecutive_failures > 0
-            AND o.state = 'staged'
-            AND NOT EXISTS (
-                SELECT 1 FROM object_receipts r
-                 WHERE r.destination = ?1
-                   AND r.incarnation = ?2
-                   AND r.obligation_id = o.obligation_id
-                   AND r.receipt_class = 'object_verified'
-            )",
-        params![uid, incarnation, now_ms],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    let (active_dest, active_inc) = load_active_destination(conn)?;
+    if active_dest.as_deref() != Some(uid) || active_inc.as_deref() != Some(incarnation) {
+        return Ok((0, 0, None));
+    }
+    let failed: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM live_uploads WHERE failed = 1",
+        [],
+        |r| r.get(0),
+    )?;
+    if failed == 0 {
+        return Ok((0, 0, None));
+    }
+    let (waiting, next_retry): (i64, Option<i64>) = conn.query_row(
+        "SELECT COUNT(*), MIN(next_attempt_at_ms)
+           FROM live_uploads
+          WHERE failed = 1
+            AND next_attempt_at_ms > ?1",
+        params![now_ms],
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     Ok((
         usize::try_from(failed).unwrap_or(0),
@@ -137,7 +137,22 @@ impl Journal {
             params![uid, incarnation],
             |r| r.get(0),
         )?;
-        let ready_object = self.next_upload_at(uid, incarnation, now_ms)?.is_some();
+        let (active_dest, active_inc) = load_active_destination(&self.conn)?;
+        let ready_object = if active_dest.as_deref() == Some(uid)
+            && active_inc.as_deref() == Some(incarnation)
+        {
+            self.conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM live_uploads WHERE fact_ready = 1 AND failed = 0
+                ) OR EXISTS(
+                    SELECT 1 FROM live_uploads WHERE fact_ready = 1 AND failed = 1 AND ready_at_ms <= ?1
+                )",
+                params![now_ms],
+                |r| r.get(0),
+            )?
+        } else {
+            false
+        };
         let (failed_objects, waiting_objects, next_retry_at_ms) =
             object_retry_counts(&self.conn, uid, incarnation, now_ms)?;
         Ok(OutboundPlan {
@@ -160,50 +175,122 @@ impl Journal {
     }
 
     /// Do not offer bytes until the corresponding immutable attachment fact is accepted.
-    /// Due retries compete fairly by scheduled retry time against obligation creation time
-    /// so neither healthy backlog nor repaired retries starve under continuous arrivals.
+    /// Non-failed obligations stay immediately eligible even under clock skew; due retries
+    /// compete fairly by scheduled ready time so neither healthy backlog nor repaired retries
+    /// starve under continuous arrivals.
     pub fn next_upload_at(
         &self,
         uid: &str,
         incarnation: &str,
         now_ms: i64,
     ) -> Result<Option<ObjectObligation>> {
+        self.check_destination(uid, incarnation)?;
+        let (active_dest, active_inc) = load_active_destination(&self.conn)?;
+        if active_dest.as_deref() != Some(uid) || active_inc.as_deref() != Some(incarnation) {
+            return Ok(None);
+        }
+        type Candidate = (i64, i64, i64, i64, String);
+        let ready = self
+            .conn
+            .prepare_cached(
+                "SELECT ready_at_ms, turn_seq, created_at_ms, producer_seq, obligation_id
+                   FROM live_uploads
+                  WHERE fact_ready = 1
+                    AND failed = 0
+                  ORDER BY ready_at_ms ASC,
+                           turn_seq ASC,
+                           created_at_ms ASC,
+                           producer_seq ASC,
+                           obligation_id ASC
+                  LIMIT 1",
+            )?
+            .query_row([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .optional()?;
+        let retry: Option<Candidate> = self
+            .conn
+            .prepare_cached(
+                "SELECT ready_at_ms, turn_seq, created_at_ms, producer_seq, obligation_id
+                   FROM live_uploads
+                  WHERE fact_ready = 1
+                    AND failed = 1
+                    AND ready_at_ms <= ?1
+                  ORDER BY ready_at_ms ASC,
+                           turn_seq ASC,
+                           created_at_ms ASC,
+                           producer_seq ASC,
+                           obligation_id ASC
+                  LIMIT 1",
+            )?
+            .query_row(params![now_ms], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .optional()?;
+        let winner = match (ready, retry) {
+            (Some(a), Some(b)) => Some(if a <= b { a.4 } else { b.4 }),
+            (Some(a), None) => Some(a.4),
+            (None, Some(b)) => Some(b.4),
+            (None, None) => None,
+        };
+        let Some(obligation_id) = winner else {
+            return Ok(None);
+        };
         let mut stmt = self.conn.prepare_cached(
-            "SELECT o.obligation_id, o.observation_uid, o.slot, o.object_sha256,
-                    o.expected_byte_len, o.byte_len, o.state, o.reason,
-                    o.created_at_ms, o.updated_at_ms
-               FROM object_obligations o
-               JOIN observations obs
-                 ON obs.observation_uid = o.observation_uid
-               LEFT JOIN object_delivery_state s
-                 ON s.destination = ?1
-                AND s.incarnation = ?2
-                AND s.obligation_id = o.obligation_id
-              WHERE o.state = 'staged'
-                AND EXISTS (
-                    SELECT 1 FROM receipts f
-                     WHERE f.destination = ?1
-                       AND f.incarnation = ?2
-                       AND f.observation_uid = o.observation_uid
-                       AND f.receipt_class = 'fact_received'
-                )
-                AND NOT EXISTS (
-                    SELECT 1 FROM object_receipts r
-                     WHERE r.destination = ?1
-                       AND r.incarnation = ?2
-                       AND r.obligation_id = o.obligation_id
-                       AND r.receipt_class = 'object_verified'
-                )
-                AND (s.next_attempt_at_ms IS NULL OR s.next_attempt_at_ms <= ?3)
-              ORDER BY COALESCE(s.next_attempt_at_ms, o.created_at_ms) ASC,
-                       o.created_at_ms ASC,
-                       obs.producer_seq ASC,
-                       o.obligation_id ASC
-              LIMIT 1",
+            "SELECT obligation_id, observation_uid, slot, object_sha256,
+                    expected_byte_len, byte_len, state, reason,
+                    created_at_ms, updated_at_ms
+               FROM object_obligations
+              WHERE obligation_id = ?1",
         )?;
         Ok(stmt
-            .query_row(params![uid, incarnation, now_ms], map_object_obligation_row)
+            .query_row(params![obligation_id], map_object_obligation_row)
             .optional()?)
+    }
+
+    /// Rotates an active staged obligation after verified partial progress so multi-chunk
+    /// uploads share bandwidth fairly without delaying ready work or deleting staged bytes.
+    pub fn rotate_upload(
+        &mut self,
+        uid: &str,
+        incarnation: &str,
+        obligation_id: &str,
+        now_ms: i64,
+    ) -> Result<()> {
+        self.check_destination(uid, incarnation)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (target, active) = load_active_destination(&tx)?;
+        ensure!(
+            target.as_deref() == Some(uid) && active.as_deref() == Some(incarnation),
+            "cannot rotate upload for unbound or non-active destination ({uid}, {incarnation})"
+        );
+        let ready: Option<i64> = tx
+            .query_row(
+                "SELECT fact_ready FROM live_uploads WHERE obligation_id = ?1",
+                params![obligation_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        ensure!(
+            ready == Some(1),
+            "cannot rotate upload `{obligation_id}`: obligation is not ready for active destination"
+        );
+        tx.execute(
+            "DELETE FROM object_delivery_state
+              WHERE destination = ?1 AND incarnation = ?2 AND obligation_id = ?3",
+            params![uid, incarnation, obligation_id],
+        )?;
+        tx.execute(
+            "UPDATE live_uploads
+                SET ready_at_ms = ?1,
+                    turn_seq = (SELECT COALESCE(MAX(turn_seq), 0) + 1 FROM live_uploads)
+              WHERE obligation_id = ?2",
+            params![now_ms, obligation_id],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Persists a failed staged-object delivery attempt with bounded exponential backoff,

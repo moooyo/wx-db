@@ -11,7 +11,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const FORMAT: i64 = 4;
+const FORMAT: i64 = 5;
 const MAGIC: i64 = 0x57584442;
 const MAX_FACT: usize = 16 * 1024 * 1024;
 const SCHEMA: &str = r#"
@@ -271,12 +271,14 @@ impl Archive {
             "identity changed while opening"
         );
         configure(&db, true)?;
-        Ok(Self {
+        let mut archive = Self {
             root: root.to_owned(),
             db,
             identity,
             _owner: owner,
-        })
+        };
+        archive.resume_installs()?;
+        Ok(archive)
     }
     pub fn identity(&self) -> &Identity {
         &self.identity

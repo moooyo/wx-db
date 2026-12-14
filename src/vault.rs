@@ -19,8 +19,38 @@ CREATE TABLE blob_publications(
 -- Local single-copy quarantine. Never infer another host's health from a snapshot.
 CREATE TABLE quarantined_objects(
     blob_id INTEGER PRIMARY KEY REFERENCES blob_publications(blob_id),
-    reason TEXT NOT NULL CHECK(reason IN ('missing','damaged'))
+    reason TEXT NOT NULL CHECK(reason IN ('missing','damaged')),
+    ticket TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(16))))
 ) STRICT;
+-- An incoming prefix is resumable only under its recorded content contract.
+CREATE TABLE incoming_claims(
+    digest BLOB PRIMARY KEY CHECK(length(digest)=32),
+    bytes INTEGER NOT NULL CHECK(bytes>=0),
+    owner_uid TEXT NOT NULL REFERENCES facts(uid), slot TEXT NOT NULL
+) STRICT;
+CREATE TABLE install_intents(
+    token TEXT PRIMARY KEY, source TEXT NOT NULL CHECK(source IN ('put','transfer','repair')),
+    digest BLOB CHECK(length(digest)=32), bytes INTEGER CHECK(bytes>=0),
+    ticket TEXT, CHECK((source='repair')=(ticket IS NOT NULL)),
+    CHECK((digest IS NULL)=(bytes IS NULL)), CHECK(source='put' OR digest IS NOT NULL)
+) STRICT;
+CREATE UNIQUE INDEX one_install_per_digest ON install_intents(digest) WHERE digest IS NOT NULL;
+CREATE TABLE local_copies(
+    blob_id INTEGER PRIMARY KEY REFERENCES blob_publications(blob_id),
+    generation INTEGER NOT NULL CHECK(generation>0), version INTEGER NOT NULL CHECK(version>0)
+) STRICT;
+CREATE TRIGGER first_copy AFTER INSERT ON blob_publications BEGIN
+    INSERT INTO local_copies VALUES(NEW.blob_id,1,1);
+END;
+CREATE TRIGGER copy_blocked AFTER INSERT ON quarantined_objects BEGIN
+    UPDATE local_copies SET version=version+1 WHERE blob_id=NEW.blob_id;
+END;
+CREATE TRIGGER copy_changed AFTER UPDATE OF reason ON quarantined_objects BEGIN
+    UPDATE local_copies SET version=version+1 WHERE blob_id=NEW.blob_id;
+END;
+CREATE TRIGGER copy_verified AFTER DELETE ON quarantined_objects BEGIN
+    UPDATE local_copies SET version=version+1 WHERE blob_id=OLD.blob_id;
+END;
 CREATE TABLE resource_declarations(
     owner_seq INTEGER NOT NULL REFERENCES facts(seq),
     slot TEXT NOT NULL, node TEXT NOT NULL, role TEXT NOT NULL, representation TEXT NOT NULL,
@@ -49,7 +79,11 @@ const EVIDENCE_TABLES: &[&str] = &[
 /// An archive with missing immutability guards must not be activated for writes.
 pub(crate) fn check_schema(db: &Connection) -> Result<()> {
     db.prepare("SELECT digest,bytes,revision FROM blob_identities JOIN blob_publications USING(blob_id) LIMIT 0")?;
-    db.prepare("SELECT blob_id,reason FROM quarantined_objects LIMIT 0")?;
+    db.prepare("SELECT blob_id,reason,ticket FROM quarantined_objects LIMIT 0")?;
+    db.prepare("SELECT token,source,digest,bytes,ticket FROM install_intents LIMIT 0")?;
+    db.prepare("SELECT digest,bytes,owner_uid,slot FROM incoming_claims LIMIT 0")?;
+    db.prepare("SELECT blob_id,generation,version FROM local_copies LIMIT 0")?;
+    ensure!(db.query_row("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('first_copy','copy_blocked','copy_changed','copy_verified')",[],|r| r.get::<_,u64>(0))? == 4,"missing local copy guard");
     db.prepare("SELECT owner_seq,slot,node,role,representation,expected_blob,expected_bytes FROM resource_declarations LIMIT 0")?;
     db.prepare("SELECT evidence_seq,owner_uid,slot,blob_id FROM resource_bindings LIMIT 0")?;
     let mut trigger =
@@ -98,7 +132,7 @@ pub(crate) fn quarantine(db: &Connection, hash: &str, reason: &str) -> Result<()
     db.prepare_cached(
         "INSERT INTO quarantined_objects(blob_id,reason)
          SELECT blob_id,? FROM blob_identities JOIN blob_publications USING(blob_id) WHERE digest=?
-         ON CONFLICT(blob_id) DO UPDATE SET reason=excluded.reason WHERE reason<>excluded.reason",
+         ON CONFLICT(blob_id) DO UPDATE SET reason=excluded.reason,ticket=excluded.ticket WHERE reason<>excluded.reason",
     )?
     .execute(params![reason, hex::decode(hash)?])?;
     Ok(())

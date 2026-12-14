@@ -78,7 +78,7 @@ async fn incorrect_identity_and_object_receipts_do_not_advance() -> Result<()> {
     let uid = j.observe("one", "message", "first", b"{}")?.unwrap();
     let target = a.identity().clone();
     // Old protocol versions are rejected immediately before sending any content.
-    let old_greeting = serde_json::to_string(&json!(["wx-delivery-2", target]))? + "\n";
+    let old_greeting = serde_json::to_string(&json!(["wx-delivery-3", target]))? + "\n";
     let mut old_output = Vec::new();
     assert!(
         transfer::send(&mut j, &target, old_greeting.as_bytes(), &mut old_output)
@@ -267,6 +267,32 @@ async fn missing_registered_copy_needs_full_verification_before_reuse() -> Resul
 }
 
 #[tokio::test]
+async fn an_unowned_partial_is_not_adopted_truncated_or_included_in_backup() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path().join("a");
+    let mut a = Archive::init(&root, "demo")?;
+    let mut j = Journal::open(&t.path().join("q"), "demo", "mac")?;
+    let (_, _, h) = observe_attachment(&mut j, "a", "x", b"full")?;
+    let (_, _, good) = observe_attachment(&mut j, "b", "x", b"healthy")?;
+    fs::create_dir(root.join("incoming"))?;
+    let path = root.join("incoming").join(format!("{h}.part"));
+    fs::write(&path, b"full")?;
+    let time = now_unix_ms() + 100;
+    let (sent, recv) = run_round_at(&mut j, &mut a, time).await;
+    recv?;
+    assert_eq!(sent?.failed_objects, 1);
+    let (sent, recv) = run_round_at(&mut j, &mut a, time + 1).await;
+    recv?;
+    assert_eq!(sent?.verified, 1);
+    assert!(a.object(&good).is_ok());
+    assert!(a.object(&h).is_err());
+    assert_eq!(a.custody()?.unregistered, 1);
+    assert!(a.backup(&t.path().join("bundle")).is_err());
+    assert_eq!(fs::read(&path)?, b"full");
+    Ok(())
+}
+
+#[tokio::test]
 async fn damaged_remote_partials_do_not_block_other_media() -> Result<()> {
     for prefix in [b"oversized".as_slice(), b"x", b"bad"] {
         check_bad_partial(prefix).await?;
@@ -279,8 +305,16 @@ async fn check_bad_partial(prefix: &[u8]) -> Result<()> {
     let root = tmp.path().join("vault");
     let mut a = Archive::init(&root, "demo")?;
     let mut j = Journal::open(&tmp.path().join("queue"), "demo", "mac")?;
-    let (_, bad, h) = observe_attachment(&mut j, "a", "s", b"abc")?;
+    let (uid, bad, h) = observe_attachment(&mut j, "a", "s", b"abc")?;
     let (_, _, ok) = observe_attachment(&mut j, "b", "s", b"good")?;
+    // Establish legitimate resumable work before corrupting its saved prefix.
+    let batch = delivery::batch(&j)?;
+    a.append(&batch)?;
+    let db = rusqlite::Connection::open(root.join("archive.db"))?;
+    db.execute(
+        "INSERT INTO incoming_claims VALUES(?,3,?,'s')",
+        rusqlite::params![hex::decode(&h)?, uid],
+    )?;
     fs::create_dir(root.join("incoming"))?;
     let partial = root.join("incoming").join(format!("{h}.part"));
     fs::write(&partial, prefix)?;
@@ -458,6 +492,37 @@ async fn missing_and_corrupt_staged_media_are_isolated_while_facts_and_good_medi
 }
 
 #[tokio::test]
+async fn short_upload_finishes_on_second_round_even_across_restart() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let dir = t.path().join("producer");
+    let mut a = Archive::init(&t.path().join("archive"), "lab")?;
+    let mut j = Journal::open(&dir, "lab", "mac")?;
+    let chunk = 4 * 1024 * 1024;
+    let (_, _, large) = observe_attachment(&mut j, "large", "slot", &vec![11u8; 4 * chunk + 1])?;
+    let (_, _, small) = observe_attachment(&mut j, "small", "slot", &[42u8; 20])?;
+    let now = now_unix_ms() + 500;
+    let (s, r) = run_round_at(&mut j, &mut a, now).await;
+    r?;
+    assert_eq!(s?.sent_bytes, chunk as u64);
+    drop(j);
+    let mut j = Journal::open(&dir, "lab", "mac")?;
+    let (s, r) = run_round_at(&mut j, &mut a, now + 1).await;
+    r?;
+    let result = s?;
+    assert_eq!((result.sent_bytes, result.verified), (20, 1));
+    assert!(a.object(&small).is_ok());
+    assert!(a.object(&large).is_err());
+    for i in 2..=5 {
+        let (s, r) = run_round_at(&mut j, &mut a, now + i).await;
+        r?;
+        s?;
+    }
+    assert!(a.audit()?.is_complete());
+    assert_eq!(j.diagnostics()?.pending_objects, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn multichunk_corruption_isolation_and_checkpoint_preservation() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let jdir = tmp.path().join("j");
@@ -490,26 +555,26 @@ async fn multichunk_corruption_isolation_and_checkpoint_preservation() -> Result
         (2, chunk as u64, 0, 0)
     );
 
-    // Round 2: final chunk of bad_big fails receiver digest verification; receiver resets
-    // partial and sender classifies the local corruption and backs off bad_big.
+    // Round 2: rotation lets good_big upload its first chunk before bad_big finishes.
     let (sent, recv) = run_round_at(&mut j, &mut a, t0 + 100).await;
     recv?;
     let r2 = sent?;
-    assert_eq!((r2.verified, r2.sent_bytes, r2.failed_objects), (0, 0, 1));
+    assert_eq!(
+        (r2.resumed_at, r2.sent_bytes, r2.verified, r2.failed_objects),
+        (0, chunk as u64, 0, 0)
+    );
+
+    // Round 3: final chunk of bad_big fails receiver digest verification; receiver resets
+    // partial and sender classifies the local corruption and backs off bad_big.
+    let (sent, recv) = run_round_at(&mut j, &mut a, t0 + 200).await;
+    recv?;
+    let r3 = sent?;
+    assert_eq!((r3.verified, r3.sent_bytes, r3.failed_objects), (0, 0, 1));
     assert!(a.object(&bad_hash).is_err());
     let bad_state = j
         .object_retry_state(&target.uid, &target.incarnation, &bad_ob)?
         .expect("multichunk failure recorded");
     assert_eq!(bad_state.consecutive_failures, 1);
-
-    // Round 3: good_big uploads chunk 1.
-    let (sent, recv) = run_round_at(&mut j, &mut a, t0 + 200).await;
-    recv?;
-    let r3 = sent?;
-    assert_eq!(
-        (r3.resumed_at, r3.sent_bytes, r3.verified, r3.failed_objects),
-        (0, chunk as u64, 0, 0)
-    );
 
     // Temporarily hide good_big's staged file before chunk 2 to confirm checkpoint survives failure.
     let good_staged = jdir.join("staged").join(&good_hash);
@@ -519,7 +584,7 @@ async fn multichunk_corruption_isolation_and_checkpoint_preservation() -> Result
     let r4 = sent?;
     assert_eq!((r4.verified, r4.sent_bytes, r4.failed_objects), (0, 0, 1));
 
-    // Restore both staged files. bad_big becomes due at t0+2100 and uploads from offset 0;
+    // Restore both staged files. bad_big becomes due at t0+2200 and uploads from offset 0;
     // good_big becomes due at t0+2300 and resumes at its preserved 4 MiB checkpoint.
     fs::write(&good_staged, &good_big)?;
     fs::write(jdir.join("staged").join(&bad_hash), &bad_big)?;
@@ -534,18 +599,19 @@ async fn multichunk_corruption_isolation_and_checkpoint_preservation() -> Result
     let (sent, recv) = run_round_at(&mut j, &mut a, t0 + 3_001).await;
     recv?;
     let r6 = sent?;
+    // good_big resumes first from its preserved checkpoint after the rotation.
     assert_eq!(
         (r6.resumed_at, r6.sent_bytes, r6.verified),
-        (chunk as u64, 17, 1)
+        (chunk as u64, 23, 1)
     );
-
-    // Now good_big resumes from its preserved 4 MiB checkpoint without re-sending chunk 1.
+    assert!(a.object(&good_hash).is_ok());
+    assert!(a.object(&bad_hash).is_err());
     let (sent, recv) = run_round_at(&mut j, &mut a, t0 + 3_002).await;
     recv?;
     let r7 = sent?;
     assert_eq!(
         (r7.resumed_at, r7.sent_bytes, r7.verified, r7.failed_objects),
-        (chunk as u64, 23, 1, 0)
+        (chunk as u64, 17, 1, 0)
     );
     assert!(a.audit()?.missing.is_empty());
     assert_eq!(j.diagnostics()?.pending_objects, 0);

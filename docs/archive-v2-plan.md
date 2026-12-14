@@ -274,7 +274,7 @@ Existing restart-and-restore loops contribute to L03, not L01. Isolated view pro
 
 ## 9. Integrated delivery order
 
-One backlog, not three products. M0–M8 remain the only milestones. LR packages specify operating outcomes, OV packages implement the shared vault, and PA packages consume it. Where LR and OV overlap, ship **one** implementation and cite the same evidence against both obligations. The earlier article storage proposals are absorbed here, not a second storage track. OI, AF and L are test registers, not estimates of completion. [Current evidence and open defects](v2-progress.md#design-review-and-open-defects) take precedence over plans when describing availability.
+One backlog, not three products. M0–M8 remain the only milestones. LR packages specify operating outcomes, OV packages implement the shared vault, and PA packages consume it. Where LR and OV overlap, ship **one** implementation and cite the same evidence against both obligations. The earlier article storage proposals are absorbed here, not a second storage track. OI, AF and L are test registers, not estimates of completion. [Current evidence and open defects](v2-progress.md#gate-status-and-next-work) take precedence over plans when describing availability.
 
 | Sequence | Required work | Parallel work and stop condition |
 |---|---|---|

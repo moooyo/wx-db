@@ -1,0 +1,612 @@
+//! Ordered rich-text and static gallery extraction from a selected subtree.
+use super::*;
+
+#[derive(Default)]
+pub(super) struct Resources {
+    pub images: usize,
+    pub backgrounds: usize,
+    pub embedded: bool,
+    pub limit: bool,
+}
+
+pub(super) fn inventory_body(root: TreeNode<'_>) -> Resources {
+    let mut out = Resources::default();
+    let mut stack = vec![(root, 0)];
+    let mut count = 0;
+    while let Some((node, depth)) = stack.pop() {
+        count += 1;
+        if count > MAX_DOM_NODES || depth > MAX_DOM_DEPTH {
+            out.limit = true;
+            break;
+        }
+        if let Some(el) = as_el(node) {
+            let tag = el.name();
+            if matches!(tag, "script" | "style" | "noscript" | "template") {
+                continue;
+            }
+            if tag == "img" {
+                out.images += 1;
+            }
+            if matches!(
+                tag,
+                "video"
+                    | "audio"
+                    | "iframe"
+                    | "embed"
+                    | "object"
+                    | "svg"
+                    | "canvas"
+                    | "mpvoice"
+                    | "qqmusic"
+            ) || tag.starts_with("mp-")
+            {
+                out.embedded = true;
+            }
+            if let Some(style) = el.attr("style") {
+                let css = style.to_ascii_lowercase();
+                if css.contains("background") {
+                    out.backgrounds += css.matches("url(").count();
+                }
+            }
+        }
+        push_children_rev(&mut stack, node, depth + 1);
+    }
+    out
+}
+
+pub(super) fn extract_gallery(root: TreeNode<'_>, caption: Option<String>, state: &mut State) {
+    let mut stack = vec![(root, 0usize)];
+    while let Some((node, depth)) = stack.pop() {
+        if !state.step_dom() {
+            break;
+        }
+        if !state.check_depth(depth) {
+            continue;
+        }
+        if let Some(el) = as_el(node) {
+            if is_ignored_tag(el.name()) {
+                continue;
+            }
+            if el.name() == "img" {
+                emit_image_el(el, ImageRole::Gallery, None, state);
+                continue;
+            }
+            if has_class(
+                el,
+                &["swiper_item_img", "wx_img_swiper_item", "share_media_item"],
+            ) {
+                if let Some((url, src)) = extract_bg_or_attr_image(el) {
+                    emit_figure_image(
+                        Some(url),
+                        Some(src),
+                        ImageRole::Gallery,
+                        None,
+                        None,
+                        Vec::new(),
+                        state,
+                    );
+                } else if !has_descendant_img(node) {
+                    if let Some(slot) = state.push_image(blank_img(ImageRole::Gallery)) {
+                        state.push_gap(
+                            GapKind::MissingImageUrl,
+                            "gallery item missing image URL",
+                            Some(slot),
+                        );
+                    }
+                }
+            }
+        }
+        push_children_rev(&mut stack, node, depth + 1);
+    }
+    if let Some(text) = caption.filter(|t| !t.is_empty()) {
+        state.push_node(simple_node(NodeKind::Paragraph, text));
+    }
+}
+
+/// Single-pass linear DOM walker for body regions.
+pub(super) fn walk_body(
+    node: TreeNode<'_>,
+    depth: usize,
+    quote_depth: u8,
+    list_depth: u8,
+    run: &mut InlineRun,
+    state: &mut State,
+) {
+    if !state.step_dom() || !state.check_depth(depth) {
+        return;
+    }
+    for child in node.children() {
+        match child.value() {
+            Node::Text(t) => run.text.push_str(t),
+            Node::Element(el) => {
+                let tag = el.name();
+                if is_ignored_tag(tag) {
+                    continue;
+                }
+                if tag == "br" {
+                    run.text.push(BR_SENTINEL);
+                    continue;
+                }
+                if is_inline_tag(tag) {
+                    if tag == "a" && run.links.len() < 32 {
+                        if let UrlVal::Valid(u) = check_url(el.attr("href")) {
+                            run.links.push(u);
+                        }
+                    }
+                    walk_body(child, depth + 1, quote_depth, list_depth, run, state);
+                    continue;
+                }
+
+                flush_run(run, quote_depth, state);
+                if let Some(bg_url) = extract_css_bg_url(el) {
+                    emit_figure_image(
+                        Some(bg_url),
+                        Some("style"),
+                        ImageRole::Background,
+                        None,
+                        None,
+                        Vec::new(),
+                        state,
+                    );
+                }
+
+                match tag {
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                        let level = tag.as_bytes()[1] - b'0';
+                        let mut sub = InlineRun::default();
+                        collect_cell(child, depth + 1, &mut sub, state);
+                        let text = normalize_inline(&sub.text);
+                        if !text.is_empty() {
+                            let mut n = simple_node(NodeKind::Heading, text);
+                            n.level = Some(level);
+                            n.links = sub.links;
+                            state.push_node(n);
+                        }
+                    }
+                    "blockquote" => {
+                        let mut sub = InlineRun::default();
+                        let qd = quote_depth.saturating_add(1);
+                        walk_body(child, depth + 1, qd, list_depth, &mut sub, state);
+                        flush_run(&mut sub, qd, state);
+                    }
+                    "ul" | "ol" => {
+                        let mut sub = InlineRun::default();
+                        walk_body(
+                            child,
+                            depth + 1,
+                            quote_depth,
+                            list_depth.saturating_add(1),
+                            &mut sub,
+                            state,
+                        );
+                        flush_run(&mut sub, quote_depth, state);
+                    }
+                    "li" => {
+                        let mut sub = InlineRun::default();
+                        let mut nested = Vec::new();
+                        for li_c in child.children() {
+                            if as_el(li_c).is_some_and(|e| matches!(e.name(), "ul" | "ol")) {
+                                nested.push(li_c);
+                            } else {
+                                collect_cell_child(li_c, depth + 1, &mut sub, state);
+                            }
+                        }
+                        let text = normalize_inline(&sub.text);
+                        if !text.is_empty() {
+                            let mut n = simple_node(NodeKind::ListItem, text);
+                            n.depth = Some(list_depth.max(1));
+                            n.links = sub.links;
+                            state.push_node(n);
+                        }
+                        for nl in nested {
+                            let mut nr = InlineRun::default();
+                            walk_body(
+                                nl,
+                                depth + 1,
+                                quote_depth,
+                                list_depth.saturating_add(1),
+                                &mut nr,
+                                state,
+                            );
+                            flush_run(&mut nr, quote_depth, state);
+                        }
+                    }
+                    "pre" => {
+                        let text = collect_code(child, depth + 1, state)
+                            .replace("\r\n", "\n")
+                            .replace('\r', "\n");
+                        if !text.trim().is_empty() {
+                            state.push_node(simple_node(NodeKind::Code, text));
+                        }
+                    }
+                    "table" => extract_table(child, depth + 1, state),
+                    "figure" => extract_figure(child, depth + 1, state),
+                    "img" => emit_image_el(el, ImageRole::Inline, None, state),
+                    "video"
+                    | "audio"
+                    | "iframe"
+                    | "mpvoice"
+                    | "qqmusic"
+                    | "mp-common-videosnap"
+                    | "mp-common-mpaudio"
+                    | "mp-miniprogram"
+                    | "mp-common-profile" => extract_media(child, el, state),
+                    _ => {
+                        let mut sub = InlineRun::default();
+                        walk_body(child, depth + 1, quote_depth, list_depth, &mut sub, state);
+                        flush_run(&mut sub, quote_depth, state);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn flush_run(run: &mut InlineRun, quote_depth: u8, state: &mut State) {
+    let text = normalize_inline(&run.text);
+    run.text.clear();
+    let links = std::mem::take(&mut run.links);
+    if text.is_empty() {
+        return;
+    }
+    let mut n = simple_node(
+        if quote_depth > 0 {
+            NodeKind::Quote
+        } else {
+            NodeKind::Paragraph
+        },
+        text,
+    );
+    n.depth = (quote_depth > 0).then_some(quote_depth);
+    n.links = links;
+    state.push_node(n);
+}
+
+fn collect_cell(node: TreeNode<'_>, depth: usize, run: &mut InlineRun, state: &mut State) {
+    if !state.step_dom() || !state.check_depth(depth) {
+        return;
+    }
+    for c in node.children() {
+        collect_cell_child(c, depth + 1, run, state);
+    }
+}
+
+fn collect_cell_child(child: TreeNode<'_>, depth: usize, run: &mut InlineRun, state: &mut State) {
+    match child.value() {
+        Node::Text(t) => run.text.push_str(t),
+        Node::Element(el) => {
+            if is_ignored_tag(el.name()) {
+                return;
+            }
+            match el.name() {
+                "br" => run.text.push(BR_SENTINEL),
+                "img" => emit_image_el(el, ImageRole::Inline, None, state),
+                "a" => {
+                    if run.links.len() < 32 {
+                        if let UrlVal::Valid(u) = check_url(el.attr("href")) {
+                            run.links.push(u);
+                        }
+                    }
+                    collect_cell(child, depth, run, state);
+                }
+                _ => collect_cell(child, depth, run, state),
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_code(node: TreeNode<'_>, depth: usize, state: &mut State) -> String {
+    let (mut out, mut stack) = (String::new(), vec![(node, depth)]);
+    while let Some((cur, d)) = stack.pop() {
+        if !state.step_dom() || !state.check_depth(d) {
+            break;
+        }
+        match cur.value() {
+            Node::Text(t) => out.push_str(t),
+            Node::Element(el) if is_ignored_tag(el.name()) => continue,
+            Node::Element(el) if el.name() == "br" => out.push('\n'),
+            Node::Element(_) => push_children_rev(&mut stack, cur, d + 1),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn extract_table(table: TreeNode<'_>, depth: usize, state: &mut State) {
+    let (mut rows, mut stack) = (Vec::new(), vec![(table, depth)]);
+    while let Some((cur, d)) = stack.pop() {
+        if !state.step_dom() || !state.check_depth(d) {
+            break;
+        }
+        if let Some(el) = as_el(cur) {
+            if is_ignored_tag(el.name()) {
+                continue;
+            }
+            if el.name() == "tr" {
+                let mut cells = Vec::new();
+                for cell in cur.children() {
+                    if as_el(cell).is_some_and(|e| matches!(e.name(), "td" | "th")) {
+                        let mut sub = InlineRun::default();
+                        collect_cell(cell, d + 1, &mut sub, state);
+                        cells.push(normalize_inline(&sub.text));
+                    }
+                }
+                if !cells.is_empty() {
+                    rows.push(cells);
+                }
+                continue;
+            }
+        }
+        push_children_rev(&mut stack, cur, d + 1);
+    }
+    if !rows.is_empty() {
+        let text = rows
+            .iter()
+            .map(|r| r.join(" | "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut n = simple_node(NodeKind::Table, text);
+        n.rows = rows;
+        state.push_node(n);
+    }
+}
+
+fn extract_figure(fig: TreeNode<'_>, depth: usize, state: &mut State) {
+    let (mut caption, mut imgs, mut stack) = (None, Vec::new(), vec![(fig, depth)]);
+    while let Some((cur, d)) = stack.pop() {
+        if !state.step_dom() || !state.check_depth(d) {
+            break;
+        }
+        if let Some(el) = as_el(cur) {
+            if is_ignored_tag(el.name()) {
+                continue;
+            }
+            if el.name() == "figcaption" && caption.is_none() {
+                caption = collect_plain_text(cur, 4096);
+                continue;
+            }
+            if el.name() == "img" {
+                imgs.push(el);
+                continue;
+            }
+        }
+        push_children_rev(&mut stack, cur, d + 1);
+    }
+    if imgs.is_empty() {
+        if let Some(cap) = caption {
+            state.push_node(simple_node(NodeKind::Paragraph, cap));
+        }
+        return;
+    }
+    for (idx, img_el) in imgs.into_iter().enumerate() {
+        emit_image_el(
+            img_el,
+            ImageRole::Inline,
+            (idx == 0).then(|| caption.clone()).flatten(),
+            state,
+        );
+    }
+}
+
+fn extract_media(node: TreeNode<'_>, el: &Element, state: &mut State) {
+    let tag = el.name();
+    let poster_slot = (tag == "video")
+        .then(|| match check_url(el.attr("poster")) {
+            UrlVal::Valid(u) => state.push_image(Illustration {
+                url: Some(u),
+                source: Some("poster".into()),
+                ..blank_img(ImageRole::Poster)
+            }),
+            _ => None,
+        })
+        .flatten();
+    let label = ["name", "title", "data-title"]
+        .iter()
+        .find_map(|a| el.attr(a).map(normalize_inline).filter(|s| !s.is_empty()))
+        .or_else(|| collect_plain_text(node, 256))
+        .unwrap_or_else(|| format!("[{tag}]"));
+    let kind = if matches!(tag, "mp-miniprogram" | "mp-common-profile") {
+        NodeKind::Unknown
+    } else {
+        NodeKind::Media
+    };
+    let mut n = simple_node(kind, label);
+    n.slot = poster_slot.clone();
+    let nid = state.push_node(n);
+    if poster_slot.is_some() {
+        if let Some(img) = state.images.last_mut() {
+            img.node_id = nid;
+        }
+    }
+    state.has_unsupported_media = true;
+    state.push_gap(
+        GapKind::UnsupportedMedia,
+        format!("unsupported embedded element <{tag}>"),
+        None,
+    );
+}
+
+fn emit_image_el(el: &Element, role: ImageRole, caption: Option<String>, state: &mut State) {
+    let alt = el
+        .attr("alt")
+        .map(normalize_inline)
+        .filter(|s| !s.is_empty());
+    let (mut chosen, mut saw_oversize) = (None, false);
+    for attr in ["data-src", "data-original", "data-actualsrc", "src"] {
+        match check_url(el.attr(attr)) {
+            UrlVal::Valid(u) => {
+                chosen = Some((u, attr));
+                break;
+            }
+            UrlVal::Oversize => saw_oversize = true,
+            UrlVal::Missing | UrlVal::Placeholder => {}
+        }
+    }
+    let mut alternates = Vec::new();
+    for u in parse_srcset(el.attr("data-srcset").or_else(|| el.attr("srcset"))) {
+        if chosen.is_none() {
+            chosen = Some((u, "srcset"));
+        } else if chosen.as_ref().is_some_and(|(c, _)| c != &u)
+            && !alternates.contains(&u)
+            && alternates.len() < MAX_ALTERNATES
+        {
+            alternates.push(u);
+        }
+    }
+    let (url, src) = match chosen {
+        Some((u, s)) => (Some(u), Some(s)),
+        None => (None, None),
+    };
+    let slot = emit_figure_image(url.clone(), src, role, alt, caption, alternates, state);
+    if url.is_none() {
+        if let Some(slot) = slot {
+            let (gk, msg) = if saw_oversize {
+                (GapKind::OversizeUrl, "image URL exceeds MAX_URL_BYTES")
+            } else {
+                (
+                    GapKind::MissingImageUrl,
+                    "image slot has no usable URL (placeholder or missing)",
+                )
+            };
+            state.push_gap(gk, msg, Some(slot));
+        }
+    }
+}
+
+fn emit_figure_image(
+    url: Option<String>,
+    source: Option<&str>,
+    role: ImageRole,
+    alt: Option<String>,
+    caption: Option<String>,
+    alternates: Vec<String>,
+    state: &mut State,
+) -> Option<String> {
+    let slot = state.push_image(Illustration {
+        slot: String::new(),
+        url,
+        role,
+        source: source.map(Into::into),
+        alt: alt.clone(),
+        caption: caption.clone(),
+        node_id: None,
+        alternates,
+    })?;
+    let mut n = simple_node(NodeKind::Figure, caption.or(alt).unwrap_or_default());
+    n.slot = Some(slot.clone());
+    let nid = state.push_node(n);
+    if let Some(img) = state.images.last_mut() {
+        img.node_id = nid;
+    }
+    Some(slot)
+}
+
+fn parse_srcset(raw: Option<&str>) -> Vec<String> {
+    let Some(raw) = raw else { return Vec::new() };
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        if let Some(candidate) = part.split_ascii_whitespace().next() {
+            if let UrlVal::Valid(u) = check_url(Some(candidate)) {
+                out.push(u);
+                if out.len() > MAX_ALTERNATES {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_bg_or_attr_image(el: &Element) -> Option<(String, &'static str)> {
+    for attr in ["data-src", "data-original", "data-url"] {
+        if let UrlVal::Valid(u) = check_url(el.attr(attr)) {
+            return Some((u, attr));
+        }
+    }
+    extract_css_bg_url(el).map(|u| (u, "style"))
+}
+
+fn extract_css_bg_url(el: &Element) -> Option<String> {
+    let style = el.attr("style")?;
+    let lower = style.to_ascii_lowercase();
+    let bg_idx = lower.find("background")?;
+    let rel_url = lower[bg_idx..].find("url(")?;
+    let rest = &style[bg_idx + rel_url + 4..];
+    let inner = rest[..rest.find(')')?]
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'');
+    match check_url(Some(inner)) {
+        UrlVal::Valid(u) => Some(u),
+        _ => None,
+    }
+}
+
+fn simple_node(kind: NodeKind, text: String) -> ContentNode {
+    ContentNode {
+        id: String::new(),
+        kind,
+        text,
+        level: None,
+        depth: None,
+        rows: Vec::new(),
+        links: Vec::new(),
+        slot: None,
+    }
+}
+
+fn blank_img(role: ImageRole) -> Illustration {
+    Illustration {
+        slot: String::new(),
+        url: None,
+        role,
+        source: None,
+        alt: None,
+        caption: None,
+        node_id: None,
+        alternates: Vec::new(),
+    }
+}
+
+fn is_inline_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "span"
+            | "a"
+            | "strong"
+            | "b"
+            | "em"
+            | "i"
+            | "u"
+            | "s"
+            | "del"
+            | "ins"
+            | "code"
+            | "sub"
+            | "sup"
+            | "mark"
+            | "small"
+            | "font"
+            | "label"
+            | "abbr"
+            | "time"
+    )
+}
+
+fn has_descendant_img(node: TreeNode<'_>) -> bool {
+    let (mut stack, mut steps) = (vec![node], 0usize);
+    while let Some(cur) = stack.pop() {
+        steps += 1;
+        if steps > 64 {
+            return false;
+        }
+        for c in cur.children() {
+            if as_el(c).is_some_and(|e| e.name() == "img") {
+                return true;
+            }
+            stack.push(c);
+        }
+    }
+    false
+}

@@ -27,6 +27,8 @@ Open `http://127.0.0.1:8787/` on the same trusted, single-user computer. Stop wi
 - `serve --inbox DIR` watches an existing, trusted directory outside the archive for immutable JSONL inputs. Write each file under a temporary name and atomically rename it to a **new** `.jsonl` name. Rejected files remain for inspection; retries are idempotent. The UI offers a refresh when the view changes. On Unix, send `SIGHUP` to the serving process to stage a rebuild while queries continue.
 - `serve --room ROOM` fixes the local reading scope to one conversation, with no inbox or global reports. It is **not** a sharing mechanism. `media HANDLE` lists original availability and recognition choices; the browser supports byte-range playback and timed transcript navigation for supported media.
 - [Offline push intake](docs/current-format.md#offline-push-intake) preserves supplied XML in the producer journal. Inspect a file with `parse-push` or an archived observation with `push-items`. No subscription manager, live access or page retrieval is involved.
+- [Offline HTML captures](docs/current-format.md#offline-html-captures) accept an owner-saved page and optional push position. Inspect preserved document JSON and per-image gaps with `read-capture`; `article-history` keeps separate captures and editorial order.
+- [Custody and explicit repair](docs/current-format.md#custody-and-explicit-repair) checks both registered originals and unregistered files. A current repair ticket lets a verified retained copy repair damage without reissuing past receipts.
 - [Resource inventory](docs/current-format.md#resource-inventory) distinguishes expected keys, verified bytes and unresolved positions. Use `audit` or `verify-bundle` to check historical resource gaps, not just the current chat view.
 - [Resumable delivery](docs/current-format.md#resumable-delivery) uses `producer … stage` and `producer … push` with an explicit transport such as SSH. Use `--follow` for continuous delivery. The optional `serve --delivery` receiver lets the local browser stay open without making HTTP writable.
 - `producer … audit` checks counters, queued obligations and retained bytes. Use `producer … rejections` for permanent fact conflicts, `producer … failures` for deferred media and `producer … requeue UID` only after reviewing a conflict. Neither a primary receipt nor a local backup triggers automatic deletion.
@@ -47,6 +49,7 @@ python3 -I -B tools/verify_views.py target/release/wx-db
 python3 -I -B tools/verify_delivery.py target/release/wx-db
 python3 -I -B tools/journal_bench.py target/release/wx-db --drain
 python3 -I -B tools/soak.py target/release/wx-db --seconds 12 --interval 1 --restart-every 3 --check-views
+cargo run --release --locked --example upload_bench
 cargo run --release --locked --example delta_bench -- 100000 30
 cargo run --release --locked --example archive_bench -- 100000
 cargo run --release --locked --example lexical_bench -- --docs 100000

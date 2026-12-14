@@ -18,16 +18,19 @@ impl Journal {
     pub fn failed_uploads(&self, after: Option<&str>, limit: u16) -> Result<Vec<FailedUpload>> {
         ensure!((1..=500).contains(&limit), "invalid failure page size");
         let mut stmt = self.conn.prepare(
-            "SELECT s.obligation_id,o.observation_uid,o.slot,o.object_sha256,
-                    s.consecutive_failures,s.next_attempt_at_ms,s.last_error
-             FROM journal_metadata m JOIN object_delivery_state s
-                ON s.destination=m.active_destination AND s.incarnation=m.active_incarnation
-             JOIN object_obligations o USING(obligation_id)
-             WHERE m.singleton=1 AND s.obligation_id>?1 AND o.state='staged'
-                AND NOT EXISTS(SELECT 1 FROM object_receipts r
-                    WHERE r.destination=s.destination AND r.incarnation=s.incarnation
-                    AND r.obligation_id=s.obligation_id AND r.receipt_class='object_verified')
-             ORDER BY s.obligation_id LIMIT ?2",
+            "SELECT u.obligation_id, o.observation_uid, o.slot, o.object_sha256,
+                    s.consecutive_failures, s.next_attempt_at_ms, s.last_error
+               FROM live_uploads u
+               CROSS JOIN journal_metadata m ON m.singleton = 1
+               CROSS JOIN object_delivery_state s
+                 ON s.destination = m.active_destination
+                AND s.incarnation = m.active_incarnation
+                AND s.obligation_id = u.obligation_id
+               CROSS JOIN object_obligations o ON o.obligation_id = u.obligation_id
+              WHERE u.failed = 1
+                AND u.obligation_id > ?1
+              ORDER BY u.obligation_id ASC
+              LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![after.unwrap_or(""), limit], |r| {
             Ok(FailedUpload {
