@@ -10,6 +10,7 @@ description = "Local-first personal archive and searchable catalog"
 age = { version = "=0.12.0", default-features = false }
 anyhow = "1"
 axum = "0.8"
+base64 = "=0.22.1"
 clap = { version = "4", features = ["derive"] }
 ego-tree = "=0.10.0"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

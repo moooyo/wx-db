@@ -12,6 +12,7 @@ pub mod journal;
 pub mod ledger;
 pub mod lexical;
 pub mod media;
+pub mod mhtml;
 pub mod model;
 pub mod protection;
 mod provenance;

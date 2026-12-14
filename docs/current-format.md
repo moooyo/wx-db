@@ -69,6 +69,25 @@ wx-db --root ARCHIVE audit
 
 `repair-source` requires exact prior fact and object receipts and rehashes retained staging before output. `repair` also accepts `-` for stdin or a verified file from an independent copy. Only the active ticket, archive, incarnation, digest, size, generation and state version may repair the target. A replacement is fully checked before parking damaged bytes under `suspect`; they are not purged or added to backups. A successful replacement changes the local generation, not the logical publication revision. These are explicit operations, not automatic repair, multi-volume fencing or proof of independent backup. All inputs and temporary outputs are private. Do not assume a successful producer export proves installation; check the archive.
 
+### Selective point recovery
+
+Use the trusted point digest retained separately from the repository. Stop the archive owner before requesting or installing a repair. Keep the identity and scratch storage private and outside both roots. This requires space for the decrypted SQLite snapshot, streamed segment directory, any compressed input, a verified replacement and retained suspect bytes.
+
+```sh
+# No live archive required. A successful check is about HASH only.
+wx-db verify-member REPOSITORY POINT HASH --identity IDENTITY_FILE
+# On the destination, after scrub or audit has detected the damaged copy:
+wx-db --root ARCHIVE repair-request HASH > CURRENT_REQUEST.json
+wx-db --root ARCHIVE repair-from-point CURRENT_REQUEST.json REPOSITORY POINT --identity IDENTITY_FILE
+wx-db --root ARCHIVE audit
+```
+
+Both commands authenticate the supplied root, database and index, verify the frozen database's source, coordinates, publication continuity and historical closure, then read the one manifest segment named by the database's publication revision. The selected entry must have the identical digest, length and revision. Raw and independent Zstd members are authenticated to EOF and checked against logical content. This still reads and validates a full database and segment directory; it does **not** download or decode every other original. `verify-member` emits a report, not the original or a reusable permission. `repair-from-point` repeats the checks itself and does not accept a report as authority.
+
+The source must be from the same account and archive UID. Its incarnation may differ after a restore; the request must name the **current destination** incarnation, generation, state version and quarantine ticket. Use a new request after any further damage. Decoding goes to the normal installer's private unsealed file. The installer checks the staged bytes before sealing, retains a damaged predecessor, and advances local generation without issuing a new first publication. A failed source check cannot seal an install. On interruption after sealing, reopen the owner to finish the normal recovery protocol before retrying. Preserve the JSON repair report separately if a record of the source point is needed.
+
+An unrelated missing member need not block this operation. That does **not** make a damaged repository whole. Run `verify-point` and `drill-point` separately and investigate failures. Neither selective verification nor repair proves independent storage, grants a backup receipt, changes retention policy or enables deletion. There is no automatic repository selection or repair scheduler.
+
 ## Resumable verification
 
 `objects/.store` contains the local incarnation UUID. Do not copy this marker between stores or invent a new one. A missing, linked or mismatched store blocks new object reads, installs, maintenance and backup; text queries can continue. Check the original filesystem and path, then reopen the owner to replay pending installs. This is a single-store identity check, not protection against a clone with the same marker, hostile filesystem changes or physical loss. There is no automatic failover.
@@ -113,6 +132,18 @@ The parser identifies supported static text, short posts and galleries. It repor
 
 `read-capture` returns JSON and independent per-position availability; do not render untrusted URLs as active content. `bind-illustration` explicitly asserts that the given original matches this capture and slot. It decodes bounded PNG, JPEG or WebP input (32 MiB file limit) before preserving the original bytes. Decodability is not proof of provenance. Equal URLs do not fill other positions. Competing originals are recorded as conflicts, not overwritten. `resources_available` refers to enumerated local resources only; it does not certify an article as complete.
 
+### Saved MHTML pages
+
+```sh
+wx-db --root ARCHIVE import-html PAGE.mhtml --mhtml --publisher PRESS --publication POST --capture SAVE_1 --observed-ms 1700000000000 --editorial-order 1 --attested-full
+```
+
+Use only authorized snapshots. `--attested-full` is an explicit owner assertion about the text, never inferred from the container. Omit it when uncertain. The same optional push coordinates and capture identity rules apply as for bare HTML. Never change the container under an existing capture ID. At equal editorial order, different containers are conflicting evidence even if their extracted HTML is identical: the packaged bytes may differ. A new `--capture` is needed for another snapshot.
+
+The `mhtml-1` input profile accepts a Chromium-style `multipart/related` envelope (64 MiB maximum) with `type="text/html"`, an explicit closing boundary and a single UTF-8 HTML first part (4 MiB maximum) with an absolute HTTP(S) Content-Location. MIME header blocks are limited to 64 KiB and 128 fields each. Up to 512 subsequent parts of at most 32 MiB decoded each are supported. Encodings: base64, quoted-printable, 7bit or 8bit. Nested messages, extra HTML documents, conflicting root selectors, Content-Base and malformed envelopes are rejected. This is not a general mail importer. Saved pages can contain sensitive URLs and additional private content. The entire original container is preserved, including parts not used by the reader.
+
+One immutable capture declares the `mhtml` container, decoded `html`, structured `document` and every illustration position. `container_hash` identifies the original envelope. `parts` excludes the HTML; `positions` report the original slot, a one-based resource part number when unique, and the import outcome. Match only an exact, unique, absolute HTTP(S) Content-Location for the primary reference. Preserve query strings. Never substitute a fallback thumbnail or automatically resolve a relative path, CID, fragment or srcset-only reference. Only supported PNG, JPEG and WebP parts matching their declared type after bounded decoding supply original bytes. No network or external file is consulted. Repeated occurrences may share one verified object. Missing, ambiguous, unsupported or invalid parts leave visible unbound slots; the archived import outcome is not rewritten by later bindings. A different explicit binding conflicts with an existing direct declaration. An interrupted publication can be retried with the identical container and arguments; a strict backup still requires closure.
+
 ### Offline article search and reading
 
 ```sh
@@ -123,7 +154,7 @@ wx-db --root ARCHIVE serve
 
 Use **Articles** on the unrestricted loopback view (`/articles`). Empty text browses newest observations first. `--publisher` filters by the exact owner key, not display name. Pass `--cursor TOKEN` with the same query, publisher and limit to continue. The separate disposable Tantivy index contains one selected body per eligible publisher/publication pair, not every capture or a chat document. The count `excluded` is the number of article identities without a selection or outside the lexical document limits, not a count of matching previews. Missing illustrations do not disqualify an otherwise selected text. A known missing or quarantined selected original does not cause promotion of an older revision. `archive_cut` reports the observed fact head; cursors bind to the article generation, not unrelated chat appends. Rebuilds are lazy, at generation granularity, not per-document updates. After a restore, run `article-search` to recreate this index. If the disposable article index is damaged, stop the owner, move `indexes/articles` aside for inspection, then retry. Do not move the archive database or originals.
 
-The reader uses `/article-search`, `/article-read/{uid}` and `/article-image/{uid}/{slot}/{hash}`. It can open an explicit historical capture (`/articles?uid=UID`), including a preview. Link targets and remote image URLs are not used for rendering. The image route verifies the exact capture position, unique binding, bytes and supported decoder before returning a local PNG, JPEG or WebP. Unavailable and conflicting positions stay visible as gaps. These routes are absent in room mode. Search terms and capture identifiers can appear in browser history. This is a trusted single-owner interface, not access control. No packaged-page import, network acquisition, reading-progress storage, bookmarks or annotations are implemented.
+The reader uses `/article-search`, `/article-read/{uid}` and `/article-image/{uid}/{slot}/{hash}`. It can open an explicit historical capture (`/articles?uid=UID`), including a preview. Link targets and remote image URLs are not used for rendering. The image route verifies the exact capture position, unique binding, bytes and supported decoder before returning a local PNG, JPEG or WebP. Unavailable and conflicting positions stay visible as gaps. These routes are absent in room mode. Search terms and capture identifiers can appear in browser history. This is a trusted single-owner interface, not access control. Network acquisition, reading-progress storage, bookmarks and annotations are not implemented.
 
 ## Journal transport
 

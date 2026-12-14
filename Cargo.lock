@@ -3449,6 +3449,7 @@ dependencies = [
  "age",
  "anyhow",
  "axum",
+ "base64",
  "clap",
  "ego-tree",
  "futures-util",

@@ -1,11 +1,13 @@
 """Exercise the offline reader, restricted routing and live scrub with synthetic inputs."""
 from contextlib import contextmanager
 import argparse
+import base64
 import json
 from pathlib import Path
 import selectors
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -133,20 +135,50 @@ def verify(binary, base, browser=None):
     # Close the second occurrence with a distinct image, then exercise both restore paths.
     source.write_bytes(png(17))
     call('bind-illustration', uid, slots[1], source, '--observed-ms', '700')
+    saved = base / 'saved.mhtml'
+    if browser:
+        subprocess.run(['node', Path(__file__).with_suffix('.cjs'), '--save-page', browser, source, saved],
+                       check=True, timeout=45)
+    else:
+        html = ('<div id="js_content"><p>网页归档 chromiumfixture</p>'
+                '<img src="https://example.invalid/image"><img src="https://example.invalid/image"></div>')
+        saved.write_bytes(('MIME-Version: 1.0\r\nContent-Type: multipart/related; type="text/html"; boundary="part"\r\n\r\n'
+                           '--part\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n'
+                           'Content-Location: https://example.invalid/post\r\n\r\n' + base64.b64encode(html.encode()).decode() +
+                           '\r\n--part\r\nContent-Type: image/png\r\nContent-Transfer-Encoding: base64\r\n'
+                           'Content-Location: https://example.invalid/image\r\n\r\n' +
+                           base64.b64encode(png(17)).decode() + '\r\n--part--\r\n').encode())
+    package = call('import-html', saved, '--mhtml', '--publisher', 'press', '--publication', 'saved',
+                   '--capture', 'packaged', '--observed-ms', '99', '--attested-full', '--editorial-order', '1')
+    require([pos['status'] for pos in package['positions']] == ['matched', 'matched'], package)
+    require(call('article-search', '网页归档 chromiumfixture')['hits'][0]['uid'] == package['uid'], package)
     call('scrub', '--limit', '1')
     bundle, repo, key = base / 'bundle', base / 'repo', base / 'age-key'
     call('backup', bundle)
     subprocess.run(['age-keygen', '-o', key], check=True, capture_output=True, timeout=15)
     point = call('protect', repo, '--identity', key)['point']
+    tools = Path(__file__).resolve().parent
+    facts = subprocess.check_output([*archive, 'export'], timeout=15)
+    for reader in (['read_bundle.py', bundle, '--require-complete'],
+                   ['read_repository.py', repo, point, '--identity', key, '--work-dir', base]):
+        checked = subprocess.check_output([sys.executable, '-I', '-B', tools / reader[0], *reader[1:]], timeout=45)
+        require(checked == facts, 'independent reader changed packaged evidence')
     for mode, args in [('restore', [bundle]), ('restore-point', [repo, point, '--identity', key])]:
         copy = [binary, '--root', base / mode]
         call(mode, *args, owner=copy)
         require(call('status', owner=copy)['scrub']['progress']['cycle'] == 0, mode)
         require(call('article-search', owner=copy)['hits'][0]['uid'] == uid, mode)
+        original = subprocess.check_output([*copy, 'object', package['container_hash']], timeout=15)
+        require(saved.read_bytes() == original, 'lost original MHTML')
         with server(copy) as url:
+            reading = get(url, 'article-read/' + package['uid'])
+            require(reading['resources_available'] and len(reading['illustrations']) == 2, 'package incomplete')
+            for pos in reading['illustrations']:
+                path = f"article-image/{package['uid']}/{pos['slot']}/{pos['hash']}"
+                require(get(url, path) == png(17), 'restored package image differs')
             require(get(url, read)['resources_available'] and get(url, image) == png(42), mode)
     with server(archive, '--scrub-interval', '1') as url:
-        require(get(url, 'article-search')['total'] == 1, 'cold browse')
+        require(get(url, 'article-search')['total'] == 2, 'cold browse')
         store = root / 'objects'
         parked = base / 'parked'
         store.rename(parked)
@@ -159,7 +191,7 @@ def verify(binary, base, browser=None):
             require(get(url, 'status')['scrub']['quarantined'] == 0, 'offline false positives')
         finally:
             parked.rename(store)
-        require(get(url, 'article-search')['total'] == 1, 'store return')
+        require(get(url, 'article-search')['total'] == 2, 'store return')
         for h in (digest, current['document_hash']):
             file = root / 'objects' / h[:2] / h
             file.write_bytes(bytes(file.stat().st_size))
@@ -171,10 +203,11 @@ def verify(binary, base, browser=None):
             require(time.monotonic() < deadline, 'timed scrub stalled')
             time.sleep(0.1)
         get(url, read, 404)
-        require(get(url, 'article-search')['total'] == 0, 'demoted to older capture')
+        require([hit['uid'] for hit in get(url, 'article-search')['hits']] == [package['uid']],
+                'demoted to older capture or lost healthy package')
         require(get(url, 'search?text=chatonly')['total'] == 1, 'chat unavailable')
     require(call('scrub', fail=True)['status']['quarantined'] == 2, 'quarantine not durable')
-    print('Offline article search, history, image scope, restores, room isolation and live scrub passed.')
+    print('PASS: offline search, history, MHTML, scoped images, independent readers, both restores, room isolation and live scrub')
 
 
 if __name__ == '__main__':

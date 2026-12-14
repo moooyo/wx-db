@@ -52,6 +52,9 @@ enum Cmd {
     /// Preserve an owner-saved page and its static interpretation without fetching URLs.
     ImportHtml {
         input: PathBuf,
+        /// Import a restricted multipart/related MHTML page and local images instead of bare HTML.
+        #[arg(long)]
+        mhtml: bool,
         #[arg(long)]
         publisher: String,
         #[arg(long)]
@@ -170,6 +173,22 @@ enum Cmd {
     },
     /// Verify one externally pinned point without a live archive or previous point.
     VerifyPoint {
+        repository: PathBuf,
+        point: String,
+        #[arg(long)]
+        identity: PathBuf,
+    },
+    /// Check one original in a pinned point without certifying unrelated members.
+    VerifyMember {
+        repository: PathBuf,
+        point: String,
+        hash: String,
+        #[arg(long)]
+        identity: PathBuf,
+    },
+    /// Replace one quarantined copy from an exact encrypted point using a current ticket.
+    RepairFromPoint {
+        request: PathBuf,
         repository: PathBuf,
         point: String,
         #[arg(long)]
@@ -578,6 +597,19 @@ fn main() -> Result<()> {
                 &identity,
             )?)
         }
+        Cmd::VerifyMember {
+            repository,
+            point,
+            identity,
+            hash,
+        } => {
+            return output(wx_db::protection::verify_member(
+                &repository,
+                &point,
+                &identity,
+                &hash,
+            )?)
+        }
         Cmd::VerifyPoint {
             repository,
             point,
@@ -620,6 +652,7 @@ fn main() -> Result<()> {
         Cmd::PushItems { uid } => received::inspect_fact(&a, &uid),
         Cmd::ImportHtml {
             input,
+            mhtml,
             publisher,
             publication,
             capture,
@@ -639,11 +672,20 @@ fn main() -> Result<()> {
                 push_uid,
                 item,
             };
+            let limit = if mhtml {
+                wx_db::mhtml::MAX_INPUT_BYTES
+            } else {
+                wx_db::article::MAX_INPUT_BYTES
+            };
             let mut bytes = Vec::new();
             File::open(input)?
-                .take(wx_db::article::MAX_INPUT_BYTES as u64 + 1)
+                .take(limit as u64 + 1)
                 .read_to_end(&mut bytes)?;
-            output(a.capture_html(origin, &bytes)?)
+            if mhtml {
+                output(a.capture_mhtml(origin, &bytes)?)
+            } else {
+                output(a.capture_html(origin, &bytes)?)
+            }
         }
         Cmd::ReadCapture { uid } => output(a.reading(&uid)?),
         Cmd::ArticleHistory {
@@ -697,6 +739,14 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::RepairRequest { hash } => output(a.repair_request(&hash)?),
+        Cmd::RepairFromPoint {
+            request,
+            repository,
+            point,
+            identity,
+        } => {
+            output(a.repair_from_point(&read_request(&request)?, &repository, &point, &identity)?)
+        }
         Cmd::Repair { request, input } => {
             let req = read_request(&request)?;
             if input == Path::new("-") {
@@ -819,6 +869,7 @@ fn main() -> Result<()> {
         | Cmd::DrillPoint { .. }
         | Cmd::DiffPoints { .. }
         | Cmd::VerifyPoint { .. }
+        | Cmd::VerifyMember { .. }
         | Cmd::RestorePoint { .. }
         | Cmd::ParsePush { .. }
         | Cmd::ReceiveStream { .. }

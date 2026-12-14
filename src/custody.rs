@@ -80,6 +80,18 @@ impl Archive {
 
     /// The ticket fences stale repairs, even for a second loss on the same host.
     pub fn repair(&mut self, request: &RepairRequest, source: impl Read) -> Result<Object> {
+        self.repair_with(request, |file| {
+            transfer(source.take(request.object.bytes.saturating_add(1)), file)
+        })
+    }
+
+    /// The producer must finish verification before returning a measured object.
+    /// Only this installation path can seal or switch the staged file.
+    pub(crate) fn repair_with(
+        &mut self,
+        request: &RepairRequest,
+        write: impl FnOnce(&mut File) -> Result<Object>,
+    ) -> Result<Object> {
         ensure!(
             self.repair_request(&request.object.hash)? == *request,
             "stale or mismatched repair request"
@@ -90,17 +102,17 @@ impl Archive {
         let _guard = fence
             .try_write()
             .map_err(|_| anyhow::anyhow!("store pinned by snapshot"))?;
-        self.install_stream(source, Some(request))
+        self.install_with(Some(request), write)
     }
 
     pub fn put_object(&mut self, reader: impl Read) -> Result<Object> {
-        self.install_stream(reader, None)
+        self.install_with(None, |file| transfer(reader, file))
     }
 
-    fn install_stream(
+    fn install_with(
         &mut self,
-        mut reader: impl Read,
         repair: Option<&RepairRequest>,
+        write: impl FnOnce(&mut File) -> Result<Object>,
     ) -> Result<Object> {
         if let Some(r) = repair {
             ensure!(
@@ -124,13 +136,10 @@ impl Archive {
         let prepared = (|| -> Result<Object> {
             let mut file = File::create_new(&path)?;
             created = true;
-            let obj = if let Some(r) = repair {
-                let obj = transfer(reader.take(r.object.bytes.saturating_add(1)), &mut file)?;
+            let obj = write(&mut file)?;
+            if let Some(r) = repair {
                 ensure!(obj == r.object, "repair digest or length mismatch");
-                obj
-            } else {
-                transfer(&mut reader, &mut file)?
-            };
+            }
             ensure!(
                 !self
                     .db

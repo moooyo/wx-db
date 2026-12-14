@@ -51,4 +51,29 @@ async function verify(base, executablePath) {
     await browser.close();
   }
 }
-verify(process.argv[2],process.argv[3]).catch(err => {console.error(err); process.exitCode=1;});
+// Capture a real Chromium multipart envelope from a synthetic page. The
+// browser never contacts a source service, even while creating the fixture.
+async function savePage(executablePath, image, destination) {
+  const browser = await chromium.launch({executablePath, headless: true});
+  try {
+    const page = await browser.newPage({serviceWorkers:'block'});
+    const origin = 'https://example.invalid';
+    await page.route('**/*', route => {
+      const url = route.request().url();
+      if (url === origin + '/post') return route.fulfill({contentType:'text/html; charset=utf-8',
+        body:'<!doctype html><meta charset="utf-8"><h1 id="activity-name">Saved page</h1>' +
+          '<div id="js_content"><p>网页归档 chromiumfixture</p><img src="/image"><img src="/image"></div>'});
+      if (url === origin + '/image') return route.fulfill({contentType:'image/png', path:image});
+      return route.abort();
+    });
+    await page.goto(origin + '/post', {timeout:10000});
+    assert.deepEqual(await page.locator('img').evaluateAll(items => items.map(i => i.naturalWidth)), [1,1]);
+    const session = await page.context().newCDPSession(page);
+    const {data} = await session.send('Page.captureSnapshot', {format:'mhtml'});
+    require('node:fs').writeFileSync(destination, data, {flag:'wx'});
+  } finally {
+    await browser.close();
+  }
+}
+const action = process.argv[2] === '--save-page' ? savePage(...process.argv.slice(3)) : verify(...process.argv.slice(2));
+action.catch(err => {console.error(err); process.exitCode=1;});

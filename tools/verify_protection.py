@@ -51,7 +51,7 @@ def verify(binary, work):
     with blob.open('wb') as out:
         for _ in range(64):
             out.write(b'\x42' * 1048576)
-    run(*archive, 'put', blob)
+    large = json.loads(run(*archive, 'put', blob))['hash']
     run(*archive, 'protect', '--live', fail=True)
     run(*archive, 'serve', '--port', '0', '--room', 'r', '--protection-repo', repo,
         '--protection-identity', identity, fail=True)
@@ -155,7 +155,32 @@ def verify(binary, work):
     run(*reader, fail=True)
     run(binary, 'verify-point', repo, after['point'], *key, fail=True)
     run(binary, 'verify-point', repo, first['point'], *key)
-    print('PASS: age + zstd, immutable incremental points, owner-local live cuts, independent reader, fresh restores, shared damage')
+    # A broken sibling must neither bless the point nor prevent recovery of a
+    # separately authenticated compressed document from this restored host.
+    run(binary, 'verify-member', repo, after['point'], large, *key, fail=True)
+    digest = cap['document_hash']
+    proof = json.loads(run(binary, 'verify-member', repo, after['point'], digest, *key))
+    check(proof['object']['hash'] == digest and proof['codec'] == 'zstd'
+          and not proof['authorizes_reclamation'], proof)
+    run(binary, 'verify-member', repo, bad_point, digest, *key, fail=True)
+    file = Path(recovered[2]) / 'objects' / digest[:2] / digest
+    original = file.read_bytes()
+    file.write_bytes(bytes(len(original)))
+    result = subprocess.run([*recovered, 'scrub'], capture_output=True, timeout=30)
+    check(result.returncode != 0 and json.loads(result.stdout)['damaged'] == [digest], 'damage not recorded')
+    ticket = work / 'ticket'
+    ticket.write_bytes(run(*recovered, 'repair-request', digest))
+    run(*recovered, 'repair-from-point', ticket, repo, bad_point, *key, fail=True)
+    check(file.read_bytes() == bytes(len(original)), 'bad point changed damaged evidence')
+    repair = json.loads(run(*recovered, 'repair-from-point', ticket, repo, after['point'], *key))
+    check(repair['source']['point'] == after['point'] and repair['source']['object']['hash'] == digest
+          and repair['destination_incarnation'] != after['source_incarnation']
+          and repair['installed_generation'] == repair['replaced_generation'] + 1, repair)
+    run(*recovered, 'repair-from-point', ticket, repo, after['point'], *key, fail=True)
+    check(file.read_bytes() == original and run(*recovered, 'export') == final, 'repair altered evidence')
+    check(json.loads(run(*recovered, 'read-capture', cap['uid'])) == reading, 'reader after repair')
+    run(binary, 'verify-point', repo, after['point'], *key, fail=True)
+    print('PASS: age + zstd, incremental points, live cuts, independent reader, restores, shared damage and isolated member repair')
 
 
 if __name__ == '__main__':

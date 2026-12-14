@@ -1,5 +1,6 @@
 //! Owner-supplied page captures. Explicit publisher and publication keys are
 //! assertions, not inferred from URL aliases, arrival order or content hashes.
+mod package;
 use crate::{
     archive::{anchor, validate_name},
     article::{self, Completeness, Document},
@@ -7,6 +8,7 @@ use crate::{
     push, Archive, Fact,
 };
 use anyhow::{ensure, Context, Result};
+pub use package::{ImportedPage, Position};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -37,6 +39,8 @@ pub struct Capture {
     pub origin: Origin,
     pub raw_hash: String,
     pub document_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container_hash: Option<String>,
     pub completeness: Completeness,
     pub image_count: usize,
 }
@@ -100,7 +104,7 @@ fn capture_fact(a: &Archive, uid: &str) -> Result<(Fact, Capture)> {
     ensure!(
         resources.len()
             == c.image_count
-                .checked_add(2)
+                .checked_add(2 + usize::from(c.container_hash.is_some()))
                 .context("invalid image count")?
             && resources[0]["slot"] == "html"
             && resources[0]["hash"] == c.raw_hash
@@ -108,11 +112,28 @@ fn capture_fact(a: &Archive, uid: &str) -> Result<(Fact, Capture)> {
             && resources[1]["hash"] == c.document_hash,
         "capture does not match its declared originals"
     );
+    if let Some(hash) = &c.container_hash {
+        crate::model::validate_hash(hash)?;
+        let container = &resources[2 + c.image_count];
+        ensure!(
+            container["slot"] == "mhtml" && container["hash"] == *hash,
+            "container declaration mismatch"
+        );
+    }
     Ok((f, c))
 }
 
 impl Archive {
     pub fn capture_html(&mut self, origin: Origin, raw: &[u8]) -> Result<Capture> {
+        self.capture_page(origin, raw, None)
+    }
+
+    fn capture_page(
+        &mut self,
+        origin: Origin,
+        raw: &[u8],
+        mut package: Option<&mut package::Input<'_>>,
+    ) -> Result<Capture> {
         let account = self.identity().account.clone();
         let article = article_id(&account, &origin.publisher, &origin.publication)?;
         validate_name(&origin.capture)?;
@@ -149,10 +170,16 @@ impl Archive {
             "empty or oversized HTML"
         );
         let raw_hash = sha256_hex(raw);
-        if self.raw(&uid)?.is_some() {
+        let existing = self
+            .db
+            .prepare_cached("SELECT 1 FROM facts WHERE uid=?")?
+            .exists([&uid])?;
+        if existing && package.is_none() {
             let (_, previous) = capture_fact(self, &uid)?;
             ensure!(
-                previous.raw_hash == raw_hash && previous.origin == origin,
+                previous.container_hash.is_none()
+                    && previous.raw_hash == raw_hash
+                    && previous.origin == origin,
                 "capture identity already used for different evidence"
             );
             self.put_object(raw)?;
@@ -166,6 +193,7 @@ impl Archive {
             }
             return Ok(previous);
         }
+        let container_hash = package.as_ref().map(|p| sha256_hex(p.raw));
         let doc = article::extract(raw)?;
         let encoded = serde_json::to_vec(&doc)?;
         ensure!(
@@ -180,31 +208,70 @@ impl Archive {
         for image in &doc.images {
             items.push(json!({"node":image.node_id.as_deref().unwrap_or("body"),"slot":image.slot,"role":"illustration","representation":"source"}));
         }
-        // The physical append sequence never orders editorial revisions.
-        let last:i64=self.db.query_row("SELECT coalesce(max(version),0) FROM facts WHERE producer=? AND generation=? AND stream='article_capture' AND record=?",params![PRODUCER,GENERATION,article],|r|r.get(0))?;
+        let package_evidence = if let Some(input) = package.as_mut() {
+            input.match_images(&doc);
+            for (item, position) in items.iter_mut().skip(2).zip(&input.positions) {
+                if let Some(idx) = position.part.map(|n| n - 1) {
+                    if let Some(hash) = input.originals.get(&idx) {
+                        item["hash"] = json!(hash);
+                        item["bytes"] = json!(input.parsed.parts[idx].bytes.len());
+                    }
+                }
+            }
+            items.push(object(
+                container_hash.as_deref().context("missing container")?,
+                "mhtml",
+                input.raw.len(),
+            ));
+            Some(
+                json!({"profile":"mhtml-1","parts":input.parsed.parts.len(),"positions":input.positions}),
+            )
+        } else {
+            None
+        };
         let cap = Capture {
             uid: uid.clone(),
             article: article.clone(),
             origin,
             raw_hash,
             document_hash,
+            container_hash,
             completeness: doc.completeness,
             image_count: doc.images.len(),
         };
-        let fact = Fact {
-            account,
-            uid,
-            producer: PRODUCER.into(),
-            generation: GENERATION.into(),
-            stream: "article_capture".into(),
-            record: article,
-            version: last.checked_add(1).context("capture version overflow")?,
-            observed: cap.origin.observed_ms,
-            payload: json!({"capture":cap,"push_evidence":evidence,"parser":doc.parser_version,"kind":doc.kind,"resources":{"version":1,"complete":doc.inventory_complete,"items":items}}),
-        };
-        // Save the declarations first. If installation stops between the two puts,
-        // a retry must fill the missing bytes without minting another capture.
-        self.append(&[serde_json::to_vec(&fact)?])?;
+        let mut payload = json!({"capture":cap,"push_evidence":evidence,"parser":doc.parser_version,"kind":doc.kind,"resources":{"version":1,"complete":doc.inventory_complete,"items":items}});
+        if let Some(e) = package_evidence {
+            payload["package"] = e;
+        }
+        if existing {
+            let (fact, _) = capture_fact(self, &uid)?;
+            ensure!(
+                fact.payload == payload,
+                "capture identity already used for different evidence"
+            );
+        } else {
+            // One declaration commits the container, both representations and
+            // every required occurrence before any newly extracted bytes.
+            let last:i64=self.db.query_row("SELECT coalesce(max(version),0) FROM facts WHERE producer=? AND generation=? AND stream='article_capture' AND record=?",params![PRODUCER,GENERATION,article],|r|r.get(0))?;
+            let fact = Fact {
+                account,
+                uid,
+                producer: PRODUCER.into(),
+                generation: GENERATION.into(),
+                stream: "article_capture".into(),
+                record: article,
+                version: last.checked_add(1).context("capture version overflow")?,
+                observed: cap.origin.observed_ms,
+                payload,
+            };
+            self.append(&[serde_json::to_vec(&fact)?])?;
+        }
+        if let Some(input) = package {
+            self.put_object(input.raw)?;
+            for idx in input.originals.keys() {
+                self.put_object(input.parsed.parts[*idx].bytes.as_slice())?;
+            }
+        }
         self.put_object(raw)?;
         self.put_object(encoded.as_slice())?;
         Ok(cap)
@@ -243,8 +310,12 @@ impl Archive {
     pub fn reading(&self, uid: &str) -> Result<Reading> {
         let document = self.read_capture(uid)?;
         let (fact, cap) = capture_fact(self, uid)?;
-        let mut resources_available =
-            fact.payload["resources"]["complete"] == true && self.object(&cap.raw_hash).is_ok();
+        let mut resources_available = fact.payload["resources"]["complete"] == true
+            && self.object(&cap.raw_hash).is_ok()
+            && cap
+                .container_hash
+                .as_deref()
+                .is_none_or(|h| self.object(h).is_ok());
         let mut illustrations = Vec::with_capacity(document.images.len());
         for image in &document.images {
             let state = self.illustration_state(uid, &image.slot)?;
@@ -259,7 +330,14 @@ impl Archive {
     }
 
     fn illustration_state(&self, uid: &str, slot: &str) -> Result<IllustrationState> {
-        let mut stmt=self.db.prepare_cached("SELECT DISTINCT b.digest FROM resource_bindings e JOIN blob_identities b USING(blob_id) WHERE e.owner_uid=? AND e.slot=? LIMIT 2")?;
+        // A direct package declaration and a late manual claim have equal
+        // standing. A disagreement must hide both rather than favoring one.
+        let mut stmt = self.db.prepare_cached(
+            "SELECT b.digest FROM resource_bindings e JOIN blob_identities b USING(blob_id)
+             WHERE e.owner_uid=?1 AND e.slot=?2
+             UNION SELECT b.digest FROM facts f JOIN resource_declarations d ON d.owner_seq=f.seq
+             JOIN blob_identities b ON b.blob_id=d.expected_blob WHERE f.uid=?1 AND d.slot=?2 LIMIT 2",
+        )?;
         let mut rows = stmt.query(params![uid, slot])?;
         let mut hash = rows
             .next()?
@@ -358,7 +436,8 @@ impl Archive {
                 seen.clear();
                 order = c.origin.editorial_order;
             }
-            seen.insert(&c.raw_hash);
+            // Containers can carry different original images for identical HTML.
+            seen.insert((&c.raw_hash, &c.container_hash));
             conflict = seen.len() > 1;
             selected = (!conflict).then(|| c.uid.clone());
         }

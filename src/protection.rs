@@ -2,6 +2,8 @@
 //! mutable cache is needed for recovery. A point is not a retention decision.
 mod drill;
 pub use drill::{drill, Drill};
+mod member;
+pub use member::{verify_member, PointRepair, VerifiedMember};
 mod store;
 use crate::{
     archive::{
@@ -20,7 +22,7 @@ use rusqlite::{
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     fs::{self, File},
-    io::{self, BufRead, BufReader, Read, Seek, Write},
+    io::{self, BufRead, Read, Write},
     path::Path,
     time::Duration,
 };
@@ -370,15 +372,8 @@ fn recover(store: &Store, point: &str, work: &Path, install: bool) -> Result<Rep
     let root = store.root(point)?;
     let path = work.join("archive.db");
     let db = snapshot_from(store, &root, &path)?;
-    let mut index = tempfile::tempfile()?;
     let count = root.object_revision;
-    store.read(
-        &root.index,
-        count.div_ceil(SEGMENT).saturating_mul(LINE),
-        &mut index,
-    )?;
-    index.rewind()?;
-    let mut index = BufReader::new(index);
+    let mut index = member::index_reader(store, &root.index, count)?;
     let mut segment = Vec::new();
     let mut offset = 0;
     let mut stats = Stats::default();

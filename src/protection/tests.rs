@@ -72,6 +72,11 @@ fn segment_boundary_reuses_full_group_and_freezes_different_tails() -> Result<()
             assert!(segments.buffer.len() < (SEGMENT * LINE) as usize);
         }
         let index = segments.finish()?;
+        assert_eq!(
+            member::locate(&store, &index, count, count)?.revision,
+            count
+        );
+        assert!(member::locate(&store, &index, count, count + 1).is_err());
         let mut bytes = vec![];
         store.read(&index, 2 * LINE, &mut bytes)?;
         let mut rows = bytes.as_slice();
@@ -144,5 +149,47 @@ fn pending_repair_cannot_switch_pinned_bytes_or_leave_a_permanent_lock() -> Resu
     assert_eq!(fs::read_dir(repo.join("roots"))?.count(), 0);
     a.repair(&a.repair_request(&hash)?, &b"original"[..])?;
     assert_eq!(a.protect(&repo, &key)?.verified_objects, 1);
+    Ok(())
+}
+
+#[test]
+fn a_new_root_pin_cannot_substitute_member_revision_or_contents() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let dir = t.path();
+    let repo = dir.join("repo");
+    let id = identity(dir)?;
+    let mut a = Archive::init(&dir.join("a"), "lab")?;
+    let x = a.put_object(&b"first"[..])?;
+    let y = a.put_object(&b"other"[..])?;
+    let point = a.protect(&repo, &id)?.point;
+    let store = Store::open(&repo, &id, true)?;
+    let mut root = store.root(&point)?;
+    let mut first = member::locate(&store, &root.index, 2, 1)?;
+    let mut second = member::locate(&store, &root.index, 2, 2)?;
+    let mut pins = Vec::new();
+    for case in 0..3 {
+        match case {
+            0 => std::mem::swap(&mut first.stored, &mut second.stored),
+            1 => std::mem::swap(&mut first.hash, &mut second.hash),
+            _ => {
+                std::mem::swap(&mut first.stored, &mut second.stored);
+                std::mem::swap(&mut first.hash, &mut second.hash);
+                second.revision = 1;
+            }
+        }
+        let mut buffer = vec![];
+        write_line(&mut buffer, &first)?;
+        write_line(&mut buffer, &second)?;
+        let segment = store.segment(&root.archive, &buffer)?;
+        let mut file = tempfile::tempfile()?;
+        write_line(&mut file, &segment)?;
+        root.index = store.metadata("index", &root.archive, file)?;
+        pins.push(store.publish(&root)?);
+    }
+    drop(store);
+    assert_eq!(verify_member(&repo, &point, &id, &y.hash)?.revision, 2);
+    for pin in pins {
+        assert!(verify_member(&repo, &pin, &id, &x.hash).is_err());
+    }
     Ok(())
 }
