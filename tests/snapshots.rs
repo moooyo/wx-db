@@ -147,6 +147,15 @@ fn offline_snapshot_round_trip_keeps_raw_push_and_repeated_illustration_slots() 
     a.bind_illustration(&c.uid, &doc.images[0].slot, 3000, &png(56)?)?;
     assert_eq!(a.audit()?.resource_gaps[0].reason, "binding_conflict");
     assert_eq!(a.reading(&c.uid)?.illustrations[0].status, "conflict");
+    let hash = reading.illustrations[0].hash.as_deref().unwrap();
+    let reader = a.reader()?;
+    assert!(reader
+        .article_image(&c.uid, &doc.images[0].slot, hash)
+        .is_err());
+    assert_eq!(
+        reader.article_image(&c.uid, &doc.images[1].slot, hash)?.1,
+        original
+    );
     assert!(!a.reading(&c.uid)?.resources_available);
     assert!(restored.audit()?.is_complete());
     Ok(())
@@ -202,5 +211,49 @@ fn nested_unsupported_media_prevents_false_closure_even_after_restore() -> Resul
     )?;
     assert_eq!(duplicate.completeness, Completeness::Partial);
     assert!(a.article_history("sender", "page")?.selected.is_none());
+    Ok(())
+}
+
+#[test]
+fn a_replayed_capture_cannot_bypass_editorial_order_checks() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let mut source = Archive::init(&t.path().join("source"), "lab")?;
+    let cap = source.capture_html(origin("one", 1), A)?;
+    let mut f = Fact::parse(&source.raw(&cap.uid)?.unwrap())?;
+    f.payload["capture"]["origin"]["editorial_order"] = json!(0);
+    let mut a = Archive::init(&t.path().join("received"), "lab")?;
+    a.append(&[serde_json::to_vec(&f)?])?;
+    a.put_object(source.object(&cap.raw_hash)?)?;
+    a.put_object(source.object(&cap.document_hash)?)?;
+    assert!(a.reader()?.article_read(&cap.uid).is_err());
+    assert!(a.article_history("sender", "page").is_err());
+    Ok(())
+}
+
+#[test]
+fn generic_binding_evidence_cannot_serve_html_as_an_image() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let mut a = Archive::init(&t.path().join("a"), "lab")?;
+    let cap = a.capture_html(
+        origin("one", 1),
+        br#"<div id="js_content"><p>body</p><img data-src="https://example.invalid/a"></div>"#,
+    )?;
+    let f = Fact {
+        uid: "evidence".into(),
+        account: "lab".into(),
+        producer: "other".into(),
+        generation: "one".into(),
+        stream: "resource_binding".into(),
+        record: "r".into(),
+        version: 1,
+        observed: 3,
+        payload: json!({"owner":cap.uid,"slot":"img:0","hash":cap.raw_hash}),
+    };
+    a.append(&[serde_json::to_vec(&f)?])?;
+    assert_eq!(a.reading(&cap.uid)?.illustrations[0].status, "available");
+    assert!(a
+        .reader()?
+        .article_image(&cap.uid, "img:0", &cap.raw_hash)
+        .is_err());
     Ok(())
 }

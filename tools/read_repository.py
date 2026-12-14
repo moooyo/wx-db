@@ -1,4 +1,4 @@
-"""Read a trusted, local wx-protected-1 encrypted backup repository without wx-db.
+"""Read a trusted, local wx-protected-2 encrypted backup repository without wx-db.
 
 Output is raw JSONL on stdout, emitted only after full verification.
 """
@@ -18,7 +18,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import read_bundle as rb
 
-REPO_FORMAT = 'wx-protected-1'
+REPO_FORMAT = 'wx-protected-2'
 SEGMENT_SIZE = 8192
 MAX_ROOT_BYTES = 16 * 1024
 MAX_LINE_BYTES = 1024

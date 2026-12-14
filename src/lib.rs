@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 pub mod archive;
 pub mod article;
+pub mod article_search;
 pub mod catalog;
 pub mod contacts;
 pub mod custody;
@@ -17,6 +18,7 @@ mod provenance;
 pub mod publication;
 pub mod push;
 pub mod recovery;
+pub mod scrub;
 pub mod search;
 mod services;
 pub mod snapshots;

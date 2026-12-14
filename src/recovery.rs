@@ -19,7 +19,7 @@ use std::{
 };
 use uuid::Uuid;
 
-pub const BUNDLE_FORMAT: &str = "wx-archive-bundle-5";
+pub const BUNDLE_FORMAT: &str = "wx-archive-bundle-6";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -185,6 +185,7 @@ fn load_and_verify_bundle(bundle: &Path) -> Result<(Manifest, Connection)> {
     let source = Connection::open_with_flags(&p, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     source.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
     let id = read_identity(&source)?;
+    crate::scrub::check_portable(&source)?;
     ensure!(
         !source
             .prepare("SELECT 1 FROM incoming_claims LIMIT 1")?
@@ -234,16 +235,20 @@ pub(crate) fn check_file(path: &Path, expected: &Object) -> Result<()> {
 
 // Only positive evidence of absence or damage is a health transition.
 // Permission errors, interrupted reads and other transient failures are not.
-fn open_copy(path: &Path, expected: &Object, owner: Option<&Connection>) -> Result<File> {
+fn open_copy(path: &Path, expected: &Object, owner: Option<&Archive>) -> Result<File> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.is_file() => return Ok(File::open(path)?),
         Ok(_) => {
-            if let Some(db) = owner {
+            if let Some(archive) = owner {
+                archive.require_store()?;
+                let db = &archive.db;
                 crate::vault::quarantine(db, &expected.hash, "damaged")?;
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(db) = owner {
+            if let Some(archive) = owner {
+                archive.require_store()?;
+                let db = &archive.db;
                 crate::vault::quarantine(db, &expected.hash, "missing")?;
             }
         }
@@ -252,10 +257,12 @@ fn open_copy(path: &Path, expected: &Object, owner: Option<&Connection>) -> Resu
     anyhow::bail!("required file missing or not regular: {}", path.display())
 }
 
-pub(crate) fn check_copy(path: &Path, expected: &Object, owner: Option<&Connection>) -> Result<()> {
+pub(crate) fn check_copy(path: &Path, expected: &Object, owner: Option<&Archive>) -> Result<()> {
     let file = open_copy(path, expected, owner)?;
     let got = transfer(file, std::io::sink())?;
-    if let Some(db) = owner {
+    if let Some(archive) = owner {
+        archive.require_store()?;
+        let db = &archive.db;
         if got != *expected {
             crate::vault::quarantine(db, &expected.hash, "damaged")?;
         } else if crate::vault::quarantined(db, &expected.hash)? {
@@ -281,12 +288,14 @@ fn publish(
     root: &Path,
     r: impl Read,
     expected: &Object,
-    owner: Option<&Connection>,
+    owner: Option<&Archive>,
 ) -> Result<Object> {
     let mut tmp = tempfile::NamedTempFile::new_in(root)?;
     let obj = transfer(r, &mut tmp)?;
     if &obj != expected {
-        if let Some(db) = owner {
+        if let Some(archive) = owner {
+            archive.require_store()?;
+            let db = &archive.db;
             crate::vault::quarantine(db, &expected.hash, "damaged")?;
         }
         anyhow::bail!("object digest or length mismatch");
@@ -319,6 +328,7 @@ fn check_snapshot(db: &Connection) -> Result<()> {
 
 pub(crate) fn strict_positions(db: &Connection, id: &Identity) -> Result<u64> {
     check_snapshot(db)?;
+    crate::scrub::check_portable(db)?;
     ensure!(
         !db.prepare("SELECT 1 FROM quarantined_objects LIMIT 1")?
             .exists([])?,
@@ -377,15 +387,12 @@ fn inventory(db: &Connection, id: &Identity) -> Result<Inventory> {
         resource_gaps: closure.gaps,
     })
 }
-fn copy_objects(
-    inv: &Inventory,
-    src: &Path,
-    dest: &Path,
-    owner: Option<&Connection>,
-) -> Result<()> {
+fn copy_objects(inv: &Inventory, src: &Path, dest: &Path, owner: Option<&Archive>) -> Result<()> {
     for obj in &inv.objects {
         let path = object_path(src, &obj.hash)?;
-        if let Some(db) = owner {
+        if let Some(archive) = owner {
+            archive.require_store()?;
+            let db = &archive.db;
             ensure!(
                 !crate::vault::quarantined(db, &obj.hash)?,
                 "object quarantined; run audit after repair"
@@ -470,6 +477,7 @@ impl Archive {
             .query_row("SELECT count(*) FROM quarantined_objects", [], |r| r.get(0))?)
     }
     pub fn object(&self, hash: &str) -> Result<File> {
+        self.require_store()?;
         let path = object_path(&self.root, hash)?;
         ensure!(
             !crate::vault::quarantined(&self.db, hash)?,
@@ -485,8 +493,10 @@ impl Archive {
     pub fn audit(&self) -> Result<Inventory> {
         let inv = inventory(&self.db, self.identity())?;
         let mut first_error = None;
+        self.require_store()?;
         for obj in &inv.objects {
-            if let Err(e) = check_copy(&object_path(&self.root, &obj.hash)?, obj, Some(&self.db)) {
+            self.require_store()?;
+            if let Err(e) = check_copy(&object_path(&self.root, &obj.hash)?, obj, Some(self)) {
                 first_error.get_or_insert(e);
             }
         }
@@ -519,10 +529,11 @@ impl Archive {
         snap.execute_batch("PRAGMA journal_mode=DELETE;")?;
         // In-flight byte claims are local work, not portable recovery evidence.
         snap.execute("DELETE FROM incoming_claims", [])?;
+        crate::scrub::reset_local(&snap)?;
         let id = read_identity(&snap)?;
         let inv = inventory(&snap, &id)?;
         drop(snap);
-        copy_objects(&inv, &self.root, dest, Some(&self.db))?;
+        copy_objects(&inv, &self.root, dest, Some(self))?;
         let f = File::open(p)?;
         f.sync_all()?;
         let database = transfer(f, std::io::sink())?;
@@ -578,6 +589,8 @@ impl Archive {
             next_incarnation = Uuid::new_v4().to_string();
         }
         c.execute("UPDATE identity SET incarnation=?", [&next_incarnation])?;
+        crate::scrub::reset_local(&c)?;
+        crate::scrub::bind_store(tmp.path(), &next_incarnation)?;
         drop(c);
         let recovered = Self::open(tmp.path())?;
         ensure!(

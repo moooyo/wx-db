@@ -84,6 +84,7 @@ impl Archive {
             self.repair_request(&request.object.hash)? == *request,
             "stale or mismatched repair request"
         );
+        self.require_store()?;
         self.resume_installs()?;
         let fence = self.copy_fence.clone();
         let _guard = fence
@@ -107,6 +108,7 @@ impl Archive {
                 "repair superseded during recovery"
             );
         } else {
+            self.require_store()?;
             self.resume_installs()?;
         }
         let dir = self.root.join("pending");
@@ -136,9 +138,10 @@ impl Archive {
                     .exists([hex::decode(&obj.hash)?])?,
                 "unresolved installation for this digest"
             );
+            self.require_store()?;
             let dest = object_path(&self.root, &obj.hash)?;
             if repair.is_none() && (dest.try_exists()? || dest.is_symlink()) {
-                crate::recovery::check_copy(&dest, &obj, Some(&self.db))?;
+                crate::recovery::check_copy(&dest, &obj, Some(self))?;
             }
             file.sync_all()?;
             sync(&dir)?;
@@ -195,6 +198,7 @@ impl Archive {
         ticket: Option<&str>,
         replay: bool,
     ) -> Result<Object> {
+        self.require_store()?;
         let dest = object_path(&self.root, &obj.hash)?;
         let shard = dest.parent().unwrap();
         directory(shard)?;
@@ -370,12 +374,16 @@ impl Archive {
     /// Reverse sweep is deliberately separate from normal object reads and from
     /// ingest. Backups and full audits may not silently ignore orphaned originals.
     pub(crate) fn reverse_scan(&self) -> Result<CustodyReport> {
+        self.require_store()?;
         let mut report = CustodyReport {
             pending_installs: self.pending_installs()?,
             ..Default::default()
         };
         walk(&self.root.join("objects"), |shard| {
             let prefix = shard.file_name();
+            if prefix == crate::scrub::MARKER {
+                return Ok(());
+            }
             if !shard.file_type()?.is_dir()
                 || !prefix.to_str().is_some_and(|s| {
                     s.len() == 2
@@ -447,9 +455,10 @@ impl Archive {
                 hash: hex::encode(r.get::<_, Vec<u8>>(0)?),
                 bytes: r.get(1)?,
             };
+            self.require_store()?;
             let path = object_path(&self.root, &obj.hash)?;
             report.registered += 1;
-            if let Err(err) = crate::recovery::check_copy(&path, &obj, Some(&self.db)) {
+            if let Err(err) = crate::recovery::check_copy(&path, &obj, Some(self)) {
                 if !crate::vault::quarantined(&self.db, &obj.hash)? {
                     return Err(err);
                 }

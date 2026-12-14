@@ -39,6 +39,22 @@ CREATE TABLE local_copies(
     blob_id INTEGER PRIMARY KEY REFERENCES blob_publications(blob_id),
     generation INTEGER NOT NULL CHECK(generation>0), version INTEGER NOT NULL CHECK(version>0)
 ) STRICT;
+-- Local maintenance is reset when exporting a snapshot or activating a restore.
+CREATE TABLE maintenance(
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    health_revision INTEGER NOT NULL DEFAULT 0 CHECK(health_revision>=0),
+    cycle INTEGER NOT NULL DEFAULT 0 CHECK(cycle>=0),
+    through INTEGER NOT NULL DEFAULT 0 CHECK(through>=0),
+    cursor INTEGER NOT NULL DEFAULT 0 CHECK(cursor BETWEEN 0 AND through),
+    faults INTEGER NOT NULL DEFAULT 0 CHECK(faults BETWEEN 0 AND cursor),
+    errors INTEGER NOT NULL DEFAULT 0 CHECK(errors BETWEEN 0 AND cursor-faults),
+    checked_ms INTEGER NOT NULL DEFAULT 0 CHECK(checked_ms>=0)
+) STRICT;
+INSERT INTO maintenance(singleton) VALUES(1);
+CREATE TRIGGER health_changed AFTER UPDATE OF version ON local_copies
+WHEN OLD.version<>NEW.version BEGIN
+    UPDATE maintenance SET health_revision=health_revision+1 WHERE singleton=1;
+END;
 CREATE TRIGGER first_copy AFTER INSERT ON blob_publications BEGIN
     INSERT INTO local_copies VALUES(NEW.blob_id,1,1);
 END;
@@ -83,7 +99,8 @@ pub(crate) fn check_schema(db: &Connection) -> Result<()> {
     db.prepare("SELECT token,source,digest,bytes,ticket FROM install_intents LIMIT 0")?;
     db.prepare("SELECT digest,bytes,owner_uid,slot FROM incoming_claims LIMIT 0")?;
     db.prepare("SELECT blob_id,generation,version FROM local_copies LIMIT 0")?;
-    ensure!(db.query_row("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('first_copy','copy_blocked','copy_changed','copy_verified')",[],|r| r.get::<_,u64>(0))? == 4,"missing local copy guard");
+    ensure!(db.query_row("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('first_copy','copy_blocked','copy_changed','copy_verified','health_changed')",[],|r| r.get::<_,u64>(0))? == 5,"missing local copy guard");
+    db.query_row("SELECT health_revision,cycle,through,cursor,faults,errors,checked_ms FROM maintenance WHERE singleton=1",[],|_|Ok(()))?;
     db.prepare("SELECT owner_seq,slot,node,role,representation,expected_blob,expected_bytes FROM resource_declarations LIMIT 0")?;
     db.prepare("SELECT evidence_seq,owner_uid,slot,blob_id FROM resource_bindings LIMIT 0")?;
     let mut trigger =

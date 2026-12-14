@@ -88,6 +88,16 @@ enum Cmd {
         #[arg(long)]
         observed_ms: i64,
     },
+    /// Browse or search selected offline articles, independently of chat.
+    ArticleSearch(wx_db::article_search::ArticleQuery),
+    /// Check one resumable batch of published originals.
+    Scrub {
+        #[arg(long, default_value_t = 32)]
+        limit: usize,
+        /// Soft budget: a single larger file runs alone.
+        #[arg(long, default_value_t = 64 * 1024 * 1024)]
+        max_bytes: u64,
+    },
     /// Producer-side journal. Here --root identifies the producer journal directory only.
     Producer {
         #[arg(long)]
@@ -264,6 +274,9 @@ enum Cmd {
         protection_repo: Option<PathBuf>,
         #[arg(long, requires = "protection_repo", conflicts_with = "room")]
         protection_identity: Option<PathBuf>,
+        /// Seconds between background verification batches (disabled by default).
+        #[arg(long, conflicts_with = "room", value_parser = clap::value_parser!(u32).range(1..))]
+        scrub_interval: Option<u32>,
         /// Restrict all browser reads to one room. Not authentication.
         #[arg(long)]
         room: Option<String>,
@@ -656,6 +669,18 @@ fn main() -> Result<()> {
             output(json!({"anchor":f.anchor(),"fact":serde_json::from_slice::<Value>(&bytes)?}))
         }
         Cmd::AuditRoom { room } => output(Catalog::open(&a)?.audit_room(&a, &room)?),
+        Cmd::ArticleSearch(q) => {
+            output(wx_db::article_search::ArticleSearch::open(&a)?.run(&a.reader()?, &q)?)
+        }
+        Cmd::Scrub { limit, max_bytes } => {
+            let report = a.scrub(limit, max_bytes)?;
+            output(&report)?;
+            ensure!(
+                report.status.quarantined == 0 && report.status.progress.errors == 0,
+                "quarantined objects or inconclusive checks; inspect scrub status"
+            );
+            Ok(())
+        }
         Cmd::Audit => {
             let inv = a.audit()?;
             output(&inv)?;
@@ -702,7 +727,7 @@ fn main() -> Result<()> {
         Cmd::Media { handle } => output(Catalog::open(&a)?.media(&a.reader()?, &handle)?),
         Cmd::Sync => publish(&a, &Catalog::open(&a)?),
         Cmd::Status => output(
-            json!({"archive":a.identity(),"head":a.head()?,"object_revision":a.object_revision()?,"quarantined_objects":a.quarantined_count()?,"pending_installs":a.pending_installs()?,"coverage_revision":a.coverage_revision()?,"catalog_after_catch_up":Catalog::open(&a)?.health()?}),
+            json!({"archive":a.identity(),"head":a.head()?,"object_revision":a.object_revision()?,"scrub":a.scrub_status()?,"quarantined_objects":a.quarantined_count()?,"pending_installs":a.pending_installs()?,"coverage_revision":a.coverage_revision()?,"catalog_after_catch_up":Catalog::open(&a)?.health()?}),
         ),
         Cmd::Search(f) => {
             let c = Catalog::open(&a)?;
@@ -778,6 +803,7 @@ fn main() -> Result<()> {
             delivery,
             protection_repo,
             protection_identity,
+            scrub_interval,
         } => web::serve(
             a,
             port,
@@ -787,6 +813,7 @@ fn main() -> Result<()> {
             protection_repo
                 .zip(protection_identity)
                 .map(|paths| (root.clone(), paths)),
+            scrub_interval,
         ),
         Cmd::Protect { .. }
         | Cmd::DrillPoint { .. }

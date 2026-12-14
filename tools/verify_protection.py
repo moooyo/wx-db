@@ -127,6 +127,7 @@ def verify(binary, work):
     drill = json.loads(run(binary, 'drill-point', repo, after['point'], *key,
                            '--domain', 'local-trial', '--valid-seconds', '60'))
     check(drill['point']['point'] == after['point'] and drill['validated_captures'] == 1
+          and drill['indexed_articles'] == 1 and drill['excluded_articles'] == 0
           and drill['search_documents'] == 3 and drill['skipped_documents'] == 0
           and drill['expires_ms'] - drill['completed_ms'] == 60000
           and not drill['authorizes_reclamation'], drill)

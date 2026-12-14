@@ -631,6 +631,38 @@ fn cross_validation_rejects_tampered_manifests_and_snapshots_in_rust_and_python(
             }),
         ),
         (
+            "db_source_maintenance",
+            &complete_bundle,
+            Box::new(|b| {
+                let db = Connection::open(b.join("facts.sqlite"))?;
+                db.execute_batch("UPDATE maintenance SET cycle=1")?;
+                drop(db);
+                resign_database(b)
+            }),
+        ),
+        (
+            "db_source_generation",
+            &complete_bundle,
+            Box::new(|b| {
+                let db = Connection::open(b.join("facts.sqlite"))?;
+                db.execute_batch("UPDATE local_copies SET generation=2")?;
+                drop(db);
+                resign_database(b)
+            }),
+        ),
+        (
+            "db_source_version",
+            &complete_bundle,
+            Box::new(|b| {
+                let db = Connection::open(b.join("facts.sqlite"))?;
+                db.execute_batch(
+                    "UPDATE local_copies SET version=2; UPDATE maintenance SET health_revision=0",
+                )?;
+                drop(db);
+                resign_database(b)
+            }),
+        ),
+        (
             "db_schema_v2_rejected",
             &complete_bundle,
             Box::new(|b| {

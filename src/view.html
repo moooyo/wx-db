@@ -6,7 +6,7 @@
 *{box-sizing:border-box}body{background:var(--bg);color:var(--fg);margin:auto;max-width:1180px;padding:0 4vw;font:16px/1.55 system-ui}header,form{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{justify-content:space-between;padding:28px 0 18px}h1{font:600 27px Georgia;margin:0}h1 span{color:var(--ink)}small,#meta,#notice{font-size:13px;color:var(--sub)}form{gap:8px}input,select,button{border-radius:8px;padding:.65em .85em;font:inherit;background:var(--paper);border:1px solid var(--line);color:inherit;min-width:0}button{cursor:pointer}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--ink)}input{width:155px}#text{flex:1 1 250px}#go{background:var(--ink);color:var(--bg);padding-inline:22px}#notice{min-height:24px;margin:12px 0 22px}main{display:grid;grid-template-columns: minmax(0,4fr) minmax(0,6fr);gap:3vw}h2{font:600 19px Georgia;margin:0;padding:0 0 12px;border-bottom:1px solid var(--line)}.list{overflow-y:auto;max-height:calc(100vh - 256px);scrollbar-width:thin}article,.row{border:none;border-bottom:1px solid var(--line);background:none;width:100%;display:block;text-align:left;padding:14px 9px;white-space:pre-wrap;overflow-wrap:anywhere;border-radius:0}.row:hover,.selected{background:var(--tint)}.line{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}small{display:block;margin-bottom:4px}mark{background:var(--mark);color:inherit}p{color:var(--sub)}@media(max-width:750px){main{display:block}input,select{flex:1}#text{flex-basis:100%}#go{width:100%}header{gap:5px}section{margin-bottom:24px}.list{max-height:50vh}}
 #updates{color:var(--ink);font-size:14px} img,audio,video{display:block;max-width:100%;max-height:360px;margin:8px 0} .asset{padding:12px 0;white-space:normal} .asset button{display:block;margin-top:6px;text-align:left} a{color:var(--ink)} #gaps{margin:6px 0 16px}
 </style></head><body>
-<header><h1><span>wx-db</span> / Archive</h1><div id="meta">Opening catalog…</div></header>
+<header><h1><span>wx-db</span> / Archive</h1><a id="articles" hidden href="/articles">Articles</a><div id="meta">Opening catalog…</div></header>
 <details id="gaps"><summary>Archive coverage</summary><p id="summary"></p></details>
 <button type="button" id="updates" hidden>Archive changed · refresh results</button>
 <form><input id="text" placeholder="Search messages" aria-label="Search text" maxlength="200"><input id="room" aria-label="Conversation" placeholder="Conversation"><input id="sender" aria-label="Sender handle" placeholder="Sender handle"><select id="kind" aria-label="Content type"><option value="">All text</option><option value="body">Body</option><option value="forward">Forwards</option><option value="ocr">OCR · any images</option><option value="same_image">OCR · one image</option><option value="voice">Voice</option><option value="file">Files</option></select><button id="go">Search</button></form>
@@ -39,7 +39,8 @@ async function refreshStatus(){
     el('summary').textContent='Limited to the selected conversation. Source coverage unknown.';
     return;
   }
-  const stamp=[s.epoch,s.archive_head,s.indexed,s.media_revision,s.search_available,s.names_available].join(':');
+  el('articles').hidden=false;
+  const stamp=[s.scrub.health_revision,s.scrub.store_available,s.epoch,s.archive_head,s.indexed,s.media_revision,s.search_available,s.names_available].join(':');
   if(viewStamp && viewStamp!==stamp){
     ++seq;++selection;++lookupSeq;
     el('updates').hidden=false;el('next').hidden=true;
@@ -49,6 +50,8 @@ async function refreshStatus(){
   const phase=s.rebuilding?'Rebuilding in background':s.rebuild_failed?'Rebuild failed':idxText('Search',si,s.search_available)||('Index cut '+s.indexed);
   const nameNote=idxText('Names',ni,s.names_available);
   el('meta').textContent=`${s.catalog.messages} messages · ${s.catalog.unresolved} unresolved · ${phase}${nameNote?' · '+nameNote:''}`;
+  if(!s.scrub.store_available)el('meta').textContent+=' · Object store offline';
+  else if(s.scrub.quarantined)el('meta').textContent+=` · ${s.scrub.quarantined} quarantined`;
   if(!el('gaps').open)return;
   if(!s.search_available){el('summary').textContent='Coverage unavailable while search index is offline.';return;}
   const c=await api('/coverage');

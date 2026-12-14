@@ -37,7 +37,7 @@ Unsupported record types are not discarded. `issues` reports unrecognized or inv
 
 ## Resource inventory
 
-Archive 5 separates a content address from proof that bytes have been published. A 32-byte SHA-256 in `blob_identities` may have no `blob_publications` row yet. A first publication registers the measured length and advances `object_revision` once. Reusing bytes under another filename or slot does not. Catalog uses its own integer references: never exchange local IDs between databases. CLI and wire digests are 64 lowercase hexadecimal characters.
+Archive 6 separates a content address from proof that bytes have been published. A 32-byte SHA-256 in `blob_identities` may have no `blob_publications` row yet. A first publication registers the measured length and advances `object_revision` once. Reusing bytes under another filename or slot does not. Catalog uses its own integer references: never exchange local IDs between databases. CLI and wire digests are 64 lowercase hexadecimal characters.
 
 For a custom input stream, declare the complete list of required byte positions in `payload.resources`. Example payload:
 
@@ -53,7 +53,7 @@ Local verification can change health state. `audit` reads the bytes of every reg
 
 ## Custody and explicit repair
 
-Use one private, local, hard-link capable filesystem per root. Archive 5 records a pending intent before streaming a local input. A complete synced temporary file is sealed against the measured digest and length before installation. The receiver tracks a resumable prefix separately in `incoming_claims`; the prefix is not an original. Only verified transfers enter the installation protocol. SQLite completes first publication, local copy state and intent removal together after directory sync. Reopening the sole owner rechecks sealed intents before retrying registration. A temporary file left before sealing is never treated as complete. Unknown entries are retained for investigation, not automatically swept. A transport replay still requires the accepted fact and exact position.
+Use one private, local, hard-link capable filesystem per root. Archive 6 records a pending intent before streaming a local input. A complete synced temporary file is sealed against the measured digest and length before installation. The receiver tracks a resumable prefix separately in `incoming_claims`; the prefix is not an original. Only verified transfers enter the installation protocol. SQLite completes first publication, local copy state and intent removal together after directory sync. Reopening the sole owner rechecks sealed intents before retrying registration. A temporary file left before sealing is never treated as complete. Unknown entries are retained for investigation, not automatically swept. A transport replay still requires the accepted fact and exact position.
 
 Stop the archive service for exclusive maintenance. `custody` verifies registered copies and scans the object, incoming, pending and suspect directories in reverse. It counts unknown entries and their regular-file bytes, samples paths, and separates resumable partials from preserved damage. It exits nonzero on unresolved installation, unknown entries or unavailable registered objects. `status` includes `pending_installs`. Unknown entries block a new backup; retain the last good bundle and investigate rather than deleting or renaming evidence blindly. Valid partials stay outside snapshots. Use `audit` as well for fact and resource closure.
 
@@ -68,6 +68,21 @@ wx-db --root ARCHIVE audit
 ```
 
 `repair-source` requires exact prior fact and object receipts and rehashes retained staging before output. `repair` also accepts `-` for stdin or a verified file from an independent copy. Only the active ticket, archive, incarnation, digest, size, generation and state version may repair the target. A replacement is fully checked before parking damaged bytes under `suspect`; they are not purged or added to backups. A successful replacement changes the local generation, not the logical publication revision. These are explicit operations, not automatic repair, multi-volume fencing or proof of independent backup. All inputs and temporary outputs are private. Do not assume a successful producer export proves installation; check the archive.
+
+## Resumable verification
+
+`objects/.store` contains the local incarnation UUID. Do not copy this marker between stores or invent a new one. A missing, linked or mismatched store blocks new object reads, installs, maintenance and backup; text queries can continue. Check the original filesystem and path, then reopen the owner to replay pending installs. This is a single-store identity check, not protection against a clone with the same marker, hostile filesystem changes or physical loss. There is no automatic failover.
+
+```sh
+wx-db --root ARCHIVE scrub --limit 32 --max-bytes 67108864
+wx-db --root ARCHIVE status
+# Alternative: run batches inside the local owner, waiting 300 seconds before each.
+wx-db --root ARCHIVE serve --scrub-interval 300
+```
+
+One CLI invocation checks one batch, not a whole cycle. The defaults above are also the service batch size. Use 1–256 objects and a positive soft byte budget; the first object can exceed the budget to avoid starvation. The service timer is opt-in, incompatible with `--room`, and never queues a second batch while one is pending. It runs only while the service is up. A new nonempty cycle freezes the latest publication revision as `through`. Work resumes after `cursor` in revision order, including after restart; new publications wait for the next cycle. An empty store does not complete a cycle.
+
+`status.scrub` reports `store_available`, `quarantined`, `health_revision` and `progress` (cycle, through, cursor, faults, errors, checked_ms). The service exposes this field on unrestricted `/status`. Hashing runs outside the owner write transaction. The owner rechecks the store, cursor, publication, copy generation and version, and file metadata before accepting definitive results. Stale evidence rolls back the batch. Confirmed missing or damaged bytes are quarantined atomically with cursor advancement. Other I/O failures count as inconclusive, not loss. CLI `scrub` returns nonzero for outstanding quarantine or inconclusive checks in this cycle. `cycle_finished` describes traversal only. A later background pass cannot clear quarantine. Use an explicit full recheck (`audit` or `custody`) after restoring bytes, or use the fenced repair procedure. Scrubbing does not find orphans or certify fact coverage, resource closure or independent backups.
 
 ## Offline push intake
 
@@ -96,7 +111,19 @@ wx-db --root ARCHIVE article-history PUBLISHER POST
 
 The parser identifies supported static text, short posts and galleries. It reports preview, challenge, notice, unsupported input, missing resources and limit conditions separately. `extracted` means a supported structural interpretation, **not** a claim of full source coverage. Only add `--attested-full --editorial-order N` if the owner has confirmed a full body and its positive source order. History preserves all captures, including A → B → A; only eligible, ordered, attested bodies can be selected. Equal-order competing bodies are a conflict. Unknown order, late older imports and previews cannot replace the selected revision. The document is read from retained bytes, not reconstructed by contacting the publisher.
 
-`read-capture` returns JSON and independent per-position availability; do not render untrusted URLs as active content. `bind-illustration` explicitly asserts that the given original matches this capture and slot. It decodes bounded PNG, JPEG or WebP input (32 MiB file limit) before preserving the original bytes. Decodability is not proof of provenance. Equal URLs do not fill other positions. Competing originals are recorded as conflicts, not overwritten. `resources_available` refers to enumerated local resources only; it does not certify an article as complete. There is no article index, Web reader, packaged-page reader or network acquisition in this version.
+`read-capture` returns JSON and independent per-position availability; do not render untrusted URLs as active content. `bind-illustration` explicitly asserts that the given original matches this capture and slot. It decodes bounded PNG, JPEG or WebP input (32 MiB file limit) before preserving the original bytes. Decodability is not proof of provenance. Equal URLs do not fill other positions. Competing originals are recorded as conflicts, not overwritten. `resources_available` refers to enumerated local resources only; it does not certify an article as complete.
+
+### Offline article search and reading
+
+```sh
+wx-db --root ARCHIVE article-search
+wx-db --root ARCHIVE article-search '离线 Rustnotes' --publisher PRESS --limit 20
+wx-db --root ARCHIVE serve
+```
+
+Use **Articles** on the unrestricted loopback view (`/articles`). Empty text browses newest observations first. `--publisher` filters by the exact owner key, not display name. Pass `--cursor TOKEN` with the same query, publisher and limit to continue. The separate disposable Tantivy index contains one selected body per eligible publisher/publication pair, not every capture or a chat document. The count `excluded` is the number of article identities without a selection or outside the lexical document limits, not a count of matching previews. Missing illustrations do not disqualify an otherwise selected text. A known missing or quarantined selected original does not cause promotion of an older revision. `archive_cut` reports the observed fact head; cursors bind to the article generation, not unrelated chat appends. Rebuilds are lazy, at generation granularity, not per-document updates. After a restore, run `article-search` to recreate this index. If the disposable article index is damaged, stop the owner, move `indexes/articles` aside for inspection, then retry. Do not move the archive database or originals.
+
+The reader uses `/article-search`, `/article-read/{uid}` and `/article-image/{uid}/{slot}/{hash}`. It can open an explicit historical capture (`/articles?uid=UID`), including a preview. Link targets and remote image URLs are not used for rendering. The image route verifies the exact capture position, unique binding, bytes and supported decoder before returning a local PNG, JPEG or WebP. Unavailable and conflicting positions stay visible as gaps. These routes are absent in room mode. Search terms and capture identifiers can appear in browser history. This is a trusted single-owner interface, not access control. No packaged-page import, network acquisition, reading-progress storage, bookmarks or annotations are implemented.
 
 ## Journal transport
 
@@ -185,9 +212,11 @@ Review `ledger` before exporting. `ledger-export csv` writes confirmed settlemen
 
 ## Recovery
 
-`backup DEST` creates a plaintext snapshot in an empty directory with `facts.sqlite`, `objects/<first-two-hex>/<digest>` and a final `manifest.json`. Stop the local owner before taking this offline copy. Bundle format `wx-archive-bundle-5` includes a unique `manifest_id`, `created_at_ms`, `source_incarnation`, database size and digest, `complete` and a snapshot `inventory`. `backup` prints these coordinates with the inventory fields at top level. `cut` is the last fact sequence, `coverage_revision` the latest coverage fact sequence (zero if absent), and `object_revision` the count of distinct published originals. A late original advances only the latter. It does not track subsequent damage.
+`backup DEST` creates a plaintext snapshot in an empty directory with `facts.sqlite`, `objects/<first-two-hex>/<digest>` and a final `manifest.json`. Stop the local owner before taking this offline copy. Bundle format `wx-archive-bundle-6` includes a unique `manifest_id`, `created_at_ms`, `source_incarnation`, database size and digest, `complete` and a snapshot `inventory`. `backup` prints these coordinates with the inventory fields at top level. `cut` is the last fact sequence, `coverage_revision` the latest coverage fact sequence (zero if absent), and `object_revision` the count of distinct published originals. A late original advances only the latter. It does not track subsequent damage.
 
-SQLite application ID is `0x57584442`, schema version 5. Read `identity`, `facts` (ascending `seq`, original line in `raw`), `source_bindings`, `object_revisions`, `blob_identities`, `blob_publications`, `local_copies`, `resource_declarations` and `resource_bindings`; no derived views are needed. [The independent reader](../tools/read_bundle.py) requires only Python and SQLite with STRICT table support. It checks the snapshot and original bytes before emitting JSONL. Use `--require-complete` to refuse salvage bundles. A digest verifies content, not who made a bundle.
+SQLite application ID is `0x57584442`, schema version 6. Read `identity`, `facts` (ascending `seq`, original line in `raw`), `source_bindings`, `object_revisions`, `blob_identities`, `blob_publications`, `local_copies`, `maintenance`, `resource_declarations` and `resource_bindings`; no derived views are needed. [The independent reader](../tools/read_bundle.py) requires only Python and SQLite with STRICT table support. It checks the snapshot and original bytes before emitting JSONL. Use `--require-complete` to refuse salvage bundles. A digest verifies content, not who made a bundle.
+
+Both snapshot profiles omit the local store marker and reset all copy generations and versions to 1 and all maintenance counters and timestamps to 0. Both Rust and Python reject nonportable state. Restore binds a fresh marker to the new incarnation. Keep the original archive or recovery point intact: earlier development formats are not accepted.
 
 `backup` may successfully save a salvage copy with `complete: false` and either `missing` or `resource_gaps` populated. A previously published but damaged or missing file still fails backup rather than publishing a new manifest. `verify-bundle BUNDLE` checks the manifest, database, facts and objects without rebuilding views, prints the checked coordinates and exits nonzero for missing references or unresolved resource gaps. The encrypted wrapper also requires a complete bundle and reports its manifest identity. Completeness means closure of declared object references, **not** source coverage, independent protection, business correctness or a restore drill. Do not discard an earlier verified copy.
 
@@ -205,7 +234,7 @@ Only run the scratch workflow under an owner account on trusted storage. An abru
 
 ## Encrypted incremental repository
 
-`wx-protected-1` is a separate, strict repository profile, not a tar archive or an in-place upgrade. It uses Archive 5, Journal 5, Catalog 2 and the existing delivery protocol unchanged. A recovery point names a full SQLite snapshot and the entire object membership at that cut, not a delta against another root. No cache, previous point, original application, network, or running source is needed for verification. The ordinary `backup` command still creates a plaintext, potentially incomplete bundle; the tar.age wrapper above is a separate single-copy option.
+`wx-protected-2` is a separate, strict repository profile, not a tar archive or an in-place upgrade. It uses Archive 6, Journal 5, Catalog 2 and the existing delivery protocol unchanged. A recovery point names a full SQLite snapshot and the entire object membership at that cut, not a delta against another root. No cache, previous point, original application, network, or running source is needed for verification. The ordinary `backup` command still creates a plaintext, potentially incomplete bundle; the tar.age wrapper above is a separate single-copy option.
 
 ### Operator workflow
 
@@ -229,7 +258,7 @@ wx-db --root ARCHIVE serve --protection-repo REPOSITORY --protection-identity ID
 wx-db --root ARCHIVE protect --live
 ```
 
-The optional `protect.sock` has mode 0600 inside the private archive. It accepts a fixed request, not paths, and is disabled for room-restricted serving. A dedicated worker holds a clone of the owner lock and takes a SQLite WAL read snapshot solely for the database copy. New facts and first publications can continue. Explicit replacement of existing originals is fenced for the protection pass. This is a coarse single-store guard, not a durable multi-volume lease. A busy or incomplete installation can require a retry. Disconnecting a triggering client does not cancel a running job. A long database snapshot can grow the WAL. No periodic scheduler, remote upload or automatic deletion is configured.
+The optional `protect.sock` has mode 0600 inside the private archive. It accepts a fixed request, not paths, and is disabled for room-restricted serving. A dedicated worker holds a clone of the owner lock and takes a SQLite WAL read snapshot solely for the database copy. New facts and first publications can continue. Explicit replacement of existing originals is fenced for the protection pass. This is a coarse single-store guard, not a durable multi-volume lease. A busy or incomplete installation can require a retry. Disconnecting a triggering client does not cancel a running job. A long database snapshot can grow the WAL. No periodic backup scheduler, remote upload or automatic deletion is configured.
 
 ### What is guaranteed
 
@@ -237,7 +266,7 @@ Only a strict point with closed historical declarations, no quarantine or unreso
 
 `new_objects` and `new_logical_bytes` count newly stored **originals** only. Changed SQLite snapshots are copied in full. Existing encrypted members are read and verified again; incremental writes do not imply constant-time execution or incremental reads. `diff-points` fully verifies both points before comparing raw evidence by observation UID and bytes, and published originals by content key and length. Reported UID conflicts are separate from additions/removals. Equality does not establish that all source data was observed.
 
-`restore-point` verifies each object before activating a new root, preserves the archive UID, assigns a fresh incarnation and resets local copy generations and health versions. The CLI rebuilds Catalog and Tantivy after activation. `drill-point` performs a separate temporary restore, checks projection cuts and document counts, and opens the archived owner HTML representations. Review unresolved, skipped and resource-gap counts. The domain label and expiry (1–31,536,000 seconds) are provided by the operator; the report is not a signed independent-copy attestation, a guarantee of future availability or authorization to reclaim anything.
+`restore-point` verifies each object before activating a new root, preserves the archive UID, assigns a fresh incarnation and resets local copy generations and health versions. The CLI rebuilds Catalog and Tantivy after activation. `drill-point` performs a separate temporary restore, checks projection cuts and document counts, opens the archived owner HTML representations and rebuilds the separate article index (`indexed_articles`, `excluded_articles`). Review unresolved, skipped and resource-gap counts. The domain label and expiry (1–31,536,000 seconds) are provided by the operator; the report is not a signed independent-copy attestation, a guarantee of future availability or authorization to reclaim anything.
 
 ### Independent format
 

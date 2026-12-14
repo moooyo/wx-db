@@ -27,7 +27,7 @@ use std::{
 use store::Store;
 use uuid::Uuid;
 
-const FORMAT: &str = "wx-protected-1";
+const FORMAT: &str = "wx-protected-2";
 const SEGMENT: u64 = 8192;
 const LINE: u64 = 1024;
 const MAX_ROOT: u64 = 16384;
@@ -209,7 +209,11 @@ fn snapshot(reader: &ArchiveReader, dest: &Path) -> Result<Connection> {
             }
         }
     }
-    snap.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA journal_mode=DELETE; DELETE FROM incoming_claims; PRAGMA query_only=ON;")?;
+    snap.execute_batch(
+        "PRAGMA trusted_schema=OFF; PRAGMA journal_mode=DELETE; DELETE FROM incoming_claims;",
+    )?;
+    crate::scrub::reset_local(&snap)?;
+    snap.execute_batch("PRAGMA query_only=ON;")?;
     Ok(snap)
 }
 
@@ -422,11 +426,10 @@ fn recover(store: &Store, point: &str, work: &Path, install: bool) -> Result<Rep
         let mut c = Connection::open(&path)?;
         configure(&c, true)?;
         let tx = c.transaction()?;
-        tx.execute(
-            "UPDATE identity SET incarnation=?",
-            [Uuid::new_v4().to_string()],
-        )?;
-        tx.execute("UPDATE local_copies SET generation=1,version=1", [])?;
+        let incarnation = Uuid::new_v4().to_string();
+        tx.execute("UPDATE identity SET incarnation=?", [&incarnation])?;
+        crate::scrub::reset_local(&tx)?;
+        crate::scrub::bind_store(work, &incarnation)?;
         tx.commit()?;
         c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
         drop(c);

@@ -83,8 +83,11 @@ fn capture_fact(a: &Archive, uid: &str) -> Result<(Fact, Capture)> {
         "not an owner HTML capture"
     );
     let c: Capture = serde_json::from_value(f.payload["capture"].clone())?;
+    validate_name(&c.origin.capture)?;
     ensure!(
-        c.uid == uid
+        c.origin.observed_ms > 0
+            && c.origin.editorial_order.is_none_or(|n| n > 0)
+            && c.uid == uid
             && c.article == article_id(&f.account, &c.origin.publisher, &c.origin.publication)?
             && anchor(&["page:1", &c.article, &c.origin.capture]) == c.uid
             && f.record == c.article
@@ -243,35 +246,40 @@ impl Archive {
         let mut resources_available =
             fact.payload["resources"]["complete"] == true && self.object(&cap.raw_hash).is_ok();
         let mut illustrations = Vec::with_capacity(document.images.len());
-        let mut stmt=self.db.prepare("SELECT DISTINCT b.digest FROM resource_bindings e JOIN blob_identities b USING(blob_id) WHERE e.owner_uid=? AND e.slot=? LIMIT 2")?;
         for image in &document.images {
-            let mut rows = stmt.query(params![uid, image.slot])?;
-            let mut hash = rows
-                .next()?
-                .map(|r| r.get::<_, Vec<u8>>(0))
-                .transpose()?
-                .map(hex::encode);
-            let status = if rows.next()?.is_some() {
-                hash = None;
-                "conflict"
-            } else {
-                match hash.as_deref() {
-                    None => "unbound",
-                    Some(h) if self.object(h).is_ok() => "available",
-                    Some(_) => "unavailable",
-                }
-            };
-            resources_available &= status == "available";
-            illustrations.push(IllustrationState {
-                slot: image.slot.clone(),
-                hash,
-                status,
-            });
+            let state = self.illustration_state(uid, &image.slot)?;
+            resources_available &= state.status == "available";
+            illustrations.push(state);
         }
         Ok(Reading {
             document,
             illustrations,
             resources_available,
+        })
+    }
+
+    fn illustration_state(&self, uid: &str, slot: &str) -> Result<IllustrationState> {
+        let mut stmt=self.db.prepare_cached("SELECT DISTINCT b.digest FROM resource_bindings e JOIN blob_identities b USING(blob_id) WHERE e.owner_uid=? AND e.slot=? LIMIT 2")?;
+        let mut rows = stmt.query(params![uid, slot])?;
+        let mut hash = rows
+            .next()?
+            .map(|r| r.get::<_, Vec<u8>>(0))
+            .transpose()?
+            .map(hex::encode);
+        let status = if rows.next()?.is_some() {
+            hash = None;
+            "conflict"
+        } else {
+            match hash.as_deref() {
+                None => "unbound",
+                Some(h) if self.object(h).is_ok() => "available",
+                Some(_) => "unavailable",
+            }
+        };
+        Ok(IllustrationState {
+            slot: slot.to_owned(),
+            status,
+            hash,
         })
     }
 
@@ -295,16 +303,7 @@ impl Archive {
         );
         // Decode under explicit resource limits before a position can be closed.
         // The original bytes, not a re-encoding, are published after validation.
-        let mut image =
-            image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(16384);
-        limits.max_image_height = Some(16384);
-        limits.max_alloc = Some(128 * 1024 * 1024);
-        image.limits(limits);
-        image
-            .decode()
-            .context("invalid, oversized or unsupported illustration")?;
+        decode_image(bytes)?;
         let hash = sha256_hex(bytes);
         ensure!(observed_ms > 0, "expected positive evidence time");
         let uid = anchor(&[
@@ -376,5 +375,79 @@ impl Archive {
             selected,
             conflict,
         })
+    }
+}
+
+fn decode_image(bytes: &[u8]) -> Result<&'static str> {
+    let mut image = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    image.limits(limits);
+    let mime = match image.format() {
+        Some(image::ImageFormat::Png) => "image/png",
+        Some(image::ImageFormat::Jpeg) => "image/jpeg",
+        Some(image::ImageFormat::WebP) => "image/webp",
+        _ => anyhow::bail!("unsupported illustration format"),
+    };
+    image
+        .decode()
+        .context("invalid, oversized or unsupported illustration")?;
+    Ok(mime)
+}
+
+impl crate::archive::ArchiveReader {
+    pub fn article_index(&self) -> Result<crate::article_search::ArticleSearch> {
+        crate::article_search::ArticleSearch::open(&self.0)
+    }
+
+    /// The browser receives text and position metadata, not source link targets.
+    pub fn article_read(&self, uid: &str) -> Result<Value> {
+        let (_, cap) = capture_fact(&self.0, uid)?;
+        let mut reading = self.0.reading(uid)?;
+        let history = self
+            .0
+            .article_history(&cap.origin.publisher, &cap.origin.publication)?;
+        reading.document.hints = Default::default();
+        for node in &mut reading.document.nodes {
+            node.links.clear()
+        }
+        for image in &mut reading.document.images {
+            image.url = None;
+            image.source = None;
+            image.alternates.clear();
+        }
+        let mut view = serde_json::to_value(reading)?;
+        view["history"] = serde_json::to_value(history)?;
+        Ok(view)
+    }
+
+    /// Never treat a content address as permission to read an arbitrary object.
+    pub fn article_image(
+        &self,
+        uid: &str,
+        slot: &str,
+        hash: &str,
+    ) -> Result<(&'static str, Vec<u8>)> {
+        let doc = self.0.read_capture(uid)?;
+        ensure!(
+            doc.images.iter().any(|i| i.slot == slot),
+            "unknown illustration position"
+        );
+        let state = self.0.illustration_state(uid, slot)?;
+        ensure!(
+            state.status == "available" && state.hash.as_deref() == Some(hash),
+            "unavailable illustration"
+        );
+        let mut data = Vec::new();
+        self.object(hash)?
+            .take(MAX_IMAGE_BYTES as u64 + 1)
+            .read_to_end(&mut data)?;
+        ensure!(
+            data.len() <= MAX_IMAGE_BYTES && sha256_hex(&data) == hash,
+            "damaged illustration"
+        );
+        Ok((decode_image(&data)?, data))
     }
 }

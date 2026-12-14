@@ -18,6 +18,8 @@ pub struct Drill {
     pub catalog: crate::catalog::Health,
     pub search_documents: u64,
     pub skipped_documents: i64,
+    pub indexed_articles: usize,
+    pub excluded_articles: usize,
     pub validated_captures: u64,
     pub captures_with_resource_gaps: u64,
     pub authorizes_reclamation: bool,
@@ -61,6 +63,12 @@ pub fn drill(
         captures += 1;
         gaps += u64::from(!view.resources_available);
     }
+    let articles =
+        crate::article_search::ArticleSearch::open(&a)?.run(&a.reader()?, &Default::default())?;
+    ensure!(
+        articles.archive_cut == report.cut && articles.total as u64 <= captures,
+        "article index does not match recovery cut"
+    );
     let completed_ms = now_unix_ms()?;
     Ok(Drill {
         drill_id: Uuid::new_v4().to_string(),
@@ -72,6 +80,8 @@ pub fn drill(
         catalog: health,
         search_documents: search.document_count(),
         skipped_documents: skipped,
+        indexed_articles: articles.total,
+        excluded_articles: articles.excluded,
         validated_captures: captures,
         captures_with_resource_gaps: gaps,
         authorizes_reclamation: false,

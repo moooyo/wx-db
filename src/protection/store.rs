@@ -154,7 +154,7 @@ impl Store {
     // Authentication on restore comes from the separately trusted point digest.
     fn id(&self, kind: &str, archive: &str, hash: &str) -> String {
         let mut mac = self.locator.clone();
-        mac.update(b"wx-protected-1\0");
+        mac.update(b"wx-protected-2\0");
         for v in [kind, archive, hash] {
             mac.update(v.as_bytes());
             mac.update(&[0]);

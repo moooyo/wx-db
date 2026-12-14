@@ -11,7 +11,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const FORMAT: i64 = 5;
+const FORMAT: i64 = 6;
 const MAGIC: i64 = 0x57584442;
 const MAX_FACT: usize = 16 * 1024 * 1024;
 const SCHEMA: &str = r#"
@@ -119,6 +119,12 @@ pub struct Archive {
 /// the owning process. The cloned descriptor keeps the owner lock alive.
 pub struct ArchiveReader(pub(crate) Archive);
 impl ArchiveReader {
+    pub fn head(&self) -> Result<i64> {
+        self.0.head()
+    }
+    pub fn store_available(&self) -> bool {
+        self.0.store_available()
+    }
     pub fn object(&self, hash: &str) -> Result<File> {
         self.0.object(hash)
     }
@@ -247,6 +253,7 @@ impl Archive {
         tx.execute("INSERT INTO object_revisions VALUES(1,0)", [])?;
         tx.commit()?;
         let identity = read_identity(&db)?;
+        crate::scrub::bind_store(root, &identity.incarnation)?;
         owner.sync_all()?;
         Ok(Self {
             root: root.to_owned(),
@@ -283,7 +290,9 @@ impl Archive {
             _owner: owner,
             copy_fence: Default::default(),
         };
-        archive.resume_installs()?;
+        if archive.store_available() {
+            archive.resume_installs()?;
+        }
         Ok(archive)
     }
     pub fn identity(&self) -> &Identity {
@@ -294,6 +303,13 @@ impl Archive {
     }
     pub fn object_revision(&self) -> Result<i64> {
         object_revision(&self.db)
+    }
+    pub fn health_revision(&self) -> Result<i64> {
+        Ok(self.db.query_row(
+            "SELECT health_revision FROM maintenance WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )?)
     }
     pub fn coverage_revision(&self) -> Result<i64> {
         coverage_revision(&self.db)

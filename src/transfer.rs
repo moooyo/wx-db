@@ -324,6 +324,9 @@ fn upload(a: &mut Archive, offer: Offer, chunk: Option<(u64, &[u8])>) -> Result<
         hash: offer.hash.clone(),
         bytes: offer.bytes,
     };
+    if let Err(e) = a.require_store() {
+        return Ok(transient_reply(e));
+    }
     let objects_dir = a.root.join("objects");
     ensure!(
         !objects_dir.is_symlink(),
@@ -359,7 +362,11 @@ fn upload(a: &mut Archive, offer: Offer, chunk: Option<(u64, &[u8])>) -> Result<
         Err(err) => return Ok(transient_reply(err)),
     };
 
-    match check_existing_vault_object(&vault_path, &expected, recorded_bytes) {
+    let existing = check_existing_vault_object(&vault_path, &expected, recorded_bytes);
+    if let Err(e) = a.require_store() {
+        return Ok(transient_reply(e));
+    }
+    match existing {
         ExistingObject::Absent => {}
         ExistingObject::Verified => {
             if crate::vault::quarantined(&a.db, &offer.hash)? {

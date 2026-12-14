@@ -1,4 +1,5 @@
 //! Local, read-only catalog browser. No external assets, no account discovery.
+mod articles;
 use anyhow::{ensure, Result};
 use axum::{
     extract::{Path, Query, Request, State},
@@ -287,6 +288,7 @@ fn status_payload(v: &View, now: Instant) -> Result<Value> {
         }));
     }
     Ok(json!({
+        "scrub": v.reader.scrub_status()?,
         "archive_head": v.head,
         "media_revision": v.media_revision,
         "rejected_inputs": v.rejected,
@@ -477,7 +479,7 @@ fn notify(v: &View) {
         false
     });
 }
-fn serve_router(v: Shared, port: u16) -> Router {
+fn serve_router(v: Shared, port: u16, articles: Router) -> Router {
     let host = format!("127.0.0.1:{port}");
     Router::new()
         .route("/", get(|| async { Html(include_str!("view.html")) }))
@@ -491,6 +493,7 @@ fn serve_router(v: Shared, port: u16) -> Router {
         .route("/context/{handle}", get(context))
         .route("/timeline/{room}", get(timeline))
         .with_state(v)
+        .merge(articles)
         .layer(middleware::from_fn(move |req: Request, next: Next| {
             let host = host.clone();
             async move { local_response(req, next, &host).await }
@@ -513,6 +516,10 @@ async fn local_response(req: Request, next: Next, host: &str) -> Response {
     r
 }
 enum Command {
+    Scrub(
+        Box<wx_db::scrub::Batch>,
+        tokio::sync::oneshot::Sender<Result<()>>,
+    ),
     Deliver(
         Box<wx_db::transfer::Request>,
         tokio::sync::oneshot::Sender<Result<wx_db::transfer::Reply>>,
@@ -531,6 +538,18 @@ fn handle_command(
 ) -> bool {
     match cmd {
         Command::Stop => true,
+        Command::Scrub(batch, reply) => {
+            let result = archive.health_revision().and_then(|before| {
+                let report = archive.apply_scrub(*batch)?;
+                *media_changed |= report.status.health_revision != before;
+                if !report.inconclusive.is_empty() {
+                    eprintln!("Scrub: {} inconclusive checks", report.inconclusive.len());
+                }
+                Ok(())
+            });
+            let _ = reply.send(result);
+            false
+        }
         Command::Deliver(request, reply) => {
             let result = wx_db::transfer::apply(archive, *request);
             let published = result.as_ref().is_ok_and(|r| r.published_object());
@@ -910,6 +929,42 @@ async fn control(tx: mpsc::Sender<Command>, events: watch::Sender<Option<String>
     events.send_replace(None);
     let _ = tx.send(Command::Stop);
 }
+// Exactly one batch in flight; neither hashing nor waiting occupies the owner.
+async fn scrub_loop(reader: ArchiveReader, tx: mpsc::Sender<Command>, seconds: u32) {
+    let mut reader = reader;
+    loop {
+        tokio::time::sleep(Duration::from_secs(seconds.into())).await;
+        let job = tokio::task::spawn_blocking(move || {
+            let result = reader
+                .plan_scrub(32, 64 * 1024 * 1024)
+                .and_then(|p| p.check());
+            (reader, result)
+        })
+        .await;
+        let Ok((next, result)) = job else {
+            eprintln!("Scrub worker stopped");
+            return;
+        };
+        reader = next;
+        let batch = match result {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("Scrub paused: {e}");
+                continue;
+            }
+        };
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        if tx.send(Command::Scrub(Box::new(batch), reply)).is_err() {
+            return;
+        }
+        match rx.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("Scrub deferred: {e}"),
+            Err(_) => return,
+        }
+    }
+}
+
 pub fn serve(
     a: Archive,
     port: u16,
@@ -917,6 +972,7 @@ pub fn serve(
     room: Option<String>,
     delivery: Option<std::path::PathBuf>,
     protection: Option<super::protected::Settings>,
+    scrub_interval: Option<u32>,
 ) -> Result<()> {
     if let Some(r) = &room {
         ensure!(
@@ -940,6 +996,11 @@ pub fn serve(
         .ok();
     let startup_logs = (search_retry.clone(), names_retry.clone());
     let (events, _) = watch::channel(Some("{}".to_string()));
+    let article_routes = if room.is_none() {
+        articles::routes(a.reader()?)
+    } else {
+        Router::new()
+    };
     let view = View {
         room,
         head: a.head()?,
@@ -960,7 +1021,7 @@ pub fn serve(
     tokio::runtime::Runtime::new()?.block_on(async move {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
         let port = listener.local_addr()?.port();
-        let app = serve_router(state.clone(), port);
+        let app = serve_router(state.clone(), port, article_routes);
         let (tx, rx) = mpsc::channel();
         let relay = delivery
             .map(|path| delivery_listener(path, a.identity().clone(), tx.clone()))
@@ -968,6 +1029,11 @@ pub fn serve(
         let protection = protection
             .map(|config| super::protected::listen(&a, config))
             .transpose()?;
+        let scrub = if let Some(seconds) = scrub_interval {
+            Some(tokio::spawn(scrub_loop(a.reader()?, tx.clone(), seconds)))
+        } else {
+            None
+        };
         let worker = std::thread::spawn(move || follow(a, inbox, state, rx));
         eprintln!("Read-only local view: http://127.0.0.1:{port}/");
         startup_logs.0.log("Search");
@@ -976,6 +1042,10 @@ pub fn serve(
             .with_graceful_shutdown(control(tx.clone(), events))
             .await;
         if let Some(job) = relay {
+            job.abort();
+            let _ = job.await;
+        }
+        if let Some(job) = scrub {
             job.abort();
             let _ = job.await;
         }
