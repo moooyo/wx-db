@@ -569,6 +569,7 @@ pub struct Notice {
     pub stop: bool,
     pub media: u64,
     pub rebuild: u64,
+    pub max_generations: Option<u32>,
     pub rejected: Option<usize>,
 }
 
@@ -679,17 +680,13 @@ fn follow(
             rebuild = notice.rebuild;
             if build.is_none() {
                 let Ok(mut v) = state.view.lock() else { break };
-                if let Ok(lease) = archive.maintenance(64 * 1024 * 1024) {
-                    let r = archive.reader();
-                    v.rebuilding = true;
-                    v.rebuild_failed = false;
-                    build = Some(std::thread::spawn(move || {
-                        let _lease = lease;
-                        Candidate::build(r?)
-                    }));
-                } else {
-                    v.rebuild_failed = true;
-                }
+                let r = archive.reader();
+                v.rebuilding = true;
+                v.rebuild_failed = false;
+                // Inventory and size-based admission run outside the view lock.
+                build = Some(std::thread::spawn(move || {
+                    Candidate::build_limited(r?, notice.max_generations)
+                }));
                 notify(&v);
             }
         }

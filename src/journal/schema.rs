@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use super::types::{CapturePolicy, SpaceBudget};
 
 pub const JOURNAL_FORMAT_ID: &str = "wx-db-v2-journal";
-pub const JOURNAL_FORMAT_VERSION: i64 = 5;
+pub const JOURNAL_FORMAT_VERSION: i64 = 6;
 pub const JOURNAL_DB_FILENAME: &str = "journal.db";
 pub const STAGED_DIR_NAME: &str = "staged";
 
@@ -29,6 +29,8 @@ const REQUIRED_TABLES: &[&str] = &[
     "unrecoverable_gaps",
     "capture_batches",
     "coverage_ranges",
+    "live_coverage",
+    "coverage_outcomes",
     "extraction_cursors",
     "stage_intents",
     "object_obligations",
@@ -56,6 +58,10 @@ const REQUIRED_TRIGGERS: &[&str] = &[
     "pending_receipt",
     "pending_state",
     "pending_rebind",
+    "coverage_capture",
+    "coverage_finished",
+    "coverage_requeue",
+    "coverage_rebind",
     "upload_stage_insert",
     "upload_stage_update",
     "upload_unstage",
@@ -306,6 +312,44 @@ CREATE INDEX idx_coverage_ranges_gen_rel
     ON coverage_ranges(generation, relation, range_id);
 CREATE INDEX idx_coverage_exact_range
     ON coverage_ranges(generation, relation, range_start, range_end, range_id);
+
+-- Declarations have exact target-specific receipts and refusals, independently
+-- of observations. Rebinding reoffers every range not settled on that instance.
+CREATE TABLE live_coverage (
+    range_id INTEGER PRIMARY KEY REFERENCES coverage_ranges(range_id)
+) STRICT;
+CREATE TABLE coverage_outcomes (
+    destination TEXT NOT NULL,
+    incarnation TEXT NOT NULL,
+    range_id INTEGER NOT NULL REFERENCES coverage_ranges(range_id),
+    uid TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK (outcome IN ('received','uid_conflict','version_conflict')),
+    recorded_at_ms INTEGER NOT NULL,
+    PRIMARY KEY(destination,incarnation,range_id),
+    UNIQUE(destination,incarnation,uid),
+    FOREIGN KEY(destination,incarnation) REFERENCES destination_incarnations(destination,incarnation)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX coverage_refusals ON coverage_outcomes(destination,incarnation,range_id) WHERE outcome<>'received';
+CREATE TRIGGER coverage_capture AFTER INSERT ON coverage_ranges BEGIN
+    INSERT INTO live_coverage VALUES(NEW.range_id);
+END;
+CREATE TRIGGER coverage_finished AFTER INSERT ON coverage_outcomes
+WHEN EXISTS (SELECT 1 FROM journal_metadata WHERE active_destination=NEW.destination AND active_incarnation=NEW.incarnation) BEGIN
+    DELETE FROM live_coverage WHERE range_id=NEW.range_id;
+END;
+CREATE TRIGGER coverage_requeue AFTER DELETE ON coverage_outcomes
+WHEN EXISTS (SELECT 1 FROM journal_metadata WHERE active_destination=OLD.destination AND active_incarnation=OLD.incarnation) BEGIN
+    INSERT INTO live_coverage VALUES(OLD.range_id);
+END;
+CREATE TRIGGER coverage_rebind AFTER UPDATE OF active_destination,active_incarnation ON journal_metadata
+WHEN OLD.active_destination IS NOT NULL AND (OLD.active_destination IS NOT NEW.active_destination
+    OR OLD.active_incarnation IS NOT NEW.active_incarnation) BEGIN
+    DELETE FROM live_coverage;
+    INSERT INTO live_coverage SELECT range_id FROM coverage_ranges c WHERE NOT EXISTS (
+        SELECT 1 FROM coverage_outcomes o WHERE o.destination=NEW.active_destination
+            AND o.incarnation=NEW.active_incarnation AND o.range_id=c.range_id
+    );
+END;
 
 CREATE TABLE extraction_cursors (
     generation TEXT NOT NULL,
@@ -853,7 +897,7 @@ pub fn validate_existing_readonly(
         "refusing journal with unsupported format `{format_id}` v{format_version} (expected `{JOURNAL_FORMAT_ID}` v{JOURNAL_FORMAT_VERSION})"
     );
 
-    // Verify every required table and enforcement trigger exists for format v4.
+    // Verify every required table and enforcement trigger for the current format.
     for table in REQUIRED_TABLES {
         let present: Option<String> = conn
             .query_row(

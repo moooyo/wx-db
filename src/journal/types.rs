@@ -556,6 +556,7 @@ pub struct ObjectRetryState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboundPlan {
     pub pending_facts: bool,
+    pub pending_coverage: bool,
     pub ready_object: bool,
     pub failed_objects: usize,
     pub waiting_objects: usize,
@@ -564,7 +565,7 @@ pub struct OutboundPlan {
 
 impl OutboundPlan {
     pub fn has_ready_work(&self) -> bool {
-        self.pending_facts || self.ready_object
+        self.pending_facts || self.pending_coverage || self.ready_object
     }
 }
 
@@ -607,11 +608,16 @@ pub struct JournalDiagnostics {
     pub unstaged_attachments: usize,
     pub missing_objects: usize,
     pub staged_object_bytes: u64,
+    /// Distinct staged bytes with at least one unconfirmed binding. Not wire bytes remaining.
+    pub pending_staged_bytes: u64,
     pub staging_intents: u64,
     pub reserved_object_bytes: u64,
     pub unrecoverable_gap_count: usize,
     pub incomplete_coverage_ranges: usize,
+    pub pending_coverage: usize,
+    pub rejected_coverage: usize,
     pub space_budget: SpaceBudget,
+    pub capacity: super::Capacity,
 }
 
 /// Result of running a journal integrity and content-digest audit.

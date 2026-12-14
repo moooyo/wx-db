@@ -27,9 +27,10 @@ fn idle_sleep(now_ms: i64, next_retry_at_ms: Option<i64>) -> Duration {
 
 fn ensure_drained(j: &Journal, plan: &OutboundPlan) -> Result<()> {
     let rejected = j.unresolved_rejection_count()?;
+    let coverage = j.rejected_coverage_count()?;
     ensure!(
-        rejected == 0 && plan.failed_objects == 0 && plan.waiting_objects == 0,
-        "{rejected} rejected fact(s) and {} failed staged object obligation(s) remain unconfirmed ({} waiting for retry); inspect producer status",
+        rejected == 0 && coverage == 0 && plan.failed_objects == 0 && plan.waiting_objects == 0,
+        "{rejected} rejected fact(s), {coverage} rejected range(s) and {} failed staged object obligation(s) remain unconfirmed ({} waiting for retry); inspect producer status",
         plan.failed_objects,
         plan.waiting_objects
     );
@@ -45,7 +46,7 @@ pub struct Push {
     /// Keep polling the journal and retry failed rounds with bounded backoff.
     #[arg(long, conflicts_with = "once")]
     follow: bool,
-    /// Run only one batch and one object chunk instead of draining.
+    /// Run one bounded observation, coverage and media round instead of draining.
     #[arg(long)]
     once: bool,
     #[arg(long,default_value_t=120,value_parser=clap::value_parser!(u64).range(1..=3600))]
@@ -108,6 +109,9 @@ impl Push {
                                 report.rejected_facts
                             );
                         }
+                        if report.rejected_coverage > 0 {
+                            eprintln!("Range declaration refused; inspect producer coverage --rejections");
+                        }
                         if report.failed_objects > 0 {
                             eprintln!(
                                 "Media delivery deferred for {} obligation(s); remaining work continues",
@@ -119,16 +123,13 @@ impl Push {
                         }
                         if self.once {
                             ensure!(
-                                report.rejected_facts == 0 && report.failed_objects == 0,
-                                "delivery round left {} rejected fact(s) and {} failed staged object obligation(s) unconfirmed",
+                                report.rejected_facts == 0 && report.rejected_coverage == 0 && report.failed_objects == 0,
+                                "delivery round left {} rejected fact(s), {} rejected range(s) and {} failed staged object obligation(s) unconfirmed",
                                 report.rejected_facts,
+                                report.rejected_coverage,
                                 report.failed_objects
                             );
                             return Ok(());
-                        }
-                        if !self.follow && report.idle() {
-                            let plan = j.outbound_plan(&expected.uid, &expected.incarnation)?;
-                            return ensure_drained(j, &plan);
                         }
                     }
                     Err(error) if self.follow => {

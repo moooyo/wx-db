@@ -39,6 +39,9 @@ pub struct Options {
     /// Seconds between integrity batches (off by default).
     #[arg(long,value_parser=clap::value_parser!(u32).range(1..))]
     pub scrub_interval: Option<u32>,
+    /// Refuse SIGHUP rebuilds at this many chat generations. Never removes one.
+    #[arg(long, value_parser=clap::value_parser!(u32).range(1..))]
+    pub max_generations: Option<u32>,
     /// Filesystem reserve below which no new owner writes are admitted.
     #[arg(long,default_value_t=wx_db::capacity::DEFAULT_RESERVE)]
     pub reserve_bytes: u64,
@@ -174,7 +177,7 @@ fn writer(
     mut rx: mpsc::Receiver<Command>,
     updates: watch::Sender<web::Notice>,
     web: watch::Receiver<web::Status>,
-    protection: watch::Receiver<super::protected::State>,
+    protection: watch::Receiver<super::protected::Status>,
     wal_writes: watch::Sender<u64>,
 ) -> Result<()> {
     let mut progress = Progress::default();
@@ -188,16 +191,20 @@ fn writer(
             Command::Stop => break,
             Command::Status(reply) => {
                 let status = (|| {
+                    let protection = protection.borrow().clone();
+                    let head = a.head()?;
+                    let objects = a.object_revision()?;
                     Ok(json!({
                         "pid":std::process::id(),
-                        "head":a.head()?, "object_revision":a.object_revision()?,
+                        "head":head, "object_revision":objects,
+                        "since_live_strict":protection.strict_lag(head,objects),
                         "delivery_ready":true, "web":*web.borrow(),
                         "space":a.space_status()?, "scrub":a.scrub_status()?,
                         "pending_installs":a.pending_installs()?,
                         "last_receipt_ms":progress.last_receipt_ms,
                         "last_commit_ms":progress.last_commit_ms,
                         "transient_errors":progress.transient_errors,
-                        "protection":*protection.borrow(),
+                        "protection":protection.state, "live_protection":protection,
                         "inbox_failed":progress.inbox_failed,
                         "rejected_inputs":progress.rejected,
                         "scrub_failed":progress.scrub_failed,
@@ -208,9 +215,13 @@ fn writer(
                 let _ = reply.send(status);
             }
             Command::Deliver(request, reply) => {
+                // A probe can quarantine an existing copy without publishing
+                // a new object or committing a fact. Notify, never acknowledge it.
+                let before = a.health_revision().ok();
                 let result = transfer::apply(&mut a, *request);
-                media = result.as_ref().is_ok_and(Reply::published_object);
-                if media || matches!(result, Ok(Reply::Facts { .. })) {
+                let verified = result.as_ref().is_ok_and(Reply::published_object);
+                media = verified || before != a.health_revision().ok();
+                if verified || matches!(result, Ok(Reply::Facts { .. })) {
                     progress.last_receipt_ms = Some(wx_db::journal::schema::now_unix_ms());
                 }
                 refresh = matches!(&result,Ok(Reply::Facts{receipt}) if receipt.inserted>0);
@@ -288,15 +299,15 @@ async fn inbox_loop(
     mut inbox: Option<wx_db::inbox::Inbox>,
     tx: mpsc::Sender<Command>,
 ) {
-    let mut reader = reader;
     let mut delay = 1;
     loop {
         let sender = tx.clone();
         let path = path.clone();
+        let batch_reader = inbox.is_none().then(|| reader.archive().reader());
         let job = tokio::task::spawn_blocking(move || {
             let scan = (|| {
-                if inbox.is_none() {
-                    inbox = Some(wx_db::inbox::Inbox::open(&path, reader.archive())?);
+                if let Some(reader) = batch_reader {
+                    inbox = Some(wx_db::inbox::Inbox::open(&path, reader?.archive())?);
                 }
                 inbox
                     .as_mut()
@@ -310,14 +321,13 @@ async fn inbox_loop(
                             .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?
                     })
             })();
-            (reader, inbox, scan)
+            (inbox, scan)
         })
         .await;
-        let Ok((returned, next, scan)) = job else {
-            let _ = tx.send(Command::Scan(None)).await;
-            return;
-        };
-        reader = returned;
+        // A failed blocking task owns no live writer connection. Reopen the
+        // inbox and replay immutable names; committed batches are idempotent.
+        let (next, scan) =
+            job.unwrap_or_else(|_| (None, Err(anyhow::anyhow!("inbox worker interrupted"))));
         inbox = next;
         if scan.is_ok() {
             delay = 1;
@@ -382,7 +392,10 @@ pub fn run(
         // where the writer might finish before the last socket cleanup.
         let _lifetime = a.reader()?;
         let (tx, rx) = mpsc::channel(8);
-        let (updates, notices) = watch::channel(web::Notice::default());
+        let (updates, notices) = watch::channel(web::Notice {
+            max_generations: options.max_generations,
+            ..Default::default()
+        });
         let shutdown = control(updates.clone())?;
         tokio::pin!(shutdown);
         let (state, web_status) = watch::channel(web::Status::new(port));
@@ -408,12 +421,12 @@ pub fn run(
             jobs.push(tokio::spawn(scrub_loop(a.reader()?, tx.clone(), seconds)));
         }
         let paths = options.protection_repo.zip(options.protection_identity);
-        let (protection, protection_rx) = watch::channel(super::protected::State::Disabled);
+        let (protection, protection_rx) = watch::channel(super::protected::Status::load(&a, &root));
         if let Some(paths) = paths {
-            match super::protected::listen(&a, (root, paths), protection.clone()) {
+            match super::protected::listen(&a, (root, paths), protection.clone(), standalone) {
                 Ok(job) => jobs.push(job),
                 Err(_) if standalone => {
-                    protection.send_replace(super::protected::State::Unavailable);
+                    protection.send_modify(|s| s.state = super::protected::State::Unavailable);
                 }
                 Err(e) => return Err(e),
             }
@@ -485,24 +498,17 @@ pub fn run(
 
 // Exactly one batch in flight; neither hashing nor waiting occupies the owner.
 async fn scrub_loop(reader: ArchiveReader, tx: mpsc::Sender<Command>, seconds: u32) {
-    let mut reader = reader;
     let mut paused = false;
     loop {
         tokio::time::sleep(Duration::from_secs(seconds.into())).await;
-        let job = tokio::task::spawn_blocking(move || {
-            let result = reader
-                .archive()
-                .maintenance(1024 * 1024)
-                .map_err(anyhow::Error::from)
-                .and_then(|_lease| reader.plan_scrub(32, 64 * 1024 * 1024)?.check());
-            (reader, result)
+        let batch_reader = reader.archive().reader();
+        let result = tokio::task::spawn_blocking(move || {
+            let reader = batch_reader?;
+            let _lease = reader.archive().maintenance(1024 * 1024)?;
+            reader.plan_scrub(32, 64 * 1024 * 1024)?.check()
         })
-        .await;
-        let Ok((next, result)) = job else {
-            eprintln!("Scrub worker stopped");
-            return;
-        };
-        reader = next;
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("scrub worker interrupted")));
         let batch = match result {
             Ok(b) => b,
             Err(_) => {

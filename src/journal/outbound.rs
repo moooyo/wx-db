@@ -1,4 +1,5 @@
 //! A single sender coordinates receipts; ingestion remains independent.
+mod coverage;
 use super::{
     load_active_destination, map_object_obligation_row,
     schema::now_unix_ms,
@@ -156,6 +157,11 @@ impl Journal {
         let (failed_objects, waiting_objects, next_retry_at_ms) =
             object_retry_counts(&self.conn, uid, incarnation, now_ms)?;
         Ok(OutboundPlan {
+            pending_coverage: self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM live_coverage)",
+                [],
+                |r| r.get(0),
+            )?,
             pending_facts,
             ready_object,
             failed_objects,

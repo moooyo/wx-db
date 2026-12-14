@@ -24,7 +24,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWr
 const CHUNK: u64 = 4 * 1024 * 1024;
 const MAX_BATCH: usize = 16 * 1024 * 1024;
 const MAX_HEADER: u64 = 1024 * 1024;
-const MAX_OBJECT: u64 = 2 * 1024 * 1024 * 1024;
+pub(crate) const MAX_OBJECT: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_MESSAGE_BYTES: usize = 256;
 pub const PROTOCOL: &str = "wx-delivery-4";
 
@@ -512,6 +512,8 @@ fn upload(a: &mut Archive, offer: Offer, chunk: Option<(u64, &[u8])>) -> Result<
 pub struct Progress {
     pub facts: usize,
     pub rejected_facts: usize,
+    pub coverage: usize,
+    pub rejected_coverage: usize,
     pub verified: usize,
     pub sent_bytes: u64,
     pub resumed_at: u64,
@@ -521,6 +523,8 @@ impl Progress {
     pub fn idle(&self) -> bool {
         self.facts == 0
             && self.rejected_facts == 0
+            && self.coverage == 0
+            && self.rejected_coverage == 0
             && self.verified == 0
             && self.sent_bytes == 0
             && self.failed_objects == 0
@@ -577,7 +581,8 @@ fn read_staged_chunk(j: &Journal, hash: &str, byte_len: u64, offset: u64) -> Res
     Ok(bytes)
 }
 
-/// One bounded round: a fact batch first, then at most one media chunk.
+/// One bounded round: observations and declarations share the fact budget
+/// but use separate atomic frames and receipts, followed by at most one chunk.
 /// An interruption at any point leaves unconfirmed work available for replay.
 pub async fn send(
     j: &mut Journal,
@@ -605,7 +610,9 @@ pub async fn send_at(
     j.check_destination(uid, inc)?;
     let mut channel = Channel { input, out, target };
     let mut progress = Progress::default();
-    let batch_lines = delivery::batch(j)?;
+    let ranges = delivery::coverage_batch(j)?;
+    let batch_lines =
+        delivery::bounded_batch(j, 256 - ranges.sent.len(), MAX_BATCH - ranges.body.len())?;
     if !batch_lines.is_empty() {
         let mut sent_uids = Vec::with_capacity(batch_lines.len());
         let mut body = Vec::new();
@@ -620,8 +627,8 @@ pub async fn send_at(
         {
             Reply::Facts { receipt } => {
                 ensure!(
-                    receipt.accepted.len() == sent_uids.len(),
-                    "incomplete batch receipt"
+                    receipt.accepted == sent_uids,
+                    "incomplete or mismatched batch receipt"
                 );
                 delivery::confirm(j, uid, inc, &receipt)?;
                 progress.facts = receipt.accepted.len();
@@ -639,12 +646,51 @@ pub async fn send_at(
                 j.check_destination(uid, inc)?;
                 j.record_rejection(uid, inc, &rejected_uid, code.as_str(), &detail, true)?;
                 progress.rejected_facts = 1;
-                return Ok(progress);
             }
             Reply::TransientError { message } => {
                 anyhow::bail!("transient receiver error: {message}");
             }
             _ => anyhow::bail!("missing fact receipt"),
+        }
+    }
+    // A range describes the source scan, not completeness at the destination.
+    // Never let its receipt close an observation (or the converse), even when
+    // only the declaration changed or an earlier frame was rejected.
+    if !ranges.sent.is_empty() {
+        match channel
+            .send(
+                Operation::Facts {
+                    length: ranges.body.len(),
+                },
+                &ranges.body,
+            )
+            .await?
+        {
+            Reply::Facts { receipt } => {
+                ensure!(
+                    receipt.archive == *uid
+                        && receipt.incarnation == *inc
+                        && receipt
+                            .accepted
+                            .iter()
+                            .eq(ranges.sent.iter().map(|(_, id)| id)),
+                    "coverage receipt differs from sent declarations"
+                );
+                j.finish_coverage(uid, inc, &ranges.sent, None)?;
+                progress.coverage = ranges.sent.len();
+            }
+            Reply::FactConflict {
+                uid: rejected,
+                code,
+                ..
+            } => {
+                j.finish_coverage(uid, inc, &ranges.sent, Some((&rejected, code.as_str())))?;
+                progress.rejected_coverage = 1;
+            }
+            Reply::TransientError { message } => {
+                anyhow::bail!("transient receiver error: {message}")
+            }
+            _ => anyhow::bail!("missing coverage receipt"),
         }
     }
     let Some(item) = j.next_upload_at(uid, inc, now_ms)? else {

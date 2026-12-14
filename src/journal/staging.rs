@@ -313,6 +313,10 @@ impl Journal {
         reader: impl Read,
     ) -> Result<StagedObject> {
         crate::model::validate_hash(expected_hash)?;
+        ensure!(
+            expected_len <= crate::transfer::MAX_OBJECT,
+            "object exceeds delivery limit"
+        );
 
         let _guard = self.staging_lock()?;
         self.replay_staging()?;
@@ -342,14 +346,18 @@ impl Journal {
             );
         }
 
-        let (current_staged_bytes, limit_bytes): (u64, u64) = self.conn.query_row(
-            "SELECT staged_bytes,max_object_bytes FROM journal_metadata",
+        // Serialize admission and intent creation with capture and policy
+        // changes, then release SQLite before streaming any source bytes.
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (current_staged_bytes, limit_bytes, reserve): (u64, u64, u64) = tx.query_row(
+            "SELECT staged_bytes,max_object_bytes,metadata_reserve_bytes FROM journal_metadata",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         let remaining_budget = limit_bytes.saturating_sub(current_staged_bytes);
-        let already_staged_len: Option<u64> = self
-            .conn
+        let already_staged_len: Option<u64> = tx
             .query_row(
                 "SELECT byte_len
                    FROM object_obligations
@@ -379,13 +387,20 @@ impl Journal {
         let final_path = self.staged_dir.join(expected_hash);
         let token = Uuid::new_v4().simple().to_string();
         let temp = scratch(&self.staged_dir, &token)?;
-        self.conn.execute(
+        let existing = final_path.try_exists()? || final_path.is_symlink();
+        super::space::admit_stage(
+            &self.dir,
+            &self.staged_dir,
+            reserve,
+            if existing { 0 } else { expected_len },
+        )?;
+        tx.execute(
             "INSERT INTO stage_intents VALUES(?,?,?,?,?,0)",
             params![token, observation_uid, slot, expected_hash, expected_len],
         )?;
+        tx.commit()?;
         let mut created = false;
         let prepared = (|| -> Result<Object> {
-            let existing = final_path.try_exists()? || final_path.is_symlink();
             let dest = if existing {
                 None
             } else {
@@ -396,7 +411,9 @@ impl Journal {
             let limit = if existing {
                 u64::MAX
             } else {
-                already_staged_len.unwrap_or(remaining_budget)
+                already_staged_len
+                    .unwrap_or(remaining_budget)
+                    .min(expected_len)
             };
             let output: Box<dyn Write + '_> = match &dest {
                 Some(f) => Box::new(f),

@@ -17,15 +17,55 @@ use wx_db::{
     Archive,
 };
 
-#[derive(Clone, Copy, serde::Serialize)]
+mod history;
+use history::History;
+use tokio::sync::watch;
+
+#[derive(Clone, Copy, serde::Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
+    #[default]
     Disabled,
-    Ready,
+    Listening,
     Running,
     Succeeded,
     Failed,
     Unavailable,
+}
+
+/// Listener availability and the last job outcome are independent. Success
+/// only describes this archive's historical job, never current repo health.
+#[derive(Clone, Default, serde::Serialize)]
+pub struct Status {
+    pub state: State,
+    listening: bool,
+    listener_failures: u64,
+    retry_in_ms: Option<u64>,
+    history: Option<History>,
+    history_error: bool,
+}
+impl Status {
+    pub fn load(a: &Archive, root: &Path) -> Self {
+        let history = History::load(root, a);
+        Self {
+            history_error: history.is_err(),
+            history: history.unwrap_or_default(),
+            ..Self::default()
+        }
+    }
+    pub fn strict_lag(&self, head: i64, objects: i64) -> Option<serde_json::Value> {
+        self.history.as_ref()?.strict_lag(head, objects)
+    }
+
+    fn connected(&mut self) {
+        self.listening = true;
+        self.retry_in_ms = None;
+        self.state = if self.history_error || self.history.as_ref().is_some_and(History::failed) {
+            State::Failed
+        } else {
+            State::Listening
+        };
+    }
 }
 
 pub type Settings = (PathBuf, (PathBuf, PathBuf));
@@ -52,19 +92,83 @@ pub fn trigger(root: &Path, profile: Profile) -> Result<Report> {
     Ok(report)
 }
 
+fn execute(
+    owner: &wx_db::archive::ArchiveReader,
+    settings: Settings,
+    profile: Profile,
+    status: watch::Sender<Status>,
+) -> Result<Report> {
+    let (root, (repo, identity)) = settings;
+    let a = owner.archive();
+    let prior = status.borrow().history.clone();
+    let mut state = History::start(a, profile, prior);
+    // Never replace an unreadable or foreign history file. A telemetry fault
+    // must not prevent a real backup or imply it succeeded. On crash the
+    // persisted start is an unknown outcome, not evidence of publication.
+    let writable = History::load(&root, a).is_ok();
+    let saved = writable && state.persist(&root, a).is_ok();
+    status.send_modify(|s| {
+        s.history = Some(state.clone());
+        s.history_error = !saved;
+        s.state = State::Running;
+    });
+    let result = owner
+        .archive()
+        .reader()
+        .and_then(|current| current.protect_as(&repo, &identity, profile));
+    state.finish(&result);
+    let saved = writable && state.persist(&root, a).is_ok();
+    status.send_modify(|s| {
+        s.history = Some(state);
+        s.history_error = !saved;
+        s.state = if result.is_ok() {
+            State::Succeeded
+        } else {
+            State::Failed
+        };
+    });
+    result
+}
+
 pub fn listen(
     a: &Archive,
-    (root, (repo, identity)): Settings,
-    status: tokio::sync::watch::Sender<State>,
+    settings: Settings,
+    status: watch::Sender<Status>,
+    retry: bool,
 ) -> Result<JoinHandle<()>> {
-    let reader = a.reader()?;
-    let socket = crate::owner::Socket::bind(root.join("protect.sock"))?;
-    // Exactly one job at a time. The reader owns a clone of the owner lock;
-    // shutdown waits for any already-started blocking job before releasing it.
-    status.send_replace(State::Ready);
+    let reader = std::sync::Arc::new(tokio::sync::Mutex::new(a.reader()?));
+    let path = settings.0.join("protect.sock");
+    let mut socket = match crate::owner::Socket::bind(path.clone()) {
+        Ok(socket) => {
+            status.send_modify(Status::connected);
+            Some(socket)
+        }
+        Err(_) if retry => None,
+        Err(e) => return Err(e),
+    };
     Ok(tokio::spawn(async move {
-        let mut owner = reader;
-        while let Ok((mut stream, _)) = socket.listener.accept().await {
+        let mut delay = 500;
+        loop {
+            let Some(active) = socket.as_ref() else {
+                status.send_modify(|s| {
+                    s.state = State::Unavailable;
+                    s.listening = false;
+                    s.listener_failures = s.listener_failures.saturating_add(1);
+                    s.retry_in_ms = Some(delay);
+                });
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                delay = (delay * 2).min(30_000);
+                socket = crate::owner::Socket::bind(path.clone()).ok();
+                if socket.is_some() {
+                    status.send_modify(Status::connected);
+                }
+                continue;
+            };
+            let Ok((mut stream, _)) = active.listener.accept().await else {
+                socket = None;
+                continue;
+            };
+            delay = 500;
             let mut request = [0u8; START.len()];
             if !matches!(
                 timeout(Duration::from_secs(5), stream.read_exact(&mut request)).await,
@@ -79,27 +183,29 @@ pub fn listen(
             } else {
                 continue;
             };
-            let (r, i) = (repo.clone(), identity.clone());
-            status.send_replace(State::Running);
-            let job = tokio::task::spawn_blocking(move || {
-                let result = owner
-                    .protect_as(&r, &i, profile)
-                    .map_err(|err| format!("{err:#}"));
-                (owner, result)
+            // One job at a time. A blocking job retains the ownership fence
+            // through publication and final telemetry even during shutdown.
+            let paths = settings.clone();
+            let updates = status.clone();
+            let reader = reader.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let owner = reader.blocking_lock();
+                execute(&owner, paths, profile, updates)
+            })
+            .await
+            .unwrap_or_else(|_| {
+                status.send_modify(|s| {
+                    s.state = State::Failed;
+                    if let Some(h) = s.history.as_mut() {
+                        h.interrupted();
+                    }
+                });
+                Err(anyhow::anyhow!("protection job interrupted"))
             });
-            let Ok((reader, reply)) = job.await else {
-                break;
-            };
-            status.send_replace(if reply.is_ok() {
-                State::Succeeded
-            } else {
-                State::Failed
-            });
-            owner = reader;
+            let reply = result.map_err(|err| format!("{err:#}"));
             if let Ok(raw) = serde_json::to_vec(&reply) {
                 let _ = timeout(Duration::from_secs(5), stream.write_all(&raw)).await;
             }
         }
-        status.send_replace(State::Unavailable);
     }))
 }

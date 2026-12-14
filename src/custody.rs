@@ -274,20 +274,80 @@ impl Archive {
         self.record_object(obj, token, installed || ticket.is_some() || replay)
     }
 
+    // Only the exclusive writer may replay unsealed puts. Preserve the exact
+    // scratch inode before retiring its name; a crash between the two links
+    // is replayable. No digest, publication or receipt is inferred here.
+    fn preserve_unsealed(&self, token: &str) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        self.require_store()?;
+        let pending = self.root.join("pending");
+        let temp = scratch(&pending, token)?;
+        let dir = self.root.join("suspect");
+        let saved = dir.join(format!("unsealed-{token}"));
+        ensure!(!dir.is_symlink(), "linked suspect directory");
+        match fs::symlink_metadata(&temp) {
+            Ok(meta) => {
+                ensure!(meta.is_file(), "invalid unsealed input");
+                directory(&dir)?;
+                match fs::hard_link(&temp, &saved) {
+                    Ok(()) => (),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+                    Err(e) => return Err(e.into()),
+                }
+                let dst = fs::symlink_metadata(&saved)?;
+                ensure!(
+                    dst.is_file() && (meta.dev(), meta.ino()) == (dst.dev(), dst.ino()),
+                    "conflicting interrupted input"
+                );
+                sync(&saved)?;
+                sync(&dir)?;
+                sync(&self.root)?;
+                self.require_store()?;
+                fs::remove_file(&temp)?;
+                sync(&pending)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Before create, or after durable preservation but before the
+                // intent was retired. Do not follow an unexpected link.
+                match fs::symlink_metadata(&saved) {
+                    Ok(m) => {
+                        ensure!(m.is_file(), "invalid interrupted input");
+                        sync(&pending)?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+        self.db.execute(
+            "DELETE FROM install_intents WHERE token=? AND source='put' AND digest IS NULL",
+            [token],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn resume_installs(&mut self) -> Result<()> {
-        // Leave interrupted, unsealed scratch bytes for review, outside the published inventory.
         if self.pending_installs()? == 0 {
             return Ok(());
         }
-        self.db
-            .execute("DELETE FROM install_intents WHERE digest IS NULL", [])?;
+        let mut cursor = String::new();
+        while let Some(token) = self.db.query_row(
+            "SELECT token FROM install_intents WHERE digest IS NULL AND token>? ORDER BY token LIMIT 1",
+            [&cursor], |row| row.get::<_,String>(0),
+        ).optional()? {
+            if self.preserve_unsealed(&token).is_err() {
+                eprintln!("Interrupted input requires review; protection remains blocked");
+            }
+            cursor = token;
+        }
         let mut after = String::new();
         loop {
             let row = self
                 .db
                 .query_row(
                     "SELECT token,source,digest,bytes,ticket FROM install_intents
-                 WHERE token>? ORDER BY token LIMIT 1",
+                 WHERE digest IS NOT NULL AND token>? ORDER BY token LIMIT 1",
                     [&after],
                     |r| {
                         let obj = Object {
@@ -344,6 +404,8 @@ pub struct CustodyReport {
     pub partials: u64,
     pub partial_bytes: u64,
     pub preserved_suspects: u64,
+    pub interrupted_inputs: u64,
+    pub interrupted_bytes: u64,
     pub examples: Vec<String>,
 }
 impl CustodyReport {
@@ -445,6 +507,14 @@ impl Archive {
         walk(&self.root.join("suspect"), |file| {
             if file.file_type()?.is_file() {
                 report.preserved_suspects += 1;
+                if file
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("unsealed-"))
+                {
+                    report.interrupted_inputs += 1;
+                    report.interrupted_bytes += file.metadata()?.len();
+                }
                 Ok(())
             } else {
                 report.unknown(&self.root, &file)

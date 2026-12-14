@@ -128,8 +128,14 @@ enum Cmd {
     },
     /// Advance catalog and lexical reader from their own durable cuts.
     Sync,
+    /// Report chat generation space without opening or rebuilding a view.
+    Generations,
     /// Build a new catalog generation, then regenerate lexical search.
-    Rebuild,
+    Rebuild {
+        /// Refuse another build at this many chat generations. Never removes one.
+        #[arg(long, value_parser=clap::value_parser!(u32).range(1..))]
+        max_generations: Option<u32>,
+    },
     /// Recompute one room from raw observations and verify its catalog projection.
     AuditRoom {
         room: String,
@@ -363,6 +369,9 @@ enum ProducerCommand {
     Coverage {
         #[arg(long)]
         facts: bool,
+        /// List rejected range UIDs separately from rejected message observations.
+        #[arg(long, conflicts_with = "facts")]
+        rejections: bool,
     },
     /// Persist a replacement stream exclusion list before any new observations are written.
     Policy {
@@ -397,7 +406,23 @@ enum ProducerCommand {
     /// Read one delivery batch; no journal deletion occurs here.
     Batch,
     /// Inspect delivery backlog and coverage without acknowledging anything.
-    Status,
+    Status {
+        /// Scan retained history for 7/30-day logical growth estimates.
+        #[arg(long)]
+        forecast: bool,
+    },
+    /// Persist explicit retention limits in bytes. Never deletes data.
+    Budget {
+        /// Total fact allowance including the metadata reserve.
+        #[arg(long)]
+        max_fact_bytes: Option<u64>,
+        /// Distinct staged content, including acknowledged copies.
+        #[arg(long)]
+        max_object_bytes: Option<u64>,
+        /// Held inside the fact allowance; physical writes always reserve at least 256 MiB.
+        #[arg(long)]
+        metadata_reserve_bytes: Option<u64>,
+    },
     /// Check journal integrity, logical usage counters, retained payloads and staged bytes.
     Audit,
     /// List rejected observations; these are not receipts.
@@ -489,7 +514,18 @@ fn run_producer(root: &Path, account: &str, producer: &str, op: ProducerCommand)
             io::copy(&mut file, &mut io::stdout().lock())?;
             Ok(())
         }
-        ProducerCommand::Status => output(journal.diagnostics()?),
+        ProducerCommand::Status { forecast } => {
+            output(journal.diagnostics_with_forecast(forecast)?)
+        }
+        ProducerCommand::Budget {
+            max_fact_bytes,
+            max_object_bytes,
+            metadata_reserve_bytes,
+        } => output(journal.update_space_budget(
+            max_fact_bytes,
+            max_object_bytes,
+            metadata_reserve_bytes,
+        )?),
         ProducerCommand::Audit => {
             let report = journal.audit()?;
             output(&report)?;
@@ -498,7 +534,11 @@ fn run_producer(root: &Path, account: &str, producer: &str, op: ProducerCommand)
         }
         ProducerCommand::Rejections => output(journal.rejected_items()?),
         ProducerCommand::Requeue { uid } => {
-            output(json!({"requeued":journal.requeue_rejected(&[uid])?}))
+            let mut requeued = journal.requeue_rejected(std::slice::from_ref(&uid))?;
+            if requeued == 0 {
+                requeued = journal.requeue_coverage(&uid)?;
+            }
+            output(json!({"requeued":requeued}))
         }
         ProducerCommand::Failures { after, limit } => {
             output(journal.failed_uploads(after.as_deref(), limit)?)
@@ -526,8 +566,10 @@ fn run_producer(root: &Path, account: &str, producer: &str, op: ProducerCommand)
             })?;
             output(journal.capture_policy())
         }
-        ProducerCommand::Coverage { facts } => {
-            if facts {
+        ProducerCommand::Coverage { facts, rejections } => {
+            if rejections {
+                output(journal.coverage_rejections()?)
+            } else if facts {
                 delivery::write_coverage(&journal, BufWriter::new(io::stdout().lock()))
             } else {
                 output(journal.coverage_ranges(None)?)
@@ -737,6 +779,7 @@ fn main() -> Result<()> {
         Cmd::Owner { options, .. } | Cmd::Serve { options, .. } => {
             Archive::open_owner(&root, options.reserve_bytes)?
         }
+        Cmd::Rebuild { .. } => Archive::open_owner(&root, wx_db::capacity::DEFAULT_RESERVE)?,
         _ => Archive::open(&root)?,
     };
     match cmd {
@@ -863,9 +906,11 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Backup { destination } => output(a.backup_point(&destination)?),
-        Cmd::Rebuild => {
+        Cmd::Generations => output(a.generations()?),
+        Cmd::Rebuild { max_generations } => {
             let (catalog, index, _) =
-                wx_db::publication::Candidate::build(a.reader()?)?.publish(&a)?;
+                wx_db::publication::Candidate::build_limited(a.reader()?, max_generations)?
+                    .publish(&a)?;
             output(
                 json!({"archive":a.identity(),"head":a.head()?,"catalog":catalog.health()?,"epoch":catalog.epoch,"search_cut":index.seq()}),
             )

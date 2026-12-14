@@ -33,6 +33,16 @@ use std::{
 use store::Store;
 use uuid::Uuid;
 
+/// Unknown or unresolved local inventory must not enter either profile.
+#[derive(Debug)]
+pub struct UnresolvedCustody;
+impl std::fmt::Display for UnresolvedCustody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unresolved custody; inspect custody before protection")
+    }
+}
+impl std::error::Error for UnresolvedCustody {}
+
 const FORMAT: &str = "wx-protected-2";
 const SEGMENT: u64 = 8192;
 const LINE: u64 = 1024;
@@ -318,10 +328,7 @@ impl ArchiveReader {
         independent(&self.0.root, identity)?;
         // The frozen database, not this preflight sweep, selects members. A
         // concurrent incomplete install can cause a safe retry, never adoption.
-        ensure!(
-            self.0.reverse_scan()?.clean(),
-            "unresolved custody; inspect custody before protection"
-        );
+        ensure!(self.0.reverse_scan()?.clean(), UnresolvedCustody);
         let repo_volume = if repo.try_exists()? {
             repo
         } else {

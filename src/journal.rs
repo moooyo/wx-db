@@ -9,6 +9,8 @@ mod failures;
 pub use failures::FailedUpload;
 mod outbound;
 pub mod schema;
+mod space;
+pub use space::{Capacity, Growth, Limit};
 mod staging;
 pub mod types;
 
@@ -170,26 +172,11 @@ impl Journal {
 
     /// Updates and persists the separate fact/object space budgets and metadata reserve.
     pub fn set_space_budget(&mut self, budget: SpaceBudget) -> Result<()> {
-        let max_fact = i64::try_from(budget.max_fact_bytes)
-            .context("max_fact_bytes exceeds SQLite i64 range")?;
-        let max_object = i64::try_from(budget.max_object_bytes)
-            .context("max_object_bytes exceeds SQLite i64 range")?;
-        let reserve = i64::try_from(budget.metadata_reserve_bytes)
-            .context("metadata_reserve_bytes exceeds SQLite i64 range")?;
-
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "UPDATE journal_metadata
-                SET max_fact_bytes = ?1,
-                    max_object_bytes = ?2,
-                    metadata_reserve_bytes = ?3
-              WHERE singleton = 1",
-            params![max_fact, max_object, reserve],
+        self.update_space_budget(
+            Some(budget.max_fact_bytes),
+            Some(budget.max_object_bytes),
+            Some(budget.metadata_reserve_bytes),
         )?;
-        tx.commit()?;
-        self.space_budget = budget;
         Ok(())
     }
 
@@ -250,6 +237,7 @@ impl Journal {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .context("failed to begin observe transaction")?;
+        space::admit_capture(&tx, &self.dir, payload.len() as u64)?;
 
         ensure_generation_in_tx(
             &tx,
@@ -929,6 +917,21 @@ impl Journal {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .context("failed to begin ingest_inventory transaction")?;
+        let mut estimate = scan.diagnostics.as_ref().map_or(0, |s| s.len() as u64);
+        if !excluded_by_policy
+            && !matches!(
+                scan.coverage_state,
+                CoverageState::Excluded | CoverageState::Failed
+            )
+        {
+            for row in &scan.records {
+                // Allow for repeated keys, heads, and pending queue rows even
+                // for small payloads. An inventory never advances a partial cut.
+                estimate = estimate
+                    .saturating_add(row.payload.len() as u64 + row.local_key.len() as u64 + 512);
+            }
+        }
+        space::admit_capture(&tx, &self.dir, estimate)?;
 
         let stored: Option<(String, String)> = tx
             .query_row(
@@ -1175,6 +1178,11 @@ impl Journal {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        space::admit_capture(
+            &tx,
+            &self.dir,
+            range.diagnostics.as_ref().map_or(0, |s| s.len() as u64),
+        )?;
         ensure_generation_in_tx(
             &tx,
             &range.generation,
@@ -1942,6 +1950,11 @@ impl Journal {
 
     /// Produces content-free operational diagnostics (pending bytes, oldest item, leases, gaps, objects).
     pub fn diagnostics(&self) -> Result<JournalDiagnostics> {
+        self.diagnostics_with_forecast(false)
+    }
+
+    /// Growth estimates require a scan of retained history, never on the hot path.
+    pub fn diagnostics_with_forecast(&self, forecast: bool) -> Result<JournalDiagnostics> {
         let _snapshot = self.conn.unchecked_transaction()?;
         let (active_destination, active_incarnation) = load_active_destination(&self.conn)?;
 
@@ -1992,6 +2005,22 @@ impl Journal {
             |r| r.get(0),
         )?;
         let staged_object_bytes = current_staged_object_bytes(&self.conn)?;
+        let pending_staged_bytes = self.conn.query_row(
+            "SELECT coalesce(sum(byte_len),0) FROM (
+                SELECT DISTINCT o.object_sha256,o.byte_len FROM live_uploads w
+                CROSS JOIN object_obligations o ON o.obligation_id=w.obligation_id
+            )",
+            [],
+            |r| r.get(0),
+        )?;
+        let reserved_object_bytes = space::reserved_objects(&self.conn)?;
+        let capacity = self.capacity(
+            space_budget,
+            retained_payload_bytes,
+            staged_object_bytes,
+            reserved_object_bytes,
+            forecast,
+        )?;
 
         let unrecoverable_gap_count: i64 = if let (Some(dest), Some(inc)) =
             (&active_destination, &active_incarnation)
@@ -2035,10 +2064,18 @@ impl Journal {
             unstaged_attachments,
             missing_objects: usize::try_from(missing_objects).unwrap_or(0),
             staged_object_bytes,
-            staging_intents:self.conn.query_row("SELECT count(*) FROM stage_intents",[],|r|r.get(0))?,
-            reserved_object_bytes:self.conn.query_row("SELECT coalesce(sum(bytes),0) FROM stage_intents t WHERE NOT EXISTS(SELECT 1 FROM object_obligations o WHERE o.state='staged' AND o.object_sha256=t.hash)",[],|r|r.get(0))?,
+            pending_staged_bytes,
+            staging_intents: self.conn.query_row(
+                "SELECT count(*) FROM stage_intents",
+                [],
+                |r| r.get(0),
+            )?,
+            reserved_object_bytes,
+            capacity,
             unrecoverable_gap_count: usize::try_from(unrecoverable_gap_count).unwrap_or(0),
             incomplete_coverage_ranges: usize::try_from(incomplete_coverage_ranges).unwrap_or(0),
+            pending_coverage: self.pending_coverage_count()?,
+            rejected_coverage: self.rejected_coverage_count()?,
             space_budget,
         })
     }
@@ -2069,6 +2106,9 @@ impl Journal {
         };
         let foreign_keys_ok = fk_violations.is_empty();
         issues.extend(fk_violations);
+        if !self.coverage_queue_valid()? {
+            issues.push("coverage queue mismatch".into());
+        }
 
         // The hot path never scans history to determine how much space remains.
         let (recorded,actual,staged):(u64,u64,u64)=self.conn.query_row(
@@ -2955,6 +2995,8 @@ fn insert_coverage_in_tx(
     diagnostics: Option<&str>,
     now: i64,
 ) -> Result<i64> {
+    validate_non_empty("range_start", range_start)?;
+    validate_non_empty("range_end", range_end)?;
     tx.execute(
         "INSERT INTO coverage_ranges (
             batch_id, generation, relation, range_start, range_end,

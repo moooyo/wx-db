@@ -1,6 +1,8 @@
 //! A candidate generation is invisible until all three views have been built.
+mod generations;
 use crate::{archive::ArchiveReader, contacts::Names, search::Search, Archive, Catalog};
 use anyhow::{ensure, Result};
+pub use generations::Generations;
 
 pub struct Candidate {
     catalog: Catalog,
@@ -12,7 +14,17 @@ impl Candidate {
     /// May run on another thread. Read facts up to an immutable sequence cut;
     /// no transaction on the writer connection is held during construction.
     pub fn build(reader: ArchiveReader) -> Result<Self> {
+        Self::build_limited(reader, None)
+    }
+
+    pub fn build_limited(reader: ArchiveReader, max_generations: Option<u32>) -> Result<Self> {
         let archive = &reader.0;
+        let inventory = archive.generations()?;
+        ensure!(
+            max_generations.is_none_or(|n| inventory.count < n as usize),
+            "generation limit reached; inspect generations before rebuilding"
+        );
+        let _space = archive.maintenance(inventory.estimated_rebuild_bytes)?;
         let catalog = Catalog::stage(archive)?;
         let search = Search::open(archive, &catalog)?;
         let names = catalog.name_index()?;

@@ -201,6 +201,11 @@ impl Archive {
             .map(|b| b.acquire(&self.root, work, bytes))
             .transpose()
     }
+    /// A bounded, content-free status record must still be writable when
+    /// maintenance pauses. Never consume the durable writer's reserve.
+    pub fn reserve_status_write(&self) -> io::Result<Option<Reservation>> {
+        self.reserve(Work::Facts, 16 * 1024)
+    }
     pub fn maintenance(&self, bytes: u64) -> io::Result<Option<Reservation>> {
         self.reserve(Work::Maintenance, bytes)
     }

@@ -95,8 +95,8 @@ def run(binary, work):
 
         live = [*transport, '--live']
         resume = call(*push, '--once', *live)[0]
-        check(resume == dict(facts=1, rejected_facts=0, verified=1, sent_bytes=11, resumed_at=chunk,
-                             failed_objects=0),
+        check(resume == dict(facts=1, rejected_facts=0, coverage=0, rejected_coverage=0,
+                             verified=1, sent_bytes=11, resumed_at=chunk, failed_objects=0),
               resume)
         wait_for(lambda: get('status')['media_revision'] > 0, 'object-only notification missing')
         check(get('search?text=meeting')['total'] == 2, 'fact backlog stalled behind media')

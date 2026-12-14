@@ -56,9 +56,13 @@ pub fn capture(j: &mut Journal, mut input: impl BufRead) -> Result<usize> {
 }
 /// Recreate the exact same envelope on retries. Transport counters are deliberately excluded.
 pub fn batch(j: &Journal) -> Result<Vec<Vec<u8>>> {
+    bounded_batch(j, 256, 16 * 1024 * 1024)
+}
+
+pub(crate) fn bounded_batch(j: &Journal, count: usize, bytes: usize) -> Result<Vec<Vec<u8>>> {
     let mut lines = vec![];
     let mut used = 0;
-    for item in j.pending_bounded(256, 16 * 1024 * 1024)? {
+    for item in j.pending_bounded(count, bytes)? {
         let f = Fact {
             account: item.account,
             producer: item.producer,
@@ -79,7 +83,7 @@ pub fn batch(j: &Journal) -> Result<Vec<Vec<u8>>> {
         })?;
         Fact::parse(&raw)?;
         used += raw.len() + 1;
-        if used > 16 * 1024 * 1024 {
+        if used > bytes {
             break;
         }
         lines.push(raw);
@@ -170,42 +174,63 @@ pub fn inventory(j: &mut Journal, raw: &[u8]) -> Result<crate::journal::Inventor
     }
     j.ingest_inventory(&scan)
 }
-/// Report separate producer declarations, never acknowledge message or object delivery.
+/// Serialize the same immutable envelope for manual exports and automatic retries.
+fn write_range(
+    j: &Journal,
+    r: &crate::journal::CoverageRange,
+    mut out: impl Write,
+) -> Result<String> {
+    let (record, uid) = j.coverage_identity(r);
+    let f = Fact {
+        uid,
+        account: j.account().into(),
+        producer: j.producer().into(),
+        stream: "coverage".into(),
+        generation: r.generation.clone(),
+        record,
+        version: r.range_id,
+        observed: r.recorded_at_ms,
+        payload: serde_json::json!({"relation":r.relation,"start":r.range_start,"end":r.range_end,"state":r.state,"scanned":r.scanned_count,"policy":r.policy_version}),
+    };
+    serde_json::to_writer(
+        &mut out,
+        &crate::provenance::Envelope {
+            fact: &f,
+            source_namespace: &r.source_namespace,
+            source_schema_version: &r.source_schema_version,
+            producer_seq: None,
+            prior_uid: None,
+        },
+    )?;
+    out.write_all(b"\n")?;
+    Ok(f.uid)
+}
+
+/// A declaration frame cannot starve ordinary facts. Identifiers are bounded
+/// at capture, and no free-form diagnostics or source row bytes are exported.
+#[derive(Default)]
+pub(crate) struct RangeBatch {
+    pub sent: Vec<(i64, String)>,
+    pub body: Vec<u8>,
+}
+
+pub(crate) fn coverage_batch(j: &Journal) -> Result<RangeBatch> {
+    let mut batch = RangeBatch::default();
+    for r in j.pending_coverage(64)? {
+        let uid = write_range(j, &r, &mut batch.body)?;
+        batch.sent.push((r.range_id, uid));
+    }
+    ensure!(
+        batch.body.len() <= 1024 * 1024,
+        "coverage frame exceeds budget"
+    );
+    Ok(batch)
+}
+
+/// Manual export does not acknowledge a range, message or object.
 pub fn write_coverage(j: &Journal, mut out: impl Write) -> Result<()> {
     for r in j.coverage_ranges(None)? {
-        let record =
-            crate::archive::anchor(&["coverage", &r.relation, &r.range_start, &r.range_end]);
-        let uid = crate::archive::anchor(&[
-            "range",
-            j.account(),
-            j.producer(),
-            &r.generation,
-            &record,
-            &r.range_id.to_string(),
-            &r.recorded_at_ms.to_string(),
-        ]);
-        let f = Fact {
-            uid,
-            account: j.account().into(),
-            producer: j.producer().into(),
-            stream: "coverage".into(),
-            generation: r.generation.clone(),
-            record,
-            version: r.range_id,
-            observed: r.recorded_at_ms,
-            payload: serde_json::json!({"relation":r.relation,"start":r.range_start,"end":r.range_end,"state":r.state,"scanned":r.scanned_count,"policy":r.policy_version}),
-        };
-        serde_json::to_writer(
-            &mut out,
-            &crate::provenance::Envelope {
-                fact: &f,
-                source_namespace: &r.source_namespace,
-                source_schema_version: &r.source_schema_version,
-                producer_seq: None,
-                prior_uid: None,
-            },
-        )?;
-        out.write_all(b"\n")?;
+        write_range(j, &r, &mut out)?;
     }
     out.flush()?;
     Ok(())
