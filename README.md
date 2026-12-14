@@ -1,17 +1,16 @@
 # wx-db
 
-A performance-first personal lifetime WeChat archive, financial reconciliation ledger, Tantivy + HNSW multimodal hybrid search engine, and Agent-native data service for macOS (standalone) or Mac-collector → Linux-server (two-stage) deployments, referencing [`pandorafuture/wx-cli`](https://github.com/pandorafuture/wx-cli) for WeChat 4.x read-only decryption.
+A local-first personal WeChat archive for standalone macOS or a Mac collector with a Linux archive host.
 
-## Overview
+## V2 design and delivery
 
-`wx-db` runs as a single Rust binary (`standalone`, `collector`, or `server`) that reads live macOS WeChat `4.2.1` databases via lock-free APFS `clonefile` snapshots (using a user-configured WeChat SQLCipher key) and organizes each account into a clean 3+1 storage architecture:
+- [Final architecture](docs/archive-v2-architecture.md) — what must survive, what can be rebuilt, and how the two deployment modes work.
+- [Implementation and release plan](docs/archive-v2-plan.md) — start at M0, with reproducible tests and explicit release gates.
+- [Search contract](docs/search-architecture.md) — how exact messages, contacts, suggestions and related discussions fit together.
 
-- **3+1 physical separation**: Append-only Zstd-compressed `evidence.db` (single source of truth), compact native SQLite + `mmap` `core.db` (sessions, slim messages, rich cards, recursive forwarded records, multi-variant media metadata, and reconciled ledger), disposable `search/` (Tantivy + `usearch` HNSW), and native SHA-256 deduplicated `media/` CAS files.
-- **Two-stage zero-loss sync**: Optional Mac lightweight collector (~10 MB steady-state disk) with a bounded persistent offline spool (`collector_spool.db`), media-before-message SHA-256 handshake deduplication, and strict per-talker ACK watermarks pushing to a Linux host or NAS over Tailscale/HTTPS.
-- **Sub-10ms CJK search & exact context**: Zero-dictionary deterministic Bigram/Unigram `WxCjkTokenizer`, `FastField` full-dataset faceting, XSS-safe `aho-corasick` original-text highlighting, `usearch` int8 HNSW semantic RRF fusion, and 2–5 ms ±25 context positioning across text, Vision OCR, Whisper transcripts, and nested forwarded items.
-- **Reconciled ledger & open ecosystem**: Versioned payment XML parsers with a Dead-Letter Queue (DLQ), official CSV multi-source reconciliation, native Beancount / CSV / Parquet exports, scoped & redacted MCP Server, and encrypted off-machine backups (`age` / `restic`).
+V2 is a fresh implementation for empty archives. The current executable is a **prototype**, not the V2 release. Its behavior, historical performance targets and prior test results are not guarantees of complete capture, correct accounting or recovery. Do not use it as the sole copy of irreplaceable data.
 
-## Quick Start
+## Prototype quick start
 
 ```bash
 # 1. Build the release binary
@@ -28,9 +27,9 @@ cargo build --release -p wx-cli
 ./target/release/wx-db standalone --account <ACCOUNT_WXID> --bind 127.0.0.1:8787
 ```
 
-For production macOS `launchd` agents, two-stage Mac Collector -> Linux Server (`systemd` + Tailscale/HTTPS), financial ledger reconciliation, hybrid search, native MCP setup, and encrypted backups, see the [Deployment & Operations Guide](docs/deployment-guide.md).
+## Historical prototype references
 
-## Documentation
+The following documents describe earlier research and prototype operations, not the V2 design or release checklist. The prototype referenced [`pandorafuture/wx-cli`](https://github.com/pandorafuture/wx-cli) for WeChat 4.x research.
 
 - [Deployment & Operations Guide](docs/deployment-guide.md)
 - [Research Findings & Lifetime Archive Architecture](docs/research-and-architecture.md)

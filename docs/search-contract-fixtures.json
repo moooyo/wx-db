@@ -1,0 +1,33 @@
+{
+  "profile": "search-contract-v1",
+  "columns": ["root", "room", "sender", "body", "ocr_passages"],
+  "rows": [
+    [1, "east", "a", "报销", ["发票"]],
+    [2, "east", "a", "图片", ["报销", "发票"]],
+    [3, "east", "a", "图片", ["报销发票"]],
+    [4, "east", "b", "报销发票", []],
+    [5, "west", "a", "报销发票", ["报销发票"]],
+    [6, "east", "a", "报销发票", ["作废"]],
+    [7, "east", "a", "作废", ["报销发票"]],
+    [8, "east", "a", "图片", ["报销发票", "报销发票"]],
+    [9, "east", "a", "发票", ["报销发票"]]
+  ],
+  "exact_columns": ["case", "plan", "ordered_roots"],
+  "exact_cases": [
+    ["root_and", {"all":["报销","发票"]}, [9,8,7,6,5,4,3,2,1]],
+    ["ocr_and", {"all":["报销","发票"],"field":"ocr"}, [9,8,7,5,3,2]],
+    ["ocr_phrase", {"all":["报销发票"],"field":"ocr"}, [9,8,7,5,3]],
+    ["any_phrase", {"all":["报销发票"]}, [9,8,7,6,5,4,3]],
+    ["has_image_body", {"all":["报销发票"],"field":"body","has_image":true}, [6,5]],
+    ["member_filter", {"all":["报销","发票"],"room":"east","sender":"a"}, [9,8,7,6,3,2,1]],
+    ["exclude_any", {"all":["报销","发票"],"exclude":"作废"}, [9,8,5,4,3,2,1]],
+    ["exclude_ocr", {"all":["报销","发票"],"field":"ocr","exclude":"作废"}, [9,8,7,5,3,2]],
+    ["restricted", {"all":["报销","发票"],"room":"east","sender":"a","field":"ocr","exclude":"作废"}, [9,8,7,3,2]],
+    ["no_ocr", {"all":["报销"],"field":"ocr","sender":"b"}, []]
+  ],
+  "correlation_probe": {"case":"ocr_and","require_one_image":[9,8,7,5,3],"reason":"Root 2 matches across two images, not within either image."},
+  "snapshot_probe": {"case":"any_phrase","limit":2,"later_action":"remove_root","root":4,"same_page":[9,8],"old_total":7,"new_total":6},
+  "coverage_probes": [
+    ["no_ocr","complete",true], ["no_ocr","backlog",false], ["no_ocr","missing_source",false], ["no_ocr","unavailable",false], ["no_ocr","expired",false], ["no_ocr","restricted",false], ["any_phrase","complete",false]
+  ]
+}

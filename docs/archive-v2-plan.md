@@ -1,0 +1,225 @@
+# wx-db V2 — Implementation and release plan
+
+**Status:** Final implementation baseline · 2026-12-14 · start at M0. No release gate has been signed off.
+
+**Scope:** Greenfield implementation. `ae167d4` is historical context for the counterexamples only.
+
+**Design:** [Archive architecture and invariants](archive-v2-architecture.md).
+
+## Start here
+
+Use **M0–M8** as the only milestone IDs. They describe deliverables, not nine sequential sprints. The first runnable product is a searchable, independently restorable text archive, not a framework with empty adapters. The first operational release adds continuous capture, names, original media, coverage, Web and CLI. Accounting and intelligent retrieval are separately qualified capabilities.
+
+| Release decision | Required evidence | No-go examples |
+|---|---|---|
+| A · Text archive (M0–M2) | From synthetic input to a CLI hit and exact context, then rebuild from a text-only backup in an empty root. Permutations and retries preserve identities, claims and decisions. | Silent overwrite, unresolved action discarded, incorrect count, unstable anchor. |
+| B · Independent archive (A + M3–M4) | Standalone and collector/server converge. Independent restore reproduces retained objects, placements and declared gaps without the source. | Missing acknowledged item, false receipt, unexplained object or coverage gap. |
+| C · Base release (B + core M6 + M7) | Exact Web/CLI reads, independent export, operational checks, two-platform qualification, soak and recovery report. | Stale permissions, incomplete results labeled complete, unverified restore or a failed required gate. |
+| Ledger add-on (M5) | R15–R18 plus R20 extended to finance; client, export and restore checks for the enabled surface. | Unexplained amount, currency mix, lost override or unbalanced posting. |
+| Optional features | Explicitly qualify automated suggestions, MCP, OCR/ASR execution, related discussions or native UI before enabling each. Rerun applicable recovery, scope and client gates. | Any change to exact membership, unapproved scope expansion or a dependency on models for primary archive reads. |
+
+A failed optional gate keeps that capability disabled; it never excuses failure of a shared archive invariant. Evidence of a defect in a shared path blocks every affected release.
+
+## 1. Delivery strategy
+
+Build one new system for empty archives. Do not port the prototype feature by feature, migrate its data, preserve its interfaces, or keep it running alongside the new implementation. Git history is sufficient reference. The first working program can be much smaller than the prototype. Replace code on a task branch, keep each delivered milestone buildable and expose only capabilities that pass their gates. Never delete user data as part of initialization.
+
+Use synthetic fixtures first. Restrict subsequent source acceptance work to explicitly approved inputs and policies. A release gate is passed by repeatable evidence, not by an earlier implementation's behavior or an unrelated test suite.
+
+**Delivery order:** M0 → M1 → M2 establishes Gate A. Start M3, the M4 object design and M6 read service after M1; complete M3 after M2 and finish M4 after M3. M5 runs independently after M2 and needs M4 for its final recovery drill. M6 base clients need M2 and M4, not M5. M7 qualifies the base after M3, M4 and core M6. M8 may be developed after the relevant interfaces stabilize but ships independently after Gate C.
+
+| Milestone | Depends on | Parallel work unlocked | Exit deliverable |
+|---|---|---|---|
+| M0: specify | None | Tantivy schema and benchmark harness, golden inputs, terminology and retention decisions | Executable fixtures, expected outcomes and first scale measurements |
+| M1: searchable text archive | M0 | Archive kernel, text projection, Tantivy indexing and CLI search | Durable record → observation → message → searchable hit → original context |
+| M2: relationship convergence | M1 | Names/membership, content tree, decisions, change feed | Empty rebuild and incremental reads agree under permutations |
+| M3: capture and delivery | M1; M2 for end-to-end sign-off | Shared adapter, local append, remote journal and receipts | Same accepted facts in local and two-stage modes |
+| M4: objects and recovery | Start object schema and cut manifests after M1; finish after M2–M3 | Media slots, streaming, backup, offline restoration | Restored archive independent of upstream and cached views |
+| M5: ledger | Start after M2; final recovery check after M4 | Statement parser, matching, journal, owner review | Reproducible accounting with no unexplained differences |
+| M6: extended retrieval and clients | M1 search; M2 identities and M4 objects for base sign-off | Web/CLI, status, export; ledger and MCP only when enabled | Scoped, traceable results and reliable catch-up |
+| M7: release | Gate B + core M6 | Soak, capacity, clean install, restore drill, runbook | First deployment qualified or documented no-go |
+| M8: optional intelligence | M4 and M6 contracts; independent release | OCR/ASR versions, semantic evaluation, native polish | Measured improvement without weakening M0–M7 |
+
+## 2. Build from the archive outward
+
+Start with a Rust library and a thin binary. These are logical modules, not a required crate count. Introduce separate crates only for demonstrated dependency, platform or build boundaries. The kernel must be testable without a live source, HTTP, search engine, UI or model dependency.
+
+| Boundary | First needed | Responsibility and dependency rule |
+|---|---|---|
+| Domain | M0–M1 | Typed identities, observations, time and deterministic rules; no I/O, clocks or random ID allocation inside reducers |
+| Archive | M1 | Own the canonical SQLite schema, append transactions, immutable facts, decisions and read-by-cut contract; depend only on domain contracts and storage libraries |
+| Projection | M1–M2 | Read facts, resolve typed relationships and publish replaceable views; never write back to the authoritative archive |
+| Lexical retrieval | M0–M1 | Tantivy is the only full-text engine. Consume the Catalog change feed; keep the archive kernel independent of index availability. |
+| Capture and delivery | M3 | One source pipeline and receipt contract. Local append is transactional; remote capture needs a durable producer journal and staging |
+| Object vault and recovery | M4 | Immutable bytes, manifest closure, replica checks and empty-target restoration; never require existing projections |
+| Ledger | M5 | Typed money, settlement, matching and postings using observation and decision contracts |
+| Client integration | M6 | Extend the M1 query contract and generation handling to all clients and enabled content kinds; no independent business rules per client |
+| Composition root | M1 onward | Wire only implemented modules, manage service ownership and provide diagnostics, offline rebuild and restore |
+
+Do not scaffold unused service layers. The first executable includes fresh initialization, synthetic input, append, replay, inspection and Tantivy text search. Do not prototype a second production full-text backend.
+
+### First implementation batch
+
+| Work item | Deliverable | Ready when |
+|---|---|---|
+| 0A · Scaffold | Minimal compilable workspace, library, thin binary, locked dependencies and offline synthetic test entry point | Clean checkout builds with no archive or source present. |
+| 0B · Fact contract | Typed record and observation examples, null/absent distinction, stable anchor encoding, retry and conflict outcomes, semantic comparison format | Fixture oracle describes R01–R07 and distinguishes state recurrence from a retry. |
+| 0C · Retrieval contract | Check the four linked fixture sets with independent oracles; implement the mixed analyzer and Tantivy scale harness | Expected matches, spans, facets and failures are machine-checkable; reports identify configuration and limits. |
+| 0D · Failure harness | Deterministic seeds and fault boundaries for journal, Archive, Catalog, object and index publication | Each interruption has a specified restart outcome. Exercise each boundary when the owning store lands, not as a mock release pass. |
+
+Start 0B–0D in parallel after 0A. In M1, implement the append/retry transaction first, then the Catalog text builder and Tantivy consumer; the text backup and offline reader can proceed in parallel once the fact format is pinned. Finish with a single automated fresh-root → append → search → context → backup → empty restore → search comparison. No external server, model or personal account is required.
+
+## 3. Milestones and gates
+
+### M0 — Define contracts and fixtures
+
+- Define glossary, ownership and namespace rules, stable serialization, declared source coverage, independent storage policy and supported failure model. Choose conservative defaults: local-only, no automatic ambiguous merges, optional models disabled, no source deletion.
+- Commit synthetic fixture builders and a semantic comparison tool. Compare stable handles, facts, relationships, intervals, supported decisions, problems and amounts, not binary database bytes, internal integers or rebuild-local timestamps.
+- Turn historical counterexamples into independent acceptance fixtures with explicit expected outcomes. No test requires building the prototype or matching its outputs.
+- Create a minimal buildable workspace and publish the fixture format, benchmark environment and workload generator. Label measured, designed and unverified capabilities separately.
+- Freeze the [cross-component search fixtures](search-contract-fixtures.json). Apply [S01–S06](search-architecture.md) alongside T/P/F: publication consistency in M1, handle binding in M2, incomplete coverage in M3–M4, passage correlation in M4–M6, client parity in M6–M7 and optional discussion ranking in M8.
+- Freeze the [contact search cases](contact-search-fixtures.json) and [P01–P05 gates](contact-search-design.md). P01 defines the matching oracle in M0; implement scoped name search and reading generation in M2 (P02–P03), then qualify picker behavior and realistic latency in M6–M7 (P04–P05).
+- Freeze [typo recovery fixtures](fuzzy-search-fixtures.json) in F01. Follow the [separate suggestion gates](fuzzy-search-design.md) for F02 contact matching in M2 and F03–F04 scoped phrase suggestions and qualification in M6–M7. Automatic suggestions stay off until qualified.
+- For T01, run the [mixed-clause fixtures](tantivy-mixed-fixtures.json) through the production analyzer, query compiler and highlighter. Check all expected and excluded passage IDs, rejected single clauses and original UTF-8 spans. Extend coverage to quoted phrases, Boolean clauses, grapheme boundaries, overlong inputs and independent source values.
+- In parallel with archive fixtures, implement [Tantivy design gates T01–T02](tantivy-index-design.md) in a reproducible benchmark. Generate shuffled business timestamps, timestamp ties, mixed scripts, 1,000 conversations and rare and broad queries (1,000 and 100,000 known matches at 1M messages). Compare ordered chronological IDs and exact message facets with an independent matcher. The exploratory timings are not a substitute for this harness.
+
+**Gate:** Record the first release-build Tantivy results at 100k and 1M before freezing the schema. A clean checkout can reproduce the named cases with no personal data. Preserve a test report with fixture versions and exact commands. No production writes.
+
+### M1 — Deliver the first searchable text archive
+
+- Introduce typed IDs, immutable input envelope and raw payload preservation. Initialize the current schema transactionally in an empty root. Check scope, uniqueness and format; test that an occupied or unrecognized destination remains untouched. Persist archive identity, generations, observations, source heads, stable allocations, versions and decisions.
+- Implement append semantics for new, duplicate and conflicting IDs. Include a scoped source sequence and predecessor. Separate content deduplication from transition identity. Never silently accept a changed payload under an existing ID.
+- Implement the first coordinated Catalog builder with text messages, a versioned checkpoint, issue recording and an offline rebuild to a **new** target. Pin the cut and interpretation version. Make a failed run restartable without touching the active generation.
+- Commit a minimal change feed with each text projection update. Implement incremental Tantivy replacement and removal, crash-safe checkpoints, startup catch-up and an offline full rebuild. Expose CLI text search with hard filters, both event-time and relevance order, exact conversation facets, batched snippets and context landing.
+- Exercise R21–R22 and T03–T04 for plain text now. Add shuffled late arrivals, same-time ties, edited text, interrupted index commits and reader restart. Check chronological pages and counts against the reference matcher and compare incremental vs. fresh indexes at the same cut. Extend T04 through M3, run T05 as rich content arrives in M2–M6, and qualify T06 under concurrent load in M6–M7.
+- Produce a minimal text-only backup with its cut, source descriptors, stable allocations, decisions, retained inputs and version metadata. Restore offline into a fresh root without copying Catalog or indexes. Include a portable text export and sample reader. M4 expands the recovery contract to objects and independent copies.
+
+**Gate:** R01–R03, T03, S01 and the text scope of R20–R22 pass. Record 1M end-to-end latency against the budget below, identify any slow stage and address or explicitly disposition misses before expanding the schema. Removing the index and rebuilding it recovers the same hits; a stopped indexer never blocks archive receipts. Duplicate delivery and restart preserve the business state. A fresh interpreter can read the documented fixture format; unknown payloads remain inspectable without being treated as ordinary empty messages.
+
+### M2 — Make relationships and decisions converge
+
+- Materialize scoped alias claims, positive and negative identity decisions, durable handles, redirects, revision/state selection and conflicts. Preserve source-specific uncertainty rather than guessing a global latest value.
+- Implement reverse-indexed typed claims and resolution for quotes and recalls. Add names and membership intervals, revision-scoped content nodes, nested forwards and links. Recompute derived children, sessions and downstream invalidations on changes.
+- Extend the coordinated Catalog transaction with durable unresolved actions and dependency-triggered re-evaluation. Track consumption, resolution and coverage independently. Add an audit that rebuilds one partition and compares it to the incremental view.
+- Build the separate Tantivy name index and room-aware picker using pinned offline pronunciations. Exercise R02 with real name intervals, P02–P03 and S02. Evaluate F02 behind a disabled-by-default option. Re-run the text restore drill with late targets, scoped names and owner decisions.
+
+**Gate:** R04–R07 pass, including all six permutations, earlier incomplete prefixes, second-candidate invalidation and a full rebuild. Replaying an explicit split never remerges the same evidence silently. Tests must exercise Rust production paths, not only the exploratory SQL prototype.
+
+### M3 — Unify capture and acknowledgments
+
+- Implement a single supported input pipeline. Persist accepted observations, extraction cursor, last observed state, obligations and coverage in one transaction: directly in Archive for standalone, in the producer journal for remote delivery. Retain source heads after queue compaction. Detect continuity changes and reconcile old ranges even when counts match.
+- Add bounded batch leases, destination-bound durable receipts, idempotent retry, capacity reserves, stalled-delivery diagnostics and explicit coverage gaps. Release database ownership before I/O. Separate metadata and object acknowledgments and give independent records fair progress.
+- Resume the Catalog builder and independent indexes on startup, periodically, and on notification. Inject failure at journal commit, archive commit, lost response, consumer commit, worker restart and destination replacement. Exercise an offline collector against the identical synthetic source used in local mode.
+
+**Gate:** R08–R11 and R19 pass. A long network stall does not prevent a capture transaction. No additional source change is needed to repair lag. Compare local and two-stage business results, not their archive ingestion sequences.
+
+### M4 — Close the object and recovery loop
+
+- Add versioned attachment slots, object declarations, binding observations, representation history, replica inventory and retained derivatives. Handle delayed and missing objects independently of messages. Implement bounded upload/download and seek operations, staged publication, orphan checks and quota handling.
+- Implement owner-coordinated snapshot, manifest, encrypted independent backup and empty-directory restore. Pin a consistent evidence cut and object closure. A partial manifest must never be promoted as complete. Distinguish verified originals from previews.
+- Provide proposed maintenance operations `audit`, `rebuild`, `backup`, `restore --into <empty-root>`, `verify-restore` and `export-archive`. These names describe the target interface, not commands available on the baseline. Define versioned machine-readable results and actionable nonzero exits.
+
+**Gate:** R12–R14 and the base archive scope of R20 pass. Use a supplied transcript fixture here; invoking a live model is not a prerequisite. With no source, cached projections, indexes or network, restore the fixture and verify object reads, message placement, selected transcript, decisions and documented gaps. A missing required object or incompatible format yields a precise non-success result.
+
+### M5 — Qualify the ledger independently
+
+- Preserve original statements, raw identifiers, source locators and typed status history. Keep unparseable rows and file control totals visible. Distinguish hard identity, candidate evidence and negative matches; make explicit decisions durable.
+- Add settlement and allocation rules for partial/multiple refunds, unsupported currency precision, discounts, fees, internal transfers, reversals and manual adjustments. Use checked integer arithmetic. Separate confirmed, pending and disputed amounts and group by currency.
+- Project balanced journal entries and export with stable provenance. Verify confirmed totals against the accepted statement set for each defined period and currency. Expose unresolved differences; do not hide them with auto-balancing edits.
+
+**Gate:** R15–R18 pass. R20 and R21–R24 apply to every enabled financial surface. A second restore drill includes all ledger facts, manual edits and finalized journal references. Do not label a ledger suitable for formal use until the agreed reconciliation corpus passes.
+
+### M6 — Ship the shared query service, Web and CLI
+
+- Extend the M1 typed query plan and evidence links to richer content. Add online generation publication, safe reader handoff, child-document invalidation and cut-aware backfill. Preserve batch hydration and keyset timeline reads.
+- Support typed range, scope, visibility and date filters across every enabled client. Handle multi-source snippets, time alignment, forwarded nodes, exact totals and stable context landing. Do not claim full semantic coverage when disabled.
+- Deliver timeline, exact context, contact selection, media availability, coverage, repair status, owner decisions, portable export, resumable change reads and explicit snapshot reset. Add ledger review and read-only MCP only behind their own gates. Complete policy handling from capture through derived caches and restored data. Add versioned offline format documentation and a sample reader.
+
+**Gate:** R21–R24 pass for enabled paths. Require the exact, name and cross-component tests in the acceptance map. Treat pending OCR and missing objects as coverage states, not zero matches. Policy changes take effect consistently during rebuilds. Index publication failure leaves the prior compatible generation readable. A disconnected client catches up without another new event.
+
+### M7 — First-install and recovery qualification
+
+- Run full and incremental workloads, mixed read/write tests, a minimum 72-hour synthetic soak and repeated restore drills on supported systems. Record exact versions, environment, latency distribution, memory, disk usage, backlog recovery and outliers. Qualify actual source formats separately with owner-approved data; record unsupported scopes.
+- Rehearse first installation in an empty root. Compare the resulting archive with an independent restore of the same cut, including unresolved items, named identities, attachment roles, object availability, currency totals and manual actions. Require a disposition for every discrepancy.
+- Refresh the operational runbook, deploy templates, backup schedule, stale-coverage alerts, restore report and release capability matrix. A release must not depend on experimental semantic features.
+
+**Gate:** R01–R14 and R19–R24 pass for the base scope. Require R15–R18 when ledger is enabled. All applicable specialist gates must pass; exact recovery, policy and financial invariants cannot be traded for speed. A named owner accepts any known coverage exceptions before activation. No automatic data cleanup.
+
+### M8 — Improve relevance only after correctness
+
+- Version OCR and timed transcription outputs, make processing resumable and preserve manual edits. Separate chunk membership, chunk content version and embedding configuration. Rebuild only affected conversations and preserve exact search throughout.
+- Establish a consented or synthetic labeled query set covering exact identifiers, colloquial Chinese, context, time filters, OCR and voice. Show related discussions separately. Compare lexical-only, character similarity, trained local embeddings with exact scan and optional ANN. Evaluate rank fusion only on a shared unit after eligibility checks; never merge raw message and chunk ranks. Record Recall@K, nDCG@10, latency, memory, build time and hard-filter violations.
+- Ship a provider only if it adds measured relevance on a held-out set with zero hard-filter violations and acceptable operating costs. Keep a visible offline fallback. Native menu-bar polish comes after health and recovery controls work.
+
+**Gate:** R21–R24 rerun with each optional mode enabled. Model removal, replacement and partial rebuild must not corrupt authoritative data or suppress exact search.
+
+### Acceptance map
+
+Each gate belongs to one specification. These ranges assign work, not completed checks. A multi-stage gate begins on the first supported slice and is repeated at final qualification. CLI/Web parity is mandatory; include MCP only when enabled. Test retained OCR/voice fixtures without requiring model execution.
+
+| Register | Fixture / specification | First required | Completion |
+|---|---|---|---|
+| R01–R24 | [System regressions](#4-regression-register) | M0 oracle; M1 executable checks | Gate C for the base subset, M5 for finance, repeat for enabled extensions |
+| T01–T06 | [Tantivy](tantivy-index-design.md) · [mixed clauses](tantivy-mixed-fixtures.json) | T01–T02 M0, T03 M1 | T04 by M3, T05 by M6, T06 by M7 |
+| P01–P05 | [Contact search](contact-search-design.md) · [names](contact-search-fixtures.json) | P01 M0, P02–P03 M2 | P04 M6, P05 M7 |
+| F01–F04 | [Typo recovery](fuzzy-search-design.md) · [suggestions](fuzzy-search-fixtures.json) | F01 M0, F02 M2 | F03 M6; F04 before automatic enablement, not a base requirement |
+| S01–S06 | [Search composition](search-architecture.md) · [combined plans](search-contract-fixtures.json) | S01 M1, S02 M2 | S03 by M4, S04 by M6, S05 by M7; S06 only for M8 |
+
+Record a report per milestone: commit, host and build, enabled surfaces, inputs and seeds, exact commands, pass/fail/blocked/not-applicable per gate, timings, gaps and the next action. An unexecuted test is not a pass. During outages preserve the last valid publication and all accepted facts; do not clear a populated root or advance a failed cursor.
+
+## 4. Regression register
+
+The earlier experiments were disposable, not committed tests. “Observed” means a synthetic baseline counterexample was previously reproduced, not that a V2 implementation exists. Additional scenarios are required acceptance tests.
+
+| ID | Fixture | Required result |
+|---|---|---|
+| R01 | Same UID retry; same UID with changed bytes; identical text sent three times | One delivery effect, explicit conflict, three distinct sends |
+| R02 | Name `A → B → A`; unchanged scans (observed) | Three transitions, two reusable values, current A, unchanged scans produce no new transition |
+| R03 | Same body, corrected sender/status/order (observed); unsupported raw field | Preserve changed observation and raw types, correct supported projection, report unknowns |
+| R04 | Two pending messages at identical order, second gains server ID (observed) | No overwrite; both original texts and stable handles retained |
+| R05 | Original, quote, recall in all six orders (observed: only 2/6 correct) | 6/6 converge; 18 prefixes replay and retry; scope isolation; conflict on incompatible second target |
+| R06 | Late older version (observed); unresolved concurrent versions; changed forward tree | No arrival-based regression; report ambiguity; replace stale derived children |
+| R07 | Owner command before target (observed); merge, split, replay, explicit clear | Pending until applicable; no partial merge, lost correction or silent remerge |
+| R08 | Same-name 500-row replacement (observed: 700 total) | 1,000 observations of distinct messages, generation transition, no silent missing range |
+| R09 | Drain then scan unchanged source twice (observed: 200 rows requeued per scan) | No repeated uploads or false mutation counts |
+| R10 | Stop after evidence commit, before projection (observed); restart with duplicate retry | Catch up without new input; no double application |
+| R11 | Lost ACK, disk full, invalid batch item, long disconnect, slow media | Exact accepted IDs only; pending facts retained; bounded work, surfaced gaps, independent progress |
+| R12 | Same-type originals in two slots (observed); same file in 100 messages | Independent placements; one physical object per byte identity per vault |
+| R13 | Message, binding, object and transcript in varied order; fresh rebuild (observed lost link) | Same placement, version, timed text and original object availability |
+| R14 | Interrupted object publish, backup during ingest, missing replica, corrupt required object | No false verified status; prior backup remains valid; explicit recovery failure where applicable |
+| R15 | Different merchants and payment IDs, same merchant order, CNY 33 and 67 (observed) | Two settlements, CNY 100; no fuzzy merge |
+| R16 | Purchase/refund in either order (observed), split refunds, excess allocations | Same confirmed result and links or same explicit ambiguity; enforce cumulative limits |
+| R17 | CNY 120, USD 10, JPY 1,000 (observed) | Three separate totals; no dimensionless sum; balanced postings per currency |
+| R18 | Repeated and overlapping statements, failed payments, anonymous candidates, manual revisions | No duplicate confirmed settlement; unknowns visible; decisions survive parser upgrades |
+| R19 | Restore destination to an older cut and reconnect producer | Detect incarnation change, reconcile available copies, report unrecoverable gap |
+| R20 | Empty restore without source or prior projections | Equivalent archive semantics including actions, relationships, media and ledger; verify portable reader |
+| R21 | Message before date lower bound (observed); scope and sender filters | No forbidden hits, snippets or counts in any enabled retrieval mode or client |
+| R22 | 200,001 messages, unique tail conversation (observed); interrupted lexical rebuild | Every eligible page covered; rebuilding one index never destroys the other |
+| R23 | Short and long client disconnect, epoch reset, filtered change pages | Applied cursor never advances past unapplied work; refresh does not require a future write |
+| R24 | Owner retention changes, hidden scope, shared objects and backups | Consistent policy application, no unintended deletion of shared allowed content, documented expiry |
+
+## 5. Verification and performance budget
+
+Proposed checks from the new workspace root: `RUSTFLAGS="-D warnings" cargo test --workspace --locked` and `cargo build --locked --bin wx-db`. Add `cargo fmt --all -- --check` and an agreed lint gate. Run Linux qualification on `test-env` under the project's SSH workflow; local macOS checks do not substitute for that run. No machine connection or rollout is part of this proposal.
+
+Run quick fixtures on each change, randomized event schedules and interrupted replays in CI, scale tests in release builds, and restore/soak qualification before release. Start index-only measurements in M0 and end-to-end measurements in M1. Repeat the 100k workload on retrieval changes and the 1M workload on schema, tokenizer and ranking changes. Separate top-K collection, exact facets, hydration and highlighting from total latency. Track index size, peak memory, build rate, commit-to-visible lag and query latency during merges. For randomized tests retain seeds and minimized counterexamples. Compare business keys, membership sets and amounts at the same input cut. Record the selected interpretation versions and distinguish actual protocol ordering from arbitrary reordering of independent observations.
+
+| Workload | Proposed acceptance measurement, not a benchmark result |
+|---|---|
+| 10k / 100k / 1M / 10M messages | 10k smoke, 100k regression, 1M release target, 10M exploratory capacity curve. Include large groups, short texts, long forwards, repeated media and historical corrections. |
+| Warm local exact query and context | At 1M, proposed P95 under 30 ms for top 30 including facets and hydration; under 20 ms for ±25 context. Separate cold-start and broad single-character queries. |
+| Optional related discussions | Proposed P95 under 200 ms on the named reference hardware, including filter enforcement, embedding and ranking; record cold model load separately. |
+| Live capture | Under healthy online conditions, proposed P95 under 3 s to visible and 5 s to searchable from a controlled source change, **including** debounce. Break out capture, queue, receipt, projection, indexing and refresh. |
+| Large objects and idle sources | Memory scales with configured buffers and concurrency, not total object size. Zero payload re-enqueue for unchanged records. Record idle CPU, writes, backlog age and remaining disk. |
+| Recovery | Record latest independently verified cut and elapsed time to usable exact reads. Agree on RPO/RTO after the first measured restore; zero loss within a declared complete cut, no silent gaps outside it. |
+
+Publish hardware, storage, OS, build, dataset mix, warm-up, concurrency, sample count and P50/P95/P99. Do not conflate a target or a component timing with end-to-end results. A release may revise advisory latency targets based on evidence, never silently relax correctness requirements.
+
+## 6. First deployment from an empty root
+
+1. **Initialize.** Verify the destination is empty and acquire exclusive ownership. Create an archive identity, bind one account and record capture, retention and independent-copy policies. Refuse an occupied or unknown root without writing to it.
+2. **Populate.** Start with an approved source inventory. Establish coverage from the source itself. Record unsupported content and missing objects; do not infer success from message counts alone.
+3. **Prove recovery.** Take a complete backup at a declared cut. Restore offline into another empty directory, rebuild the views and compare identities, relationships, actions, object reads and currency totals with the original at that cut.
+4. **Enable unattended operation.** Verify restart, catch-up, backup scheduling and alerts before relying on the service. If qualification fails, stop the affected work, preserve accepted facts and diagnose the failure. Do not reinitialize a populated archive.
+
+**Next action:** execute [0A–0D](#first-implementation-batch), then the M1 text archive drill. No deployed prototype, previous database or live source application is a prerequisite.
