@@ -14,6 +14,7 @@ use wx_db::{
     Archive, Catalog, Fact,
 };
 mod media_http;
+mod owner;
 mod protected;
 mod received;
 mod relay;
@@ -115,7 +116,7 @@ enum Cmd {
     Receive,
     /// Handle a pinned duplex delivery session over stdin/stdout.
     ReceiveStream {
-        /// Relay to the current owner started with serve --delivery.
+        /// Relay to the running owner or serve --delivery.
         #[arg(long)]
         live: bool,
     },
@@ -313,26 +314,25 @@ enum Cmd {
         #[arg(value_enum)]
         format: LedgerFormat,
     },
+    /// Run the private archive writer. No HTTP or projections unless --web-port is supplied.
+    Owner {
+        #[arg(long)]
+        web_port: Option<u16>,
+        #[command(flatten)]
+        options: owner::Options,
+    },
+    /// Read local owner progress and physical admission state without opening Catalog.
+    OwnerStatus,
     /// Loopback UI, optionally following an owner-controlled drop directory.
     Serve {
         #[arg(long, default_value_t = 8787)]
         port: u16,
-        /// Process immutable JSONL files only; publish each by atomic rename.
-        #[arg(long)]
-        inbox: Option<PathBuf>,
-        /// Allow owner-local producer delivery through a private Unix socket.
         #[arg(long, conflicts_with = "room")]
         delivery: bool,
-        /// Opt in to the private owner-only backup trigger (never HTTP).
-        #[arg(long, requires = "protection_identity", conflicts_with = "room")]
-        protection_repo: Option<PathBuf>,
-        #[arg(long, requires = "protection_repo", conflicts_with = "room")]
-        protection_identity: Option<PathBuf>,
-        /// Seconds between background verification batches (disabled by default).
-        #[arg(long, conflicts_with = "room", value_parser = clap::value_parser!(u32).range(1..))]
-        scrub_interval: Option<u32>,
+        #[command(flatten)]
+        options: owner::Options,
         /// Restrict all browser reads to one room. Not authentication.
-        #[arg(long)]
+        #[arg(long,conflicts_with_all=["protection_repo","protection_identity","scrub_interval","inbox"])]
         room: Option<String>,
     },
 }
@@ -591,6 +591,7 @@ fn profile(salvage: bool) -> Profile {
 fn main() -> Result<()> {
     let Cli { root, cmd } = Cli::parse();
     match cmd {
+        Cmd::OwnerStatus => return output(owner::status(&root)?),
         Cmd::Producer {
             account,
             producer,
@@ -732,7 +733,12 @@ fn main() -> Result<()> {
         }
         _ => {}
     }
-    let mut a = Archive::open(&root)?;
+    let mut a = match &cmd {
+        Cmd::Owner { options, .. } | Cmd::Serve { options, .. } => {
+            Archive::open_owner(&root, options.reserve_bytes)?
+        }
+        _ => Archive::open(&root)?,
+    };
     match cmd {
         Cmd::Import { input } => {
             let n = if input == Path::new("-") {
@@ -942,26 +948,17 @@ fn main() -> Result<()> {
                 &s, &c, &filter, &reviewed,
             )?)
         }
+        Cmd::Owner { web_port, options } => {
+            owner::run(a, root, options, web_port, None, true, true)
+        }
         Cmd::Serve {
             port,
-            inbox,
+            options,
             room,
             delivery,
-            protection_repo,
-            protection_identity,
-            scrub_interval,
-        } => web::serve(
-            a,
-            port,
-            inbox,
-            room,
-            delivery.then(|| wx_db::transfer::socket(&root)),
-            protection_repo
-                .zip(protection_identity)
-                .map(|paths| (root.clone(), paths)),
-            scrub_interval,
-        ),
-        Cmd::Protect { .. }
+        } => owner::run(a, root, options, Some(port), room, delivery, false),
+        Cmd::OwnerStatus
+        | Cmd::Protect { .. }
         | Cmd::DrillPoint { .. }
         | Cmd::DiffPoints { .. }
         | Cmd::VerifyPoint { .. }

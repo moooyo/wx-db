@@ -3452,6 +3452,7 @@ dependencies = [
  "base64",
  "clap",
  "ego-tree",
+ "fs4",
  "futures-util",
  "hex",
  "hmac",

@@ -43,7 +43,10 @@ async fn search(State(state): State<Shared>, Query(q): Query<ArticleQuery>) -> R
     respond(state, StatusCode::BAD_REQUEST, move |lib| {
         let index = match &lib.index {
             Some(index) if index.is_current_reader(&lib.reader)? => index,
-            _ => lib.index.insert(lib.reader.article_index()?),
+            _ => {
+                let _lease = lib.reader.archive().maintenance(16 * 1024 * 1024)?;
+                lib.index.insert(lib.reader.article_index()?)
+            }
         };
         Ok(Json(index.run(&lib.reader, &q)?).into_response())
     })

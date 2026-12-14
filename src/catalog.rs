@@ -92,9 +92,12 @@ impl Catalog {
     }
     pub(crate) fn activate(&self, archive: &Archive) -> Result<()> {
         self.check(archive)?;
+        // The independent projector publishes its own internally consistent
+        // prefix. New commits are coalesced by the owner and caught up next.
+        // Offline activation still requires equality under the exclusive writer.
         let ready: bool = self.db.query_row(
-            "SELECT consumed=? AND NOT EXISTS(SELECT 1 FROM dirty) FROM state",
-            [archive.head()?],
+            "SELECT consumed<=?1 AND (consumed=?1 OR ?2) AND NOT EXISTS(SELECT 1 FROM dirty) FROM state",
+            params![archive.head()?,archive.db.is_readonly(rusqlite::DatabaseName::Main)?],
             |r| r.get(0),
         )?;
         ensure!(ready, "catalog behind the archive");
@@ -148,6 +151,12 @@ impl Catalog {
     }
     pub(crate) fn cut(&self) -> Result<(i64, u64, bool)> {
         Ok(self.db.query_row("SELECT consumed, (SELECT coalesce(max(seq),0) FROM changes), EXISTS(SELECT 1 FROM issues) OR EXISTS(SELECT 1 FROM dirty) OR EXISTS(SELECT 1 FROM skipped) FROM state WHERE singleton=1", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?)
+    }
+    /// This cut belongs to the projection, not a concurrently advancing owner.
+    pub fn consumed(&self) -> Result<i64> {
+        Ok(self
+            .db
+            .query_row("SELECT consumed FROM state", [], |r| r.get(0))?)
     }
     /// Append-only name revisions. The browser can detect new aliases without
     /// scanning all messages or historical names on every inbox notification.

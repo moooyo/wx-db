@@ -313,6 +313,7 @@ impl Archive {
     /// Reject obsolete evidence as a whole; do not advance past the raced item.
     /// A background pass may withhold bytes but cannot silently clear quarantine.
     pub fn apply_scrub(&mut self, batch: Batch) -> Result<Report> {
+        let _space = self.reserve(crate::capacity::Work::Facts, 1024 * 1024)?;
         let Batch { plan, observations } = batch;
         self.require_store()?;
         ensure!(

@@ -10,7 +10,6 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Value};
-use std::sync::mpsc;
 use std::{
     net::Ipv4Addr,
     sync::{Arc, Mutex},
@@ -27,9 +26,7 @@ use wx_db::{
 
 const INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
-const IDLE_WAIT: Duration = Duration::from_secs(1);
 const REBUILD_POLL_WAIT: Duration = Duration::from_millis(250);
-const MAX_COMMAND_BURST: usize = 16;
 
 fn classify_io(err: &std::io::Error) -> (bool, &'static str) {
     use std::io::ErrorKind;
@@ -42,6 +39,7 @@ fn classify_io(err: &std::io::Error) -> (bool, &'static str) {
         | ErrorKind::ReadOnlyFilesystem => (false, "path_unavailable"),
         ErrorKind::WouldBlock | ErrorKind::ResourceBusy => (false, "locked"),
         ErrorKind::InvalidData => (true, "corrupt_index"),
+        ErrorKind::StorageFull => (false, "capacity"),
         _ => (false, "io_error"),
     }
 }
@@ -231,6 +229,7 @@ struct View {
     room: Option<String>,
     reader: ArchiveReader,
     events: watch::Sender<Option<String>>,
+    catalog_ready: bool,
     rebuilding: bool,
     rebuild_failed: bool,
     head: i64,
@@ -256,11 +255,19 @@ type Shared = Arc<Mutex<View>>;
 async fn read(state: Shared, op: impl FnOnce(&View) -> Result<Value> + Send + 'static) -> Response {
     match tokio::task::spawn_blocking(move || {
         let view = state.lock().map_err(|_| anyhow::anyhow!("offline"))?;
-        op(&view)
+        if !view.catalog_ready {
+            return Ok(None);
+        }
+        op(&view).map(Some)
     })
     .await
     {
-        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Ok(Some(v))) => Json(v).into_response(),
+        Ok(Ok(None)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":"Catalog temporarily unavailable"})),
+        )
+            .into_response(),
         Ok(Err(e)) if e.is::<wx_db::search::ImageQueryTooBroad>() => (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(json!({"error":wx_db::search::ImageQueryTooBroad.to_string()})),
@@ -281,8 +288,9 @@ fn status_payload(v: &View, now: Instant) -> Result<Value> {
     if let Some(room) = &v.room {
         return Ok(json!({
             "room": room,
-            "search_available": v.index.is_some(),
-            "names_available": v.names.is_some(),
+            "catalog_ready": v.catalog_ready,
+            "search_available": v.catalog_ready && v.index.is_some(),
+            "names_available": v.catalog_ready && v.names.is_some(),
             "indexes": indexes,
             "coverage": {"source_coverage": "unknown"},
         }));
@@ -294,8 +302,9 @@ fn status_payload(v: &View, now: Instant) -> Result<Value> {
         "rejected_inputs": v.rejected,
         "catalog": v.catalog.health()?,
         "indexed": v.index.as_ref().map(Search::seq),
-        "search_available": v.index.is_some(),
-        "names_available": v.names.is_some(),
+        "catalog_ready": v.catalog_ready,
+        "search_available": v.catalog_ready && v.index.is_some(),
+        "names_available": v.catalog_ready && v.names.is_some(),
         "indexes": indexes,
         "epoch": v.catalog.epoch,
         "rebuilding": v.rebuilding,
@@ -304,7 +313,15 @@ fn status_payload(v: &View, now: Instant) -> Result<Value> {
 }
 
 async fn status(State(s): State<Shared>) -> Response {
-    read(s, |v| status_payload(v, Instant::now())).await
+    match tokio::task::spawn_blocking(move || {
+        let v = s.lock().map_err(|_| anyhow::anyhow!("offline"))?;
+        status_payload(&v, Instant::now())
+    })
+    .await
+    {
+        Ok(Ok(value)) => Json(value).into_response(),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 async fn coverage(State(s): State<Shared>) -> Response {
     read(s, |v| {
@@ -394,6 +411,9 @@ async fn object(
 ) -> Response {
     let opened = tokio::task::spawn_blocking(move || {
         let v = s.lock().ok()?;
+        if !v.catalog_ready {
+            return None;
+        }
         let root = v.catalog.get(&handle).ok()?;
         if !v.allows(&root.message.room) || !root.attachments.iter().any(|a| a.hash == hash) {
             return None;
@@ -437,8 +457,9 @@ fn notify_payload(v: &View) -> String {
         // Keep room-scoped notifications free of global archive cuts or cross-room metadata.
         return json!({
             "room": room,
-            "search_available": v.index.is_some(),
-            "names_available": v.names.is_some(),
+            "catalog_ready": v.catalog_ready,
+            "search_available": v.catalog_ready && v.index.is_some(),
+            "names_available": v.catalog_ready && v.names.is_some(),
             "search_state": search_state,
             "names_state": names_state,
             "search_alert": v.search_retry.alert,
@@ -453,8 +474,9 @@ fn notify_payload(v: &View) -> String {
         "archive_head": v.head,
         "media_revision": v.media_revision,
         "indexed": v.index.as_ref().map(Search::seq),
-        "search_available": v.index.is_some(),
-        "names_available": v.names.is_some(),
+        "catalog_ready": v.catalog_ready,
+        "search_available": v.catalog_ready && v.index.is_some(),
+        "names_available": v.catalog_ready && v.names.is_some(),
         "search_state": search_state,
         "names_state": names_state,
         "search_alert": v.search_retry.alert,
@@ -515,144 +537,88 @@ async fn local_response(req: Request, next: Next, host: &str) -> Response {
     r.headers_mut().insert(header::CONTENT_SECURITY_POLICY,"default-src 'none'; media-src 'self'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'".parse().unwrap());
     r
 }
-enum Command {
-    Scrub(
-        Box<wx_db::scrub::Batch>,
-        tokio::sync::oneshot::Sender<Result<()>>,
-    ),
-    Deliver(
-        Box<wx_db::transfer::Request>,
-        tokio::sync::oneshot::Sender<Result<wx_db::transfer::Reply>>,
-    ),
-    Rebuild,
-    Stop,
+/// One coalesced invalidation, never an unbounded queue of archive payloads.
+#[derive(Default, Clone, Copy)]
+pub struct Notice {
+    pub stop: bool,
+    pub media: u64,
+    pub rebuild: u64,
+    pub rejected: Option<usize>,
 }
 
-fn handle_command(
-    cmd: Command,
-    archive: &mut Archive,
-    state: &Shared,
-    build: &mut Option<std::thread::JoinHandle<Result<Candidate>>>,
-    delivered: &mut bool,
-    media_changed: &mut bool,
-) -> bool {
-    match cmd {
-        Command::Stop => true,
-        Command::Scrub(batch, reply) => {
-            let result = archive.health_revision().and_then(|before| {
-                let report = archive.apply_scrub(*batch)?;
-                *media_changed |= report.status.health_revision != before;
-                if !report.inconclusive.is_empty() {
-                    eprintln!("Scrub: {} inconclusive checks", report.inconclusive.len());
-                }
-                Ok(())
-            });
-            let _ = reply.send(result);
-            false
-        }
-        Command::Deliver(request, reply) => {
-            let result = wx_db::transfer::apply(archive, *request);
-            let published = result.as_ref().is_ok_and(|r| r.published_object());
-            *media_changed |= published;
-            *delivered |= published || matches!(result, Ok(wx_db::transfer::Reply::Facts { .. }));
-            // A durable receipt does not wait for a projection or reader reload.
-            let _ = reply.send(result);
-            false
-        }
-        Command::Rebuild => {
-            if build.is_none() {
-                let reader = archive.reader();
-                if let Ok(mut v) = state.lock() {
-                    v.rebuilding = true;
-                    v.rebuild_failed = false;
-                    notify(&v);
-                }
-                *build = Some(std::thread::spawn(move || Candidate::build(reader?)));
-            }
-            false
-        }
-    }
+#[derive(Clone, Copy, serde::Serialize)]
+pub struct Status {
+    state: &'static str,
+    port: Option<u16>,
+    consumed: Option<i64>,
+    search_ready: bool,
+    names_ready: bool,
+    failures: u64,
 }
-
-fn drain_commands(
-    rx: &mpsc::Receiver<Command>,
-    archive: &mut Archive,
-    state: &Shared,
-    build: &mut Option<std::thread::JoinHandle<Result<Candidate>>>,
-    delivered: &mut bool,
-    media_changed: &mut bool,
-) -> bool {
-    for _ in 0..MAX_COMMAND_BURST {
-        match rx.try_recv() {
-            Ok(cmd) => {
-                if handle_command(cmd, archive, state, build, delivered, media_changed) {
-                    return true;
-                }
-            }
-            Err(mpsc::TryRecvError::Empty) => return false,
-            Err(mpsc::TryRecvError::Disconnected) => return true,
+impl Status {
+    pub fn unavailable(&mut self) {
+        self.state = "unavailable";
+        self.port = None;
+        self.search_ready = false;
+        self.names_ready = false;
+    }
+    pub fn new(port: Option<u16>) -> Self {
+        Self {
+            state: if port.is_some() {
+                "starting"
+            } else {
+                "disabled"
+            },
+            port: None,
+            consumed: None,
+            search_ready: false,
+            names_ready: false,
+            failures: 0,
         }
     }
-    false
 }
 
 fn follow(
-    mut archive: Archive,
-    mut inbox: Option<wx_db::inbox::Inbox>,
+    reader: ArchiveReader,
     state: Shared,
-    rx: mpsc::Receiver<Command>,
+    mut rx: watch::Receiver<Notice>,
+    status: watch::Sender<Status>,
 ) {
-    use std::thread::JoinHandle;
-    let mut build: Option<JoinHandle<Result<Candidate>>> = None;
+    let archive = reader.archive();
+    let mut build: Option<std::thread::JoinHandle<Result<Candidate>>> = None;
     let mut catalog_retry = Retry::default();
-    let mut delivered = false;
-    let mut media_changed = false;
-    let mut next_inbox = Instant::now();
+    let mut rebuild = 0;
     loop {
-        if drain_commands(
-            &rx,
-            &mut archive,
-            &state,
-            &mut build,
-            &mut delivered,
-            &mut media_changed,
-        ) {
+        let notice = *rx.borrow_and_update();
+        if notice.stop {
             break;
         }
-        let mut scanned_rejected = None;
-        if inbox.is_some() && Instant::now() >= next_inbox {
-            scanned_rejected = Some(
-                inbox
-                    .as_mut()
-                    .and_then(|i| i.scan(&mut archive).ok())
-                    .map(|s| s.rejected),
-            );
-            next_inbox = Instant::now() + IDLE_WAIT;
+        if rebuild != notice.rebuild {
+            rebuild = notice.rebuild;
+            if build.is_none() {
+                let Ok(mut v) = state.lock() else { break };
+                if let Ok(lease) = archive.maintenance(64 * 1024 * 1024) {
+                    let r = archive.reader();
+                    v.rebuilding = true;
+                    v.rebuild_failed = false;
+                    build = Some(std::thread::spawn(move || {
+                        let _lease = lease;
+                        Candidate::build(r?)
+                    }));
+                } else {
+                    v.rebuild_failed = true;
+                }
+                notify(&v);
+            }
         }
-
         let mut refresh_names = false;
-        if scanned_rejected.is_some()
-            || delivered
-            || media_changed
-            || catalog_retry.due(Instant::now())
         {
-            delivered = false;
-            let Ok(head) = archive.head() else {
-                eprintln!("Archive progress unavailable");
-                break;
-            };
+            let Ok(head) = archive.head() else { break };
             let Ok(mut guard) = state.lock() else { break };
             let v = &mut *guard;
-            let mut changed = false;
-            if let Some(rejected) = scanned_rejected {
-                changed |= v.rejected != rejected;
-                v.rejected = rejected;
-            }
-            if media_changed {
-                v.media_revision += 1;
-                media_changed = false;
-                changed = true;
-            }
+            let mut changed = v.rejected != notice.rejected || v.media_revision != notice.media;
+            v.rejected = notice.rejected;
+            v.media_revision = notice.media;
             let now = Instant::now();
             let need_catalog = !catalog_retry.alert
                 && if catalog_retry.retrying() {
@@ -663,16 +629,28 @@ fn follow(
             if need_catalog {
                 let before_names = v.catalog.name_seq().ok();
                 // Retrying an interrupted replay must also finish durable dirty rooms.
-                match v.catalog.advance(&archive) {
+                match archive
+                    .maintenance(8 * 1024 * 1024)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|_lease| v.catalog.advance(archive))
+                {
                     Ok(()) => {
+                        if !v.catalog_ready {
+                            refresh_names = true;
+                        }
+                        v.catalog_ready = true;
                         catalog_retry.clear();
-                        v.head = head;
+                        v.head = v.catalog.consumed().unwrap_or(head);
                         changed = true;
                         if before_names != v.catalog.name_seq().ok() && v.names.is_some() {
                             refresh_names = true;
                         }
                         if let Some(index) = v.index.as_mut() {
-                            if let Err(e) = index.sync(&v.catalog) {
+                            if let Err(e) = archive
+                                .maintenance(16 * 1024 * 1024)
+                                .map_err(anyhow::Error::from)
+                                .and_then(|_lease| index.sync(&v.catalog))
+                            {
                                 v.index = None;
                                 v.search_retry.record_failure(&e, Instant::now());
                                 v.search_retry.log("Search");
@@ -680,6 +658,8 @@ fn follow(
                         }
                     }
                     Err(e) => {
+                        changed |= v.catalog_ready;
+                        v.catalog_ready = false;
                         catalog_retry.record_failure(&e, now);
                         catalog_retry.log("Catalog");
                     }
@@ -690,24 +670,17 @@ fn follow(
             }
         }
 
-        if drain_commands(
-            &rx,
-            &mut archive,
-            &state,
-            &mut build,
-            &mut delivered,
-            &mut media_changed,
-        ) {
-            break;
-        }
-
         // Independent search recovery once catalog is clean; never wipes names, deletes files, or auto-rebuilds.
         if !catalog_retry.retrying() && !catalog_retry.alert {
             let Ok(mut guard) = state.lock() else { break };
             let v = &mut *guard;
             let now = Instant::now();
             if v.index.is_none() && v.search_retry.due(now) {
-                match Search::open(&archive, &v.catalog) {
+                match archive
+                    .maintenance(16 * 1024 * 1024)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|_lease| Search::open(archive, &v.catalog))
+                {
                     Ok(index) => {
                         v.index = Some(index);
                         v.search_retry.clear();
@@ -723,17 +696,6 @@ fn follow(
                     }
                 }
             }
-        }
-
-        if drain_commands(
-            &rx,
-            &mut archive,
-            &state,
-            &mut build,
-            &mut delivered,
-            &mut media_changed,
-        ) {
-            break;
         }
 
         // Independent name index refresh or recovery.
@@ -769,7 +731,10 @@ fn follow(
                 .unwrap()
                 .join()
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("rebuild worker failed")))
-                .and_then(|candidate| candidate.publish(&archive));
+                .and_then(|candidate| {
+                    let _lease = archive.maintenance(16 * 1024 * 1024)?;
+                    candidate.publish(archive)
+                });
             let Ok(mut v) = state.lock() else { break };
             v.rebuilding = false;
             v.rebuild_failed = result.is_err();
@@ -780,7 +745,8 @@ fn follow(
                         v.index.replace(index),
                         v.names.replace(names),
                     );
-                    v.head = archive.head().unwrap_or(v.head);
+                    v.catalog_ready = true;
+                    v.head = v.catalog.consumed().unwrap_or(v.head);
                     v.search_retry.clear();
                     v.names_retry.clear();
                     catalog_retry.clear();
@@ -795,198 +761,60 @@ fn follow(
             }
         }
 
-        // A delivery handled between refresh stages needs another projection
-        // pass before waiting, even with no inbox or scheduled retries.
-        if delivered || media_changed {
-            continue;
-        }
-        let next_retry = {
+        let deadline = {
             let Ok(v) = state.lock() else { break };
+            status.send_modify(|s| {
+                s.consumed = Some(v.head);
+                s.search_ready =
+                    v.index.is_some() && !catalog_retry.alert && !catalog_retry.retrying();
+                s.names_ready =
+                    v.names.is_some() && !catalog_retry.alert && !catalog_retry.retrying();
+                s.state = if catalog_retry.alert || catalog_retry.retrying() {
+                    "degraded"
+                } else {
+                    "ready"
+                };
+            });
             let search_next = (!catalog_retry.retrying() && !catalog_retry.alert)
                 .then_some(v.search_retry.next)
                 .flatten();
-            [catalog_retry.next, search_next, v.names_retry.next]
-                .into_iter()
-                .flatten()
-                .min()
+            [
+                catalog_retry.next,
+                search_next,
+                v.names_retry.next,
+                build.is_some().then(|| Instant::now() + REBUILD_POLL_WAIT),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
         };
-        let deadline = [
-            next_retry,
-            inbox.is_some().then_some(next_inbox),
-            build.is_some().then(|| Instant::now() + REBUILD_POLL_WAIT),
-        ]
-        .into_iter()
-        .flatten()
-        .min();
-
-        let cmd = match deadline {
-            Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
-                Ok(cmd) => Some(cmd),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            },
-            None => match rx.recv() {
-                Ok(cmd) => Some(cmd),
-                Err(_) => break,
-            },
-        };
-        if let Some(cmd) = cmd {
-            if handle_command(
-                cmd,
-                &mut archive,
-                &state,
-                &mut build,
-                &mut delivered,
-                &mut media_changed,
-            ) {
-                break;
+        let closed = tokio::runtime::Handle::current().block_on(async {
+            if let Some(at) = deadline {
+                matches!(
+                    tokio::time::timeout_at(at.into(), rx.changed()).await,
+                    Ok(Err(_))
+                )
+            } else {
+                rx.changed().await.is_err()
             }
+        });
+        if closed {
+            break;
         }
     }
     if let Some(job) = build {
         let _ = job.join();
     }
 }
-// The archive owner exclusively holds the directory lock. At most one request
-// is outstanding, and the local browser never exposes a write route.
-fn delivery_listener(
-    path: std::path::PathBuf,
-    identity: wx_db::archive::Identity,
-    tx: mpsc::Sender<Command>,
-) -> Result<tokio::task::JoinHandle<()>> {
-    use std::{
-        fs,
-        os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
-    };
-    use tokio::{io::BufReader, net::UnixListener, sync::oneshot};
-    if let Ok(meta) = fs::symlink_metadata(&path) {
-        ensure!(
-            meta.file_type().is_socket(),
-            "delivery socket path occupied"
-        );
-        fs::remove_file(&path)?;
-    }
-    let listener = UnixListener::bind(&path)?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-    let inode = fs::symlink_metadata(&path)?.ino();
-    struct Cleanup(std::path::PathBuf, u64);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            if fs::symlink_metadata(&self.0)
-                .is_ok_and(|m| m.file_type().is_socket() && m.ino() == self.1)
-            {
-                let _ = fs::remove_file(&self.0);
-            }
-        }
-    }
-    let cleanup = Cleanup(path, inode);
-    Ok(tokio::spawn(async move {
-        let _cleanup = cleanup;
-        loop {
-            let Ok((socket, _)) = listener.accept().await else {
-                eprintln!("Delivery listener unavailable");
-                return;
-            };
-            let (input, output) = socket.into_split();
-            let session =
-                wx_db::transfer::receive(identity.clone(), BufReader::new(input), output, |req| {
-                    let (reply, rx) = oneshot::channel();
-                    let _ = tx.send(Command::Deliver(Box::new(req), reply));
-                    async move { rx.await? }
-                });
-            match tokio::time::timeout(std::time::Duration::from_secs(300), session).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => eprintln!("Delivery interrupted: {e}"),
-                Err(_) => eprintln!("Delivery session timed out"),
-            }
-        }
-    }))
-}
-
-async fn control(tx: mpsc::Sender<Command>, events: watch::Sender<Option<String>>) {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        if let (Ok(mut hup), Ok(mut term)) = (
-            signal(SignalKind::hangup()),
-            signal(SignalKind::terminate()),
-        ) {
-            loop {
-                tokio::select! {
-                    _=tokio::signal::ctrl_c()=>break,
-                    _=term.recv()=>break,
-                    _=hup.recv()=>{let _=tx.send(Command::Rebuild);}
-                }
-            }
-        } else {
-            let _ = tokio::signal::ctrl_c().await;
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
-    events.send_replace(None);
-    let _ = tx.send(Command::Stop);
-}
-// Exactly one batch in flight; neither hashing nor waiting occupies the owner.
-async fn scrub_loop(reader: ArchiveReader, tx: mpsc::Sender<Command>, seconds: u32) {
-    let mut reader = reader;
-    loop {
-        tokio::time::sleep(Duration::from_secs(seconds.into())).await;
-        let job = tokio::task::spawn_blocking(move || {
-            let result = reader
-                .plan_scrub(32, 64 * 1024 * 1024)
-                .and_then(|p| p.check());
-            (reader, result)
-        })
-        .await;
-        let Ok((next, result)) = job else {
-            eprintln!("Scrub worker stopped");
-            return;
-        };
-        reader = next;
-        let batch = match result {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("Scrub paused: {e}");
-                continue;
-            }
-        };
-        let (reply, rx) = tokio::sync::oneshot::channel();
-        if tx.send(Command::Scrub(Box::new(batch), reply)).is_err() {
-            return;
-        }
-        match rx.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => eprintln!("Scrub deferred: {e}"),
-            Err(_) => return,
-        }
-    }
-}
-
-pub fn serve(
-    a: Archive,
-    port: u16,
-    path: Option<std::path::PathBuf>,
+fn open(
+    a: &Archive,
     room: Option<String>,
-    delivery: Option<std::path::PathBuf>,
-    protection: Option<super::protected::Settings>,
-    scrub_interval: Option<u32>,
-) -> Result<()> {
-    if let Some(r) = &room {
-        ensure!(
-            !r.trim().is_empty() && r != "global" && path.is_none(),
-            "restricted views require a specific room and no inbox"
-        );
-    }
-    let inbox = path
-        .map(|p| wx_db::inbox::Inbox::open(&p, &a))
-        .transpose()?;
-    let catalog = Catalog::open(&a)?;
+) -> Result<(Shared, Router, watch::Sender<Option<String>>)> {
+    let _lease = a.maintenance(32 * 1024 * 1024)?;
+    let catalog = Catalog::open(a)?;
     let now = Instant::now();
     let mut search_retry = Retry::default();
-    let index = Search::open(&a, &catalog)
+    let index = Search::open(a, &catalog)
         .map_err(|e| search_retry.record_failure(&e, now))
         .ok();
     let mut names_retry = Retry::default();
@@ -994,7 +822,6 @@ pub fn serve(
         .name_index()
         .map_err(|e| names_retry.record_failure(&e, now))
         .ok();
-    let startup_logs = (search_retry.clone(), names_retry.clone());
     let (events, _) = watch::channel(Some("{}".to_string()));
     let article_routes = if room.is_none() {
         articles::routes(a.reader()?)
@@ -1003,10 +830,11 @@ pub fn serve(
     };
     let view = View {
         room,
-        head: a.head()?,
+        head: catalog.consumed()?,
         media_revision: 0,
         reader: a.reader()?,
         events: events.clone(),
+        catalog_ready: true,
         rebuilding: false,
         rebuild_failed: false,
         rejected: None,
@@ -1018,48 +846,86 @@ pub fn serve(
     };
     notify(&view);
     let state = Arc::new(Mutex::new(view));
-    tokio::runtime::Runtime::new()?.block_on(async move {
-        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
-        let port = listener.local_addr()?.port();
-        let app = serve_router(state.clone(), port, article_routes);
-        let (tx, rx) = mpsc::channel();
-        let relay = delivery
-            .map(|path| delivery_listener(path, a.identity().clone(), tx.clone()))
-            .transpose()?;
-        let protection = protection
-            .map(|config| super::protected::listen(&a, config))
-            .transpose()?;
-        let scrub = if let Some(seconds) = scrub_interval {
-            Some(tokio::spawn(scrub_loop(a.reader()?, tx.clone(), seconds)))
-        } else {
-            None
+    Ok((state, article_routes, events))
+}
+
+async fn stopped(mut rx: watch::Receiver<Notice>) {
+    while !rx.borrow_and_update().stop {
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// The writer is already running. In owner mode neither port contention nor
+/// a broken disposable projection is allowed to take reception down.
+pub async fn run(
+    mut reader: ArchiveReader,
+    port: u16,
+    room: Option<String>,
+    retry: bool,
+    rx: watch::Receiver<Notice>,
+    status: watch::Sender<Status>,
+) -> Result<()> {
+    let mut backoff = INITIAL_BACKOFF;
+    let (listener, (state, articles, events)) = loop {
+        if rx.borrow().stop {
+            return Ok(());
+        }
+        let result = match tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
+            Ok(listener) => {
+                let room = room.clone();
+                let (returned, result) = tokio::task::spawn_blocking(move || {
+                    let result = open(reader.archive(), room);
+                    (reader, result)
+                })
+                .await?;
+                reader = returned;
+                result.map(|v| (listener, v))
+            }
+            Err(e) => Err(e.into()),
         };
-        let worker = std::thread::spawn(move || follow(a, inbox, state, rx));
-        eprintln!("Read-only local view: http://127.0.0.1:{port}/");
-        startup_logs.0.log("Search");
-        startup_logs.1.log("Names");
-        let result = axum::serve(listener, app)
-            .with_graceful_shutdown(control(tx.clone(), events))
-            .await;
-        if let Some(job) = relay {
-            job.abort();
-            let _ = job.await;
+        match result {
+            Ok(ready) => break ready,
+            Err(e) if !retry => return Err(e),
+            Err(_) => {
+                status.send_modify(|s| {
+                    s.state = "retrying";
+                    s.failures += 1;
+                });
+                if status.borrow().failures == 1 {
+                    eprintln!("Browser unavailable, retrying independently");
+                }
+                tokio::select! {_=stopped(rx.clone())=>return Ok(()),_=tokio::time::sleep(backoff)=>{}}
+                backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
+            }
         }
-        if let Some(job) = scrub {
-            job.abort();
-            let _ = job.await;
-        }
-        if let Some(job) = protection {
-            job.abort();
-            let _ = job.await;
-        }
-        let _ = tx.send(Command::Stop);
-        worker
-            .join()
-            .map_err(|_| anyhow::anyhow!("archive worker stopped unexpectedly"))?;
-        result?;
-        Ok(())
-    })
+    };
+    let port = listener.local_addr()?.port();
+    let app = serve_router(state.clone(), port, articles);
+    eprintln!("Read-only local view: http://127.0.0.1:{port}/");
+    if let Ok(v) = state.lock() {
+        v.search_retry.log("Search");
+        v.names_retry.log("Names");
+    }
+    let changes = rx.clone();
+    status.send_modify(|s| {
+        s.port = Some(port);
+        s.state = "ready";
+    });
+    let worker_status = status.clone();
+    let mut worker =
+        tokio::task::spawn_blocking(move || follow(reader, state, changes, worker_status));
+    let shutdown = rx.clone();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        stopped(shutdown).await;
+        events.send_replace(None);
+    });
+    tokio::select! {
+        result=server=>{result?;worker.await?;}
+        result=&mut worker=>{result?;ensure!(rx.borrow().stop,"projection worker stopped");}
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1130,6 +996,7 @@ mod tests {
             media_revision: 0,
             reader: archive.reader()?,
             events,
+            catalog_ready: true,
             rebuilding: false,
             rebuild_failed: false,
             rejected: None,
@@ -1142,10 +1009,19 @@ mod tests {
         notify(&view);
         let _ = sub.borrow_and_update();
         let state = Arc::new(Mutex::new(view));
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = watch::channel(Notice::default());
+        let (status, _) = watch::channel(Status::new(Some(0)));
         let worker = {
             let s = state.clone();
-            std::thread::spawn(move || follow(archive, None, s, rx))
+            let r = archive.reader()?;
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                rt.block_on(async {
+                    tokio::task::spawn_blocking(move || follow(r, s, rx, status))
+                        .await
+                        .unwrap()
+                });
+            })
         };
         let until = Instant::now() + Duration::from_secs(5);
         while Instant::now() < until && state.lock().unwrap().names.is_none() {
@@ -1170,7 +1046,7 @@ mod tests {
         let notice: Value = serde_json::from_str(sub.borrow_and_update().as_deref().unwrap())?;
         assert_eq!(notice["names_available"], true);
         assert_eq!(notice["names_state"], "ready");
-        let _ = tx.send(Command::Stop);
+        tx.send_modify(|n| n.stop = true);
         worker.join().unwrap();
         Ok(())
     }

@@ -2,18 +2,13 @@
 //! chosen by the owner at startup, not by a browser, inbox or client request.
 use anyhow::{ensure, Context, Result};
 use std::{
-    fs,
     io::{Read, Write},
-    os::unix::{
-        fs::{FileTypeExt, MetadataExt, PermissionsExt},
-        net::UnixStream,
-    },
+    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::UnixListener,
     task::JoinHandle,
     time::timeout,
 };
@@ -22,6 +17,17 @@ use wx_db::{
     Archive,
 };
 
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Disabled,
+    Ready,
+    Running,
+    Succeeded,
+    Failed,
+    Unavailable,
+}
+
 pub type Settings = (PathBuf, (PathBuf, PathBuf));
 const START: &[u8; 10] = b"protect-1\n";
 
@@ -29,7 +35,7 @@ const SALVAGE: &[u8; 10] = b"salvage-1\n";
 
 pub fn trigger(root: &Path, profile: Profile) -> Result<Report> {
     let mut client = UnixStream::connect(root.join("protect.sock"))
-        .context("start serve with protection configured")?;
+        .context("start owner or serve with protection configured")?;
     client.write_all(match profile {
         Profile::Strict => START,
         Profile::Salvage => SALVAGE,
@@ -46,33 +52,19 @@ pub fn trigger(root: &Path, profile: Profile) -> Result<Report> {
     Ok(report)
 }
 
-struct Cleanup(PathBuf, u64);
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        if fs::symlink_metadata(&self.0)
-            .is_ok_and(|m| m.file_type().is_socket() && m.ino() == self.1)
-        {
-            let _ = fs::remove_file(&self.0);
-        }
-    }
-}
-
-pub fn listen(a: &Archive, (root, (repo, identity)): Settings) -> Result<JoinHandle<()>> {
+pub fn listen(
+    a: &Archive,
+    (root, (repo, identity)): Settings,
+    status: tokio::sync::watch::Sender<State>,
+) -> Result<JoinHandle<()>> {
     let reader = a.reader()?;
-    let path = root.join("protect.sock");
-    if let Ok(m) = fs::symlink_metadata(&path) {
-        ensure!(m.file_type().is_socket(), "protection socket path occupied");
-        fs::remove_file(&path)?;
-    }
-    let listener = UnixListener::bind(&path)?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-    let cleanup = Cleanup(path.clone(), fs::symlink_metadata(path)?.ino());
+    let socket = crate::owner::Socket::bind(root.join("protect.sock"))?;
     // Exactly one job at a time. The reader owns a clone of the owner lock;
     // shutdown waits for any already-started blocking job before releasing it.
+    status.send_replace(State::Ready);
     Ok(tokio::spawn(async move {
-        let _cleanup = cleanup;
         let mut owner = reader;
-        while let Ok((mut stream, _)) = listener.accept().await {
+        while let Ok((mut stream, _)) = socket.listener.accept().await {
             let mut request = [0u8; START.len()];
             if !matches!(
                 timeout(Duration::from_secs(5), stream.read_exact(&mut request)).await,
@@ -88,6 +80,7 @@ pub fn listen(a: &Archive, (root, (repo, identity)): Settings) -> Result<JoinHan
                 continue;
             };
             let (r, i) = (repo.clone(), identity.clone());
+            status.send_replace(State::Running);
             let job = tokio::task::spawn_blocking(move || {
                 let result = owner
                     .protect_as(&r, &i, profile)
@@ -95,12 +88,18 @@ pub fn listen(a: &Archive, (root, (repo, identity)): Settings) -> Result<JoinHan
                 (owner, result)
             });
             let Ok((reader, reply)) = job.await else {
-                return;
+                break;
             };
+            status.send_replace(if reply.is_ok() {
+                State::Succeeded
+            } else {
+                State::Failed
+            });
             owner = reader;
             if let Ok(raw) = serde_json::to_vec(&reply) {
                 let _ = timeout(Duration::from_secs(5), stream.write_all(&raw)).await;
             }
         }
+        status.send_replace(State::Unavailable);
     }))
 }

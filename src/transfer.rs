@@ -327,6 +327,13 @@ fn upload(a: &mut Archive, offer: Offer, chunk: Option<(u64, &[u8])>) -> Result<
     if let Err(e) = a.require_store() {
         return Ok(transient_reply(e));
     }
+    // Only one block is admitted at a time. A durable prefix is already
+    // charged to physical free space. Refusal never changes the claim or file.
+    let block = chunk.map_or_else(|| offer.bytes.min(CHUNK), |(_, bytes)| bytes.len() as u64);
+    let _space = match a.reserve(crate::capacity::Work::Media, block + 1024 * 1024) {
+        Ok(lease) => lease,
+        Err(err) => return Ok(transient_reply(err)),
+    };
     let objects_dir = a.root.join("objects");
     ensure!(
         !objects_dir.is_symlink(),

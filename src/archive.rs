@@ -112,6 +112,7 @@ pub struct Archive {
     _owner: File,
     // The owner never reclaims an original automatically. A protection pass
     // pins this single store against the only operation replacing live bytes.
+    pub(crate) budget: Option<crate::capacity::Budget>,
     pub(crate) copy_fence: std::sync::Arc<std::sync::RwLock<()>>,
 }
 
@@ -119,6 +120,11 @@ pub struct Archive {
 /// the owning process. The cloned descriptor keeps the owner lock alive.
 pub struct ArchiveReader(pub(crate) Archive);
 impl ArchiveReader {
+    /// Shared access to the query-only archive for independent projection workers.
+    pub fn archive(&self) -> &Archive {
+        &self.0
+    }
+
     pub fn head(&self) -> Result<i64> {
         self.0.head()
     }
@@ -145,6 +151,7 @@ impl Archive {
             identity: self.identity.clone(),
             db,
             _owner: self._owner.try_clone()?,
+            budget: self.budget.clone(),
             copy_fence: self.copy_fence.clone(),
         }))
     }
@@ -260,10 +267,20 @@ impl Archive {
             db,
             identity,
             _owner: owner,
+            budget: None,
             copy_fence: Default::default(),
         })
     }
     pub fn open(root: &Path) -> Result<Self> {
+        Self::open_with_budget(root, None)
+    }
+
+    /// Activate the service admission policy before replaying any sealed installs.
+    pub fn open_owner(root: &Path, reserve: u64) -> Result<Self> {
+        Self::open_with_budget(root, Some(reserve))
+    }
+
+    fn open_with_budget(root: &Path, reserve: Option<u64>) -> Result<Self> {
         ensure!(
             root.is_dir() && !root.is_symlink(),
             "expected an archive directory"
@@ -288,9 +305,14 @@ impl Archive {
             db,
             identity,
             _owner: owner,
+            budget: None,
             copy_fence: Default::default(),
         };
-        if archive.store_available() {
+        if let Some(bytes) = reserve {
+            archive.enable_admission(bytes)?;
+        }
+        if archive.store_available() && archive.pending_installs()? > 0 {
+            let _recovery = archive.reserve(crate::capacity::Work::Facts, 1024 * 1024)?;
             archive.resume_installs()?;
         }
         Ok(archive)
@@ -332,6 +354,8 @@ impl Archive {
             lines.len() <= 1024 && lines.iter().map(Vec::len).sum::<usize>() <= 32 * 1024 * 1024,
             "batch exceeds budget"
         );
+        let bytes = lines.iter().map(|line| line.len() as u64).sum::<u64>();
+        let _space = self.reserve(crate::capacity::Work::Facts, bytes * 4 + 1024 * 1024)?;
         let mut accepted = Vec::with_capacity(lines.len());
         let mut inserted = 0;
         let tx = self.db.transaction()?;
@@ -401,49 +425,8 @@ impl Archive {
         })
     }
     /// Each bounded batch is atomic; retrying an interrupted file is safe.
-    pub fn import(&mut self, mut input: impl BufRead) -> Result<usize> {
-        use std::io::Read;
-        let mut batch = vec![];
-        let mut len = 0;
-        let mut total = 0;
-        let mut line = 0;
-        loop {
-            let mut raw = vec![];
-            let read = (&mut input)
-                .take((MAX_FACT + 2) as u64)
-                .read_until(b'\n', &mut raw)?;
-            if read == 0 {
-                break;
-            }
-            line += 1;
-            if raw.last() == Some(&b'\n') {
-                raw.pop();
-                if raw.last() == Some(&b'\r') {
-                    raw.pop();
-                }
-            }
-            if raw.is_empty() {
-                continue;
-            }
-            ensure!(raw.len() <= MAX_FACT, "oversized line {line}");
-            if batch.len() >= 512 || len + raw.len() > 32 * 1024 * 1024 {
-                total += self
-                    .append(&batch)
-                    .with_context(|| format!("batch before line {line}"))?
-                    .inserted;
-                batch.clear();
-                len = 0;
-            }
-            len += raw.len();
-            batch.push(raw);
-        }
-        if !batch.is_empty() {
-            total += self
-                .append(&batch)
-                .with_context(|| format!("batch ending on line {line}"))?
-                .inserted;
-        }
-        Ok(total)
+    pub fn import(&mut self, input: impl BufRead) -> Result<usize> {
+        import_batches(input, |batch| Ok(self.append(&batch)?.inserted))
     }
     pub fn export(&self, mut output: impl Write) -> Result<()> {
         let mut stmt = self.db.prepare("SELECT raw FROM facts ORDER BY seq")?;
@@ -489,4 +472,48 @@ pub(crate) fn coverage_revision(c: &Connection) -> Result<i64> {
         [],
         |r| r.get(0),
     )?)
+}
+
+// Both the CLI and the asynchronous drop reader use the same framing and
+// transaction boundaries. A large file never has to occupy the owner thread.
+pub(crate) fn import_batches(
+    mut input: impl BufRead,
+    mut apply: impl FnMut(Vec<Vec<u8>>) -> Result<usize>,
+) -> Result<usize> {
+    use std::io::Read;
+    let mut batch = vec![];
+    let mut len = 0;
+    let mut total = 0;
+    let mut line = 0;
+    loop {
+        let mut raw = vec![];
+        let read = (&mut input)
+            .take((MAX_FACT + 2) as u64)
+            .read_until(b'\n', &mut raw)?;
+        if read == 0 {
+            break;
+        }
+        line += 1;
+        if raw.last() == Some(&b'\n') {
+            raw.pop();
+            if raw.last() == Some(&b'\r') {
+                raw.pop();
+            }
+        }
+        if raw.is_empty() {
+            continue;
+        }
+        ensure!(raw.len() <= MAX_FACT, "oversized line {line}");
+        if batch.len() >= 512 || len + raw.len() > 32 * 1024 * 1024 {
+            total += apply(std::mem::take(&mut batch))
+                .with_context(|| format!("batch before line {line}"))?;
+            len = 0;
+        }
+        len += raw.len();
+        batch.push(raw);
+    }
+    if !batch.is_empty() {
+        total += apply(batch).with_context(|| format!("batch ending on line {line}"))?;
+    }
+    Ok(total)
 }

@@ -22,6 +22,7 @@ use std::{
 use tempfile::NamedTempFile;
 
 pub(super) struct Store {
+    pub(super) budget: Option<crate::capacity::Budget>,
     base: PathBuf,
     key: x25519::Identity,
     locator: Hmac<Sha256>,
@@ -123,6 +124,7 @@ impl Store {
         let locator = Hmac::<Sha256>::new_from_slice(key.to_string().expose_secret().as_bytes())
             .expect("HMAC accepts any key size");
         let store = Self {
+            budget: None,
             locator,
             base: base.to_path_buf(),
             key,
@@ -243,6 +245,20 @@ impl Store {
             ensure!(stored == *expected, "existing repository member mismatch");
             cipher
         } else {
+            let _space = self
+                .budget
+                .as_ref()
+                .map(|b| {
+                    b.acquire(
+                        &self.base,
+                        crate::capacity::Work::Maintenance,
+                        expected
+                            .bytes
+                            .saturating_add(expected.bytes / 32)
+                            .saturating_add(16384),
+                    )
+                })
+                .transpose()?;
             let (tmp, plain, cipher) = self.encrypt(path.parent().unwrap(), input)?;
             ensure!(plain == *expected, "source member digest or size mismatch");
             self.persist(&path, tmp)?;

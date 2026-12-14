@@ -313,6 +313,7 @@ impl ArchiveReader {
         profile: Profile,
         after_cut: impl FnOnce() -> Result<()>,
     ) -> Result<Report> {
+        let _owner_space = self.0.maintenance(1024 * 1024)?;
         independent(&self.0.root, repo)?;
         independent(&self.0.root, identity)?;
         // The frozen database, not this preflight sweep, selects members. A
@@ -321,7 +322,16 @@ impl ArchiveReader {
             self.0.reverse_scan()?.clean(),
             "unresolved custody; inspect custody before protection"
         );
-        let store = Store::open(repo, identity, true)?;
+        let repo_volume = if repo.try_exists()? {
+            repo
+        } else {
+            repo.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."))
+        };
+        let _metadata_space = self.0.reserve_at(repo_volume, 16 * 1024 * 1024)?;
+        let mut store = Store::open(repo, identity, true)?;
+        store.budget = self.0.budget.clone();
         let _pin = self
             .0
             .copy_fence
@@ -331,6 +341,14 @@ impl ArchiveReader {
         independent(repo, work.path())?;
         independent(&self.0.root, work.path())?;
         let path = work.path().join("facts.sqlite");
+        let database_bytes: u64 = self.0.db.query_row(
+            "SELECT page_count * page_size FROM pragma_page_count,pragma_page_size",
+            [],
+            |r| r.get(0),
+        )?;
+        let _scratch_space = self
+            .0
+            .reserve_at(work.path(), database_bytes.saturating_mul(2))?;
         let snap = snapshot(self, &path, profile)?;
         let id = read_identity(&snap)?;
         let created_at_ms = now_unix_ms()?;
@@ -346,6 +364,12 @@ impl ArchiveReader {
             if let Some(reason) = omitted {
                 return segments.omit(&salvage::Omission::expected(revision, &obj, reason));
             }
+            let _encoding_space = if document {
+                self.0
+                    .reserve_at(work.path(), obj.bytes.saturating_add(1024 * 1024))?
+            } else {
+                None
+            };
             let file = self.object(&obj.hash)?;
             let (m, new) = store.original(&id.uid, revision, obj, file, document)?;
             stats.add(&m, new)?;

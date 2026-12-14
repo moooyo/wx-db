@@ -182,7 +182,7 @@ pub fn receive(root: &Path, live: bool) -> Result<()> {
             // On a receiver error the sender is waiting for a reply, not closing
             // stdin. Do not let a blocking stdin read keep this relay alive.
             let mut socket = std::os::unix::net::UnixStream::connect(transfer::socket(root))
-                .context("start serve --delivery first")?;
+                .context("start owner or serve --delivery first")?;
             let mut writer = socket.try_clone()?;
             std::thread::spawn(move || {
                 let _ = relay_bytes(std::io::stdin().lock(), &mut writer);

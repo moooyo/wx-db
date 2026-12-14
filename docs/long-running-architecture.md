@@ -8,7 +8,7 @@ The [vault contract](object-vault-architecture.md) defines exact subjects, publi
 
 Keep the single Rust binary, one local SQLite writer per store, separate Archive and replaceable Catalog, immutable vault and Tantivy. The producer journal is durable until a retention decision is proven safe. No shared network WAL, distributed commit, broker or mandatory model. Standalone and two-host operation use the same identity, receipt and recovery contracts.
 
-The **archive owner**, not the browser, is the root of the runtime. Acquire the account lock, confirm the format and storage settings, reconcile interrupted publications, then admit durable input. Start projection, search, name lookup, maintenance and optional browser independently. This is a target architecture; the current local service is not yet a standalone daemon.
+The **archive owner**, not the browser, is the root of the runtime. Acquire the account lock, confirm the format and storage settings, reconcile interrupted publications, then admit durable input. Start projection, search, name lookup, maintenance and optional browser independently. The [foreground owner](current-format.md#independent-archive-owner) implements the independent intake path. Full lifecycle supervision, admission forecasting and release qualification remain targets.
 
 | Failure | Required behavior |
 |---|---|

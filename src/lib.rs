@@ -3,6 +3,7 @@
 pub mod archive;
 pub mod article;
 pub mod article_search;
+pub mod capacity;
 pub mod catalog;
 pub mod contacts;
 pub mod custody;
