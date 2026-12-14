@@ -1,13 +1,22 @@
+use std::collections::HashSet;
+use std::fs;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use wx_collector::{
-    clone_and_decrypt_db, discover_wechat_accounts, sync_account_to_evidence, CryptoParams,
-    KeyStore, SaltKeyCache, SyncOptions,
+    clone_and_decrypt_db, discover_wechat_accounts, sync_account_to_evidence, CollectorSpool,
+    CryptoParams, HttpPusher, KeyStore, PusherConfig, SaltKeyCache, SyncOptions,
+    DEFAULT_SPOOL_MAX_BYTES,
 };
+use wx_core::{export_beancount, export_normalized_csv};
 use wx_search::{SearchEngine, SearchRequest};
-use wx_store::{AccountLayout, CoreStore, EvidenceStore};
+use wx_server::{
+    build_router, create_online_backup, run_mcp_stdio, serve_tcp, AppState, McpScopeConfig,
+    SecurityPolicy,
+};
+use wx_store::{AccountLayout, CoreStore, EvidenceStore, LedgerFilter};
 
 #[derive(Parser)]
 #[command(
@@ -38,7 +47,6 @@ enum Commands {
     },
     /// Discover local macOS WeChat 4.x accounts and classify db_storage shards (read-only).
     InspectWechat {
-        /// Optional path to xwechat_files root.
         #[arg(long)]
         wechat_root: Option<PathBuf>,
     },
@@ -49,7 +57,7 @@ enum Commands {
         #[arg(long)]
         db: PathBuf,
     },
-    /// Run three-phase lock-free sync (WeChat -> evidence.db -> core.db -> Tantivy search/).
+    /// Run standalone three-phase lock-free sync (WeChat -> evidence.db -> core.db -> search/).
     Sync {
         #[arg(long)]
         account: String,
@@ -62,7 +70,6 @@ enum Commands {
     Search {
         #[arg(long)]
         account: String,
-        /// Query string (supports `in:<talker>`, `from:<sender>`, `type:<pay|text|...>`, `has:forwarded`).
         query: String,
         #[arg(long)]
         talker: Option<String>,
@@ -81,6 +88,64 @@ enum Commands {
         before: usize,
         #[arg(long, default_value_t = 15)]
         after: usize,
+    },
+    /// Import and reconcile a mobile-exported official WeChat billing CSV.
+    ImportCsv {
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Export the reconciled financial ledger as `beancount` or `csv`.
+    Export {
+        #[arg(long)]
+        account: String,
+        #[arg(long, default_value = "beancount")]
+        format: String,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Start the hardened local/Linux HTTP + SSE + embedded Web UI + Two-Stage Ingest server.
+    Serve {
+        #[arg(long)]
+        account: String,
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        bind: SocketAddr,
+        /// Optional Bearer token required for remote/two-stage collector pushes.
+        #[arg(long, env = "WX_DB_BEARER_TOKEN")]
+        bearer_token: Option<String>,
+        /// Enforce cookie/bearer auth even on 127.0.0.1 (prints a one-time bootstrap URL).
+        #[arg(long)]
+        require_auth: bool,
+    },
+    /// Drain a local persistent collector spool to a remote Linux `wx-db serve` instance.
+    CollectorPush {
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        target_url: String,
+        #[arg(long, env = "WX_DB_BEARER_TOKEN")]
+        bearer_token: Option<String>,
+        #[arg(long)]
+        spool_dir: Option<PathBuf>,
+    },
+    /// Run the native read-only Model Context Protocol (MCP) server over stdio.
+    Mcp {
+        #[arg(long)]
+        account: String,
+        /// Restrict MCP access to specific talker IDs (repeatable).
+        #[arg(long = "allow-talker")]
+        allowed_talkers: Vec<String>,
+        /// Disable sensitive pattern redaction (enabled by default).
+        #[arg(long)]
+        no_redact: bool,
+    },
+    /// Create a consistent online SQLite backup (`evidence.db` + `core.db` + SHA-256 manifest, skipping `search/`).
+    Backup {
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        out_dir: PathBuf,
     },
     /// Out-of-band atomic rebuild of `search/` from `core.db`.
     RebuildSearch {
@@ -116,7 +181,8 @@ fn default_data_dir() -> PathBuf {
         .join("wx-db")
 }
 
-fn main() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
     let cli = Cli::parse();
     let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
 
@@ -233,8 +299,7 @@ fn main() -> Result<()> {
                 ..Default::default()
             };
 
-            let sync_rep =
-                sync_account_to_evidence(&target, &raw_key, &cache, &mut ev, &opts)?;
+            let sync_rep = sync_account_to_evidence(&target, &raw_key, &cache, &mut ev, &opts)?;
             let proj_rep = core.project_all_from_evidence(&ev, 1000)?;
             let idx_rep = search.sync_from_core(&core)?;
 
@@ -348,6 +413,128 @@ fn main() -> Result<()> {
                         sub.display_text
                     );
                 }
+            }
+        }
+        Commands::ImportCsv { account, file } => {
+            let bytes = fs::read(&file)
+                .with_context(|| format!("failed to read CSV {}", file.display()))?;
+            let filename = file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("official_billing.csv");
+            let layout = AccountLayout::for_account(&data_dir, &account);
+            layout.ensure_initialized()?;
+            let mut ev = EvidenceStore::open(&layout.evidence_db)?;
+            let mut core = CoreStore::open(&layout.core_db, &account)?;
+            let rep = core.import_official_csv(&mut ev, filename, &bytes)?;
+            println!(
+                "Imported '{}' (sha256={}): {} rows parsed, {} new events appended, {} projected",
+                rep.filename,
+                &rep.file_sha256[..12],
+                rep.rows_parsed,
+                rep.events_appended,
+                rep.events_projected
+            );
+        }
+        Commands::Export {
+            account,
+            format,
+            output,
+        } => {
+            let layout = AccountLayout::for_account(&data_dir, &account);
+            let core = CoreStore::open(&layout.core_db, &account)?;
+            let rows = core.export_ledger_rows(&LedgerFilter::default())?;
+            let content = match format.as_str() {
+                "beancount" => export_beancount(&rows),
+                "csv" => export_normalized_csv(&rows),
+                other => bail!("unsupported export format '{other}' (use 'beancount' or 'csv')"),
+            };
+            if let Some(path) = output {
+                fs::write(&path, content)?;
+                println!("Exported {} transactions ({format}) to {}", rows.len(), path.display());
+            } else {
+                print!("{content}");
+            }
+        }
+        Commands::Serve {
+            account,
+            bind,
+            bearer_token,
+            require_auth,
+        } => {
+            let enforce_auth = require_auth || !bind.ip().is_loopback();
+            if enforce_auth && !bind.ip().is_loopback() && bearer_token.is_none() {
+                bail!("refusing to bind non-loopback address {bind} without --bearer-token");
+            }
+            let policy = SecurityPolicy::local_default(bind.port(), bearer_token);
+            let boot_url = if enforce_auth {
+                let tok = policy.issue_bootstrap_token();
+                Some(format!("http://{bind}/auth/bootstrap?token={tok}"))
+            } else {
+                None
+            };
+            let state = AppState::open(data_dir, account.clone(), policy, enforce_auth)?;
+            let app = build_router(state);
+            let listener = tokio::net::TcpListener::bind(bind).await?;
+            println!("wx-db server listening on http://{bind} (account={account})");
+            if let Some(url) = boot_url {
+                println!("One-time Web UI sign-in URL: {url}");
+            } else {
+                println!("Web UI ready at http://{bind}/");
+            }
+            serve_tcp(listener, app).await?;
+        }
+        Commands::CollectorPush {
+            account,
+            target_url,
+            bearer_token,
+            spool_dir,
+        } => {
+            let sdir = spool_dir.unwrap_or_else(|| data_dir.join("collector_spool"));
+            let mut spool = CollectorSpool::open(&sdir, DEFAULT_SPOOL_MAX_BYTES)?;
+            let pusher = HttpPusher::new(PusherConfig {
+                base_url: target_url,
+                account_wxid: account,
+                bearer_token,
+                batch_size: 200,
+                max_retries: 5,
+            })?;
+            let report = pusher.drain_once(&mut spool).await?;
+            println!(
+                "Collector push complete: {} media uploaded, {} media deduped, {} events pushed ({} inserted, server_seq={})",
+                report.media_uploaded,
+                report.media_deduped,
+                report.events_pushed,
+                report.events_inserted,
+                report.latest_evidence_seq
+            );
+        }
+        Commands::Mcp {
+            account,
+            allowed_talkers,
+            no_redact,
+        } => {
+            let layout = AccountLayout::for_account(&data_dir, &account);
+            let core = CoreStore::open(&layout.core_db, &account)?;
+            let search = SearchEngine::open(&layout.search_dir)?;
+            let scope = McpScopeConfig {
+                allowed_talkers: (!allowed_talkers.is_empty())
+                    .then(|| allowed_talkers.into_iter().collect::<HashSet<_>>()),
+                enable_redaction: !no_redact,
+                ..Default::default()
+            };
+            run_mcp_stdio(&core, &search, &scope)?;
+        }
+        Commands::Backup { account, out_dir } => {
+            let layout = AccountLayout::for_account(&data_dir, &account);
+            let manifest = create_online_backup(&layout, &account, &out_dir)?;
+            println!(
+                "Created consistent online backup at {} ({} DB files, search/ skipped):",
+                out_dir.display(),
+                manifest.files.len()
+            );
+            for f in manifest.files {
+                println!("  {} ({} bytes, sha256={})", f.name, f.byte_size, &f.sha256[..16]);
             }
         }
         Commands::RebuildSearch { account } => {

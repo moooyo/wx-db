@@ -2,7 +2,9 @@ pub mod crypto;
 pub mod dat;
 pub mod error;
 pub mod key_store;
+pub mod pusher;
 pub mod snapshot;
+pub mod spool;
 pub mod sync;
 pub mod wechat_reader;
 
@@ -17,7 +19,12 @@ pub use dat::{
 };
 pub use error::CollectorError;
 pub use key_store::{parse_hex_key, KeyStore};
+pub use pusher::{backoff_delay, HttpPusher, PushReport, PusherConfig};
 pub use snapshot::{clone_and_decrypt_db, DecryptedSnapshot};
+pub use spool::{
+    CollectorCursor, CollectorSpool, PendingMediaRecord, SpoolEventInput, SpoolEventRecord,
+    SpoolStats, DEFAULT_SPOOL_MAX_BYTES,
+};
 pub use sync::{sync_account_to_evidence, SyncOptions, SyncReport};
 pub use wechat_reader::{
     decode_wechat_content, discover_wechat_accounts, discover_wechat_dbs, DbCategory,

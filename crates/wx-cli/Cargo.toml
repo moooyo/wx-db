@@ -12,6 +12,9 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 dirs.workspace = true
+tokio.workspace = true
 wx-collector = { path = "../wx-collector" }
+wx-core = { path = "../wx-core" }
 wx-search = { path = "../wx-search" }
+wx-server = { path = "../wx-server" }
 wx-store = { path = "../wx-store" }

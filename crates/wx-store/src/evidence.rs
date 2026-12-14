@@ -232,3 +232,21 @@ pub(crate) fn now_unix() -> i64 {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
 }
+
+/// Create an atomic, WAL-consistent, defragmented online snapshot of any SQLite DB via `VACUUM INTO`.
+pub fn vacuum_db_into(src: &Path, dst: &Path) -> Result<(), StoreError> {
+    if dst.exists() {
+        std::fs::remove_file(dst)?;
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let conn = Connection::open(src)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let dst_str = dst
+        .to_str()
+        .ok_or_else(|| StoreError::InvalidData("non-utf8 backup destination path".into()))?;
+    conn.execute("VACUUM INTO ?1", params![dst_str])?;
+    set_file_mode_0600(dst)?;
+    Ok(())
+}

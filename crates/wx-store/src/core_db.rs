@@ -5,8 +5,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use wx_core::{
-    parse_message_rich, strip_group_sender_prefix, ContactSnapshotEnvelope, EvidenceEventKind,
-    RawMessageEnvelope, PAY_PARSER_VERSION,
+    parse_message_rich, strip_group_sender_prefix, ContactSnapshotEnvelope, CsvRowEnvelope,
+    EvidenceEventKind, RawMessageEnvelope, UserOverrideEnvelope, PAY_PARSER_VERSION,
 };
 
 use crate::error::StoreError;
@@ -87,6 +87,34 @@ pub struct SessionSummary {
     pub privacy_level: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangeFeedItem {
+    pub seq: i64,
+    pub entity_type: String,
+    pub entity_id: String,
+    pub op: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangeFeedPage {
+    pub db_epoch: String,
+    pub items: Vec<ChangeFeedItem>,
+    pub next_seq: i64,
+    pub latest_seq: i64,
+    pub min_seq: i64,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContactMatch {
+    pub wxid: String,
+    pub alias: Option<String>,
+    pub remark: Option<String>,
+    pub nick_name: Option<String>,
+    pub historical_names: Vec<String>,
+}
+
 /// Normalized document emitted to `wx-search` for Tantivy indexing.
 #[derive(Debug, Clone)]
 pub struct IndexableDocument {
@@ -130,6 +158,15 @@ impl CoreStore {
         Ok(Self { conn })
     }
 
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
     pub fn db_epoch(&self) -> Result<String, StoreError> {
         Ok(self.conn.query_row(
             "SELECT db_epoch FROM projection_state WHERE singleton = 1",
@@ -152,6 +189,119 @@ impl CoreStore {
             [],
             |r| r.get(0),
         )?)
+    }
+
+    pub fn min_change_seq(&self) -> Result<i64, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(MIN(seq), 0) FROM change_log",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Read coalesced change pointers after `after_seq` for `/api/changes`.
+    pub fn read_changes_after(
+        &self,
+        after_seq: i64,
+        types_filter: Option<&[String]>,
+        limit: usize,
+    ) -> Result<ChangeFeedPage, StoreError> {
+        let limit = limit.clamp(1, 1000);
+        let db_epoch = self.db_epoch()?;
+        let latest_seq = self.latest_change_seq()?;
+        let min_seq = self.min_change_seq()?;
+
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT seq, entity_type, entity_id, op, created_at
+             FROM change_log
+             WHERE seq > ?1
+             ORDER BY seq ASC
+             LIMIT ?2",
+        )?;
+        let raw: Vec<ChangeFeedItem> = stmt
+            .query_map(params![after_seq, (limit + 1) as i64], |r| {
+                Ok(ChangeFeedItem {
+                    seq: r.get(0)?,
+                    entity_type: r.get(1)?,
+                    entity_id: r.get(2)?,
+                    op: r.get(3)?,
+                    created_at: r.get(4)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+
+        let has_more = raw.len() > limit;
+        let window = if has_more { &raw[..limit] } else { &raw[..] };
+        let next_seq = window.last().map(|x| x.seq).unwrap_or(after_seq);
+
+        // Coalesce consecutive updates to the same (entity_type, entity_id), keeping the latest seq.
+        let mut coalesced: Vec<ChangeFeedItem> = Vec::new();
+        let mut pos_by_key: HashMap<(String, String), usize> = HashMap::new();
+        for item in window {
+            if let Some(types) = types_filter {
+                if !types.iter().any(|t| t == &item.entity_type) {
+                    continue;
+                }
+            }
+            let key = (item.entity_type.clone(), item.entity_id.clone());
+            if let Some(&idx) = pos_by_key.get(&key) {
+                coalesced[idx] = item.clone();
+            } else {
+                pos_by_key.insert(key, coalesced.len());
+                coalesced.push(item.clone());
+            }
+        }
+        coalesced.sort_by_key(|x| x.seq);
+
+        Ok(ChangeFeedPage {
+            db_epoch,
+            items: coalesced,
+            next_seq,
+            latest_seq,
+            min_seq,
+            has_more,
+        })
+    }
+
+    /// Look up contacts by current remark/nickname/alias OR historical alias timeline.
+    pub fn resolve_contacts(&self, query: &str, limit: usize) -> Result<Vec<ContactMatch>, StoreError> {
+        let pat = format!("%{}%", query.trim());
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT c.wxid, c.alias, c.remark, c.nick_name
+             FROM contacts c
+             LEFT JOIN contact_alias_history h ON h.wxid = c.wxid
+             WHERE c.privacy_level != 'hidden'
+               AND (
+                 c.wxid LIKE ?1 OR COALESCE(c.alias, '') LIKE ?1
+                 OR COALESCE(c.remark, '') LIKE ?1 OR COALESCE(c.nick_name, '') LIKE ?1
+                 OR COALESCE(h.name_value, '') LIKE ?1
+               )
+             LIMIT ?2",
+        )?;
+        let rows: Vec<(String, Option<String>, Option<String>, Option<String>)> = stmt
+            .query_map(params![pat, limit as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<Result<_, _>>()?;
+
+        let mut hist_stmt = self.conn.prepare(
+            "SELECT DISTINCT name_value FROM contact_alias_history WHERE wxid = ?1 LIMIT 20",
+        )?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for (wxid, alias, remark, nick_name) in rows {
+            let historical_names: Vec<String> = hist_stmt
+                .query_map(params![&wxid], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            out.push(ContactMatch {
+                wxid,
+                alias,
+                remark,
+                nick_name,
+                historical_names,
+            });
+        }
+        Ok(out)
     }
 
     /// Project all pending events from `evidence.db` in batches until caught up.
@@ -217,9 +367,15 @@ impl CoreStore {
                     summary.contacts_upserted +=
                         project_contact_snapshot(&tx, rec.observed_at, &snap)?;
                 }
-                EvidenceEventKind::CsvRow
-                | EvidenceEventKind::UserOverride
-                | EvidenceEventKind::MediaEnrichment => {}
+                EvidenceEventKind::CsvRow => {
+                    let row: CsvRowEnvelope = serde_json::from_slice(&rec.payload)?;
+                    crate::ledger::project_csv_row(&tx, rec.seq, rec.observed_at, &row)?;
+                }
+                EvidenceEventKind::UserOverride => {
+                    let ovr: UserOverrideEnvelope = serde_json::from_slice(&rec.payload)?;
+                    crate::ledger::project_user_override(&tx, rec.seq, rec.observed_at, &ovr)?;
+                }
+                EvidenceEventKind::MediaEnrichment => {}
             }
             summary.events_processed += 1;
             summary.last_evidence_seq = rec.seq;
@@ -799,6 +955,15 @@ fn project_wx_message(
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![msg_id, evidence_seq, revision_kind, parsed.display_text, observed_at],
         )?;
+        if !parsed.is_recall_notice {
+            crate::ledger::extract_observation_from_message(
+                tx,
+                msg_id,
+                evidence_seq,
+                observed_at,
+                env,
+            )?;
+        }
         return Ok((false, true));
     }
 
@@ -905,10 +1070,12 @@ fn project_wx_message(
         params![env.talker, msg_id, env.create_time],
     )?;
 
+    crate::ledger::extract_observation_from_message(tx, msg_id, evidence_seq, observed_at, env)?;
+
     Ok((true, false))
 }
 
-fn append_change(
+pub(crate) fn append_change(
     tx: &rusqlite::Transaction<'_>,
     entity_type: &str,
     entity_id: &str,

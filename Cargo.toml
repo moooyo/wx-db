@@ -18,11 +18,14 @@ license = "MIT"
 aes = "0.8"
 aho-corasick = "1"
 anyhow = "1"
+async-stream = "0.3"
+axum = { version = "0.8", features = ["multipart"] }
 base64 = "0.22"
 blake3 = "1"
 cbc = "0.1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 dirs = "5"
+futures-util = "0.3"
 hex = "0.4"
 hmac = "0.12"
 libc = "0.2"
@@ -30,6 +33,8 @@ md-5 = "0.10"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 prost = "0.13"
 quick-xml = "0.37"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -37,5 +42,7 @@ sha2 = "0.10"
 tantivy = "0.22"
 tempfile = "3"
 thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tower = { version = "0.5", features = ["util"] }
 uuid = { version = "1", features = ["v4"] }
 zstd = "0.13"

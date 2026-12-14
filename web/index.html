@@ -1,0 +1,3441 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="auto">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>wx-db · Personal WeChat Archive &amp; Ledger</title>
+  <style>
+    :root {
+      --bg-canvas: #f5f5f7;
+      --bg-surface: #ffffff;
+      --bg-elevated: rgba(255, 255, 255, 0.84);
+      --bg-inset: #f0f1f4;
+      --bg-hover: #ebedf2;
+      --bg-active: rgba(0, 113, 227, 0.10);
+      --border-subtle: rgba(15, 23, 42, 0.08);
+      --border-strong: rgba(15, 23, 42, 0.16);
+
+      --text-primary: #1d1d1f;
+      --text-secondary: #515154;
+      --text-muted: #86868b;
+
+      --accent: #0071e3;
+      --accent-hover: #0062c4;
+      --accent-soft: rgba(0, 113, 227, 0.11);
+      --accent-text: #0066cc;
+
+      --green: #16a34a;
+      --green-soft: rgba(22, 163, 74, 0.12);
+      --green-text: #15803d;
+
+      --amber: #d97706;
+      --amber-soft: rgba(217, 119, 6, 0.13);
+      --amber-text: #b45309;
+
+      --red: #dc2626;
+      --red-soft: rgba(220, 38, 38, 0.11);
+      --red-text: #b91c1c;
+
+      --purple: #7c3aed;
+      --purple-soft: rgba(124, 58, 237, 0.11);
+      --purple-text: #6d28d9;
+
+      --bubble-in-bg: #ffffff;
+      --bubble-in-border: rgba(15, 23, 42, 0.09);
+      --bubble-out-bg: #e2f6e5;
+      --bubble-out-border: rgba(22, 163, 74, 0.20);
+      --bubble-sys-bg: #eceef2;
+
+      --mark-bg: #fef08a;
+      --mark-text: #713f12;
+
+      --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.05);
+      --shadow-sm: 0 2px 8px rgba(15, 23, 42, 0.06);
+      --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.08);
+
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --radius-lg: 14px;
+      --radius-pill: 999px;
+
+      --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display",
+        "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+      --font-mono: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
+
+      --topbar-height: 54px;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      html[data-theme="auto"] {
+        --bg-canvas: #101114;
+        --bg-surface: #1a1c21;
+        --bg-elevated: rgba(26, 28, 33, 0.84);
+        --bg-inset: #23262d;
+        --bg-hover: #2b2f38;
+        --bg-active: rgba(41, 151, 255, 0.16);
+        --border-subtle: rgba(255, 255, 255, 0.08);
+        --border-strong: rgba(255, 255, 255, 0.16);
+
+        --text-primary: #f5f5f7;
+        --text-secondary: #b5b7c0;
+        --text-muted: #7c808c;
+
+        --accent: #2997ff;
+        --accent-hover: #4aa8ff;
+        --accent-soft: rgba(41, 151, 255, 0.17);
+        --accent-text: #60b2ff;
+
+        --green: #22c55e;
+        --green-soft: rgba(34, 197, 94, 0.16);
+        --green-text: #4ade80;
+
+        --amber: #f59e0b;
+        --amber-soft: rgba(245, 158, 11, 0.18);
+        --amber-text: #fbbf24;
+
+        --red: #ef4444;
+        --red-soft: rgba(239, 68, 68, 0.18);
+        --red-text: #f87171;
+
+        --purple: #a78bfa;
+        --purple-soft: rgba(167, 139, 250, 0.18);
+        --purple-text: #c4b5fd;
+
+        --bubble-in-bg: #22252c;
+        --bubble-in-border: rgba(255, 255, 255, 0.08);
+        --bubble-out-bg: #173623;
+        --bubble-out-border: rgba(74, 222, 128, 0.24);
+        --bubble-sys-bg: #242730;
+
+        --mark-bg: rgba(250, 204, 21, 0.26);
+        --mark-text: #fde68a;
+
+        --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.30);
+        --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.35);
+        --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.45);
+      }
+    }
+
+    html[data-theme="dark"] {
+      --bg-canvas: #101114;
+      --bg-surface: #1a1c21;
+      --bg-elevated: rgba(26, 28, 33, 0.84);
+      --bg-inset: #23262d;
+      --bg-hover: #2b2f38;
+      --bg-active: rgba(41, 151, 255, 0.16);
+      --border-subtle: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.16);
+
+      --text-primary: #f5f5f7;
+      --text-secondary: #b5b7c0;
+      --text-muted: #7c808c;
+
+      --accent: #2997ff;
+      --accent-hover: #4aa8ff;
+      --accent-soft: rgba(41, 151, 255, 0.17);
+      --accent-text: #60b2ff;
+
+      --green: #22c55e;
+      --green-soft: rgba(34, 197, 94, 0.16);
+      --green-text: #4ade80;
+
+      --amber: #f59e0b;
+      --amber-soft: rgba(245, 158, 11, 0.18);
+      --amber-text: #fbbf24;
+
+      --red: #ef4444;
+      --red-soft: rgba(239, 68, 68, 0.18);
+      --red-text: #f87171;
+
+      --purple: #a78bfa;
+      --purple-soft: rgba(167, 139, 250, 0.18);
+      --purple-text: #c4b5fd;
+
+      --bubble-in-bg: #22252c;
+      --bubble-in-border: rgba(255, 255, 255, 0.08);
+      --bubble-out-bg: #173623;
+      --bubble-out-border: rgba(74, 222, 128, 0.24);
+      --bubble-sys-bg: #242730;
+
+      --mark-bg: rgba(250, 204, 21, 0.26);
+      --mark-text: #fde68a;
+
+      --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.30);
+      --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.35);
+      --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.45);
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg-canvas);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 13.5px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
+
+    body {
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    button, input, select {
+      font-family: inherit;
+      font-size: inherit;
+      color: inherit;
+    }
+
+    mark {
+      background: var(--mark-bg);
+      color: var(--mark-text);
+      padding: 0 2px;
+      border-radius: 3px;
+      font-weight: 600;
+    }
+
+    .mono {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .hidden {
+      display: none !important;
+    }
+
+    /* Scrollbars */
+    ::-webkit-scrollbar {
+      width: 7px;
+      height: 7px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: var(--border-strong);
+      border-radius: 99px;
+    }
+
+    /* Top Bar */
+    .topbar {
+      height: var(--topbar-height);
+      flex: 0 0 var(--topbar-height);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 0 16px;
+      background: var(--bg-elevated);
+      backdrop-filter: saturate(180%) blur(18px);
+      -webkit-backdrop-filter: saturate(180%) blur(18px);
+      border-bottom: 1px solid var(--border-subtle);
+      z-index: 20;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 650;
+      letter-spacing: -0.02em;
+      white-space: nowrap;
+    }
+
+    .brand-icon {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: linear-gradient(145deg, #22c55e, #0071e3);
+      color: #ffffff;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      box-shadow: var(--shadow-xs);
+    }
+
+    .brand-sub {
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--text-muted);
+      margin-left: 2px;
+    }
+
+    .nav-tabs {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      background: var(--bg-inset);
+      padding: 3px;
+      border-radius: 10px;
+      border: 1px solid var(--border-subtle);
+    }
+
+    .nav-tab {
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      padding: 6px 13px;
+      border-radius: 7px;
+      font-size: 13px;
+      font-weight: 550;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+      white-space: nowrap;
+    }
+
+    .nav-tab:hover {
+      color: var(--text-primary);
+    }
+
+    .nav-tab.active {
+      background: var(--bg-surface);
+      color: var(--text-primary);
+      box-shadow: var(--shadow-xs);
+    }
+
+    .tab-badge {
+      font-size: 11px;
+      font-weight: 650;
+      padding: 0 6px;
+      border-radius: var(--radius-pill);
+      background: var(--red-soft);
+      color: var(--red-text);
+      line-height: 18px;
+    }
+
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .sse-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 11px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-surface);
+      font-size: 12px;
+      cursor: pointer;
+      transition: border-color 0.15s ease, background 0.15s ease;
+      white-space: nowrap;
+    }
+
+    .sse-pill:hover {
+      border-color: var(--border-strong);
+      background: var(--bg-hover);
+    }
+
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+
+    .sse-pill.live .status-dot {
+      background: var(--green);
+      box-shadow: 0 0 0 3px var(--green-soft);
+    }
+
+    .sse-pill.reconnecting .status-dot {
+      background: var(--amber);
+      box-shadow: 0 0 0 3px var(--amber-soft);
+      animation: pulse 1.4s infinite;
+    }
+
+    .sse-pill.offline .status-dot {
+      background: var(--red);
+      box-shadow: 0 0 0 3px var(--red-soft);
+    }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.45; }
+    }
+
+    .sse-status-label {
+      font-weight: 600;
+    }
+
+    .sse-meta {
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+    }
+
+    .icon-btn {
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+      border-radius: 8px;
+      padding: 5px 10px;
+      font-size: 12px;
+      font-weight: 550;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+      white-space: nowrap;
+    }
+
+    .icon-btn:hover {
+      background: var(--bg-hover);
+      border-color: var(--border-strong);
+      color: var(--text-primary);
+    }
+
+    /* Buttons & Inputs */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-surface);
+      color: var(--text-primary);
+      font-size: 12.5px;
+      font-weight: 550;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+      white-space: nowrap;
+    }
+
+    .btn:hover:not(:disabled) {
+      background: var(--bg-hover);
+      border-color: var(--border-strong);
+    }
+
+    .btn:disabled {
+      opacity: 0.48;
+      cursor: not-allowed;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+
+    .btn-sm {
+      padding: 4px 9px;
+      font-size: 12px;
+      border-radius: 6px;
+    }
+
+    .input, .select {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 8px;
+      padding: 6px 10px;
+      color: var(--text-primary);
+      font-size: 13px;
+      outline: none;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    .input:focus, .select:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-soft);
+    }
+
+    /* Toast / Banner */
+    .toast-bar {
+      position: fixed;
+      bottom: 18px;
+      right: 18px;
+      max-width: 420px;
+      padding: 10px 14px;
+      border-radius: var(--radius-md);
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      box-shadow: var(--shadow-md);
+      font-size: 12.5px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      z-index: 60;
+    }
+
+    .toast-bar.error {
+      border-color: var(--red);
+      color: var(--red-text);
+    }
+
+    .toast-bar.success {
+      border-color: var(--green);
+      color: var(--green-text);
+    }
+
+    /* Main Workspace Container */
+    .main {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .view {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .view-scroll {
+      overflow-y: auto;
+      padding: 18px 20px 36px;
+    }
+
+    .container {
+      width: 100%;
+      max-width: 1440px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    /* Badges */
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 7px;
+      border-radius: var(--radius-pill);
+      font-size: 11px;
+      font-weight: 600;
+      line-height: 18px;
+      letter-spacing: 0.01em;
+      white-space: nowrap;
+    }
+
+    .badge-neutral {
+      background: var(--bg-inset);
+      color: var(--text-secondary);
+    }
+
+    .badge-blue {
+      background: var(--accent-soft);
+      color: var(--accent-text);
+    }
+
+    .badge-green {
+      background: var(--green-soft);
+      color: var(--green-text);
+    }
+
+    .badge-amber {
+      background: var(--amber-soft);
+      color: var(--amber-text);
+    }
+
+    .badge-red {
+      background: var(--red-soft);
+      color: var(--red-text);
+    }
+
+    .badge-purple {
+      background: var(--purple-soft);
+      color: var(--purple-text);
+    }
+
+    /* ==================== VIEW 1: SEARCH & CONTEXT ==================== */
+    .filter-bar {
+      flex: 0 0 auto;
+      background: var(--bg-surface);
+      border-bottom: 1px solid var(--border-subtle);
+      padding: 10px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .filter-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .search-input-wrap {
+      flex: 1 1 280px;
+      min-width: 220px;
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+
+    .search-input-wrap .input {
+      width: 100%;
+      padding-left: 12px;
+      padding-right: 30px;
+    }
+
+    .input-clear-btn {
+      position: absolute;
+      right: 7px;
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      cursor: pointer;
+      font-size: 14px;
+      line-height: 1;
+      padding: 3px 5px;
+      border-radius: 4px;
+    }
+
+    .input-clear-btn:hover {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+    }
+
+    .talker-input {
+      width: 210px;
+    }
+
+    .msg-type-select {
+      width: 170px;
+    }
+
+    .hint-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+
+    .hint-chip {
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-inset);
+      color: var(--text-secondary);
+      border-radius: 6px;
+      padding: 1px 7px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      cursor: pointer;
+      transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+    }
+
+    .hint-chip:hover {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent-text);
+    }
+
+    .workbench {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: grid;
+      grid-template-columns: 244px minmax(330px, 410px) minmax(0, 1fr);
+      overflow: hidden;
+    }
+
+    .pane {
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-surface);
+      border-right: 1px solid var(--border-subtle);
+      overflow: hidden;
+    }
+
+    .pane:last-child {
+      border-right: none;
+      background: var(--bg-canvas);
+    }
+
+    .pane-header {
+      flex: 0 0 auto;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border-subtle);
+      background: var(--bg-surface);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-height: 43px;
+    }
+
+    .pane-title {
+      font-size: 12.5px;
+      font-weight: 650;
+      color: var(--text-primary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .pane-sub {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+
+    .pane-body {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 8px;
+    }
+
+    /* Facets */
+    .facet-item {
+      width: 100%;
+      border: 1px solid transparent;
+      background: transparent;
+      border-radius: 8px;
+      padding: 7px 9px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      cursor: pointer;
+      text-align: left;
+      margin-bottom: 2px;
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+
+    .facet-item:hover {
+      background: var(--bg-hover);
+    }
+
+    .facet-item.active {
+      background: var(--bg-active);
+      border-color: rgba(0, 113, 227, 0.25);
+      color: var(--accent-text);
+      font-weight: 600;
+    }
+
+    .facet-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 12.5px;
+    }
+
+    .facet-count {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 1px 6px;
+      border-radius: var(--radius-pill);
+      background: var(--bg-inset);
+      color: var(--text-secondary);
+      flex-shrink: 0;
+    }
+
+    .facet-item.active .facet-count {
+      background: var(--accent);
+      color: #ffffff;
+    }
+
+    /* Search Hit Cards */
+    .hit-card {
+      width: 100%;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-surface);
+      border-radius: var(--radius-md);
+      padding: 10px 12px;
+      margin-bottom: 7px;
+      cursor: pointer;
+      text-align: left;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      transition: border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
+    }
+
+    .hit-card:hover {
+      border-color: var(--border-strong);
+      background: var(--bg-inset);
+    }
+
+    .hit-card.active {
+      border-color: var(--accent);
+      background: var(--bg-active);
+      box-shadow: 0 0 0 1px var(--accent);
+    }
+
+    .hit-meta-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .hit-badges {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+      flex-wrap: wrap;
+    }
+
+    .hit-talker {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-primary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .hit-time {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-muted);
+      flex-shrink: 0;
+    }
+
+    .hit-snippet {
+      font-size: 13px;
+      color: var(--text-primary);
+      line-height: 1.5;
+      word-break: break-word;
+      white-space: pre-wrap;
+    }
+
+    .hit-meta-bottom {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    /* Context Reader */
+    .context-stream {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 14px 18px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .context-nav-row {
+      display: flex;
+      justify-content: center;
+      padding: 4px 0;
+    }
+
+    .msg-row {
+      display: flex;
+      flex-direction: column;
+      max-width: 84%;
+    }
+
+    .msg-row.dir-in {
+      align-self: flex-start;
+    }
+
+    .msg-row.dir-out {
+      align-self: flex-end;
+      align-items: flex-end;
+    }
+
+    .msg-row.dir-system {
+      align-self: center;
+      align-items: center;
+      max-width: 92%;
+    }
+
+    .msg-header {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-bottom: 3px;
+      padding: 0 4px;
+      flex-wrap: wrap;
+    }
+
+    .msg-sender {
+      font-weight: 600;
+      color: var(--text-secondary);
+    }
+
+    .msg-bubble {
+      border-radius: 12px;
+      padding: 9px 12px;
+      border: 1px solid var(--bubble-in-border);
+      background: var(--bubble-in-bg);
+      box-shadow: var(--shadow-xs);
+      word-break: break-word;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      min-width: 80px;
+    }
+
+    .msg-row.dir-out .msg-bubble {
+      background: var(--bubble-out-bg);
+      border-color: var(--bubble-out-border);
+    }
+
+    .msg-row.dir-system .msg-bubble {
+      background: var(--bubble-sys-bg);
+      border-color: transparent;
+      box-shadow: none;
+      padding: 5px 12px;
+      font-size: 12px;
+      color: var(--text-secondary);
+      border-radius: var(--radius-pill);
+    }
+
+    .msg-row.is-anchor .msg-bubble {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px var(--accent-soft), var(--shadow-sm);
+    }
+
+    .recalled-notice {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 8px;
+      border-radius: 6px;
+      background: var(--red-soft);
+      color: var(--red-text);
+      font-size: 11.5px;
+      font-weight: 600;
+    }
+
+    .msg-text {
+      white-space: pre-wrap;
+      line-height: 1.52;
+      font-size: 13.5px;
+    }
+
+    .rich-card {
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-inset);
+      border-radius: 8px;
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      font-size: 12px;
+    }
+
+    .rich-card-title {
+      font-weight: 650;
+      color: var(--text-primary);
+    }
+
+    .rich-card-desc {
+      color: var(--text-secondary);
+    }
+
+    .rich-card-link {
+      color: var(--accent-text);
+      text-decoration: none;
+      word-break: break-all;
+      font-family: var(--font-mono);
+      font-size: 11px;
+    }
+
+    .rich-card-link:hover {
+      text-decoration: underline;
+    }
+
+    .forwarded-box {
+      border: 1px solid var(--border-subtle);
+      border-radius: 8px;
+      background: var(--bg-inset);
+      overflow: hidden;
+    }
+
+    .forwarded-toggle {
+      width: 100%;
+      border: none;
+      background: transparent;
+      padding: 6px 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-primary);
+      text-align: left;
+    }
+
+    .forwarded-toggle:hover {
+      background: var(--bg-hover);
+    }
+
+    .forwarded-list {
+      border-top: 1px solid var(--border-subtle);
+      padding: 6px 10px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      max-height: 320px;
+      overflow-y: auto;
+    }
+
+    .forwarded-item {
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      font-size: 12.5px;
+    }
+
+    .forwarded-item.target-match {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px var(--accent-soft);
+    }
+
+    .forwarded-item-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-bottom: 2px;
+    }
+
+    /* ==================== VIEW 2: LEDGER & DLQ ==================== */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    .card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-lg);
+      padding: 14px 16px;
+      box-shadow: var(--shadow-xs);
+    }
+
+    .kpi-label {
+      font-size: 12px;
+      font-weight: 550;
+      color: var(--text-muted);
+      margin-bottom: 6px;
+    }
+
+    .kpi-value {
+      font-family: var(--font-mono);
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--text-primary);
+    }
+
+    .kpi-value.accent-green { color: var(--green-text); }
+    .kpi-value.accent-red { color: var(--red-text); }
+    .kpi-value.accent-blue { color: var(--accent-text); }
+    .kpi-value.accent-purple { color: var(--purple-text); }
+
+    .isolation-note {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 9px 14px;
+      border-radius: var(--radius-md);
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      flex-wrap: wrap;
+    }
+
+    .ledger-ops {
+      display: grid;
+      grid-template-columns: minmax(0, 1.6fr) minmax(260px, 1fr);
+      gap: 12px;
+    }
+
+    .dropzone {
+      border: 1.5px dashed var(--border-strong);
+      border-radius: var(--radius-md);
+      padding: 14px 16px;
+      background: var(--bg-inset);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+
+    .dropzone.drag-over {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .dropzone-copy {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .dropzone-title {
+      font-weight: 650;
+      font-size: 13px;
+    }
+
+    .dropzone-sub {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .import-report {
+      margin-top: 10px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--green-soft);
+      color: var(--green-text);
+      font-size: 12.5px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+    }
+
+    .section-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+
+    .section-title {
+      font-size: 14.5px;
+      font-weight: 650;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+    }
+
+    th {
+      text-align: left;
+      padding: 9px 12px;
+      font-size: 11.5px;
+      font-weight: 650;
+      color: var(--text-muted);
+      background: var(--bg-inset);
+      border-bottom: 1px solid var(--border-subtle);
+      white-space: nowrap;
+    }
+
+    td {
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--border-subtle);
+      vertical-align: middle;
+    }
+
+    tbody tr:last-child td {
+      border-bottom: none;
+    }
+
+    tbody tr:hover {
+      background: var(--bg-hover);
+    }
+
+    .tx-merchant {
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .tx-desc {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      margin-top: 1px;
+    }
+
+    .amount-cell {
+      text-align: right;
+      white-space: nowrap;
+    }
+
+    .amount-main {
+      font-family: var(--font-mono);
+      font-weight: 650;
+      font-size: 13px;
+    }
+
+    .amount-gross {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-muted);
+      text-decoration: line-through;
+      margin-right: 5px;
+    }
+
+    .dlq-panel.has-items {
+      border-color: rgba(217, 119, 6, 0.45);
+    }
+
+    /* ==================== VIEW 3: SESSIONS & HEALTH ==================== */
+    .sessions-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.45fr) minmax(320px, 1fr);
+      gap: 16px;
+      align-items: start;
+    }
+
+    .session-row {
+      width: 100%;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-surface);
+      border-radius: var(--radius-md);
+      padding: 10px 12px;
+      margin-bottom: 7px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      cursor: pointer;
+      text-align: left;
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+
+    .session-row:hover {
+      background: var(--bg-hover);
+      border-color: var(--border-strong);
+    }
+
+    .session-left {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .session-name {
+      font-weight: 650;
+      font-size: 13px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .session-sub {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+    }
+
+    .session-right {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 3px;
+      flex-shrink: 0;
+    }
+
+    .diag-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .diag-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--bg-inset);
+      font-size: 12.5px;
+    }
+
+    .diag-key {
+      color: var(--text-secondary);
+      font-weight: 550;
+    }
+
+    .diag-val {
+      font-family: var(--font-mono);
+      font-weight: 600;
+      color: var(--text-primary);
+      text-align: right;
+      word-break: break-all;
+    }
+
+    /* Empty & Loading States */
+    .empty-state {
+      padding: 36px 20px;
+      text-align: center;
+      color: var(--text-muted);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .empty-title {
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--text-secondary);
+    }
+
+    .empty-sub {
+      font-size: 12px;
+      max-width: 340px;
+    }
+
+    /* Responsive */
+    @media (max-width: 1140px) {
+      .workbench {
+        grid-template-columns: 200px minmax(280px, 340px) minmax(0, 1fr);
+      }
+      .kpi-grid {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 900px) {
+      body {
+        overflow: auto;
+      }
+      .main, .view {
+        overflow: visible;
+      }
+      .topbar {
+        height: auto;
+        flex-wrap: wrap;
+        padding: 8px 12px;
+      }
+      .workbench {
+        display: flex;
+        flex-direction: column;
+        overflow: visible;
+      }
+      .pane {
+        border-right: none;
+        border-bottom: 1px solid var(--border-subtle);
+        max-height: 460px;
+      }
+      .pane:last-child {
+        max-height: 640px;
+      }
+      .kpi-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      .ledger-ops, .sessions-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body>
+  <!-- Persistent Top Bar -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-icon">wx</span>
+      <span>wx-db</span>
+      <span class="brand-sub">Archive &amp; Ledger</span>
+    </div>
+
+    <nav class="nav-tabs" role="tablist" aria-label="Primary Views">
+      <button type="button" class="nav-tab active" data-view="search" role="tab" aria-selected="true">
+        <span>Search &amp; Context / 搜索</span>
+      </button>
+      <button type="button" class="nav-tab" data-view="ledger" role="tab" aria-selected="false">
+        <span>Ledger &amp; DLQ / 账单</span>
+        <span id="nav-dlq-badge" class="tab-badge hidden">0</span>
+      </button>
+      <button type="button" class="nav-tab" data-view="sessions" role="tab" aria-selected="false">
+        <span>Sessions &amp; Health / 会话</span>
+      </button>
+    </nav>
+
+    <div class="topbar-right">
+      <button type="button" id="sse-pill" class="sse-pill reconnecting" title="SSE Live Sync Status — Click for diagnostics">
+        <span class="status-dot"></span>
+        <span id="sse-status-label" class="sse-status-label">Reconnecting</span>
+        <span id="sse-meta" class="sse-meta">seq 0 · 0 msgs</span>
+      </button>
+      <button type="button" id="theme-toggle" class="icon-btn" title="Switch color theme (Auto / Light / Dark)">Theme: Auto</button>
+    </div>
+  </header>
+
+  <main class="main">
+    <!-- VIEW 1: SEARCH & CONTEXT WORKBENCH -->
+    <section id="view-search" class="view" role="tabpanel">
+      <div class="filter-bar">
+        <div class="filter-row">
+          <div class="search-input-wrap">
+            <input id="search-input" class="input" type="search" placeholder="Search messages, forwarded records, OCR, voice… (press / to focus)" autocomplete="off">
+            <button type="button" id="search-clear-btn" class="input-clear-btn hidden" title="Clear query" aria-label="Clear query">&times;</button>
+          </div>
+          <input id="talker-input" class="input talker-input" type="text" list="talker-datalist" placeholder="Talker / 会话 ID" autocomplete="off">
+          <datalist id="talker-datalist"></datalist>
+          <select id="msg-type-select" class="select msg-type-select" aria-label="Message type">
+            <option value="">All types / 全部类型</option>
+            <option value="1">Text / 文本 (1)</option>
+            <option value="3">Image / 图片 (3)</option>
+            <option value="34">Voice / 语音 (34)</option>
+            <option value="43">Video / 视频 (43)</option>
+            <option value="49">Rich / Pay / Forward (49)</option>
+            <option value="10000">System / 系统 (10000)</option>
+          </select>
+          <button type="button" id="search-btn" class="btn btn-primary">Search / 搜索</button>
+          <button type="button" id="search-reset-btn" class="btn">Reset / 重置</button>
+        </div>
+        <div class="hint-row">
+          <span>Quick syntax / 快捷语法</span>
+          <button type="button" class="hint-chip" data-insert="in:">in:</button>
+          <button type="button" class="hint-chip" data-insert="from:">from:</button>
+          <button type="button" class="hint-chip" data-insert="type:pay">type:pay</button>
+          <button type="button" class="hint-chip" data-insert="has:forwarded">has:forwarded</button>
+          <span class="pane-sub">Click a chip to insert into the search query</span>
+        </div>
+      </div>
+
+      <div class="workbench">
+        <!-- Left Panel: Talker Facets -->
+        <aside class="pane" aria-label="Talker Facets">
+          <div class="pane-header">
+            <span class="pane-title">Talkers / 会话分布</span>
+            <span id="facets-count" class="pane-sub">0</span>
+          </div>
+          <div id="facets-body" class="pane-body"></div>
+        </aside>
+
+        <!-- Center Panel: Ranked Hits -->
+        <section class="pane" aria-label="Search Hits">
+          <div class="pane-header">
+            <span class="pane-title">Ranked Hits / 搜索结果</span>
+            <span id="hits-summary" class="pane-sub">Ready</span>
+          </div>
+          <div id="hits-body" class="pane-body"></div>
+        </section>
+
+        <!-- Right Panel: Context Reader -->
+        <section class="pane" aria-label="Context Reader">
+          <div class="pane-header">
+            <div style="min-width:0; display:flex; align-items:center; gap:8px;">
+              <span id="context-title" class="pane-title">Context Reader / 上下文阅读器</span>
+              <span id="context-anchor-badge" class="badge badge-blue hidden"></span>
+            </div>
+            <div style="display:flex; align-items:center; gap:6px;">
+              <span id="context-window-meta" class="pane-sub"></span>
+              <button type="button" id="jump-anchor-btn" class="btn btn-sm hidden">Anchor / 定位</button>
+            </div>
+          </div>
+          <div id="context-stream" class="context-stream"></div>
+        </section>
+      </div>
+    </section>
+
+    <!-- VIEW 2: LEDGER, RECONCILIATION & DLQ -->
+    <section id="view-ledger" class="view view-scroll hidden" role="tabpanel">
+      <div class="container">
+        <!-- KPI Cards -->
+        <div class="kpi-grid">
+          <div class="card">
+            <div class="kpi-label">Net Expense / 净支出</div>
+            <div id="kpi-net-expense" class="kpi-value accent-red">¥0.00</div>
+          </div>
+          <div class="card">
+            <div class="kpi-label">Gross Expense / 原始支出</div>
+            <div id="kpi-gross-expense" class="kpi-value">¥0.00</div>
+          </div>
+          <div class="card">
+            <div class="kpi-label">Refunds / 退款</div>
+            <div id="kpi-refunds" class="kpi-value accent-blue">¥0.00</div>
+          </div>
+          <div class="card">
+            <div class="kpi-label">Income / 收入</div>
+            <div id="kpi-income" class="kpi-value accent-green">¥0.00</div>
+          </div>
+          <div class="card">
+            <div class="kpi-label">Coupon Savings / 立减金优惠</div>
+            <div id="kpi-discount" class="kpi-value accent-purple">¥0.00</div>
+          </div>
+        </div>
+
+        <div class="isolation-note">
+          <span>Internal transfers (内部转账 / 零钱通划转) are isolated from Net Expense &amp; Income totals to prevent double-counting.</span>
+          <span class="mono">Internal Transfers: <strong id="kpi-internal-transfer">¥0.00</strong></span>
+        </div>
+
+        <!-- CSV Importer & Exports -->
+        <div class="ledger-ops">
+          <div class="card">
+            <div id="csv-dropzone" class="dropzone">
+              <div class="dropzone-copy">
+                <span class="dropzone-title">Import Official WeChat Billing CSV / 导入微信官方账单 CSV</span>
+                <span class="dropzone-sub">Drag &amp; drop a .csv file here or select from disk to reconcile offline gaps &amp; red envelopes.</span>
+              </div>
+              <div style="display:flex; align-items:center; gap:8px;">
+                <input id="csv-file-input" type="file" accept=".csv,text/csv" class="hidden">
+                <button type="button" id="csv-pick-btn" class="btn btn-primary">Choose CSV / 选择文件</button>
+              </div>
+            </div>
+            <div id="csv-import-report" class="import-report hidden"></div>
+          </div>
+
+          <div class="card" style="display:flex; flex-direction:column; justify-content:space-between; gap:10px;">
+            <div>
+              <div class="dropzone-title">Open Exports / 账单导出</div>
+              <div class="dropzone-sub">Double-entry Beancount ledger or standard CSV.</div>
+            </div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button type="button" id="export-beancount-btn" class="btn">Download Beancount</button>
+              <button type="button" id="export-csv-btn" class="btn">Download CSV</button>
+              <button type="button" id="ledger-refresh-btn" class="btn">Refresh / 刷新</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- DLQ Alert Panel -->
+        <div id="dlq-panel" class="card dlq-panel">
+          <div class="section-header" style="margin-bottom:8px;">
+            <div class="section-title">
+              <span>Unparsed Notifications DLQ / 未解析通知队列</span>
+              <span id="dlq-count-badge" class="badge badge-green">0 pending</span>
+            </div>
+            <button type="button" id="dlq-refresh-btn" class="btn btn-sm">Refresh DLQ</button>
+          </div>
+          <div id="dlq-body"></div>
+        </div>
+
+        <!-- Transactions Table -->
+        <div class="card">
+          <div class="section-header">
+            <div class="section-title">
+              <span>Reconciled Transactions / 对账明细</span>
+              <span id="tx-count-badge" class="badge badge-neutral">0</span>
+            </div>
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <select id="tx-kind-select" class="select" aria-label="Transaction kind">
+                <option value="">All kinds / 全部类型</option>
+                <option value="expense">Expense / 支出</option>
+                <option value="income">Income / 收入</option>
+                <option value="refund">Refund / 退款</option>
+                <option value="internal_transfer">Internal Transfer / 内部转账</option>
+                <option value="investment">Investment / 理财</option>
+              </select>
+              <select id="tx-status-select" class="select" aria-label="Reconciliation status">
+                <option value="">All provenance / 全部状态</option>
+                <option value="auto_matched">auto_matched</option>
+                <option value="single_source">single_source</option>
+                <option value="needs_review">needs_review</option>
+                <option value="manual_verified">manual_verified</option>
+              </select>
+              <input id="tx-filter-input" class="input" type="search" placeholder="Filter merchant / note…" style="width:190px;">
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Time / 时间</th>
+                  <th>Kind / 类型</th>
+                  <th>Merchant &amp; Description / 商户与摘要</th>
+                  <th>Pay Method / 支付方式</th>
+                  <th style="text-align:right;">Amount / 金额</th>
+                  <th>Category / 分类</th>
+                  <th>Provenance / 对账来源</th>
+                  <th>Context / 上下文</th>
+                </tr>
+              </thead>
+              <tbody id="tx-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 3: SESSIONS & SYNC HEALTH -->
+    <section id="view-sessions" class="view view-scroll hidden" role="tabpanel">
+      <div class="container">
+        <div class="sessions-grid">
+          <!-- Recent Sessions -->
+          <div class="card">
+            <div class="section-header">
+              <div class="section-title">
+                <span>Recent Sessions / 最近会话</span>
+                <span id="sessions-count-badge" class="badge badge-neutral">0</span>
+              </div>
+              <div style="display:flex; align-items:center; gap:8px;">
+                <input id="sessions-filter-input" class="input" type="search" placeholder="Filter talker…" style="width:180px;">
+                <button type="button" id="sessions-refresh-btn" class="btn btn-sm">Refresh / 刷新</button>
+              </div>
+            </div>
+            <div id="sessions-list"></div>
+          </div>
+
+          <!-- System Diagnostics -->
+          <div style="display:flex; flex-direction:column; gap:14px;">
+            <div class="card">
+              <div class="section-header">
+                <div class="section-title">System Diagnostics / 系统水位与健康</div>
+                <button type="button" id="health-refresh-btn" class="btn btn-sm">Refresh</button>
+              </div>
+              <div id="health-diag-list" class="diag-list"></div>
+            </div>
+
+            <div class="card">
+              <div class="section-header">
+                <div class="section-title">Live SSE Client / 实时同步连接</div>
+                <button type="button" id="sse-reconnect-btn" class="btn btn-sm">Reconnect</button>
+              </div>
+              <div id="sse-diag-list" class="diag-list"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast-bar hidden" role="status" aria-live="polite"></div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      // =========================================================================
+      // Constants & Storage Keys
+      // =========================================================================
+      const STORAGE_THEME_KEY = 'wxdb_theme_v1';
+      const STORAGE_SSE_KEY = 'wxdb_sse_cursor_v1';
+      const HEARTBEAT_SILENCE_MS = 45000;
+      const SEARCH_DEBOUNCE_MS = 160;
+      const CONTEXT_PAGE_SIZE = 25;
+      const ZERO_DECIMAL_CURRENCIES = new Set(['JPY', 'KRW', 'VND', 'CLP', 'ISK']);
+
+      const MSG_TYPE_LABELS = {
+        1: 'Text',
+        3: 'Image',
+        34: 'Voice',
+        42: 'Contact',
+        43: 'Video',
+        47: 'Sticker',
+        48: 'Location',
+        49: 'Rich / App',
+        10000: 'System',
+        10002: 'Recall / Sys'
+      };
+
+      const SUB_TYPE_49_LABELS = {
+        5: 'Link',
+        6: 'File',
+        19: 'Forwarded',
+        33: 'MiniApp',
+        36: 'MiniApp',
+        51: 'Channels',
+        57: 'Quote',
+        2000: 'Transfer',
+        2001: 'Red Envelope',
+        2003: 'Red Envelope'
+      };
+
+      // =========================================================================
+      // Application State
+      // =========================================================================
+      const state = {
+        activeView: 'search',
+        theme: 'auto',
+
+        // Health & SSE
+        health: null,
+        sse: {
+          status: 'reconnecting', // 'live' | 'reconnecting' | 'offline'
+          dbEpoch: '',
+          lastSeq: 0,
+          source: null,
+          attempts: 0,
+          reconnectTimer: null,
+          heartbeatTimer: null,
+          lastEventAt: null,
+          softRefreshTimer: null
+        },
+
+        // View 1: Search & Context
+        search: {
+          q: '',
+          talker: '',
+          msgType: '',
+          totalHits: 0,
+          hits: [],
+          facets: [],
+          baseFacets: [],
+          baseTotalHits: 0,
+          elapsedMs: null,
+          activeHitIndex: -1,
+          debounceTimer: null,
+          requestSeq: 0
+        },
+
+        context: {
+          talker: '',
+          anchorId: null,
+          anchorHitKind: '',
+          anchorTargetRef: '',
+          messages: [],
+          loading: false,
+          loadingEarlier: false,
+          loadingLater: false,
+          hasEarlier: true,
+          hasLater: true,
+          requestSeq: 0
+        },
+
+        // View 2: Ledger & DLQ
+        ledger: {
+          txKind: '',
+          statusFilter: '',
+          textFilter: '',
+          summary: null,
+          items: [],
+          dlqItems: [],
+          loaded: false
+        },
+
+        // View 3: Sessions
+        sessions: {
+          items: [],
+          filterText: '',
+          loaded: false
+        }
+      };
+
+      // =========================================================================
+      // Zero-XSS DOM Construction Helpers
+      // =========================================================================
+      function el(tag, props, children) {
+        const node = document.createElement(tag);
+        if (props) {
+          for (const key of Object.keys(props)) {
+            const val = props[key];
+            if (val === undefined || val === null || val === false) continue;
+            if (key === 'className') {
+              node.className = val;
+            } else if (key === 'text') {
+              node.textContent = String(val);
+            } else if (key === 'style' && typeof val === 'object') {
+              Object.assign(node.style, val);
+            } else if (key === 'dataset' && typeof val === 'object') {
+              for (const dk of Object.keys(val)) {
+                node.dataset[dk] = String(val[dk]);
+              }
+            } else if (key.startsWith('on') && typeof val === 'function') {
+              node.addEventListener(key.slice(2).toLowerCase(), val);
+            } else if (key === 'disabled' || key === 'selected' || key === 'checked') {
+              node[key] = Boolean(val);
+            } else {
+              node.setAttribute(key, String(val));
+            }
+          }
+        }
+        if (children !== undefined && children !== null) {
+          appendChildren(node, children);
+        }
+        return node;
+      }
+
+      function appendChildren(parent, children) {
+        if (Array.isArray(children)) {
+          for (const child of children) {
+            appendChildren(parent, child);
+          }
+        } else if (children instanceof Node) {
+          parent.appendChild(children);
+        } else if (children !== undefined && children !== null && children !== false) {
+          parent.appendChild(document.createTextNode(String(children)));
+        }
+      }
+
+      function clearNode(node) {
+        while (node.firstChild) {
+          node.removeChild(node.firstChild);
+        }
+      }
+
+      function makeEmptyState(title, subtitle) {
+        return el('div', { className: 'empty-state' }, [
+          el('div', { className: 'empty-title', text: title }),
+          subtitle ? el('div', { className: 'empty-sub', text: subtitle }) : null
+        ]);
+      }
+
+      function renderSnippetNode(snippet, fallbackText) {
+        const frag = document.createDocumentFragment();
+        if (Array.isArray(snippet) && snippet.length > 0) {
+          for (const seg of snippet) {
+            if (!seg || typeof seg.text !== 'string') continue;
+            if (seg.hit) {
+              frag.appendChild(el('mark', { text: seg.text }));
+            } else {
+              frag.appendChild(document.createTextNode(seg.text));
+            }
+          }
+          return frag;
+        }
+        if (fallbackText) {
+          frag.appendChild(document.createTextNode(String(fallbackText)));
+        }
+        return frag;
+      }
+
+      function safeHttpUrl(raw) {
+        if (typeof raw !== 'string') return null;
+        const trimmed = raw.trim();
+        if (!trimmed) return null;
+        try {
+          const parsed = new URL(trimmed);
+          if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+            return parsed.href;
+          }
+        } catch (_) {
+          return null;
+        }
+        return null;
+      }
+
+      // =========================================================================
+      // Formatting Helpers
+      // =========================================================================
+      function pad2(n) {
+        return n < 10 ? '0' + n : String(n);
+      }
+
+      function toDate(ts) {
+        if (ts === null || ts === undefined || ts === '' || Number(ts) === 0) return null;
+        const n = Number(ts);
+        if (!Number.isFinite(n)) return null;
+        return new Date(n > 1e12 ? n : n * 1000);
+      }
+
+      function formatTimeFull(ts) {
+        const d = toDate(ts);
+        if (!d) return '—';
+        return (
+          d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) +
+          ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds())
+        );
+      }
+
+      function formatTimeCompact(ts) {
+        const d = toDate(ts);
+        if (!d) return '—';
+        const now = new Date();
+        if (d.getFullYear() === now.getFullYear()) {
+          return pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+        }
+        return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+      }
+
+      function formatNumber(n) {
+        const num = Number(n);
+        if (!Number.isFinite(num)) return '0';
+        return num.toLocaleString();
+      }
+
+      function formatMoney(minor, currency) {
+        const cur = (currency || 'CNY').toUpperCase();
+        const num = Number(minor || 0);
+        const isNeg = num < 0;
+        const abs = Math.abs(num);
+        const zeroDec = ZERO_DECIMAL_CURRENCIES.has(cur);
+        const value = zeroDec ? abs : abs / 100;
+        const formatted = value.toLocaleString(undefined, {
+          minimumFractionDigits: zeroDec ? 0 : 2,
+          maximumFractionDigits: zeroDec ? 0 : 2
+        });
+        let prefix = cur + ' ';
+        if (cur === 'CNY' || cur === 'RMB') prefix = '¥';
+        else if (cur === 'USD') prefix = '$';
+        else if (cur === 'EUR') prefix = '€';
+        else if (cur === 'GBP') prefix = '£';
+        else if (cur === 'JPY') prefix = '¥';
+        return (isNeg ? '-' : '') + prefix + formatted;
+      }
+
+      function describeMsgType(msgType, subType) {
+        const mt = Number(msgType);
+        const st = Number(subType || 0);
+        if (mt === 49 && st && SUB_TYPE_49_LABELS[st]) {
+          return SUB_TYPE_49_LABELS[st];
+        }
+        return MSG_TYPE_LABELS[mt] || ('Type ' + mt);
+      }
+
+      function hitKindBadgeClass(kind) {
+        switch (kind) {
+          case 'forwarded': return 'badge badge-purple';
+          case 'ocr': return 'badge badge-amber';
+          case 'voice': return 'badge badge-green';
+          default: return 'badge badge-blue';
+        }
+      }
+
+      function txKindBadge(kind) {
+        switch (kind) {
+          case 'expense': return ['badge badge-red', 'Expense / 支出'];
+          case 'income': return ['badge badge-green', 'Income / 收入'];
+          case 'refund': return ['badge badge-blue', 'Refund / 退款'];
+          case 'internal_transfer': return ['badge badge-neutral', 'Transfer / 内部'];
+          case 'investment': return ['badge badge-purple', 'Invest / 理财'];
+          default: return ['badge badge-neutral', kind || 'unknown'];
+        }
+      }
+
+      function provenanceBadge(status) {
+        switch (status) {
+          case 'auto_matched': return ['badge badge-green', 'auto_matched'];
+          case 'manual_verified': return ['badge badge-blue', 'manual_verified'];
+          case 'needs_review': return ['badge badge-amber', 'needs_review'];
+          case 'single_source': return ['badge badge-neutral', 'single_source'];
+          default: return ['badge badge-neutral', status || 'unknown'];
+        }
+      }
+
+      // =========================================================================
+      // Toast Notifications
+      // =========================================================================
+      let toastTimer = null;
+      function showToast(message, variant) {
+        const node = document.getElementById('toast');
+        clearNode(node);
+        node.className = 'toast-bar' + (variant ? ' ' + variant : '');
+        node.appendChild(document.createTextNode(String(message)));
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => {
+          node.classList.add('hidden');
+        }, 4200);
+      }
+
+      // =========================================================================
+      // API Client
+      // =========================================================================
+      async function apiGet(path) {
+        const res = await fetch(path, {
+          method: 'GET',
+          headers: { 'Accept': 'application/json' },
+          credentials: 'same-origin'
+        });
+        if (!res.ok) {
+          const text = await res.text().catch(() => '');
+          throw new Error('HTTP ' + res.status + (text ? ': ' + text.slice(0, 140) : ''));
+        }
+        return res.json();
+      }
+
+      // =========================================================================
+      // Theme Management
+      // =========================================================================
+      function applyTheme(theme) {
+        state.theme = theme;
+        document.documentElement.setAttribute('data-theme', theme);
+        const btn = document.getElementById('theme-toggle');
+        const labels = { auto: 'Theme: Auto', light: 'Theme: Light', dark: 'Theme: Dark' };
+        btn.textContent = labels[theme] || 'Theme: Auto';
+        try {
+          localStorage.setItem(STORAGE_THEME_KEY, theme);
+        } catch (_) {}
+      }
+
+      function initTheme() {
+        let saved = 'auto';
+        try {
+          const v = localStorage.getItem(STORAGE_THEME_KEY);
+          if (v === 'auto' || v === 'light' || v === 'dark') saved = v;
+        } catch (_) {}
+        applyTheme(saved);
+        document.getElementById('theme-toggle').addEventListener('click', () => {
+          const order = ['auto', 'light', 'dark'];
+          const next = order[(order.indexOf(state.theme) + 1) % order.length];
+          applyTheme(next);
+        });
+      }
+
+      // =========================================================================
+      // View Switching
+      // =========================================================================
+      function switchView(viewName) {
+        state.activeView = viewName;
+        const views = ['search', 'ledger', 'sessions'];
+        for (const v of views) {
+          const sec = document.getElementById('view-' + v);
+          if (sec) sec.classList.toggle('hidden', v !== viewName);
+        }
+        const tabs = document.querySelectorAll('.nav-tab');
+        for (const tab of tabs) {
+          const active = tab.dataset.view === viewName;
+          tab.classList.toggle('active', active);
+          tab.setAttribute('aria-selected', active ? 'true' : 'false');
+        }
+        if (viewName === 'ledger') {
+          loadLedgerAndDlq();
+        } else if (viewName === 'sessions') {
+          loadSessions();
+          loadHealth();
+          renderSseDiagnostics();
+        }
+      }
+
+      function jumpToContext(messageId, options) {
+        if (!messageId) return;
+        switchView('search');
+        loadContext(messageId, options || {});
+      }
+
+      // =========================================================================
+      // Persistent SSE Cursor & Resumable EventSource Client
+      // =========================================================================
+      function loadSseCursor() {
+        try {
+          const raw = localStorage.getItem(STORAGE_SSE_KEY);
+          if (!raw) return;
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed.db_epoch === 'string') {
+            state.sse.dbEpoch = parsed.db_epoch;
+          }
+          if (parsed && Number.isFinite(Number(parsed.last_seq)) && Number(parsed.last_seq) >= 0) {
+            state.sse.lastSeq = Number(parsed.last_seq);
+          }
+        } catch (_) {}
+      }
+
+      function saveSseCursor() {
+        try {
+          localStorage.setItem(STORAGE_SSE_KEY, JSON.stringify({
+            db_epoch: state.sse.dbEpoch,
+            last_seq: state.sse.lastSeq
+          }));
+        } catch (_) {}
+      }
+
+      function updateSsePill() {
+        const pill = document.getElementById('sse-pill');
+        const label = document.getElementById('sse-status-label');
+        const meta = document.getElementById('sse-meta');
+        pill.className = 'sse-pill ' + state.sse.status;
+        if (state.sse.status === 'live') label.textContent = 'Live';
+        else if (state.sse.status === 'reconnecting') label.textContent = 'Reconnecting';
+        else label.textContent = 'Offline';
+
+        const msgCount = state.health && state.health.messages !== undefined
+          ? formatNumber(state.health.messages)
+          : '0';
+        meta.textContent = 'seq ' + formatNumber(state.sse.lastSeq) + ' · ' + msgCount + ' msgs';
+        renderSseDiagnostics();
+      }
+
+      function setSseStatus(status) {
+        state.sse.status = status;
+        updateSsePill();
+      }
+
+      function resetHeartbeatWatchdog() {
+        if (state.sse.heartbeatTimer) {
+          clearTimeout(state.sse.heartbeatTimer);
+          state.sse.heartbeatTimer = null;
+        }
+        state.sse.heartbeatTimer = setTimeout(() => {
+          closeSseSource();
+          setSseStatus(navigator.onLine ? 'reconnecting' : 'offline');
+          scheduleSseReconnect();
+        }, HEARTBEAT_SILENCE_MS);
+      }
+
+      function closeSseSource() {
+        if (state.sse.heartbeatTimer) {
+          clearTimeout(state.sse.heartbeatTimer);
+          state.sse.heartbeatTimer = null;
+        }
+        if (state.sse.source) {
+          try {
+            state.sse.source.close();
+          } catch (_) {}
+          state.sse.source = null;
+        }
+      }
+
+      function scheduleSseReconnect() {
+        if (state.sse.reconnectTimer) {
+          clearTimeout(state.sse.reconnectTimer);
+          state.sse.reconnectTimer = null;
+        }
+        const base = Math.min(30000, 1000 * Math.pow(2, Math.min(state.sse.attempts, 5)));
+        const jitter = Math.floor(Math.random() * 500);
+        const delay = base + jitter;
+        state.sse.attempts += 1;
+        state.sse.reconnectTimer = setTimeout(() => {
+          state.sse.reconnectTimer = null;
+          connectSse();
+        }, delay);
+      }
+
+      function scheduleSoftRefresh() {
+        if (state.sse.softRefreshTimer) {
+          clearTimeout(state.sse.softRefreshTimer);
+        }
+        state.sse.softRefreshTimer = setTimeout(() => {
+          state.sse.softRefreshTimer = null;
+          loadHealth();
+          if (state.activeView === 'ledger') {
+            loadLedgerAndDlq();
+          } else if (state.activeView === 'sessions') {
+            loadSessions();
+          } else if (state.activeView === 'search') {
+            // Only silently refresh search hits if user is not actively typing
+            if (document.activeElement !== document.getElementById('search-input')) {
+              runSearch({ preserveContext: true, silent: true });
+            }
+          }
+        }, 700);
+      }
+
+      function parseSseJson(event) {
+        if (!event || !event.data) return null;
+        try {
+          return JSON.parse(event.data);
+        } catch (_) {
+          return null;
+        }
+      }
+
+      function advanceSeqFromPayload(payload, fallbackId) {
+        let candidate = null;
+        if (payload && typeof payload === 'object') {
+          if (payload.latest_seq !== undefined) candidate = Number(payload.latest_seq);
+          else if (payload.change_seq !== undefined) candidate = Number(payload.change_seq);
+          else if (payload.seq !== undefined) candidate = Number(payload.seq);
+          if (typeof payload.db_epoch === 'string' && payload.db_epoch) {
+            if (state.sse.dbEpoch && state.sse.dbEpoch !== payload.db_epoch) {
+              state.sse.dbEpoch = payload.db_epoch;
+              state.sse.lastSeq = Number.isFinite(candidate) ? candidate : 0;
+              saveSseCursor();
+              return;
+            }
+            state.sse.dbEpoch = payload.db_epoch;
+          }
+        }
+        if ((candidate === null || !Number.isFinite(candidate)) && fallbackId) {
+          const parsedId = Number(fallbackId);
+          if (Number.isFinite(parsedId)) candidate = parsedId;
+        }
+        if (candidate !== null && Number.isFinite(candidate) && candidate > state.sse.lastSeq) {
+          state.sse.lastSeq = candidate;
+          saveSseCursor();
+        }
+      }
+
+      async function handleResyncRequired(payload) {
+        closeSseSource();
+        setSseStatus('reconnecting');
+        if (payload && typeof payload.db_epoch === 'string' && payload.db_epoch) {
+          state.sse.dbEpoch = payload.db_epoch;
+        }
+        if (payload && Number.isFinite(Number(payload.latest_seq))) {
+          state.sse.lastSeq = Number(payload.latest_seq);
+        }
+        saveSseCursor();
+        await loadHealth();
+        if (state.activeView === 'ledger') await loadLedgerAndDlq();
+        else if (state.activeView === 'sessions') await loadSessions();
+        else await runSearch({ preserveContext: true, silent: true });
+        state.sse.attempts = 0;
+        connectSse();
+      }
+
+      function connectSse() {
+        closeSseSource();
+        if (state.sse.reconnectTimer) {
+          clearTimeout(state.sse.reconnectTimer);
+          state.sse.reconnectTimer = null;
+        }
+        if (!navigator.onLine) {
+          setSseStatus('offline');
+          return;
+        }
+
+        const params = new URLSearchParams();
+        params.set('after_seq', String(state.sse.lastSeq || 0));
+        if (state.sse.dbEpoch) {
+          params.set('epoch', state.sse.dbEpoch);
+        }
+        const url = '/api/events?' + params.toString();
+
+        setSseStatus('reconnecting');
+        let es;
+        try {
+          es = new EventSource(url, { withCredentials: true });
+        } catch (_) {
+          setSseStatus('offline');
+          scheduleSseReconnect();
+          return;
+        }
+        state.sse.source = es;
+        resetHeartbeatWatchdog();
+
+        es.addEventListener('open', () => {
+          if (state.sse.source !== es) return;
+          state.sse.attempts = 0;
+          state.sse.lastEventAt = Date.now();
+          setSseStatus('live');
+          resetHeartbeatWatchdog();
+        });
+
+        es.addEventListener('watermark', (evt) => {
+          if (state.sse.source !== es) return;
+          state.sse.lastEventAt = Date.now();
+          const payload = parseSseJson(evt);
+          advanceSeqFromPayload(payload, evt.lastEventId);
+          setSseStatus('live');
+          resetHeartbeatWatchdog();
+        });
+
+        es.addEventListener('change', (evt) => {
+          if (state.sse.source !== es) return;
+          state.sse.lastEventAt = Date.now();
+          const payload = parseSseJson(evt);
+          advanceSeqFromPayload(payload, evt.lastEventId);
+          setSseStatus('live');
+          resetHeartbeatWatchdog();
+          scheduleSoftRefresh();
+        });
+
+        es.addEventListener('resync_required', (evt) => {
+          if (state.sse.source !== es) return;
+          state.sse.lastEventAt = Date.now();
+          const payload = parseSseJson(evt);
+          handleResyncRequired(payload);
+        });
+
+        es.addEventListener('message', (evt) => {
+          if (state.sse.source !== es) return;
+          state.sse.lastEventAt = Date.now();
+          const payload = parseSseJson(evt);
+          advanceSeqFromPayload(payload, evt.lastEventId);
+          setSseStatus('live');
+          resetHeartbeatWatchdog();
+        });
+
+        es.addEventListener('error', () => {
+          if (state.sse.source !== es) return;
+          closeSseSource();
+          setSseStatus(navigator.onLine ? 'reconnecting' : 'offline');
+          scheduleSseReconnect();
+        });
+      }
+
+      async function probeAndReconnectSse(forceReconnect) {
+        if (!navigator.onLine) {
+          closeSseSource();
+          setSseStatus('offline');
+          return;
+        }
+        try {
+          await loadHealth();
+          const stale = !state.sse.lastEventAt || (Date.now() - state.sse.lastEventAt > HEARTBEAT_SILENCE_MS);
+          if (forceReconnect || !state.sse.source || state.sse.status !== 'live' || stale) {
+            state.sse.attempts = 0;
+            connectSse();
+          }
+        } catch (_) {
+          setSseStatus('offline');
+          scheduleSseReconnect();
+        }
+      }
+
+      // =========================================================================
+      // Health & Diagnostics
+      // =========================================================================
+      async function loadHealth() {
+        try {
+          const data = await apiGet('/api/health');
+          state.health = data;
+
+          // Reconcile persisted db_epoch with server
+          if (data && typeof data.db_epoch === 'string' && data.db_epoch) {
+            if (state.sse.dbEpoch && state.sse.dbEpoch !== data.db_epoch) {
+              state.sse.dbEpoch = data.db_epoch;
+              state.sse.lastSeq = Number(data.change_seq || 0);
+              saveSseCursor();
+            } else if (!state.sse.dbEpoch) {
+              state.sse.dbEpoch = data.db_epoch;
+              if (state.sse.lastSeq === 0 && Number.isFinite(Number(data.change_seq))) {
+                state.sse.lastSeq = Number(data.change_seq);
+              }
+              saveSseCursor();
+            } else if (Number.isFinite(Number(data.change_seq)) && Number(data.change_seq) > state.sse.lastSeq) {
+              state.sse.lastSeq = Number(data.change_seq);
+              saveSseCursor();
+            }
+          }
+
+          // Update DLQ nav badge
+          const dlqBadge = document.getElementById('nav-dlq-badge');
+          const pendingDlq = Number(data && data.pending_dlq || 0);
+          if (pendingDlq > 0) {
+            dlqBadge.textContent = String(pendingDlq);
+            dlqBadge.classList.remove('hidden');
+          } else {
+            dlqBadge.classList.add('hidden');
+          }
+
+          updateSsePill();
+          renderHealthDiagnostics();
+          return data;
+        } catch (err) {
+          if (!navigator.onLine) {
+            setSseStatus('offline');
+          }
+          renderHealthDiagnostics(err);
+          return null;
+        }
+      }
+
+      function renderHealthDiagnostics(err) {
+        const list = document.getElementById('health-diag-list');
+        clearNode(list);
+
+        if (err && !state.health) {
+          list.appendChild(makeEmptyState('Unable to reach /api/health', err.message));
+          return;
+        }
+        const h = state.health;
+        if (!h) {
+          list.appendChild(makeEmptyState('Loading diagnostics…'));
+          return;
+        }
+
+        const rows = [
+          ['Account / 账号', h.account || '—', null],
+          ['db_epoch', h.db_epoch || '—', null],
+          ['evidence.db events', formatNumber(h.evidence_events), null],
+          ['evidence.db latest_seq', formatNumber(h.evidence_latest_seq), null],
+          ['core.db messages', formatNumber(h.messages), null],
+          ['core.db sessions', formatNumber(h.sessions), null],
+          ['core.db change_seq', formatNumber(h.change_seq), null],
+          ['search/ search_seq', formatNumber(h.search_seq), null],
+          ['search/ lag', formatNumber(h.search_lag), Number(h.search_lag || 0) === 0 ? 'badge-green' : 'badge-amber'],
+          ['DLQ pending', formatNumber(h.pending_dlq), Number(h.pending_dlq || 0) === 0 ? 'badge-green' : 'badge-red']
+        ];
+
+        for (const [label, value, badgeCls] of rows) {
+          const valNode = badgeCls
+            ? el('span', { className: 'badge ' + badgeCls + ' mono', text: value })
+            : el('span', { className: 'diag-val', text: value });
+          list.appendChild(el('div', { className: 'diag-row' }, [
+            el('span', { className: 'diag-key', text: label }),
+            valNode
+          ]));
+        }
+      }
+
+      function renderSseDiagnostics() {
+        const list = document.getElementById('sse-diag-list');
+        if (!list) return;
+        clearNode(list);
+
+        const statusBadge = state.sse.status === 'live'
+          ? 'badge-green'
+          : (state.sse.status === 'reconnecting' ? 'badge-amber' : 'badge-red');
+
+        const rows = [
+          ['Connection Status', el('span', { className: 'badge ' + statusBadge, text: state.sse.status })],
+          ['Persisted db_epoch', el('span', { className: 'diag-val', text: state.sse.dbEpoch || '—' })],
+          ['Persisted last_seq', el('span', { className: 'diag-val', text: formatNumber(state.sse.lastSeq) })],
+          ['Last Heartbeat / Event', el('span', { className: 'diag-val', text: state.sse.lastEventAt ? formatTimeFull(state.sse.lastEventAt) : 'Waiting…' })],
+          ['Reconnect Attempts', el('span', { className: 'diag-val', text: String(state.sse.attempts) })],
+          ['Browser Network', el('span', { className: 'diag-val', text: navigator.onLine ? 'Online' : 'Offline' })]
+        ];
+
+        for (const [k, vNode] of rows) {
+          list.appendChild(el('div', { className: 'diag-row' }, [
+            el('span', { className: 'diag-key', text: k }),
+            vNode
+          ]));
+        }
+      }
+
+      // =========================================================================
+      // VIEW 1: SEARCH & CONTEXT WORKBENCH
+      // =========================================================================
+      function updateTalkerDatalist(talkers) {
+        const dl = document.getElementById('talker-datalist');
+        const seen = new Set();
+        for (const opt of dl.options) {
+          seen.add(opt.value);
+        }
+        for (const t of talkers) {
+          if (t && !seen.has(t)) {
+            seen.add(t);
+            dl.appendChild(el('option', { value: t }));
+          }
+        }
+      }
+
+      async function runSearch(options) {
+        const opts = options || {};
+        const reqSeq = ++state.search.requestSeq;
+        const q = document.getElementById('search-input').value.trim();
+        const talker = document.getElementById('talker-input').value.trim();
+        const msgType = document.getElementById('msg-type-select').value;
+
+        state.search.q = q;
+        state.search.talker = talker;
+        state.search.msgType = msgType;
+
+        const clearBtn = document.getElementById('search-clear-btn');
+        clearBtn.classList.toggle('hidden', q.length === 0);
+
+        const params = new URLSearchParams();
+        if (q) params.set('q', q);
+        if (talker) params.set('talker', talker);
+        if (msgType) params.set('msg_type', msgType);
+        params.set('limit', '30');
+
+        const summaryNode = document.getElementById('hits-summary');
+        if (!opts.silent) {
+          summaryNode.textContent = 'Searching…';
+        }
+
+        const t0 = performance.now();
+        try {
+          const data = await apiGet('/api/search?' + params.toString());
+          if (reqSeq !== state.search.requestSeq) return;
+
+          const elapsed = Math.max(1, Math.round(performance.now() - t0));
+          state.search.elapsedMs = elapsed;
+          state.search.totalHits = Number(data.total_hits || 0);
+          state.search.hits = Array.isArray(data.hits) ? data.hits : [];
+          state.search.facets = Array.isArray(data.facets_by_talker) ? data.facets_by_talker : [];
+
+          if (!talker) {
+            state.search.baseFacets = state.search.facets.slice();
+            state.search.baseTotalHits = state.search.totalHits;
+          } else if (state.search.baseFacets.length === 0) {
+            state.search.baseFacets = state.search.facets.slice();
+            state.search.baseTotalHits = state.search.totalHits;
+          }
+
+          updateTalkerDatalist(state.search.facets.map((f) => f.talker));
+
+          // Maintain activeHitIndex if current context anchor is in hits
+          state.search.activeHitIndex = state.search.hits.findIndex(
+            (h) => h.message_id === state.context.anchorId
+          );
+
+          renderFacets();
+          renderHits();
+        } catch (err) {
+          if (reqSeq !== state.search.requestSeq) return;
+          summaryNode.textContent = 'Error';
+          if (!opts.silent) {
+            const body = document.getElementById('hits-body');
+            clearNode(body);
+            body.appendChild(makeEmptyState('Search request failed', err.message));
+          }
+        }
+      }
+
+      function renderFacets() {
+        const container = document.getElementById('facets-body');
+        const countNode = document.getElementById('facets-count');
+        clearNode(container);
+
+        const activeTalker = state.search.talker;
+        // Prefer baseFacets when drilling down so the user can switch talkers freely
+        const facets = activeTalker && state.search.baseFacets.length > 0
+          ? state.search.baseFacets
+          : state.search.facets;
+
+        const allTotal = activeTalker && state.search.baseFacets.length > 0
+          ? state.search.baseTotalHits
+          : state.search.totalHits;
+
+        countNode.textContent = String(facets.length) + ' talks';
+
+        // "All talks" reset item
+        container.appendChild(el('button', {
+          type: 'button',
+          className: 'facet-item' + (!activeTalker ? ' active' : ''),
+          onClick: () => {
+            document.getElementById('talker-input').value = '';
+            runSearch();
+          }
+        }, [
+          el('span', { className: 'facet-name', text: 'All talks / 全部会话' }),
+          el('span', { className: 'facet-count', text: formatNumber(allTotal) })
+        ]));
+
+        if (facets.length === 0) {
+          container.appendChild(makeEmptyState('No talker facets', 'Type a keyword or clear filters to see distribution.'));
+          return;
+        }
+
+        // Ensure activeTalker is visible even if not in baseFacets
+        const hasActive = !activeTalker || facets.some((f) => f.talker === activeTalker);
+        if (!hasActive) {
+          container.appendChild(el('button', {
+            type: 'button',
+            className: 'facet-item active',
+            title: activeTalker,
+            onClick: () => {
+              document.getElementById('talker-input').value = '';
+              runSearch();
+            }
+          }, [
+            el('span', { className: 'facet-name', text: activeTalker }),
+            el('span', { className: 'facet-count', text: formatNumber(state.search.totalHits) })
+          ]));
+        }
+
+        for (const facet of facets) {
+          const isActive = activeTalker === facet.talker;
+          container.appendChild(el('button', {
+            type: 'button',
+            className: 'facet-item' + (isActive ? ' active' : ''),
+            title: facet.talker,
+            onClick: () => {
+              document.getElementById('talker-input').value = isActive ? '' : facet.talker;
+              runSearch();
+            }
+          }, [
+            el('span', { className: 'facet-name', text: facet.talker || '(unknown)' }),
+            el('span', { className: 'facet-count', text: formatNumber(facet.count) })
+          ]));
+        }
+      }
+
+      function renderHits() {
+        const container = document.getElementById('hits-body');
+        const summaryNode = document.getElementById('hits-summary');
+        clearNode(container);
+
+        const hits = state.search.hits;
+        const timing = state.search.elapsedMs !== null ? ' · ' + state.search.elapsedMs + ' ms' : '';
+        summaryNode.textContent = formatNumber(state.search.totalHits) + ' hits' + timing;
+
+        if (hits.length === 0) {
+          container.appendChild(makeEmptyState(
+            'No matching messages / 未找到匹配消息',
+            'Try another keyword, remove talker/type filters, or use power syntax like type:pay.'
+          ));
+          return;
+        }
+
+        hits.forEach((hit, idx) => {
+          const isActive = idx === state.search.activeHitIndex || hit.message_id === state.context.anchorId;
+          const badges = [
+            el('span', { className: hitKindBadgeClass(hit.hit_kind), text: hit.hit_kind || 'message' })
+          ];
+          if (hit.revoked_at) {
+            badges.push(el('span', { className: 'badge badge-red', text: '[RECALLED]' }));
+          }
+
+          const talkerLabel = hit.sender && hit.sender !== hit.talker
+            ? hit.talker + ' · ' + hit.sender
+            : (hit.talker || hit.sender || '—');
+
+          const snippetEl = el('div', { className: 'hit-snippet' });
+          snippetEl.appendChild(renderSnippetNode(hit.snippet, ''));
+
+          const scoreStr = typeof hit.score === 'number' ? 'score ' + hit.score.toFixed(2) : '';
+
+          const card = el('button', {
+            type: 'button',
+            className: 'hit-card' + (isActive ? ' active' : ''),
+            dataset: { index: idx, messageId: hit.message_id },
+            onClick: () => {
+              state.search.activeHitIndex = idx;
+              renderHits();
+              loadContext(hit.message_id, {
+                hitKind: hit.hit_kind || 'message',
+                targetRef: hit.target_ref || ''
+              });
+            }
+          }, [
+            el('div', { className: 'hit-meta-top' }, [
+              el('div', { className: 'hit-badges' }, badges),
+              el('span', {
+                className: 'hit-time',
+                text: formatTimeCompact(hit.create_time),
+                title: formatTimeFull(hit.create_time)
+              })
+            ]),
+            el('div', { className: 'hit-talker', text: talkerLabel, title: talkerLabel }),
+            snippetEl,
+            el('div', { className: 'hit-meta-bottom' }, [
+              el('span', { text: describeMsgType(hit.msg_type, 0) + ' · #' + hit.message_id }),
+              el('span', { className: 'mono', text: scoreStr })
+            ])
+          ]);
+
+          container.appendChild(card);
+        });
+      }
+
+      // -------------------------------------------------------------------------
+      // Context Reader (Bidirectional Windowed Loader)
+      // -------------------------------------------------------------------------
+      async function loadContext(messageId, options) {
+        const opts = options || {};
+        const reqSeq = ++state.context.requestSeq;
+        state.context.loading = true;
+        state.context.anchorId = Number(messageId);
+        state.context.anchorHitKind = opts.hitKind || '';
+        state.context.anchorTargetRef = opts.targetRef || '';
+        state.context.hasEarlier = true;
+        state.context.hasLater = true;
+
+        const stream = document.getElementById('context-stream');
+        clearNode(stream);
+        stream.appendChild(makeEmptyState('Loading context…', 'Fetching surrounding ±25 messages for #' + messageId));
+
+        try {
+          const url = '/api/messages/context?message_id=' + encodeURIComponent(messageId) +
+            '&before=' + CONTEXT_PAGE_SIZE + '&after=' + CONTEXT_PAGE_SIZE;
+          const data = await apiGet(url);
+          if (reqSeq !== state.context.requestSeq) return;
+
+          state.context.loading = false;
+          state.context.talker = data.talker || '';
+          state.context.anchorId = Number(data.anchor_message_id || messageId);
+          state.context.messages = Array.isArray(data.messages) ? data.messages : [];
+
+          renderContext({ scrollToAnchor: true });
+        } catch (err) {
+          if (reqSeq !== state.context.requestSeq) return;
+          state.context.loading = false;
+          clearNode(stream);
+          stream.appendChild(makeEmptyState('Failed to load context', err.message));
+        }
+      }
+
+      async function loadContextBoundary(direction) {
+        const msgs = state.context.messages;
+        if (!msgs.length) return;
+        if (direction === 'earlier' && (state.context.loadingEarlier || !state.context.hasEarlier)) return;
+        if (direction === 'later' && (state.context.loadingLater || !state.context.hasLater)) return;
+
+        const stream = document.getElementById('context-stream');
+        const prevScrollHeight = stream.scrollHeight;
+        const prevScrollTop = stream.scrollTop;
+
+        const edgeId = direction === 'earlier' ? msgs[0].id : msgs[msgs.length - 1].id;
+        const before = direction === 'earlier' ? CONTEXT_PAGE_SIZE : 0;
+        const after = direction === 'later' ? CONTEXT_PAGE_SIZE : 0;
+
+        if (direction === 'earlier') state.context.loadingEarlier = true;
+        else state.context.loadingLater = true;
+        renderContext({ scrollToAnchor: false });
+
+        try {
+          const url = '/api/messages/context?message_id=' + encodeURIComponent(edgeId) +
+            '&before=' + before + '&after=' + after;
+          const data = await apiGet(url);
+          const incoming = Array.isArray(data.messages) ? data.messages : [];
+          const existingIds = new Set(state.context.messages.map((m) => m.id));
+          const uniqueNew = incoming.filter((m) => !existingIds.has(m.id));
+
+          if (uniqueNew.length === 0) {
+            if (direction === 'earlier') state.context.hasEarlier = false;
+            else state.context.hasLater = false;
+          } else if (direction === 'earlier') {
+            state.context.messages = uniqueNew.concat(state.context.messages);
+          } else {
+            state.context.messages = state.context.messages.concat(uniqueNew);
+          }
+        } catch (err) {
+          showToast('Failed to load ' + direction + ' messages: ' + err.message, 'error');
+        } finally {
+          if (direction === 'earlier') state.context.loadingEarlier = false;
+          else state.context.loadingLater = false;
+          renderContext({ scrollToAnchor: false });
+
+          if (direction === 'earlier') {
+            const delta = stream.scrollHeight - prevScrollHeight;
+            stream.scrollTop = prevScrollTop + delta;
+          }
+        }
+      }
+
+      function renderRichPayloadCard(rawPayload) {
+        if (!rawPayload) return null;
+        let obj = rawPayload;
+        if (typeof rawPayload === 'string') {
+          try {
+            obj = JSON.parse(rawPayload);
+          } catch (_) {
+            return el('div', { className: 'rich-card' }, [
+              el('div', { className: 'rich-card-desc', text: rawPayload })
+            ]);
+          }
+        }
+        if (!obj || typeof obj !== 'object') return null;
+
+        const title = obj.title || obj.appname || obj.source_display_name || '';
+        const desc = obj.des || obj.description || obj.summary || obj.label || '';
+        const url = safeHttpUrl(obj.url || obj.link);
+        const rows = [];
+
+        if (title) rows.push(el('div', { className: 'rich-card-title', text: title }));
+        if (desc && desc !== title) rows.push(el('div', { className: 'rich-card-desc', text: desc }));
+        if (url) {
+          rows.push(el('a', {
+            className: 'rich-card-link',
+            href: url,
+            target: '_blank',
+            rel: 'noopener noreferrer',
+            text: url
+          }));
+        }
+
+        if (rows.length === 0) {
+          const keys = Object.keys(obj).slice(0, 4);
+          for (const k of keys) {
+            const v = obj[k];
+            if (v !== null && v !== undefined && typeof v !== 'object') {
+              rows.push(el('div', { className: 'rich-card-desc', text: k + ': ' + String(v) }));
+            }
+          }
+        }
+
+        return rows.length > 0 ? el('div', { className: 'rich-card' }, rows) : null;
+      }
+
+      function renderForwardedBox(msg, isAnchor) {
+        const items = Array.isArray(msg.forwarded_items) ? msg.forwarded_items : [];
+        if (items.length === 0) return null;
+
+        const autoExpand = isAnchor && state.context.anchorHitKind === 'forwarded';
+        const targetRefStr = state.context.anchorTargetRef ? String(state.context.anchorTargetRef) : '';
+
+        const listEl = el('div', { className: 'forwarded-list' + (autoExpand ? '' : ' hidden') });
+        const chevronEl = el('span', { className: 'mono', text: autoExpand ? '▾' : '▸' });
+
+        for (const item of items) {
+          const isTarget = Boolean(
+            isAnchor && targetRefStr &&
+            (String(item.item_id) === targetRefStr || targetRefStr.endsWith(':' + item.item_id))
+          );
+          listEl.appendChild(el('div', {
+            className: 'forwarded-item' + (isTarget ? ' target-match' : ''),
+            dataset: { itemId: item.item_id }
+          }, [
+            el('div', { className: 'forwarded-item-meta' }, [
+              el('span', { text: item.original_sender || 'Unknown sender' }),
+              el('span', { className: 'mono', text: item.original_time_text || '' })
+            ]),
+            el('div', { className: 'msg-text', text: item.display_text || '' })
+          ]));
+        }
+
+        const toggleBtn = el('button', {
+          type: 'button',
+          className: 'forwarded-toggle',
+          onClick: () => {
+            const willOpen = listEl.classList.contains('hidden');
+            listEl.classList.toggle('hidden', !willOpen);
+            chevronEl.textContent = willOpen ? '▾' : '▸';
+          }
+        }, [
+          el('span', { text: 'Forwarded Records (' + items.length + ') / 合并转发聊天记录' }),
+          chevronEl
+        ]);
+
+        return el('div', { className: 'forwarded-box' }, [toggleBtn, listEl]);
+      }
+
+      function renderContext(options) {
+        const opts = options || {};
+        const titleEl = document.getElementById('context-title');
+        const anchorBadge = document.getElementById('context-anchor-badge');
+        const windowMeta = document.getElementById('context-window-meta');
+        const jumpBtn = document.getElementById('jump-anchor-btn');
+        const stream = document.getElementById('context-stream');
+
+        clearNode(stream);
+
+        if (!state.context.anchorId || state.context.messages.length === 0) {
+          titleEl.textContent = 'Context Reader / 上下文阅读器';
+          anchorBadge.classList.add('hidden');
+          jumpBtn.classList.add('hidden');
+          windowMeta.textContent = '';
+          stream.appendChild(makeEmptyState(
+            'Select a search hit, session, or ledger item',
+            'Messages will open here with ±25 surrounding context while keeping your left-pane search state intact.'
+          ));
+          return;
+        }
+
+        titleEl.textContent = state.context.talker || 'Conversation Context';
+        anchorBadge.textContent = 'Anchor #' + state.context.anchorId;
+        anchorBadge.classList.remove('hidden');
+        jumpBtn.classList.remove('hidden');
+        windowMeta.textContent = state.context.messages.length + ' msgs loaded';
+
+        // Load earlier control
+        const earlierLabel = state.context.loadingEarlier
+          ? 'Loading earlier…'
+          : (state.context.hasEarlier ? 'Load earlier / 加载更早' : 'Start of conversation / 已到最早');
+        stream.appendChild(el('div', { className: 'context-nav-row' }, [
+          el('button', {
+            type: 'button',
+            className: 'btn btn-sm',
+            disabled: state.context.loadingEarlier || !state.context.hasEarlier,
+            text: earlierLabel,
+            onClick: () => loadContextBoundary('earlier')
+          })
+        ]));
+
+        let anchorDomNode = null;
+
+        for (const msg of state.context.messages) {
+          const isAnchor = Number(msg.id) === Number(state.context.anchorId);
+          const dir = msg.direction === 'out' ? 'dir-out' : (msg.direction === 'system' ? 'dir-system' : 'dir-in');
+
+          const headerChildren = [
+            el('span', { className: 'msg-sender', text: msg.sender || msg.talker || '—' }),
+            el('span', { className: 'mono', text: formatTimeFull(msg.create_time) }),
+            el('span', { className: 'badge badge-neutral', text: describeMsgType(msg.msg_type, msg.sub_type) }),
+            el('span', { className: 'mono', text: '#' + msg.id })
+          ];
+          if (isAnchor) {
+            headerChildren.push(el('span', { className: 'badge badge-blue', text: 'Anchor / 锚点' }));
+          }
+
+          const bubbleChildren = [];
+          if (msg.revoked_at) {
+            const revokedInfo = toDate(msg.revoked_at)
+              ? '[RECALLED · Original preserved · ' + formatTimeFull(msg.revoked_at) + ']'
+              : '[RECALLED · Original preserved / 已撤回，原消息已保留]';
+            bubbleChildren.push(el('div', { className: 'recalled-notice', text: revokedInfo }));
+          }
+
+          if (msg.display_text) {
+            bubbleChildren.push(el('div', { className: 'msg-text', text: msg.display_text }));
+          } else if (!msg.rich_payload && (!msg.forwarded_items || msg.forwarded_items.length === 0)) {
+            bubbleChildren.push(el('div', { className: 'msg-text', text: '[' + describeMsgType(msg.msg_type, msg.sub_type) + ']' }));
+          }
+
+          const richCard = renderRichPayloadCard(msg.rich_payload);
+          if (richCard) bubbleChildren.push(richCard);
+
+          const fwdBox = renderForwardedBox(msg, isAnchor);
+          if (fwdBox) bubbleChildren.push(fwdBox);
+
+          const rowEl = el('article', {
+            className: 'msg-row ' + dir + (isAnchor ? ' is-anchor' : ''),
+            dataset: { messageId: msg.id }
+          }, [
+            dir === 'dir-system' ? null : el('div', { className: 'msg-header' }, headerChildren),
+            el('div', { className: 'msg-bubble' }, bubbleChildren)
+          ]);
+
+          if (isAnchor) anchorDomNode = rowEl;
+          stream.appendChild(rowEl);
+        }
+
+        // Load later control
+        const laterLabel = state.context.loadingLater
+          ? 'Loading later…'
+          : (state.context.hasLater ? 'Load later / 加载更晚' : 'Latest message reached / 已到最新');
+        stream.appendChild(el('div', { className: 'context-nav-row' }, [
+          el('button', {
+            type: 'button',
+            className: 'btn btn-sm',
+            disabled: state.context.loadingLater || !state.context.hasLater,
+            text: laterLabel,
+            onClick: () => loadContextBoundary('later')
+          })
+        ]));
+
+        if (opts.scrollToAnchor && anchorDomNode) {
+          requestAnimationFrame(() => {
+            anchorDomNode.scrollIntoView({ block: 'center', behavior: 'smooth' });
+            const matchedFwd = anchorDomNode.querySelector('.forwarded-item.target-match');
+            if (matchedFwd) {
+              matchedFwd.scrollIntoView({ block: 'nearest' });
+            }
+          });
+        }
+      }
+
+      // =========================================================================
+      // VIEW 2: LEDGER, RECONCILIATION & DLQ
+      // =========================================================================
+      async function loadLedgerAndDlq() {
+        await Promise.all([loadTransactions(), loadDlq()]);
+      }
+
+      async function loadTransactions() {
+        const kind = document.getElementById('tx-kind-select').value;
+        state.ledger.txKind = kind;
+        const params = new URLSearchParams();
+        if (kind) params.set('tx_kind', kind);
+        params.set('limit', '100');
+
+        try {
+          const data = await apiGet('/api/transactions?' + params.toString());
+          state.ledger.summary = data.summary || {};
+          state.ledger.items = Array.isArray(data.items) ? data.items : [];
+          state.ledger.loaded = true;
+          renderLedgerSummary();
+          renderTransactionsTable();
+        } catch (err) {
+          const tbody = document.getElementById('tx-tbody');
+          clearNode(tbody);
+          tbody.appendChild(el('tr', null, [
+            el('td', { colspan: '8' }, [makeEmptyState('Failed to load transactions', err.message)])
+          ]));
+        }
+      }
+
+      function renderLedgerSummary() {
+        const s = state.ledger.summary || {};
+        document.getElementById('kpi-net-expense').textContent = formatMoney(s.net_expense_minor, 'CNY');
+        document.getElementById('kpi-gross-expense').textContent = formatMoney(s.gross_expense_minor, 'CNY');
+        document.getElementById('kpi-refunds').textContent = formatMoney(s.refund_minor, 'CNY');
+        document.getElementById('kpi-income').textContent = formatMoney(s.income_minor, 'CNY');
+        document.getElementById('kpi-discount').textContent = formatMoney(s.discount_minor, 'CNY');
+        document.getElementById('kpi-internal-transfer').textContent = formatMoney(s.internal_transfer_minor, 'CNY');
+      }
+
+      function renderTransactionsTable() {
+        const tbody = document.getElementById('tx-tbody');
+        const countBadge = document.getElementById('tx-count-badge');
+        clearNode(tbody);
+
+        const statusFilter = document.getElementById('tx-status-select').value;
+        const textFilter = document.getElementById('tx-filter-input').value.trim().toLowerCase();
+
+        const filtered = state.ledger.items.filter((tx) => {
+          if (statusFilter && tx.reconciliation_status !== statusFilter) return false;
+          if (textFilter) {
+            const hay = [
+              tx.merchant_normalized,
+              tx.title,
+              tx.item_desc,
+              tx.pay_method,
+              tx.category_id
+            ].filter(Boolean).join(' ').toLowerCase();
+            if (!hay.includes(textFilter)) return false;
+          }
+          return true;
+        });
+
+        countBadge.textContent = String(filtered.length);
+
+        if (filtered.length === 0) {
+          tbody.appendChild(el('tr', null, [
+            el('td', { colspan: '8' }, [
+              makeEmptyState('No transactions found / 暂无账单记录', 'Import an official WeChat billing CSV or sync payment notifications.')
+            ])
+          ]));
+          return;
+        }
+
+        for (const tx of filtered) {
+          const [kindCls, kindLabel] = txKindBadge(tx.tx_kind);
+          const [provCls, provLabel] = provenanceBadge(tx.reconciliation_status);
+          const cur = tx.currency || 'CNY';
+          const hasDiscount = Number(tx.discount_minor || 0) > 0;
+
+          const merchantMain = tx.merchant_normalized || tx.title || '(Unnamed Merchant)';
+          const descParts = [];
+          if (tx.title && tx.title !== merchantMain) descParts.push(tx.title);
+          if (tx.item_desc && tx.item_desc !== tx.title) descParts.push(tx.item_desc);
+
+          const amountChildren = [];
+          if (hasDiscount && Number(tx.gross_amount_minor || 0) !== Number(tx.net_amount_minor || 0)) {
+            amountChildren.push(el('span', {
+              className: 'amount-gross',
+              text: formatMoney(tx.gross_amount_minor, cur)
+            }));
+          }
+          amountChildren.push(el('span', {
+            className: 'amount-main',
+            text: formatMoney(tx.net_amount_minor, cur)
+          }));
+
+          const amountCellNodes = [el('div', null, amountChildren)];
+          if (hasDiscount) {
+            amountCellNodes.push(el('div', { style: { marginTop: '2px' } }, [
+              el('span', {
+                className: 'badge badge-purple',
+                text: '立减 -' + formatMoney(tx.discount_minor, cur)
+              })
+            ]));
+          }
+
+          const hasContext = tx.primary_message_id !== null && tx.primary_message_id !== undefined;
+          const contextBtn = hasContext
+            ? el('button', {
+                type: 'button',
+                className: 'btn btn-sm',
+                text: 'View Context / 上下文',
+                onClick: () => jumpToContext(tx.primary_message_id)
+              })
+            : el('span', { className: 'pane-sub', text: 'CSV only' });
+
+          tbody.appendChild(el('tr', null, [
+            el('td', { className: 'mono', text: formatTimeFull(tx.occurred_at) }),
+            el('td', null, [el('span', { className: kindCls, text: kindLabel })]),
+            el('td', null, [
+              el('div', { className: 'tx-merchant', text: merchantMain }),
+              descParts.length ? el('div', { className: 'tx-desc', text: descParts.join(' · ') }) : null
+            ]),
+            el('td', { text: tx.pay_method || '—' }),
+            el('td', { className: 'amount-cell' }, amountCellNodes),
+            el('td', null, [
+              tx.category_id
+                ? el('span', { className: 'badge badge-neutral', text: tx.category_id })
+                : el('span', { className: 'pane-sub', text: '—' })
+            ]),
+            el('td', null, [el('span', { className: provCls, text: provLabel })]),
+            el('td', null, [contextBtn])
+          ]));
+        }
+      }
+
+      async function loadDlq() {
+        try {
+          const data = await apiGet('/api/dlq');
+          state.ledger.dlqItems = Array.isArray(data.items) ? data.items : [];
+          renderDlq();
+        } catch (err) {
+          const body = document.getElementById('dlq-body');
+          clearNode(body);
+          body.appendChild(makeEmptyState('Failed to load DLQ', err.message));
+        }
+      }
+
+      function renderDlq() {
+        const panel = document.getElementById('dlq-panel');
+        const badge = document.getElementById('dlq-count-badge');
+        const body = document.getElementById('dlq-body');
+        clearNode(body);
+
+        const items = state.ledger.dlqItems;
+        const pendingCount = items.filter((i) => i.status === 'pending').length;
+
+        panel.classList.toggle('has-items', items.length > 0);
+        if (pendingCount > 0) {
+          badge.className = 'badge badge-red';
+          badge.textContent = pendingCount + ' pending';
+        } else if (items.length > 0) {
+          badge.className = 'badge badge-amber';
+          badge.textContent = items.length + ' recorded';
+        } else {
+          badge.className = 'badge badge-green';
+          badge.textContent = '0 pending · All templates parsed';
+        }
+
+        if (items.length === 0) {
+          body.appendChild(el('div', {
+            className: 'pane-sub',
+            text: 'No unparsed payment/service notifications in queue. Zero silent template failures.'
+          }));
+          return;
+        }
+
+        const tbody = el('tbody');
+        for (const item of items) {
+          const statusCls = item.status === 'pending'
+            ? 'badge badge-red'
+            : (item.status === 'resolved' ? 'badge badge-green' : 'badge badge-neutral');
+          tbody.appendChild(el('tr', null, [
+            el('td', { className: 'mono', text: '#' + item.dlq_id }),
+            el('td', null, [
+              item.message_id
+                ? el('button', {
+                    type: 'button',
+                    className: 'btn btn-sm',
+                    text: 'Msg #' + item.message_id,
+                    onClick: () => jumpToContext(item.message_id)
+                  })
+                : el('span', { className: 'mono', text: '—' })
+            ]),
+            el('td', { className: 'mono', text: item.parser_version || '—' }),
+            el('td', { text: item.failure_reason || 'Unknown reason' }),
+            el('td', null, [el('span', { className: statusCls, text: item.status || 'pending' })])
+          ]));
+        }
+
+        body.appendChild(el('div', { className: 'table-wrap' }, [
+          el('table', null, [
+            el('thead', null, [
+              el('tr', null, [
+                el('th', { text: 'DLQ ID' }),
+                el('th', { text: 'Message' }),
+                el('th', { text: 'Parser Version' }),
+                el('th', { text: 'Failure Reason / 失败原因' }),
+                el('th', { text: 'Status' })
+              ])
+            ]),
+            tbody
+          ])
+        ]));
+      }
+
+      async function uploadOfficialCsv(file) {
+        if (!file) return;
+        const pickBtn = document.getElementById('csv-pick-btn');
+        const reportEl = document.getElementById('csv-import-report');
+        pickBtn.disabled = true;
+        pickBtn.textContent = 'Importing…';
+
+        try {
+          const res = await fetch('/api/import/official-csv', {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/csv; charset=utf-8' },
+            body: file,
+            credentials: 'same-origin'
+          });
+          if (!res.ok) {
+            const text = await res.text().catch(() => '');
+            throw new Error('HTTP ' + res.status + (text ? ': ' + text.slice(0, 140) : ''));
+          }
+          const report = await res.json();
+          clearNode(reportEl);
+          reportEl.classList.remove('hidden');
+          reportEl.appendChild(el('strong', { text: 'Import complete (' + file.name + '):' }));
+          const metrics = [
+            'rows_parsed: ' + formatNumber(report.rows_parsed),
+            'observations: ' + formatNumber(report.observations_inserted),
+            'auto_matched: ' + formatNumber(report.auto_matched),
+            'needs_review: ' + formatNumber(report.needs_review),
+            'new_transactions: ' + formatNumber(report.new_transactions)
+          ];
+          for (const m of metrics) {
+            reportEl.appendChild(el('span', { className: 'mono', text: m }));
+          }
+          showToast('CSV reconciled successfully.', 'success');
+          await Promise.all([loadLedgerAndDlq(), loadHealth()]);
+        } catch (err) {
+          showToast('CSV import failed: ' + err.message, 'error');
+        } finally {
+          pickBtn.disabled = false;
+          pickBtn.textContent = 'Choose CSV / 选择文件';
+        }
+      }
+
+      async function downloadExport(endpoint, defaultFilename) {
+        try {
+          const res = await fetch(endpoint, { method: 'GET', credentials: 'same-origin' });
+          if (!res.ok) {
+            const text = await res.text().catch(() => '');
+            throw new Error('HTTP ' + res.status + (text ? ': ' + text.slice(0, 120) : ''));
+          }
+          const blob = await res.blob();
+          const url = URL.createObjectURL(blob);
+          const a = el('a', { href: url, download: defaultFilename });
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          showToast('Downloaded ' + defaultFilename, 'success');
+        } catch (err) {
+          showToast('Export failed: ' + err.message, 'error');
+        }
+      }
+
+      // =========================================================================
+      // VIEW 3: SESSIONS
+      // =========================================================================
+      async function loadSessions() {
+        try {
+          const data = await apiGet('/api/sessions?limit=100');
+          state.sessions.items = Array.isArray(data.items) ? data.items : [];
+          state.sessions.loaded = true;
+          updateTalkerDatalist(state.sessions.items.map((s) => s.talker));
+          renderSessions();
+        } catch (err) {
+          const list = document.getElementById('sessions-list');
+          clearNode(list);
+          list.appendChild(makeEmptyState('Failed to load sessions', err.message));
+        }
+      }
+
+      function renderSessions() {
+        const list = document.getElementById('sessions-list');
+        const badge = document.getElementById('sessions-count-badge');
+        clearNode(list);
+
+        const q = document.getElementById('sessions-filter-input').value.trim().toLowerCase();
+        const filtered = state.sessions.items.filter((s) => {
+          if (!q) return true;
+          return String(s.talker || '').toLowerCase().includes(q);
+        });
+
+        badge.textContent = String(filtered.length);
+
+        if (filtered.length === 0) {
+          list.appendChild(makeEmptyState('No sessions found / 暂无会话'));
+          return;
+        }
+
+        for (const sess of filtered) {
+          const nameChildren = [document.createTextNode(sess.talker || '(unknown)')];
+          if (sess.is_pinned) {
+            nameChildren.push(el('span', { className: 'badge badge-amber', text: 'Pinned' }));
+          }
+
+          list.appendChild(el('button', {
+            type: 'button',
+            className: 'session-row',
+            onClick: () => {
+              if (sess.last_message_id) {
+                jumpToContext(sess.last_message_id);
+              } else {
+                document.getElementById('talker-input').value = sess.talker || '';
+                switchView('search');
+                runSearch();
+              }
+            }
+          }, [
+            el('div', { className: 'session-left' }, [
+              el('div', { className: 'session-name' }, nameChildren),
+              el('div', {
+                className: 'session-sub',
+                text: sess.last_message_id ? ('last_message_id #' + sess.last_message_id) : 'no messages yet'
+              })
+            ]),
+            el('div', { className: 'session-right' }, [
+              el('span', { className: 'badge badge-neutral mono', text: formatNumber(sess.message_count) + ' msgs' }),
+              el('span', {
+                className: 'hit-time',
+                text: formatTimeCompact(sess.last_message_at),
+                title: formatTimeFull(sess.last_message_at)
+              })
+            ])
+          ]));
+        }
+      }
+
+      // =========================================================================
+      // Event Wiring & Bootstrap
+      // =========================================================================
+      function bindEvents() {
+        // Navigation tabs
+        document.querySelectorAll('.nav-tab').forEach((btn) => {
+          btn.addEventListener('click', () => switchView(btn.dataset.view));
+        });
+
+        // SSE status pill opens diagnostics view
+        document.getElementById('sse-pill').addEventListener('click', () => {
+          switchView('sessions');
+        });
+
+        // View 1: Search & Filter bar
+        const searchInput = document.getElementById('search-input');
+        const talkerInput = document.getElementById('talker-input');
+        const msgTypeSelect = document.getElementById('msg-type-select');
+
+        function scheduleSearch() {
+          if (state.search.debounceTimer) clearTimeout(state.search.debounceTimer);
+          state.search.debounceTimer = setTimeout(() => {
+            state.search.debounceTimer = null;
+            runSearch();
+          }, SEARCH_DEBOUNCE_MS);
+        }
+
+        searchInput.addEventListener('input', () => {
+          document.getElementById('search-clear-btn').classList.toggle('hidden', searchInput.value.length === 0);
+          scheduleSearch();
+        });
+        searchInput.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            if (state.search.debounceTimer) clearTimeout(state.search.debounceTimer);
+            runSearch();
+          }
+        });
+        document.getElementById('search-clear-btn').addEventListener('click', () => {
+          searchInput.value = '';
+          searchInput.focus();
+          runSearch();
+        });
+
+        talkerInput.addEventListener('input', scheduleSearch);
+        talkerInput.addEventListener('change', () => runSearch());
+        msgTypeSelect.addEventListener('change', () => runSearch());
+
+        document.getElementById('search-btn').addEventListener('click', () => runSearch());
+        document.getElementById('search-reset-btn').addEventListener('click', () => {
+          searchInput.value = '';
+          talkerInput.value = '';
+          msgTypeSelect.value = '';
+          state.search.baseFacets = [];
+          runSearch();
+        });
+
+        // Syntax hint chips
+        document.querySelectorAll('.hint-chip').forEach((chip) => {
+          chip.addEventListener('click', () => {
+            const token = chip.dataset.insert || '';
+            const cur = searchInput.value;
+            const sep = cur.length > 0 && !cur.endsWith(' ') ? ' ' : '';
+            searchInput.value = cur + sep + token;
+            searchInput.focus();
+            document.getElementById('search-clear-btn').classList.remove('hidden');
+            if (!token.endsWith(':')) {
+              runSearch();
+            }
+          });
+        });
+
+        // Jump to anchor in context reader
+        document.getElementById('jump-anchor-btn').addEventListener('click', () => {
+          const anchor = document.querySelector('#context-stream .msg-row.is-anchor');
+          if (anchor) anchor.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        });
+
+        // Keyboard shortcuts: '/' focuses search, ArrowUp/ArrowDown navigate hits
+        document.addEventListener('keydown', (e) => {
+          const tag = document.activeElement && document.activeElement.tagName;
+          const isEditing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+          if (e.key === '/' && !isEditing && state.activeView === 'search') {
+            e.preventDefault();
+            searchInput.focus();
+            searchInput.select();
+          } else if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && !isEditing && state.activeView === 'search' && state.search.hits.length > 0) {
+            e.preventDefault();
+            const delta = e.key === 'ArrowDown' ? 1 : -1;
+            const nextIdx = Math.max(0, Math.min(state.search.hits.length - 1, state.search.activeHitIndex + delta));
+            const hit = state.search.hits[nextIdx];
+            if (hit) {
+              state.search.activeHitIndex = nextIdx;
+              renderHits();
+              loadContext(hit.message_id, { hitKind: hit.hit_kind || 'message', targetRef: hit.target_ref || '' });
+              const activeCard = document.querySelector('#hits-body .hit-card.active');
+              if (activeCard) activeCard.scrollIntoView({ block: 'nearest' });
+            }
+          }
+        });
+
+        // View 2: Ledger & CSV Import / Export
+        const fileInput = document.getElementById('csv-file-input');
+        const dropzone = document.getElementById('csv-dropzone');
+
+        document.getElementById('csv-pick-btn').addEventListener('click', () => fileInput.click());
+        fileInput.addEventListener('change', () => {
+          if (fileInput.files && fileInput.files[0]) {
+            uploadOfficialCsv(fileInput.files[0]);
+            fileInput.value = '';
+          }
+        });
+
+        dropzone.addEventListener('dragover', (e) => {
+          e.preventDefault();
+          dropzone.classList.add('drag-over');
+        });
+        dropzone.addEventListener('dragleave', () => {
+          dropzone.classList.remove('drag-over');
+        });
+        dropzone.addEventListener('drop', (e) => {
+          e.preventDefault();
+          dropzone.classList.remove('drag-over');
+          if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
+            uploadOfficialCsv(e.dataTransfer.files[0]);
+          }
+        });
+
+        document.getElementById('export-beancount-btn').addEventListener('click', () => {
+          downloadExport('/api/export/beancount', 'wx-db-ledger.beancount');
+        });
+        document.getElementById('export-csv-btn').addEventListener('click', () => {
+          downloadExport('/api/export/csv', 'wx-db-ledger.csv');
+        });
+        document.getElementById('ledger-refresh-btn').addEventListener('click', () => loadLedgerAndDlq());
+        document.getElementById('dlq-refresh-btn').addEventListener('click', () => loadDlq());
+
+        document.getElementById('tx-kind-select').addEventListener('change', () => loadTransactions());
+        document.getElementById('tx-status-select').addEventListener('change', () => renderTransactionsTable());
+        document.getElementById('tx-filter-input').addEventListener('input', () => renderTransactionsTable());
+
+        // View 3: Sessions & Diagnostics
+        document.getElementById('sessions-filter-input').addEventListener('input', () => renderSessions());
+        document.getElementById('sessions-refresh-btn').addEventListener('click', () => loadSessions());
+        document.getElementById('health-refresh-btn').addEventListener('click', () => loadHealth());
+        document.getElementById('sse-reconnect-btn').addEventListener('click', () => probeAndReconnectSse(true));
+
+        // Network & Page Visibility Probes for Resumable SSE
+        window.addEventListener('online', () => {
+          probeAndReconnectSse(true);
+        });
+        window.addEventListener('offline', () => {
+          closeSseSource();
+          setSseStatus('offline');
+        });
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible') {
+            probeAndReconnectSse(false);
+          }
+        });
+      }
+
+      async function boot() {
+        initTheme();
+        loadSseCursor();
+        bindEvents();
+        renderContext({ scrollToAnchor: false });
+        updateSsePill();
+
+        // Fetch initial health to sync db_epoch before opening SSE
+        await loadHealth();
+        connectSse();
+
+        // Populate initial search workbench & talker autocomplete
+        runSearch();
+        loadSessions();
+      }
+
+      boot();
+    })();
+  </script>
+</body>
+</html>
