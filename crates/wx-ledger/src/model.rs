@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ledger::ids::ScopedId;
-use crate::ledger::money::Money;
+use crate::ids::ScopedId;
+use crate::money::Money;
 
 /// High-level kind of an input [`Observation`].
 #[derive(
@@ -236,7 +236,7 @@ fn default_true() -> bool {
     true
 }
 
-/// Immutable input fact consumed by [`crate::ledger::reconcile`].
+/// Immutable input fact consumed by [`crate::reconcile`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Observation {
     /// Immutable unique observation identifier.
@@ -668,7 +668,7 @@ pub struct ReconcileStats {
     pub issues: usize,
 }
 
-/// Complete deterministic V2 ledger projection report returned by [`crate::ledger::reconcile`].
+/// Complete deterministic V2 ledger projection report returned by [`crate::reconcile`].
 ///
 /// Contains NO dimensionless cross-currency sum: every monetary total is strictly grouped
 /// by ISO-4217 currency in `totals_by_currency`.

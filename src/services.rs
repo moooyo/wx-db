@@ -1,10 +1,18 @@
 //! Owner-facing application adapters. Ledger and name failures do not change the archive.
 use crate::{
     contacts::{Alias, Names},
-    ledger::{self, ManualRevision, Observation},
-    Archive, Catalog, Fact,
+    Catalog,
 };
-use anyhow::{ensure, Result};
+use anyhow::Result;
+
+#[cfg(feature = "ledger")]
+use crate::{
+    ledger::{self, ManualRevision, Observation},
+    Archive, Fact,
+};
+#[cfg(feature = "ledger")]
+use anyhow::ensure;
+#[cfg(feature = "ledger")]
 use std::io::Read;
 
 impl Catalog {
@@ -31,6 +39,7 @@ impl Catalog {
         )
     }
 }
+#[cfg(feature = "ledger")]
 impl Archive {
     pub fn ledger(&self) -> Result<ledger::Report> {
         let mut observations = vec![];

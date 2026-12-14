@@ -314,8 +314,10 @@ enum Cmd {
         input: PathBuf,
     },
     /// Compute the ledger from stored statement objects.
+    #[cfg(feature = "ledger")]
     Ledger,
     /// Export confirmed accounting results to stdout.
+    #[cfg(feature = "ledger")]
     LedgerExport {
         #[arg(value_enum)]
         format: LedgerFormat,
@@ -348,6 +350,7 @@ enum Cmd {
         room: Option<String>,
     },
 }
+#[cfg(feature = "ledger")]
 #[derive(clap::ValueEnum, Clone)]
 enum LedgerFormat {
     Csv,
@@ -977,7 +980,9 @@ fn main() -> Result<()> {
             };
             output(a.append(&[serde_json::to_vec(&f)?])?)
         }
+        #[cfg(feature = "ledger")]
         Cmd::Ledger => output(a.ledger()?),
+        #[cfg(feature = "ledger")]
         Cmd::LedgerExport { format } => {
             let report = a.ledger()?;
             let mut out = BufWriter::new(io::stdout().lock());

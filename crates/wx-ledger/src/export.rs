@@ -673,7 +673,7 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ledger::{
+    use crate::{
         reconcile, AnchorRef, FxLeg, ManualRevisionOp, Observation, ObservationStatus, Posting,
         ScopedId, TxKind, WECHAT_PAY_PROVIDER,
     };
@@ -1101,7 +1101,7 @@ mod tests {
 
     #[test]
     fn datetime_formatting_roundtrips_with_csv_parser() {
-        use crate::ledger::csv::parse_datetime_with_offset;
+        use crate::csv::parse_datetime_with_offset;
 
         let cases = [
             (

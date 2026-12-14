@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/wx-ledger"]
+resolver = "2"
+
 [package]
 name = "wx-db"
 version = "0.2.0"
@@ -5,6 +9,10 @@ edition = "2021"
 rust-version = "1.89"
 license = "MIT"
 description = "Local-first personal archive and searchable catalog"
+
+[features]
+default = ["ledger"]
+ledger = ["dep:wx-ledger"]
 
 [dependencies]
 age = { version = "=0.12.0", default-features = false }
@@ -32,4 +40,5 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal
 tokio-util = { version = "0.7", features = ["io"] }
 url = "=2.5.9"
 uuid = { version = "1", features = ["v4"] }
+wx-ledger = { path = "crates/wx-ledger", optional = true }
 zstd = { version = "=0.13.6", default-features = false }

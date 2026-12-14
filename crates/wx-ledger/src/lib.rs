@@ -1,7 +1,6 @@
-//! Pure V2 ledger projection and statement parser.
+//! Pure personal ledger projection, statement parser, and exporter.
 //!
-//! Implements the M5 finance contract from `docs/archive-v2-architecture.md` and
-//! `docs/archive-v2-plan.md` (regression gates R15–R18):
+//! Optional workspace crate for `wx-db` (see `ARCHITECTURE.md`):
 //!
 //! - **Pure & deterministic:** no I/O, clocks, or random IDs inside replay; any
 //!   permutation of input [`Observation`]s yields the exact same [`Report`].
@@ -73,6 +72,8 @@
 //!   "stats": { "input_observations": 1, "confirmed_settlements": 1, "journal_entries": 1 }
 //! }
 //! ```
+
+#![forbid(unsafe_code)]
 
 pub mod csv;
 pub mod export;

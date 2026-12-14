@@ -7,12 +7,12 @@
 use anyhow::{anyhow, Result};
 use regex::Regex;
 
-use crate::ledger::ids::{deterministic_id, ScopedId};
-use crate::ledger::model::{
+use crate::ids::{deterministic_id, ScopedId};
+use crate::model::{
     Direction, Observation, ObservationKind, ObservationStatus, ParseIssue, ParseIssueCode,
     SourceLocator, StatementControl, StatementControlBucket, TxKind,
 };
-use crate::ledger::money::{Money, MoneyError};
+use crate::money::{Money, MoneyError};
 
 /// Parser version stamped on CSV-derived financial observations.
 pub const PARSER_VERSION: &str = "wxcsv-v2";

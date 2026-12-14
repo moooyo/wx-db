@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use anyhow::{anyhow, Result};
 
-use crate::ledger::ids::{deterministic_id, IdKind, ScopedId};
-use crate::ledger::model::{
+use crate::ids::{deterministic_id, IdKind, ScopedId};
+use crate::model::{
     AllocationSource, AnchorRef, CurrencyBalanceCheck, CurrencySummary, DecisionOutcome,
     DecisionStatus, Direction, Issue, IssueKind, JournalEntry, ManualRevision, ManualRevisionOp,
     MatchCandidate, MatchCandidateKind, Observation, ObservationKind, ObservationStatus,
@@ -21,7 +21,7 @@ use crate::ledger::model::{
     RefundAllocation, RejectedMatch, RejectedMatchReason, Report, Settlement, SettlementStatus,
     StatementControl, StatementControlBucket, StatementControlReport, StatusRecord, TxKind,
 };
-use crate::ledger::money::{currency_scale, Money};
+use crate::money::{currency_scale, Money};
 
 /// Reconcile a slice of immutable [`Observation`] records into a deterministic V2 [`Report`].
 ///

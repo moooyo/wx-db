@@ -1,7 +1,7 @@
 //! Regression tests for M5 Ledger (R15–R18), statement CSV parsing, precision rejection,
 //! multi-currency posting balance, and permutation invariance.
 
-use crate::ledger::{
+use crate::{
     parse_statement, reconcile, AnchorRef, DecisionStatus, Direction, FxLeg, IdKind, IssueKind,
     ManualRevisionOp, MatchCandidateKind, Money, MoneyError, Observation, ObservationStatus,
     ParseIssueCode, PendingRefundStatus, Posting, RejectedMatchReason, ScopedId, SettlementStatus,
@@ -944,6 +944,6 @@ fn statement_csv_parses_quotes_newlines_control_mismatch_and_serializes_report_j
 
     // Verify JSON serialization round-trip of Report.
     let json = serde_json::to_string_pretty(&rep).unwrap();
-    let decoded: crate::ledger::Report = serde_json::from_str(&json).unwrap();
+    let decoded: crate::Report = serde_json::from_str(&json).unwrap();
     assert_eq!(decoded, rep);
 }

@@ -10,7 +10,8 @@ pub mod custody;
 pub mod delivery;
 pub mod inbox;
 pub mod journal;
-pub mod ledger;
+#[cfg(feature = "ledger")]
+pub use wx_ledger as ledger;
 pub mod lexical;
 pub mod media;
 pub mod mhtml;
