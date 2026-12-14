@@ -2,6 +2,8 @@
 
 A local-first personal archive and searchable catalog. This greenfield Rust implementation is for **fresh, owner-controlled archives**. Do not use it as the only copy of personal data. The prototype's commands, databases and deployment units are not supported. This build reads explicitly provided JSONL, statement CSV and object files. It does not discover, open or modify live WeChat accounts.
 
+[Architecture review](ARCHITECTURE.md) · [Open decisions](ARCHITECTURE.md#9-decisions-still-open) · [Delivery plan](docs/personal-archive.md#delivery-order) · [Implemented behavior](docs/current-format.md)
+
 ## Try a complete synthetic archive
 
 ```sh
@@ -76,6 +78,6 @@ cargo run --release --locked --example lexical_bench -- --docs 100000
 
 ## Architecture and delivery
 
-Start with the [shared architecture and push example](docs/archive-v2-architecture.md#one-archive-three-responsibilities). The [object vault](docs/object-vault-architecture.md) defines what is preserved, the [received-publication contract](docs/publication-archive.md) describes WeChat pushes and offline articles, and the [long-running contract](docs/long-running-architecture.md) covers supervision, repair and protection. The [search contract](docs/search-architecture.md) keeps result sets independent.
+Start with the [personal archive design](ARCHITECTURE.md), [delivery order](docs/personal-archive.md#delivery-order) and [code removal audit](docs/removal-audit.md). One Mac can queue approved inputs for one Linux archive, or a single machine can import and read locally. The older V2 milestone and operational checklists are reference material, not additional release requirements.
 
-These are targets. The current binary does not collect live pushes or fetch articles. See the [integrated delivery order](docs/archive-v2-plan.md#9-integrated-delivery-order), [implemented format](docs/current-format.md) and [verification report](docs/v2-progress.md) before relying on any capability. The earlier prototype research, handoff and deployment guide are historical only.
+See the [implemented format](docs/current-format.md) and [verification report](docs/v2-progress.md) for what runs today. Live push collection, automatic article fetching and the proposed Restic workflow are not implemented. The earlier prototype research, handoff and deployment guide are historical only.

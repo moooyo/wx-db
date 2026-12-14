@@ -1,6 +1,6 @@
 # Object vault: identity, custody and recovery
 
-**Target contract · 2026-12-15.** Part of the [archive architecture](archive-v2-architecture.md). The [plan](archive-v2-plan.md#9-integrated-delivery-order) owns delivery and sign-off. This is a logical schema, not the [implemented format](current-format.md#recovery). It applies to messages, [articles](publication-archive.md), statements, owner imports and retained derivatives. The [operating contract](long-running-architecture.md) governs supervision, capacity and removal.
+**Design reference · 2026-12-15.** The [personal design](../ARCHITECTURE.md) retains the shared object store, position identity, verified publication and explicit repair for messages, [articles](publication-archive.md), statements and retained derivatives. Multi-replica management, automated proof policies and the older delivery gates are not required. This is a logical schema, not the [implemented format](current-format.md#recovery).
 
 ## 1. What the vault promises
 

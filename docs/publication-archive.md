@@ -1,6 +1,6 @@
 # Received WeChat publications
 
-**Target contract · 2026-12-15.** An independently qualified application of the [archive](archive-v2-architecture.md), [shared vault](object-vault-architecture.md), [search contract](search-architecture.md) and [operating contract](long-running-architecture.md). See the [delivery order](archive-v2-plan.md#9-integrated-delivery-order) and [actual capability report](v2-progress.md). Not a live connector or a deployed service.
+**Design reference · 2026-12-15.** The [personal plan](personal-archive.md#delivery-order) retains the received-push boundary, [shared vault](object-vault-architecture.md) and [separate search results](search-architecture.md). The extended scenarios below are not prerequisites for chat or offline imports. See the [actual capability report](v2-progress.md). This is not a live connector or a deployed service.
 
 ## 1. Product boundary
 

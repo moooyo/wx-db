@@ -1,8 +1,8 @@
 # Long-running archive contract
 
-**Normative design, 2026-12-15.** This extends the [archive invariants](archive-v2-architecture.md). The [release plan](archive-v2-plan.md) owns ordering and sign-off; [development evidence](v2-progress.md) distinguishes working behavior from targets. LR identifiers are work packages within M0–M7, not new milestones. L identifiers are operational acceptance scenarios. Nothing in this specification authorizes deleting data, changing an installed service or publishing a backup.
+**Historical operating scenarios · 2026-12-15.** The [personal plan](personal-archive.md#delivery-order) supersedes the availability targets, protection automation and mandatory qualification runs below. Use LR and L cases to investigate relevant regressions, not as a second backlog. See [development evidence](v2-progress.md) for actual behavior. Nothing here authorizes deleting data, changing an installed service or publishing a backup.
 
-The [vault contract](object-vault-architecture.md) defines exact subjects, publication, health and proof transitions. The [received-push contract](publication-archive.md) defines article eligibility and offline completeness. Apply the [integrated delivery order](archive-v2-plan.md#9-integrated-delivery-order) to both. The operating rules here apply even if articles are disabled.
+See the [vault](object-vault-architecture.md) for object identities and the [received-push design](publication-archive.md) for offline completeness. A receipt is still not permission to delete.
 
 ## 1. Ownership and readiness
 

@@ -1,6 +1,6 @@
 # Search architecture: one request contract, distinct result sets
 
-**Status:** Cross-component contract for the [final architecture](archive-v2-architecture.md) and [release gates](archive-v2-plan.md). See [delivery evidence](v2-progress.md) for the implemented subset. The [article reading and retrieval contract](publication-archive.md#5-revision-selection-reading-and-search) applies only when that independently gated domain is enabled. Companion specs cover [message retrieval](tantivy-index-design.md), [name resolution](contact-search-design.md), [optional typo suggestions](fuzzy-search-design.md) and the [release plan](archive-v2-plan.md). This document governs how those components compose. It does not replace their analyzers or introduce a second full-text backend.
+**Search semantics reference.** The [personal design](../ARCHITECTURE.md) keeps Tantivy as the only full-text backend and separates [messages](tantivy-index-design.md), [names](contact-search-design.md), [suggestions](fuzzy-search-design.md) and [articles](publication-archive.md#5-revision-selection-reading-and-search). Earlier milestone numbers, separate name indexing and optional clients are not delivery requirements. See [delivery evidence](v2-progress.md) for the implemented subset.
 
 ## 1. Ownership and scope
 

@@ -1,12 +1,8 @@
 # wx-db V2 — Archive architecture
 
-**Status:** Normative design baseline · 2026-12-15 · implementation in progress, release qualification pending.
+**Extended V2 reference · 2026-12-15.** The [personal architecture](../ARCHITECTURE.md) and [delivery plan](personal-archive.md) supersede this baseline. Use the examples below for data semantics and the [operational scenarios](long-running-architecture.md) for regression analysis, not as mandatory service levels or release gates. No receipt rank or high-water mark permits deletion.
 
-**Long-running operation:** The [long-running archive contract](long-running-architecture.md) is part of this design. It governs readiness, workload isolation, multi-dimensional recovery points, protection evidence, storage pressure, safe reclamation and upgrades. It takes precedence over any interpretation of a receipt rank or single high-water mark as permission to delete data.
-
-**Scope:** Greenfield implementation, fresh archives only.
-
-**Next:** [Integrated delivery order and release gates](archive-v2-plan.md#9-integrated-delivery-order). For what runs today use the [format guide](current-format.md) and [evidence report](v2-progress.md), not the target contracts below.
+**Scope:** Fresh archives only. For what runs today use the [format guide](current-format.md) and [evidence report](v2-progress.md).
 
 ## One archive, three responsibilities
 
@@ -34,7 +30,7 @@ Build a local-first personal archive that remains intelligible without the origi
 
 **End-to-end example:** Capture observes a message referencing a voice recording. Archive commits the observation and attachment declaration, then issues a fact receipt. Catalog can display the message as missing its recording. After the vault publishes verified bytes and Archive records the binding, the object can receive a distinct receipt. A later transcript is linked by its input object and selected version; Catalog invalidates every affected message. Tantivy replaces each root and publishes the new visible cut. Without a model the original remains readable; without a search reader the timeline still works. A restore must reproduce the placements, retained transcript and any outstanding obligations, not just the total message count.
 
-**Document authority:** this document defines storage, scope and invariants. The [plan](archive-v2-plan.md) is the only milestone numbering and release checklist. The [search contract](search-architecture.md) governs composition; its [Tantivy](tantivy-index-design.md), [contact](contact-search-design.md) and [suggestion](fuzzy-search-design.md) specifications govern individual paths. Prototype notes and timings are historical evidence only.
+**Related references:** [previous plan](archive-v2-plan.md), [search composition](search-architecture.md), [Tantivy](tantivy-index-design.md), [contacts](contact-search-design.md) and [suggestions](fuzzy-search-design.md). The [personal plan](personal-archive.md#delivery-order) decides which features to implement.
 
 **V2 is a design name, not an upgrade path.** There is one implementation and one current format. The previous prototype imposes no schema, ID, crate, API, CLI, configuration, storage-layout or deployment constraints. No migration, legacy readers, compatibility shims, dual writes or parallel runtimes. Historical experiments supply test cases, not expected behavior. Reuse an isolated component only if it meets the new contract.
 

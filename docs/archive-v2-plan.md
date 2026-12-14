@@ -1,6 +1,6 @@
 # wx-db V2 — Implementation and release plan
 
-**Status:** Implementation in progress · 2026-12-15. No release gate has been signed off. Start with [integrated delivery order](#9-integrated-delivery-order), [publication delivery](#10-publication-delivery) and the [evidence report](v2-progress.md).
+**Superseded · 2026-12-15.** Use the [personal delivery order](personal-archive.md#delivery-order) for all new work. This document preserves the original scenarios and identifiers cited by the [evidence report](v2-progress.md). Its gates, qualification runs and implementation sequence are historical, not an additional checklist. Superseding a gate does not mean it passed.
 
 **Scope:** Greenfield implementation. `ae167d4` is historical context for the counterexamples only.
 
@@ -8,7 +8,7 @@
 
 ## Start here
 
-Use **M0–M8** as the only milestone IDs. They describe deliverables, not nine sequential sprints. The first runnable product is a searchable, independently restorable text archive, not a framework with empty adapters. The first operational release adds continuous capture, names, original media, coverage, Web and CLI. Accounting, received publications and intelligent retrieval are separately qualified capabilities.
+The original plan used **M0–M8** as milestone IDs. They describe deliverables, not nine sequential sprints. The first runnable product is a searchable, independently restorable text archive, not a framework with empty adapters. The first operational release adds continuous capture, names, original media, coverage, Web and CLI. Accounting, received publications and intelligent retrieval are separately qualified capabilities.
 
 | Release decision | Required evidence | No-go examples |
 |---|---|---|
@@ -228,7 +228,7 @@ Publish hardware, storage, OS, build, dataset mix, warm-up, concurrency, sample 
 
 ## 7. Long-running work packages
 
-The [long-running contract](long-running-architecture.md) is normative. LR01–LR20 refine M0–M7, not a replacement for the existing regression and search gates. Prioritize the safety wave, then the protection and lifecycle wave, then operational qualification. Runtime scaffolding needed for an earlier wave may land early. Gate B requires the applicable source, delivery and recovery invariants. Gate C requires every applicable LR outcome and the [operational scenarios](#8-operational-acceptance) on the actual release candidate. Record any optional disabled surface separately; a blocked shared invariant is a no-go. No deployment, data deletion or new storage destination is authorized by this plan.
+The former [long-running contract](long-running-architecture.md) grouped LR01–LR20 under M0–M7. The original Gate C included the [operational scenarios](#8-operational-acceptance) below. Use them selectively when changing the relevant behavior. No deployment, data deletion or new storage destination is authorized by this plan.
 
 | ID | Milestone | Deliverable and exit evidence |
 |---|---|---|
@@ -274,7 +274,7 @@ Existing restart-and-restore loops contribute to L03, not L01. Isolated view pro
 
 ## 9. Integrated delivery order
 
-One backlog, not three products. M0–M8 remain the only milestones. LR packages specify operating outcomes, OV packages implement the shared vault, and PA packages consume it. Where LR and OV overlap, ship **one** implementation and cite the same evidence against both obligations. The earlier article storage proposals are absorbed here, not a second storage track. OI, AF and L are test registers, not estimates of completion. [Current evidence and open defects](v2-progress.md#gate-status-and-next-work) take precedence over plans when describing availability.
+This former sequence maps LR operating outcomes, OV shared storage and PA publication work to M0–M8. OI, AF and L are test registers, not estimates of completion. Use the [personal delivery order](personal-archive.md#delivery-order) for priorities and [current evidence and open defects](v2-progress.md#gate-status-and-next-work) for availability.
 
 | Sequence | Required work | Parallel work and stop condition |
 |---|---|---|
