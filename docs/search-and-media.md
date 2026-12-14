@@ -1,0 +1,73 @@
+# Search, Contacts, Media Playback & Optional Enrichment
+
+**Companion to [ARCHITECTURE.md](../ARCHITECTURE.md)**
+
+---
+
+## 1. Unified Tantivy Full-Text Index
+
+`wx-db` maintains **one disposable Tantivy index** under `views/tantivy/` covering both **messages** and **captured articles**. `archive.db` and `objects/` work completely independently of Tantivy; if `views/tantivy/` is missing or damaged, `wx-db rebuild` recreates it offline from `archive.db`.
+
+### Document Contract
+- **One live document per logical entity:** `doc_key = (entity_kind, entity_id)` where `entity_kind` is `message` (`0`) or `article` (`1`) and `entity_id` is the SQLite integer primary key (`messages.id` or `articles.id`).
+- **Message fields:**
+  - Exact filter & sort fast fields: `entity_kind`, `entity_id`, `room_ord`, `sender_ord`, `sent_ts`, `sort_seq`, `has_image`, `has_attachment`.
+  - Separate multi-valued text field families (never concatenated across independent passages):
+    - `body_{pair,unit}` — message text + owner note/tags
+    - `forward_{pair,unit}` — each forwarded child passage as a separate value
+    - `ocr_{pair,unit}` — selected OCR text from attached blobs (one value per image)
+    - `voice_{pair,unit}` — speech transcript text from attached audio/video blobs
+- **Article fields:** `entity_kind = 1`, `entity_id`, `publisher_ord`, `published_ts`, `body_{pair,unit}` (title, author, `body_text`, note/tags).
+
+### Chinese & Mixed-Script Analysis (`mixed-clause-v1`)
+Directly reuses the proven `src/lexical/{analyzer,collector,schema}.rs` implementation and golden fixtures (`docs/tantivy-mixed-fixtures.json`, `docs/search-contract-fixtures.json`):
+- **Units:** single Han scalar, maximal ASCII letter run (lowercased), or maximal ASCII digit run (preserving leading zeros); `.`, `-`, `_` are kept as distinct units only directly between ASCII alphanumerics (`微信4.2.1`, `AB-0012`). Full-width ASCII (`U+FF01..=FF5E`) folds to ASCII without global NFKC or Simplified/Traditional conflation.
+- **Soft space bridging:** horizontal spaces bridge only between *different* unit classes (`A 座 101` matches `A座101`), never between two Han characters (`优 惠券` never synthesizes `优惠券`).
+- **Dual posting layout:** standalone units indexed with `Basic` (no norms) for single-character/word lookup; adjacent pairs indexed with positions (`zero slop` phrase queries for 3+ contiguous units, preserving repeats like `哈哈哈`).
+- **Exact highlighting:** re-scan hydrated original UTF-8 text from `archive.db` with the identical unit scanner so `101` never highlights the prefix of `1010`, and offsets stay grapheme-safe.
+- **Ordering, facets & same-image OCR:**
+  - Default sort is descending chronological `(sent_ts, sort_seq, entity_id)`; relevance sort is an explicit opt-in.
+  - Per-room exact counts (facets) are collected in one pass over matching root documents using bounded dense/sparse `room_ord` counters.
+  - `--same-image` (`same_image=true`) verifies that all positive OCR clauses match inside the **same** attachment blob rather than across two unrelated images on the same message, failing explicitly above the bounded candidate limit instead of returning partial counts.
+
+### Incremental Updates & Rebuild
+- Every `ingest`, `fetch-articles`, `enrich`, note/tag edit, or `purge-*` appends `(entity_kind, entity_id, op)` to `index_dirty` in the same `archive.db` transaction.
+- At the end of the command (still under `write.lock`), `wx-db` applies delete-by-key + re-add for dirty rows, commits Tantivy, and deletes the processed rows from `index_dirty`.
+- Full `wx-db rebuild` builds into `views/tantivy.staging/`, verifies document counts against `archive.db`, and atomically swaps `views/tantivy/`. `wx-db web` detects directory inode/marker change and reloads cleanly.
+
+---
+
+## 2. In-Memory Pinyin Contact Lookup (~80 Lines)
+
+Personal WeChat accounts typically contain 1,000–5,000 contacts and aliases — far too small to justify a dedicated Tantivy index.
+
+- Load `contacts` + `contact_aliases` into a compact in-memory vector (refreshing when `contacts` `MAX(updated_ms)` changes).
+- Precompute per alias: lowercased literal string, full pinyin (`zhangming`, normalizing `ü`/`v`/`u:`), and pinyin initials (`zm`) via the `pinyin` crate.
+- Rank matches deterministically: current profile before historical alias → literal exact → literal substring → full pinyin → initials; collapse multiple matched aliases per `handle` while displaying the matched historical/group alias as explanation.
+- Selecting a contact in CLI or Web binds an exact `handle` filter; phonetic queries never silently expand message text queries.
+
+---
+
+## 3. Lazy Playable Media Derivatives (`views/derivatives/`)
+
+Originals in `objects/<xx>/<sha256>` are immutable and backed up; browser playback adapters live under disposable `views/derivatives/<xx>/<sha256>.<ext>` and are **excluded from backups**:
+
+| Original Media | Derivative | Transcode Pipeline |
+|---|---|---|
+| WeChat voice (`SILK v3`, `0x02` prefix) | Ogg Opus (`24 kbps` mono `.ogg`) | `silk-v3-decoder` (or equivalent PCM decoder) piped to `ffmpeg -c:a libopus` |
+| `WXGF` raw HEVC / `HEIC` photo | Standard `.webp` | `ffmpeg` single-frame encode to WebP |
+| Standard JPG / PNG / WebP / GIF / MP4 | None | Served directly from `objects/` via existing `media_http.rs` (`Range` + MIME allowlist + `nosniff`) |
+
+- **Lazy with singleflight:** no transcoding runs during capture. On first Web playback request, `wx-db web` deduplicates concurrent requests per `sha256`, writes to a temp file, atomically renames into `views/derivatives/`, and streams with HTTP `Range` support.
+- **Graceful fallback:** if `ffmpeg` or the SILK decoder is unavailable, the UI offers a direct download of the original file instead of failing with HTTP 500.
+
+---
+
+## 4. Decoupled Optional OCR & Whisper Enrichment (`wx-db enrich`)
+
+No AI model, Python runtime, or GPU library is compiled into `wx-db`. Enrichment is an optional, resumable CLI (`wx-db enrich`) invoking user-configured external commands or local HTTP endpoints:
+
+- **Voice transcription (`--kind transcript`):** invokes local `whisper.cpp` (`whisper-cli --output-json`) over decoded audio, storing plain text in `blobs.transcript_text` and millisecond-aligned segments in `blobs.transcript_segments_json` (enabling click-to-seek playback in `wx-db web`).
+- **Image OCR (`--kind ocr`):** invokes either a local Linux OCR service (`PaddleOCR` / `RapidOCR`) or an idle Mac helper using native macOS `Vision.framework`, writing results into `blobs.ocr_text`.
+- **Smart filtering & resumability:** processes only `blobs` with `status = 'present'`, skips tiny icons/stickers (< 10 KB), supports `--since`, `--room`, `--limit`, and `--force --model <name>` for model upgrades, and records failed/empty attempts in `local_state.json` so non-text photos are not retried endlessly.
+- **Instant searchability:** writing `ocr_text` or `transcript_text` automatically marks every message referencing that `blob_sha256` in `index_dirty` and commits Tantivy incrementally.

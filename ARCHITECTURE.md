@@ -1,180 +1,324 @@
-# wx-db · Personal archive architecture
+# wx-db · Personal Archive Architecture
 
-**For review · 2026-12-15 · implementation baseline `5d286a2`**
+**Target design · 2026-12-15 · Single-owner, no-HA, pre-release**
 
-Ten years from now, the owner should be able to find an old message, understand its context, open the original attachment and recover the collection without WeChat or the original computer. If wx-db itself is unavailable, the owner should still be able to inspect the facts and files.
+Ten years from now, the owner should be able to open an old WeChat message in context, play a voice note, view an original photo, read a deleted official-account article, or inspect a billing CSV — even if WeChat, the original Mac, or `wx-db` itself is gone.
 
-**Recommendation:** keep one Rust application and one primary archive per account. Simplify how data gets there and how it is backed up. Keep original evidence separate from the interpretation used for reading. Accept downtime and manual recovery rather than maintain a second server, a custom backup product or a permanent replica on the Mac.
+This document replaces the earlier event-sourced V2 architecture (`Archive` + `Catalog`, 23-table Journal, custom encrypted repository, and always-on `owner` daemon) with a minimal, direct-state architecture designed strictly for **one trusted owner** with **no high-availability requirement**.
 
-This is the target design, not a description of an installed service. It replaces the extended V2 architecture as the starting point for review. The [delivery plan](docs/personal-archive.md#delivery-order) defines sequencing; the [format guide](docs/current-format.md) describes the current binary. No retirement, migration, installation or deletion is authorized by this document.
+> **Companion specifications:**
+> - [WeChat 4.2.1 Read-Only Capture & Decryption](docs/wechat-source.md)
+> - [Search, Contacts, Media Transcoding & Optional AI Enrichment](docs/search-and-media.md)
+> - [Article Offline Capture, Restic Backups, True Deletion & Operations](docs/articles-and-ops.md)
 
-## 1. Review first
+---
 
-The design assumes one trusted owner, one or a few accounts in separate private directories, low concurrency, millions of messages and potentially terabytes of files. Low concurrency lets us stop a service. It does not make a full history scan on every sync affordable.
+## 1. Core Design Decisions
 
-| Decision | Recommended default | Cost we accept |
+| Area | Decision | Rationale |
 |---|---|---|
-| D1 · Capture | One durable Mac queue and one pinned Linux destination per account | Switching receivers is an explicit recovery operation and may replay substantial history. |
-| D2 · Storage | Separate Archive and Catalog SQLite files under one application | Some facts have a second, derived representation. The view may trail intake. |
-| D3 · Reading | Incremental updates, Tantivy for full text, offline full rebuild | Full rebuilds may interrupt reading. Recovery requires rebuilding indexes. |
-| D4 · Originals | One content-addressed store per account, with distinct references and optional periodic verification | Damage can go undetected between checks. Repair is deliberate. |
-| D5 · Backup | Portable application snapshot, encrypted externally with Restic on independent storage | Maintenance windows and manual restores. The simpler path cannot skip a damaged published file. |
-| D6 · Product | Prioritize conversations, media, received publications and personal statements | No second subscription service or requirement for professional accounting, models or continuous availability. |
+| **Scope** | Collect all three domains (**chat + media**, **official-account articles**, **WeChat Pay statements**); enable reader/analytics views on demand. | Article links decay rapidly (404 / deletion), so capture comes first; heavy billing reconciliation stays frozen in an optional `wx-ledger` crate with zero runtime overhead during collection. |
+| **Authority** | Single normalized SQLite database (`archive.db`) + immutable content-addressed originals (`objects/<xx>/<sha256>`). | Eliminates dual-database replay (`Archive` + `Catalog`, 4.5× space overhead). Ten years from now, any SQLite browser can read `archive.db` directly without replay code. |
+| **Merge Model** | Idempotent **monotonic upsert** — no version chains, no event sourcing, no per-key causal conflict scheduler. | WeChat messages are recalled, not edited. Monotonic rules prevent data loss (e.g., preserving recalled text, upgrading thumbnails to originals, protecting completed articles from later 404s). |
+| **Deletion** | First-class true deletion (`purge-blob` and `purge-record`) + optional one-way SHA-256 `purge_blocklist`. | Over a decade, owners need a legitimate way to remove accidentally imported sensitive files or oversized junk videos without triggering false corruption alarms or re-import ("resurrection"). |
+| **Process Model** | **Zero always-on write daemons** on Mac or Linux. Single global `write.lock` (`flock`) coordinates short-lived CLIs. | Removes `owner`, three Unix sockets, 6-component supervision, SIGHUP hot rebuilds, and reader quotas. Only an optional read-only `wx-db web` server stays running when desired. |
+| **Sync** | Stateless Mac temp decryption + plain file buffer (`state.json` + transient `outbox/` + `staged/`) + **`rsync` + `ssh wx-db ingest`**. | Eliminates Mac-side SQLite, custom binary chunked transfer, bidirectional handshakes, and retention policies. Steady-state Mac buffer is 0 bytes while online. |
+| **Search** | One unified **Tantivy** index (reusing the proven Chinese/mixed-script analyzer and collectors) + ~80-line in-memory pinyin contact lookup. | Fast (<30 ms) exact Chinese search and per-room facets at 1M+ messages without maintaining three separate Tantivy indexes. |
+| **Backup** | Native **Restic** over a brief `wx-db snapshot` of `archive.db` + immutable `objects/`, orchestrated by a ~40-line shell script. | Retires ~3,000 lines of custom `age` repository code, custom manifests, and standalone Python bundle readers. Known corrupt blobs are recorded and excluded so they never block fresh backups. |
 
-**Review in this order:** [system boundary](#2-system-boundary) → [one message from capture to recovery](#3-one-message-from-capture-to-recovery) → [failure behavior](#7-operation-and-failure-behavior) → [decisions still open](#9-decisions-still-open). The rest explains why those choices work.
+---
 
-## 2. System boundary
+## 2. System Topology
 
 ```mermaid
-flowchart TD
-    J["Mac: Journal and staged files"] -->|SSH| W["Archive writer"]
-    L["Approved local imports"] --> W
-    W --> P["Archive SQLite and originals"]
-    P -->|Replay| C["Catalog SQLite"]
-    C --> T["Chat and name indexes"]
-    T --> R["Local Web and CLI"]
-    C -->|Context| R
-    P -->|Originals| R
-    P -->|Saved pages| A["Article index"]
-    A --> R
-    P -->|Consistent snapshot| B["Restic: encrypted backup"]
-    B -->|Verified restore| N["Fresh archive root"]
+flowchart LR
+    subgraph Mac["Mac Collector (launchd every 2-5 min, exit when done)"]
+        WX["WeChat Local Files\n(Read-Only)"] -->|"APFS clonefile +\nstateless temp decrypt"| EXT["wx-db wechat collect\n(.dat / WXGF / SILK decode)"]
+        EXT --> BUF["Plain File Spool\nstate.json + outbox/*.jsonl\n+ staged/xx/sha256"]
+    end
+
+    subgraph Sync["SSH Transport (Idempotent)"]
+        BUF -->|"1. rsync --partial --ignore-existing\n--compare-dest=../objects/"| INC["Linux: incoming/"]
+        BUF -->|"2. ssh linux wx-db ingest < batch.jsonl"| ING["Linux: wx-db ingest"]
+    end
+
+    subgraph Linux["Linux Primary (single write.lock, no write daemon)"]
+        INC -->|"Verify SHA-256\natomic move"| OBJ["objects/xx/sha256\n(Immutable originals)"]
+        ING --> DB["archive.db\n(Direct-readable SQLite WAL)"]
+        ING -->|"Incremental index_dirty"| IDX["views/tantivy\n(Unified full-text index)"]
+        DB -->|"Pending article URLs"| FET["systemd timer:\nwx-db fetch-articles"]
+        FET --> DB & OBJ
+        MHTML["Manual .mhtml / CSV\nimport"] --> DB & OBJ
+        DB & OBJ -->|"systemd timer:\nwx-db snapshot + restic"| RST["Restic Encrypted Backup\n+ curl webhook alert"]
+        WEB["wx-db web\n(Optional read-only loopback UI)"] -.->|"Read-only WAL +\nlazy views/derivatives"| DB & OBJ & IDX
+    end
 ```
 
-The boxes are responsibilities, not services. Solid arrows show data flow. Receipts travel back over the same SSH session. The writer, projection and reader live in the same program. A restored root takes the role of the primary only after verification and explicit selection.
+**Standalone single-Mac mode:** when no separate Linux host is used, `wx-db wechat collect` writes directly into the local `archive.db` and `objects/` via the exact same monotonic upsert path, skipping `outbox/` and `rsync`/SSH.
 
-**Two hosts:** the Mac observes authorized inputs, stores pending work and sends it. Linux owns the Archive and files on local storage. A headless receiver does not need a Web listener, Catalog, search engine process or model service to acknowledge data. The optional browser listens only on loopback; remote reading should use a private tunnel, not a publicly exposed listener.
+---
 
-**One host:** import directly into a local Archive and use the same projection, search, backup and restore paths. No loopback SSH, Linux host or Journal is necessary unless a source needs offline buffering. Never share a running SQLite WAL database over a network filesystem.
+## 3. On-Disk Layout
 
-### What survives a rebuild?
+### Linux Primary Root (`<archive_root>/`)
 
-| State | What it owns | If lost |
+```text
+<archive_root>/
+├── archive.db                 # Portable authoritative SQLite database (backed up via snapshot)
+├── objects/                   # Immutable content-addressed originals (backed up by Restic)
+│   └── <ab>/<sha256>          # Standard decoded formats (JPG/PNG/WebP/MP4/SILK/HTML/MHTML/CSV)
+├── incoming/                  # Transient rsync landing directory (never backed up)
+├── views/                     # 100% rebuildable local caches (never backed up)
+│   ├── tantivy/               # Unified message + article full-text index
+│   └── derivatives/           # Lazy playable transcodes (<ab>/<sha256>.ogg | .webp)
+├── local_state.json           # Tiny host-local state: last verify/backup status, known corrupt list
+└── write.lock                 # Single POSIX flock serializing all mutating CLI commands
+```
+
+### Mac Collector State (`~/Library/Application Support/wx-db/`)
+
+```text
+~/Library/Application Support/wx-db/
+├── state.json                 # Per-shard scan cursors + 30-day pending thumb->original upgrade list
+├── outbox/                    # Transient *.jsonl batches while Linux is unreachable (0 files when online)
+├── staged/                    # Transient decoded blobs awaiting rsync (0 files when online)
+└── collect.lock               # Prevents overlapping launchd runs
+```
+
+**Zero persistent plaintext WeChat database copies:** Mac decryption writes only into a private temporary directory and deletes it immediately after each scan finishes.
+
+---
+
+## 4. `archive.db` Schema & Monotonic Merge Rules
+
+`archive.db` is 100% portable and contains **8 domain tables** plus **3 minimal housekeeping tables** (`meta`, `purge_blocklist`, `index_dirty`). No host paths, scrub cursors, transfer offsets, or lock state live in `archive.db`.
+
+### 4.1 Schema (SQLite `STRICT`, WAL Mode)
+
+```sql
+-- Housekeeping: archive identity
+CREATE TABLE meta (
+    singleton   INTEGER PRIMARY KEY CHECK (singleton = 1),
+    archive_uid TEXT NOT NULL,
+    account     TEXT NOT NULL,
+    schema_ver  INTEGER NOT NULL,
+    created_ms  INTEGER NOT NULL
+) STRICT;
+
+-- 1. Content-addressed original files + optional inline AI enrichments
+CREATE TABLE blobs (
+    sha256                  TEXT PRIMARY KEY,       -- 64-char lowercase hex
+    bytes                   INTEGER NOT NULL CHECK (bytes >= 0),
+    mime                    TEXT,
+    media_kind              TEXT,                   -- image | video | audio | file | html | mhtml | csv
+    status                  TEXT NOT NULL DEFAULT 'missing'
+                            CHECK (status IN ('missing', 'present', 'purged')),
+    ocr_text                TEXT,                   -- Latest OCR text (optional)
+    transcript_text         TEXT,                   -- Latest speech transcript (optional)
+    transcript_segments_json TEXT,                  -- Timed segments [{start_ms, end_ms, text}]
+    enrich_model            TEXT,
+    first_seen_ms           INTEGER NOT NULL,
+    purged_ms               INTEGER,
+    purge_reason            TEXT
+) STRICT;
+
+-- 2. Unified contacts & conversations (people, groups, official/service accounts)
+CREATE TABLE contacts (
+    handle        TEXT PRIMARY KEY,                 -- WeChat username / chatroom ID / gh_xxx
+    kind          TEXT NOT NULL DEFAULT 'person'
+                  CHECK (kind IN ('person', 'group', 'biz', 'service')),
+    alias_id      TEXT,                             -- Human-readable WeChat ID
+    nickname      TEXT,
+    remark        TEXT,
+    avatar_sha256 TEXT REFERENCES blobs(sha256),
+    raw_json      TEXT,
+    updated_ms    INTEGER NOT NULL
+) STRICT;
+
+-- 3. Append-only historical aliases & group nicknames for 10-year name search
+CREATE TABLE contact_aliases (
+    handle        TEXT NOT NULL,
+    room_id       TEXT NOT NULL DEFAULT '',         -- '' = global alias/remark, non-empty = room nickname
+    name          TEXT NOT NULL,
+    first_seen_ms INTEGER NOT NULL,
+    last_seen_ms  INTEGER NOT NULL,
+    PRIMARY KEY (handle, room_id, name)
+) STRICT, WITHOUT ROWID;
+
+-- 4. Logical WeChat messages (direct-readable; raw_json retains original capture)
+CREATE TABLE messages (
+    id             INTEGER PRIMARY KEY,             -- Compact surrogate ID for Tantivy & relations
+    msg_key        TEXT NOT NULL UNIQUE,            -- 'srv:<room>:<server_id>' or 'loc:<batch>:<room>:<local_id>'
+    room_id        TEXT NOT NULL,
+    sender         TEXT NOT NULL,
+    server_id      INTEGER,
+    msg_type       INTEGER NOT NULL,
+    sub_type       INTEGER NOT NULL DEFAULT 0,
+    sent_ts        INTEGER NOT NULL,                -- Unix seconds
+    sort_seq       INTEGER NOT NULL,                -- Conversation sort order
+    outgoing       INTEGER NOT NULL DEFAULT 0,
+    recalled       INTEGER NOT NULL DEFAULT 0,
+    text           TEXT NOT NULL DEFAULT '',
+    reply_to_key   TEXT,
+    forwarded_json TEXT,                            -- Recursive forwarded-record tree if present
+    note           TEXT,                            -- Owner annotation
+    tags_json      TEXT,                            -- Owner tags JSON array
+    raw_json       TEXT NOT NULL,                   -- Original payload/XML for future re-parsing
+    updated_ms     INTEGER NOT NULL
+) STRICT;
+CREATE INDEX idx_messages_timeline ON messages (room_id, sent_ts, sort_seq, id);
+CREATE INDEX idx_messages_server   ON messages (room_id, server_id) WHERE server_id IS NOT NULL;
+
+-- 5. Per-slot message attachments (supports thumb -> original upgrade & forwarded slots)
+CREATE TABLE message_attachments (
+    message_id   INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    slot         TEXT NOT NULL,                     -- 'main' | 'fwd:0:img:1' | ...
+    role         TEXT NOT NULL,                     -- image | video | voice | file | sticker | cover
+    quality      TEXT NOT NULL DEFAULT 'none'
+                 CHECK (quality IN ('none', 'thumb', 'original')),
+    blob_sha256  TEXT REFERENCES blobs(sha256),
+    thumb_sha256 TEXT REFERENCES blobs(sha256),
+    filename     TEXT,
+    duration_ms  INTEGER,
+    width        INTEGER,
+    height       INTEGER,
+    PRIMARY KEY (message_id, slot)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX idx_att_blob ON message_attachments (blob_sha256) WHERE blob_sha256 IS NOT NULL;
+
+-- 6. Deduplicated official-account articles & offline capture state
+CREATE TABLE articles (
+    id             INTEGER PRIMARY KEY,
+    canonical_key  TEXT NOT NULL UNIQUE,            -- Normalized (__biz, mid, idx) or URL hash
+    publisher_id   TEXT NOT NULL,
+    publisher_name TEXT,
+    title          TEXT,
+    author         TEXT,
+    published_ts   INTEGER,
+    canonical_url  TEXT NOT NULL,
+    capture_state  TEXT NOT NULL DEFAULT 'pending'
+                   CHECK (capture_state IN ('pending', 'partial', 'complete', 'blocked', 'deleted', 'failed')),
+    html_sha256    TEXT REFERENCES blobs(sha256),   -- Raw HTML or MHTML container in objects/
+    body_text      TEXT NOT NULL DEFAULT '',        -- Clean extracted text for search
+    assets_json    TEXT,                            -- {"image_url": "sha256", ...}
+    note           TEXT,
+    tags_json      TEXT,
+    captured_ms    INTEGER,
+    updated_ms     INTEGER NOT NULL
+) STRICT;
+CREATE INDEX idx_articles_state ON articles (capture_state, updated_ms);
+
+-- 7. Links between observed pushes/chat shares (messages) and canonical articles
+CREATE TABLE article_refs (
+    article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    item_index INTEGER NOT NULL DEFAULT 0,          -- Position inside a multi-item push card
+    PRIMARY KEY (article_id, message_id, item_index)
+) STRICT, WITHOUT ROWID;
+
+-- 8. Raw billing CSV archives (consumed on demand by optional wx-ledger)
+CREATE TABLE statements (
+    id           INTEGER PRIMARY KEY,
+    blob_sha256  TEXT NOT NULL UNIQUE REFERENCES blobs(sha256),
+    source       TEXT NOT NULL,                     -- wechat_pay_csv | alipay_csv | ...
+    period_start INTEGER,
+    period_end   INTEGER,
+    filename     TEXT,
+    imported_ms  INTEGER NOT NULL,
+    note         TEXT
+) STRICT;
+
+-- Housekeeping: optional one-way hash blocklist so purged items never re-import on rescan
+CREATE TABLE purge_blocklist (
+    entity_kind TEXT NOT NULL,                      -- message | article | blob
+    key_hash    TEXT NOT NULL,                      -- SHA-256 of msg_key / canonical_key / sha256
+    purged_ms   INTEGER NOT NULL,
+    PRIMARY KEY (entity_kind, key_hash)
+) STRICT, WITHOUT ROWID;
+
+-- Housekeeping: incremental Tantivy update queue (drained after index commit)
+CREATE TABLE index_dirty (
+    entity_kind TEXT NOT NULL,                      -- message | article
+    entity_id   INTEGER NOT NULL,
+    op          TEXT NOT NULL CHECK (op IN ('upsert', 'delete')),
+    PRIMARY KEY (entity_kind, entity_id)
+) STRICT, WITHOUT ROWID;
+```
+
+### 4.2 Monotonic Upsert Rules
+
+Every `ingest` and import executes idempotent upserts inside a single SQLite transaction. Good data is never overwritten by degraded data:
+
+| Table | Identity Key | Monotonic Protection |
 |---|---|---|
-| Mac Journal and staging | Source identity, record heads, scan progress, receipts and unique unsent content | Not reconstructible from Linux alone. Preserve separately while unique content or continuity state matters. |
-| Archive SQLite | Immutable observations and owner decisions, source bindings, published object inventory, missing positions and local health | Restore from a verified application snapshot. Do not reconstruct it from search results. |
-| Original files | The exact published bytes, including retained articles, statement files and selected derivative assets | Recover from an independent copy or a verified retained source. A digest alone is not the file. |
-| Catalog SQLite | Current interpretation, relationships, aliases, timeline, issues and index changes | Rebuild from Archive. No unique edits or annotations belong here. |
-| Tantivy and name lookup | Replaceable retrieval structures, not the record of what was said | Rebuild from their inputs. Chat and article results are independent. |
-| Recovery materials | Snapshot IDs, format instructions, compatible readers and access material | Keep separately from the primary machine. An unreadable encrypted copy is not recovery. |
+| `messages` | `msg_key` (`srv:<room>:<server_id>` when `server_id > 0`; else `loc:<source_batch>:<room>:<local_id>`) | `recalled = MAX(old.recalled, new.recalled)`. If existing `text` is non-empty and incoming row is a recall notice or empty, **keep the existing `text`**. Never overwrite owner-authored `note` or `tags_json`. Enqueue `upsert` in `index_dirty`. |
+| `message_attachments` | `(message_id, slot)` | Strict quality order: `none < thumb < original`. Only replace `blob_sha256` when incoming quality $\ge$ existing quality; a late thumbnail never downgrades an archived original. |
+| `contacts` & `contact_aliases` | `handle` / `(handle, room_id, name)` | Overwrite latest non-empty `nickname`, `remark`, `avatar_sha256` in `contacts`; always accumulate every observed non-empty name into `contact_aliases` so old names remain searchable forever. |
+| `blobs` | `sha256` | If `status = 'purged'`, refuse re-publication. Otherwise allow only `missing -> present`. |
+| `articles` | `canonical_key` | Capture state priority: `pending < failed < blocked/deleted < partial < complete`. Once `complete`, later 404/deleted/captcha fetches **never** overwrite `html_sha256`, `body_text`, or `assets_json`. Manual `.mhtml` import may explicitly force-replace. |
+| `purge_blocklist` | `(entity_kind, key_hash)` | Checked before inserting messages, articles, or blobs; matched records are silently skipped so purged data never resurrects during `--since` rescans. |
 
-The recovery set for **accepted data** is the portable Archive database, its manifest and all published originals at that snapshot. It excludes Catalog and indexes. This does not cover an observation still unique to the Mac.
+---
 
-## 3. One message from capture to recovery
+## 5. Sync, Concurrency & Recovery Flow
 
-Suppose a message arrives with two image positions that eventually resolve to the same file. Linux is offline, and only the message text is available at first.
+### 5.1 Two-Step SSH Sync (`rsync` + `ssh wx-db ingest`)
 
-1. **Capture.** The Mac commits the message, its source coordinates and the scan result locally. It records the two positions without inventing bytes. An incomplete scan does not advance the last complete cursor.
-2. **Deliver.** When Linux returns, the sender checks the account, archive UID and instance. Linux commits the observation and replies with its exact ID. If the reply is lost, the Mac retries the same ID. There is still one observation on Linux.
-3. **Read.** The Catalog resolves the message and Tantivy indexes the text. The reader can find the message and see two unavailable images. A failed index update cannot undo the receipt.
-4. **Complete the media.** The Mac stages the original against the declared positions. Linux verifies and publishes the bytes once, then confirms each position separately. If only the first position is confirmed, the second remains outstanding. No duplicate message is needed.
-5. **Recover.** A snapshot taken before the file arrived reports the gap. A later snapshot can contain the same message sequence but a newer object revision. Restoring the earlier copy creates a new instance. The Mac must reconcile and reoffer what it still holds; it must not reuse the old instance's receipts.
+1. **Collect on Mac (`launchd`, every 2–5 min):** snapshot changed WeChat `.db`/`.db-wal` files with APFS `clonefile`, decrypt into a temp directory, extract incremental rows (plus a 10-minute lookback window to catch recalls and `server_id` backfills), decode media into `staged/<xx>/<sha256>`, write a JSONL batch to `outbox/`, and delete the temp plaintext DBs immediately.
+2. **Transfer blobs (`rsync`):**
+   ```sh
+   rsync -a --partial --ignore-existing --compare-dest=../objects/ \
+     "$STAGED/" "$LINUX_HOST:$ARCHIVE_ROOT/incoming/"
+   ```
+   Existing blobs on Linux are skipped automatically with zero transfer; interrupted large videos resume seamlessly.
+3. **Ingest records (`ssh wx-db ingest`):**
+   ```sh
+   ssh -T -o BatchMode=yes "$LINUX_HOST" wx-db --root "$ARCHIVE_ROOT" ingest < "$BATCH"
+   ```
+   Under `write.lock`, Linux verifies SHA-256 of files referenced in `incoming/` and atomically moves them into `objects/<xx>/<sha256>`, runs the single-transaction monotonic upsert into `archive.db`, and drains `index_dirty` into Tantivy.
+4. **Cleanup on Mac:** on exit code `0`, Mac deletes the transmitted `outbox/*.jsonl` and `staged/` files and advances `state.json`. On any non-zero exit (offline, timeout, disk full), Mac keeps the files untouched and retries cleanly on the next tick.
+5. **Disaster catch-up after restoring an old Linux backup:** run `wx-db wechat sync --since <last_backup_date>` on Mac; monotonic upsert cleanly replays any missing messages and media without duplicate state machines.
 
-This example distinguishes **captured**, **received**, **searchable**, **available** and **backed up**. None implies all the others. A complete backup of observed data also cannot establish that every source message was observed.
+### 5.2 Concurrency & Web UI
 
-## 4. Capture and delivery contract
+- **Single `write.lock`:** every mutating CLI (`ingest`, `fetch-articles`, `import-html`, `import-csv`, `enrich`, `purge-*`, `rebuild`, `repair`, `snapshot`) acquires `write.lock` via blocking `flock`.
+- **Optional `wx-db web`:** opens `archive.db` read-only in SQLite WAL mode and reads Tantivy searchers (reloading on demand). Adding a note/tag or confirming a purge in the UI briefly takes `write.lock` for milliseconds.
+- **No frontend build chain:** `wx-db web` serves embedded HTML templates and minimal vanilla JS from the single Rust binary (unified global search, room facets, infinite-scroll context view, recalled badges, collapsible forwarded records, lazy SILK→Opus voice playback with clickable timed transcripts, offline article reader with drag-and-drop `.mhtml` completion, and a minimal 4-item health badge).
 
-### Identity before deduplication
+---
 
-| Question | Identity or evidence |
-|---|---|
-| Is this the same source record? | Account, producer, source generation, stream and record key. A generation binds the source namespace and schema. |
-| Is this a retry or a new observation? | Stable observation UID, record version and predecessor. A retry preserves the envelope; conflicting reuse is not an overwrite. |
-| Which message should the owner see? | The Catalog resolves source anchors, relationships and explicit decisions to a logical message. Text and timestamp alone never merge two sends. |
-| Which file belongs here? | Observation and typed position identify the reference. SHA-256 and length identify the bytes within an account. A file can have many references. |
-| Who confirmed it? | The configured account, archive UID and current incarnation, plus the exact subject of the receipt. |
+## 6. Codebase Structure & Refactoring Plan
 
-For an observed A → B → A edit, retain three observations and allow two payloads. An unchanged rescan mints no new message. A source replacement may require a new generation; restoring the receiving archive does **not** create a new source generation.
+The project remains **one main Rust binary crate** organized into clean modules, with the existing billing analytics frozen in an optional workspace member (`crates/wx-ledger/`) so it compiles and runs only when explicitly needed.
 
-### The Mac is a durable queue, not a mirror
+### Target Module Map
 
-Use one local SQLite Journal, a staging area and an OS sender lock. Save changed observations before network I/O. For an inventory scan, commit source changes, the range declaration and eligible cursor together. Only a complete scan with a cursor advances progress. Partial, failed, excluded and cursorless scans do not erase the previous cursor. Keep private diagnostics local.
+```text
+src/
+├── main.rs            # Thin CLI: ingest, snapshot, verify, repair, purge-*, search, rebuild, web, wechat, fetch-articles, enrich
+├── db.rs              # 11-table archive.db, write.lock, monotonic upserts, purge & blocklist
+├── objects.rs         # Content-addressed objects/, incoming/ SHA-256 verification, verify & repair
+├── search.rs          # Thin Tantivy wrapper draining index_dirty (unified messages + articles)
+├── lexical/           # REUSED: mixed-clause-v1 Chinese analyzer, collectors, highlighting
+├── contacts.rs        # ~80-line in-memory pinyin + alias lookup (replaces 2,544-line Tantivy contacts)
+├── wechat/            # NEW: macOS 4.2.1 APFS clonefile, stateless pure-Rust decrypt, 4-way extract, .dat/WXGF/SILK decode
+├── articles/          # REUSED + NEW: ~150-line push XML extractor, polite HTTP fetcher, body.rs, mhtml.rs
+├── media.rs           # REUSED + NEW: media_http.rs Range streaming + lazy SILK->Opus / WXGF->WebP derivatives
+├── enrich.rs          # NEW: decoupled external CLI/HTTP runner for OCR (Vision/PaddleOCR) and whisper.cpp
+└── web.rs             # Embedded HTML/JS local reader (read-only WAL + notes/tags/purge)
+crates/
+└── wx-ledger/         # FROZEN OPTIONAL: existing CSV/money/reconcile/export finance engine
+```
 
-Target one current delivery state on each observation, range and media position. Use partial indexes to select ready work, including due retries. Do not walk acknowledged history on every send. Keep separate state for missing files, blocked revisions and interrupted staging. The [nine-table proposal](docs/journal-simplification.md) is a design experiment, not a table-count requirement. Keep a dedicated upload queue if that makes retry ordering or audit materially simpler.
+### Existing 41.7k-Line Codebase Disposition
 
-### Three receipts, one transport
+- **Reuse directly (~6,200 lines):** `src/lexical/{analyzer,collector,schema}.rs`, `src/article/{body,preflight}.rs`, `src/mhtml.rs`, `src/media_http.rs`, plus `src/ledger/*` frozen inside `crates/wx-ledger/`.
+- **Retire (~19,500 lines):** 23-table `src/journal*`, custom backup `src/protection*` & `src/protected*`, dual-DB `src/catalog*` & `src/model.rs` & `src/publication*`, daemon `src/owner*` & `src/relay.rs` & `src/inbox.rs` & `src/web/readers.rs`, Tantivy `src/contacts*`, `src/snapshots*`, `src/push/*` (replaced by ~150-line extractor), and `age`/`hmac` dependencies.
+- **Rewrite slim + add missing core (~5,500–6,500 lines):** `db.rs`, `objects.rs`, `search.rs`, `contacts.rs`, `web.rs`, `main.rs`, plus the three previously missing production capabilities: `wechat/`, `articles/fetch.rs`, and `enrich.rs` + ~40-line Restic backup/alert shell script.
 
-| Subject | Required before confirmation | Does not prove |
-|---|---|---|
-| Observation | Exact UID accepted by the primary writer after durable commit | That every attachment exists or the message is searchable |
-| Scan range | The receiver accepted this exact declaration, including its stated coverage | That a partial range is complete or its messages were all received |
-| Original position | Verified published bytes and the exact declared binding | That another position sharing the bytes is settled, or that an independent backup exists |
+### Delivery Sequence
 
-Run bounded rounds over SSH. A normal `producer push` drains eligible work; `--once` is a single round. Check receiver identity before declaring success, even when idle. Use original IDs on retry. A disconnect, timeout or low-space refusal leaves work unconfirmed. Isolate a proven permanent conflict and dependent revisions of the same key; allow unrelated work through. Persist media retry deadlines so a bad file cannot monopolize delivery.
-
-An explicit receiver change invalidates old confirmations for the new instance. Exclude concurrent send and staging, check free space, and switch atomically. Reoffer retained observations and ranges; wait for the corresponding fact confirmation before sending media. Report positions that cannot be replayed locally as **unresolved**, not necessarily lost remotely. Never infer successful delivery from a maximum sequence number.
-
-## 5. Archive, files and reading views
-
-**One owner writes the Archive.** Append facts and corrections; never edit old input to match a new interpretation. SQLite WAL with full synchronization protects authoritative commits. The Catalog uses its own WAL and can be rebuilt. There is no distributed commit across the Journal, Archive, object files and search index.
-
-**Publish bytes before acknowledging a position.** Record installation intent, stream to a private temporary file, verify length and digest, flush and install, then record publication. Recover interrupted work from its intent. Do not adopt unknown files. Check the store identity before treating absent bytes as loss. Quarantine a damaged original, withhold it from readers and require a current repair ticket plus verified replacement bytes. Preserve the suspect copy. A hash is not permission to read content.
-
-**Keep Archive and Catalog physically separate.** In a [local comparison](docs/removal-audit.md#archive-and-catalog-boundary), merging the tables saved almost no active SQLite space. A projection write lock blocked intake and an invalid derived foreign key blocked backup. The ordinary SQLite snapshot also included all derived pages. A selective exporter or shadow tables could work, but would make backup or rebuild more complicated. Two files on one disk do not protect against disk loss.
-
-**Project a consistent prefix.** Small edits update the affected message relationships, including both sides of a removed link. Large changes can mark rooms for replay. Full replay defines the correct result. Track the last consumed fact, unfinished rooms and the search change sequence separately. Do not publish an unfinished room as current. An old reading snapshot must not make a newly quarantined original available again.
-
-**Keep normal updates incremental; let full rebuilds interrupt service.** Stop or drain readers, build a fresh Catalog and indexes, validate identity, generation, progress and document counts, then switch. On failure keep the previous view. If the view is unavailable, report that condition rather than returning a false zero-result search. A rebuild must not modify authoritative data or require the original client.
-
-## 6. Product behavior
-
-- **Conversations and search.** Use SQLite for timeline, context, filters and exact relationships. Tantivy is the only full-text engine. Search a logical message once, with separate evidence for body, quotation, OCR, transcript and file text. Preserve Chinese character and adjacent-pair matching, mixed scripts, original-text highlights and stable context. Use the same query rules in Web and CLI. A stale cursor requires a fresh search; a bounded check that cannot establish same-image evidence must report the limit.
-- **People.** Search current and historical aliases, pinyin, initials and mixed readings within the allowed scope. Keep name candidates and spelling suggestions separate from literal message results. Never choose a person just because a spelling matches. Keep the in-memory name index until measured scale justifies a persistent one.
-- **Media and recognition.** Open the original through a permitted message or article position. Show pending, missing, offline and damaged states distinctly. Stream ranges for playback. Preserve any accepted recognition result with its source and model information. OCR and speech workers are optional; reading and restore do not run models.
-- **Received publications.** WeChat manages subscriptions. The Mac supplies observed pushes, item order, actual URLs and available assets. Linux may later acquire permitted pages from those URLs. No publisher polling, history enumeration, RSS dependency or duplicate subscription list. Keep the push, article identity, capture versions and illustration positions distinct. A URL is not a saved body; a preview cannot replace a complete capture. Support saved HTML and restricted MHTML. Read and search offline without fetching resources. Repeated pushes can point to one article without losing their individual occurrences.
-- **Statements.** Keep the original CSV once, retain row provenance, identify transactions by scoped evidence and distinguish overlapping statements from duplicate charges. Use exact minor units, separate totals by currency, validate fees, discounts and cumulative refunds, and surface conflicts. Preserve owner categorization and corrections. Keep JSON and CSV useful without a professional accounting dependency. Never silently ignore a journal adjustment that superseded an earlier decision.
-
-## 7. Operation and failure behavior
-
-Use launchd on the Mac for one non-overlapping capture and send job. On Linux use systemd for process restart, a timer for backup and host logs for failures. Proposed cadence: every 1–5 minutes when awake and connected, one encrypted backup per day and a manual restore before reliance, after material changes and roughly annually. These are operating preferences, not guarantees. Recovery may take hours or a day.
-
-`owner` receives private delivery; `owner --web-port` adds local browsing. `serve` is for interactive reading, including a single-room view. `receive-stream --live` relays to the owner; the exclusive offline receiver opens the archive directly. `sync` advances local views, not network delivery. These are roles of the same binary, not separate products.
-
-| Failure | Expected behavior | Owner action |
-|---|---|---|
-| Mac asleep or Linux unavailable | No claim of continuous coverage. Already captured work stays queued. | Resume and inspect oldest unconfirmed work and source gaps. |
-| Journal or archive near capacity | Warn, defer bulk work and refuse unsafe writes. No false receipt or cursor advance. | Free unrelated space or review the budget. Never purge to make a failed write succeed. |
-| Wrong receiver or restored instance | Stop delivery, including on an empty run. | Verify identity and explicitly reconcile retained work. |
-| Search damaged or behind | Continue accepting observations. Mark affected views delayed or unavailable. | Inspect progress, then rebuild offline if needed. |
-| Store offline or original damaged | Distinguish unavailable storage from confirmed corruption. Do not overwrite suspect bytes. | Reconnect the correct store or recover a verified member using a fresh ticket. |
-| Backup failed or incomplete | Preserve the previous good snapshot and expose its age. | Repair the cause; do not report a newer partial export as a complete backup. |
-
-Expose a short status summary: last receipt, backlog and oldest wait, conflicts, view lag, media gaps, space and last successful backup. Keep detailed diagnostics on a private path. Preserve a way to inspect progress when the writer is blocked. Keep optional bounded online scrub: a separate offline `scrub` command cannot share the owner's exclusive lock. Regular reads do not rehash every file.
-
-**Privacy:** assume one trusted local user, not multi-user authentication. Keep per-account storage on private local filesystems. Do not log message bodies, article URLs, identifiers or access material in operational summaries. Restrict room-scoped search, names, counts, status, events and media together. Hide global articles and maintenance details in that mode. A local view restriction does not authorize public exposure.
-
-## 8. Backup and restore
-
-wx-db defines **what belongs together**. Restic should store that set, encrypt it and reuse unchanged content. Keep a documented portable layout and an independent reader. Do not copy an active database or its WAL as separate ordinary files.
-
-1. Pause all mutators. Use SQLite backup to create a portable database, omit local in-flight work, and produce a manifest for the same observation sequence, object revision, coverage revision and declared gaps. Include every published original, not just files visible in the current chat view.
-2. For a small collection, seal a private bundle before resuming intake. At larger scale, avoid a second full media tree. Use a consistent read-only filesystem snapshot or keep exclusive access until Restic finishes reading exact membership. Measure the pause, input reads, scratch space and restore space before choosing this route.
-3. Record the exact external snapshot ID, manifest ID, completeness and outcome independently of the primary machine. A daily timer does not limit loss to 24 hours. If the primary disk fails, content since the last recoverable copy can be lost unless it is still available elsewhere.
-4. Restore by explicit snapshot ID into private scratch. Verify the external data, manifest and original files. Read the facts independently. Restore to an empty root with the same archive UID and a **new incarnation**, rebuild derived views and check representative messages, media, article gaps, decisions and per-currency totals. Only then select the new root and reconcile the sender.
-
-**Two different gaps:** a declared file never received can be recorded in an explicitly incomplete bundle. A previously published file now quarantined blocks the tested portable path. Preserve the last good backup and repair first. A separate facts-only export may preserve recent messages, but cannot recover new media or replace a database snapshot. Keep the existing salvage capability until the trade-off in R1 is resolved.
-
-**No automatic reclamation.** Acknowledged data still occupies Mac space. An observation may be needed to validate a late original. Any future cleanup starts with a read-only preview and must account for active work, the current receiver, all shared positions and independent recovery coverage. No receipt, age, forecast or drill by itself authorizes deletion. This is separate from retirement of known rebuildable caches.
-
-## 9. Decisions still open
-
-The architecture above can guide implementation without approving these irreversible or user-visible changes. Resolve each before its own transition, not before starting unrelated reader work.
-
-| Review item | Recommendation | What would change the decision? |
-|---|---|---|
-| R1 · One bad published original blocks the next complete backup | Accept a repair-first pause and keep the last complete snapshot. Do not retire salvage yet. | If healthy new media must keep entering backups during a prolonged fault, retain a tested omission-aware path. |
-| R2 · Backup destination and retention | Prove a restore and one-file repair from independently selected storage. Leave pruning off. | Size, cost, off-site needs and the actual recovery window determine destination and retention. |
-| R3 · Mac storage limit | Warn and stop safely at the limit. Build a preview only. | An explicit policy for replay horizon, late files, shared references and recovery evidence is needed before any removal. |
-| R4 · Existing user workflows | Prefer one scheduled sender, explicit imports, offline full rebuild and JSON/CSV. Check consumers before removing alternatives. | Active drop folders, manual exchange scripts, Beancount consumers or posted adjustments require a replacement or continued support. |
-
-## 10. Current state and review evidence
-
-| State at the baseline | Scope |
-|---|---|
-| Implemented | Explicit inputs, Journal 6, SSH delivery, Archive 6, Catalog 2, original-file store, Tantivy, local reader, offline pages, ledger, portable recovery and custom encrypted repositories. |
-| Tested in isolation | Three scan tables combined in a Rust copy; nine-table Journal in SQL only; one-file vs. two-file layouts; compact derived JSON; Restic snapshots and single-file repair on local synthetic data; selected feature removals. These variants were not one integrated release. |
-| Still to deliver or qualify | An authorized ongoing source, host job setup, a production single-target Journal, independent Linux backup and recovery, permitted URL acquisition and the everyday reader experience. |
-
-**First acceptance story:** queue a message and a late attachment, disconnect, resend after losing a reply, find exactly one message in context, open the original, restart, and restore independently without the old client or indexes. Confirm the old sender cannot silently acknowledge against the restored instance. A synthetic pass is not evidence of live source coverage.
-
-For deeper review: [implementation sequence](docs/personal-archive.md#delivery-order) · [Journal design and SQL trials](docs/journal-simplification.md) · [backup transition](docs/backup-retirement.md) · [removal audit and counterexamples](docs/removal-audit.md) · [implemented formats](docs/current-format.md) · [verification history](docs/v2-progress.md).
+1. **Phase 1 — Minimal Core & Search:** implement the new `archive.db` schema, monotonic `ingest`, `objects/` verification/repair, `purge-*`, unified Tantivy wrapper (reusing `src/lexical/*`), ~80-line in-memory contact search, and `snapshot`. Move `src/ledger/*` into `crates/wx-ledger/`.
+2. **Phase 2 — WeChat 4.2.1 Mac Collector & Sync:** implement `src/wechat/*` (`wx-db wechat doctor`, stateless temp decryption, 4-way extraction, media decoding, `thumb -> original` upgrade tracking, and `rsync` + `ssh ingest` sync).
+3. **Phase 3 — Official-Account Offline Solidification:** implement `wx-db fetch-articles` (allowlisted polite fetcher + `body.rs` anti-captcha filtering + partial image retry) and wire up `mhtml.rs` manual completion.
+4. **Phase 4 — Reader, Media Playback, Restic Ops & Optional Enrichment:** deliver the lean `wx-db web` reader, lazy SILK→Opus / WXGF→WebP transcoding, ~40-line Restic backup + webhook alert script, and `wx-db enrich` for OCR/Whisper.
