@@ -18,7 +18,7 @@ use std::{
     path::Path,
 };
 
-const INDEX_FORMAT: &str = "article-search-v1";
+const INDEX_FORMAT: &str = "article-search-v2";
 const PRODUCER: &str = "owner-html";
 const GENERATION: &str = "offline-1";
 const BROWSE_TOKEN: &str = "wxarticlebrowse";
@@ -79,6 +79,7 @@ pub struct ArticlePage {
 struct Cut {
     identity: Identity,
     article_cut: i64,
+    article_binding_cut: i64,
     article_object_revision: i64,
     health_revision: i64,
 }
@@ -88,6 +89,13 @@ impl Cut {
         let article_cut: i64 = a
             .db
             .prepare_cached("SELECT COALESCE(MAX(seq),0) FROM facts WHERE stream='article_capture' AND producer=?1 AND generation=?2")?
+            .query_row(params![PRODUCER, GENERATION], |r| r.get(0))?;
+        let article_binding_cut: i64 =
+            a.db.prepare_cached(
+                "SELECT COALESCE(MAX(e.evidence_seq),0) FROM facts f
+                 JOIN resource_bindings e ON e.owner_uid=f.uid
+                 WHERE f.stream='article_capture' AND f.producer=?1 AND f.generation=?2",
+            )?
             .query_row(params![PRODUCER, GENERATION], |r| r.get(0))?;
         let article_object_revision: i64 =
             a.db.prepare_cached(
@@ -100,6 +108,7 @@ impl Cut {
         Ok(Self {
             identity: a.identity().clone(),
             article_cut,
+            article_binding_cut,
             article_object_revision,
             health_revision: a.health_revision()?,
         })
@@ -111,6 +120,7 @@ impl Cut {
             &self.identity.uid,
             &self.identity.incarnation,
             &self.article_cut.to_string(),
+            &self.article_binding_cut.to_string(),
             &self.article_object_revision.to_string(),
             &self.health_revision.to_string(),
         ])
@@ -144,6 +154,7 @@ struct IndexMeta {
 pub struct ArticleSearch {
     index: Lexical,
     checked_publication: Cell<i64>,
+    checked_binding: Cell<i64>,
     cut: Cut,
     generation: String,
     excluded: usize,
@@ -156,8 +167,11 @@ impl ArticleSearch {
     /// or builds a fresh cut-scoped index atomically when the generation or cut changed.
     pub fn open(a: &Archive) -> Result<Self> {
         a.require_store()?;
-        // Read before the cut: any concurrent late original must be rechecked.
+        // Read before the cut: any concurrent late original or binding must be rechecked.
         let through = a.object_revision()?;
+        let binding_through: i64 =
+            a.db.prepare_cached("SELECT COALESCE(MAX(evidence_seq),0) FROM resource_bindings")?
+                .query_row([], |r| r.get(0))?;
         let cut = Cut::of_archive(a)?;
         let generation = cut.generation();
         let indexes_dir = a.root.join("indexes");
@@ -171,26 +185,56 @@ impl ArticleSearch {
             build_generation(a, &base, &target, &cut, &generation)?;
             cleanup_stale_generations(&base, &generation, &cut.identity);
         }
-        open_existing(&target, &cut, &generation, through)
+        open_existing(&target, &cut, &generation, through, binding_through)
     }
 
     /// Returns `true` when this index still matches the archive's article capture cut,
-    /// declared article object publications, and local health revision.
+    /// late article resource bindings, declared article object publications, and local
+    /// health revision.
     pub fn is_current(&self, a: &Archive) -> Result<bool> {
         if a.identity() != &self.cut.identity {
             return Ok(false);
         }
-        // Do not join all historical declarations on every page request. A new
-        // capture invalidates directly; existing declarations are immutable, so
-        // only publications since the last check can close an old body gap.
-        let (capture,health,through):(i64,i64,i64)=a.db.prepare_cached(
-            "SELECT (SELECT COALESCE(MAX(seq),0) FROM facts WHERE stream='article_capture' AND producer=? AND generation=?),
-                    health_revision,(SELECT revision FROM object_revisions WHERE singleton=1)
-             FROM maintenance WHERE singleton=1"
-        )?.query_row(params![PRODUCER,GENERATION],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        // Do not scan historical declarations or bindings on every page request.
+        // A new capture invalidates directly; declarations and bindings are
+        // immutable, so only rows appended since the last check can alter
+        // selection or close an old body gap.
+        let (capture, health, through, binding_through): (i64, i64, i64, i64) = a
+            .db
+            .prepare_cached(
+                "SELECT (SELECT COALESCE(MAX(seq),0) FROM facts WHERE stream='article_capture' AND producer=? AND generation=?),
+                        health_revision,
+                        (SELECT revision FROM object_revisions WHERE singleton=1),
+                        (SELECT COALESCE(MAX(evidence_seq),0) FROM resource_bindings)
+                 FROM maintenance WHERE singleton=1",
+            )?
+            .query_row(params![PRODUCER, GENERATION], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
         let last = self.checked_publication.get();
-        if capture != self.cut.article_cut || health != self.cut.health_revision || through < last {
+        let last_binding = self.checked_binding.get();
+        if capture != self.cut.article_cut
+            || health != self.cut.health_revision
+            || through < last
+            || binding_through < last_binding
+        {
             return Ok(false);
+        }
+        if binding_through > last_binding {
+            let changed = a
+                .db
+                .prepare_cached(
+                    "SELECT 1 FROM resource_bindings e
+                     JOIN facts f ON f.uid=e.owner_uid
+                     WHERE e.evidence_seq>? AND e.evidence_seq<=?
+                       AND f.stream='article_capture' AND f.producer=? AND f.generation=?
+                     LIMIT 1",
+                )?
+                .exists(params![last_binding, binding_through, PRODUCER, GENERATION])?;
+            if changed {
+                return Ok(false);
+            }
+            self.checked_binding.set(binding_through);
         }
         if through > last {
             let changed =
@@ -460,6 +504,7 @@ fn open_existing(
     cut: &Cut,
     generation: &str,
     through: i64,
+    binding_through: i64,
 ) -> Result<ArticleSearch> {
     ensure!(
         !target.is_symlink() && target.is_dir(),
@@ -503,6 +548,7 @@ fn open_existing(
     Ok(ArticleSearch {
         index,
         checked_publication: Cell::new(through),
+        checked_binding: Cell::new(binding_through),
         cut: meta.cut,
         generation: meta.generation,
         excluded: meta.excluded,

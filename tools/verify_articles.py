@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import argparse
 import base64
+from email.parser import BytesHeaderParser
 import json
 from pathlib import Path
 import selectors
@@ -152,6 +153,21 @@ def verify(binary, base, browser=None):
                    '--capture', 'packaged', '--observed-ms', '99', '--attested-full', '--editorial-order', '1')
     require([pos['status'] for pos in package['positions']] == ['matched', 'matched'], package)
     require(call('article-search', '网页归档 chromiumfixture')['hits'][0]['uid'] == package['uid'], package)
+    # Change only the MIME envelope. Repeated saves are two pieces of evidence,
+    # not two incompatible editorial revisions or two search hits.
+    raw = saved.read_bytes()
+    boundary = BytesHeaderParser().parsebytes(raw).get_boundary().encode('ascii')
+    other = base / 'second.mhtml'
+    other.write_bytes(raw.replace(b'boundary="' + boundary + b'"', b'boundary="second-boundary"')
+                      .replace(b'\n--' + boundary, b'\n--second-boundary'))
+    repeated = call('import-html', other, '--mhtml', '--publisher', 'press', '--publication', 'saved',
+                    '--capture', 'packed-again', '--observed-ms', '100', '--attested-full', '--editorial-order', '1')
+    history = call('article-history', 'press', 'saved')
+    selected = history['selected']
+    require(repeated['raw_hash'] == package['raw_hash'] and repeated['container_hash'] != package['container_hash']
+            and not history['conflict'] and len(history['captures']) == 2
+            and selected in (repeated['uid'], package['uid']), history)
+    require([h['uid'] for h in call('article-search', 'chromiumfixture')['hits']] == [selected], history)
     call('scrub', '--limit', '1')
     bundle, repo, key = base / 'bundle', base / 'repo', base / 'age-key'
     call('backup', bundle)
@@ -170,6 +186,9 @@ def verify(binary, base, browser=None):
         require(call('article-search', owner=copy)['hits'][0]['uid'] == uid, mode)
         original = subprocess.check_output([*copy, 'object', package['container_hash']], timeout=15)
         require(saved.read_bytes() == original, 'lost original MHTML')
+        require(subprocess.check_output([*copy, 'object', repeated['container_hash']], timeout=15)
+                == other.read_bytes(), 'lost second MHTML')
+        require(call('article-history', 'press', 'saved', owner=copy) == history, 'changed history')
         with server(copy) as url:
             reading = get(url, 'article-read/' + package['uid'])
             require(reading['resources_available'] and len(reading['illustrations']) == 2, 'package incomplete')
@@ -203,7 +222,7 @@ def verify(binary, base, browser=None):
             require(time.monotonic() < deadline, 'timed scrub stalled')
             time.sleep(0.1)
         get(url, read, 404)
-        require([hit['uid'] for hit in get(url, 'article-search')['hits']] == [package['uid']],
+        require([hit['uid'] for hit in get(url, 'article-search')['hits']] == [selected],
                 'demoted to older capture or lost healthy package')
         require(get(url, 'search?text=chatonly')['total'] == 1, 'chat unavailable')
     require(call('scrub', fail=True)['status']['quarantined'] == 2, 'quarantine not durable')

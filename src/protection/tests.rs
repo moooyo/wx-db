@@ -21,7 +21,7 @@ fn append_after_freeze_is_in_next_point_only_and_repairs_are_fenced() -> Result<
     a.put_object(&b"one"[..])?;
     let reader = a.reader()?;
     let row=br#"{"account":"lab","producer":"mac","generation":"test","record":"row","uid":"late","stream":"message","observed":1,"version":1,"payload":{}}"#;
-    let before = reader.protect_inner(&repo, &key, || {
+    let before = reader.protect_inner(&repo, &key, Profile::Strict, || {
         a.append(&[row.to_vec()])?;
         a.put_object(&b"two"[..])?;
         assert!(a.copy_fence.try_write().is_err());
@@ -114,7 +114,7 @@ fn interrupted_index_publication_does_not_replace_prior_root() -> Result<()> {
     let reader = a.reader()?;
     let file = object_path(&a.root, &h)?;
     assert!(reader
-        .protect_inner(&repo, &id, || {
+        .protect_inner(&repo, &id, Profile::Strict, || {
             fs::write(&file, b"wrong")?;
             Ok(())
         })
@@ -136,7 +136,7 @@ fn pending_repair_cannot_switch_pinned_bytes_or_leave_a_permanent_lock() -> Resu
     let hash = a.put_object(&b"original"[..])?.hash;
     let file = object_path(&a.root, &hash)?;
     let reader = a.reader()?;
-    let result = reader.protect_inner(&repo, &key, || {
+    let result = reader.protect_inner(&repo, &key, Profile::Strict, || {
         fs::write(&file, b"damaged!")?;
         assert!(a.audit().is_err());
         let request = a.repair_request(&hash)?;
@@ -191,5 +191,46 @@ fn a_new_root_pin_cannot_substitute_member_revision_or_contents() -> Result<()> 
     for pin in pins {
         assert!(verify_member(&repo, &pin, &id, &x.hash).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn late_binding_cannot_close_a_frozen_exception_or_mix_source_cuts() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let d = t.path();
+    let repo = d.join("repo");
+    let id = identity(d)?;
+    let mut a = Archive::init(&d.join("source"), "lab")?;
+    let h = crate::journal::schema::sha256_hex(b"late");
+    let row = serde_json::json!({"account":"lab","producer":"mac","generation":"one","stream":"custom","record":"one","uid":"first","version":1,"observed":1,"payload":{"resources":{"version":1,"complete":true,"items":[{"node":"root","slot":"file","role":"data","representation":"source","hash":h}]}}});
+    a.append(&[serde_json::to_vec(&row)?])?;
+    let before = a
+        .reader()?
+        .protect_inner(&repo, &id, Profile::Salvage, || {
+            a.put_object(&b"late"[..])?;
+            Ok(())
+        })?;
+    let after = a.protect(&repo, &id)?;
+    assert_eq!(before.cut, after.cut);
+    assert_eq!(before.gaps.missing_objects, 1);
+    assert_eq!(before.verified_objects, 0);
+    assert_eq!(after.gaps, GapCounts::default());
+    let delta = diff_as(
+        &repo,
+        (&before.point, Profile::Salvage),
+        (&after.point, Profile::Strict),
+        &id,
+    )?;
+    assert_eq!(
+        (
+            delta.facts_added,
+            delta.recoverable_added,
+            delta.objects_added
+        ),
+        (0, 1, 1)
+    );
+    let (restored, _) = restore_as(&repo, &before.point, &id, &d.join("new"), Profile::Salvage)?;
+    assert!(restored.object(&h).is_err());
+    assert_eq!(restored.audit()?.missing, [h]);
     Ok(())
 }

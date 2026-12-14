@@ -133,7 +133,13 @@ fn checked_path(
         );
     }
     let work = tempfile::tempdir()?;
-    let db = snapshot_from(&store, &root, &work.path().join("archive.db"))?;
+    let db = snapshot_from(
+        &store,
+        &root,
+        &work.path().join("archive.db"),
+        super::Profile::Strict,
+        None,
+    )?;
     // Recovery enumerates all rows. Here the publication key is a positive
     // integer primary key, so count and upper bound prove the same continuity.
     let (count, last): (u64, u64) = db.query_row(

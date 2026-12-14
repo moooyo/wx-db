@@ -12,7 +12,7 @@ pub use package::{ImportedPage, Position};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, io::Read};
+use std::io::Read;
 
 const PRODUCER: &str = "owner-html";
 const GENERATION: &str = "offline-1";
@@ -67,6 +67,70 @@ pub struct Reading {
     /// All enumerated positions have a unique available binding. This is not
     /// an assertion of authenticity, complete acquisition or independent backup.
     pub resources_available: bool,
+}
+
+enum SlotBinding {
+    Unbound,
+    Unique(String),
+    Conflict,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CanonicalImage {
+    slot: String,
+    role: article::ImageRole,
+    alt: Option<String>,
+    caption: Option<String>,
+    node_id: Option<String>,
+    digest: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CanonicalRevision {
+    kind: article::DocumentKind,
+    inventory_complete: bool,
+    title: Option<String>,
+    byline: Option<article::Byline>,
+    notice: Option<String>,
+    nodes: Vec<article::ContentNode>,
+    gaps: Vec<article::Gap>,
+    images: Vec<CanonicalImage>,
+}
+
+fn canonical_revision(
+    doc: Document,
+    bound_slots: &[(String, String)],
+) -> Result<CanonicalRevision> {
+    ensure!(
+        doc.images.len() == bound_slots.len(),
+        "capture image binding count mismatch"
+    );
+    let mut images = Vec::with_capacity(doc.images.len());
+    for (img, (slot, digest)) in doc.images.into_iter().zip(bound_slots) {
+        ensure!(img.slot == *slot, "capture illustration slot mismatch");
+        // Compare structural position metadata and evidenced image digests
+        // (declared or bound) without claiming local image bytes were verified
+        // and without depending on volatile fetch URLs.
+        images.push(CanonicalImage {
+            slot: img.slot,
+            role: img.role,
+            alt: img.alt,
+            caption: img.caption,
+            node_id: img.node_id,
+            digest: digest.clone(),
+        });
+    }
+    // Exclude parser version and volatile page hints/chrome from editorial equivalence.
+    Ok(CanonicalRevision {
+        kind: doc.kind,
+        inventory_complete: doc.inventory_complete,
+        title: doc.title,
+        byline: doc.byline,
+        notice: doc.notice,
+        nodes: doc.nodes,
+        gaps: doc.gaps,
+        images,
+    })
 }
 
 fn article_id(account: &str, publisher: &str, publication: &str) -> Result<String> {
@@ -329,7 +393,7 @@ impl Archive {
         })
     }
 
-    fn illustration_state(&self, uid: &str, slot: &str) -> Result<IllustrationState> {
+    fn slot_binding(&self, uid: &str, slot: &str) -> Result<SlotBinding> {
         // A direct package declaration and a late manual claim have equal
         // standing. A disagreement must hide both rather than favoring one.
         let mut stmt = self.db.prepare_cached(
@@ -339,19 +403,32 @@ impl Archive {
              JOIN blob_identities b ON b.blob_id=d.expected_blob WHERE f.uid=?1 AND d.slot=?2 LIMIT 2",
         )?;
         let mut rows = stmt.query(params![uid, slot])?;
-        let mut hash = rows
+        let first = rows
             .next()?
             .map(|r| r.get::<_, Vec<u8>>(0))
             .transpose()?
             .map(hex::encode);
-        let status = if rows.next()?.is_some() {
-            hash = None;
-            "conflict"
+        if rows.next()?.is_some() {
+            Ok(SlotBinding::Conflict)
         } else {
-            match hash.as_deref() {
-                None => "unbound",
-                Some(h) if self.object(h).is_ok() => "available",
-                Some(_) => "unavailable",
+            Ok(match first {
+                None => SlotBinding::Unbound,
+                Some(h) => SlotBinding::Unique(h),
+            })
+        }
+    }
+
+    fn illustration_state(&self, uid: &str, slot: &str) -> Result<IllustrationState> {
+        let (status, hash) = match self.slot_binding(uid, slot)? {
+            SlotBinding::Conflict => ("conflict", None),
+            SlotBinding::Unbound => ("unbound", None),
+            SlotBinding::Unique(h) => {
+                let status = if self.object(&h).is_ok() {
+                    "available"
+                } else {
+                    "unavailable"
+                };
+                (status, Some(h))
             }
         };
         Ok(IllustrationState {
@@ -420,40 +497,116 @@ impl Archive {
         captures.sort_by(|a, b| {
             (a.origin.editorial_order, &a.uid).cmp(&(b.origin.editorial_order, &b.uid))
         });
-        let mut selected = None;
-        let mut conflict = false;
-        let mut seen = BTreeSet::new();
-        // Same editorial order with conflicting raw evidence must not select by receipt time.
-        let mut order = None;
-        for c in &captures {
-            if c.completeness != Completeness::Extracted
-                || !c.origin.attested_full
-                || c.origin.editorial_order.is_none()
-            {
-                continue;
+        let highest_order = captures
+            .iter()
+            .filter_map(|c| {
+                (c.completeness == Completeness::Extracted && c.origin.attested_full)
+                    .then_some(c.origin.editorial_order)
+                    .flatten()
+            })
+            .max();
+        let (selected, conflict) = match highest_order {
+            None => (None, false),
+            Some(order) => {
+                let top: Vec<&Capture> = captures
+                    .iter()
+                    .filter(|c| {
+                        c.completeness == Completeness::Extracted
+                            && c.origin.attested_full
+                            && c.origin.editorial_order == Some(order)
+                    })
+                    .collect();
+                self.resolve_order_group(&top)?
             }
-            if order != c.origin.editorial_order {
-                seen.clear();
-                order = c.origin.editorial_order;
-            }
-            // Containers can carry different original images for identical HTML.
-            seen.insert((&c.raw_hash, &c.container_hash));
-            conflict = seen.len() > 1;
-            selected = (!conflict).then(|| c.uid.clone());
-        }
-        // Do not silently demote a known newer revision when its bytes disappear.
-        if let Some(uid) = &selected {
-            let (_, cap) = capture_fact(self, uid)?;
-            if self.object(&cap.raw_hash).is_err() || self.object(&cap.document_hash).is_err() {
-                selected = None;
-            }
-        }
+        };
         Ok(History {
             article,
             captures,
             selected,
             conflict,
         })
+    }
+
+    fn bound_image_slots(
+        &self,
+        cap: &Capture,
+        doc: Option<&Document>,
+    ) -> Result<Option<Vec<(String, String)>>> {
+        let mut bound_slots = Vec::with_capacity(cap.image_count);
+        if let Some(doc) = doc {
+            for img in &doc.images {
+                let SlotBinding::Unique(digest) = self.slot_binding(&cap.uid, &img.slot)? else {
+                    return Ok(None);
+                };
+                bound_slots.push((img.slot.clone(), digest));
+            }
+        } else {
+            let (fact, _) = capture_fact(self, &cap.uid)?;
+            let items = fact.payload["resources"]["items"]
+                .as_array()
+                .context("missing capture inventory")?;
+            for item in &items[2..2 + cap.image_count] {
+                let slot = item["slot"].as_str().context("missing illustration slot")?;
+                let SlotBinding::Unique(digest) = self.slot_binding(&cap.uid, slot)? else {
+                    return Ok(None);
+                };
+                bound_slots.push((slot.to_owned(), digest));
+            }
+        }
+        Ok(Some(bound_slots))
+    }
+
+    fn resolve_order_group(&self, top: &[&Capture]) -> Result<(Option<String>, bool)> {
+        let Some(&single) = top.first() else {
+            return Ok((None, false));
+        };
+        if top.len() == 1 {
+            // Do not silently demote a known newer revision when its bytes disappear.
+            let available =
+                self.object(&single.raw_hash).is_ok() && self.object(&single.document_hash).is_ok();
+            return Ok((available.then(|| single.uid.clone()), false));
+        }
+
+        // Same editorial order with multiple captures: compare canonical body
+        // structure and every required illustration's evidenced digest instead
+        // of raw container or page-chrome hashes. Unknown or conflicting slots
+        // never merge and resources are never spliced across captures.
+        let mut expected_slots: Option<Vec<(String, String)>> = None;
+        let mut expected_revision: Option<CanonicalRevision> = None;
+        let mut unverifiable = false;
+        for &cap in top {
+            let doc = if self.object(&cap.document_hash).is_ok() {
+                Some(self.read_capture(&cap.uid)?)
+            } else {
+                unverifiable = true;
+                None
+            };
+            let Some(bound_slots) = self.bound_image_slots(cap, doc.as_ref())? else {
+                return Ok((None, true));
+            };
+            match &expected_slots {
+                None => expected_slots = Some(bound_slots.clone()),
+                Some(prev) if prev != &bound_slots => return Ok((None, true)),
+                Some(_) => {}
+            }
+            if let Some(doc) = doc {
+                let revision = canonical_revision(doc, &bound_slots)?;
+                match &expected_revision {
+                    None => expected_revision = Some(revision),
+                    Some(prev) if prev != &revision => return Ok((None, true)),
+                    Some(_) => {}
+                }
+            }
+        }
+        if unverifiable {
+            return Ok((None, false));
+        }
+        let selected = top
+            .iter()
+            .rev()
+            .find(|c| self.object(&c.raw_hash).is_ok() && self.object(&c.document_hash).is_ok())
+            .map(|c| c.uid.clone());
+        Ok((selected, false))
     }
 }
 

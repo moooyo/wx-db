@@ -257,3 +257,32 @@ fn generic_binding_evidence_cannot_serve_html_as_an_image() -> Result<()> {
         .is_err());
     Ok(())
 }
+
+#[test]
+fn chrome_only_differences_agree_and_unreadable_competing_body_fails_closed() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let mut source = Archive::init(&t.path().join("source"), "lab")?;
+    let page_a = br#"<html><head><title>Post A</title><meta property="og:url" content="https://example.invalid/p?v=1"></head><body><div class="reads">10</div><h1 id="activity-name">Post</h1><div id="js_content"><p>Canonical body</p></div></body></html>"#;
+    let page_b = br#"<html><head><title>Post B</title><meta property="og:url" content="https://example.invalid/p?v=2"></head><body><div class="reads">200</div><h1 id="activity-name">Post</h1><div id="js_content"><p>Canonical   body</p></div><footer>Chrome</footer></body></html>"#;
+    let c1 = source.capture_html(origin("cap-a", 1), page_a)?;
+    let c2 = source.capture_html(origin("cap-b", 1), page_b)?;
+    assert_ne!(c1.raw_hash, c2.raw_hash);
+    assert_ne!(c1.document_hash, c2.document_hash);
+    let h = source.article_history("sender", "page")?;
+    assert!(!h.conflict && h.selected.is_some());
+
+    // Replicate both facts to a destination archive with c2's document missing:
+    // must not silently select c1 while c2's canonical body cannot be verified.
+    let mut dest = Archive::init(&t.path().join("dest"), "lab")?;
+    dest.append(&[source.raw(&c1.uid)?.unwrap(), source.raw(&c2.uid)?.unwrap()])?;
+    dest.put_object(source.object(&c1.raw_hash)?)?;
+    dest.put_object(source.object(&c1.document_hash)?)?;
+    let partial = dest.article_history("sender", "page")?;
+    assert!(!partial.conflict && partial.selected.is_none());
+
+    // Once c2's document arrives, canonical equivalence can be proven and c1 is selectable.
+    dest.put_object(source.object(&c2.document_hash)?)?;
+    let ready = dest.article_history("sender", "page")?;
+    assert!(!ready.conflict && ready.selected.as_deref() == Some(c1.uid.as_str()));
+    Ok(())
+}

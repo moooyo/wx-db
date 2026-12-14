@@ -1,7 +1,8 @@
 use anyhow::Result;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use clap::Parser;
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, fs};
+use std::{collections::BTreeSet, fs, io::Cursor};
 use wx_db::{
     article::Completeness,
     article_search::{ArticleQuery, ArticleSearch},
@@ -572,5 +573,198 @@ fn late_body_publications_invalidate_without_another_fact() -> Result<()> {
     let ready = ArticleSearch::open(&a)?.run(&reader, &Default::default())?;
     assert_eq!(ready.archive_cut, 1);
     assert_eq!(ready.hits[0].uid, c.uid);
+    Ok(())
+}
+
+fn png(value: u8) -> Result<Vec<u8>> {
+    let mut out = Cursor::new(Vec::new());
+    image::GrayImage::from_pixel(2, 2, image::Luma([value]))
+        .write_to(&mut out, image::ImageFormat::Png)?;
+    Ok(out.into_inner())
+}
+
+fn mhtml(boundary: &str, date: &str, html: &str, parts: &[(&str, &str, &[u8])]) -> Vec<u8> {
+    let mut text = format!(
+        "Date: {date}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related; type=\"text/html\";\r\n boundary=\"{boundary}\"\r\n\r\n"
+    );
+    for (location, mime, bytes) in std::iter::once((
+        "https://example.invalid/post",
+        "text/html; charset=utf-8",
+        html.as_bytes(),
+    ))
+    .chain(parts.iter().copied())
+    {
+        text.push_str(&format!(
+            "--{boundary}\r\nContent-Type: {mime}\r\nContent-Location: {location}\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+            STANDARD.encode(bytes)
+        ));
+    }
+    text.push_str(&format!("--{boundary}--\r\n"));
+    text.into_bytes()
+}
+
+#[test]
+fn mhtml_equivalence_late_binding_invalidation_chat_isolation_and_health() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path().join("a");
+    let mut a = Archive::init(&root, "lab")?;
+    let pic1 = png(5)?;
+    let pic2 = png(6)?;
+    let img_url = "https://example.invalid/pic.png";
+
+    // Article 1: two equivalent MHTML captures differing in boundary, Date, unrelated CSS, and chrome.
+    let body1_a = format!(
+        "<html><head><title>T1 A</title></head><body><div>Reads 1</div><h1 id='activity-name'>封装一致</h1><div id='js_content'><p>同版检索词 alpha</p><img data-src='{img_url}'></div></body></html>"
+    );
+    let body1_b = format!(
+        "<html><head><title>T1 B</title></head><body><div>Reads 9</div><h1 id='activity-name'>封装一致</h1><div id='js_content'><p>同版检索词 alpha</p><img src='{img_url}'></div></body></html>"
+    );
+    let a1_c1 = a
+        .capture_mhtml(
+            origin("press", "art-eq", "c1", 1, 1000),
+            &mhtml(
+                "b-one",
+                "Mon, 15 Dec 2026 01:00:00 +0000",
+                &body1_a,
+                &[
+                    (img_url, "image/png", &pic1),
+                    ("https://example.invalid/a.css", "text/css", b".a{}"),
+                ],
+            ),
+        )?
+        .capture;
+    let a1_c2 = a
+        .capture_mhtml(
+            origin("press", "art-eq", "c2", 1, 1500),
+            &mhtml(
+                "b-two",
+                "Tue, 16 Dec 2026 02:00:00 +0000",
+                &body1_b,
+                &[(img_url, "image/png", &pic1)],
+            ),
+        )?
+        .capture;
+
+    // Article 2: one MHTML with image, one MHTML missing the image part (conflicts until late binding).
+    let body2_a = format!(
+        "<html><head><title>Late A</title></head><body><h1 id='activity-name'>迟到绑定</h1><div id='js_content'><p>迟到检索词 beta</p><img src='{img_url}'></div></body></html>"
+    );
+    let body2_b = format!(
+        "<html><head><title>Late B</title></head><body><h1 id='activity-name'>迟到绑定</h1><div id='js_content'><p>迟到检索词 beta</p><img src='{img_url}'></div></body></html>"
+    );
+    let a2_c1 = a
+        .capture_mhtml(
+            origin("press", "art-late", "c1", 1, 2000),
+            &mhtml(
+                "b-three",
+                "Mon, 15 Dec 2026 03:00:00 +0000",
+                &body2_a,
+                &[(img_url, "image/png", &pic1)],
+            ),
+        )?
+        .capture;
+    let a2_c2 = a
+        .capture_mhtml(
+            origin("press", "art-late", "c2", 1, 2500),
+            &mhtml("b-four", "Tue, 16 Dec 2026 04:00:00 +0000", &body2_b, &[]),
+        )?
+        .capture;
+    assert_ne!(a2_c1.document_hash, a2_c2.document_hash);
+
+    let search = ArticleSearch::open(&a)?;
+    let reader = a.reader()?;
+    let page = search.run(&reader, &ArticleQuery::default())?;
+    assert_eq!(page.total, 1);
+    assert_eq!(page.excluded, 1);
+    assert_eq!(page.hits[0].publication, "art-eq");
+
+    // Mark the current index generation to prove unrelated chat writes + chat bindings do not rebuild.
+    let base = root.join("indexes/articles");
+    let gen_dir = fs::read_dir(&base)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .next()
+        .expect("active generation");
+    let marker = gen_dir.join("keep_without_rebuild");
+    fs::write(&marker, b"1")?;
+
+    a.append(&[message_fact("chat-msg-1", "unrelated chat text")])?;
+    let chat_blob_hash = a.put_object(&b"chat-attachment-bytes"[..])?.hash;
+    let chat_binding = Fact {
+        uid: "chat-binding-1".into(),
+        account: "lab".into(),
+        producer: "mac".into(),
+        generation: "g1".into(),
+        stream: "resource_binding".into(),
+        record: "chat-binding-1".into(),
+        version: 1,
+        observed: 5100,
+        payload: json!({"owner":"chat-msg-1","slot":"att:0","hash":chat_blob_hash}),
+    };
+    a.append(&[serde_json::to_vec(&chat_binding)?])?;
+    assert!(search.is_current(&a)?);
+    assert!(search.is_current_reader(&reader)?);
+    assert_eq!(search.run(&reader, &ArticleQuery::default())?.total, 1);
+    drop(search);
+    let reopened = ArticleSearch::open(&a)?;
+    assert!(
+        marker.exists(),
+        "chat message and chat binding must not rebuild article index"
+    );
+
+    // Late matching binding on art-late/c2 invalidates the index and makes art-late searchable.
+    a.bind_illustration(&a2_c2.uid, "img:0", 3000, &pic1)?;
+    assert!(!reopened.is_current(&a)?);
+    assert!(!reopened.is_current_reader(&reader)?);
+    assert!(reopened.run(&reader, &ArticleQuery::default()).is_err());
+
+    let after_bind = ArticleSearch::open(&a)?;
+    let both = after_bind.run(&reader, &ArticleQuery::default())?;
+    assert_eq!(both.total, 2);
+    assert_eq!(both.excluded, 0);
+    let beta_hit = after_bind.run(
+        &reader,
+        &ArticleQuery {
+            text: "迟到检索词".into(),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(beta_hit.total, 1);
+    assert_eq!(beta_hit.hits[0].publication, "art-late");
+
+    // Late conflicting binding on the non-selected equivalent capture of art-eq invalidates and excludes it.
+    let eq_selected = a.article_history("press", "art-eq")?.selected.unwrap();
+    let eq_other = if eq_selected == a1_c1.uid {
+        &a1_c2.uid
+    } else {
+        &a1_c1.uid
+    };
+    a.bind_illustration(eq_other, "img:0", 4000, &pic2)?;
+    assert!(!after_bind.is_current(&a)?);
+    let after_conflict = ArticleSearch::open(&a)?;
+    let one_left = after_conflict.run(&reader, &ArticleQuery::default())?;
+    assert_eq!(one_left.total, 1);
+    assert_eq!(one_left.excluded, 1);
+    assert_eq!(one_left.hits[0].publication, "art-late");
+
+    // Quarantining the document blob of a competing capture fails closed even if the sibling capture is intact.
+    let late_selected = a.article_history("press", "art-late")?.selected.unwrap();
+    let late_other = if late_selected == a2_c1.uid {
+        &a2_c2
+    } else {
+        &a2_c1
+    };
+    let doc_path = root
+        .join("objects")
+        .join(&late_other.document_hash[..2])
+        .join(&late_other.document_hash);
+    fs::write(&doc_path, b"damaged")?;
+    assert!(a.audit().is_err());
+    assert!(!after_conflict.is_current(&a)?);
+    assert!(a.article_history("press", "art-late")?.selected.is_none());
+    let after_quarantine = ArticleSearch::open(&a)?;
+    let empty = after_quarantine.run(&reader, &ArticleQuery::default())?;
+    assert_eq!(empty.total, 0);
+    assert_eq!(empty.excluded, 2);
     Ok(())
 }

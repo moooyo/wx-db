@@ -243,3 +243,192 @@ fn query_parameters_are_part_of_the_location_and_two_captures_do_not_share_bindi
         .all(|i| i.status == "unbound"));
     Ok(())
 }
+
+fn package_with_headers(
+    boundary: &str,
+    date: &str,
+    html: &str,
+    parts: &[(&str, &str, &[u8])],
+) -> Vec<u8> {
+    let mut text = format!(
+        "Date: {date}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related; type=\"text/html\";\r\n boundary=\"{boundary}\"\r\n\r\n"
+    );
+    for (location, mime, bytes) in std::iter::once((
+        "https://example.invalid/post",
+        "text/html; charset=utf-8",
+        html.as_bytes(),
+    ))
+    .chain(parts.iter().copied())
+    {
+        text.push_str(&format!(
+            "--{boundary}\r\nContent-Type: {mime}\r\nContent-Location: {location}\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+            STANDARD.encode(bytes)
+        ));
+    }
+    text.push_str(&format!("--{boundary}--\r\n"));
+    text.into_bytes()
+}
+
+#[test]
+fn mhtml_equivalent_repackaging_and_chrome_differences_do_not_conflict() -> Result<()> {
+    let picture = png(7)?;
+    let img_a = "https://example.invalid/image?size=original&token=aaa";
+    let img_b = "https://example.invalid/image?size=original&token=bbb";
+    let html_a = format!(
+        "<html><head><title>Offline - Chrome A</title><meta property='og:url' content='https://example.invalid/post?scene=1'><style>.ad{{display:none}}</style></head><body><div class='counter'>Reads: 12</div><h1 id='activity-name'>Offline</h1><div id='js_content'><p>归档 savedpost</p><img data-src='{img_a}' src='https://example.invalid/thumb-a'><img src='{img_a}'></div><footer>Saved A</footer></body></html>"
+    );
+    let html_b = format!(
+        "<html><head><title>Offline - Chrome B</title><meta property='og:url' content='https://example.invalid/post?scene=2'><script>window.x=1;</script></head><body><nav>Banner</nav><h1 id='activity-name'>Offline</h1><div id='js_content'><div class='wrap'><p data-v='2'>归档   savedpost</p></div><img src='{img_b}'><img data-src='{img_b}'></div><div class='counter'>Reads: 999</div></body></html>"
+    );
+    let pkg_a = package_with_headers(
+        "boundary-alpha",
+        "Mon, 15 Dec 2026 10:00:00 +0000",
+        &html_a,
+        &[
+            (img_a, "image/png", &picture),
+            ("https://example.invalid/style.css", "text/css", b"body{}"),
+        ],
+    );
+    let pkg_b = package_with_headers(
+        "boundary-beta",
+        "Tue, 16 Dec 2026 12:34:56 +0000",
+        &html_b,
+        &[
+            ("https://example.invalid/app.js", "text/javascript", b"1;"),
+            (img_b, "image/png", &picture),
+            ("https://example.invalid/unused.png", "image/png", &png(99)?),
+        ],
+    );
+
+    let mut chosen = Vec::new();
+    for pair in [
+        [("one", &pkg_a), ("two", &pkg_b)],
+        [("two", &pkg_b), ("one", &pkg_a)],
+    ] {
+        let t = tempfile::tempdir()?;
+        let mut a = Archive::init(t.path(), "demo")?;
+        let first = a.capture_mhtml(origin(pair[0].0), pair[0].1)?.capture;
+        let second = a.capture_mhtml(origin(pair[1].0), pair[1].1)?.capture;
+        assert_ne!(first.raw_hash, second.raw_hash);
+        assert_ne!(first.document_hash, second.document_hash);
+        assert_ne!(first.container_hash, second.container_hash);
+
+        let history = a.article_history("press", "post")?;
+        assert!(!history.conflict);
+        let selected = history.selected.expect("equivalent MHTML must select");
+        chosen.push(selected.clone());
+
+        let view = a.reading(&selected)?;
+        assert!(view.resources_available);
+        let digest = view.illustrations[0].hash.as_deref().unwrap();
+        assert_eq!(
+            a.reader()?.article_image(&selected, "img:0", digest)?.1,
+            picture
+        );
+        assert_eq!(
+            a.reader()?.article_image(&selected, "img:1", digest)?.1,
+            picture
+        );
+
+        let search = wx_db::article_search::ArticleSearch::open(&a)?;
+        let page = search.run(
+            &a.reader()?,
+            &wx_db::article_search::ArticleQuery {
+                text: "savedpost".into(),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(page.total, 1);
+        assert_eq!(page.excluded, 0);
+        assert_eq!(page.hits[0].uid, selected);
+    }
+    assert_eq!(chosen[0], chosen[1]);
+    Ok(())
+}
+
+#[test]
+fn unknown_different_and_split_images_never_merge_or_splice_and_late_binding_resolves() -> Result<()>
+{
+    let img1 = "https://example.invalid/img1";
+    let img2 = "https://example.invalid/img2";
+    let p1 = png(11)?;
+    let p2 = png(22)?;
+    let p3 = png(33)?;
+    let html = format!(
+        "<h1 id='activity-name'>TwoPics</h1><div id='js_content'><p>Body</p><img src='{img1}'><img src='{img2}'></div>"
+    );
+
+    // Swapped image positions at the same editorial order must conflict.
+    {
+        let t = tempfile::tempdir()?;
+        let mut a = Archive::init(t.path(), "demo")?;
+        a.capture_mhtml(
+            origin("one"),
+            &package(&html, &[(img1, "image/png", &p1), (img2, "image/png", &p2)]),
+        )?;
+        a.capture_mhtml(
+            origin("two"),
+            &package(&html, &[(img1, "image/png", &p2), (img2, "image/png", &p1)]),
+        )?;
+        let history = a.article_history("press", "post")?;
+        assert!(history.conflict && history.selected.is_none());
+    }
+
+    // Two captures that each miss a different image slot must never splice across versions.
+    {
+        let t = tempfile::tempdir()?;
+        let mut a = Archive::init(t.path(), "demo")?;
+        let c1 = a
+            .capture_mhtml(origin("one"), &package(&html, &[(img1, "image/png", &p1)]))?
+            .capture;
+        let c2 = a
+            .capture_mhtml(origin("two"), &package(&html, &[(img2, "image/png", &p2)]))?
+            .capture;
+        let history = a.article_history("press", "post")?;
+        assert!(history.conflict && history.selected.is_none());
+        assert_eq!(a.reading(&c1.uid)?.illustrations[1].status, "unbound");
+        assert_eq!(a.reading(&c2.uid)?.illustrations[0].status, "unbound");
+    }
+
+    // Two captures that both leave an image unknown must not falsely merge.
+    {
+        let t = tempfile::tempdir()?;
+        let mut a = Archive::init(t.path(), "demo")?;
+        a.capture_mhtml(origin("one"), &package(&html, &[]))?;
+        a.capture_mhtml(
+            origin("two"),
+            &package_with_headers("b2", "Tue, 16 Dec 2026 00:00:00 +0000", &html, &[]),
+        )?;
+        let history = a.article_history("press", "post")?;
+        assert!(history.conflict && history.selected.is_none());
+    }
+
+    // One complete capture + one capture missing img:1 conflicts until late binding proves equality,
+    // and a later contradictory binding on either capture re-introduces conflict.
+    {
+        let t = tempfile::tempdir()?;
+        let mut a = Archive::init(t.path(), "demo")?;
+        let c1 = a
+            .capture_mhtml(
+                origin("one"),
+                &package(&html, &[(img1, "image/png", &p1), (img2, "image/png", &p2)]),
+            )?
+            .capture;
+        let c2 = a
+            .capture_mhtml(origin("two"), &package(&html, &[(img1, "image/png", &p1)]))?
+            .capture;
+        let before = a.article_history("press", "post")?;
+        assert!(before.conflict && before.selected.is_none());
+
+        a.bind_illustration(&c2.uid, "img:1", 200, &p2)?;
+        let resolved = a.article_history("press", "post")?;
+        assert!(!resolved.conflict);
+        let selected = resolved.selected.expect("matching late binding resolves");
+        let non_selected = if selected == c1.uid { &c2.uid } else { &c1.uid };
+
+        a.bind_illustration(non_selected, "img:0", 300, &p3)?;
+        let conflicted = a.article_history("press", "post")?;
+        assert!(conflicted.conflict && conflicted.selected.is_none());
+    }
+    Ok(())
+}

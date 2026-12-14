@@ -1,4 +1,4 @@
-"""Read a trusted, local wx-protected-2 encrypted backup repository without wx-db.
+"""Read a trusted, local strict or explicitly incomplete encrypted point without wx-db.
 
 Output is raw JSONL on stdout, emitted only after full verification.
 """
@@ -19,6 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import read_bundle as rb
 
 REPO_FORMAT = 'wx-protected-2'
+SALVAGE_FORMAT = 'wx-salvage-1'
+GAP_KEYS = {'missing_objects', 'resource_gaps', 'omitted_publications'}
 SEGMENT_SIZE = 8192
 MAX_ROOT_BYTES = 16 * 1024
 MAX_LINE_BYTES = 1024
@@ -57,9 +59,15 @@ def require_ref(ref, label):
     rb.require(ref['cipher']['bytes'] <= 2 * ref['bytes'] + 16384, 'oversized ciphertext')
 
 
-def validate_root(root):
-    rb.require(isinstance(root, dict) and set(root.keys()) == ROOT_KEYS, 'invalid root structure')
-    rb.require(root['format'] == REPO_FORMAT, 'unsupported repository format')
+def validate_root(root, salvage=False):
+    expected = ROOT_KEYS | {'gaps'} if salvage else ROOT_KEYS
+    rb.require(isinstance(root, dict) and set(root.keys()) == expected, 'wrong point profile or structure')
+    rb.require(root['format'] == (SALVAGE_FORMAT if salvage else REPO_FORMAT), 'wrong point profile')
+    if salvage:
+        gaps = root['gaps']
+        rb.require(isinstance(gaps, dict) and set(gaps) == GAP_KEYS and
+                   all(rb.is_exact_int(v) and v >= 0 for v in gaps.values()) and any(gaps.values()),
+                   'invalid salvage summary')
     for k in ('manifest_id', 'archive', 'source_incarnation'):
         rb.require_uuid(root[k], k)
     rb.require(rb.is_exact_int(root['created_at_ms']) and root['created_at_ms'] > 0, 'invalid created_at_ms')
@@ -195,8 +203,9 @@ def verify_publications(repo, identity, scratch, root, db):
     rb.require(index_ref['bytes'] <= expected_segments * MAX_LINE_BYTES, 'index exceeds size bound')
     rb.require(obj_rev == 0 or index_ref['bytes'] > 0, 'empty index for non-empty repository')
     pub_rows = db.execute(
-        'SELECT p.revision, b.digest, p.bytes '
-        'FROM blob_publications p JOIN blob_identities b USING(blob_id) ORDER BY p.revision'
+        'SELECT p.revision, b.digest, p.bytes, q.reason '
+        'FROM blob_publications p JOIN blob_identities b USING(blob_id) '
+        'LEFT JOIN quarantined_objects q USING(blob_id) ORDER BY p.revision'
     )
     index_path, seg_path, expected_rev = scratch / 'index.jsonl', scratch / 'segment.jsonl', 1
     try:
@@ -208,18 +217,23 @@ def verify_publications(repo, identity, scratch, root, db):
             try:
                 decrypt_ref(repo, identity, seg_ref, 'segment decryption', dest_path=seg_path)
                 for entry in iter_jsonl_lines(seg_path, expected_rows):
-                    rb.require(isinstance(entry, dict) and set(entry.keys()) == SEGMENT_ENTRY_KEYS,
-                               'invalid segment entry')
+                    rb.require(isinstance(entry, dict), 'invalid segment entry')
                     rb.require(rb.is_exact_int(entry['revision']) and entry['revision'] == expected_rev,
                                'invalid object revision')
                     require_hex64(entry['hash'], 'object hash')
                     rb.require(rb.is_exact_int(entry['bytes']) and entry['bytes'] >= 0, 'invalid object size')
-                    rb.require(isinstance(entry['codec'], str) and entry['codec'] in ('raw', 'zstd'),
-                               'invalid object codec')
-                    require_ref(entry['stored'], 'stored object')
-                    rb.require(pub_rows.fetchone() == (expected_rev, bytes.fromhex(entry['hash']),
-                               entry['bytes']), 'object publication mismatch')
-                    verify_stored_object(repo, identity, scratch, entry)
+                    row = pub_rows.fetchone()
+                    rb.require(row and row[:3] == (expected_rev, bytes.fromhex(entry['hash']), entry['bytes']),
+                               'object publication mismatch')
+                    if row[3] is not None:
+                        rb.require(root['format'] == SALVAGE_FORMAT and
+                                   set(entry) == {'revision', 'hash', 'bytes', 'omitted'} and
+                                   entry['omitted'] == row[3], 'invalid publication omission')
+                    else:
+                        rb.require(set(entry) == SEGMENT_ENTRY_KEYS, 'invalid member structure')
+                        rb.require(entry['codec'] in ('raw', 'zstd'), 'invalid object codec')
+                        require_ref(entry['stored'], 'stored object')
+                        verify_stored_object(repo, identity, scratch, entry)
                     expected_rev += 1
             finally:
                 if seg_path.exists():
@@ -230,7 +244,31 @@ def verify_publications(repo, identity, scratch, root, db):
     rb.require(expected_rev - 1 == obj_rev and pub_rows.fetchone() is None, 'publication count mismatch')
 
 
-def read_repository(repo_arg, point, identity_arg, work_arg):
+class SalvageCheck(rb.ResourceCheck):
+    """Count discrepancies per observation, not once per recurring slot."""
+    def __init__(self, db):
+        super().__init__(db, lambda h: rb.lookup_published_size(db, h))
+        self.discrepancies = 0
+
+    def gap(self, owner, slot, reason):
+        self.discrepancies += 1
+
+    def missing_object(self, digest):
+        # Count distinct undeployed identities in the validated dictionary instead.
+        pass
+
+    def verify(self, root):
+        rb.verify_facts(self.db, root['account'], root['coverage_revision'], self)
+        self.check_counts(root['resource_positions'])
+        missing, omitted = self.db.execute(
+            'SELECT (SELECT count(*) FROM blob_identities b WHERE NOT EXISTS '
+            '(SELECT 1 FROM blob_publications p WHERE p.blob_id=b.blob_id)), '
+            '(SELECT count(*) FROM quarantined_objects)').fetchone()
+        counts = dict(resource_gaps=self.discrepancies, missing_objects=missing, omitted_publications=omitted)
+        rb.require(counts == root['gaps'], 'salvage exception totals differ from snapshot')
+
+
+def read_repository(repo_arg, point, identity_arg, work_arg, *, salvage=False):
     require_hex64(point, 'point')
     require_mode(repo_arg, stat.S_ISDIR, 'invalid repository directory')
     require_mode(identity_arg, stat.S_ISREG, 'invalid identity file')
@@ -245,7 +283,7 @@ def read_repository(repo_arg, point, identity_arg, work_arg):
         buf = io.BytesIO()
         stream_command(['age', '-d', '-i', str(identity)], enc_root, MAX_ROOT_BYTES,
                        'root decryption', dest=buf)
-    root = validate_root(parse_json(buf.getvalue()))
+    root = validate_root(parse_json(buf.getvalue()), salvage)
 
     with tempfile.TemporaryDirectory(dir=work_dir) as tmp:
         scratch = Path(tmp)
@@ -255,10 +293,14 @@ def read_repository(repo_arg, point, identity_arg, work_arg):
         try:
             rb.verify_snapshot_header(
                 db, root['archive'], root['account'], root['source_incarnation'],
-                root['cut'], root['object_revision'], root['coverage_revision'],
+                root['cut'], root['object_revision'], root['coverage_revision'], salvage=salvage,
             )
             verify_publications(repo, identity, scratch, root, db)
-            rb.verify_closed_facts(db, root['account'], root['coverage_revision'], root['resource_positions'])
+            if salvage:
+                SalvageCheck(db).verify(root)
+                print('INCOMPLETE salvage point:', json.dumps(root['gaps'], sort_keys=True), file=sys.stderr)
+            else:
+                rb.verify_closed_facts(db, root['account'], root['coverage_revision'], root['resource_positions'])
             rb.emit_facts(db)
             sys.stdout.buffer.flush()
         finally:
@@ -271,5 +313,6 @@ if __name__ == '__main__':
     parser.add_argument('point')
     parser.add_argument('--identity', type=Path, required=True)
     parser.add_argument('--work-dir', type=Path, required=True)
+    parser.add_argument('--salvage', action='store_true', help='Require an incomplete salvage point')
     args = parser.parse_args()
-    read_repository(args.repo, args.point, args.identity, args.work_dir)
+    read_repository(args.repo, args.point, args.identity, args.work_dir, salvage=args.salvage)

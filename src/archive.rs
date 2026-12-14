@@ -315,6 +315,19 @@ impl Archive {
         coverage_revision(&self.db)
     }
     pub fn append(&mut self, lines: &[Vec<u8>]) -> Result<Receipt> {
+        self.append_batch(lines, false)
+    }
+
+    pub(crate) fn append_recovery_event(&mut self, fact: &Fact) -> Result<()> {
+        ensure!(
+            fact.producer == "owner-recovery" && fact.generation == self.identity.incarnation,
+            "wrong recovery authority"
+        );
+        self.append_batch(&[serde_json::to_vec(fact)?], true)?;
+        Ok(())
+    }
+
+    fn append_batch(&mut self, lines: &[Vec<u8>], local_recovery: bool) -> Result<Receipt> {
         ensure!(
             lines.len() <= 1024 && lines.iter().map(Vec::len).sum::<usize>() <= 32 * 1024 * 1024,
             "batch exceeds budget"
@@ -364,6 +377,14 @@ impl Archive {
                 }
             }
             if n == 1 {
+                // Ordinary ingress may retry identical observations, but must
+                // not mint or withdraw evidence in the current owner namespace.
+                ensure!(
+                    local_recovery
+                        || f.producer != "owner-recovery"
+                        || f.generation != self.identity.incarnation,
+                    "reserved local recovery evidence"
+                );
                 crate::vault::register(&tx, tx.last_insert_rowid(), &f)?;
             }
             inserted += n;

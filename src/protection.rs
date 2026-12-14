@@ -1,17 +1,21 @@
-//! Strict, encrypted, logically full repository points. No previous root or
+//! Encrypted strict and explicitly incomplete recovery points. No previous root or
 //! mutable cache is needed for recovery. A point is not a retention decision.
 mod drill;
+mod evidence;
 pub use drill::{drill, Drill};
+pub use evidence::{CheckedEvidence, Evidence, EvidenceState, Revocation};
 mod member;
 pub use member::{verify_member, PointRepair, VerifiedMember};
+mod salvage;
+pub use salvage::{verify_salvage, GapCounts, Profile};
 mod store;
 use crate::{
     archive::{
         configure, coverage_revision, head, lock, new_dir, object_revision, read_identity,
-        ArchiveReader, Identity,
+        ArchiveReader,
     },
     custody::sync,
-    recovery::{independent, now_unix_ms, object_path, strict_positions, validate_uuid, Object},
+    recovery::{independent, now_unix_ms, object_path, validate_uuid, Object},
     Archive,
 };
 use anyhow::{ensure, Context, Result};
@@ -64,6 +68,12 @@ struct Root {
     object_revision: u64,
     coverage_revision: i64,
     resource_positions: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "salvage::read_counts"
+    )]
+    gaps: Option<GapCounts>,
     segment_size: u64,
     database: Ref,
     index: Ref,
@@ -71,6 +81,10 @@ struct Root {
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Report {
+    pub profile: Profile,
+    pub complete: bool,
+    pub gaps: GapCounts,
+    pub authorizes_reclamation: bool,
     pub point: String,
     pub manifest_id: String,
     pub archive: String,
@@ -89,6 +103,14 @@ pub struct Report {
 impl Root {
     fn report(self, point: String, stats: Stats) -> Report {
         Report {
+            profile: if self.gaps.is_some() {
+                Profile::Salvage
+            } else {
+                Profile::Strict
+            },
+            complete: self.gaps.is_none(),
+            gaps: self.gaps.unwrap_or_default(),
+            authorizes_reclamation: false,
             point,
             manifest_id: self.manifest_id,
             archive: self.archive,
@@ -166,6 +188,13 @@ impl<'a> Segments<'a> {
             m.revision == self.count + 1,
             "nonconsecutive segment member"
         );
+        self.append(m)
+    }
+    fn omit(&mut self, m: &salvage::Omission) -> Result<()> {
+        ensure!(m.revision == self.count + 1, "nonconsecutive omission");
+        self.append(m)
+    }
+    fn append(&mut self, m: &impl Serialize) -> Result<()> {
         write_line(&mut self.buffer, m)?;
         self.count += 1;
         if self.count.is_multiple_of(SEGMENT) {
@@ -187,7 +216,7 @@ impl<'a> Segments<'a> {
     }
 }
 
-fn snapshot(reader: &ArchiveReader, dest: &Path) -> Result<Connection> {
+fn snapshot(reader: &ArchiveReader, dest: &Path, profile: Profile) -> Result<Connection> {
     // Pin only the SQLite backup phase in the WAL. The long encryption and
     // verification pass uses the private copy, never the owner connection.
     let mut snap = Connection::open(dest)?;
@@ -214,6 +243,13 @@ fn snapshot(reader: &ArchiveReader, dest: &Path) -> Result<Connection> {
     snap.execute_batch(
         "PRAGMA trusted_schema=OFF; PRAGMA journal_mode=DELETE; DELETE FROM incoming_claims;",
     )?;
+    if profile == Profile::Salvage {
+        // No live repair ticket may travel with a portable omission.
+        snap.execute(
+            "UPDATE quarantined_objects SET ticket='omitted:'||blob_id",
+            [],
+        )?;
+    }
     crate::scrub::reset_local(&snap)?;
     snap.execute_batch("PRAGMA query_only=ON;")?;
     Ok(snap)
@@ -224,11 +260,12 @@ fn snapshot(reader: &ArchiveReader, dest: &Path) -> Result<Connection> {
 fn publications(
     db: &Connection,
     expected: u64,
-    mut visit: impl FnMut(u64, Object, bool) -> Result<()>,
+    mut visit: impl FnMut(u64, Object, bool, Option<String>) -> Result<()>,
 ) -> Result<()> {
     let mut stmt=db.prepare("SELECT p.revision,b.digest,p.bytes,
-        EXISTS(SELECT 1 FROM resource_declarations d WHERE d.expected_blob=p.blob_id AND d.role IN ('html','document'))
-        FROM blob_publications p CROSS JOIN blob_identities b ON b.blob_id=p.blob_id ORDER BY p.revision")?;
+        EXISTS(SELECT 1 FROM resource_declarations d WHERE d.expected_blob=p.blob_id AND d.role IN ('html','document')),q.reason
+        FROM blob_publications p CROSS JOIN blob_identities b ON b.blob_id=p.blob_id
+        LEFT JOIN quarantined_objects q ON q.blob_id=p.blob_id ORDER BY p.revision")?;
     let mut rows = stmt.query([])?;
     let mut n = 0;
     while let Some(r) = rows.next()? {
@@ -246,20 +283,11 @@ fn publications(
                 bytes: r.get(2)?,
             },
             r.get(3)?,
+            r.get(4)?,
         )?;
     }
     ensure!(n == expected, "wrong publication count");
     Ok(())
-}
-
-fn coordinates(db: &Connection, id: &Identity) -> Result<(i64, u64, i64, u64)> {
-    let positions = strict_positions(db, id)?;
-    Ok((
-        head(db)?,
-        object_revision(db)?.try_into()?,
-        coverage_revision(db)?,
-        positions,
-    ))
 }
 
 impl Archive {
@@ -272,13 +300,17 @@ impl ArchiveReader {
     /// A cloned owner descriptor keeps the store exclusively owned until this
     /// job ends. New publications are append-only; replacement is fenced.
     pub fn protect(&self, repo: &Path, identity: &Path) -> Result<Report> {
-        self.protect_inner(repo, identity, || Ok(()))
+        self.protect_as(repo, identity, Profile::Strict)
+    }
+    pub fn protect_as(&self, repo: &Path, identity: &Path, profile: Profile) -> Result<Report> {
+        self.protect_inner(repo, identity, profile, || Ok(()))
     }
 
     fn protect_inner(
         &self,
         repo: &Path,
         identity: &Path,
+        profile: Profile,
         after_cut: impl FnOnce() -> Result<()>,
     ) -> Result<Report> {
         independent(&self.0.root, repo)?;
@@ -299,23 +331,31 @@ impl ArchiveReader {
         independent(repo, work.path())?;
         independent(&self.0.root, work.path())?;
         let path = work.path().join("facts.sqlite");
-        let snap = snapshot(self, &path)?;
+        let snap = snapshot(self, &path, profile)?;
         let id = read_identity(&snap)?;
         let created_at_ms = now_unix_ms()?;
         after_cut()?;
-        let (cut, count, coverage, positions) = coordinates(&snap, &id)?;
+        let (positions, gaps) = salvage::inspect(&snap, &id, profile, None)?;
+        let cut = head(&snap)?;
+        let count = object_revision(&snap)?.try_into()?;
+        let coverage = coverage_revision(&snap)?;
         let database = store.metadata("database", &id.uid, File::open(&path)?)?;
         let mut segments = Segments::new(&store, &id.uid)?;
         let mut stats = Stats::default();
-        publications(&snap, count, |revision, obj, document| {
+        publications(&snap, count, |revision, obj, document, omitted| {
+            if let Some(reason) = omitted {
+                return segments.omit(&salvage::Omission::expected(revision, &obj, reason));
+            }
             let file = self.object(&obj.hash)?;
             let (m, new) = store.original(&id.uid, revision, obj, file, document)?;
             stats.add(&m, new)?;
             segments.push(&m)
         })?;
+        self.0.require_store()?;
         let index = segments.finish()?;
         let root = Root {
-            format: FORMAT.into(),
+            format: profile.format().into(),
+            gaps,
             manifest_id: Uuid::new_v4().to_string(),
             created_at_ms,
             archive: id.uid,
@@ -334,9 +374,16 @@ impl ArchiveReader {
     }
 }
 
-fn snapshot_from(store: &Store, root: &Root, path: &Path) -> Result<Connection> {
+fn snapshot_from(
+    store: &Store,
+    root: &Root,
+    path: &Path,
+    profile: Profile,
+    report: Option<(&str, &mut dyn Write)>,
+) -> Result<Connection> {
+    profile.validate(root)?;
     ensure!(
-        root.format == FORMAT && root.segment_size == SEGMENT && root.created_at_ms > 0,
+        root.segment_size == SEGMENT && root.created_at_ms > 0,
         "unsupported repository point"
     );
     validate_uuid(&root.manifest_id, "manifest id")?;
@@ -355,29 +402,35 @@ fn snapshot_from(store: &Store, root: &Root, path: &Path) -> Result<Connection> 
             && id.account == root.account,
         "snapshot source mismatch"
     );
+    let (positions, gaps) = salvage::inspect(&db, &id, profile, report)?;
     ensure!(
-        coordinates(&db, &id)?
-            == (
-                root.cut,
-                root.object_revision,
-                root.coverage_revision,
-                root.resource_positions
-            ),
-        "snapshot coordinates mismatch"
+        head(&db)? == root.cut
+            && object_revision(&db)? as u64 == root.object_revision
+            && coverage_revision(&db)? == root.coverage_revision
+            && positions == root.resource_positions
+            && gaps == root.gaps,
+        "snapshot coordinates or gap counts mismatch"
     );
     Ok(db)
 }
 
-fn recover(store: &Store, point: &str, work: &Path, install: bool) -> Result<Report> {
+fn recover(
+    store: &Store,
+    point: &str,
+    work: &Path,
+    install: bool,
+    profile: Profile,
+    report: Option<&mut dyn Write>,
+) -> Result<Report> {
     let root = store.root(point)?;
     let path = work.join("archive.db");
-    let db = snapshot_from(store, &root, &path)?;
+    let db = snapshot_from(store, &root, &path, profile, report.map(|out| (point, out)))?;
     let count = root.object_revision;
     let mut index = member::index_reader(store, &root.index, count)?;
     let mut segment = Vec::new();
     let mut offset = 0;
     let mut stats = Stats::default();
-    publications(&db, count, |revision, obj, _| {
+    publications(&db, count, |revision, obj, _, omitted| {
         if (revision - 1).is_multiple_of(SEGMENT) {
             ensure!(offset == segment.len(), "extra segment members");
             let reference: Ref = read_line(&mut index)?;
@@ -390,6 +443,15 @@ fn recover(store: &Store, point: &str, work: &Path, install: bool) -> Result<Rep
             offset = 0;
         }
         let mut input = &segment[offset..];
+        if let Some(reason) = omitted {
+            let omission: salvage::Omission = read_line(&mut input)?;
+            ensure!(
+                omission == salvage::Omission::expected(revision, &obj, reason),
+                "omission differs from frozen quarantine"
+            );
+            offset = segment.len() - input.len();
+            return Ok(());
+        }
         let m: Member = read_line(&mut input)?;
         offset = segment.len() - input.len();
         ensure!(
@@ -415,7 +477,7 @@ fn recover(store: &Store, point: &str, work: &Path, install: bool) -> Result<Rep
     );
     drop(db);
     if install {
-        if count > 0 {
+        if stats.verified > 0 {
             sync(&work.join("objects"))?;
         }
         let mut c = Connection::open(&path)?;
@@ -423,6 +485,11 @@ fn recover(store: &Store, point: &str, work: &Path, install: bool) -> Result<Rep
         let tx = c.transaction()?;
         let incarnation = Uuid::new_v4().to_string();
         tx.execute("UPDATE identity SET incarnation=?", [&incarnation])?;
+        if profile == Profile::Salvage {
+            // Originals omitted by the source are missing locally. The source
+            // reason remains in the frozen point; new tickets fence all repairs.
+            tx.execute("UPDATE quarantined_objects SET ticket=lower(hex(randomblob(16))), reason='missing'",[])?;
+        }
         crate::scrub::reset_local(&tx)?;
         crate::scrub::bind_store(work, &incarnation)?;
         tx.commit()?;
@@ -438,7 +505,7 @@ pub fn verify(repo: &Path, point: &str, identity: &Path) -> Result<Report> {
     let store = Store::open(repo, identity, false)?;
     let work = tempfile::tempdir()?;
     independent(repo, work.path())?;
-    recover(&store, point, work.path(), false)
+    recover(&store, point, work.path(), false, Profile::Strict, None)
 }
 
 pub fn restore(
@@ -446,6 +513,16 @@ pub fn restore(
     point: &str,
     identity: &Path,
     target: &Path,
+) -> Result<(Archive, Report)> {
+    restore_as(repo, point, identity, target, Profile::Strict)
+}
+
+pub fn restore_as(
+    repo: &Path,
+    point: &str,
+    identity: &Path,
+    target: &Path,
+    profile: Profile,
 ) -> Result<(Archive, Report)> {
     independent(repo, target)?;
     let store = Store::open(repo, identity, false)?;
@@ -456,7 +533,7 @@ pub fn restore(
     let tmp = tempfile::Builder::new()
         .prefix(".protected-restore-")
         .tempdir_in(parent)?;
-    let report = recover(&store, point, tmp.path(), true)?;
+    let report = recover(&store, point, tmp.path(), true, profile, None)?;
     let candidate = Archive::open(tmp.path())?;
     ensure!(
         candidate.identity().uid == report.archive
@@ -481,6 +558,13 @@ pub fn restore(
 pub struct Difference {
     pub before: String,
     pub after: String,
+    pub before_profile: Profile,
+    pub after_profile: Profile,
+    pub before_gaps: GapCounts,
+    pub after_gaps: GapCounts,
+    /// Set difference of verified payloads, independent of publication history.
+    pub recoverable_added: u64,
+    pub recoverable_removed: u64,
     pub facts_added: u64,
     pub facts_removed: u64,
     pub uid_conflicts: u64,
@@ -489,13 +573,27 @@ pub struct Difference {
 }
 
 pub fn diff(repo: &Path, before: &str, after: &str, identity: &Path) -> Result<Difference> {
+    diff_as(
+        repo,
+        (before, Profile::Strict),
+        (after, Profile::Strict),
+        identity,
+    )
+}
+
+pub fn diff_as(
+    repo: &Path,
+    before: (&str, Profile),
+    after: (&str, Profile),
+    identity: &Path,
+) -> Result<Difference> {
     let store = Store::open(repo, identity, false)?;
     let left = tempfile::tempdir()?;
     let right = tempfile::tempdir()?;
     independent(repo, left.path())?;
     independent(repo, right.path())?;
-    let a = recover(&store, before, left.path(), false)?;
-    let b = recover(&store, after, right.path(), false)?;
+    let a = recover(&store, before.0, left.path(), false, before.1, None)?;
+    let b = recover(&store, after.0, right.path(), false, after.1, None)?;
     ensure!(a.archive == b.archive, "cannot compare unrelated archives");
     let db = Connection::open_with_flags(
         left.path().join("archive.db"),
@@ -515,15 +613,26 @@ pub fn diff(repo: &Path, before: &str, after: &str, identity: &Path) -> Result<D
     let conflicts = count(
         "SELECT count(*) FROM main.facts f JOIN newer.facts n ON n.uid=f.uid WHERE f.raw<>n.raw",
     )?;
-    let objects = count(
-        "SELECT count(*) FROM main.blob_publications p
-        JOIN main.blob_identities x ON x.blob_id=p.blob_id
-        JOIN newer.blob_identities y ON y.digest=x.digest
-        JOIN newer.blob_publications q ON q.blob_id=y.blob_id AND q.bytes=p.bytes",
+    let (objects, recoverable): (u64, u64) = db.query_row(
+        "SELECT count(*),count(*) FILTER (WHERE l.blob_id IS NULL AND r.blob_id IS NULL)
+         FROM main.blob_publications p
+         JOIN main.blob_identities x ON x.blob_id=p.blob_id
+         JOIN newer.blob_identities y ON y.digest=x.digest
+         JOIN newer.blob_publications q ON q.blob_id=y.blob_id AND q.bytes=p.bytes
+         LEFT JOIN main.quarantined_objects l ON l.blob_id=p.blob_id
+         LEFT JOIN newer.quarantined_objects r ON r.blob_id=q.blob_id",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     Ok(Difference {
         before: a.point,
         after: b.point,
+        before_profile: a.profile,
+        after_profile: b.profile,
+        before_gaps: a.gaps,
+        after_gaps: b.gaps,
+        recoverable_added: b.verified_objects - recoverable,
+        recoverable_removed: a.verified_objects - recoverable,
         facts_added: count("SELECT count(*) FROM newer.facts")? - common,
         facts_removed: count("SELECT count(*) FROM main.facts")? - common,
         uid_conflicts: conflicts,

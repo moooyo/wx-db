@@ -7,6 +7,7 @@ use std::{
     io::{self, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
 };
+use wx_db::protection::Profile;
 use wx_db::{
     contacts::Options,
     search::{Filter, Search},
@@ -161,8 +162,11 @@ enum Cmd {
     Object {
         hash: String,
     },
-    /// Create a strict encrypted point in an owner-selected incremental repository.
+    /// Create an encrypted point (strict unless --salvage is specified) in an owner-selected incremental repository.
     Protect {
+        /// Preserve healthy data despite explicitly unresolved positions or quarantines.
+        #[arg(long)]
+        salvage: bool,
         #[arg(required_unless_present = "live", conflicts_with = "live")]
         repository: Option<PathBuf>,
         #[arg(long, required_unless_present = "live", conflicts_with = "live")]
@@ -173,6 +177,12 @@ enum Cmd {
     },
     /// Verify one externally pinned point without a live archive or previous point.
     VerifyPoint {
+        /// Require the incomplete profile, never treat it as a strict point.
+        #[arg(long)]
+        salvage: bool,
+        /// Publish a private plaintext JSONL exception ledger to a new file after verification.
+        #[arg(long, requires = "salvage")]
+        gap_report: Option<PathBuf>,
         repository: PathBuf,
         point: String,
         #[arg(long)]
@@ -180,6 +190,9 @@ enum Cmd {
     },
     /// Check one original in a pinned point without certifying unrelated members.
     VerifyMember {
+        /// Also require a current recorded drill in --root for this exact pin.
+        #[arg(long)]
+        drill_id: Option<String>,
         repository: PathBuf,
         point: String,
         hash: String,
@@ -196,6 +209,9 @@ enum Cmd {
     },
     /// Restore to temporary storage and check projections and captured documents.
     DrillPoint {
+        /// Persist the result as a new observation in the matching source --root.
+        #[arg(long)]
+        record: bool,
         repository: PathBuf,
         point: String,
         #[arg(long)]
@@ -206,8 +222,24 @@ enum Cmd {
         #[arg(long)]
         valid_seconds: u32,
     },
+    /// Inspect historical drill evidence, expiry and revocation (not current storage health).
+    DrillStatus {
+        drill_id: String,
+    },
+    /// Permanently mark one recorded drill as withdrawn without deleting its history.
+    RevokeDrill {
+        drill_id: String,
+        #[arg(long)]
+        reason: String,
+    },
     /// Fully verify two points and compare exact fact and logical object membership.
     DiffPoints {
+        /// The first point is an incomplete salvage cut.
+        #[arg(long)]
+        before_salvage: bool,
+        /// The second point is an incomplete salvage cut.
+        #[arg(long)]
+        after_salvage: bool,
         repository: PathBuf,
         before: String,
         after: String,
@@ -216,6 +248,9 @@ enum Cmd {
     },
     /// Verify and restore a full encrypted point to an empty --root, rebuilding views.
     RestorePoint {
+        /// Explicitly restore an incomplete point with its outstanding obligations.
+        #[arg(long)]
+        salvage: bool,
         repository: PathBuf,
         point: String,
         #[arg(long)]
@@ -545,6 +580,14 @@ fn restore(bundle: &Path, root: &Path) -> Result<()> {
     );
     Ok(())
 }
+fn profile(salvage: bool) -> Profile {
+    if salvage {
+        Profile::Salvage
+    } else {
+        Profile::Strict
+    }
+}
+
 fn main() -> Result<()> {
     let Cli { root, cmd } = Cli::parse();
     match cmd {
@@ -560,67 +603,118 @@ fn main() -> Result<()> {
             repository,
             identity,
             live,
+            salvage,
         } => {
+            let mode = profile(salvage);
             if live {
-                return output(protected::trigger(&root)?);
+                return output(protected::trigger(&root, mode)?);
             }
-            return output(Archive::open(&root)?.protect(
+            return output(Archive::open(&root)?.reader()?.protect_as(
                 &repository.context("missing repository")?,
                 &identity.context("missing identity")?,
+                mode,
             )?);
         }
         Cmd::DrillPoint {
+            record,
             repository,
             point,
             identity,
             domain,
             valid_seconds,
         } => {
+            if record {
+                return output(Archive::open(&root)?.record_drill(
+                    &repository,
+                    &point,
+                    &identity,
+                    &domain,
+                    valid_seconds,
+                )?);
+            }
             return output(wx_db::protection::drill(
                 &repository,
                 &point,
                 &identity,
                 &domain,
                 valid_seconds,
-            )?)
+            )?);
         }
         Cmd::DiffPoints {
             repository,
             before,
             after,
             identity,
+            before_salvage,
+            after_salvage,
         } => {
-            return output(wx_db::protection::diff(
+            return output(wx_db::protection::diff_as(
                 &repository,
-                &before,
-                &after,
+                (&before, profile(before_salvage)),
+                (&after, profile(after_salvage)),
                 &identity,
             )?)
         }
         Cmd::VerifyMember {
+            drill_id,
             repository,
             point,
             identity,
             hash,
         } => {
+            if let Some(id) = drill_id {
+                return output(Archive::open(&root)?.check_drill_member(
+                    &id,
+                    &repository,
+                    &point,
+                    &identity,
+                    &hash,
+                )?);
+            }
             return output(wx_db::protection::verify_member(
                 &repository,
                 &point,
                 &identity,
                 &hash,
-            )?)
+            )?);
         }
         Cmd::VerifyPoint {
             repository,
             point,
             identity,
-        } => return output(wx_db::protection::verify(&repository, &point, &identity)?),
+            salvage,
+            gap_report,
+        } => {
+            let report = if salvage {
+                wx_db::protection::verify_salvage(
+                    &repository,
+                    &point,
+                    &identity,
+                    gap_report.as_deref(),
+                )?
+            } else {
+                wx_db::protection::verify(&repository, &point, &identity)?
+            };
+            return output(report);
+        }
         Cmd::RestorePoint {
             repository,
             point,
             identity,
+            salvage,
         } => {
-            let (a, report) = wx_db::protection::restore(&repository, &point, &identity, &root)?;
+            let (a, report) = wx_db::protection::restore_as(
+                &repository,
+                &point,
+                &identity,
+                &root,
+                profile(salvage),
+            )?;
+            if salvage {
+                eprintln!(
+                    "Incomplete recovery: review the gap report and repair missing originals."
+                );
+            }
             let catalog = Catalog::open(&a)?;
             let search = Search::open(&a, &catalog)?;
             output(json!({"restored":a.identity(),"verified":report,"search_cut":search.seq()}))?;
@@ -738,6 +832,8 @@ fn main() -> Result<()> {
             ensure!(result.clean(), "unresolved object custody");
             Ok(())
         }
+        Cmd::DrillStatus { drill_id } => output(a.drill_status(&drill_id)?),
+        Cmd::RevokeDrill { drill_id, reason } => output(a.revoke_drill(&drill_id, &reason)?),
         Cmd::RepairRequest { hash } => output(a.repair_request(&hash)?),
         Cmd::RepairFromPoint {
             request,

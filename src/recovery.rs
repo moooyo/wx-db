@@ -132,7 +132,11 @@ fn validate_manifest(manifest: &Manifest) -> Result<()> {
     );
     Ok(())
 }
-fn verify_facts(db: &Connection, account: &str, strict: bool) -> Result<crate::vault::Closure> {
+pub(crate) fn verify_facts(
+    db: &Connection,
+    account: &str,
+    mut visit: impl FnMut(&Fact, &mut crate::vault::Closure) -> Result<()>,
+) -> Result<crate::vault::Closure> {
     let mut closure = crate::vault::Closure::default();
     let mut s = db.prepare(
         "SELECT uid,producer,generation,stream,record,version,observed,raw,seq FROM facts ORDER BY seq",
@@ -143,15 +147,6 @@ fn verify_facts(db: &Connection, account: &str, strict: bool) -> Result<crate::v
         let f = Fact::parse(raw)?;
         crate::provenance::verify(db, &f, raw)?;
         closure.observe(db, r.get(8)?, &f)?;
-        // Strict repositories abort on the first incomplete observation rather
-        // than accumulating the entire set of gaps in memory.
-        if strict {
-            ensure!(
-                closure.missing.is_empty() && closure.gaps.is_empty(),
-                "incomplete resource inventory at observation {}",
-                f.uid
-            );
-        }
         ensure!(
             f.account == account
                 && f.uid == r.get_ref(0)?.as_str()?
@@ -163,6 +158,7 @@ fn verify_facts(db: &Connection, account: &str, strict: bool) -> Result<crate::v
                 && f.observed == r.get_ref(6)?.as_i64()?,
             "fact ownership mismatch"
         );
+        visit(&f, &mut closure)?;
     }
     closure.check(db)?;
     Ok(closure)
@@ -326,22 +322,16 @@ fn check_snapshot(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn strict_positions(db: &Connection, id: &Identity) -> Result<u64> {
+pub(crate) fn check_repository_snapshot(db: &Connection) -> Result<()> {
     check_snapshot(db)?;
     crate::scrub::check_portable(db)?;
-    ensure!(
-        !db.prepare("SELECT 1 FROM quarantined_objects LIMIT 1")?
-            .exists([])?,
-        "snapshot contains quarantined originals"
-    );
     ensure!(
         !db.prepare("SELECT 1 FROM incoming_claims LIMIT 1")?
             .exists([])?,
         "unexpected partial in snapshot"
     );
-    Ok(verify_facts(db, &id.account, true)?.positions)
+    Ok(())
 }
-
 fn inventory(db: &Connection, id: &Identity) -> Result<Inventory> {
     check_snapshot(db)?;
     let cut = head(db)?;
@@ -374,7 +364,7 @@ fn inventory(db: &Connection, id: &Identity) -> Result<Inventory> {
         objects.len() as i64 == obj_rev,
         "object revision count mismatch"
     );
-    let closure = verify_facts(db, &id.account, false)?;
+    let closure = verify_facts(db, &id.account, |_, _| Ok(()))?;
     Ok(Inventory {
         archive: id.uid.clone(),
         account: id.account.clone(),

@@ -7,7 +7,8 @@ use serde::Serialize;
 use std::path::Path;
 use uuid::Uuid;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Drill {
     pub drill_id: String,
     pub point: Report,

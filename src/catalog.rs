@@ -50,7 +50,7 @@ pub struct Catalog {
     pub(crate) db: Connection,
     pub epoch: String,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, serde::Deserialize)]
 pub struct Health {
     pub consumed: i64,
     pub messages: i64,
@@ -282,6 +282,11 @@ fn apply_claim(tx: &Transaction<'_>, f: &Fact, delta: Option<&mut Delta>) -> Res
         f.stream.as_str(),
         "statement" | "ledger_decision" | "resource_binding"
     ) {
+        return Ok(());
+    }
+    if f.producer == "owner-recovery"
+        && matches!(f.stream.as_str(), "recovery_drill" | "recovery_revocation")
+    {
         return Ok(());
     }
     if f.stream == "article_capture" && f.producer == "owner-html" && f.generation == "offline-1" {

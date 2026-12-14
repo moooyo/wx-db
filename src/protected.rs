@@ -17,20 +17,33 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
-use wx_db::{protection::Report, Archive};
+use wx_db::{
+    protection::{Profile, Report},
+    Archive,
+};
 
 pub type Settings = (PathBuf, (PathBuf, PathBuf));
 const START: &[u8; 10] = b"protect-1\n";
 
-pub fn trigger(root: &Path) -> Result<Report> {
+const SALVAGE: &[u8; 10] = b"salvage-1\n";
+
+pub fn trigger(root: &Path, profile: Profile) -> Result<Report> {
     let mut client = UnixStream::connect(root.join("protect.sock"))
         .context("start serve with protection configured")?;
-    client.write_all(START)?;
+    client.write_all(match profile {
+        Profile::Strict => START,
+        Profile::Salvage => SALVAGE,
+    })?;
     let mut result = Vec::new();
     client.take(16385).read_to_end(&mut result)?;
     ensure!(result.len() <= 16384, "oversized response");
     let reply: Result<Report, String> = serde_json::from_slice(&result)?;
-    reply.map_err(anyhow::Error::msg)
+    let report = reply.map_err(anyhow::Error::msg)?;
+    ensure!(
+        report.profile == profile && report.complete == (profile == Profile::Strict),
+        "wrong protection profile"
+    );
+    Ok(report)
 }
 
 struct Cleanup(PathBuf, u64);
@@ -64,13 +77,21 @@ pub fn listen(a: &Archive, (root, (repo, identity)): Settings) -> Result<JoinHan
             if !matches!(
                 timeout(Duration::from_secs(5), stream.read_exact(&mut request)).await,
                 Ok(Ok(_))
-            ) || request != *START
-            {
+            ) {
                 continue;
             }
+            let profile = if request == *START {
+                Profile::Strict
+            } else if request == *SALVAGE {
+                Profile::Salvage
+            } else {
+                continue;
+            };
             let (r, i) = (repo.clone(), identity.clone());
             let job = tokio::task::spawn_blocking(move || {
-                let result = owner.protect(&r, &i).map_err(|err| format!("{err:#}"));
+                let result = owner
+                    .protect_as(&r, &i, profile)
+                    .map_err(|err| format!("{err:#}"));
                 (owner, result)
             });
             let Ok((reader, reply)) = job.await else {

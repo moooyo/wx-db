@@ -163,7 +163,8 @@ def lookup_published_size(db, digest_hex):
     return None if row is None else row[0]
 
 
-def verify_snapshot_header(db, archive, account, incarnation, cut, object_revision, coverage_revision):
+def verify_snapshot_header(db, archive, account, incarnation, cut, object_revision, coverage_revision, *,
+                           salvage=False):
     require(db.execute('PRAGMA application_id').fetchone() == (ARCHIVE_MAGIC,),
             'wrong application')
     require(db.execute('PRAGMA user_version').fetchone() == (ARCHIVE_SCHEMA,),
@@ -202,8 +203,13 @@ def verify_snapshot_header(db, archive, account, incarnation, cut, object_revisi
     require(db.execute('SELECT singleton,health_revision,cycle,through,cursor,faults,errors,checked_ms '
                        'FROM maintenance').fetchall() == [(1, 0, 0, 0, 0, 0, 0, 0)],
             'unexpected source maintenance state')
-    require(db.execute('SELECT blob_id, reason, ticket FROM quarantined_objects LIMIT 1').fetchone() is None,
-            'snapshot contains quarantined originals')
+    if salvage:
+        require(db.execute("SELECT 1 FROM quarantined_objects WHERE ticket <> 'omitted:'||blob_id "
+                           "OR reason NOT IN ('missing','damaged') LIMIT 1").fetchone() is None,
+                'invalid salvage omission')
+    else:
+        require(db.execute('SELECT blob_id, reason, ticket FROM quarantined_objects LIMIT 1').fetchone() is None,
+                'snapshot contains quarantined originals')
     require(db.execute('PRAGMA foreign_key_check').fetchone() is None, 'invalid foreign key')
     for table in ('blob_identities', 'blob_publications', 'resource_declarations', 'resource_bindings'):
         for op in ('update', 'delete'):
