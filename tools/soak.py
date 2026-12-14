@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from verify_release import archive, check, server
 
 
-def run(binary, seconds, interval, restart):
+def run(binary, seconds, interval, restart, check_views):
     started = time.monotonic()
     client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with tempfile.TemporaryDirectory(prefix='archive-soak-') as temp:
@@ -20,7 +20,7 @@ def run(binary, seconds, interval, restart):
         inbox = Path(temp) / 'inbox'
         inbox.mkdir()
         archive(binary, root, 'init', '--account', 'test')
-        batches = drills = 0
+        batches = drills = view_drills = 0
         worst = 0.0
         while True:
             with server(binary, root, inbox) as base:
@@ -60,8 +60,14 @@ def run(binary, seconds, interval, restart):
                 check(result['hits'] == page['hits'] and result['facets'] == page['facets'],
                       'drill diverged from served results')
                 drills += 1
+            if check_views:
+                # Keep the evolving archive separate from the media and room-scope probe.
+                from verify_views import verify
+                with tempfile.TemporaryDirectory(dir=temp) as probe:
+                    verify(binary, Path(probe))
+                view_drills += 1
             elapsed = time.monotonic() - started
-            print(json.dumps(dict(elapsed_s=elapsed, batches=batches, drills=drills,
+            print(json.dumps(dict(elapsed_s=elapsed, batches=batches, drills=drills, view_drills=view_drills,
                                   worst_visible_s=worst, reached_72h=elapsed >= 72 * 3600)), flush=True)
             if elapsed >= seconds:
                 return
@@ -73,7 +79,9 @@ if __name__ == '__main__':
     parser.add_argument('--seconds', type=int, required=True)
     parser.add_argument('--interval', type=int, default=30)
     parser.add_argument('--restart-every', type=int, default=120)
+    parser.add_argument('--check-views', action='store_true',
+                        help='After each restore, test live generation switching, SSE, restricted browsing and byte ranges')
     args = parser.parse_args()
     if min(args.seconds, args.interval, args.restart_every) < 1:
         parser.error('All time and count settings must be positive')
-    run(args.binary.resolve(strict=True), args.seconds, args.interval, args.restart_every)
+    run(args.binary.resolve(strict=True), args.seconds, args.interval, args.restart_every, args.check_views)

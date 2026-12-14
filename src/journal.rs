@@ -55,8 +55,8 @@ impl Journal {
     /// partial, or mismatched root (wrong format, version, account, or producer) is refused
     /// without modifying it.
     pub fn open(dir: &Path, account: &str, producer: &str) -> Result<Self> {
-        validate_non_empty("account", account)?;
-        validate_non_empty("producer", producer)?;
+        crate::archive::validate_name(account)?;
+        crate::archive::validate_name(producer)?;
 
         if dir.exists() {
             ensure!(
@@ -976,6 +976,7 @@ impl Journal {
 
             if let Some(reason) = detected {
                 effective_generation = allocate_branched_generation(&tx, &scan.generation)?;
+                crate::archive::validate_name(&effective_generation)?;
                 ensure_generation_in_tx(
                     &tx,
                     &effective_generation,

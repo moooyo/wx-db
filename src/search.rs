@@ -38,6 +38,8 @@ pub struct Filter {
 pub struct Evidence {
     pub kind: String,
     pub slot: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object_hash: Option<String>,
     pub text: String,
     pub ranges: Vec<(usize, usize)>,
 }
@@ -77,6 +79,9 @@ impl Search {
         };
         s.sync(c)?;
         Ok(s)
+    }
+    pub(crate) fn document_count(&self) -> u64 {
+        self.index.num_docs()
     }
     pub fn seq(&self) -> u64 {
         self.index.seq()
@@ -137,7 +142,7 @@ impl Search {
                                 .attachments
                                 .iter()
                                 .any(|a| a.media_kind.as_deref() == Some("image")),
-                            passages: passages(c, &r)?,
+                            passages: passages(c, &r)?.into_iter().map(|(p, _)| p).collect(),
                         });
                     } else {
                         deleted.push(id as u64);
@@ -232,7 +237,7 @@ impl Search {
                 .context("stale search result")?;
             ensure!(hit.version == version, "stale evidence");
             let mut evidence = vec![];
-            for (slot, p) in passages(c, &root)?.into_iter().enumerate() {
+            for (slot, (p, hash)) in passages(c, &root)?.into_iter().enumerate() {
                 if f.kind.as_ref().is_some_and(|k| k != &p.kind) {
                     continue;
                 }
@@ -241,6 +246,7 @@ impl Search {
                     evidence.push(Evidence {
                         kind: p.kind,
                         slot,
+                        object_hash: hash.map(str::to_owned),
                         text: p.text,
                         ranges,
                     });
@@ -276,23 +282,34 @@ impl Search {
         })
     }
 }
-fn passages(c: &Catalog, r: &Root) -> Result<Vec<Passage>> {
-    let mut out = vec![Passage {
-        kind: "body".into(),
-        text: r.message.text.clone(),
-    }];
-    out.extend(r.message.forwarded.iter().map(|v| Passage {
-        kind: "forward".into(),
-        text: v.clone(),
+fn passages<'a>(c: &Catalog, r: &'a Root) -> Result<Vec<(Passage, Option<&'a str>)>> {
+    let mut out = vec![(
+        Passage {
+            kind: "body".into(),
+            text: r.message.text.clone(),
+        },
+        None,
+    )];
+    out.extend(r.message.forwarded.iter().map(|v| {
+        (
+            Passage {
+                kind: "forward".into(),
+                text: v.clone(),
+            },
+            None,
+        )
     }));
     let mut seen = BTreeSet::new();
     for a in &r.attachments {
         if seen.insert(&a.hash) {
-            for d in c.derivations(&a.hash)? {
-                out.push(Passage {
-                    kind: d.kind,
-                    text: d.text,
-                });
+            for d in c.choices(&a.hash)?.selected {
+                out.push((
+                    Passage {
+                        kind: d.kind,
+                        text: d.text,
+                    },
+                    Some(a.hash.as_str()),
+                ));
             }
         }
     }

@@ -12,6 +12,7 @@ work=$(mktemp -d)
 "$bin" --root "$work/source" import tests/fixtures/demo.jsonl
 "$bin" --root "$work/source" search 'iPhone手'
 "$bin" --root "$work/source" names zhangming
+"$bin" --root "$work/source" coverage
 "$bin" --root "$work/source" backup "$work/bundle"
 python3 -I tools/read_bundle.py "$work/bundle"
 "$bin" --root "$work/source" verify-restore "$work/bundle"
@@ -22,9 +23,11 @@ python3 -I tools/read_bundle.py "$work/bundle"
 Open `http://127.0.0.1:8787/` on the same trusted, single-user computer. Stop with Ctrl-C. The local UI is read-only, **not authenticated** and never intended for port forwarding or shared hosts. It holds exclusive ownership until stopped. The example writes only to the new temporary directory; retain or remove that directory as appropriate.
 
 - `import` accepts raw [fact envelopes](docs/current-format.md) and commits bounded, independently retryable batches. `sync` advances views. `status` catches up the catalog and `issues` reports pending or unsupported facts. `rebuild` creates a new generation and keeps the previous one on disk. `audit` verifies archived objects and reports missing declarations.
-- `serve --inbox DIR` watches an existing, trusted directory outside the archive for immutable JSONL inputs. Write each file under a temporary name and atomically rename it to a **new** `.jsonl` name. Rejected files remain for inspection; retries are idempotent. Submit a fresh search to see changes.
+- `serve --inbox DIR` watches an existing, trusted directory outside the archive for immutable JSONL inputs. Write each file under a temporary name and atomically rename it to a **new** `.jsonl` name. Rejected files remain for inspection; retries are idempotent. The UI offers a refresh when the view changes. On Unix, send `SIGHUP` to the serving process to stage a rebuild while queries continue.
+- `serve --room ROOM` fixes the local reading scope to one conversation, with no inbox or global reports. It is **not** a sharing mechanism. `media HANDLE` lists original availability and recognition choices; the browser supports byte-range playback and timed transcript navigation for supported media.
+- `coverage` reports declared source ranges and gaps in imported media and search. A complete scan is not a delivery receipt or proof of full source coverage. See [inventory and capture policy](docs/current-format.md#inventory-and-capture-policy).
 - `search` supports `--room`, `--sender`, `--kind`, `--has-image`, `--after`, `--before`, `--exclude`, `--limit`, `--cursor` and `--relevance`. Chronological continuations expire when the query or index changes. Use `context HANDLE` to navigate. `names TEXT --suggest` explicitly requests a contact spelling alternative on a miss. `suggest TEXT --pairs FILE` reads a JSON array of approved Han phrase pairs.
-- `import-csv FILE` preserves an original UTF-8 statement; `ledger` parses it and outputs a JSON report. Totals are separated by currency. Review unresolved candidates, control differences and parse issues. This is not certified accounting software.
+- `import-csv FILE` preserves an original UTF-8 statement; `ledger` parses it and outputs a JSON report. Totals are separated by currency. Review unresolved candidates, control differences and parse issues before using `ledger-export csv` or `ledger-export beancount`. This is not certified accounting software.
 - `put FILE` stores original bytes, `object HASH` streams them to stdout. `export` emits unredacted JSONL, **not** a backup. `backup` makes a **plaintext** bundle. Use [the age wrapper and recovery instructions](docs/current-format.md#recovery) for an encrypted copy.
 
 ## Verification
@@ -34,7 +37,9 @@ cargo fmt --all -- --check
 cargo clippy --workspace --locked --all-targets -- -D warnings
 RUSTFLAGS='-D warnings' cargo test --workspace --locked
 cargo build --release --locked
-python3 -I tools/verify_release.py target/release/wx-db
+python3 -I -B tools/verify_release.py target/release/wx-db
+python3 -I -B tools/verify_views.py target/release/wx-db
+python3 -I -B tools/soak.py target/release/wx-db --seconds 12 --interval 1 --restart-every 3 --check-views
 cargo run --release --locked --example archive_bench -- 100000
 cargo run --release --locked --example lexical_bench -- --docs 100000
 ```

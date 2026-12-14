@@ -27,6 +27,9 @@ pub fn capture(j: &mut Journal, mut input: impl BufRead) -> Result<usize> {
         }
         ensure!(raw.len() <= 4 * 1024 * 1024, "row exceeds budget");
         let r: SourceRow = serde_json::from_slice(&raw)?;
+        for name in [&r.generation, &r.stream, &r.record] {
+            crate::archive::validate_name(name)?;
+        }
         ensure!(r.payload.is_object(), "expected object payload");
         let payload = serde_json::to_vec(&r.payload)?;
         if j.observe(&r.generation, &r.stream, &r.record, &payload)?
@@ -111,5 +114,68 @@ pub fn confirm(
         ensure!(&f.uid == id, "receipt differs from pending prefix");
     }
     j.ack(destination, incarnation, &receipt.accepted)?;
+    Ok(())
+}
+
+/// An inventory is explicitly scoped. A partial or failed range cannot advance its cursor.
+pub fn inventory(j: &mut Journal, raw: &[u8]) -> Result<crate::journal::InventoryOutcome> {
+    use crate::journal::{InventoryScan, SourceRecordInput};
+    let mut input: serde_json::Value = serde_json::from_slice(raw)?;
+    let records = input.get_mut("records").context("missing records")?.take();
+    input["records"] = serde_json::json!([]);
+    let mut scan: InventoryScan = serde_json::from_value(input)?;
+    let mut keys = std::collections::BTreeSet::new();
+    for row in records.as_array().context("records must be an array")? {
+        let key = row["local_key"].as_str().context("missing local_key")?;
+        crate::archive::validate_name(key)?;
+        ensure!(keys.insert(key), "duplicate inventory key");
+        ensure!(row["payload"].is_object(), "expected object payload");
+        let bytes = serde_json::to_vec(&row["payload"])?;
+        ensure!(bytes.len() <= 4 * 1024 * 1024, "row exceeds size budget");
+        scan.records.push(SourceRecordInput {
+            local_key: key.into(),
+            payload: bytes,
+        });
+    }
+    for name in [
+        &scan.generation,
+        &scan.relation,
+        &scan.range_start,
+        &scan.range_end,
+        &scan.policy_version,
+    ] {
+        crate::archive::validate_name(name)?;
+    }
+    j.ingest_inventory(&scan)
+}
+/// Report separate producer declarations, never acknowledge message or object delivery.
+pub fn write_coverage(j: &Journal, mut out: impl Write) -> Result<()> {
+    for r in j.coverage_ranges(None)? {
+        let record =
+            crate::archive::anchor(&["coverage", &r.relation, &r.range_start, &r.range_end]);
+        let uid = crate::archive::anchor(&[
+            "range",
+            j.account(),
+            j.producer(),
+            &r.generation,
+            &record,
+            &r.range_id.to_string(),
+            &r.recorded_at_ms.to_string(),
+        ]);
+        let f = Fact {
+            uid,
+            account: j.account().into(),
+            producer: j.producer().into(),
+            stream: "coverage".into(),
+            generation: r.generation.clone(),
+            record,
+            version: r.range_id,
+            observed: r.recorded_at_ms,
+            payload: serde_json::json!({"relation":r.relation,"start":r.range_start,"end":r.range_end,"state":r.state,"scanned":r.scanned_count,"policy":r.policy_version}),
+        };
+        serde_json::to_writer(&mut out, &f)?;
+        out.write_all(b"\n")?;
+    }
+    out.flush()?;
     Ok(())
 }

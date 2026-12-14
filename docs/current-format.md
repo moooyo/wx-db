@@ -23,7 +23,9 @@ A direct import is UTF-8 JSONL with one object per line. The exact line bytes ex
 | `name` | `handle`, `kind` (`nick`, `remark`, `group`, `member`), `scope` (`global` or a member's specific room), `name`, optional `readings` (ordered array of aligned space-delimited readings). Empty readings use a pinned local dictionary and small phrase/surname profile. Use separate record keys for separate alias slots. |
 | `decision` | `room` and `op`: `note` with `target` anchor and nullable `value`, `merge` with `targets`, or `distinct` with `left` and `right`. Targets are physical message anchors. A later version of the same note can explicitly clear it. |
 | `attachment` | `room`, `target` message anchor, `slot`, `role`, optional `media_kind` (e.g. `image`), `hash` from `put`. Give distinct positions and representations distinct source record keys. |
-| `derivation` | `hash`, `model`, `kind` (`ocr`, `voice` or `file`), `text`, optional `segments` with `start_ms`, `end_ms`, `text`. Use the same record key with a higher version to replace a selected interpretation. No live model invocation. |
+| `derivation` | `hash`, `model`, `kind` (`ocr`, `voice` or `file`), `text`, optional `segments` with `start_ms`, `end_ms`, `text`. Use separate record keys for competing outputs. No live model invocation. |
+| `selection` | `hash`, `kind`, `observation` (the immutable UID of a current derivation for that object and kind). To switch, use a higher version on the same selection record. |
+| `coverage` | `relation`, `start`, `end`, `policy`, `state` and `scanned`. Normally emitted by the producer. Only the latest declaration per physical range is projected. |
 | `statement` | `hash` of the original object, normally created by `import-csv`. The ledger reads each distinct file once, with a 64 MiB per-file interpretation budget. |
 | `ledger_decision` | A revision command with optional `supersedes` and an `op` object. Use a fresh UID for each operation. See the [round-trip test](../tests/finance.rs) and [typed decision schema](../src/ledger/model.rs). |
 
@@ -37,6 +39,42 @@ The optional producer journal consumes snapshot rows containing only `generation
 2. `wx-db --root QUEUE producer --account ACCOUNT --producer DEVICE batch` writes one ordered batch. Stop when output is empty. Do not edit the batch. Feed it to `wx-db --root ARCHIVE receive` on the destination. The receiver must own the archive exclusively; stop its local browser first.
 3. Feed the receiver's intact JSON response to `wx-db --root QUEUE producer --account ACCOUNT --producer DEVICE confirm --destination ARCHIVE_UID --incarnation INSTANCE_UID`. Pin the two values separately from the destination's initialization or status output. Never accept a receipt from an untrusted party. Repeat from the batch step on a lost response. Confirm only after successful receipt, not after writing to a pipe.
 4. Use `producer ... status` for backlog and gaps. After a verified restore the archive UID survives but the runtime incarnation changes. Before resuming use `producer ... reoffer --destination ARCHIVE_UID --incarnation NEW_INSTANCE_UID` to resend retained items; the receiver deduplicates. Review missing ranges separately. CLI confirmation does not purge source data or compact journal payloads. Media bytes are not transported by `batch`; supply them separately via `put` and verify them with `audit`.
+
+## Inventory and capture policy
+
+Use `producer ... policy --exclude name --exclude STREAM` to replace the list of streams excluded from future capture. `policy --clear` removes the exclusions. The policy applies to the journal, not direct archive imports, and does not erase previous records or withdraw pending deliveries. Keep source data out of range labels and diagnostics.
+
+`producer ... inventory INPUT` takes a single JSON object (16 MiB maximum; each serialized record payload at most 4 MiB). Keys must be unique within the scan. Unlike `observe`, it commits records, coverage and any cursor advance together. For example:
+
+```json
+{
+  "source_namespace":"fixture", "generation":"one", "schema_version":"v1",
+  "relation":"message", "range_start":"1", "range_end":"1", "cursor_value":"1",
+  "coverage_state":"complete", "policy_version":"owner-1", "detect_replacement":false,
+  "records":[{"local_key":"1", "payload":{"room":"east", "sender":"peer", "time":10, "order":1, "text":"meeting"}}]
+}
+```
+
+Only `complete` with a cursor advances progress. `partial` may record observations; `failed` and `excluded` do not record their payloads. If continuity detection branches, inspect `effective_generation` before the next scan. Do not use overlapping windows as evidence of replacement. Review local history with `producer ... coverage`. To transfer the declarations separately:
+
+```sh
+wx-db --root QUEUE producer --account ACCOUNT --producer DEVICE coverage --facts | wx-db --root ARCHIVE import -
+wx-db --root ARCHIVE coverage
+```
+
+This is replayable JSONL, not a message delivery or acknowledgment. Use the batch/receive/confirm sequence for messages. The report shows the latest declaration for each producer, generation, relation and exact range. It neither merges overlapping ranges nor asserts that all source data was seen. Archive `coverage` catches up the catalog and index, counts placements separately from unique objects, and opens referenced files. This can be expensive. Use `audit` for byte integrity and `issues` for other rejected interpretations.
+
+## Media and live views
+
+`media HANDLE` lists placements, availability, current candidate UIDs and selected text. A unique candidate per object and kind is used automatically unless an explicit selection exists. For multiple candidates, submit a `selection` fact, for example a payload of `{"hash":"OBJECT_DIGEST","kind":"voice","observation":"TRANSCRIPT_UID"}`. If choices disagree, or a pinned UID is absent or superseded, no substitute is indexed. `fact UID` reads an individual observation. Search evidence includes `object_hash` for derived text; one object used in multiple slots contributes its text once per root. Multiple clauses may match across different images, not necessarily within one image.
+
+The loopback server exposes `GET /media/{handle}` and `GET /media/{handle}/{hash}` only for objects bound to that message. The latter supports single byte ranges. Browser decoding depends on the format and available codecs. `/events` sends a current `view` notification on connection and coalesces later updates. Refresh from the query endpoints rather than treating notifications as a durable event stream. `serve --room ROOM` disables the inbox, relevance ranking and global coverage, and restricts names to room members. It is a local reading aid, not user isolation.
+
+On Unix, send `SIGHUP` to the running server PID to rebuild, or stop the server and run `rebuild`. A new catalog, lexical index and names are built together. The candidate catches up to the owner at a batch boundary and is checked before publication. Watch `/status` for `rebuilding`, `rebuild_failed` and a changed `epoch`; restart old searches after a switch. Reserve space for the additional generation. Previous and abandoned generations are not automatically removed. When trying a newer development build with a different catalog schema, use `rebuild` before browsing. Never edit the authoritative database.
+
+## Ledger exports
+
+Review `ledger` before exporting. `ledger-export csv` writes confirmed settlements only, with exact amounts, identifiers, refund links and observation references. Import free text as text, not spreadsheet formulas. `ledger-export beancount` writes account openings and checked journal entries; it is not a price or cost-lot history. Both write sensitive plaintext to stdout and validate in memory before output. Use a new destination, check the exit status and retain the original archive separately.
 
 ## Recovery
 

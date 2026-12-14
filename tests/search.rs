@@ -144,6 +144,16 @@ fn rich_passages_and_replay() -> Result<()> {
             .map(|h| h.root.message.time)
             .collect::<Vec<_>>();
         assert_eq!(json!(got), case[2], "{}", case[0]);
+        if f.kind.as_deref() == Some("ocr") {
+            for hit in &page.hits {
+                assert!(!hit.evidence.is_empty());
+                for evidence in &hit.evidence {
+                    let hash = evidence.object_hash.as_ref().unwrap();
+                    assert!(hit.root.attachments.iter().any(|a| &a.hash == hash));
+                    assert_eq!(c.derivations(hash)?[0].text, evidence.text);
+                }
+            }
+        }
         assert_eq!(page.total, got.len());
         assert_eq!(page.total, page.facets.values().sum::<usize>());
     }

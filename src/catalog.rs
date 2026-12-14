@@ -14,9 +14,12 @@ use std::{
 use uuid::Uuid;
 
 const SCHEMA: &str = r#"
-CREATE TABLE state(singleton INTEGER PRIMARY KEY CHECK(singleton=1),archive TEXT NOT NULL,epoch TEXT NOT NULL,consumed INTEGER NOT NULL DEFAULT 0) STRICT;
+CREATE TABLE state(singleton INTEGER PRIMARY KEY CHECK(singleton=1),archive TEXT NOT NULL,incarnation TEXT NOT NULL,epoch TEXT NOT NULL,consumed INTEGER NOT NULL DEFAULT 0) STRICT;
 CREATE TABLE claims(anchor TEXT PRIMARY KEY, version INTEGER NOT NULL, uid TEXT NOT NULL, room TEXT, kind TEXT NOT NULL, blob TEXT, value TEXT NOT NULL) STRICT;
 CREATE INDEX rooms ON claims(room,anchor);
+CREATE INDEX declared_ranges ON claims(anchor) WHERE kind='coverage';
+CREATE TABLE server_refs(anchor TEXT NOT NULL,room TEXT NOT NULL,server_id INTEGER NOT NULL,PRIMARY KEY(anchor,server_id)) STRICT, WITHOUT ROWID;
+CREATE INDEX server_targets ON server_refs(room,server_id);
 CREATE INDEX blobs ON claims(blob,kind) WHERE blob IS NOT NULL;
 CREATE TABLE names(anchor TEXT NOT NULL,version INTEGER NOT NULL,uid TEXT NOT NULL,name TEXT NOT NULL,PRIMARY KEY(anchor,version)) STRICT;
 CREATE TABLE dirty(room TEXT PRIMARY KEY) STRICT;
@@ -31,6 +34,7 @@ CREATE TABLE handles(alias TEXT PRIMARY KEY, id INTEGER NOT NULL REFERENCES mess
 CREATE INDEX owner ON handles(id);
 CREATE TABLE invalid(id INTEGER PRIMARY KEY) STRICT;
 CREATE TABLE binding(id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,hash TEXT NOT NULL,PRIMARY KEY(id,hash)) STRICT;
+CREATE INDEX object_roots ON binding(hash,id);
 "#;
 pub struct Catalog {
     pub(crate) db: Connection,
@@ -61,21 +65,40 @@ fn fresh(dir: &Path, archive: &Archive) -> Result<Catalog> {
     configure(&db, false)?;
     db.execute_batch(SCHEMA)?;
     db.execute(
-        "INSERT INTO state(singleton,archive,epoch) VALUES(1,?,?)",
-        params![archive.identity().uid, epoch],
+        "INSERT INTO state(singleton,archive,incarnation,epoch) VALUES(1,?,?,?)",
+        params![
+            archive.identity().uid,
+            archive.identity().incarnation,
+            epoch
+        ],
     )?;
     Ok(Catalog { db, epoch })
 }
 impl Catalog {
-    pub fn rebuild(archive: &Archive) -> Result<Self> {
-        let dir = archive.root.join("catalog");
-        let mut c = fresh(&dir, archive)?;
+    pub(crate) fn stage(archive: &Archive) -> Result<Self> {
+        let mut c = fresh(&archive.root.join("catalog"), archive)?;
         c.advance(archive)?;
+        Ok(c)
+    }
+    pub(crate) fn activate(&self, archive: &Archive) -> Result<()> {
+        self.check(archive)?;
+        let ready: bool = self.db.query_row(
+            "SELECT consumed=? AND NOT EXISTS(SELECT 1 FROM dirty) FROM state",
+            [archive.head()?],
+            |r| r.get(0),
+        )?;
+        ensure!(ready, "catalog behind the archive");
+        let dir = archive.root.join("catalog");
         let mut pointer = tempfile::NamedTempFile::new_in(&dir)?;
-        pointer.write_all(c.epoch.as_bytes())?;
+        pointer.write_all(self.epoch.as_bytes())?;
         pointer.as_file().sync_all()?;
         pointer.persist(dir.join("current"))?;
         File::open(&dir)?.sync_all()?;
+        Ok(())
+    }
+    pub fn rebuild(archive: &Archive) -> Result<Self> {
+        let c = Self::stage(archive)?;
+        c.activate(archive)?;
         Ok(c)
     }
     pub fn open(archive: &Archive) -> Result<Self> {
@@ -99,8 +122,8 @@ impl Catalog {
     }
     pub(crate) fn check(&self, archive: &Archive) -> Result<()> {
         let ok: bool = self.db.query_row(
-            "SELECT archive=? AND epoch=? AND consumed<=? FROM state WHERE singleton=1",
-            params![archive.identity().uid, self.epoch, archive.head()?],
+            "SELECT archive=? AND incarnation=? AND epoch=? AND consumed<=? FROM state WHERE singleton=1",
+            params![archive.identity().uid, archive.identity().incarnation, self.epoch, archive.head()?],
             |r| r.get(0),
         )?;
         ensure!(ok, "catalog mismatch; run rebuild");
@@ -123,6 +146,8 @@ impl Catalog {
         self.check(archive)?;
         let mut seq = self.cut()?.0;
         let cut = archive.head()?;
+        // Optimize small deltas only. Initial import is grouped by room for write locality.
+        let small_delta = seq > 0 && cut - seq <= 512;
         while seq < cut {
             let mut s = archive.db.prepare_cached(
                 "SELECT seq,raw FROM facts WHERE seq>? AND seq<=? ORDER BY seq LIMIT 512",
@@ -132,7 +157,7 @@ impl Catalog {
             while let Some(row) = rs.next()? {
                 seq = row.get(0)?;
                 let f = Fact::parse(row.get_ref(1)?.as_blob()?)?;
-                apply_claim(&tx, &f)?;
+                apply_claim(&tx, &f, small_delta)?;
             }
             tx.execute("UPDATE state SET consumed=?", [seq])?;
             tx.commit()?;
@@ -210,7 +235,7 @@ fn read_roots(rs: &mut rusqlite::Rows<'_>) -> Result<Vec<Root>> {
     }
     Ok(v)
 }
-fn apply_claim(tx: &Transaction<'_>, f: &Fact) -> Result<()> {
+fn apply_claim(tx: &Transaction<'_>, f: &Fact, small_delta: bool) -> Result<()> {
     if matches!(f.stream.as_str(), "statement" | "ledger_decision") {
         return Ok(());
     }
@@ -228,6 +253,7 @@ fn apply_claim(tx: &Transaction<'_>, f: &Fact) -> Result<()> {
     let room = claim.room();
     let blob = match &claim {
         Claim::Derivation(d) => Some(&d.hash),
+        Claim::Selection(d) => Some(&d.hash),
         Claim::Attachment(m) => Some(&m.hash),
         _ => None,
     };
@@ -261,18 +287,61 @@ fn apply_claim(tx: &Transaction<'_>, f: &Fact) -> Result<()> {
                 }
             }
         }
-        if f.stream == "derivation" {
+        if matches!(f.stream.as_str(), "derivation" | "selection") {
             if let Some(prev) = h {
                 invalidate_object(tx, prev)?;
             }
         }
     }
     tx.prepare_cached("INSERT INTO claims VALUES(?,?,?,?,?,?,?) ON CONFLICT(anchor) DO UPDATE SET version=excluded.version,uid=excluded.uid,room=excluded.room,blob=excluded.blob,value=excluded.value")?.execute(params![a,f.version,f.uid,room,f.stream,blob,serde_json::to_string(&claim)?])?;
+    if let Claim::Message(m) = &claim {
+        if old.is_some() {
+            tx.prepare_cached("DELETE FROM server_refs WHERE anchor=?")?
+                .execute([&a])?;
+        }
+        // Probe before inserting this row: a matching ID may be a duplicate, a
+        // pending quote or a recall. The i64 bit pattern preserves u64 equality.
+        // Any attachment or owner action targeting a not-yet-seen anchor has
+        // a pending issue unless the room already awaits recomputation.
+        let independent = small_delta
+            && old.is_none()
+            && m.reply.is_none()
+            && m.recall.is_none()
+            && !tx
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM dirty WHERE room=?1)
+                 OR EXISTS(SELECT 1 FROM issues WHERE room=?1)
+                 OR EXISTS(SELECT 1 FROM server_refs WHERE room=?1 AND server_id=?2)",
+                )?
+                .query_row(params![m.room, m.server_id.map(|id| id as i64)], |row| {
+                    row.get::<_, bool>(0)
+                })?;
+        for id in [m.server_id, m.reply, m.recall]
+            .into_iter()
+            .flatten()
+            .filter(|id| *id != 0)
+        {
+            tx.prepare_cached("INSERT OR IGNORE INTO server_refs VALUES(?,?,?)")?
+                .execute(params![a, m.room, id as i64])?;
+        }
+        if independent {
+            ordinal(tx, &m.room)?;
+            let resolved = resolve(&[Current {
+                uid: f.uid.clone(),
+                anchor: a.clone(),
+                claim,
+            }]);
+            let root = resolved.roots.get(&a).context("missing independent root")?;
+            return insert_root(tx, root);
+        }
+    }
     if let Some(r) = room {
         dirty(tx, r)?;
     }
-    if let Claim::Derivation(d) = &claim {
-        invalidate_object(tx, &d.hash)?;
+    if matches!(f.stream.as_str(), "derivation" | "selection") {
+        if let Some(hash) = blob {
+            invalidate_object(tx, hash)?;
+        }
     }
     Ok(())
 }
@@ -346,31 +415,37 @@ fn recompute(tx: &Transaction<'_>, room: &str) -> Result<()> {
         tx.prepare_cached("DELETE FROM messages WHERE id=?")?
             .execute([id])?;
     }
-    for (h, r) in updated {
-        let m = &r.message;
-        ordinal(tx, &m.sender)?;
-        let id = key(&h);
-        tx.prepare_cached("INSERT INTO changes(id) VALUES(?)")?
-            .execute([id])?;
-        let v = tx.last_insert_rowid();
-        tx.prepare_cached("INSERT INTO messages VALUES(?,?,?,?,?,?,?)")?
-            .execute(params![
-                id,
-                h,
-                v,
-                room,
-                m.time,
-                m.order,
-                serde_json::to_string(&r)?
-            ])?;
-        for alias in &r.anchors {
-            tx.prepare_cached("INSERT INTO handles VALUES(?,?)")?
-                .execute(params![alias, id])?;
-        }
-        for a in &r.attachments {
-            tx.prepare_cached("INSERT OR IGNORE INTO binding VALUES(?,?)")?
-                .execute(params![id, a.hash])?;
-        }
+    for r in updated.values() {
+        insert_root(tx, r)?;
+    }
+    Ok(())
+}
+fn insert_root(tx: &Transaction<'_>, r: &Root) -> Result<()> {
+    let h = &r.handle;
+    let m = &r.message;
+    let room = &m.room;
+    ordinal(tx, &m.sender)?;
+    let id = key(h);
+    tx.prepare_cached("INSERT INTO changes(id) VALUES(?)")?
+        .execute([id])?;
+    let v = tx.last_insert_rowid();
+    tx.prepare_cached("INSERT INTO messages VALUES(?,?,?,?,?,?,?)")?
+        .execute(params![
+            id,
+            h,
+            v,
+            room,
+            m.time,
+            m.order,
+            serde_json::to_string(&r)?
+        ])?;
+    for alias in &r.anchors {
+        tx.prepare_cached("INSERT INTO handles VALUES(?,?)")?
+            .execute(params![alias, id])?;
+    }
+    for a in &r.attachments {
+        tx.prepare_cached("INSERT OR IGNORE INTO binding VALUES(?,?)")?
+            .execute(params![id, a.hash])?;
     }
     Ok(())
 }

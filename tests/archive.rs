@@ -144,6 +144,47 @@ fn r05_six_permutations_eighteen_prefixes() -> Result<()> {
     Ok(())
 }
 #[test]
+fn server_id_deltas_match_rebuild_for_late_targets_duplicates_and_edits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut a = Archive::init(dir.path(), "owner")?;
+    a.append(&[msg("seed", 1, "first", 1)])?;
+    let mut c = Catalog::open(&a)?;
+    let quote = |v: i64, id: u64| {
+        fact(
+            "message",
+            "quote",
+            v,
+            json!({"room":"one","sender":"peer","time":101,"order":6,"text":"reply","reply":id}),
+        )
+    };
+    let last = u64::MAX;
+    let target = msg("target", 1, "late", last);
+    for changes in [
+        vec![msg("a", 1, "second", 2), msg("b", 1, "third", 3)],
+        vec![quote(1, last)],
+        vec![target.clone()],
+        vec![msg("other", 1, "disagree", last)],
+        vec![quote(2, 4), msg("other", 2, "moved", 5)],
+        vec![msg("new", 1, "fourth", 4)],
+    ] {
+        a.append(&changes)?;
+        c.advance(&a)?;
+        let rebuilt = Catalog::rebuild(&a)?;
+        assert_eq!(
+            json!(c.timeline("one", 30)?),
+            json!(rebuilt.timeline("one", 30)?)
+        );
+        assert_eq!(c.issues()?, rebuilt.issues()?);
+    }
+    assert!(c.issues()?.is_empty());
+    assert_eq!(
+        c.get(&uid(&quote(2, 4)))?.reply_to,
+        Some(uid(&msg("new", 1, "fourth", 4)))
+    );
+    Ok(())
+}
+
+#[test]
 fn r06_r07_pending_actions_and_negative_decisions() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = Archive::init(d.path(), "owner")?;

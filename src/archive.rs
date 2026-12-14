@@ -112,6 +112,34 @@ pub struct Archive {
     _owner: File,
 }
 
+/// A separate, read-only SQLite connection for snapshots and media reads inside
+/// the owning process. The cloned descriptor keeps the owner lock alive.
+pub struct ArchiveReader(pub(crate) Archive);
+impl ArchiveReader {
+    pub fn object(&self, hash: &str) -> Result<File> {
+        self.0.object(hash)
+    }
+}
+impl Archive {
+    pub fn reader(&self) -> Result<ArchiveReader> {
+        let db = Connection::open_with_flags(
+            self.root.join("archive.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
+        ensure!(
+            read_identity(&db)? == self.identity,
+            "archive changed while opening reader"
+        );
+        Ok(ArchiveReader(Archive {
+            root: self.root.clone(),
+            identity: self.identity.clone(),
+            db,
+            _owner: self._owner.try_clone()?,
+        }))
+    }
+}
+
 pub(crate) fn configure(c: &Connection, permanent: bool) -> Result<()> {
     c.busy_timeout(std::time::Duration::from_secs(5))?;
     c.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;")?;

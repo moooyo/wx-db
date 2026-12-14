@@ -12,6 +12,7 @@ use wx_db::{
     search::{Filter, Search},
     Archive, Catalog, Fact,
 };
+mod media_http;
 mod web;
 
 #[derive(Parser)]
@@ -60,6 +61,12 @@ enum Cmd {
     Rebuild,
     /// Check durable inputs and the pending read-model state.
     Status,
+    /// Count placements, unavailable objects and recognition gaps for imported records.
+    Coverage,
+    /// Show original slots, selected recognition outputs, and timed segments.
+    Media {
+        handle: String,
+    },
     /// Check source envelopes, object bytes, and missing references.
     Audit,
     /// Stream an original object into the local vault.
@@ -118,6 +125,11 @@ enum Cmd {
     },
     /// Compute the ledger from stored statement objects.
     Ledger,
+    /// Export confirmed accounting results to stdout.
+    LedgerExport {
+        #[arg(value_enum)]
+        format: LedgerFormat,
+    },
     /// Loopback UI, optionally following an owner-controlled drop directory.
     Serve {
         #[arg(long, default_value_t = 8787)]
@@ -125,12 +137,34 @@ enum Cmd {
         /// Process immutable JSONL files only; publish each by atomic rename.
         #[arg(long)]
         inbox: Option<PathBuf>,
+        /// Restrict all browser reads to one room. Not authentication.
+        #[arg(long)]
+        room: Option<String>,
     },
+}
+#[derive(clap::ValueEnum, Clone)]
+enum LedgerFormat {
+    Csv,
+    Beancount,
 }
 #[derive(Subcommand)]
 enum ProducerCommand {
     /// Observe a local snapshot of source rows (JSONL).
     Observe { input: PathBuf },
+    /// Atomically record one bounded inventory and its declared coverage.
+    Inventory { input: PathBuf },
+    /// Inspect producer range history and emit replayable coverage observations when requested.
+    Coverage {
+        #[arg(long)]
+        facts: bool,
+    },
+    /// Persist a replacement stream exclusion list before any new observations are written.
+    Policy {
+        #[arg(long, required_unless_present = "clear", conflicts_with = "clear")]
+        exclude: Vec<String>,
+        #[arg(long)]
+        clear: bool,
+    },
     /// Read one delivery batch; no journal deletion occurs here.
     Batch,
     /// Inspect delivery backlog and coverage without acknowledging anything.
@@ -162,6 +196,36 @@ fn run_producer(root: &Path, account: &str, producer: &str, op: ProducerCommand)
             json!({"captured":delivery::capture(&mut journal,BufReader::new(File::open(input)?))?}),
         ),
         ProducerCommand::Status => output(journal.diagnostics()?),
+        ProducerCommand::Inventory { input } => {
+            let mut raw = Vec::new();
+            File::open(input)?
+                .take(16 * 1024 * 1024 + 1)
+                .read_to_end(&mut raw)?;
+            ensure!(
+                raw.len() <= 16 * 1024 * 1024,
+                "inventory exceeds size budget"
+            );
+            output(delivery::inventory(&mut journal, &raw)?)
+        }
+        ProducerCommand::Policy { exclude, .. } => {
+            ensure!(
+                exclude
+                    .iter()
+                    .all(|s| !s.trim().is_empty() && s.trim() == s),
+                "invalid stream"
+            );
+            journal.set_capture_policy(wx_db::journal::CapturePolicy {
+                excluded_relations: exclude,
+            })?;
+            output(journal.capture_policy())
+        }
+        ProducerCommand::Coverage { facts } => {
+            if facts {
+                delivery::write_coverage(&journal, BufWriter::new(io::stdout().lock()))
+            } else {
+                output(journal.coverage_ranges(None)?)
+            }
+        }
         ProducerCommand::Reoffer {
             destination,
             incarnation,
@@ -248,7 +312,20 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Backup { destination } => output(a.backup(&destination)?),
-        Cmd::Rebuild => publish(&a, &Catalog::rebuild(&a)?),
+        Cmd::Rebuild => {
+            let (catalog, index, _) =
+                wx_db::publication::Candidate::build(a.reader()?)?.publish(&a)?;
+            output(
+                json!({"archive":a.identity(),"head":a.head()?,"catalog":catalog.health()?,"epoch":catalog.epoch,"search_cut":index.seq()}),
+            )
+        }
+        Cmd::Coverage => {
+            let catalog = Catalog::open(&a)?;
+            // Quarantined documents are known only after the index consumes this cut.
+            Search::open(&a, &catalog)?;
+            output(catalog.coverage(&a)?)
+        }
+        Cmd::Media { handle } => output(Catalog::open(&a)?.media(&a.reader()?, &handle)?),
         Cmd::Sync => publish(&a, &Catalog::open(&a)?),
         Cmd::Status => output(
             json!({"archive":a.identity(),"head":a.head()?,"catalog_after_catch_up":Catalog::open(&a)?.health()?}),
@@ -299,6 +376,18 @@ fn main() -> Result<()> {
             output(a.append(&[serde_json::to_vec(&f)?])?)
         }
         Cmd::Ledger => output(a.ledger()?),
+        Cmd::LedgerExport { format } => {
+            let report = a.ledger()?;
+            let mut out = BufWriter::new(io::stdout().lock());
+            match format {
+                LedgerFormat::Csv => wx_db::ledger::export::write_csv(&report, &mut out)?,
+                LedgerFormat::Beancount => {
+                    wx_db::ledger::export::write_beancount(&report, &mut out)?
+                }
+            }
+            out.flush()?;
+            Ok(())
+        }
         Cmd::Suggest { pairs, filter } => {
             let reviewed: Vec<(String, String)> =
                 serde_json::from_reader(BufReader::new(File::open(pairs)?))?;
@@ -308,7 +397,7 @@ fn main() -> Result<()> {
                 &s, &c, &filter, &reviewed,
             )?)
         }
-        Cmd::Serve { port, inbox } => web::serve(a, port, inbox),
+        Cmd::Serve { port, inbox, room } => web::serve(a, port, inbox, room),
         Cmd::Producer { .. }
         | Cmd::Init { .. }
         | Cmd::Restore { .. }

@@ -4,8 +4,11 @@
 :root{color-scheme:light dark;--bg:#faf9f5;--fg:#242a28;--sub:#626964;--line:#dddcd6;--ink:#195e51;--tint:#e8f1ea;--paper:#fff;--mark:#f6e3a5}
 @media(prefers-color-scheme:dark){:root{--bg:#181d1b;--fg:#eff2ea;--sub:#aeb8b0;--line:#3b4440;--ink:#94d4bf;--tint:#233a34;--paper:#202623;--mark:#66501b}}
 *{box-sizing:border-box}body{background:var(--bg);color:var(--fg);margin:auto;max-width:1180px;padding:0 4vw;font:16px/1.55 system-ui}header,form{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{justify-content:space-between;padding:28px 0 18px}h1{font:600 27px Georgia;margin:0}h1 span{color:var(--ink)}small,#meta,#notice{font-size:13px;color:var(--sub)}form{gap:8px}input,select,button{border-radius:8px;padding:.65em .85em;font:inherit;background:var(--paper);border:1px solid var(--line);color:inherit;min-width:0}button{cursor:pointer}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--ink)}input{width:155px}#text{flex:1 1 250px}#go{background:var(--ink);color:var(--bg);padding-inline:22px}#notice{min-height:24px;margin:12px 0 22px}main{display:grid;grid-template-columns: minmax(0,4fr) minmax(0,6fr);gap:3vw}h2{font:600 19px Georgia;margin:0;padding:0 0 12px;border-bottom:1px solid var(--line)}.list{overflow-y:auto;max-height:calc(100vh - 256px);scrollbar-width:thin}article,.row{border:none;border-bottom:1px solid var(--line);background:none;width:100%;display:block;text-align:left;padding:14px 9px;white-space:pre-wrap;overflow-wrap:anywhere;border-radius:0}.row:hover,.selected{background:var(--tint)}.line{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}small{display:block;margin-bottom:4px}mark{background:var(--mark);color:inherit}p{color:var(--sub)}@media(max-width:750px){main{display:block}input,select{flex:1}#text{flex-basis:100%}#go{width:100%}header{gap:5px}section{margin-bottom:24px}.list{max-height:50vh}}
+#updates{color:var(--ink);font-size:14px} img,audio,video{display:block;max-width:100%;max-height:360px;margin:8px 0} .asset{padding:12px 0;white-space:normal} .asset button{display:block;margin-top:6px;text-align:left} a{color:var(--ink)} #gaps{margin:6px 0 16px}
 </style></head><body>
 <header><h1><span>wx-db</span> / Archive</h1><div id="meta">Opening catalog…</div></header>
+<details id="gaps"><summary>Archive coverage</summary><p id="summary"></p></details>
+<button type="button" id="updates" hidden>Archive changed · refresh results</button>
 <form><input id="text" placeholder="Search messages" aria-label="Search text" maxlength="200"><input id="room" aria-label="Conversation" placeholder="Conversation"><input id="sender" aria-label="Sender handle" placeholder="Sender handle"><select id="kind" aria-label="Content type"><option value="">All text</option><option value="body">Body</option><option value="forward">Forwards</option><option value="ocr">OCR</option><option value="voice">Voice</option><option value="file">Files</option></select><button id="go">Search</button></form>
 <details><summary>Find a sender by name or pinyin</summary>
 <input id="person" maxlength="120" aria-label="Contact query" placeholder="Name or pinyin"><button id="lookup" type="button">Find</button>
@@ -16,8 +19,40 @@
 const el=id=>document.getElementById(id), node=(tag,text)=>{const n=document.createElement(tag);n.textContent=text;return n};
 async function api(path){const r=await fetch(path);if(!r.ok)throw Error('This request could not be completed. Check your query or index status.');return r.json()}
 const note=s=>el('notice').textContent=s, label=m=>[m.room,m.sender,new Date(m.time*1000).toLocaleString()].join(' · ');
-api('/status').then(s=>el('meta').textContent=`${s.catalog.messages} messages · ${s.catalog.unresolved} unresolved · ${s.indexed===null?'Index unavailable':'Index cut '+s.indexed}`).catch(e=>note(e.message));
-let seq=0,selection=0,lookupSeq=0;
+let seq=0,selection=0,lookupSeq=0,viewStamp=null;
+let statusSeq=0;
+async function refreshStatus(){
+  const n=++statusSeq;
+  const s=await api('/status');
+  if(n!==statusSeq)return;
+  if(s.room){
+    el('room').value=s.room;el('room').readOnly=true;
+    el('meta').textContent='Conversation: '+s.room;
+    el('summary').textContent='Limited to the selected conversation. Source coverage unknown.';
+    return;
+  }
+  const stamp=[s.epoch,s.archive_head,s.indexed].join(':');
+  if(viewStamp && viewStamp!==stamp){
+    ++seq;++selection;++lookupSeq;
+    el('updates').hidden=false;el('next').hidden=true;
+    el('people').replaceChildren();el('context').replaceChildren();
+  }
+  viewStamp=stamp;
+  const phase=s.rebuilding?'Rebuilding in background':s.rebuild_failed?'Rebuild failed':s.indexed===null?'Search unavailable':'Index cut '+s.indexed;
+  el('meta').textContent=`${s.catalog.messages} messages · ${s.catalog.unresolved} unresolved · ${phase}`;
+  if(!el('gaps').open)return;
+  const c=await api('/coverage');
+  if(n!==statusSeq)return;
+  const ranges=c.declared_ranges.map(r=>`${r.range.relation} ${r.range.start}–${r.range.end}: ${r.range.state}`).join(' · ');
+  const missing=Object.entries(c.pending_by_kind).map(([k,n])=>`${k}: ${n}`).join(', ')||'none';
+  el('summary').textContent=`Imported facts only, through ${c.archive_cut}. ${c.current_placements} placements reference ${c.referenced_objects} objects; ${c.unavailable_objects} unavailable. Pending recognition: ${missing}. ${c.unresolved_selections} unresolved selections, ${c.unbound_claims} unbound attachments, ${c.unsupported_documents} unindexed messages. ${s.rejected_inputs===null?'':s.rejected_inputs+' rejected inbox files.'} ${ranges}`;
+}
+
+el('gaps').ontoggle=()=>{if(el('gaps').open)refreshStatus().catch(e=>note(e.message))};
+const events=new EventSource('/events');
+events.addEventListener('view',()=>refreshStatus().catch(e=>note(e.message)));
+events.onerror=()=>{el('meta').textContent='Waiting for local archive…'};
+el('updates').onclick=()=>document.querySelector('form').requestSubmit();
 el('lookup').onclick=async()=>{
   const text=el('person').value.trim(), n=++lookupSeq, box=el('people');
   box.replaceChildren();
@@ -33,11 +68,84 @@ el('lookup').onclick=async()=>{
     }
   }catch(e){if(n===lookupSeq)note(e.message)}
 };
-async function show(root,btn){const n=++selection;try{const rows=await api('/context/'+root.handle);if(n!==selection)return;const box=el('context');box.replaceChildren();document.querySelectorAll('.row').forEach(b=>b.classList.toggle('selected',b===btn));let target;
-for(const r of rows){const a=node('article','');a.append(node('small',label(r.message)),node('div',r.message.text));if(r.recalled_by.length)a.append(node('small','Recall recorded'));if(r.handle===root.handle){a.className='selected';target=a}box.append(a)}if(target)target.scrollIntoView({block:'center'})}catch(e){if(n===selection)note(e.message)}}
-function add(root,ev){const b=node('button','');b.className='row';b.append(node('small',label(root.message)));const line=node('span','');line.className='line';if(!ev)line.textContent=root.message.text;else{const bytes=new TextEncoder().encode(ev.text),dec=new TextDecoder();let p=0;if(ev.kind!=='body')line.append(node('small',ev.kind));for(const [a,z] of ev.ranges){line.append(dec.decode(bytes.slice(p,a)),node('mark',dec.decode(bytes.slice(a,z))));p=z}line.append(dec.decode(bytes.slice(p)))}b.append(line);b.onclick=()=>show(root,b);el('results').append(b)}
+async function assets(handle,box,request,evidence){
+  const items=await api('/media/'+handle);
+  if(request!==selection)return;
+  let firstMatch;
+  for(const item of items){
+    const a=item.attachment,wrap=node('div','');wrap.className='asset';
+    const url='/media/'+handle+'/'+a.hash;
+    wrap.append(node('small',`${a.slot} · ${a.role} · ${a.media_kind||'attachment'}`));
+    let player;
+    if(item.available){
+      const tag={image:'img',voice:'audio',audio:'audio',video:'video'}[a.media_kind];
+      if(tag==='img'){
+        const img=node('img','');img.alt='Archived image';img.loading='lazy';img.src=url;wrap.append(img);
+      }else if(tag==='audio'||tag==='video'){
+        player=node(tag,'');player.controls=true;player.preload='metadata';player.src=url;wrap.append(player);
+      }
+      const download=node('a','Download original');download.href=url;download.download=a.hash;wrap.append(download);
+    }else wrap.append(node('small','Original unavailable'));
+    for(const kind of item.unresolved_kinds)wrap.append(node('small',kind+' · selection required'));
+    for(const d of item.selected){
+      const matched=evidence.find(e=>e.object_hash===a.hash && e.kind===d.kind && e.text===d.text);
+      const text=node('div',d.text);
+      if(matched){highlight(text,matched);firstMatch??=text}
+      wrap.append(node('small',d.kind+' · '+d.model),text);
+      for(const part of d.segments){
+        const b=node('button',`${(part.start_ms/1000).toFixed(1)} s · ${part.text}`);
+        b.disabled=!player;
+        b.onclick=()=>{player.currentTime=part.start_ms/1000;player.play().catch(()=>note('Playback unavailable.'))};
+        wrap.append(b);
+      }
+    }
+    box.append(wrap);
+  }
+  firstMatch?.scrollIntoView({block:'center'});
+  if(!firstMatch && evidence.some(e=>e.object_hash))note('Media evidence changed. Refresh results.');
+}
+async function show(root,btn,evidence){
+  const n=++selection;
+  try {
+    const rows=await api('/context/'+root.handle);
+    if(n!==selection)return;
+    const box=el('context');box.replaceChildren();
+    document.querySelectorAll('.row').forEach(b=>b.classList.toggle('selected',b===btn));
+    let target;
+    for(const r of rows){
+      const a=node('article','');a.append(node('small',label(r.message)),node('div',r.message.text));
+      if(r.recalled_by.length)a.append(node('small','Recall recorded'));
+      if(r.handle===root.handle){
+        if(r.selected!==root.selected){note('This message changed. Refresh results.');return;}
+        a.className='selected';target=a;
+        for(const text of r.message.forwarded)a.append(node('small','Forwarded'),node('div',text));
+      }
+      box.append(a);
+    }
+    if(!target){note('Conversation changed. Refresh results.');return;}
+    target.scrollIntoView({block:'center'});
+    if(root.attachments.length)await assets(root.handle,target,n,evidence);
+  }catch(e){if(n===selection)note(e.message)}
+}
+function highlight(line,ev){
+  const bytes=new TextEncoder().encode(ev.text),dec=new TextDecoder();
+  line.replaceChildren();
+  let p=0;
+  for(const [a,z] of ev.ranges){
+    line.append(dec.decode(bytes.slice(p,a)),node('mark',dec.decode(bytes.slice(a,z))));p=z;
+  }
+  line.append(dec.decode(bytes.slice(p)));
+}
+function add(root,evidence=[]){
+  const b=node('button',''),ev=evidence[0];b.className='row';
+  b.append(node('small',label(root.message)));
+  const line=node('span',root.message.text);line.className='line';
+  if(ev){if(ev.kind!=='body')b.append(node('small',ev.kind));highlight(line,ev)}
+  b.append(line);b.onclick=()=>show(root,b,evidence);el('results').append(b);
+}
 async function requestPage(q){
   const n=++seq;
+  el('updates').hidden=true;
   ++selection;
   el('next').hidden=true;
   el('results').replaceChildren();
@@ -54,7 +162,7 @@ async function requestPage(q){
     }
     const page=await api('/search?'+q);
     if(n!==seq)return;
-    page.hits.forEach(h=>add(h.root,h.evidence[0]));
+    page.hits.forEach(h=>add(h.root,h.evidence));
     el('results').scrollTop=0;
     note(`${page.hits.length} on this page · ${page.total} indexed messages · ${Object.keys(page.facets).length} conversations · ${page.coverage.replaceAll('_',' ')}`);
     if(page.next_cursor){
