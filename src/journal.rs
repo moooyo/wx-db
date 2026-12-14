@@ -5,6 +5,8 @@
 //! incarnation-change reconciliation, coverage recording, space budgets, and staged
 //! object obligations without live source access or network transport.
 
+mod failures;
+pub use failures::FailedUpload;
 mod outbound;
 pub mod schema;
 mod staging;
@@ -1481,6 +1483,10 @@ impl Journal {
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![destination, incarnation, oid, class.as_str(), class.rank(), now],
             )?;
+            tx.execute(
+                "DELETE FROM object_delivery_state WHERE destination=? AND incarnation=? AND obligation_id=?",
+                params![destination,incarnation,oid],
+            )?;
         }
 
         tx.commit()?;
@@ -1818,6 +1824,12 @@ impl Journal {
             ],
             |r| r.get(0),
         )?;
+        let (failed_objects, waiting_objects, next_object_retry_at_ms) =
+            if let (Some(dest), Some(inc)) = (&active_destination, &active_incarnation) {
+                outbound::object_retry_counts(&self.conn, dest, inc, now_unix_ms())?
+            } else {
+                (0, 0, None)
+            };
         let missing_objects: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM object_obligations WHERE state = 'missing'",
             [],
@@ -1857,6 +1869,9 @@ impl Journal {
             rejected_items: usize::try_from(rejected_items).unwrap_or(0),
             retained_heads: usize::try_from(retained_heads).unwrap_or(0),
             pending_objects,
+            failed_objects,
+            waiting_objects,
+            next_object_retry_at_ms,
             unstaged_attachments,
             missing_objects: usize::try_from(missing_objects).unwrap_or(0),
             staged_object_bytes,

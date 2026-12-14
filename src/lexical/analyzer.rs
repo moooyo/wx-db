@@ -660,11 +660,22 @@ pub fn parse_query_clauses(input: &str) -> Result<Vec<Vec<Unit>>> {
 /// Strictly overlapping windows are unioned (`next.start < cur.end`); merely touching occurrences
 /// (`next.start == cur.end`) are kept distinct.
 pub fn match_spans(text: &str, query: &str) -> Result<Vec<(usize, usize)>> {
+    passage_spans(text, query, false)
+}
+
+/// In correlated mode every clause needs a witness in this one value. A clause
+/// can never span two hard runs, but separate clauses need not be contiguous.
+pub(crate) fn passage_spans(
+    text: &str,
+    query: &str,
+    require_all: bool,
+) -> Result<Vec<(usize, usize)>> {
     let clauses = parse_query_clauses(query)?;
     let scan = scan_text(text);
     let mut raw_spans: Vec<(usize, usize)> = Vec::new();
 
     for clause in &clauses {
+        let before = raw_spans.len();
         let m = clause.len();
         for run in &scan.runs {
             if run.len() < m {
@@ -679,6 +690,9 @@ pub fn match_spans(text: &str, query: &str) -> Result<Vec<(usize, usize)>> {
                     raw_spans.push((window[0].start, window[m - 1].end));
                 }
             }
+        }
+        if require_all && raw_spans.len() == before {
+            return Ok(Vec::new());
         }
     }
 

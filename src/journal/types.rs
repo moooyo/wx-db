@@ -468,6 +468,34 @@ pub struct ObjectObligation {
     pub updated_at_ms: i64,
 }
 
+/// Persistent per-destination retry state for a failing staged object obligation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectRetryState {
+    pub destination: String,
+    pub incarnation: String,
+    pub obligation_id: String,
+    pub consecutive_failures: u32,
+    pub next_attempt_at_ms: i64,
+    pub last_attempt_at_ms: i64,
+    pub last_error: String,
+}
+
+/// Delivery readiness and deferred object retry summary for one destination incarnation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboundPlan {
+    pub pending_facts: bool,
+    pub ready_object: bool,
+    pub failed_objects: usize,
+    pub waiting_objects: usize,
+    pub next_retry_at_ms: Option<i64>,
+}
+
+impl OutboundPlan {
+    pub fn has_ready_work(&self) -> bool {
+        self.pending_facts || self.ready_object
+    }
+}
+
 /// Result of reclaiming verified staged object files after the grace period.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReclaimReport {
@@ -493,6 +521,14 @@ pub struct JournalDiagnostics {
     pub rejected_items: usize,
     pub retained_heads: usize,
     pub pending_objects: usize,
+    /// Unconfirmed staged obligations with at least one recorded delivery failure
+    /// for the active destination incarnation.
+    pub failed_objects: usize,
+    /// Unconfirmed staged obligations currently waiting in retry backoff
+    /// for the active destination incarnation.
+    pub waiting_objects: usize,
+    /// Earliest scheduled retry timestamp among waiting staged obligations.
+    pub next_object_retry_at_ms: Option<i64>,
     /// Retained attachment facts with no staged, missing or reclaimed obligation.
     pub unstaged_attachments: usize,
     pub missing_objects: usize,

@@ -47,6 +47,18 @@ def verify(binary, base):
             + fact('model', 'derivation', model='fixture', hash=digest, kind='voice',
                    text='meeting audio', segments=[dict(start_ms=20, end_ms=100, text='meeting')]))
     check(archive('coverage')['current_placements'] == 1, 'missing placement')
+    raw = b''
+    for i, (target, text) in enumerate(((anchor, 'office'), (anchor, 'invoice'),
+                                         (other, 'invoice, office'), (other, 'office'))):
+        h = str(i + 1) * 64
+        raw += fact('photo' + str(i), 'attachment', room='r', target=target, slot=str(i),
+                    role='original', media_kind='image', hash=h)
+        raw += fact('ocr' + str(i), 'derivation', model='fixture', hash=h, kind='ocr', text=text)
+    archive('import', '-', data=raw)
+    correlated = archive('search', 'office invoice', '--same-image')
+    check(correlated['total'] == 1 and correlated['hits'][0]['root']['handle'] == other,
+          'different images counted as a single match')
+    check([e['object_hash'] for e in correlated['hits'][0]['evidence']] == ['3' * 64], 'wrong image')
     process = subprocess.Popen([binary, '--root', root, 'serve', '--port', '0', '--inbox', inbox],
                                stderr=subprocess.PIPE, text=True)
     try:
@@ -73,9 +85,13 @@ def verify(binary, base):
                 raise RuntimeError(f'expected {code}')
 
         status = get('status')
-        check(get('coverage')['referenced_objects'] == 1, 'object coverage')
+        coverage = get('coverage')
+        check(coverage['referenced_objects'] == 5 and coverage['unavailable_objects'] == 4, 'object coverage')
+        check(get('search?text=office+invoice&kind=ocr')['total'] == 2, 'root OCR scope')
+        check(get('search?text=office+invoice&same_image=true') == correlated, 'correlation drift')
+        expect_error('search?text=office+invoice&same_image=true&kind=body', 400)
         episode = status['epoch']
-        item = get('media/' + anchor)[0]
+        item = next(m for m in get('media/' + anchor) if m['attachment']['hash'] == digest)
         check(item['selected'][0]['segments'][0]['start_ms'] == 20, 'segment')
         check(item['candidates'][0]['observation'] == 'model' and item['candidates'][0]['selected'], 'selection')
         match = get('search?text=audio&kind=voice')['hits'][0]
@@ -112,6 +128,16 @@ def verify(binary, base):
             else:
                 raise RuntimeError('new generation not published')
         check(not get('status')['rebuild_failed'], 'rebuild status')
+        part.write_bytes(fact('online-name', 'name', handle='p', kind='nick', scope='global', name='李明'))
+        part.rename(inbox / 'two.jsonl')
+        until = time.monotonic() + 15
+        while not get('names?text=liming'):
+            check(time.monotonic() < until, 'name-only update not visible')
+            time.sleep(.1)
+        after_name = get('search?text=meeting')
+        check(after_name['reader_cut'] == page['reader_cut'] and
+              after_name['archive_cut'] == page['archive_cut'] + 1, 'name invalidated message reader')
+        page = after_name
         with client.open(url + 'events', timeout=5) as events:
             current = read_notice()
             check(current['epoch'] == page['epoch'] and current['archive_head'] == page['archive_cut'],
@@ -126,6 +152,8 @@ def verify(binary, base):
                 process.wait()
                 raise
     check(archive('search', 'meeting')['total'] == 3, 'restart lost publication')
+    audit = archive('audit-room', 'r')
+    check(audit['messages'] == 3 and audit['placements'] == 5 and audit['issues'] == 0, 'room drift')
     archive('import', '-', data=fact('local', 'message', room='limited', sender='owner',
             time=10, order=10, text='meeting')
             + fact('member', 'name', handle='owner', kind='member', scope='limited', name='张明')
@@ -143,6 +171,7 @@ def verify(binary, base):
         scoped = get('search?text=meeting')
         check(scoped['total'] == 1 and scoped['facets'] == {'limited': 1}, 'scope or counts')
         check([p['handle'] for p in get('names?text=zhangming')] == ['owner'], 'unscoped names')
+        check(get('search?text=office+invoice&same_image=true')['total'] == 0, 'unscoped image evidence')
         expect_error('search?text=meeting&room=r', 400)
         expect_error('search?text=meeting&relevance=true', 400)
         expect_error('coverage', 400)

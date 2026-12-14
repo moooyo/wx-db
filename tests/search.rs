@@ -157,6 +157,105 @@ fn rich_passages_and_replay() -> Result<()> {
         assert_eq!(page.total, got.len());
         assert_eq!(page.total, page.facets.values().sum::<usize>());
     }
+    let mut query = filter("报销 发票");
+    query.same_image = true;
+    query.limit = 2;
+    let mut results = Vec::new();
+    loop {
+        let page = s.run(&c, &query)?;
+        assert_eq!(page.total, 5);
+        assert_eq!(json!(page.facets), json!({"east":4,"west":1}));
+        for hit in page.hits {
+            results.push(hit.root.message.time);
+            assert!(hit
+                .evidence
+                .iter()
+                .all(|e| e.kind == "ocr" && e.ranges.len() == 2));
+        }
+        query.cursor = page.next_cursor;
+        if query.cursor.is_none() {
+            break;
+        }
+        let mut changed = query.clone();
+        changed.same_image = false;
+        changed.kind = Some("ocr".into());
+        changed.has_image = true;
+        assert!(s.run(&c, &changed).is_err());
+    }
+    assert_eq!(
+        json!(results),
+        data["correlation_probe"]["require_one_image"]
+    );
+    query.room = Some("east".into());
+    query.before = Some(8);
+    assert_eq!(s.run(&c, &query)?.total, 2);
+    query.relevance = true;
+    assert!(s.run(&c, &query).is_err());
+    query.relevance = false;
+    query.kind = Some("body".into());
+    assert!(s.run(&c, &query).is_err());
+    Ok(())
+}
+#[test]
+fn same_image_rejects_broad_inputs_instead_of_counting_only_one_page() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut a = Archive::init(tmp.path(), "owner")?;
+    let hash = a.put_object(&b"image"[..])?.hash;
+    append(
+        &mut a,
+        &fact(
+            "derivation",
+            "ocr",
+            1,
+            json!({"hash":hash,"kind":"ocr","model":"fixture","text":"发票，报销"}),
+        ),
+    )?;
+    for start in (1..=2049).step_by(250) {
+        let mut batch = vec![];
+        for i in start..(start + 250).min(2050) {
+            let m = msg(i, "image");
+            let mut a = fact(
+                "attachment",
+                &i.to_string(),
+                1,
+                json!({"room":"a","target":m.anchor(),"slot":"main","role":"original","hash":hash,"media_kind":"image"}),
+            );
+            if i == 2049 {
+                a.payload["media_kind"] = json!("file");
+            }
+            batch.push(serde_json::to_vec(&m)?);
+            batch.push(serde_json::to_vec(&a)?);
+        }
+        a.append(&batch)?;
+    }
+    let mut c = Catalog::open(&a)?;
+    let mut s = Search::open(&a, &c)?;
+    let mut q = filter("报销 发票");
+    q.limit = 1;
+    q.same_image = true;
+    let page = s.run(&c, &q)?;
+    assert_eq!(page.total, 2048);
+    assert_eq!(page.hits[0].root.message.time, 2048);
+    assert!(page.next_cursor.is_some());
+    append(
+        &mut a,
+        &fact(
+            "attachment",
+            "2049",
+            2,
+            json!({"room":"a","target":msg(2049,"image").anchor(),"slot":"main","role":"original","hash":hash,"media_kind":"image"}),
+        ),
+    )?;
+    c.advance(&a)?;
+    s.sync(&c)?;
+    assert!(s
+        .run(&c, &q)
+        .unwrap_err()
+        .is::<wx_db::search::ImageQueryTooBroad>());
+    q.after = Some(2049);
+    assert_eq!(s.run(&c, &q)?.total, 1);
+    q.exclude = Some("发票".into());
+    assert_eq!(s.run(&c, &q)?.total, 0);
     Ok(())
 }
 #[test]

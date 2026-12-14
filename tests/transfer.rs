@@ -1,8 +1,16 @@
 use anyhow::Result;
 use serde_json::json;
+use std::fs;
 use std::io::Read;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use wx_db::{delivery, journal::Journal, transfer, Archive, Fact};
+use wx_db::{
+    delivery,
+    journal::{
+        schema::{now_unix_ms, sha256_hex},
+        Journal,
+    },
+    transfer, Archive, Fact,
+};
 
 #[tokio::test]
 async fn disconnect_after_commit_reoffers_only_unconfirmed_work() -> Result<()> {
@@ -165,5 +173,403 @@ async fn truncated_frames_and_wrong_bindings_leave_archive_intact() -> Result<()
     })
     .await?;
     assert!(a.audit()?.missing.is_empty());
+    Ok(())
+}
+
+async fn run_round_at(
+    j: &mut Journal,
+    a: &mut Archive,
+    now_ms: i64,
+) -> (Result<transfer::Progress>, Result<()>) {
+    let target = a.identity().clone();
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (cr, cw) = tokio::io::split(client);
+    let (sr, sw) = tokio::io::split(server);
+    let receiver = transfer::receive(target.clone(), BufReader::new(sr), sw, |req| {
+        std::future::ready(transfer::apply(a, req))
+    });
+    let sender = transfer::send_at(j, &target, BufReader::new(cr), cw, now_ms);
+    tokio::join!(sender, receiver)
+}
+
+fn observe_attachment(
+    j: &mut Journal,
+    record: &str,
+    slot: &str,
+    data: &[u8],
+) -> Result<(String, String, String)> {
+    let hash = sha256_hex(data);
+    let uid = j
+        .observe(
+            "one",
+            "attachment",
+            record,
+            &serde_json::to_vec(&json!({
+                "room": "r",
+                "target": "h",
+                "slot": slot,
+                "role": "original",
+                "hash": hash
+            }))?,
+        )?
+        .unwrap();
+    let staged = j.stage_object(&uid, slot, data)?;
+    Ok((uid, staged.obligation_id, hash))
+}
+
+#[tokio::test]
+async fn missing_and_corrupt_staged_media_are_isolated_while_facts_and_good_media_deliver(
+) -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let jdir = tmp.path().join("j");
+    let mut a = Archive::init(&tmp.path().join("a"), "demo")?;
+    let mut j = Journal::open(&jdir, "demo", "mac")?;
+    let target = a.identity().clone();
+
+    let msg_uid = j
+        .observe("one", "message", "m1", br#"{"text":"first"}"#)?
+        .unwrap();
+    let missing_data = b"missing-staged-bytes";
+    let corrupt_data = b"corrupt-staged-bytes";
+    let good_data = b"healthy-staged-bytes";
+
+    let (_, missing_ob, missing_hash) = observe_attachment(&mut j, "a1", "s1", missing_data)?;
+    let (_, corrupt_ob, corrupt_hash) = observe_attachment(&mut j, "a2", "s2", corrupt_data)?;
+    let (_, good_ob, good_hash) = observe_attachment(&mut j, "a3", "s3", good_data)?;
+
+    // Break two staged files: one deleted, one bit-flipped with identical length.
+    fs::remove_file(jdir.join("staged").join(&missing_hash))?;
+    let mut flipped = corrupt_data.to_vec();
+    flipped[0] ^= 0xff;
+    fs::write(jdir.join("staged").join(&corrupt_hash), &flipped)?;
+
+    let t0 = now_unix_ms() + 10_000;
+
+    // Round 1: all 4 facts deliver; oldest bad media fails without false ack.
+    let (sent, recv) = run_round_at(&mut j, &mut a, t0).await;
+    recv?;
+    let r1 = sent?;
+    assert_eq!(
+        (r1.facts, r1.verified, r1.sent_bytes, r1.failed_objects),
+        (4, 0, 0, 1)
+    );
+    assert!(a.raw(&msg_uid)?.is_some());
+    assert!(a.object(&missing_hash).is_err());
+    assert_eq!(j.pending_objects(10)?.len(), 3);
+    let state_missing = j
+        .object_retry_state(&target.uid, &target.incarnation, &missing_ob)?
+        .expect("missing obligation retry state persisted");
+    assert_eq!(state_missing.consecutive_failures, 1);
+    assert_eq!(state_missing.next_attempt_at_ms, t0 + 2_000);
+
+    // Round 2: missing item is in backoff; same-length corrupt item fails locally.
+    let (sent, recv) = run_round_at(&mut j, &mut a, t0 + 100).await;
+    recv?;
+    let r2 = sent?;
+    assert_eq!(
+        (r2.facts, r2.verified, r2.sent_bytes, r2.failed_objects),
+        (0, 0, 0, 1)
+    );
+    assert!(a.object(&corrupt_hash).is_err());
+    let state_corrupt = j
+        .object_retry_state(&target.uid, &target.incarnation, &corrupt_ob)?
+        .expect("corrupt obligation retry state persisted");
+    assert_eq!(state_corrupt.consecutive_failures, 1);
+    assert_eq!(state_corrupt.next_attempt_at_ms, t0 + 2_100);
+
+    // Round 3: healthy media is not blocked by older broken obligations.
+    let (sent, recv) = run_round_at(&mut j, &mut a, t0 + 200).await;
+    recv?;
+    let r3 = sent?;
+    assert_eq!(
+        (r3.facts, r3.verified, r3.sent_bytes, r3.failed_objects),
+        (0, 1, good_data.len() as u64, 0)
+    );
+    let mut delivered = Vec::new();
+    a.object(&good_hash)?.read_to_end(&mut delivered)?;
+    assert_eq!(delivered, good_data);
+    assert!(j
+        .object_retry_state(&target.uid, &target.incarnation, &good_ob)?
+        .is_none());
+
+    // New message fact still delivers immediately while broken media wait in backoff.
+    let msg2_uid = j
+        .observe("one", "message", "m2", br#"{"text":"second"}"#)?
+        .unwrap();
+    let (sent, recv) = run_round_at(&mut j, &mut a, t0 + 300).await;
+    recv?;
+    let r4 = sent?;
+    assert_eq!(
+        (r4.facts, r4.verified, r4.sent_bytes, r4.failed_objects),
+        (1, 0, 0, 0)
+    );
+    assert!(a.raw(&msg2_uid)?.is_some());
+
+    let plan = j.outbound_plan_at(&target.uid, &target.incarnation, t0 + 300)?;
+    assert!(!plan.has_ready_work());
+    assert_eq!((plan.failed_objects, plan.waiting_objects), (2, 2));
+    assert_eq!(plan.next_retry_at_ms, Some(t0 + 2_000));
+
+    // Reopen journal to confirm retry state persists across restarts.
+    drop(j);
+    let mut j = Journal::open(&jdir, "demo", "mac")?;
+    assert!(j
+        .next_upload_at(&target.uid, &target.incarnation, t0 + 1_999)?
+        .is_none());
+    let reopened_plan = j.outbound_plan_at(&target.uid, &target.incarnation, t0 + 1_999)?;
+    assert_eq!(
+        (reopened_plan.failed_objects, reopened_plan.waiting_objects),
+        (2, 2)
+    );
+
+    // Repair both staged files; they recover once due and clear retry state.
+    fs::write(jdir.join("staged").join(&missing_hash), missing_data)?;
+    fs::write(jdir.join("staged").join(&corrupt_hash), corrupt_data)?;
+
+    let (sent, recv) = run_round_at(&mut j, &mut a, t0 + 2_000).await;
+    recv?;
+    let r5 = sent?;
+    assert_eq!(
+        (r5.verified, r5.sent_bytes, r5.failed_objects),
+        (1, missing_data.len() as u64, 0)
+    );
+    assert!(j
+        .object_retry_state(&target.uid, &target.incarnation, &missing_ob)?
+        .is_none());
+
+    let (sent, recv) = run_round_at(&mut j, &mut a, t0 + 2_100).await;
+    recv?;
+    let r6 = sent?;
+    assert_eq!(
+        (r6.verified, r6.sent_bytes, r6.failed_objects),
+        (1, corrupt_data.len() as u64, 0)
+    );
+    assert!(j
+        .object_retry_state(&target.uid, &target.incarnation, &corrupt_ob)?
+        .is_none());
+
+    let diag = j.diagnostics()?;
+    assert_eq!(
+        (
+            diag.pending_objects,
+            diag.failed_objects,
+            diag.waiting_objects,
+            diag.next_object_retry_at_ms
+        ),
+        (0, 0, 0, None)
+    );
+    assert!(j.audit()?.issues.is_empty());
+    assert!(a.audit()?.missing.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn multichunk_corruption_isolation_and_checkpoint_preservation() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let jdir = tmp.path().join("j");
+    let mut a = Archive::init(&tmp.path().join("a"), "demo")?;
+    let mut j = Journal::open(&jdir, "demo", "mac")?;
+    let target = a.identity().clone();
+
+    let chunk = 4 * 1024 * 1024usize;
+    let mut bad_big = vec![0x3au8; chunk + 17];
+    bad_big[0] = 0x11;
+    let mut good_big = vec![0x7bu8; chunk + 23];
+    good_big[0] = 0x22;
+
+    let (_, bad_ob, bad_hash) = observe_attachment(&mut j, "big-bad", "sb", &bad_big)?;
+    let (_, _, good_hash) = observe_attachment(&mut j, "big-good", "sg", &good_big)?;
+
+    // Corrupt byte 0 of bad_big on disk while keeping length identical.
+    let mut bad_corrupt = bad_big.clone();
+    bad_corrupt[0] ^= 0xff;
+    fs::write(jdir.join("staged").join(&bad_hash), &bad_corrupt)?;
+
+    let t0 = now_unix_ms() + 10_000;
+
+    // Round 1: facts + first 4 MiB chunk of bad_big.
+    let (sent, recv) = run_round_at(&mut j, &mut a, t0).await;
+    recv?;
+    let r1 = sent?;
+    assert_eq!(
+        (r1.facts, r1.sent_bytes, r1.verified, r1.failed_objects),
+        (2, chunk as u64, 0, 0)
+    );
+
+    // Round 2: final chunk of bad_big fails receiver digest verification; receiver resets
+    // partial and sender classifies the local corruption and backs off bad_big.
+    let (sent, recv) = run_round_at(&mut j, &mut a, t0 + 100).await;
+    assert!(recv.is_err());
+    let r2 = sent?;
+    assert_eq!((r2.verified, r2.sent_bytes, r2.failed_objects), (0, 0, 1));
+    assert!(a.object(&bad_hash).is_err());
+    let bad_state = j
+        .object_retry_state(&target.uid, &target.incarnation, &bad_ob)?
+        .expect("multichunk failure recorded");
+    assert_eq!(bad_state.consecutive_failures, 1);
+
+    // Round 3: good_big uploads chunk 1.
+    let (sent, recv) = run_round_at(&mut j, &mut a, t0 + 200).await;
+    recv?;
+    let r3 = sent?;
+    assert_eq!(
+        (r3.resumed_at, r3.sent_bytes, r3.verified, r3.failed_objects),
+        (0, chunk as u64, 0, 0)
+    );
+
+    // Temporarily hide good_big's staged file before chunk 2 to confirm checkpoint survives failure.
+    let good_staged = jdir.join("staged").join(&good_hash);
+    fs::remove_file(&good_staged)?;
+    let (sent, recv) = run_round_at(&mut j, &mut a, t0 + 300).await;
+    recv?;
+    let r4 = sent?;
+    assert_eq!((r4.verified, r4.sent_bytes, r4.failed_objects), (0, 0, 1));
+
+    // Restore both staged files. bad_big becomes due at t0+2100 and uploads from offset 0;
+    // good_big becomes due at t0+2300 and resumes at its preserved 4 MiB checkpoint.
+    fs::write(&good_staged, &good_big)?;
+    fs::write(jdir.join("staged").join(&bad_hash), &bad_big)?;
+
+    let (sent, recv) = run_round_at(&mut j, &mut a, t0 + 3_000).await;
+    recv?;
+    let r5 = sent?;
+    assert_eq!(
+        (r5.resumed_at, r5.sent_bytes, r5.verified),
+        (0, chunk as u64, 0)
+    );
+    let (sent, recv) = run_round_at(&mut j, &mut a, t0 + 3_001).await;
+    recv?;
+    let r6 = sent?;
+    assert_eq!(
+        (r6.resumed_at, r6.sent_bytes, r6.verified),
+        (chunk as u64, 17, 1)
+    );
+
+    // Now good_big resumes from its preserved 4 MiB checkpoint without re-sending chunk 1.
+    let (sent, recv) = run_round_at(&mut j, &mut a, t0 + 3_002).await;
+    recv?;
+    let r7 = sent?;
+    assert_eq!(
+        (r7.resumed_at, r7.sent_bytes, r7.verified, r7.failed_objects),
+        (chunk as u64, 23, 1, 0)
+    );
+    assert!(a.audit()?.missing.is_empty());
+    assert_eq!(j.diagnostics()?.pending_objects, 0);
+    assert_eq!(j.diagnostics()?.failed_objects, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_backoff_fair_rotation_and_target_switch_isolation() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let jdir = tmp.path().join("j");
+    let mut a1 = Archive::init(&tmp.path().join("a1"), "demo")?;
+    let mut j = Journal::open(&jdir, "demo", "mac")?;
+    let id1 = a1.identity().clone();
+
+    let d1 = b"broken-one";
+    let d2 = b"broken-two";
+    let (_, ob1, h1) = observe_attachment(&mut j, "b1", "s1", d1)?;
+    let (_, ob2, h2) = observe_attachment(&mut j, "b2", "s2", d2)?;
+
+    fs::remove_file(jdir.join("staged").join(&h1))?;
+    fs::remove_file(jdir.join("staged").join(&h2))?;
+
+    let t0 = now_unix_ms() - 5_000;
+
+    // Deliver facts and fail ob1 once, then fail ob2 once.
+    let (sent, recv) = run_round_at(&mut j, &mut a1, t0).await;
+    recv?;
+    assert_eq!(sent?.failed_objects, 1);
+
+    let (sent, recv) = run_round_at(&mut j, &mut a1, t0 + 100).await;
+    recv?;
+    assert_eq!(sent?.failed_objects, 1);
+
+    // Stage a brand-new healthy obligation created AFTER ob2's retry due time (t0 + 2100).
+    // Fair ordering by COALESCE(next_attempt_at_ms, created_at_ms) ensures due retries
+    // are not starved by a continuous stream of newer obligations.
+    let d_new = b"newer-arrival";
+    let (_, _, h_new) = observe_attachment(&mut j, "b3", "s3", d_new)?;
+
+    // Repair ob2 while ob1 remains missing. When both are due:
+    // ob1 (due t0+2000) fails and backs off to t0+6200, then ob2 (due t0+2100) runs BEFORE b3!
+    fs::write(jdir.join("staged").join(&h2), d2)?;
+    let due_now = now_unix_ms() + 1_000;
+    let (sent, recv) = run_round_at(&mut j, &mut a1, due_now).await;
+    recv?;
+    let r_ob1 = sent?;
+    assert_eq!((r_ob1.facts, r_ob1.failed_objects), (1, 1)); // b3 fact delivered; ob1 fails (attempt 2)
+
+    let (sent, recv) = run_round_at(&mut j, &mut a1, due_now + 1).await;
+    recv?;
+    let r_ob2 = sent?;
+    assert_eq!((r_ob2.verified, r_ob2.failed_objects), (1, 0));
+    assert!(a1.object(&h2).is_ok()); // ob2 recovered ahead of newer b3!
+    assert!(a1.object(&h_new).is_err());
+
+    let (sent, recv) = run_round_at(&mut j, &mut a1, due_now + 2).await;
+    recv?;
+    assert_eq!(sent?.verified, 1); // b3 delivers next
+    assert!(a1.object(&h_new).is_ok());
+
+    // Verify bounded exponential backoff progression up to the 300s cap.
+    let expected_backoffs = [
+        8_000_i64, 16_000, 32_000, 64_000, 128_000, 256_000, 300_000, 300_000,
+    ];
+    let mut now = j
+        .object_retry_state(&id1.uid, &id1.incarnation, &ob1)?
+        .expect("ob1 retry state")
+        .next_attempt_at_ms;
+    for expected_delay in expected_backoffs {
+        let (sent, recv) = run_round_at(&mut j, &mut a1, now).await;
+        recv?;
+        assert_eq!(sent?.failed_objects, 1);
+        let state = j
+            .object_retry_state(&id1.uid, &id1.incarnation, &ob1)?
+            .expect("retry state exists");
+        assert_eq!(state.next_attempt_at_ms - now, expected_delay);
+        now = state.next_attempt_at_ms;
+    }
+
+    // Switch to a brand-new archive instance via explicit reoffer.
+    // Old retry backoff for id1 must NOT be misused on id2.
+    let mut a2 = Archive::init(&tmp.path().join("a2"), "demo")?;
+    let id2 = a2.identity().clone();
+    j.reconcile_destination(&id2.uid, &id2.incarnation, &[])?;
+
+    let diag_after_switch = j.diagnostics()?;
+    assert_eq!(diag_after_switch.pending_objects, 3);
+    assert_eq!(diag_after_switch.failed_objects, 0);
+    assert_eq!(diag_after_switch.waiting_objects, 0);
+    assert_eq!(diag_after_switch.next_object_retry_at_ms, None);
+
+    // Repair ob1 and deliver all 3 objects to id2 at an earlier timestamp than id1's 300s backoff.
+    let before_id1_due = now - 250_000;
+    fs::write(jdir.join("staged").join(&h1), d1)?;
+
+    let (sent, recv) = run_round_at(&mut j, &mut a2, before_id1_due).await;
+    recv?;
+    let first_on_new = sent?;
+    assert_eq!((first_on_new.facts, first_on_new.verified), (3, 1));
+
+    for step in 1..=2 {
+        let (sent, recv) = run_round_at(&mut j, &mut a2, before_id1_due + step).await;
+        recv?;
+        assert_eq!(sent?.verified, 1);
+    }
+
+    assert!(a2.audit()?.missing.is_empty());
+    assert_eq!(j.diagnostics()?.pending_objects, 0);
+    // Original destination's retry record remains isolated under id1.
+    assert!(j
+        .object_retry_state(&id1.uid, &id1.incarnation, &ob1)?
+        .is_some());
+    assert!(j
+        .object_retry_state(&id2.uid, &id2.incarnation, &ob1)?
+        .is_none());
+    assert!(j
+        .object_retry_state(&id2.uid, &id2.incarnation, &ob2)?
+        .is_none());
     Ok(())
 }

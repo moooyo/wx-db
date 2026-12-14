@@ -2,7 +2,10 @@
 use crate::{
     archive::{Identity, Receipt},
     delivery,
-    journal::{Journal, ReceiptClass},
+    journal::{
+        schema::{now_unix_ms, sha256_hex},
+        Journal,
+    },
     model::{validate_hash, Claim},
     recovery::{transfer, Object},
     Archive, Fact,
@@ -227,10 +230,11 @@ pub struct Progress {
     pub verified: usize,
     pub sent_bytes: u64,
     pub resumed_at: u64,
+    pub failed_objects: usize,
 }
 impl Progress {
     pub fn idle(&self) -> bool {
-        self.facts == 0 && self.verified == 0 && self.sent_bytes == 0
+        self.facts == 0 && self.verified == 0 && self.sent_bytes == 0 && self.failed_objects == 0
     }
 }
 struct Channel<R, W> {
@@ -256,13 +260,40 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Channel<R, W> {
     }
 }
 
+fn read_staged_chunk(j: &Journal, hash: &str, byte_len: u64, offset: u64) -> Result<Vec<u8>> {
+    let mut file = j.open_staged(hash, byte_len)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let length = CHUNK.min(byte_len - offset) as usize;
+    let mut bytes = vec![0; length];
+    file.read_exact(&mut bytes)?;
+    if offset == 0 && length as u64 == byte_len {
+        let actual = sha256_hex(&bytes);
+        ensure!(
+            actual == hash,
+            "staged object digest mismatch for {hash}: got {actual}"
+        );
+    }
+    Ok(bytes)
+}
+
 /// One bounded round: a fact batch first, then at most one media chunk.
 /// An interruption at any point leaves unconfirmed work available for replay.
 pub async fn send(
     j: &mut Journal,
     expected: &Identity,
+    input: impl AsyncBufRead + Unpin,
+    out: impl AsyncWrite + Unpin,
+) -> Result<Progress> {
+    send_at(j, expected, input, out, now_unix_ms()).await
+}
+
+/// Deterministic-clock variant of [`send`] for scheduled media retry testing.
+pub async fn send_at(
+    j: &mut Journal,
+    expected: &Identity,
     mut input: impl AsyncBufRead + Unpin,
     out: impl AsyncWrite + Unpin,
+    now_ms: i64,
 ) -> Result<Progress> {
     let (protocol, target): (String, Identity) = line(&mut input).await?;
     ensure!(
@@ -289,33 +320,67 @@ pub async fn send(
         delivery::confirm(j, uid, inc, &receipt)?;
         progress.facts = receipt.accepted.len();
     }
-    let Some(item) = j.next_upload(uid, inc)? else {
+    let Some(item) = j.next_upload_at(uid, inc, now_ms)? else {
         return Ok(progress);
+    };
+    let hash = match item
+        .object_sha256
+        .as_deref()
+        .context("missing content address")
+        .and_then(|hash| {
+            validate_hash(hash)?;
+            ensure!(item.byte_len <= MAX_OBJECT, "object exceeds delivery limit");
+            Ok(hash)
+        }) {
+        Ok(hash) => hash,
+        Err(err) => {
+            j.record_object_failure_at(uid, inc, &item.obligation_id, &err.to_string(), now_ms)?;
+            progress.failed_objects = 1;
+            return Ok(progress);
+        }
     };
     let offer = || Offer {
         obligation: item.obligation_id.clone(),
         observation: item.observation_uid.clone(),
         slot: item.slot.clone(),
-        hash: item.object_sha256.clone().unwrap_or_default(),
+        hash: hash.to_string(),
         bytes: item.byte_len,
     };
-    let mut reply = channel
-        .send(Operation::Probe { offer: offer() }, &[])
-        .await?;
+    let mut reply = match channel.send(Operation::Probe { offer: offer() }, &[]).await {
+        Ok(reply) => reply,
+        Err(err) => {
+            if let Err(local) = j.diagnose_staged_obligation(&item, MAX_OBJECT) {
+                j.record_object_failure_at(
+                    uid,
+                    inc,
+                    &item.obligation_id,
+                    &local.to_string(),
+                    now_ms,
+                )?;
+                progress.failed_objects = 1;
+                return Ok(progress);
+            }
+            return Err(err);
+        }
+    };
     if let Reply::Progress { next } = reply {
         ensure!(next < item.byte_len, "invalid resume offset");
-        progress.resumed_at = next;
-        let mut file = j.open_staged(
-            item.object_sha256
-                .as_deref()
-                .context("missing content address")?,
-            item.byte_len,
-        )?;
-        file.seek(SeekFrom::Start(next))?;
-        let length = CHUNK.min(item.byte_len - next) as usize;
-        let mut bytes = vec![0; length];
-        file.read_exact(&mut bytes)?;
-        reply = channel
+        let bytes = match read_staged_chunk(j, hash, item.byte_len, next) {
+            Ok(bytes) => bytes,
+            Err(local) => {
+                j.record_object_failure_at(
+                    uid,
+                    inc,
+                    &item.obligation_id,
+                    &local.to_string(),
+                    now_ms,
+                )?;
+                progress.failed_objects = 1;
+                return Ok(progress);
+            }
+        };
+        let length = bytes.len();
+        reply = match channel
             .send(
                 Operation::Chunk {
                     offer: offer(),
@@ -324,7 +389,25 @@ pub async fn send(
                 },
                 &bytes,
             )
-            .await?;
+            .await
+        {
+            Ok(reply) => reply,
+            Err(err) => {
+                if let Err(local) = j.diagnose_staged_obligation(&item, MAX_OBJECT) {
+                    j.record_object_failure_at(
+                        uid,
+                        inc,
+                        &item.obligation_id,
+                        &local.to_string(),
+                        now_ms,
+                    )?;
+                    progress.failed_objects = 1;
+                    return Ok(progress);
+                }
+                return Err(err);
+            }
+        };
+        progress.resumed_at = next;
         progress.sent_bytes = length as u64;
         if let Reply::Progress { next: ack } = reply {
             ensure!(
@@ -342,7 +425,7 @@ pub async fn send(
     j.ack_objects(
         uid,
         inc,
-        ReceiptClass::ObjectVerified,
+        crate::journal::ReceiptClass::ObjectVerified,
         &[item.obligation_id],
     )?;
     progress.verified = 1;

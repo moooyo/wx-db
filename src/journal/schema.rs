@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use super::types::{CapturePolicy, SpaceBudget};
 
 pub const JOURNAL_FORMAT_ID: &str = "wx-db-v2-journal";
-pub const JOURNAL_FORMAT_VERSION: i64 = 1;
+pub const JOURNAL_FORMAT_VERSION: i64 = 2;
 pub const JOURNAL_DB_FILENAME: &str = "journal.db";
 pub const STAGED_DIR_NAME: &str = "staged";
 
@@ -31,6 +31,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "extraction_cursors",
     "object_obligations",
     "object_receipts",
+    "object_delivery_state",
 ];
 
 const SCHEMA_DDL: &str = r#"
@@ -250,6 +251,22 @@ CREATE TABLE object_receipts (
     FOREIGN KEY (destination, incarnation) REFERENCES destination_incarnations(destination, incarnation),
     FOREIGN KEY (obligation_id) REFERENCES object_obligations(obligation_id)
 ) STRICT;
+
+CREATE TABLE object_delivery_state (
+    destination TEXT NOT NULL,
+    incarnation TEXT NOT NULL,
+    obligation_id TEXT NOT NULL,
+    consecutive_failures INTEGER NOT NULL CHECK (consecutive_failures >= 1),
+    next_attempt_at_ms INTEGER NOT NULL,
+    last_attempt_at_ms INTEGER NOT NULL,
+    last_error TEXT NOT NULL,
+    PRIMARY KEY (destination, incarnation, obligation_id),
+    FOREIGN KEY (destination, incarnation) REFERENCES destination_incarnations(destination, incarnation),
+    FOREIGN KEY (obligation_id) REFERENCES object_obligations(obligation_id)
+) STRICT;
+
+CREATE INDEX idx_object_delivery_state_due
+    ON object_delivery_state(destination, incarnation, next_attempt_at_ms, obligation_id);
 "#;
 
 pub struct LoadedMetadata {

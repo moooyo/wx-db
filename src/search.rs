@@ -1,6 +1,6 @@
 //! One request plan shared by local clients. Search is downstream of both durable stores.
 use crate::{
-    lexical::{spans, Document, Lexical, Passage, Query},
+    lexical::{passage_spans, Document, Lexical, Passage, Query},
     model::Root,
     Archive, Catalog,
 };
@@ -31,9 +31,22 @@ pub struct Filter {
     pub relevance: bool,
     #[arg(long)]
     pub has_image: bool,
+    /// Require all positive clauses in the OCR of one image (chronological only).
+    #[arg(long)]
+    pub same_image: bool,
     #[arg(long, default_value_t = 30)]
     pub limit: usize,
 }
+/// Exceeding the complete verification budget must never produce partial totals.
+#[derive(Debug)]
+pub struct ImageQueryTooBroad;
+impl std::fmt::Display for ImageQueryTooBroad {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Same-image search is too broad. Narrow by conversation, sender or time.")
+    }
+}
+impl std::error::Error for ImageQueryTooBroad {}
+
 #[derive(Debug, Serialize)]
 pub struct Evidence {
     pub kind: String,
@@ -88,10 +101,8 @@ impl Search {
     }
     pub fn sync(&mut self, c: &Catalog) -> Result<()> {
         let (_, cut, _) = c.cut()?;
-        let dirty: bool =
-            c.db.query_row("SELECT EXISTS(SELECT 1 FROM dirty)", [], |r| r.get(0))?;
         ensure!(
-            self.epoch == c.epoch && !dirty && self.seq() <= cut,
+            self.epoch == c.epoch && !c.has_dirty_rooms()? && self.seq() <= cut,
             "incompatible or incomplete catalog"
         );
         // Catalog ordinals are dense, append-only and never reassigned within an epoch.
@@ -142,7 +153,7 @@ impl Search {
                                 .attachments
                                 .iter()
                                 .any(|a| a.media_kind.as_deref() == Some("image")),
-                            passages: passages(c, &r)?.into_iter().map(|(p, _)| p).collect(),
+                            passages: passages(c, &r, None)?.into_iter().map(|(p, _)| p).collect(),
                         });
                     } else {
                         deleted.push(id as u64);
@@ -182,25 +193,37 @@ impl Search {
     pub fn run(&self, c: &Catalog, f: &Filter) -> Result<Page> {
         let (archive_cut, seq, partial) = c.cut()?;
         ensure!(
-            self.epoch == c.epoch && self.seq() == seq,
+            self.epoch == c.epoch && self.seq() == seq && (!partial || !c.has_dirty_rooms()?),
             "search snapshot expired"
         );
         // Zero is reserved; an unknown filter must not turn into an unfiltered query.
         let resolve = |s: &String| self.ords.get(s).copied().unwrap_or(0);
+        ensure!(
+            !f.same_image || (!f.relevance && f.kind.as_deref().is_none_or(|k| k == "ocr")),
+            "same-image requires chronological OCR search"
+        );
         let q = Query {
             text: f.text.clone(),
             room: f.room.as_ref().map(resolve),
             sender: f.sender.as_ref().map(resolve),
             after: f.after,
             before: f.before,
-            kind: f.kind.clone(),
+            kind: if f.same_image {
+                Some("ocr".to_owned())
+            } else {
+                f.kind.clone()
+            },
             exclude: f.exclude.clone(),
             relevance: f.relevance,
-            has_image: f.has_image,
+            has_image: f.has_image || f.same_image,
             limit: if f.limit == 0 { 30 } else { f.limit.min(200) },
         };
         let binding = crate::archive::anchor(&[
-            "search-page",
+            if f.same_image {
+                "same-image-page"
+            } else {
+                "search-page"
+            },
             &self.epoch,
             &seq.to_string(),
             &serde_json::to_string(&q)?,
@@ -216,44 +239,34 @@ impl Search {
         } else {
             None
         };
-        let mut fetch = q.clone();
-        if !q.relevance {
-            fetch.limit += 1;
-        }
-        let mut result = self.index.chronological_page(&fetch, boundary)?;
-        let more = result.hits.len() > q.limit;
-        result.hits.truncate(q.limit);
-        let mut facets = BTreeMap::new();
-        for (id, n) in result.facets {
-            let name = self.labels.get(id as usize).context("stale room ordinal")?;
-            facets.insert(name.clone(), n);
-        }
-        let ids = result.hits.iter().map(|h| h.key as i64).collect::<Vec<_>>();
-        let mut rows = load(c, &ids)?;
-        let mut hits = vec![];
-        for hit in result.hits {
-            let (version, root) = rows
-                .remove(&(hit.key as i64))
-                .context("stale search result")?;
-            ensure!(hit.version == version, "stale evidence");
-            let mut evidence = vec![];
-            for (slot, (p, hash)) in passages(c, &root)?.into_iter().enumerate() {
-                if f.kind.as_ref().is_some_and(|k| k != &p.kind) {
-                    continue;
-                }
-                let ranges = spans(&p.text, &f.text)?;
-                if !ranges.is_empty() {
-                    evidence.push(Evidence {
-                        kind: p.kind,
-                        slot,
-                        object_hash: hash.map(str::to_owned),
-                        text: p.text,
-                        ranges,
-                    });
-                }
+        let (total, facets, hits, more) = if f.same_image {
+            self.same_image(c, &q, boundary)?
+        } else {
+            let mut fetch = q.clone();
+            if !q.relevance {
+                fetch.limit += 1;
             }
-            hits.push(Match { root, evidence });
-        }
+            let mut result = self.index.chronological_page(&fetch, boundary)?;
+            let more = result.hits.len() > q.limit;
+            result.hits.truncate(q.limit);
+            let mut facets = BTreeMap::new();
+            for (id, n) in result.facets {
+                let name = self.labels.get(id as usize).context("stale room ordinal")?;
+                facets.insert(name.clone(), n);
+            }
+            let ids = result.hits.iter().map(|h| h.key as i64).collect::<Vec<_>>();
+            let mut rows = load(c, &ids)?;
+            let mut hits = vec![];
+            for hit in result.hits {
+                let (version, root) = rows
+                    .remove(&(hit.key as i64))
+                    .context("stale search result")?;
+                ensure!(hit.version == version, "stale evidence");
+                let evidence = evidence(c, &root, &q, None)?;
+                hits.push(Match { root, evidence });
+            }
+            (result.total, facets, hits, more)
+        };
         let next_cursor = if more {
             let last = hits.last().context("missing boundary")?;
             let msg = &last.root.message;
@@ -276,13 +289,103 @@ impl Search {
             } else {
                 "imported_facts_only"
             },
-            total: result.total,
+            total,
             facets,
             hits,
         })
     }
+
+    /// Candidate totals are never exposed as correlated totals. Narrow the query
+    /// rather than silently truncating or post-filtering only the visible page.
+    fn same_image(
+        &self,
+        c: &Catalog,
+        fetch: &Query,
+        boundary: Option<(i64, i64, u64)>,
+    ) -> Result<Selection> {
+        const MAX_CANDIDATES: usize = 2048;
+        let mut all = fetch.clone();
+        all.limit = MAX_CANDIDATES;
+        let candidates = self.index.chronological_page(&all, None)?;
+        ensure!(candidates.total <= MAX_CANDIDATES, ImageQueryTooBroad);
+        ensure!(
+            candidates.total == candidates.hits.len(),
+            "incomplete candidate set"
+        );
+        let mut hits = Vec::new();
+        let mut facets = BTreeMap::new();
+        let mut total = 0;
+        let mut more = false;
+        let mut remaining = 32 * 1024 * 1024usize;
+        for hit in candidates.hits {
+            let (version, raw): (u64, String) =
+                c.db.prepare_cached("SELECT version,json FROM messages WHERE id=?")?
+                    .query_row([hit.key as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            ensure!(version == hit.version, "stale evidence");
+            remaining = remaining.checked_sub(raw.len()).ok_or(ImageQueryTooBroad)?;
+            let root: Root = serde_json::from_str(&raw)?;
+            let evidence = evidence(c, &root, fetch, Some(&mut remaining))?;
+            if evidence.is_empty() {
+                continue;
+            }
+            total += 1;
+            *facets.entry(root.message.room.clone()).or_insert(0) += 1;
+            if boundary.is_some_and(|b| (root.message.time, root.message.order, hit.key) >= b) {
+                continue;
+            }
+            if hits.len() < fetch.limit {
+                hits.push(Match { root, evidence });
+            } else {
+                more = true;
+            }
+        }
+        Ok((total, facets, hits, more))
+    }
 }
-fn passages<'a>(c: &Catalog, r: &'a Root) -> Result<Vec<(Passage, Option<&'a str>)>> {
+type Selection = (usize, BTreeMap<String, usize>, Vec<Match>, bool);
+fn evidence(
+    c: &Catalog,
+    root: &Root,
+    q: &Query,
+    image_budget: Option<&mut usize>,
+) -> Result<Vec<Evidence>> {
+    let same_image = image_budget.is_some();
+    let mut evidence = Vec::new();
+    let images = if same_image {
+        root.attachments
+            .iter()
+            .filter(|a| a.media_kind.as_deref() == Some("image"))
+            .map(|a| a.hash.as_str())
+            .collect::<BTreeSet<_>>()
+    } else {
+        BTreeSet::new()
+    };
+    for (slot, (p, hash)) in passages(c, root, image_budget)?.into_iter().enumerate() {
+        if q.kind.as_ref().is_some_and(|k| k != &p.kind)
+            || (same_image && !hash.is_some_and(|h| images.contains(h)))
+        {
+            continue;
+        }
+        let ranges = passage_spans(&p.text, &q.text, same_image)?;
+        if !ranges.is_empty() {
+            evidence.push(Evidence {
+                kind: p.kind,
+                slot,
+                object_hash: hash.map(str::to_owned),
+                text: p.text,
+                ranges,
+            });
+        }
+    }
+    Ok(evidence)
+}
+fn passages<'a>(
+    c: &Catalog,
+    r: &'a Root,
+    budget: Option<&mut usize>,
+) -> Result<Vec<(Passage, Option<&'a str>)>> {
+    let mut unlimited = usize::MAX;
+    let budget = budget.unwrap_or(&mut unlimited);
     let mut out = vec![(
         Passage {
             kind: "body".into(),
@@ -302,7 +405,7 @@ fn passages<'a>(c: &Catalog, r: &'a Root) -> Result<Vec<(Passage, Option<&'a str
     let mut seen = BTreeSet::new();
     for a in &r.attachments {
         if seen.insert(&a.hash) {
-            for d in c.choices(&a.hash)?.selected {
+            for d in c.choices_bounded(&a.hash, budget)?.selected {
                 out.push((
                     Passage {
                         kind: d.kind,

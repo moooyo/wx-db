@@ -9,7 +9,7 @@
 <header><h1><span>wx-db</span> / Archive</h1><div id="meta">Opening catalog…</div></header>
 <details id="gaps"><summary>Archive coverage</summary><p id="summary"></p></details>
 <button type="button" id="updates" hidden>Archive changed · refresh results</button>
-<form><input id="text" placeholder="Search messages" aria-label="Search text" maxlength="200"><input id="room" aria-label="Conversation" placeholder="Conversation"><input id="sender" aria-label="Sender handle" placeholder="Sender handle"><select id="kind" aria-label="Content type"><option value="">All text</option><option value="body">Body</option><option value="forward">Forwards</option><option value="ocr">OCR</option><option value="voice">Voice</option><option value="file">Files</option></select><button id="go">Search</button></form>
+<form><input id="text" placeholder="Search messages" aria-label="Search text" maxlength="200"><input id="room" aria-label="Conversation" placeholder="Conversation"><input id="sender" aria-label="Sender handle" placeholder="Sender handle"><select id="kind" aria-label="Content type"><option value="">All text</option><option value="body">Body</option><option value="forward">Forwards</option><option value="ocr">OCR · any images</option><option value="same_image">OCR · one image</option><option value="voice">Voice</option><option value="file">Files</option></select><button id="go">Search</button></form>
 <details><summary>Find a sender by name or pinyin</summary>
 <input id="person" maxlength="120" aria-label="Contact query" placeholder="Name or pinyin"><button id="lookup" type="button">Find</button>
 <div id="people"></div></details>
@@ -17,7 +17,12 @@
 <main><section><h2>Messages</h2><div class="list" id="results"><p>Search by words, a phrase or a single Han character.</p></div><button id="next" hidden>Next page</button></section><section id="thread"><h2>Conversation</h2><div class="list" id="context"><p>Select a message to see what came before and after.</p></div></section></main>
 <script>
 const el=id=>document.getElementById(id), node=(tag,text)=>{const n=document.createElement(tag);n.textContent=text;return n};
-async function api(path){const r=await fetch(path);if(!r.ok)throw Error('This request could not be completed. Check your query or index status.');return r.json()}
+async function api(path){
+  const r=await fetch(path);
+  if(r.status===422 && r.headers.get('content-type')?.includes('application/json'))throw Error((await r.json()).error);
+  if(!r.ok)throw Error('This request could not be completed. Check your query or index status.');
+  return r.json();
+}
 const note=s=>el('notice').textContent=s, label=m=>[m.room,m.sender,new Date(m.time*1000).toLocaleString()].join(' · ');
 let seq=0,selection=0,lookupSeq=0,viewStamp=null;
 let statusSeq=0;
@@ -176,7 +181,8 @@ document.querySelector('form').onsubmit=e=>{
   const q=new URLSearchParams();
   for(const id of ['text','room','sender','kind']){
     const value=el(id).value.trim();
-    if(value)q.set(id,value);
+    if(id==='kind' && value==='same_image')q.set('same_image','true');
+    else if(value)q.set(id,value);
   }
   requestPage(q);
 };

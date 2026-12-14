@@ -6,7 +6,34 @@ use tokio::{
     process::Command,
     time::{sleep, timeout},
 };
-use wx_db::{archive::Identity, journal::Journal, transfer, Archive};
+use wx_db::{
+    archive::Identity,
+    journal::{schema::now_unix_ms, types::OutboundPlan, Journal},
+    transfer, Archive,
+};
+
+const IDLE_POLL_MS: u64 = 2_000;
+
+fn idle_sleep(now_ms: i64, next_retry_at_ms: Option<i64>) -> Duration {
+    let wait_ms = match next_retry_at_ms {
+        Some(due) if due <= now_ms => 0,
+        Some(due) => u64::try_from(due - now_ms)
+            .unwrap_or(IDLE_POLL_MS)
+            .min(IDLE_POLL_MS),
+        None => IDLE_POLL_MS,
+    };
+    Duration::from_millis(wait_ms.max(1))
+}
+
+fn ensure_drained(plan: &OutboundPlan) -> Result<()> {
+    ensure!(
+        plan.failed_objects == 0 && plan.waiting_objects == 0,
+        "{} staged object obligation(s) failed and remain unconfirmed ({} waiting for retry); inspect producer status",
+        plan.failed_objects,
+        plan.waiting_objects
+    );
+    Ok(())
+}
 
 #[derive(clap::Args)]
 pub struct Push {
@@ -43,21 +70,28 @@ impl Push {
             let mut delay = 1;
             let mut connected = false;
             let mut idle_at = None;
+            let mut next_retry_at = None;
             loop {
                 if connected {
                     // Sample before checking work so writes racing the check wake the next poll.
                     let version = j.capture_version()?;
-                    if idle_at == Some(version)
-                        || !j.has_outbound_work(&expected.uid, &expected.incarnation)?
-                    {
+                    let now = now_unix_ms();
+                    if idle_at == Some(version) && next_retry_at.is_none_or(|due| now < due) {
+                        sleep(idle_sleep(now, next_retry_at)).await;
+                        continue;
+                    }
+                    let plan = j.outbound_plan_at(&expected.uid, &expected.incarnation, now)?;
+                    if !plan.has_ready_work() {
                         if !self.follow {
-                            return Ok(());
+                            return ensure_drained(&plan);
                         }
                         idle_at = Some(version);
-                        sleep(Duration::from_secs(2)).await;
+                        next_retry_at = plan.next_retry_at_ms;
+                        sleep(idle_sleep(now, next_retry_at)).await;
                         continue;
                     }
                     idle_at = None;
+                    next_retry_at = None;
                 }
                 let result = timeout(Duration::from_secs(self.timeout), self.round(j, &expected))
                     .await
@@ -67,11 +101,25 @@ impl Push {
                     Ok(report) => {
                         connected = true;
                         delay = 1;
+                        if report.failed_objects > 0 {
+                            eprintln!(
+                                "Media delivery deferred for {} obligation(s); remaining work continues",
+                                report.failed_objects
+                            );
+                        }
                         if !self.follow || !report.idle() {
                             super::output(&report)?;
                         }
-                        if self.once || (!self.follow && report.idle()) {
+                        if self.once {
+                            ensure!(
+                                report.failed_objects == 0,
+                                "staged object obligation failed and remains unconfirmed"
+                            );
                             return Ok(());
+                        }
+                        if !self.follow && report.idle() {
+                            let plan = j.outbound_plan(&expected.uid, &expected.incarnation)?;
+                            return ensure_drained(&plan);
                         }
                     }
                     Err(error) if self.follow => {
@@ -94,10 +142,10 @@ impl Push {
         let input = BufReader::new(child.stdout.take().context("missing transport output")?);
         let out = child.stdin.take().context("missing transport input")?;
         let report = transfer::send(j, expected, input, out).await?;
-        ensure!(
-            child.wait().await?.success(),
-            "transport did not finish cleanly"
-        );
+        let status = child.wait().await?;
+        if report.failed_objects == 0 {
+            ensure!(status.success(), "transport did not finish cleanly");
+        }
         Ok(report)
     }
 }

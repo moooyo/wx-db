@@ -52,6 +52,11 @@ async fn read(state: Shared, op: impl FnOnce(&View) -> Result<Value> + Send + 's
     .await
     {
         Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) if e.is::<wx_db::search::ImageQueryTooBroad>() => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"error":wx_db::search::ImageQueryTooBroad.to_string()})),
+        )
+            .into_response(),
         _ => (
             StatusCode::BAD_REQUEST,
             Json(json!({"error":"Query unavailable. Check the filter or refresh the archive."})),
@@ -244,23 +249,18 @@ async fn local_response(req: Request, next: Next, host: &str) -> Response {
     r
 }
 fn refresh(v: &mut View, archive: &Archive) -> Result<()> {
-    let before = v.catalog.health()?;
-    if before.consumed != v.head || before.dirty_rooms != 0 {
-        // Do not serve a stale reader if reconciliation is interrupted.
-        v.catalog.advance(archive)?;
-        if before.names != v.catalog.health()?.names {
-            v.names = None;
-        }
+    let before = v.catalog.name_seq()?;
+    // Retrying an interrupted replay must also finish durable dirty rooms.
+    v.catalog.advance(archive)?;
+    if before != v.catalog.name_seq()? {
+        v.names = None;
     }
     if v.names.is_none() {
         v.names = v.catalog.name_index().ok();
     }
     match v.index.as_mut() {
-        Some(index) if index.seq() != v.catalog.health()?.changes as u64 => {
-            index.sync(&v.catalog)?
-        }
+        Some(index) => index.sync(&v.catalog)?,
         None => v.index = Some(Search::open(archive, &v.catalog)?),
-        _ => {}
     }
     Ok(())
 }

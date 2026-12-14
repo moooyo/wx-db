@@ -67,6 +67,46 @@ fn fresh_archive_cli_to_restore() -> Result<()> {
     Ok(())
 }
 #[test]
+fn failure_pages_only_show_unconfirmed_uploads_for_the_active_instance() -> Result<()> {
+    use wx_db::journal::{Journal, ReceiptClass};
+    let dir = tempfile::tempdir()?;
+    let mut j = Journal::open(dir.path(), "sample", "laptop")?;
+    let cmd = [
+        "producer",
+        "--account",
+        "sample",
+        "--producer",
+        "laptop",
+        "failures",
+    ];
+    let page = |args: &[&str]| read(dir.path(), &[cmd.as_slice(), args].concat());
+    assert_eq!(page(&[]), json!([]));
+    for i in 0..2 {
+        let key = i.to_string();
+        let uid = j.observe("g", "attachment", &key, b"{}")?.unwrap();
+        let obj = j.stage_object(&uid, &key, key.as_bytes())?;
+        j.ack("target", "first", &[uid])?;
+        j.record_object_failure_at("target", "first", &obj.obligation_id, "not found", 100)?;
+    }
+    let first = page(&["--limit", "1"]);
+    assert_eq!(first.as_array().unwrap().len(), 1);
+    let cursor = first[0]["obligation_id"].as_str().unwrap();
+    let next = page(&["--after", cursor]);
+    assert_eq!(next.as_array().unwrap().len(), 1);
+    assert_ne!(next[0]["slot"], first[0]["slot"]);
+    j.ack_objects(
+        "target",
+        "first",
+        ReceiptClass::ObjectVerified,
+        &[cursor.into()],
+    )?;
+    assert_eq!(page(&[]), next);
+    j.reconcile_destination("target", "second", &[])?;
+    assert_eq!(page(&[]), json!([]));
+    Ok(())
+}
+
+#[test]
 fn lost_ack_and_retry() -> Result<()> {
     let d = tempfile::tempdir()?;
     let producer = d.path().join("journal");

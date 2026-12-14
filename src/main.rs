@@ -66,6 +66,10 @@ enum Cmd {
     Sync,
     /// Build a new catalog generation, then regenerate lexical search.
     Rebuild,
+    /// Recompute one room from raw observations and verify its catalog projection.
+    AuditRoom {
+        room: String,
+    },
     /// Check durable inputs and the pending read-model state.
     Status,
     /// Count placements, unavailable objects and recognition gaps for imported records.
@@ -189,6 +193,14 @@ enum ProducerCommand {
     Batch,
     /// Inspect delivery backlog and coverage without acknowledging anything.
     Status,
+    /// List deferred media obligations for the active destination, in ID order.
+    Failures {
+        #[arg(long,default_value_t=50,value_parser=clap::value_parser!(u16).range(1..=500))]
+        limit: u16,
+        /// Continue after the last obligation ID in the previous response.
+        #[arg(long)]
+        after: Option<String>,
+    },
     /// Re-offer retained items to a new receiver incarnation. The receiver deduplicates them.
     Reoffer {
         #[arg(long)]
@@ -237,6 +249,9 @@ fn run_producer(root: &Path, account: &str, producer: &str, op: ProducerCommand)
             json!({"captured":delivery::capture(&mut journal,BufReader::new(File::open(input)?))?}),
         ),
         ProducerCommand::Status => output(journal.diagnostics()?),
+        ProducerCommand::Failures { after, limit } => {
+            output(journal.failed_uploads(after.as_deref(), limit)?)
+        }
         ProducerCommand::Inventory { input } => {
             let mut raw = Vec::new();
             File::open(input)?
@@ -342,6 +357,7 @@ fn main() -> Result<()> {
             let f = Fact::parse(&bytes)?;
             output(json!({"anchor":f.anchor(),"fact":serde_json::from_slice::<Value>(&bytes)?}))
         }
+        Cmd::AuditRoom { room } => output(Catalog::open(&a)?.audit_room(&a, &room)?),
         Cmd::Audit => {
             let inv = a.audit()?;
             output(&inv)?;

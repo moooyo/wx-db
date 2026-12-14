@@ -13,18 +13,27 @@ use std::{
 };
 use uuid::Uuid;
 
+mod delta;
+mod verify;
+use delta::Delta;
+pub use verify::RoomAudit;
+
 const SCHEMA: &str = r#"
-CREATE TABLE state(singleton INTEGER PRIMARY KEY CHECK(singleton=1),archive TEXT NOT NULL,incarnation TEXT NOT NULL,epoch TEXT NOT NULL,consumed INTEGER NOT NULL DEFAULT 0) STRICT;
+PRAGMA user_version=1;
+CREATE TABLE state(singleton INTEGER PRIMARY KEY CHECK(singleton=1),archive TEXT NOT NULL,incarnation TEXT NOT NULL,epoch TEXT NOT NULL,consumed INTEGER NOT NULL DEFAULT 0,name_seq INTEGER NOT NULL DEFAULT 0) STRICT;
 CREATE TABLE claims(anchor TEXT PRIMARY KEY, version INTEGER NOT NULL, uid TEXT NOT NULL, room TEXT, kind TEXT NOT NULL, blob TEXT, value TEXT NOT NULL) STRICT;
 CREATE INDEX rooms ON claims(room,anchor);
 CREATE INDEX declared_ranges ON claims(anchor) WHERE kind='coverage';
-CREATE TABLE server_refs(anchor TEXT NOT NULL,room TEXT NOT NULL,server_id INTEGER NOT NULL,PRIMARY KEY(anchor,server_id)) STRICT, WITHOUT ROWID;
+-- Both directions must use two equality terms; a room-only probe scans the whole chat.
+CREATE TABLE server_refs(anchor TEXT NOT NULL,room TEXT NOT NULL,server_id INTEGER NOT NULL,PRIMARY KEY(anchor,room,server_id)) STRICT, WITHOUT ROWID;
 CREATE INDEX server_targets ON server_refs(room,server_id);
+CREATE TABLE anchor_refs(anchor TEXT NOT NULL,room TEXT NOT NULL,target TEXT NOT NULL,PRIMARY KEY(anchor,room,target)) STRICT, WITHOUT ROWID;
+CREATE INDEX anchor_targets ON anchor_refs(room,target);
 CREATE INDEX blobs ON claims(blob,kind) WHERE blob IS NOT NULL;
 CREATE TABLE names(anchor TEXT NOT NULL,version INTEGER NOT NULL,uid TEXT NOT NULL,name TEXT NOT NULL,PRIMARY KEY(anchor,version)) STRICT;
 CREATE TABLE dirty(room TEXT PRIMARY KEY) STRICT;
 CREATE TABLE issues(uid TEXT NOT NULL,room TEXT,reason TEXT NOT NULL,PRIMARY KEY(uid,reason)) STRICT;
-CREATE INDEX affected ON issues(room);
+CREATE INDEX affected ON issues(room,uid);
 CREATE TABLE ordinals(id INTEGER PRIMARY KEY,value TEXT NOT NULL UNIQUE) STRICT;
 CREATE TABLE changes(seq INTEGER PRIMARY KEY, id INTEGER NOT NULL) STRICT;
 CREATE TABLE messages(id INTEGER PRIMARY KEY,handle TEXT NOT NULL UNIQUE,version INTEGER NOT NULL,room TEXT NOT NULL,time INTEGER NOT NULL,ordering INTEGER NOT NULL,json TEXT NOT NULL) STRICT;
@@ -32,7 +41,7 @@ CREATE INDEX timeline ON messages(room,ordering,time,handle);
 CREATE TABLE skipped(id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,reason TEXT NOT NULL) STRICT;
 CREATE TABLE handles(alias TEXT PRIMARY KEY, id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE) STRICT;
 CREATE INDEX owner ON handles(id);
-CREATE TABLE invalid(id INTEGER PRIMARY KEY) STRICT;
+CREATE TABLE invalid(id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE) STRICT;
 CREATE TABLE binding(id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,hash TEXT NOT NULL,PRIMARY KEY(id,hash)) STRICT;
 CREATE INDEX object_roots ON binding(hash,id);
 "#;
@@ -114,6 +123,8 @@ impl Catalog {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         )
         .context("catalog missing; run rebuild")?;
+        let format: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        ensure!(format == 1, "catalog format changed; run rebuild");
         let mut c = Self { db, epoch };
         c.check(archive)?;
         configure(&c.db, false)?;
@@ -129,8 +140,20 @@ impl Catalog {
         ensure!(ok, "catalog mismatch; run rebuild");
         Ok(())
     }
+    pub(crate) fn has_dirty_rooms(&self) -> Result<bool> {
+        Ok(self
+            .db
+            .query_row("SELECT EXISTS(SELECT 1 FROM dirty)", [], |r| r.get(0))?)
+    }
     pub(crate) fn cut(&self) -> Result<(i64, u64, bool)> {
         Ok(self.db.query_row("SELECT consumed, (SELECT coalesce(max(seq),0) FROM changes), EXISTS(SELECT 1 FROM issues) OR EXISTS(SELECT 1 FROM dirty) OR EXISTS(SELECT 1 FROM skipped) FROM state WHERE singleton=1", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?)
+    }
+    /// Append-only name revisions. The browser can detect new aliases without
+    /// scanning all messages or historical names on every inbox notification.
+    pub fn name_seq(&self) -> Result<i64> {
+        Ok(self
+            .db
+            .query_row("SELECT name_seq FROM state", [], |r| r.get(0))?)
     }
     pub fn health(&self) -> Result<Health> {
         Ok(self.db.query_row("SELECT consumed,(SELECT count(*) FROM messages),(SELECT count(*) FROM issues)+(SELECT count(*) FROM skipped),(SELECT count(*) FROM dirty),(SELECT coalesce(max(seq),0) FROM changes),(SELECT count(*) FROM names) FROM state",[],|r|Ok(Health{consumed:r.get(0)?,messages:r.get(1)?,unresolved:r.get(2)?,dirty_rooms:r.get(3)?,changes:r.get(4)?,names:r.get(5)?}))?)
@@ -146,7 +169,8 @@ impl Catalog {
         self.check(archive)?;
         let mut seq = self.cut()?.0;
         let cut = archive.head()?;
-        // Optimize small deltas only. Initial import is grouped by room for write locality.
+        // Small updates resolve their entire affected graph in the cursor transaction.
+        // Bulk imports and interrupted room replays retain durable dirty markers.
         let small_delta = seq > 0 && cut - seq <= 512;
         while seq < cut {
             let mut s = archive.db.prepare_cached(
@@ -154,10 +178,14 @@ impl Catalog {
             )?;
             let mut rs = s.query(params![seq, cut])?;
             let tx = self.db.transaction()?;
+            let mut delta = small_delta.then(Delta::default);
             while let Some(row) = rs.next()? {
                 seq = row.get(0)?;
                 let f = Fact::parse(row.get_ref(1)?.as_blob()?)?;
-                apply_claim(&tx, &f, small_delta)?;
+                apply_claim(&tx, &f, delta.as_mut())?;
+            }
+            if let Some(delta) = delta {
+                delta.resolve(&tx)?;
             }
             tx.execute("UPDATE state SET consumed=?", [seq])?;
             tx.commit()?;
@@ -191,6 +219,7 @@ impl Catalog {
         Ok(out)
     }
     pub fn get(&self, handle: &str) -> Result<Root> {
+        ensure!(!self.has_dirty_rooms()?, "catalog reconciliation pending");
         let json: String = self
             .db
             .query_row(
@@ -202,6 +231,7 @@ impl Catalog {
         Ok(serde_json::from_str(&json)?)
     }
     pub fn timeline(&self, room: &str, limit: usize) -> Result<Vec<Root>> {
+        ensure!(!self.has_dirty_rooms()?, "catalog reconciliation pending");
         let mut s=self.db.prepare("SELECT json FROM messages WHERE room=? ORDER BY ordering DESC,time DESC,handle DESC LIMIT ?")?;
         let mut rs = s.query(params![room, limit.min(500)])?;
         read_roots(&mut rs)
@@ -235,7 +265,7 @@ fn read_roots(rs: &mut rusqlite::Rows<'_>) -> Result<Vec<Root>> {
     }
     Ok(v)
 }
-fn apply_claim(tx: &Transaction<'_>, f: &Fact, small_delta: bool) -> Result<()> {
+fn apply_claim(tx: &Transaction<'_>, f: &Fact, delta: Option<&mut Delta>) -> Result<()> {
     if matches!(f.stream.as_str(), "statement" | "ledger_decision") {
         return Ok(());
     }
@@ -258,6 +288,7 @@ fn apply_claim(tx: &Transaction<'_>, f: &Fact, small_delta: bool) -> Result<()> 
         _ => None,
     };
     if let Claim::Name(n) = &claim {
+        tx.execute("UPDATE state SET name_seq=name_seq+1", [])?;
         tx.execute(
             "INSERT INTO names VALUES(?,?,?,?)",
             params![a, f.version, f.uid, serde_json::to_string(n)?],
@@ -274,6 +305,9 @@ fn apply_claim(tx: &Transaction<'_>, f: &Fact, small_delta: bool) -> Result<()> 
         if r.as_deref() != room {
             if let Some(prev) = r {
                 dirty(tx, prev)?;
+                if let Some(next) = room {
+                    dirty(tx, next)?;
+                }
                 // A move can bring a handle into a room sorted before its former owner.
                 if f.stream == "message" {
                     tx.execute(
@@ -289,58 +323,23 @@ fn apply_claim(tx: &Transaction<'_>, f: &Fact, small_delta: bool) -> Result<()> 
         }
         if matches!(f.stream.as_str(), "derivation" | "selection") {
             if let Some(prev) = h {
-                invalidate_object(tx, prev)?;
+                invalidate_object(tx, prev, delta.is_some())?;
             }
         }
     }
-    tx.prepare_cached("INSERT INTO claims VALUES(?,?,?,?,?,?,?) ON CONFLICT(anchor) DO UPDATE SET version=excluded.version,uid=excluded.uid,room=excluded.room,blob=excluded.blob,value=excluded.value")?.execute(params![a,f.version,f.uid,room,f.stream,blob,serde_json::to_string(&claim)?])?;
-    if let Claim::Message(m) = &claim {
-        if old.is_some() {
-            tx.prepare_cached("DELETE FROM server_refs WHERE anchor=?")?
-                .execute([&a])?;
-        }
-        // Probe before inserting this row: a matching ID may be a duplicate, a
-        // pending quote or a recall. The i64 bit pattern preserves u64 equality.
-        // Any attachment or owner action targeting a not-yet-seen anchor has
-        // a pending issue unless the room already awaits recomputation.
-        let independent = small_delta
-            && old.is_none()
-            && m.reply.is_none()
-            && m.recall.is_none()
-            && !tx
-                .prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM dirty WHERE room=?1)
-                 OR EXISTS(SELECT 1 FROM issues WHERE room=?1)
-                 OR EXISTS(SELECT 1 FROM server_refs WHERE room=?1 AND server_id=?2)",
-                )?
-                .query_row(params![m.room, m.server_id.map(|id| id as i64)], |row| {
-                    row.get::<_, bool>(0)
-                })?;
-        for id in [m.server_id, m.reply, m.recall]
-            .into_iter()
-            .flatten()
-            .filter(|id| *id != 0)
-        {
-            tx.prepare_cached("INSERT OR IGNORE INTO server_refs VALUES(?,?,?)")?
-                .execute(params![a, m.room, id as i64])?;
-        }
-        if independent {
-            ordinal(tx, &m.room)?;
-            let resolved = resolve(&[Current {
-                uid: f.uid.clone(),
-                anchor: a.clone(),
-                claim,
-            }]);
-            let root = resolved.roots.get(&a).context("missing independent root")?;
-            return insert_root(tx, root);
-        }
-    }
+    let incremental = delta.is_some();
     if let Some(r) = room {
-        dirty(tx, r)?;
+        if let Some(changes) = delta {
+            changes.touch(tx, r, &a, old.is_some())?;
+        } else {
+            dirty(tx, r)?;
+        }
+        delta::replace_edges(tx, &claim, r, &a, old.is_some())?;
     }
+    tx.prepare_cached("INSERT INTO claims VALUES(?,?,?,?,?,?,?) ON CONFLICT(anchor) DO UPDATE SET version=excluded.version,uid=excluded.uid,room=excluded.room,blob=excluded.blob,value=excluded.value")?.execute(params![a,f.version,f.uid,room,f.stream,blob,serde_json::to_string(&claim)?])?;
     if matches!(f.stream.as_str(), "derivation" | "selection") {
         if let Some(hash) = blob {
-            invalidate_object(tx, hash)?;
+            invalidate_object(tx, hash, incremental)?;
         }
     }
     Ok(())
@@ -350,12 +349,14 @@ fn dirty(tx: &Transaction<'_>, room: &str) -> Result<()> {
         .execute([room])?;
     Ok(())
 }
-fn invalidate_object(tx: &Transaction<'_>, hash: &str) -> Result<()> {
+fn invalidate_object(tx: &Transaction<'_>, hash: &str, incremental: bool) -> Result<()> {
     tx.execute(
         "INSERT OR IGNORE INTO invalid SELECT id FROM binding WHERE hash=?",
         [hash],
     )?;
-    tx.execute("INSERT OR IGNORE INTO dirty SELECT DISTINCT room FROM claims WHERE kind='attachment' AND blob=?",[hash])?;
+    if !incremental {
+        tx.execute("INSERT OR IGNORE INTO dirty SELECT DISTINCT room FROM claims WHERE kind='attachment' AND blob=?",[hash])?;
+    }
     Ok(())
 }
 fn ordinal(tx: &Transaction<'_>, s: &str) -> Result<()> {
@@ -375,9 +376,19 @@ fn recompute(tx: &Transaction<'_>, room: &str) -> Result<()> {
             claim: serde_json::from_str(r.get_ref(2)?.as_str()?)?,
         });
     }
-    let resolved = resolve(&rows);
+    publish_rows(tx, room, &rows, true)
+}
+fn publish_rows(tx: &Transaction<'_>, room: &str, rows: &[Current], full: bool) -> Result<()> {
+    let resolved = resolve(rows);
     ordinal(tx, room)?;
-    tx.execute("DELETE FROM issues WHERE room=?", [room])?;
+    if full {
+        tx.execute("DELETE FROM issues WHERE room=?", [room])?;
+    } else {
+        let mut remove = tx.prepare_cached("DELETE FROM issues WHERE uid=? AND room=?")?;
+        for row in rows {
+            remove.execute(params![row.uid, room])?;
+        }
+    }
     for i in resolved.issues {
         tx.prepare_cached("INSERT OR IGNORE INTO issues VALUES(?,?,?)")?
             .execute(params![i.uid, room, i.reason])?;
@@ -385,11 +396,7 @@ fn recompute(tx: &Transaction<'_>, room: &str) -> Result<()> {
     // Re-evaluate the room as a set, but only publish changes for roots that differ.
     let mut updated = resolved.roots;
     let mut obsolete = Vec::new();
-    let mut previous = tx.prepare(
-        "SELECT id,handle,json,id IN (SELECT id FROM invalid) FROM messages WHERE room=?",
-    )?;
-    let mut existing = previous.query([room])?;
-    while let Some(row) = existing.next()? {
+    let mut compare = |row: &rusqlite::Row<'_>| -> Result<()> {
         let h = row.get_ref(1)?.as_str()?;
         if !row.get::<_, bool>(3)?
             && updated
@@ -403,8 +410,27 @@ fn recompute(tx: &Transaction<'_>, room: &str) -> Result<()> {
         } else {
             obsolete.push((row.get::<_, i64>(0)?, !updated.contains_key(h)));
         }
+        Ok(())
+    };
+    if full {
+        let mut previous = tx.prepare(
+            "SELECT id,handle,json,id IN (SELECT id FROM invalid) FROM messages WHERE room=?",
+        )?;
+        let mut existing = previous.query([room])?;
+        while let Some(row) = existing.next()? {
+            compare(row)?;
+        }
+    } else {
+        // Every old root handle is itself a physical message anchor, even after a split.
+        let mut previous=tx.prepare_cached("SELECT id,handle,json,id IN (SELECT id FROM invalid) FROM messages WHERE handle=? AND room=?")?;
+        for item in rows {
+            if matches!(item.claim, Claim::Message(_)) {
+                if let Some(row) = previous.query(params![item.anchor, room])?.next()? {
+                    compare(row)?;
+                }
+            }
+        }
     }
-    drop(existing);
     for (id, deleted) in obsolete {
         if deleted {
             tx.prepare_cached("INSERT INTO changes(id) VALUES(?)")?

@@ -61,12 +61,20 @@ impl Catalog {
     /// Each decision identifies an immutable observation UID, not an unstable model rank.
     /// Do not silently use a different output when a selection becomes unavailable.
     pub(crate) fn choices(&self, hash: &str) -> Result<Choices> {
+        let mut remaining = usize::MAX;
+        self.choices_bounded(hash, &mut remaining)
+    }
+    pub(crate) fn choices_bounded(&self, hash: &str, remaining: &mut usize) -> Result<Choices> {
         let mut s=self.db.prepare_cached("SELECT uid,value FROM claims WHERE blob=? AND kind IN ('derivation','selection') ORDER BY anchor")?;
         let mut rs = s.query([hash])?;
         let mut paths = BTreeMap::<String, BTreeMap<String, Derivation>>::new();
         let mut picks = BTreeMap::<String, BTreeSet<String>>::new();
         while let Some(row) = rs.next()? {
-            match serde_json::from_str(row.get_ref(1)?.as_str()?)? {
+            let raw = row.get_ref(1)?.as_str()?;
+            *remaining = remaining
+                .checked_sub(raw.len())
+                .ok_or(crate::search::ImageQueryTooBroad)?;
+            match serde_json::from_str(raw)? {
                 Claim::Derivation(d) => {
                     paths
                         .entry(d.kind.clone())
@@ -138,7 +146,7 @@ impl Catalog {
         self.check(a)?;
         let archive_cut = self.cut()?.0;
         ensure!(
-            archive_cut == a.head()?,
+            archive_cut == a.head()? && !self.has_dirty_rooms()?,
             "refresh the catalog before reporting coverage"
         );
         let mut report = Coverage {

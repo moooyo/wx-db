@@ -6,6 +6,7 @@
 //! units) without storing original text in Tantivy.
 
 mod analyzer;
+pub(crate) use analyzer::passage_spans;
 mod collector;
 mod schema;
 
