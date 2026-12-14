@@ -1,0 +1,56 @@
+# wx-db Linux Server systemd unit (Two-Stage Mode)
+#
+# Installation:
+#   1. Create dedicated service user and data directory:
+#        sudo useradd --system --home-dir /var/lib/wx-db --shell /usr/sbin/nologin wxdb
+#        sudo install -d -o wxdb -g wxdb -m 0700 /var/lib/wx-db
+#   2. Create the 0600 environment file with your shared bearer token:
+#        sudo install -d -o root -g wxdb -m 0750 /etc/wx-db
+#        sudo sh -c 'umask 077; printf "WX_DB_BEARER_TOKEN=%s\n" "$(openssl rand -hex 32)" > /etc/wx-db/server.env'
+#        sudo chown root:wxdb /etc/wx-db/server.env
+#        sudo chmod 0640 /etc/wx-db/server.env
+#   3. Replace <ACCOUNT_WXID> below, install unit, and enable:
+#        sudo cp deploy/systemd/wx-db-server.service /etc/systemd/system/
+#        sudo systemctl daemon-reload
+#        sudo systemctl enable --now wx-db-server.service
+#
+# Note: When terminating TLS via Tailscale Serve, Caddy, or Nginx on the same host,
+#       you may narrow `--bind 0.0.0.0:8787` to `--bind 127.0.0.1:8787 --require-auth`.
+
+[Unit]
+Description=wx-db Personal WeChat Archive, Ledger & Hybrid Search Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=wxdb
+Group=wxdb
+StateDirectory=wx-db
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/wx-db
+EnvironmentFile=/etc/wx-db/server.env
+
+ExecStart=/usr/local/bin/wx-db --data-dir /var/lib/wx-db serve \
+    --account <ACCOUNT_WXID> \
+    --bind 0.0.0.0:8787 \
+    --unix-socket /var/lib/wx-db/wx-db.sock
+
+Restart=on-failure
+RestartSec=5
+
+# Filesystem & privilege hardening
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/wx-db
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

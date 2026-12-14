@@ -9,7 +9,8 @@ pub mod migrations;
 pub use cas::MediaCas;
 pub use core_db::{
     ChangeFeedItem, ChangeFeedPage, ContactMatch, ContextWindow, CoreDoctorReport, CoreStore,
-    IndexableDocument, ProjectionSummary, SessionSummary, StoredForwardedItem, StoredMessage,
+    IndexableDocument, ProjectionSummary, SessionSummary, StoredEnrichment, StoredForwardedItem,
+    StoredMessage,
 };
 pub use error::StoreError;
 pub use evidence::{

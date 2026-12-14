@@ -311,6 +311,16 @@ impl SearchEngine {
                             .map(|it| it.display_text.as_str())
                             .unwrap_or(&msg.display_text);
                         (sub_text, msg.revoked_at)
+                    } else if hit_kind == "ocr" || hit_kind == "voice" {
+                        let expected_kind = if hit_kind == "ocr" { "ocr" } else { "asr_whisper" };
+                        let enr_text = msg
+                            .enrichments
+                            .iter()
+                            .find(|e| e.attachment_id == target_ref && e.kind == expected_kind)
+                            .or_else(|| msg.enrichments.iter().find(|e| e.kind == expected_kind))
+                            .map(|e| e.text_content.as_str())
+                            .unwrap_or(&msg.display_text);
+                        (enr_text, msg.revoked_at)
                     } else {
                         (msg.display_text.as_str(), msg.revoked_at)
                     }

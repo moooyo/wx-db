@@ -40,6 +40,10 @@
       --purple-soft: rgba(124, 58, 237, 0.11);
       --purple-text: #6d28d9;
 
+      --teal: #0d9488;
+      --teal-soft: rgba(13, 148, 136, 0.12);
+      --teal-text: #0f766e;
+
       --bubble-in-bg: #ffffff;
       --bubble-in-border: rgba(15, 23, 42, 0.09);
       --bubble-out-bg: #e2f6e5;
@@ -101,6 +105,10 @@
         --purple-soft: rgba(167, 139, 250, 0.18);
         --purple-text: #c4b5fd;
 
+        --teal: #2dd4bf;
+        --teal-soft: rgba(45, 212, 191, 0.16);
+        --teal-text: #5eead4;
+
         --bubble-in-bg: #22252c;
         --bubble-in-border: rgba(255, 255, 255, 0.08);
         --bubble-out-bg: #173623;
@@ -150,6 +158,10 @@
       --purple: #a78bfa;
       --purple-soft: rgba(167, 139, 250, 0.18);
       --purple-text: #c4b5fd;
+
+      --teal: #2dd4bf;
+      --teal-soft: rgba(45, 212, 191, 0.16);
+      --teal-text: #5eead4;
 
       --bubble-in-bg: #22252c;
       --bubble-in-border: rgba(255, 255, 255, 0.08);
@@ -562,6 +574,11 @@
       color: var(--purple-text);
     }
 
+    .badge-teal {
+      background: var(--teal-soft);
+      color: var(--teal-text);
+    }
+
     /* ==================== VIEW 1: SEARCH & CONTEXT ==================== */
     .filter-bar {
       flex: 0 0 auto;
@@ -623,10 +640,53 @@
     .hint-row {
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 8px;
       flex-wrap: wrap;
       font-size: 11.5px;
       color: var(--text-muted);
+    }
+
+    .segmented-control {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      background: var(--bg-inset);
+      padding: 2px;
+      border-radius: 8px;
+      border: 1px solid var(--border-subtle);
+      flex-shrink: 0;
+    }
+
+    .seg-btn {
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      padding: 4px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 550;
+      cursor: pointer;
+      transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+      white-space: nowrap;
+    }
+
+    .seg-btn:hover {
+      color: var(--text-primary);
+    }
+
+    .seg-btn.active {
+      background: var(--bg-surface);
+      color: var(--accent-text);
+      font-weight: 650;
+      box-shadow: var(--shadow-xs);
+    }
+
+    .hint-sep {
+      width: 1px;
+      height: 16px;
+      background: var(--border-subtle);
+      margin: 0 2px;
+      flex-shrink: 0;
     }
 
     .hint-chip {
@@ -915,6 +975,23 @@
       box-shadow: 0 0 0 2px var(--accent-soft), var(--shadow-sm);
     }
 
+    .msg-bubble.chunk-highlight {
+      border-color: var(--teal);
+      border-left: 3px solid var(--teal);
+      background: linear-gradient(0deg, var(--teal-soft), var(--teal-soft)), var(--bubble-in-bg);
+      box-shadow: 0 0 0 1px var(--teal-soft), var(--shadow-xs);
+    }
+
+    .msg-row.dir-out .msg-bubble.chunk-highlight {
+      background: linear-gradient(0deg, var(--teal-soft), var(--teal-soft)), var(--bubble-out-bg);
+    }
+
+    .msg-row.is-anchor .msg-bubble.chunk-highlight {
+      border-color: var(--accent);
+      border-left: 3px solid var(--teal);
+      box-shadow: 0 0 0 2px var(--accent-soft), var(--shadow-sm);
+    }
+
     .recalled-notice {
       display: inline-flex;
       align-items: center;
@@ -1023,6 +1100,155 @@
       font-size: 11px;
       color: var(--text-muted);
       margin-bottom: 2px;
+    }
+
+    /* Enrichment Drawers (OCR / Document Text) */
+    .enrichment-drawer {
+      border: 1px solid var(--border-subtle);
+      border-radius: 8px;
+      background: var(--bg-inset);
+      overflow: hidden;
+      margin-top: 2px;
+    }
+
+    .enrichment-drawer > summary {
+      list-style: none;
+      padding: 6px 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-primary);
+      user-select: none;
+      transition: background 0.12s ease;
+    }
+
+    .enrichment-drawer > summary::-webkit-details-marker {
+      display: none;
+    }
+
+    .enrichment-drawer > summary:hover {
+      background: var(--bg-hover);
+    }
+
+    .enrichment-drawer > summary::after {
+      content: '▸';
+      font-family: var(--font-mono);
+      color: var(--text-muted);
+      font-size: 11px;
+      flex-shrink: 0;
+    }
+
+    .enrichment-drawer[open] > summary::after {
+      content: '▾';
+    }
+
+    .enrichment-body {
+      border-top: 1px solid var(--border-subtle);
+      padding: 8px 10px;
+      font-size: 12.5px;
+      line-height: 1.55;
+      color: var(--text-primary);
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 280px;
+      overflow-y: auto;
+      background: var(--bg-surface);
+    }
+
+    /* Whisper Voice Player & Timestamp Segments */
+    .asr-block {
+      border: 1px solid var(--border-subtle);
+      border-radius: 8px;
+      background: var(--bg-inset);
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      margin-top: 2px;
+    }
+
+    .asr-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text-secondary);
+    }
+
+    .asr-audio {
+      width: 100%;
+      height: 34px;
+      border-radius: 6px;
+      outline: none;
+    }
+
+    .asr-segments {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      max-height: 260px;
+      overflow-y: auto;
+    }
+
+    .asr-seg-btn {
+      width: 100%;
+      border: 1px solid transparent;
+      background: var(--bg-surface);
+      border-radius: 6px;
+      padding: 5px 8px;
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      text-align: left;
+      cursor: pointer;
+      font-size: 12.5px;
+      line-height: 1.48;
+      color: var(--text-primary);
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+
+    .asr-seg-btn:hover {
+      background: var(--bg-hover);
+      border-color: var(--border-strong);
+    }
+
+    .asr-seg-btn.active {
+      background: var(--bg-active);
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px var(--accent-soft);
+    }
+
+    .asr-seg-ts {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--accent-text);
+      flex-shrink: 0;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .asr-seg-text {
+      flex: 1 1 auto;
+      min-width: 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .asr-fallback-text {
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      font-size: 12.5px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      word-break: break-word;
     }
 
     /* ==================== VIEW 2: LEDGER & DLQ ==================== */
@@ -1428,6 +1654,12 @@
           <button type="button" id="search-reset-btn" class="btn">Reset / 重置</button>
         </div>
         <div class="hint-row">
+          <div id="search-mode-control" class="segmented-control" role="radiogroup" aria-label="Search mode">
+            <button type="button" class="seg-btn" data-mode="lexical" role="radio" aria-checked="false" title="Exact lexical BM25 search">Exact / 精确词法</button>
+            <button type="button" class="seg-btn" data-mode="hybrid" role="radio" aria-checked="false" title="Hybrid lexical + semantic RRF fusion">Hybrid RRF / 混合检索</button>
+            <button type="button" class="seg-btn" data-mode="semantic" role="radio" aria-checked="false" title="Semantic vector recall">Semantic / 语义召回</button>
+          </div>
+          <span class="hint-sep" aria-hidden="true"></span>
           <span>Quick syntax / 快捷语法</span>
           <button type="button" class="hint-chip" data-insert="in:">in:</button>
           <button type="button" class="hint-chip" data-insert="from:">from:</button>
@@ -1646,6 +1878,8 @@
       // =========================================================================
       const STORAGE_THEME_KEY = 'wxdb_theme_v1';
       const STORAGE_SSE_KEY = 'wxdb_sse_cursor_v1';
+      const STORAGE_SEARCH_MODE_KEY = 'wxdb_search_mode';
+      const VALID_SEARCH_MODES = new Set(['lexical', 'hybrid', 'semantic']);
       const HEARTBEAT_SILENCE_MS = 45000;
       const SEARCH_DEBOUNCE_MS = 160;
       const CONTEXT_PAGE_SIZE = 25;
@@ -1683,6 +1917,7 @@
       const state = {
         activeView: 'search',
         theme: 'auto',
+        searchMode: 'hybrid',
 
         // Health & SSE
         health: null,
@@ -1825,6 +2060,128 @@
         return frag;
       }
 
+      function extractHighlightTerms(query) {
+        if (typeof query !== 'string' || !query.trim()) return [];
+        const rawTokens = query.trim().split(/\s+/);
+        const seen = new Set();
+        const terms = [];
+        for (let tok of rawTokens) {
+          // Skip structured filter operators such as in:, from:, type:, has:
+          if (/^[a-zA-Z_]+:\S*$/.test(tok)) continue;
+          tok = tok.replace(/^["'()]+|["'()]+$/g, '');
+          if (!tok) continue;
+          const upper = tok.toUpperCase();
+          if (upper === 'AND' || upper === 'OR' || upper === 'NOT') continue;
+          const key = tok.toLowerCase();
+          if (!seen.has(key)) {
+            seen.add(key);
+            terms.push(tok);
+          }
+        }
+        terms.sort((a, b) => b.length - a.length);
+        return terms.slice(0, 12);
+      }
+
+      function renderHighlightedText(text, terms) {
+        const frag = document.createDocumentFragment();
+        const str = text === null || text === undefined ? '' : String(text);
+        if (!str) return frag;
+        if (!Array.isArray(terms) || terms.length === 0) {
+          frag.appendChild(document.createTextNode(str));
+          return frag;
+        }
+        const escaped = terms
+          .filter((t) => typeof t === 'string' && t.length > 0)
+          .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+        if (escaped.length === 0) {
+          frag.appendChild(document.createTextNode(str));
+          return frag;
+        }
+        const re = new RegExp(escaped.join('|'), 'gi');
+        let lastIdx = 0;
+        let match;
+        while ((match = re.exec(str)) !== null) {
+          if (match[0].length === 0) {
+            re.lastIndex += 1;
+            continue;
+          }
+          if (match.index > lastIdx) {
+            frag.appendChild(document.createTextNode(str.slice(lastIdx, match.index)));
+          }
+          frag.appendChild(el('mark', { text: match[0] }));
+          lastIdx = match.index + match[0].length;
+        }
+        if (lastIdx < str.length) {
+          frag.appendChild(document.createTextNode(str.slice(lastIdx)));
+        }
+        return frag;
+      }
+
+      function formatMediaTimestamp(seconds) {
+        const num = Number(seconds);
+        const total = Number.isFinite(num) && num >= 0 ? Math.floor(num) : 0;
+        const mins = Math.floor(total / 60);
+        const secs = total % 60;
+        return '[' + pad2(mins) + ':' + pad2(secs) + ']';
+      }
+
+      function parseAsrSegments(rawJson) {
+        if (!rawJson) return [];
+        let parsed = rawJson;
+        if (typeof rawJson === 'string') {
+          const trimmed = rawJson.trim();
+          if (!trimmed) return [];
+          try {
+            parsed = JSON.parse(trimmed);
+          } catch (_) {
+            return [];
+          }
+        }
+        let list = null;
+        if (Array.isArray(parsed)) {
+          list = parsed;
+        } else if (parsed && typeof parsed === 'object' && Array.isArray(parsed.segments)) {
+          list = parsed.segments;
+        }
+        if (!list) return [];
+        const normalized = [];
+        for (const item of list) {
+          if (!item || typeof item !== 'object') continue;
+          const text = typeof item.text === 'string' ? item.text.trim() : '';
+          if (!text) continue;
+          const start = Number(item.start);
+          const end = Number(item.end);
+          normalized.push({
+            start: Number.isFinite(start) && start >= 0 ? start : 0,
+            end: Number.isFinite(end) && end >= 0 ? end : 0,
+            text
+          });
+        }
+        return normalized;
+      }
+
+      function findActiveSegmentIndex(segments, currentTime) {
+        if (!Number.isFinite(currentTime) || !Array.isArray(segments) || segments.length === 0) {
+          return -1;
+        }
+        for (let i = 0; i < segments.length; i++) {
+          const s = segments[i];
+          if (currentTime >= s.start && s.end > s.start && currentTime < s.end) {
+            return i;
+          }
+        }
+        let lastIdx = -1;
+        for (let i = 0; i < segments.length; i++) {
+          const s = segments[i];
+          if (currentTime >= s.start) {
+            if (s.end <= s.start || currentTime <= s.end + 0.15) {
+              lastIdx = i;
+            }
+          }
+        }
+        return lastIdx;
+      }
+
       function safeHttpUrl(raw) {
         if (typeof raw !== 'string') return null;
         const trimmed = raw.trim();
@@ -1913,7 +2270,18 @@
           case 'forwarded': return 'badge badge-purple';
           case 'ocr': return 'badge badge-amber';
           case 'voice': return 'badge badge-green';
+          case 'chunk': return 'badge badge-teal';
           default: return 'badge badge-blue';
+        }
+      }
+
+      function hitKindBadgeLabel(kind) {
+        switch (kind) {
+          case 'chunk': return '语义片段';
+          case 'ocr': return 'OCR';
+          case 'voice': return 'Voice / 语音';
+          case 'forwarded': return 'Forwarded';
+          default: return kind || 'message';
         }
       }
 
@@ -1995,6 +2363,31 @@
           const next = order[(order.indexOf(state.theme) + 1) % order.length];
           applyTheme(next);
         });
+      }
+
+      function applySearchMode(mode, shouldPersist) {
+        const nextMode = VALID_SEARCH_MODES.has(mode) ? mode : 'hybrid';
+        state.searchMode = nextMode;
+        const buttons = document.querySelectorAll('#search-mode-control .seg-btn');
+        for (const btn of buttons) {
+          const active = btn.dataset.mode === nextMode;
+          btn.classList.toggle('active', active);
+          btn.setAttribute('aria-checked', active ? 'true' : 'false');
+        }
+        if (shouldPersist !== false) {
+          try {
+            localStorage.setItem(STORAGE_SEARCH_MODE_KEY, nextMode);
+          } catch (_) {}
+        }
+      }
+
+      function initSearchMode() {
+        let saved = 'hybrid';
+        try {
+          const v = localStorage.getItem(STORAGE_SEARCH_MODE_KEY);
+          if (VALID_SEARCH_MODES.has(v)) saved = v;
+        } catch (_) {}
+        applySearchMode(saved, false);
       }
 
       // =========================================================================
@@ -2435,6 +2828,7 @@
         if (q) params.set('q', q);
         if (talker) params.set('talker', talker);
         if (msgType) params.set('msg_type', msgType);
+        params.set('mode', state.searchMode || 'lexical');
         params.set('limit', '30');
 
         const summaryNode = document.getElementById('hits-summary');
@@ -2465,8 +2859,14 @@
 
           // Maintain activeHitIndex if current context anchor is in hits
           state.search.activeHitIndex = state.search.hits.findIndex(
-            (h) => h.message_id === state.context.anchorId
+            (h) => Number(h.message_id) === Number(state.context.anchorId) &&
+              (h.hit_kind || 'message') === (state.context.anchorHitKind || 'message')
           );
+          if (state.search.activeHitIndex === -1 && state.context.anchorId !== null) {
+            state.search.activeHitIndex = state.search.hits.findIndex(
+              (h) => Number(h.message_id) === Number(state.context.anchorId)
+            );
+          }
 
           renderFacets();
           renderHits();
@@ -2568,9 +2968,13 @@
         }
 
         hits.forEach((hit, idx) => {
-          const isActive = idx === state.search.activeHitIndex || hit.message_id === state.context.anchorId;
+          const hitKind = hit.hit_kind || 'message';
+          const isActive = state.search.activeHitIndex >= 0
+            ? idx === state.search.activeHitIndex
+            : (Number(hit.message_id) === Number(state.context.anchorId) &&
+              hitKind === (state.context.anchorHitKind || 'message'));
           const badges = [
-            el('span', { className: hitKindBadgeClass(hit.hit_kind), text: hit.hit_kind || 'message' })
+            el('span', { className: hitKindBadgeClass(hitKind), text: hitKindBadgeLabel(hitKind) })
           ];
           if (hit.revoked_at) {
             badges.push(el('span', { className: 'badge badge-red', text: '[RECALLED]' }));
@@ -2584,6 +2988,15 @@
           snippetEl.appendChild(renderSnippetNode(hit.snippet, ''));
 
           const scoreStr = typeof hit.score === 'number' ? 'score ' + hit.score.toFixed(2) : '';
+          const hasChunkSpan = hitKind === 'chunk' &&
+            hit.target_ref !== undefined &&
+            hit.target_ref !== null &&
+            Number(hit.target_ref) > Number(hit.message_id);
+          const metaLeft = hasChunkSpan
+            ? 'Chunk · #' + hit.message_id + '..#' + hit.target_ref
+            : describeMsgType(hit.msg_type, 0) + ' · #' + hit.message_id;
+
+          const targetRefVal = hit.target_ref !== undefined && hit.target_ref !== null ? hit.target_ref : '';
 
           const card = el('button', {
             type: 'button',
@@ -2593,8 +3006,8 @@
               state.search.activeHitIndex = idx;
               renderHits();
               loadContext(hit.message_id, {
-                hitKind: hit.hit_kind || 'message',
-                targetRef: hit.target_ref || ''
+                hitKind,
+                targetRef: targetRefVal
               });
             }
           }, [
@@ -2609,7 +3022,7 @@
             el('div', { className: 'hit-talker', text: talkerLabel, title: talkerLabel }),
             snippetEl,
             el('div', { className: 'hit-meta-bottom' }, [
-              el('span', { text: describeMsgType(hit.msg_type, 0) + ' · #' + hit.message_id }),
+              el('span', { text: metaLeft }),
               el('span', { className: 'mono', text: scoreStr })
             ])
           ]);
@@ -2627,7 +3040,7 @@
         state.context.loading = true;
         state.context.anchorId = Number(messageId);
         state.context.anchorHitKind = opts.hitKind || '';
-        state.context.anchorTargetRef = opts.targetRef || '';
+        state.context.anchorTargetRef = opts.targetRef !== undefined && opts.targetRef !== null ? opts.targetRef : '';
         state.context.hasEarlier = true;
         state.context.hasLater = true;
 
@@ -2635,9 +3048,18 @@
         clearNode(stream);
         stream.appendChild(makeEmptyState('Loading context…', 'Fetching surrounding ±25 messages for #' + messageId));
 
+        let afterCount = CONTEXT_PAGE_SIZE;
+        if (state.context.anchorHitKind === 'chunk') {
+          const endId = Number(state.context.anchorTargetRef);
+          const startId = Number(messageId);
+          if (Number.isFinite(endId) && Number.isFinite(startId) && endId > startId) {
+            afterCount = Math.min(100, Math.max(CONTEXT_PAGE_SIZE, (endId - startId) + 10));
+          }
+        }
+
         try {
           const url = '/api/messages/context?message_id=' + encodeURIComponent(messageId) +
-            '&before=' + CONTEXT_PAGE_SIZE + '&after=' + CONTEXT_PAGE_SIZE;
+            '&before=' + CONTEXT_PAGE_SIZE + '&after=' + afterCount;
           const data = await apiGet(url);
           if (reqSeq !== state.context.requestSeq) return;
 
@@ -2790,6 +3212,137 @@
         return el('div', { className: 'forwarded-box' }, [toggleBtn, listEl]);
       }
 
+      function renderOcrDrawer(enr, isAnchor, queryTerms, labelText) {
+        const bodyEl = el('div', { className: 'enrichment-body' });
+        bodyEl.appendChild(renderHighlightedText(enr.text_content || '', queryTerms));
+
+        const summaryEl = el('summary', { text: labelText });
+        const detailsEl = el('details', {
+          className: 'enrichment-drawer',
+          dataset: {
+            enrichmentKind: enr.kind || 'ocr',
+            attachmentId: enr.attachment_id !== undefined && enr.attachment_id !== null ? enr.attachment_id : ''
+          }
+        }, [summaryEl, bodyEl]);
+
+        const anchorRefNum = Number(state.context.anchorTargetRef);
+        const hasSpecificRef = Number.isFinite(anchorRefNum) && anchorRefNum > 0;
+        const matchesRef = !hasSpecificRef || Number(enr.attachment_id) === anchorRefNum;
+
+        if (isAnchor && state.context.anchorHitKind === 'ocr' && enr.kind === 'ocr' && matchesRef) {
+          detailsEl.open = true;
+        }
+
+        return detailsEl;
+      }
+
+      function renderWhisperBlock(enr, queryTerms) {
+        const blockChildren = [];
+        const segments = parseAsrSegments(enr.segments_json);
+
+        blockChildren.push(el('div', { className: 'asr-header' }, [
+          el('span', { text: 'Voice Transcript / 语音转写' }),
+          el('span', {
+            className: 'badge badge-green',
+            text: segments.length > 0 ? (segments.length + ' segments') : 'Whisper'
+          })
+        ]));
+
+        let audioEl = null;
+        if (typeof enr.blob_sha256 === 'string' && enr.blob_sha256.trim().length > 0) {
+          audioEl = el('audio', {
+            className: 'asr-audio',
+            controls: 'controls',
+            preload: 'none',
+            src: '/api/media/' + encodeURIComponent(enr.blob_sha256.trim())
+          });
+          blockChildren.push(audioEl);
+        }
+
+        if (segments.length > 0) {
+          const segButtons = [];
+          const segContainer = el('div', { className: 'asr-segments' });
+
+          const setActiveIndex = (activeIdx) => {
+            for (let i = 0; i < segButtons.length; i++) {
+              segButtons[i].classList.toggle('active', i === activeIdx);
+            }
+          };
+
+          segments.forEach((seg, idx) => {
+            const textSpan = el('span', { className: 'asr-seg-text' });
+            textSpan.appendChild(renderHighlightedText(seg.text, queryTerms));
+
+            const btn = el('button', {
+              type: 'button',
+              className: 'asr-seg-btn',
+              dataset: { start: seg.start, end: seg.end },
+              onClick: () => {
+                setActiveIndex(idx);
+                if (audioEl) {
+                  audioEl.currentTime = Number(seg.start) || 0;
+                  const playRes = audioEl.play();
+                  if (playRes && typeof playRes.catch === 'function') {
+                    playRes.catch(() => {});
+                  }
+                }
+              }
+            }, [
+              el('span', { className: 'asr-seg-ts', text: formatMediaTimestamp(seg.start) }),
+              textSpan
+            ]);
+
+            segButtons.push(btn);
+            segContainer.appendChild(btn);
+          });
+
+          if (audioEl) {
+            audioEl.ontimeupdate = () => {
+              const activeIdx = findActiveSegmentIndex(segments, audioEl.currentTime);
+              setActiveIndex(activeIdx);
+            };
+          }
+
+          blockChildren.push(segContainer);
+        } else if (enr.text_content && String(enr.text_content).trim().length > 0) {
+          const fallbackEl = el('div', { className: 'asr-fallback-text' });
+          fallbackEl.appendChild(renderHighlightedText(enr.text_content, queryTerms));
+          blockChildren.push(fallbackEl);
+        }
+
+        return el('div', {
+          className: 'asr-block',
+          dataset: {
+            enrichmentKind: 'asr_whisper',
+            attachmentId: enr.attachment_id !== undefined && enr.attachment_id !== null ? enr.attachment_id : ''
+          }
+        }, blockChildren);
+      }
+
+      function renderEnrichmentBlocks(msg, isAnchor, queryTerms) {
+        const enrichments = Array.isArray(msg.enrichments) ? msg.enrichments : [];
+        if (enrichments.length === 0) return [];
+        const nodes = [];
+
+        for (const enr of enrichments) {
+          if (!enr || typeof enr !== 'object') continue;
+          if (enr.kind === 'ocr') {
+            if (!enr.text_content || !String(enr.text_content).trim()) continue;
+            nodes.push(renderOcrDrawer(enr, isAnchor, queryTerms, 'OCR Text / 图片识别文字'));
+          } else if (enr.kind === 'doc_text') {
+            if (!enr.text_content || !String(enr.text_content).trim()) continue;
+            nodes.push(renderOcrDrawer(enr, isAnchor, queryTerms, 'Document Text / 文档提取文字'));
+          } else if (enr.kind === 'asr_whisper') {
+            const hasMedia = typeof enr.blob_sha256 === 'string' && enr.blob_sha256.trim().length > 0;
+            const hasSegs = Boolean(enr.segments_json && String(enr.segments_json).trim());
+            const hasText = Boolean(enr.text_content && String(enr.text_content).trim());
+            if (!hasMedia && !hasSegs && !hasText) continue;
+            nodes.push(renderWhisperBlock(enr, queryTerms));
+          }
+        }
+        return nodes;
+      }
+
       function renderContext(options) {
         const opts = options || {};
         const titleEl = document.getElementById('context-title');
@@ -2812,8 +3365,21 @@
           return;
         }
 
+        const isChunkContext = state.context.anchorHitKind === 'chunk';
+        const chunkStartId = isChunkContext ? Number(state.context.anchorId) : null;
+        const parsedChunkEnd = isChunkContext ? Number(state.context.anchorTargetRef) : NaN;
+        const chunkEndId = isChunkContext && Number.isFinite(parsedChunkEnd) && parsedChunkEnd >= chunkStartId
+          ? parsedChunkEnd
+          : chunkStartId;
+
         titleEl.textContent = state.context.talker || 'Conversation Context';
-        anchorBadge.textContent = 'Anchor #' + state.context.anchorId;
+        if (isChunkContext && chunkEndId > chunkStartId) {
+          anchorBadge.className = 'badge badge-teal';
+          anchorBadge.textContent = '语义片段 #' + chunkStartId + '..#' + chunkEndId;
+        } else {
+          anchorBadge.className = 'badge badge-blue';
+          anchorBadge.textContent = 'Anchor #' + state.context.anchorId;
+        }
         anchorBadge.classList.remove('hidden');
         jumpBtn.classList.remove('hidden');
         windowMeta.textContent = state.context.messages.length + ' msgs loaded';
@@ -2832,10 +3398,18 @@
           })
         ]));
 
+        const queryTerms = extractHighlightTerms(state.search.q);
         let anchorDomNode = null;
 
         for (const msg of state.context.messages) {
-          const isAnchor = Number(msg.id) === Number(state.context.anchorId);
+          const msgIdNum = Number(msg.id);
+          const isAnchor = msgIdNum === Number(state.context.anchorId);
+          const inChunkRange = Boolean(
+            isChunkContext &&
+            Number.isFinite(msgIdNum) &&
+            msgIdNum >= chunkStartId &&
+            msgIdNum <= chunkEndId
+          );
           const dir = msg.direction === 'out' ? 'dir-out' : (msg.direction === 'system' ? 'dir-system' : 'dir-in');
 
           const headerChildren = [
@@ -2847,6 +3421,11 @@
           if (isAnchor) {
             headerChildren.push(el('span', { className: 'badge badge-blue', text: 'Anchor / 锚点' }));
           }
+          if (inChunkRange) {
+            headerChildren.push(el('span', { className: 'badge badge-teal', text: '语义片段' }));
+          }
+
+          const enrichmentNodes = renderEnrichmentBlocks(msg, isAnchor, queryTerms);
 
           const bubbleChildren = [];
           if (msg.revoked_at) {
@@ -2858,7 +3437,11 @@
 
           if (msg.display_text) {
             bubbleChildren.push(el('div', { className: 'msg-text', text: msg.display_text }));
-          } else if (!msg.rich_payload && (!msg.forwarded_items || msg.forwarded_items.length === 0)) {
+          } else if (
+            !msg.rich_payload &&
+            (!msg.forwarded_items || msg.forwarded_items.length === 0) &&
+            enrichmentNodes.length === 0
+          ) {
             bubbleChildren.push(el('div', { className: 'msg-text', text: '[' + describeMsgType(msg.msg_type, msg.sub_type) + ']' }));
           }
 
@@ -2868,12 +3451,18 @@
           const fwdBox = renderForwardedBox(msg, isAnchor);
           if (fwdBox) bubbleChildren.push(fwdBox);
 
+          for (const enrNode of enrichmentNodes) {
+            bubbleChildren.push(enrNode);
+          }
+
+          const bubbleClass = 'msg-bubble' + (inChunkRange ? ' chunk-highlight' : '');
+
           const rowEl = el('article', {
             className: 'msg-row ' + dir + (isAnchor ? ' is-anchor' : ''),
             dataset: { messageId: msg.id }
           }, [
             dir === 'dir-system' ? null : el('div', { className: 'msg-header' }, headerChildren),
-            el('div', { className: 'msg-bubble' }, bubbleChildren)
+            el('div', { className: bubbleClass }, bubbleChildren)
           ]);
 
           if (isAnchor) anchorDomNode = rowEl;
@@ -2900,6 +3489,10 @@
             const matchedFwd = anchorDomNode.querySelector('.forwarded-item.target-match');
             if (matchedFwd) {
               matchedFwd.scrollIntoView({ block: 'nearest' });
+            }
+            const openDrawer = anchorDomNode.querySelector('.enrichment-drawer[open]');
+            if (openDrawer) {
+              openDrawer.scrollIntoView({ block: 'nearest' });
             }
           });
         }
@@ -3313,6 +3906,18 @@
           runSearch();
         });
 
+        // Search mode segmented control
+        document.querySelectorAll('#search-mode-control .seg-btn').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const mode = btn.dataset.mode;
+            if (!VALID_SEARCH_MODES.has(mode)) return;
+            if (state.searchMode !== mode) {
+              applySearchMode(mode, true);
+              runSearch();
+            }
+          });
+        });
+
         // Syntax hint chips
         document.querySelectorAll('.hint-chip').forEach((chip) => {
           chip.addEventListener('click', () => {
@@ -3350,7 +3955,10 @@
             if (hit) {
               state.search.activeHitIndex = nextIdx;
               renderHits();
-              loadContext(hit.message_id, { hitKind: hit.hit_kind || 'message', targetRef: hit.target_ref || '' });
+              loadContext(hit.message_id, {
+                hitKind: hit.hit_kind || 'message',
+                targetRef: hit.target_ref !== undefined && hit.target_ref !== null ? hit.target_ref : ''
+              });
               const activeCard = document.querySelector('#hits-body .hit-card.active');
               if (activeCard) activeCard.scrollIntoView({ block: 'nearest' });
             }
@@ -3420,6 +4028,7 @@
 
       async function boot() {
         initTheme();
+        initSearchMode();
         loadSseCursor();
         bindEvents();
         renderContext({ scrollToAnchor: false });

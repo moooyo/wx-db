@@ -50,6 +50,15 @@ pub struct StoredForwardedItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredEnrichment {
+    pub attachment_id: i64,
+    pub kind: String, // "ocr" | "asr_whisper" | "doc_text"
+    pub text_content: String,
+    pub segments_json: Option<String>,
+    pub blob_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredMessage {
     pub id: i64,
     pub talker: String,
@@ -68,6 +77,7 @@ pub struct StoredMessage {
     pub revision_count: i64,
     pub is_hidden_privacy: bool,
     pub forwarded_items: Vec<StoredForwardedItem>,
+    pub enrichments: Vec<StoredEnrichment>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -417,6 +427,7 @@ impl CoreStore {
             }
             if let Some(mut msg) = stmt.query_row(params![id], map_stored_message).optional()? {
                 msg.forwarded_items = self.fetch_forwarded_items(msg.id)?;
+                msg.enrichments = self.fetch_stored_enrichments(msg.id)?;
                 map.insert(id, msg);
             }
         }
@@ -492,6 +503,7 @@ impl CoreStore {
             if msg.msg_type == 49 && msg.sub_type == 19 {
                 msg.forwarded_items = self.fetch_forwarded_items(msg.id)?;
             }
+            msg.enrichments = self.fetch_stored_enrichments(msg.id)?;
             messages.push(msg);
         }
 
@@ -780,23 +792,43 @@ impl CoreStore {
         Ok(out)
     }
 
-    fn fetch_message_enrichments(
+    fn fetch_stored_enrichments(
         &self,
         message_id: i64,
-    ) -> Result<Vec<(i64, String, String)>, StoreError> {
+    ) -> Result<Vec<StoredEnrichment>, StoreError> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT DISTINCT a.attachment_id, e.kind, e.text_content
+            "SELECT DISTINCT a.attachment_id, e.kind, e.text_content, e.segments_json, e.blob_sha256
              FROM message_attachments a
              JOIN attachment_variants v ON v.attachment_id = a.attachment_id
              JOIN media_enrichments e ON e.blob_sha256 = v.blob_sha256
-             WHERE a.message_id = ?1",
+             WHERE a.message_id = ?1
+             ORDER BY a.attachment_id ASC, e.kind ASC",
         )?;
-        let rows = stmt.query_map(params![message_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let rows = stmt.query_map(params![message_id], |r| {
+            Ok(StoredEnrichment {
+                attachment_id: r.get(0)?,
+                kind: r.get(1)?,
+                text_content: r.get(2)?,
+                segments_json: r.get(3)?,
+                blob_sha256: r.get(4)?,
+            })
+        })?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    fn fetch_message_enrichments(
+        &self,
+        message_id: i64,
+    ) -> Result<Vec<(i64, String, String)>, StoreError> {
+        Ok(self
+            .fetch_stored_enrichments(message_id)?
+            .into_iter()
+            .map(|e| (e.attachment_id, e.kind, e.text_content))
+            .collect())
     }
 
     fn fetch_forwarded_items(&self, root_msg_id: i64) -> Result<Vec<StoredForwardedItem>, StoreError> {
@@ -885,6 +917,7 @@ fn map_stored_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> 
         revision_count: r.get(14)?,
         is_hidden_privacy: r.get::<_, i64>(15)? != 0,
         forwarded_items: Vec::new(),
+        enrichments: Vec::new(),
     })
 }
 
@@ -1386,5 +1419,68 @@ mod tests {
         assert_eq!(ctx.messages[0].display_text, "msg-3");
         assert_eq!(ctx.messages[2].display_text, "msg-5");
         assert_eq!(ctx.messages[4].display_text, "msg-7");
+    }
+
+    #[test]
+    fn context_window_hydrates_whisper_segments_and_ocr_enrichments() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ev_store = EvidenceStore::open(&dir.path().join("evidence.db")).unwrap();
+        let mut core_store = CoreStore::open(&dir.path().join("core.db"), "wxid_owner").unwrap();
+
+        let voice_msg = sample_msg(1, 2001, 100, 1700000100, 34, "");
+        ev_store
+            .append_events(&[NewEvidenceEvent {
+                event_kind: EvidenceEventKind::WxMsg,
+                natural_key: voice_msg.evidence_natural_key(),
+                source_device: Some("mac-1".into()),
+                observed_at: 1700000101,
+                raw_payload: serde_json::to_vec(&voice_msg).unwrap(),
+            }])
+            .unwrap();
+        core_store.project_all_from_evidence(&ev_store, 50).unwrap();
+
+        let sha = "a".repeat(64);
+        core_store
+            .record_archived_media_variant(
+                1,
+                "voice",
+                "original",
+                "media_0.db/2001",
+                &sha,
+                &format!("sha256/aa/aa/{sha}.mp3"),
+                "audio/mpeg",
+                12345,
+            )
+            .unwrap();
+
+        let enr = MediaEnrichmentEnvelope {
+            account_wxid: "wxid_owner".into(),
+            blob_sha256: sha.clone(),
+            kind: "asr_whisper".into(),
+            model_version: "whisper-small-v1".into(),
+            text_content: "明天七点老地方见".into(),
+            segments_json: Some(r#"[{"start":0.5,"end":2.8,"text":"明天七点老地方见"}]"#.into()),
+            confidence: Some(0.96),
+        };
+        ev_store
+            .append_events(&[NewEvidenceEvent {
+                event_kind: EvidenceEventKind::MediaEnrichment,
+                natural_key: enr.evidence_natural_key(),
+                source_device: Some("mac-1".into()),
+                observed_at: 1700000110,
+                raw_payload: serde_json::to_vec(&enr).unwrap(),
+            }])
+            .unwrap();
+        core_store.project_all_from_evidence(&ev_store, 50).unwrap();
+
+        let ctx = core_store.fetch_context_window(1, 5, 5).unwrap().unwrap();
+        assert_eq!(ctx.messages[0].enrichments.len(), 1);
+        assert_eq!(ctx.messages[0].enrichments[0].kind, "asr_whisper");
+        assert_eq!(ctx.messages[0].enrichments[0].blob_sha256, sha);
+        assert!(ctx.messages[0].enrichments[0]
+            .segments_json
+            .as_deref()
+            .unwrap()
+            .contains("2.8"));
     }
 }

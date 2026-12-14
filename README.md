@@ -11,6 +11,26 @@ A performance-first personal lifetime WeChat archive, financial reconciliation l
 - **Sub-10ms CJK search & exact context**: Zero-dictionary deterministic Bigram/Unigram `WxCjkTokenizer`, `FastField` full-dataset faceting, XSS-safe `aho-corasick` original-text highlighting, `usearch` int8 HNSW semantic RRF fusion, and 2–5 ms ±25 context positioning across text, Vision OCR, Whisper transcripts, and nested forwarded items.
 - **Reconciled ledger & open ecosystem**: Versioned payment XML parsers with a Dead-Letter Queue (DLQ), official CSV multi-source reconciliation, native Beancount / CSV / Parquet exports, scoped & redacted MCP Server, and encrypted off-machine backups (`age` / `restic`).
 
+## Quick Start
+
+```bash
+# 1. Build the release binary
+cargo build --release -p wx-cli
+
+# 2. Discover local macOS WeChat 4.x accounts and configure your 64-char hex DB key
+./target/release/wx-db inspect-wechat
+./target/release/wx-db key set --account <ACCOUNT_WXID> --hex <64_CHAR_HEX_KEY>
+
+# 3. Verify lock-free snapshot decryption and run an initial sync
+./target/release/wx-db sync --account <ACCOUNT_WXID>
+
+# 4. Launch the standalone daemon (FSEvents live sync + embedded Web UI at http://127.0.0.1:8787/)
+./target/release/wx-db standalone --account <ACCOUNT_WXID> --bind 127.0.0.1:8787
+```
+
+For production macOS `launchd` agents, two-stage Mac Collector -> Linux Server (`systemd` + Tailscale/HTTPS), financial ledger reconciliation, hybrid search, native MCP setup, and encrypted backups, see the [Deployment & Operations Guide](docs/deployment-guide.md).
+
 ## Documentation
 
+- [Deployment & Operations Guide](docs/deployment-guide.md)
 - [Research Findings & Lifetime Archive Architecture](docs/research-and-architecture.md)
