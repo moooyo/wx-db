@@ -33,7 +33,7 @@ Directly reuses the proven `src/lexical/{analyzer,collector,schema}.rs` implemen
 ### Incremental Updates & Rebuild
 - Every `ingest`, `fetch-articles`, `enrich`, note/tag edit, or `purge-*` appends `(entity_kind, entity_id, op)` to `index_dirty` in the same `archive.db` transaction.
 - At the end of the command (still under `write.lock`), `wx-db` applies delete-by-key + re-add for dirty rows, commits Tantivy, and deletes the processed rows from `index_dirty`.
-- Full `wx-db rebuild` builds into `views/tantivy.staging/`, verifies document counts against `archive.db`, and atomically swaps `views/tantivy/`. `wx-db web` detects directory inode/marker change and reloads cleanly.
+- Full `wx-db rebuild` builds into a sibling directory `views/tantivy-<ts>/`, verifies document counts against `archive.db`, atomically replaces the symlink `views/tantivy` via `rename()` (since POSIX `rename()` cannot atomically overwrite a non-empty directory), and removes the previous directory. `wx-db web` checks the symlink target on queries and runs a lightweight 60-second periodic `reload()` so deleted Tantivy segments release disk space promptly even while idle.
 
 ---
 

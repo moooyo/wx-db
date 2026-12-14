@@ -68,7 +68,7 @@ Root directory:
    - Track `(last_sort_seq, last_local_id)` per `(shard, table)` in `state.json`.
    - Scan all rows with `sort_seq > last_sort_seq`, **plus a 10-minute / last-50-row hot lookback window** to catch recent message recalls and `server_id` backfills (deduplicated idempotently by Linux monotonic upsert).
    - Decompress Zstd content when `WCDB_CT_message_content == 4` or magic `28 B5 2F FD` is detected; split group `sender` from `<wxid>:\n` prefix.
-   - Normalize message keys: `srv:<room>:<server_id>` when `server_id > 0`; otherwise `loc:<source_batch>:<room>:<local_id>` (increment `source_batch` only when reinstalling WeChat or switching Macs).
+   - Normalize message keys: `srv:<room>:<server_id>` when `server_id > 0`; otherwise `loc:<source_batch>:<room>:<local_id>` (increment `source_batch` only when reinstalling WeChat or switching Macs). Always emit `source_key = '<source_batch>:<room>:<local_id>'` and defer emitting brand-new `server_id == 0` rows (< 60 s old) by one tick so almost all messages arrive with `server_id` already populated; any late `server_id` backfill upgrades the existing `loc:` row in place via `source_key` without creating a duplicate.
    - Extract core message types (`1` text, `3` image, `34` voice, `43` video, `47` sticker, `10000`/`10002` recall notices via `<revokemsg><newmsgid>`, `49` quotes `sub_type=57`, recursive forwarded records `sub_type=19`, official-account pushes & shared article cards `sub_type=5`, and raw payment/transfer XML `sub_type=2000/2001/2003`). Unknown types are never dropped — their full payload stays in `raw_json`.
 3. **Voice (`media_*.db`):** fetch `VoiceInfo.voice_data` (SILK bytes) by `svr_id` and bind to the voice message's `main` attachment slot.
 4. **Media path resolution:** extract 32-char media MD5 from `packed_info_data` protobuf (`image`: tag `3 -> 4`; `video`: tag `4 -> 8`) or `message_resource.db`, then resolve via `hardlink.db` (preferring `_h.dat` → `<hash>.dat` → `<hash>_t.dat`).
@@ -89,7 +89,7 @@ Decoded standard bytes (not proprietary `.dat` wrappers) are hashed with SHA-256
 | Voice (`media_*.db`) | Store raw SILK bytes in `objects/`; transcode lazily to Opus on Linux for browser playback. | Raw SILK + lazy Opus |
 | Forwarded (`Rec/`) | Same `.dat` decoders applied to extensionless `Img/<n>[_t]` and `Dat/<n>` files. | Standard image / original file |
 
-**Thumbnail → Original Auto-Upgrade:** whenever an attachment is first captured only as `thumb`, record `(msg_key, slot, candidate_original_paths, expires_at)` in `state.json` (30-day window). Subsequent `launchd` ticks run a cheap `stat` check; once the user opens the full image in WeChat, the collector decodes and syncs the original, monotonically upgrading `message_attachments.quality` from `thumb` to `original`.
+**Missing / Thumbnail → Original Auto-Upgrade:** WeChat often commits a message row slightly before writing its `_t.dat` thumbnail or `.mp4` to `msg/`. Whenever an attachment is first captured with `quality IN ('none', 'thumb')`, record `(msg_key, slot, candidate_paths, expires_at)` in `state.json` (30-day window). Subsequent `launchd` ticks run a cheap `stat` check; as soon as the thumbnail or full original appears on disk, the collector decodes and syncs it, monotonically upgrading `message_attachments.quality` (`none -> thumb -> original`).
 
 ---
 

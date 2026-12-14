@@ -38,7 +38,7 @@ flowchart LR
     end
 
     subgraph Sync["SSH Transport (Idempotent)"]
-        BUF -->|"1. rsync --partial --ignore-existing\n--compare-dest=../objects/"| INC["Linux: incoming/"]
+        BUF -->|"1. rsync --size-only --partial-dir=.rsync-partial\n--compare-dest=../objects/"| INC["Linux: incoming/"]
         BUF -->|"2. ssh linux wx-db ingest < batch.jsonl"| ING["Linux: wx-db ingest"]
     end
 
@@ -69,7 +69,7 @@ flowchart LR
 │   └── <ab>/<sha256>          # Standard decoded formats (JPG/PNG/WebP/MP4/SILK/HTML/MHTML/CSV)
 ├── incoming/                  # Transient rsync landing directory (never backed up)
 ├── views/                     # 100% rebuildable local caches (never backed up)
-│   ├── tantivy/               # Unified message + article full-text index
+│   ├── tantivy -> tantivy-<ts>/  # Symlink to active unified Tantivy index (atomic swap)
 │   └── derivatives/           # Lazy playable transcodes (<ab>/<sha256>.ogg | .webp)
 ├── local_state.json           # Tiny host-local state: last verify/backup status, known corrupt list
 └── write.lock                 # Single POSIX flock serializing all mutating CLI commands
@@ -149,6 +149,7 @@ CREATE TABLE contact_aliases (
 CREATE TABLE messages (
     id             INTEGER PRIMARY KEY,             -- Compact surrogate ID for Tantivy & relations
     msg_key        TEXT NOT NULL UNIQUE,            -- 'srv:<room>:<server_id>' or 'loc:<batch>:<room>:<local_id>'
+    source_key     TEXT,                            -- Optional '<batch>:<room>:<local_id>' for late server_id backfill
     room_id        TEXT NOT NULL,
     sender         TEXT NOT NULL,
     server_id      INTEGER,
@@ -168,6 +169,7 @@ CREATE TABLE messages (
 ) STRICT;
 CREATE INDEX idx_messages_timeline ON messages (room_id, sent_ts, sort_seq, id);
 CREATE INDEX idx_messages_server   ON messages (room_id, server_id) WHERE server_id IS NOT NULL;
+CREATE UNIQUE INDEX idx_messages_source ON messages (source_key) WHERE source_key IS NOT NULL;
 
 -- 5. Per-slot message attachments (supports thumb -> original upgrade & forwarded slots)
 CREATE TABLE message_attachments (
@@ -251,7 +253,7 @@ Every `ingest` and import executes idempotent upserts inside a single SQLite tra
 
 | Table | Identity Key | Monotonic Protection |
 |---|---|---|
-| `messages` | `msg_key` (`srv:<room>:<server_id>` when `server_id > 0`; else `loc:<source_batch>:<room>:<local_id>`) | `recalled = MAX(old.recalled, new.recalled)`. If existing `text` is non-empty and incoming row is a recall notice or empty, **keep the existing `text`**. Never overwrite owner-authored `note` or `tags_json`. Enqueue `upsert` in `index_dirty`. |
+| `messages` | `msg_key` (`srv:<room>:<server_id>` when `server_id > 0`; else `loc:<source_batch>:<room>:<local_id>`), with `source_key` fallback | If `msg_key` misses but `source_key` matches an earlier `loc:` row, upgrade that row's `msg_key` and `server_id` in place instead of inserting a duplicate. `recalled = MAX(old.recalled, new.recalled)`; when an independent recall notice (`msg_type = 10002` with `<revokemsg><newmsgid>`) arrives, also set `recalled = 1` on `(room_id, server_id = newmsgid)` and enqueue `index_dirty`. If existing `text` is non-empty and incoming row is a recall notice or empty, **keep the existing `text`**. Never overwrite owner-authored `note` or `tags_json`. |
 | `message_attachments` | `(message_id, slot)` | Strict quality order: `none < thumb < original`. Only replace `blob_sha256` when incoming quality $\ge$ existing quality; a late thumbnail never downgrades an archived original. |
 | `contacts` & `contact_aliases` | `handle` / `(handle, room_id, name)` | Overwrite latest non-empty `nickname`, `remark`, `avatar_sha256` in `contacts`; always accumulate every observed non-empty name into `contact_aliases` so old names remain searchable forever. |
 | `blobs` | `sha256` | If `status = 'purged'`, refuse re-publication. Otherwise allow only `missing -> present`. |
@@ -267,15 +269,18 @@ Every `ingest` and import executes idempotent upserts inside a single SQLite tra
 1. **Collect on Mac (`launchd`, every 2–5 min):** snapshot changed WeChat `.db`/`.db-wal` files with APFS `clonefile`, decrypt into a temp directory, extract incremental rows (plus a 10-minute lookback window to catch recalls and `server_id` backfills), decode media into `staged/<xx>/<sha256>`, write a JSONL batch to `outbox/`, and delete the temp plaintext DBs immediately.
 2. **Transfer blobs (`rsync`):**
    ```sh
-   rsync -a --partial --ignore-existing --compare-dest=../objects/ \
+   rsync -a --size-only --partial-dir=.rsync-partial --compare-dest=../objects/ \
      "$STAGED/" "$LINUX_HOST:$ARCHIVE_ROOT/incoming/"
    ```
-   Existing blobs on Linux are skipped automatically with zero transfer; interrupted large videos resume seamlessly.
+   Existing blobs in `objects/` are skipped automatically with zero transfer; incomplete uploads stay isolated under `.rsync-partial/` and resume cleanly on reconnect without blocking later transfers or confusing `ingest`.
 3. **Ingest records (`ssh wx-db ingest`):**
    ```sh
    ssh -T -o BatchMode=yes "$LINUX_HOST" wx-db --root "$ARCHIVE_ROOT" ingest < "$BATCH"
    ```
-   Under `write.lock`, Linux verifies SHA-256 of files referenced in `incoming/` and atomically moves them into `objects/<xx>/<sha256>`, runs the single-transaction monotonic upsert into `archive.db`, and drains `index_dirty` into Tantivy.
+   Under `write.lock` (with `PRAGMA foreign_keys = ON`), Linux:
+   - Verifies SHA-256 of files referenced in `incoming/` and atomically moves valid blobs into `objects/<xx>/<sha256>` (deleting any `incoming/` files for `purged`/blocklisted hashes and sweeping unreferenced `incoming/` orphans older than 7 days).
+   - Runs a single SQLite transaction that upserts all referenced `blobs` placeholders **first** (satisfying foreign keys), then applies monotonic upserts to `contacts`, `messages`, `message_attachments`, `articles`, `article_refs`, and `statements`.
+   - Drains `index_dirty` into Tantivy before returning exit code `0`.
 4. **Cleanup on Mac:** on exit code `0`, Mac deletes the transmitted `outbox/*.jsonl` and `staged/` files and advances `state.json`. On any non-zero exit (offline, timeout, disk full), Mac keeps the files untouched and retries cleanly on the next tick.
 5. **Disaster catch-up after restoring an old Linux backup:** run `wx-db wechat sync --since <last_backup_date>` on Mac; monotonic upsert cleanly replays any missing messages and media without duplicate state machines.
 

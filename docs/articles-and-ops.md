@@ -54,17 +54,19 @@ notify_fail() {
 trap notify_fail ERR
 
 # 1. Acquire write.lock for a few seconds to create a consistent SQLite snapshot
-#    and export any known corrupt object paths from local_state.json
+#    (wx-db snapshot writes a sibling temp file and atomically replaces $SNAP so
+#    stale files from an interrupted run never break VACUUM INTO) and export any
+#    known corrupt object paths from local_state.json
 wx-db --root "$ROOT" snapshot "$SNAP" --corrupt-exclude "$EXCL"
 
 # 2. Incremental encrypted Restic backup (degraded tag if any corrupt blob was excluded)
-TAGS=(--tag wx-db)
+ARGS=(--tag wx-db)
 if [ -s "$EXCL" ]; then
-  TAGS+=(--tag degraded)
+  ARGS+=(--tag degraded --exclude-file="$EXCL")
   [ -n "${ALERT_WEBHOOK:-}" ] && curl -fsS -d "wx-db backup DEGRADED: corrupt blobs excluded; run repair" "$ALERT_WEBHOOK" || true
 fi
 
-restic backup "${TAGS[@]}" --exclude-file="$EXCL" "$SNAP" "$ROOT/objects"
+restic backup "${ARGS[@]}" "$SNAP" "$ROOT/objects"
 rm -f "$SNAP" "$EXCL"
 ```
 
@@ -99,7 +101,7 @@ Because `wx-db` supports genuine owner deletion across both primary storage and 
   ```sh
   wx-db --root "$ROOT" purge-record --message <id> [--block-rescan]
   ```
-  1. Deletes the row from `messages` (or `articles`), deletes any newly unreferenced blobs from `objects/`, removes the document from Tantivy via `index_dirty`, and runs `VACUUM` if requested.
+  1. Deletes the row from `messages` (or `articles`), removes the document from Tantivy via `index_dirty`, and deletes a blob from `objects/` **only** when zero references remain across all six reference sites (`message_attachments.blob_sha256`, `message_attachments.thumb_sha256`, `contacts.avatar_sha256`, `articles.html_sha256`, `json_each(articles.assets_json)`, and `statements.blob_sha256`), then runs `VACUUM` if requested.
   2. With `--block-rescan`, inserts `SHA-256(msg_key)` (never plaintext) into `purge_blocklist` so future `--since` rescans skip it.
   3. To erase historical traces inside earlier `archive.db` snapshots in Restic, take a fresh clean snapshot and drop pre-purge snapshots explicitly (`restic forget --keep-last 1 --prune`, confirmed manually by the owner).
 
