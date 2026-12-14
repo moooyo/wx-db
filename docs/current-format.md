@@ -176,6 +176,27 @@ The writer serializes bounded commands from at most four simultaneous delivery s
 
 Stop with SIGINT or SIGTERM. The service stops accepting work, releases its sockets and waits for the writer; in-flight blocking operations can delay exit. Do not start another owner until the lock is released. Retry unconfirmed input with the original identity. SIGHUP requests a new projection generation only when a view is enabled. Neither command installs boot services or schedules backups. Configure explicit live protection and external monitoring separately.
 
+### Bounded reads and WAL progress
+
+An interactive request pins the published Catalog generation and fact cut on a private read-only SQLite connection. The first read checks the archive identity, incarnation, epoch, consumed sequence, name revision and absence of dirty rooms under the publication lock. It takes the matching published Tantivy searcher, ordinal dictionaries and available name index under the same lock. Search checks the index change sequence against that Catalog, not the Archive head. Query execution and result hydration then run outside the lock. A new request can still wait behind projection work. A room-scoped response is refused if the cut or epoch changes before its final check.
+
+| HTTP work | Concurrent capacity | Request deadline |
+|---|---|---|
+| Search, names, timeline, context and media lookup | 3 shared | 15 s |
+| `/coverage` | 1 separate | 45 s |
+| `/status` | 2 separate | 5 s |
+| Article search, reading and images | 1 executing, at most 16 outstanding including waiters | 45 s including queue time |
+
+Retry HTTP 429 after capacity frees up. HTTP 503 can mean the projection is unavailable or a scoped read crossed a publication. A deadline can return HTTP 504; narrow the request instead of treating it as an empty or partial result. Dropping an interactive or coverage handler signals cancellation. SQLite progress callbacks and checks between processing steps stop cooperative work. A synchronous search, image decode or filesystem call can outlive the response deadline. Its worker retains its slot until it exits. Media authorization and file opening precede streaming; neither slow downloads nor `/events` subscriptions hold a Catalog transaction.
+
+Web coverage reports its projected `archive_cut`, which can lag intake. SQLite groups placements by content and the report still checks each distinct referenced object. File availability and quarantine are checked live, not frozen with the Catalog. This is not an atomic snapshot of physical health. Offline `coverage` still requires a caught-up Catalog.
+
+Inspect `owner-status` → `web.readers` or unrestricted HTTP `/status` → `readers` for the four interactive and coverage slots: `active`, `limit`, `coverage_active`, `oldest_ms` (null when idle), `refused`, `expired`, `cancelled` and `completed`. Completed counts returned worker outcomes, not successful searches. The separate status and article limits are not part of these counters. Room views omit global telemetry. HTTP `/status` omits Catalog health when `catalog_ready` is false.
+
+Only `owner-status` reports `archive_wal` and `web.catalog_wal`. These are cached `PASSIVE` checkpoint results, not requests to run a checkpoint. Compare `sampled_ms`, `busy` and `pending_frames` (`log_frames` minus `checkpointed_frames`). A reader can leave frames pending even when `busy` is false. A null sample is unknown, not zero; check `archive_wal_failed` and `web.catalog_wal_failed`. A checkpoint can copy pages but does not force truncation. The WAL file length in `space` can stay high after all frames have been checkpointed.
+
+The writer samples after write activity; the projector samples each new ready Catalog generation and follows changes to its cut. Subsequent samples are normally at least 30 seconds apart. Backlog, busy results and sampling errors trigger follow-up even without new input while the corresponding database is available. Idle, clean samples need not advance. For persistent lag, check reader age, projection health and free space before retrying large reports. Do not remove WAL files.
+
 ### Space admission
 
 `owner` and `serve` take `--reserve-bytes N` (default 268435456). The running owner samples user-available filesystem bytes and subtracts the reserve and outstanding process-local estimates per filesystem device. The archive-volume `space` report includes available, reserved, in-flight and remaining bytes, archive WAL length, refusal count and class readiness. Pressure states are based on remaining headroom: `normal` above 512 MiB, `elevated` through 512 MiB, `pressure` through 256 MiB, `critical` through 128 MiB and `exhausted` at zero. A paused class needs 32 MiB above its threshold to reopen; `recovering` marks the hysteresis band. An individual request must also fit its estimated write budget.

@@ -1,6 +1,6 @@
 //! One request plan shared by local clients. Search is downstream of both durable stores.
 use crate::{
-    lexical::{passage_spans, Document, Lexical, Passage, Query},
+    lexical::{passage_spans, Document, Lexical, LexicalReader, Passage, Query},
     model::Root,
     Archive, Catalog,
 };
@@ -8,6 +8,7 @@ use anyhow::{ensure, Context, Result};
 use rusqlite::params;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Default, serde::Deserialize, clap::Args)]
 #[serde(default, deny_unknown_fields)]
@@ -75,8 +76,8 @@ pub struct Page {
 
 pub struct Search {
     index: Lexical,
-    ords: HashMap<String, u64>,
-    labels: Vec<String>,
+    ords: Arc<HashMap<String, u64>>,
+    labels: Arc<Vec<String>>,
     epoch: String,
 }
 impl Search {
@@ -85,8 +86,8 @@ impl Search {
         let dir = archive.root.join("indexes/messages").join(&c.epoch);
         std::fs::create_dir_all(&dir)?;
         let mut s = Self {
-            ords: HashMap::new(),
-            labels: vec![String::new()],
+            ords: Arc::default(),
+            labels: Arc::new(vec![String::new()]),
             index: Lexical::open(&dir, &c.epoch)?,
             epoch: c.epoch.clone(),
         };
@@ -113,8 +114,8 @@ impl Search {
             let id: u64 = row.get(0)?;
             ensure!(id == self.labels.len() as u64, "catalog ordinal gap");
             let value: String = row.get(1)?;
-            self.ords.insert(value.clone(), id);
-            self.labels.push(value);
+            Arc::make_mut(&mut self.ords).insert(value.clone(), id);
+            Arc::make_mut(&mut self.labels).push(value);
         }
 
         if self.seq() == cut {
@@ -190,7 +191,34 @@ impl Search {
         ensure!(self.seq() == cut, "reader not current");
         Ok(())
     }
+    pub fn snapshot(&self) -> SearchReader {
+        SearchReader {
+            index: self.index.snapshot(),
+            epoch: self.epoch.clone(),
+            ords: self.ords.clone(),
+            labels: self.labels.clone(),
+        }
+    }
     pub fn run(&self, c: &Catalog, f: &Filter) -> Result<Page> {
+        self.snapshot().run(c, f)
+    }
+}
+
+/// Immutable lexical cut with matching ordinal translations. A reader cannot
+/// reload the writer's segments or observe a newly allocated room ordinal.
+#[derive(Clone)]
+pub struct SearchReader {
+    index: LexicalReader,
+    ords: Arc<HashMap<String, u64>>,
+    labels: Arc<Vec<String>>,
+    epoch: String,
+}
+impl SearchReader {
+    pub fn seq(&self) -> u64 {
+        self.index.seq()
+    }
+    pub fn run(&self, c: &Catalog, f: &Filter) -> Result<Page> {
+        c.check_limit()?;
         let (archive_cut, seq, partial) = c.cut()?;
         ensure!(
             self.epoch == c.epoch && self.seq() == seq && (!partial || !c.has_dirty_rooms()?),
@@ -247,6 +275,7 @@ impl Search {
                 fetch.limit += 1;
             }
             let mut result = self.index.chronological_page(&fetch, boundary)?;
+            c.check_limit()?;
             let more = result.hits.len() > q.limit;
             result.hits.truncate(q.limit);
             let mut facets = BTreeMap::new();
@@ -258,6 +287,7 @@ impl Search {
             let mut rows = load(c, &ids)?;
             let mut hits = vec![];
             for hit in result.hits {
+                c.check_limit()?;
                 let (version, root) = rows
                     .remove(&(hit.key as i64))
                     .context("stale search result")?;
@@ -318,6 +348,7 @@ impl Search {
         let mut more = false;
         let mut remaining = 32 * 1024 * 1024usize;
         for hit in candidates.hits {
+            c.check_limit()?;
             let (version, raw): (u64, String) =
                 c.db.prepare_cached("SELECT version,json FROM messages WHERE id=?")?
                     .query_row([hit.key as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;

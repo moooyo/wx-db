@@ -89,9 +89,18 @@ pub struct Query {
     pub relevance: bool,
 }
 
+#[derive(Clone)]
 struct PublishedSnapshot {
     searcher: Searcher,
     seq: u64,
+}
+
+/// A cheap pin on a committed searcher. It owns neither the writer nor the
+/// reloadable reader, so a concurrent commit cannot change its hit set.
+#[derive(Clone)]
+pub(crate) struct LexicalReader {
+    fields: SchemaFields,
+    published: PublishedSnapshot,
 }
 
 /// Epoch-scoped Tantivy lexical index with single-writer incremental publication and
@@ -324,7 +333,26 @@ impl Lexical {
         q: &Query,
         dense_budget_bytes: usize,
     ) -> Result<Results> {
-        self.page(q, dense_budget_bytes, None)
+        self.snapshot().page(q, dense_budget_bytes, None)
+    }
+    pub(crate) fn chronological_page(
+        &self,
+        q: &Query,
+        boundary: Option<(i64, i64, u64)>,
+    ) -> Result<Results> {
+        self.snapshot().chronological_page(q, boundary)
+    }
+    pub(crate) fn snapshot(&self) -> LexicalReader {
+        LexicalReader {
+            fields: self.fields,
+            published: self.published.clone(),
+        }
+    }
+}
+
+impl LexicalReader {
+    pub(crate) fn seq(&self) -> u64 {
+        self.published.seq
     }
     pub(crate) fn chronological_page(
         &self,

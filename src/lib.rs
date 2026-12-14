@@ -27,6 +27,7 @@ pub mod snapshots;
 pub mod suggestions;
 pub mod transfer;
 mod vault;
+pub mod wal;
 
 pub use archive::{Archive, Fact};
 pub use catalog::Catalog;

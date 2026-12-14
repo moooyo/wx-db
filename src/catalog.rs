@@ -13,6 +13,8 @@ use std::{
 };
 use uuid::Uuid;
 
+mod reader;
+pub use reader::ReadLimit;
 mod delta;
 mod verify;
 use delta::Delta;
@@ -47,6 +49,7 @@ CREATE TABLE binding(id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCA
 CREATE INDEX object_roots ON binding(blob,id);
 "#;
 pub struct Catalog {
+    pub(crate) limit: Option<ReadLimit>,
     pub(crate) db: Connection,
     pub epoch: String,
 }
@@ -82,7 +85,11 @@ fn fresh(dir: &Path, archive: &Archive) -> Result<Catalog> {
             epoch
         ],
     )?;
-    Ok(Catalog { db, epoch })
+    Ok(Catalog {
+        db,
+        epoch,
+        limit: None,
+    })
 }
 impl Catalog {
     pub(crate) fn stage(archive: &Archive) -> Result<Self> {
@@ -129,7 +136,11 @@ impl Catalog {
         .context("catalog missing; run rebuild")?;
         let format: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(format == 2, "catalog format changed; run rebuild");
-        let mut c = Self { db, epoch };
+        let mut c = Self {
+            db,
+            epoch,
+            limit: None,
+        };
         c.check(archive)?;
         configure(&c.db, false)?;
         c.advance(archive)?;

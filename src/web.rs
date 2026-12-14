@@ -1,5 +1,6 @@
 //! Local, read-only catalog browser. No external assets, no account discovery.
 mod articles;
+mod readers;
 use anyhow::{ensure, Result};
 use axum::{
     extract::{Path, Query, Request, State},
@@ -9,6 +10,7 @@ use axum::{
     routing::get,
     Json, Router,
 };
+use readers::{Readers, Snapshot};
 use serde_json::{json, Value};
 use std::{
     net::Ipv4Addr,
@@ -237,35 +239,43 @@ struct View {
     rejected: Option<usize>,
     catalog: Catalog,
     index: Option<Search>,
-    names: Option<wx_db::contacts::Names>,
+    names: Option<Arc<wx_db::contacts::Names>>,
     search_retry: Retry,
     names_retry: Retry,
 }
-impl View {
-    fn allows(&self, room: &str) -> bool {
-        self.room.as_ref().is_none_or(|r| r == room)
-    }
-    fn require_handle(&self, handle: &str) -> Result<()> {
-        let root = self.catalog.get(handle)?;
-        ensure!(self.allows(&root.message.room), "not available");
-        Ok(())
-    }
+struct Service {
+    status_limit: Arc<tokio::sync::Semaphore>,
+    view: Mutex<View>,
+    readers: Readers,
+    events: watch::Sender<Option<String>>,
 }
-type Shared = Arc<Mutex<View>>;
-async fn read(state: Shared, op: impl FnOnce(&View) -> Result<Value> + Send + 'static) -> Response {
-    match tokio::task::spawn_blocking(move || {
-        let view = state.lock().map_err(|_| anyhow::anyhow!("offline"))?;
-        if !view.catalog_ready {
-            return Ok(None);
-        }
-        op(&view).map(Some)
+type Shared = Arc<Service>;
+fn shared(view: View) -> Shared {
+    Arc::new(Service {
+        status_limit: Arc::new(tokio::sync::Semaphore::new(2)),
+        events: view.events.clone(),
+        view: Mutex::new(view),
+        readers: Readers::default(),
     })
-    .await
-    {
-        Ok(Ok(Some(v))) => Json(v).into_response(),
-        Ok(Ok(None)) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error":"Catalog temporarily unavailable"})),
+}
+
+async fn read(
+    state: Shared,
+    op: impl FnOnce(&Snapshot) -> Result<Value> + Send + 'static,
+) -> Response {
+    response(readers::execute(state, false, op).await)
+}
+
+fn response(outcome: std::result::Result<Result<Value>, StatusCode>) -> Response {
+    match outcome {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Err(code) => (
+            code,
+            Json(json!({"error":match code {
+                StatusCode::TOO_MANY_REQUESTS=>"Reader capacity reached; retry shortly",
+                StatusCode::GATEWAY_TIMEOUT=>"Read deadline exceeded; narrow the request",
+                _=>"Catalog temporarily unavailable",
+            }})),
         )
             .into_response(),
         Ok(Err(e)) if e.is::<wx_db::search::ImageQueryTooBroad>() => (
@@ -296,11 +306,9 @@ fn status_payload(v: &View, now: Instant) -> Result<Value> {
         }));
     }
     Ok(json!({
-        "scrub": v.reader.scrub_status()?,
         "archive_head": v.head,
         "media_revision": v.media_revision,
         "rejected_inputs": v.rejected,
-        "catalog": v.catalog.health()?,
         "indexed": v.index.as_ref().map(Search::seq),
         "catalog_ready": v.catalog_ready,
         "search_available": v.catalog_ready && v.index.is_some(),
@@ -313,25 +321,48 @@ fn status_payload(v: &View, now: Instant) -> Result<Value> {
 }
 
 async fn status(State(s): State<Shared>) -> Response {
-    match tokio::task::spawn_blocking(move || {
-        let v = s.lock().map_err(|_| anyhow::anyhow!("offline"))?;
-        status_payload(&v, Instant::now())
-    })
-    .await
-    {
-        Ok(Ok(value)) => Json(value).into_response(),
+    let Ok(permit) = s.status_limit.clone().try_acquire_owned() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let limit = wx_db::catalog::ReadLimit::until(deadline);
+    let worker = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let v = readers::guard(&s, &limit).map_err(|_| anyhow::anyhow!("offline"))?;
+        let mut status = status_payload(&v, Instant::now())?;
+        if v.room.is_none() {
+            let reader = v.reader.limited(&limit)?;
+            let catalog = if v.catalog_ready {
+                Some(v.catalog.read_snapshot(&reader, limit.clone())?)
+            } else {
+                None
+            };
+            drop(v);
+            status["readers"] = serde_json::to_value(&s.readers)?;
+            status["scrub"] = serde_json::to_value(reader.scrub_status()?)?;
+            if let Some(c) = catalog {
+                status["catalog"] = serde_json::to_value(c.health()?)?;
+            }
+        }
+        Ok::<_, anyhow::Error>(status)
+    });
+    match tokio::time::timeout_at(deadline.into(), worker).await {
+        Ok(Ok(Ok(value))) => Json(value).into_response(),
+        Err(_) => StatusCode::GATEWAY_TIMEOUT.into_response(),
         _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
 async fn coverage(State(s): State<Shared>) -> Response {
-    read(s, |v| {
-        ensure!(
-            v.room.is_none() && v.index.is_some(),
-            "aggregate report unavailable"
-        );
-        Ok(serde_json::to_value(v.catalog.media_coverage(&v.reader)?)?)
-    })
-    .await
+    response(
+        readers::execute(s, true, |v| {
+            ensure!(
+                v.room.is_none() && v.index.is_some(),
+                "aggregate report unavailable"
+            );
+            Ok(serde_json::to_value(v.catalog.media_coverage(&v.reader)?)?)
+        })
+        .await,
+    )
 }
 async fn search(State(s): State<Shared>, Query(q): Query<Filter>) -> Response {
     read(s, move |v| {
@@ -409,21 +440,20 @@ async fn object(
     Path((handle, hash)): Path<(String, String)>,
     headers: header::HeaderMap,
 ) -> Response {
-    let opened = tokio::task::spawn_blocking(move || {
-        let v = s.lock().ok()?;
-        if !v.catalog_ready {
-            return None;
-        }
-        let root = v.catalog.get(&handle).ok()?;
-        if !v.allows(&root.message.room) || !root.attachments.iter().any(|a| a.hash == hash) {
-            return None;
-        }
-        v.reader.object(&hash).ok()
+    let opened = readers::execute(s, false, move |v| {
+        let root = v.catalog.get(&handle)?;
+        ensure!(
+            v.allows(&root.message.room) && root.attachments.iter().any(|a| a.hash == hash),
+            "not available"
+        );
+        v.reader.object(&hash)
     })
     .await;
+    // The transaction has ended before sending a single media byte.
     match opened {
-        Ok(Some(file)) => crate::media_http::stream(file, headers).await,
-        _ => StatusCode::NOT_FOUND.into_response(),
+        Ok(Ok(file)) => crate::media_http::stream(file, headers).await,
+        Ok(Err(_)) => StatusCode::NOT_FOUND.into_response(),
+        Err(status) => status.into_response(),
     }
 }
 // Notifications invalidate a view; they never claim that a client applied a change.
@@ -432,11 +462,7 @@ async fn events(State(s): State<Shared>) -> Response {
         sse::{Event, KeepAlive},
         Sse,
     };
-    let Ok(Some(mut rx)) =
-        tokio::task::spawn_blocking(move || s.lock().ok().map(|v| v.events.subscribe())).await
-    else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
+    let mut rx = s.events.subscribe();
     rx.mark_changed();
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
         rx.changed().await.ok()?;
@@ -546,8 +572,11 @@ pub struct Notice {
     pub rejected: Option<usize>,
 }
 
-#[derive(Clone, Copy, serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 pub struct Status {
+    readers: Readers,
+    catalog_wal: Option<wx_db::wal::Sample>,
+    catalog_wal_failed: bool,
     state: &'static str,
     port: Option<u16>,
     consumed: Option<i64>,
@@ -564,6 +593,9 @@ impl Status {
     }
     pub fn new(port: Option<u16>) -> Self {
         Self {
+            readers: Readers::default(),
+            catalog_wal: None,
+            catalog_wal_failed: false,
             state: if port.is_some() {
                 "starting"
             } else {
@@ -578,6 +610,55 @@ impl Status {
     }
 }
 
+#[derive(Default)]
+struct Checkpoint {
+    epoch: String,
+    head: i64,
+    sample: Option<wx_db::wal::Sample>,
+    failed: bool,
+    due: Option<Instant>,
+}
+impl Checkpoint {
+    // Only the projector samples its own database. Passive checkpoints may
+    // copy pages, but are never performed by an HTTP or status request.
+    fn observe(&mut self, v: &View, now: Instant) -> Option<Instant> {
+        if self.epoch != v.catalog.epoch {
+            *self = Self {
+                epoch: v.catalog.epoch.clone(),
+                ..Default::default()
+            };
+        }
+        if !v.catalog_ready {
+            return None;
+        }
+        if let Some(due) = self.due {
+            if !self.failed
+                && self.head == v.head
+                && self
+                    .sample
+                    .is_some_and(|s| !s.busy && s.pending_frames == 0)
+            {
+                return None;
+            }
+            if now < due {
+                return Some(due);
+            }
+        }
+        self.head = v.head;
+        self.sample = v.catalog.sample_wal().ok();
+        self.failed = self.sample.is_none();
+        self.due = Some(now + Duration::from_secs(30));
+        if self
+            .sample
+            .is_some_and(|s| !s.busy && s.pending_frames == 0)
+        {
+            None
+        } else {
+            self.due
+        }
+    }
+}
+
 fn follow(
     reader: ArchiveReader,
     state: Shared,
@@ -588,6 +669,7 @@ fn follow(
     let mut build: Option<std::thread::JoinHandle<Result<Candidate>>> = None;
     let mut catalog_retry = Retry::default();
     let mut rebuild = 0;
+    let mut wal = Checkpoint::default();
     loop {
         let notice = *rx.borrow_and_update();
         if notice.stop {
@@ -596,7 +678,7 @@ fn follow(
         if rebuild != notice.rebuild {
             rebuild = notice.rebuild;
             if build.is_none() {
-                let Ok(mut v) = state.lock() else { break };
+                let Ok(mut v) = state.view.lock() else { break };
                 if let Ok(lease) = archive.maintenance(64 * 1024 * 1024) {
                     let r = archive.reader();
                     v.rebuilding = true;
@@ -614,7 +696,9 @@ fn follow(
         let mut refresh_names = false;
         {
             let Ok(head) = archive.head() else { break };
-            let Ok(mut guard) = state.lock() else { break };
+            let Ok(mut guard) = state.view.lock() else {
+                break;
+            };
             let v = &mut *guard;
             let mut changed = v.rejected != notice.rejected || v.media_revision != notice.media;
             v.rejected = notice.rejected;
@@ -645,6 +729,10 @@ fn follow(
                         if before_names != v.catalog.name_seq().ok() && v.names.is_some() {
                             refresh_names = true;
                         }
+                        // Never lend an alias map from an earlier Catalog cut.
+                        if refresh_names {
+                            v.names = None;
+                        }
                         if let Some(index) = v.index.as_mut() {
                             if let Err(e) = archive
                                 .maintenance(16 * 1024 * 1024)
@@ -672,7 +760,9 @@ fn follow(
 
         // Independent search recovery once catalog is clean; never wipes names, deletes files, or auto-rebuilds.
         if !catalog_retry.retrying() && !catalog_retry.alert {
-            let Ok(mut guard) = state.lock() else { break };
+            let Ok(mut guard) = state.view.lock() else {
+                break;
+            };
             let v = &mut *guard;
             let now = Instant::now();
             if v.index.is_none() && v.search_retry.due(now) {
@@ -700,14 +790,16 @@ fn follow(
 
         // Independent name index refresh or recovery.
         {
-            let Ok(mut guard) = state.lock() else { break };
+            let Ok(mut guard) = state.view.lock() else {
+                break;
+            };
             let v = &mut *guard;
             let now = Instant::now();
             if refresh_names || (v.names.is_none() && v.names_retry.due(now)) {
                 match v.catalog.name_index() {
                     Ok(names) => {
                         let recovered = v.names.is_none() | v.names_retry.clear();
-                        v.names = Some(names);
+                        v.names = Some(Arc::new(names));
                         if recovered {
                             eprintln!("Names index recovered");
                         }
@@ -735,7 +827,7 @@ fn follow(
                     let _lease = archive.maintenance(16 * 1024 * 1024)?;
                     candidate.publish(archive)
                 });
-            let Ok(mut v) = state.lock() else { break };
+            let Ok(mut v) = state.view.lock() else { break };
             v.rebuilding = false;
             v.rebuild_failed = result.is_err();
             match result {
@@ -743,7 +835,7 @@ fn follow(
                     let previous = (
                         std::mem::replace(&mut v.catalog, catalog),
                         v.index.replace(index),
-                        v.names.replace(names),
+                        v.names.replace(Arc::new(names)),
                     );
                     v.catalog_ready = true;
                     v.head = v.catalog.consumed().unwrap_or(v.head);
@@ -762,8 +854,11 @@ fn follow(
         }
 
         let deadline = {
-            let Ok(v) = state.lock() else { break };
+            let Ok(v) = state.view.lock() else { break };
+            let next_wal = wal.observe(&v, Instant::now());
             status.send_modify(|s| {
+                s.catalog_wal = wal.sample;
+                s.catalog_wal_failed = wal.failed;
                 s.consumed = Some(v.head);
                 s.search_ready =
                     v.index.is_some() && !catalog_retry.alert && !catalog_retry.retrying();
@@ -779,6 +874,7 @@ fn follow(
                 .then_some(v.search_retry.next)
                 .flatten();
             [
+                next_wal,
                 catalog_retry.next,
                 search_next,
                 v.names_retry.next,
@@ -840,12 +936,12 @@ fn open(
         rejected: None,
         catalog,
         index,
-        names,
+        names: names.map(Arc::new),
         search_retry,
         names_retry,
     };
     notify(&view);
-    let state = Arc::new(Mutex::new(view));
+    let state = shared(view);
     Ok((state, article_routes, events))
 }
 
@@ -904,12 +1000,13 @@ pub async fn run(
     let port = listener.local_addr()?.port();
     let app = serve_router(state.clone(), port, articles);
     eprintln!("Read-only local view: http://127.0.0.1:{port}/");
-    if let Ok(v) = state.lock() {
+    if let Ok(v) = state.view.lock() {
         v.search_retry.log("Search");
         v.names_retry.log("Names");
     }
     let changes = rx.clone();
     status.send_modify(|s| {
+        s.readers = state.readers.clone();
         s.port = Some(port);
         s.state = "ready";
     });
@@ -1008,7 +1105,7 @@ mod tests {
         };
         notify(&view);
         let _ = sub.borrow_and_update();
-        let state = Arc::new(Mutex::new(view));
+        let state = shared(view);
         let (tx, rx) = watch::channel(Notice::default());
         let (status, _) = watch::channel(Status::new(Some(0)));
         let worker = {
@@ -1024,11 +1121,11 @@ mod tests {
             })
         };
         let until = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < until && state.lock().unwrap().names.is_none() {
+        while Instant::now() < until && state.view.lock().unwrap().names.is_none() {
             std::thread::sleep(Duration::from_millis(20));
         }
         {
-            let v = state.lock().unwrap();
+            let v = state.view.lock().unwrap();
             assert_eq!(
                 status_payload(&v, Instant::now())?["indexes"]["names"]["state"],
                 "ready"

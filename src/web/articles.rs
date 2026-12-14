@@ -10,7 +10,12 @@ struct Library {
     reader: ArchiveReader,
     index: Option<ArticleSearch>,
 }
-type Shared = Arc<tokio::sync::Mutex<Library>>;
+struct Access {
+    // Keep image-heavy pages bounded even when a search rebuild is slow.
+    outstanding: Arc<tokio::sync::Semaphore>,
+    library: Arc<tokio::sync::Mutex<Library>>,
+}
+type Shared = Arc<Access>;
 
 pub(super) fn routes(reader: ArchiveReader) -> Router {
     Router::new()
@@ -21,10 +26,13 @@ pub(super) fn routes(reader: ArchiveReader) -> Router {
         .route("/article-search", get(search))
         .route("/article-read/{uid}", get(read))
         .route("/article-image/{uid}/{slot}/{hash}", get(image))
-        .with_state(Arc::new(tokio::sync::Mutex::new(Library {
-            reader,
-            index: None,
-        })))
+        .with_state(Arc::new(Access {
+            outstanding: Arc::new(tokio::sync::Semaphore::new(16)),
+            library: Arc::new(tokio::sync::Mutex::new(Library {
+                reader,
+                index: None,
+            })),
+        }))
 }
 
 async fn respond(
@@ -32,9 +40,20 @@ async fn respond(
     error: StatusCode,
     op: impl FnOnce(&mut Library) -> Result<Response> + Send + 'static,
 ) -> Response {
-    let mut lib = state.lock_owned().await;
-    match tokio::task::spawn_blocking(move || op(&mut lib)).await {
-        Ok(Ok(r)) => r,
+    let Ok(permit) = state.outstanding.clone().try_acquire_owned() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    let operation = async move {
+        let mut lib = state.library.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            op(&mut lib)
+        })
+        .await
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(45), operation).await {
+        Ok(Ok(Ok(r))) => r,
+        Err(_) => StatusCode::GATEWAY_TIMEOUT.into_response(),
         _ => error.into_response(),
     }
 }

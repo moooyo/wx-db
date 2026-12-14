@@ -358,7 +358,8 @@ def verify_startup_recovery(binary, base):
         st = get('status')
         check(st['room'] == 'limited' and not st['search_available'] and st['names_available'], st)
         check(st['indexes']['search']['state'] == 'retrying', st)
-        for forbidden in ('catalog', 'archive_head', 'epoch', 'indexed', 'rejected_inputs', 'media_revision'):
+        for forbidden in ('catalog', 'archive_head', 'epoch', 'indexed', 'rejected_inputs', 'media_revision',
+                          'readers', 'catalog_wal', 'archive_wal'):
             check(forbidden not in st, f'global key leaked in room status: {forbidden}')
         check(len(get('timeline/limited')) == 1, 'scoped timeline unavailable')
         expect_error('timeline/r', 400)
@@ -366,13 +367,15 @@ def verify_startup_recovery(binary, base):
         with client.open(url + 'events', timeout=10) as events:
             initial = read_notice(events)
             check(initial['room'] == 'limited' and not initial['search_available'], initial)
-            for forbidden in ('catalog', 'archive_head', 'epoch', 'indexed', 'rejected_inputs', 'media_revision'):
+            for forbidden in ('catalog', 'archive_head', 'epoch', 'indexed', 'rejected_inputs', 'media_revision',
+                          'readers', 'catalog_wal', 'archive_wal'):
                 check(forbidden not in initial, f'global key leaked in room SSE: {forbidden}')
             blocker.unlink()
             recovered = read_notice(events)
             check(recovered['room'] == 'limited' and recovered['search_available']
                   and recovered['search_state'] == 'ready', recovered)
-            for forbidden in ('catalog', 'archive_head', 'epoch', 'indexed', 'rejected_inputs', 'media_revision'):
+            for forbidden in ('catalog', 'archive_head', 'epoch', 'indexed', 'rejected_inputs', 'media_revision',
+                          'readers', 'catalog_wal', 'archive_wal'):
                 check(forbidden not in recovered, f'global key leaked in recovery SSE: {forbidden}')
         scoped = get('search?text=meeting')
         check(scoped['total'] == 1 and scoped['facets'] == {'limited': 1}, scoped)

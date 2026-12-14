@@ -50,9 +50,13 @@ enum Command {
     Status(oneshot::Sender<Result<Value>>),
     Append(Vec<Vec<u8>>, oneshot::Sender<Result<usize>>),
     Scan(Option<usize>),
+    SampleWal(oneshot::Sender<bool>),
     ScrubPaused,
     Stop,
 }
+
+const WAL_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
+const WAL_RETRY_WHEN_FULL: Duration = Duration::from_secs(1);
 
 pub struct Socket {
     pub listener: UnixListener,
@@ -161,6 +165,8 @@ struct Progress {
     rejected: Option<usize>,
     inbox_failed: bool,
     scrub_failed: bool,
+    archive_wal: Option<wx_db::wal::Sample>,
+    archive_wal_failed: bool,
 }
 
 fn writer(
@@ -169,6 +175,7 @@ fn writer(
     updates: watch::Sender<web::Notice>,
     web: watch::Receiver<web::Status>,
     protection: watch::Receiver<super::protected::State>,
+    wal_writes: watch::Sender<u64>,
 ) -> Result<()> {
     let mut progress = Progress::default();
     // Each sender waits for its result, including the inbox. The writer does
@@ -176,6 +183,7 @@ fn writer(
     while let Some(cmd) = rx.blocking_recv() {
         let mut refresh = false;
         let mut media = false;
+        let changes_before = a.total_changes();
         match cmd {
             Command::Stop => break,
             Command::Status(reply) => {
@@ -192,7 +200,9 @@ fn writer(
                         "protection":*protection.borrow(),
                         "inbox_failed":progress.inbox_failed,
                         "rejected_inputs":progress.rejected,
-                        "scrub_failed":progress.scrub_failed
+                        "scrub_failed":progress.scrub_failed,
+                        "archive_wal":progress.archive_wal,
+                        "archive_wal_failed":progress.archive_wal_failed
                     }))
                 })();
                 let _ = reply.send(status);
@@ -234,6 +244,24 @@ fn writer(
                 }
                 progress.rejected = rejected;
             }
+            Command::SampleWal(reply) => {
+                let needs_followup = match a.sample_wal() {
+                    Ok(sample) => {
+                        progress.archive_wal = Some(sample);
+                        progress.archive_wal_failed = false;
+                        sample.busy || sample.pending_frames > 0
+                    }
+                    Err(_) => {
+                        if !progress.archive_wal_failed {
+                            eprintln!("Archive WAL check failed");
+                        }
+                        progress.archive_wal = None;
+                        progress.archive_wal_failed = true;
+                        true
+                    }
+                };
+                let _ = reply.send(needs_followup);
+            }
         }
         if refresh || media {
             if refresh {
@@ -244,6 +272,9 @@ fn writer(
                     n.media += 1;
                 }
             });
+        }
+        if a.total_changes() != changes_before {
+            wal_writes.send_modify(|n| *n = n.wrapping_add(1));
         }
     }
     Ok(())
@@ -364,6 +395,12 @@ pub fn run(
             tasks.spawn(admin(Socket::bind(root.join("owner.sock"))?, tx.clone()));
         }
         let mut jobs: Vec<JoinHandle<()>> = Vec::new();
+        let (wal_writes, wal_rx) = watch::channel(0u64);
+        jobs.push(tokio::spawn(wal_loop(
+            wal_rx,
+            tx.clone(),
+            WAL_SAMPLE_INTERVAL,
+        )));
         if let Some((path, reader, input)) = inbox {
             jobs.push(tokio::spawn(inbox_loop(path, reader, input, tx.clone())));
         }
@@ -391,7 +428,7 @@ pub fn run(
         };
         let writer_updates = updates.clone();
         let mut worker = tokio::task::spawn_blocking(move || {
-            writer(a, rx, writer_updates, web_status, protection_rx)
+            writer(a, rx, writer_updates, web_status, protection_rx, wal_writes)
         });
         if standalone {
             eprintln!("Archive owner ready (private local delivery)");
@@ -501,6 +538,47 @@ async fn scrub_loop(reader: ArchiveReader, tx: mpsc::Sender<Command>, seconds: u
                 paused = true;
             }
             Err(_) => return,
+        }
+    }
+}
+
+// Low-frequency passive WAL sampling through the existing writer queue.
+// Sleeps without timers when idle and clean; samples on the first write and at
+// most once per `interval` while writes arrive or WAL backlog/errors remain.
+async fn wal_loop(mut writes: watch::Receiver<u64>, tx: mpsc::Sender<Command>, interval: Duration) {
+    let mut last_sample: Option<tokio::time::Instant> = None;
+    let mut sampled_gen = 0;
+    let mut followup = false;
+    loop {
+        let current_gen = *writes.borrow_and_update();
+        let dirty = current_gen != sampled_gen;
+        if !dirty && !followup {
+            if writes.changed().await.is_err() {
+                return;
+            }
+            continue;
+        }
+        if let Some(prev) = last_sample {
+            let next_due = prev + interval;
+            if tokio::time::Instant::now() < next_due {
+                tokio::time::sleep_until(next_due).await;
+            }
+        }
+        let target_gen = *writes.borrow_and_update();
+        let (reply, rx) = oneshot::channel();
+        match tx.try_send(Command::SampleWal(reply)) {
+            Ok(()) => match rx.await {
+                Ok(needs_followup) => {
+                    last_sample = Some(tokio::time::Instant::now());
+                    sampled_gen = target_gen;
+                    followup = needs_followup;
+                }
+                Err(_) => return,
+            },
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tokio::time::sleep(WAL_RETRY_WHEN_FULL).await;
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => return,
         }
     }
 }

@@ -24,7 +24,7 @@ python3 -I tools/read_bundle.py --require-complete "$work/bundle"
 Open `http://127.0.0.1:8787/` on the same trusted, single-user computer. Stop with Ctrl-C. The local UI is read-only, **not authenticated** and never intended for port forwarding or shared hosts. It holds exclusive ownership until stopped. The example writes only to the new temporary directory; retain or remove that directory as appropriate.
 
 - `import` accepts raw [fact envelopes](docs/current-format.md) and commits bounded, independently retryable batches. `sync` advances views. `status` catches up the catalog and `issues` reports pending or unsupported facts. `rebuild` creates a new generation and keeps the previous one on disk. `audit` verifies archived objects and reports missing declarations. `audit-room ROOM` independently replays the room from raw facts to check its projection and dependency indexes.
-- [Independent receiver](docs/current-format.md#independent-archive-owner): run `owner` for private live delivery and no HTTP, or `owner --web-port 8787` for an optional loopback view. `owner-status` reports the writer PID, durable cut, independent view progress and space pressure. Use a short, private archive path. Use `receive-stream --live` with a running receiver.
+- [Independent receiver](docs/current-format.md#independent-archive-owner): run `owner` for private live delivery and no HTTP, or `owner --web-port 8787` for an optional loopback view. `owner-status` reports the writer PID, durable cut, independent view progress, space pressure and [reader load and WAL backlog](docs/current-format.md#bounded-reads-and-wal-progress). Use a short, private archive path. Use `receive-stream --live` with a running receiver.
 - `serve --inbox DIR` or `owner --inbox DIR` watches an existing, trusted directory outside the archive for immutable JSONL inputs. Write each file under a temporary name and atomically rename it to a **new** `.jsonl` name. Rejected files remain for inspection; retries are idempotent. The UI offers a refresh when the view changes. On Unix, send `SIGHUP` to the serving process to stage a rebuild while queries continue.
 - `serve --room ROOM` fixes the local reading scope to one conversation, with no inbox or global reports. It is **not** a sharing mechanism. `media HANDLE` lists original availability and recognition choices; the browser supports byte-range playback and timed transcript navigation for supported media.
 - [Offline push intake](docs/current-format.md#offline-push-intake) preserves supplied XML in the producer journal. Inspect a file with `parse-push` or an archived observation with `push-items`. No subscription manager, live access or page retrieval is involved.
@@ -51,6 +51,8 @@ RUSTFLAGS='-D warnings' cargo test --workspace --locked
 cargo build --release --locked
 python3 -I -B tools/verify_release.py target/release/wx-db
 python3 -I -B tools/verify_views.py target/release/wx-db
+# Includes two real-time checkpoint intervals (about one minute):
+python3 -I -B tools/verify_readers.py target/release/wx-db --wal
 python3 -I -B tools/verify_delivery.py target/release/wx-db
 # Also requires age, age-keygen and zstd in PATH:
 python3 -I -B tools/verify_protection.py target/release/wx-db

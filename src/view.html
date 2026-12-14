@@ -19,6 +19,8 @@
 const el=id=>document.getElementById(id), node=(tag,text)=>{const n=document.createElement(tag);n.textContent=text;return n};
 async function api(path){
   const r=await fetch(path);
+  if(r.status===429)throw Error('All readers are busy. Retry shortly.');
+  if(r.status===504)throw Error('Read timed out. Narrow the request and retry.');
   if(r.status===422 && r.headers.get('content-type')?.includes('application/json'))throw Error((await r.json()).error);
   if(!r.ok)throw Error('This request could not be completed. Check your query or index status.');
   return r.json();
@@ -40,6 +42,7 @@ async function refreshStatus(){
     return;
   }
   el('articles').hidden=false;
+  if(!s.catalog_ready){el('meta').textContent='Catalog unavailable · waiting for recovery';return;}
   const stamp=[s.scrub.health_revision,s.scrub.store_available,s.epoch,s.archive_head,s.indexed,s.media_revision,s.search_available,s.names_available].join(':');
   if(viewStamp && viewStamp!==stamp){
     ++seq;++selection;++lookupSeq;

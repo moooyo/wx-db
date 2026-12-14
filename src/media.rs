@@ -1,6 +1,6 @@
 //! Attachment placement, deterministic enrichment selection and coverage of the imported cut.
 use crate::{
-    model::{Attachment, Claim, Derivation, Root},
+    model::{Attachment, Claim, Derivation},
     Archive, Catalog,
 };
 use anyhow::{ensure, Result};
@@ -120,7 +120,7 @@ impl Catalog {
     }
     /// Report only on explicit demand; opening each referenced file is not a health probe.
     pub fn media_coverage(&self, reader: &crate::archive::ArchiveReader) -> Result<Coverage> {
-        self.coverage(&reader.0)
+        self.coverage_at(&reader.0, self.limit.is_none())
     }
     pub fn media(
         &self,
@@ -145,10 +145,13 @@ impl Catalog {
             .collect()
     }
     pub fn coverage(&self, a: &Archive) -> Result<Coverage> {
+        self.coverage_at(a, true)
+    }
+    fn coverage_at(&self, a: &Archive, require_latest: bool) -> Result<Coverage> {
         self.check(a)?;
         let archive_cut = self.cut()?.0;
         ensure!(
-            archive_cut == a.head()? && !self.has_dirty_rooms()?,
+            (!require_latest || archive_cut == a.head()?) && !self.has_dirty_rooms()?,
             "refresh the catalog before reporting coverage"
         );
         let mut report = Coverage {
@@ -161,6 +164,7 @@ impl Catalog {
             .prepare("SELECT uid,value FROM claims WHERE kind='coverage' ORDER BY anchor")?;
         let mut ranges = stmt.query([])?;
         while let Some(row) = ranges.next()? {
+            self.check_limit()?;
             let raw = a
                 .raw(row.get_ref(0)?.as_str()?)?
                 .ok_or_else(|| anyhow::anyhow!("missing source range fact"))?;
@@ -187,37 +191,34 @@ impl Catalog {
         report.unsupported_documents =
             self.db
                 .query_row("SELECT COUNT(*) FROM skipped", [], |r| r.get(0))?;
-        let mut stmt = self
-            .db
-            .prepare("SELECT json FROM messages WHERE id IN (SELECT id FROM binding)")?;
+        // Aggregate by logical content without retaining a heap map of all
+        // referenced hashes. One hash may occur in several media roles.
+        let mut stmt = self.db.prepare(
+            "SELECT part.value->>'$.hash',count(*),
+                    max((part.value->>'$.media_kind')='image'),
+                    max((part.value->>'$.media_kind') IN ('voice','audio')),
+                    max((part.value->>'$.media_kind')='file')
+             FROM messages m CROSS JOIN json_each(m.json,'$.attachments') part
+             WHERE m.id IN (SELECT id FROM binding)
+             GROUP BY part.value->>'$.hash'",
+        )?;
         let mut rows = stmt.query([])?;
-        let mut kinds = BTreeMap::<String, BTreeSet<String>>::new();
         while let Some(r) = rows.next()? {
-            let root: Root = serde_json::from_str(r.get_ref(0)?.as_str()?)?;
-            for placement in root.attachments {
-                report.current_placements += 1;
-                let types = kinds.entry(placement.hash).or_default();
-                let kind = match placement.media_kind.as_deref() {
-                    Some("image") => "ocr",
-                    Some("voice" | "audio") => "voice",
-                    Some("file") => "file",
-                    _ => continue,
-                };
-                types.insert(kind.to_string());
-            }
-        }
-        report.referenced_objects = kinds.len();
-        for (hash, mut types) in kinds {
-            if a.object(&hash).is_err() {
+            self.check_limit()?;
+            let hash = r.get_ref(0)?.as_str()?;
+            report.current_placements += r.get::<_, usize>(1)?;
+            report.referenced_objects += 1;
+            if a.object(hash).is_err() {
                 report.unavailable_objects += 1;
             }
-            let choices = self.choices(&hash)?;
+            let choices = self.choices(hash)?;
             report.unresolved_selections += choices.unresolved.len();
-            for d in choices.selected {
-                types.remove(&d.kind);
-            }
-            for k in types {
-                *report.pending_by_kind.entry(k).or_default() += 1;
+            for (column, kind) in [(2, "ocr"), (3, "voice"), (4, "file")] {
+                if r.get::<_, Option<bool>>(column)?.unwrap_or(false)
+                    && !choices.selected.iter().any(|d| d.kind == kind)
+                {
+                    *report.pending_by_kind.entry(kind.into()).or_default() += 1;
+                }
             }
         }
         Ok(report)

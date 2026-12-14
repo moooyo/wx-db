@@ -21,7 +21,7 @@ image = { version = "=0.25.8", default-features = false, features = ["png", "jpe
 pinyin = { version = "=0.10.0", default-features = false, features = ["with_tone"] }
 quick-xml = "=0.37.5"
 regex = "1"
-rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+rusqlite = { version = "0.32", features = ["bundled", "backup", "hooks"] }
 scraper = { version = "=0.24.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
