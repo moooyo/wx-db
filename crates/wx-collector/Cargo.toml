@@ -18,8 +18,10 @@ pbkdf2.workspace = true
 prost.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 wx-core = { path = "../wx-core" }
+wx-store = { path = "../wx-store" }
 zstd.workspace = true

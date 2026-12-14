@@ -13,4 +13,5 @@ anyhow.workspace = true
 clap.workspace = true
 dirs.workspace = true
 wx-collector = { path = "../wx-collector" }
+wx-search = { path = "../wx-search" }
 wx-store = { path = "../wx-store" }

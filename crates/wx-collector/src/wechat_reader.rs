@@ -320,6 +320,97 @@ pub fn read_sessions(conn: &Connection) -> Result<Vec<WechatSession>, CollectorE
     Ok(out)
 }
 
+/// List all `Msg_<md5>` tables present in a message shard.
+pub fn list_msg_tables(conn: &Connection) -> Result<Vec<String>, CollectorError> {
+    let mut stmt = conn.prepare(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%' ORDER BY name ASC",
+    )?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+/// Read all known `user_name` strings from a shard's `Name2Id` table (if present).
+pub fn read_name2id_usernames(conn: &Connection) -> Result<Vec<String>, CollectorError> {
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='Name2Id'",
+        [],
+        |r| r.get(0),
+    )?;
+    if exists == 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare("SELECT user_name FROM Name2Id WHERE user_name IS NOT NULL")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+/// Count total rows in a specific `Msg_<md5>` table.
+pub fn count_table_rows(conn: &Connection, table: &str) -> Result<i64, CollectorError> {
+    let sql = format!("SELECT COUNT(*) FROM [{table}]");
+    Ok(conn.query_row(&sql, [], |r| r.get(0))?)
+}
+
+/// Read the latest `window` rows (`local_id <= max_local_id`) for Phase B hot-window mutation detection.
+#[allow(clippy::too_many_arguments)]
+pub fn read_table_hot_window(
+    conn: &Connection,
+    account_wxid: &str,
+    device_id: &str,
+    source_shard: &str,
+    table: &str,
+    talker: &str,
+    max_local_id: i64,
+    window: usize,
+) -> Result<Vec<RawMessageEnvelope>, CollectorError> {
+    if max_local_id <= 0 || window == 0 {
+        return Ok(Vec::new());
+    }
+    read_table_messages_internal(
+        conn,
+        account_wxid,
+        device_id,
+        source_shard,
+        table,
+        talker,
+        "WHERE m.local_id <= ?1 ORDER BY m.local_id DESC LIMIT ?2",
+        max_local_id,
+        window,
+    )
+}
+
+/// Read incremental messages (`local_id > after_local_id`) directly by table name.
+#[allow(clippy::too_many_arguments)]
+pub fn read_table_messages_after_local_id(
+    conn: &Connection,
+    account_wxid: &str,
+    device_id: &str,
+    source_shard: &str,
+    table: &str,
+    talker: &str,
+    after_local_id: i64,
+    limit: usize,
+) -> Result<Vec<RawMessageEnvelope>, CollectorError> {
+    read_table_messages_internal(
+        conn,
+        account_wxid,
+        device_id,
+        source_shard,
+        table,
+        talker,
+        "WHERE m.local_id > ?1 ORDER BY m.local_id ASC LIMIT ?2",
+        after_local_id,
+        limit,
+    )
+}
+
 /// Read incremental messages (`local_id > after_local_id`) for a single talker table
 /// (`Msg_<md5(talker)>`) from a decrypted `message_*.db` or `biz_message_*.db` snapshot.
 #[allow(clippy::too_many_arguments)]
@@ -341,8 +432,31 @@ pub fn read_talker_messages_after_local_id(
     if exists == 0 {
         return Ok(Vec::new());
     }
+    read_table_messages_after_local_id(
+        conn,
+        account_wxid,
+        device_id,
+        source_shard,
+        &table,
+        talker,
+        after_local_id,
+        limit,
+    )
+}
 
-    let has_ct = column_exists(conn, &table, "WCDB_CT_message_content")?;
+#[allow(clippy::too_many_arguments)]
+fn read_table_messages_internal(
+    conn: &Connection,
+    account_wxid: &str,
+    device_id: &str,
+    source_shard: &str,
+    table: &str,
+    talker: &str,
+    where_order_limit: &str,
+    bound_local_id: i64,
+    limit: usize,
+) -> Result<Vec<RawMessageEnvelope>, CollectorError> {
+    let has_ct = column_exists(conn, table, "WCDB_CT_message_content")?;
     let has_name2id: i64 = conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='Name2Id'",
         [],
@@ -354,27 +468,26 @@ pub fn read_talker_messages_after_local_id(
     } else {
         "NULL"
     };
-    let (sender_expr, join_clause) = if has_name2id > 0 && column_exists(conn, &table, "real_sender_id")? {
-        (
-            "COALESCE(n.user_name, '')",
-            "LEFT JOIN Name2Id n ON n.rowid = m.real_sender_id",
-        )
-    } else {
-        ("''", "")
-    };
+    let (sender_expr, join_clause) =
+        if has_name2id > 0 && column_exists(conn, table, "real_sender_id")? {
+            (
+                "COALESCE(n.user_name, '')",
+                "LEFT JOIN Name2Id n ON n.rowid = m.real_sender_id",
+            )
+        } else {
+            ("''", "")
+        };
 
     let sql = format!(
         "SELECT m.local_id, m.sort_seq, m.server_id, m.local_type, {sender_expr},
                 m.create_time, m.message_content, m.packed_info_data, COALESCE(m.status, 0), {ct_expr}
          FROM [{table}] m
          {join_clause}
-         WHERE m.local_id > ?1
-         ORDER BY m.local_id ASC
-         LIMIT ?2"
+         {where_order_limit}"
     );
 
     let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query(rusqlite::params![after_local_id, limit as i64])?;
+    let mut rows = stmt.query(rusqlite::params![bound_local_id, limit as i64])?;
     let mut out = Vec::new();
 
     while let Some(row) = rows.next()? {

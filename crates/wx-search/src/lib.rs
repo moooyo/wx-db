@@ -1,24 +1,19 @@
-use serde::{Deserialize, Serialize};
+pub mod engine;
+pub mod error;
+pub mod highlight;
+pub mod normalize;
+pub mod query_parser;
+pub mod tokenizer;
 
-/// Dimensional hit kind carried by every indexed document in `search/`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SearchHitKind {
-    Message,
-    Ocr,
-    Voice,
-    Forwarded,
-    Chunk,
-}
-
-/// Structured, XSS-safe highlighted text segment produced by the memory highlighter.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HighlightSpan {
-    pub text: String,
-    pub hit: bool,
-}
-
-/// Search engine trait to be implemented by Tantivy + `usearch` HNSW in Phase 1 / Phase 3.
-pub trait SearchBackend {
-    fn backend_name(&self) -> &'static str;
-}
+pub use engine::{
+    IndexState, IndexSyncSummary, SearchEngine, SearchHit, SearchResponse, TalkerFacet,
+    TOKENIZER_VERSION,
+};
+pub use error::SearchError;
+pub use highlight::{highlight_snippet, HighlightSpan};
+pub use normalize::{is_cjk, normalize_char, normalize_string, normalize_with_spans};
+pub use query_parser::SearchRequest;
+pub use tokenizer::{
+    tokenize_bigram_tokens, WxCjkBigramTokenizer, WxCjkUnigramTokenizer, BIGRAM_TOKENIZER_NAME,
+    SOURCE_SEPARATOR, UNIGRAM_TOKENIZER_NAME,
+};

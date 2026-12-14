@@ -77,6 +77,42 @@ impl TxKind {
     }
 }
 
+/// Contact and chatroom membership snapshot persisted in `evidence.db`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactSnapshotEnvelope {
+    pub account_wxid: String,
+    pub contacts: Vec<ContactEntry>,
+    pub chatrooms: Vec<ChatRoomEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactEntry {
+    pub wxid: String,
+    pub alias: String,
+    pub remark: String,
+    pub nick_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatRoomEntry {
+    pub chatroom_id: String,
+    pub members: Vec<ChatRoomMemberEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatRoomMemberEntry {
+    pub wxid: String,
+    pub display_name: Option<String>,
+}
+
+impl ContactSnapshotEnvelope {
+    /// Deterministic natural key so unchanged snapshots never append duplicate rows.
+    pub fn evidence_natural_key(&self, payload_bytes: &[u8]) -> String {
+        let hash = blake3::hash(payload_bytes).to_hex();
+        format!("contacts:{}:{}", self.account_wxid, &hash[..24])
+    }
+}
+
 /// Raw message envelope captured from WeChat's database and stored in `evidence.db`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RawMessageEnvelope {
@@ -108,13 +144,18 @@ impl RawMessageEnvelope {
         hasher.finalize().to_hex().to_string()
     }
 
-    /// Collector-layer natural key preserving physical coordinates so same-second local
-    /// events are never falsely dropped before reaching `evidence.db`.
+    /// Collector-layer natural key preserving physical coordinates and `server_id` so
+    /// same-second local events and `0 -> real_id` server_id backfills are never silently dropped.
     pub fn evidence_natural_key(&self) -> String {
         let hash = &self.content_hash()[..16];
         format!(
-            "wx:{}:{}:{}:{}:{}",
-            self.source_device, self.source_shard, self.talker, self.source_local_id, hash
+            "wx:{}:{}:{}:{}:{}:{}",
+            self.source_device,
+            self.source_shard,
+            self.talker,
+            self.source_local_id,
+            self.server_id,
+            hash
         )
     }
 

@@ -3,6 +3,7 @@ pub mod dat;
 pub mod error;
 pub mod key_store;
 pub mod snapshot;
+pub mod sync;
 pub mod wechat_reader;
 
 pub use crypto::{
@@ -17,6 +18,7 @@ pub use dat::{
 pub use error::CollectorError;
 pub use key_store::{parse_hex_key, KeyStore};
 pub use snapshot::{clone_and_decrypt_db, DecryptedSnapshot};
+pub use sync::{sync_account_to_evidence, SyncOptions, SyncReport};
 pub use wechat_reader::{
     decode_wechat_content, discover_wechat_accounts, discover_wechat_dbs, DbCategory,
     DiscoveredAccount, DiscoveredDb, WechatChatRoom, WechatContact, WechatSession,
