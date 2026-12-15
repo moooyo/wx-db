@@ -1,329 +1,179 @@
-# wx-db · Personal Archive Architecture
+# wx-db Architecture
 
-**Target design · 2026-12-15 · Single-owner, no-HA, pre-release**
+`wx-db` is a local-first, single-owner personal WeChat archive designed for decades-long durability, offline readability, and operational simplicity.
 
-Ten years from now, the owner should be able to open an old WeChat message in context, play a voice note, view an original photo, read a deleted official-account article, or inspect a billing CSV — even if WeChat, the original Mac, or `wx-db` itself is gone.
+It archives three personal domains under a single normalized SQLite database (`archive.db`) and content-addressed blob store (`objects/`):
 
-This document replaces the earlier event-sourced V2 architecture (`Archive` + `Catalog`, 23-table Journal, custom encrypted repository, and always-on `owner` daemon) with a minimal, direct-state architecture designed strictly for **one trusted owner** with **no high-availability requirement**.
-
-> **Companion specifications:**
-> - [WeChat 4.2.1 Read-Only Capture & Decryption](docs/wechat-source.md)
-> - [Search, Contacts, Media Transcoding & Optional AI Enrichment](docs/search-and-media.md)
-> - [Article Offline Capture, Restic Backups, True Deletion & Operations](docs/articles-and-ops.md)
+1. **WeChat Chats, Media, Social Graph & Moments** — collected read-only from macOS WeChat 4.2.1 (`message_*.db`, `biz_message_*.db`, `media_*.db`, `contact.db`, `head_image.db`, `session.db`, `emoticon.db`, `general.db`, `sns.db`, `solitaire.db`, `hardlink.db`, and decoded `msg/` + `cache/` media).
+2. **Official-Account Articles** — discovered from pushes, chat shares, and Moments; solidified into fully offline HTML + local image blobs, with manual `.mhtml` fallback for captcha-gated posts.
+3. **WeChat Pay Statements** — archived as immutable original CSV blobs in `objects/` and `statements`, with multi-currency settlement and Beancount/CSV export isolated in the optional workspace crate `crates/wx-ledger` (`--features ledger`).
 
 ---
 
-## 1. Core Design Decisions
+## 1. Design Principles & Invariants
 
-| Area | Decision | Rationale |
-|---|---|---|
-| **Scope** | Collect all three domains (**chat + media**, **official-account articles**, **WeChat Pay statements**); enable reader/analytics views on demand. | Article links decay rapidly (404 / deletion), so capture comes first; heavy billing reconciliation stays frozen in an optional `wx-ledger` crate with zero runtime overhead during collection. |
-| **Authority** | Single normalized SQLite database (`archive.db`) + immutable content-addressed originals (`objects/<xx>/<sha256>`). | Eliminates dual-database replay (`Archive` + `Catalog`, 4.5× space overhead). Ten years from now, any SQLite browser can read `archive.db` directly without replay code. |
-| **Merge Model** | Idempotent **monotonic upsert** — no version chains, no event sourcing, no per-key causal conflict scheduler. | WeChat messages are recalled, not edited. Monotonic rules prevent data loss (e.g., preserving recalled text, upgrading thumbnails to originals, protecting completed articles from later 404s). |
-| **Deletion** | First-class true deletion (`purge-blob` and `purge-record`) + optional one-way SHA-256 `purge_blocklist`. | Over a decade, owners need a legitimate way to remove accidentally imported sensitive files or oversized junk videos without triggering false corruption alarms or re-import ("resurrection"). |
-| **Process Model** | **Zero always-on write daemons** on Mac or Linux. Single global `write.lock` (`flock`) coordinates short-lived CLIs. | Removes `owner`, three Unix sockets, 6-component supervision, SIGHUP hot rebuilds, and reader quotas. Only an optional read-only `wx-db web` server stays running when desired. |
-| **Sync** | Stateless Mac temp decryption + plain file buffer (`state.json` + transient `outbox/` + `staged/`) + **`rsync` + `ssh wx-db ingest`**. | Eliminates Mac-side SQLite, custom binary chunked transfer, bidirectional handshakes, and retention policies. Steady-state Mac buffer is 0 bytes while online. |
-| **Search** | One unified **Tantivy** index (reusing the proven Chinese/mixed-script analyzer and collectors) + ~80-line in-memory pinyin contact lookup. | Fast (<30 ms) exact Chinese search and per-room facets at 1M+ messages without maintaining three separate Tantivy indexes. |
-| **Backup** | Native **Restic** over a brief `wx-db snapshot` of `archive.db` + immutable `objects/`, orchestrated by a ~40-line shell script. | Retires ~3,000 lines of custom `age` repository code, custom manifests, and standalone Python bundle readers. Known corrupt blobs are recorded and excluded so they never block fresh backups. |
+- **Single authoritative SQLite database**: `archive.db` runs in `WAL` mode with `PRAGMA foreign_keys = ON`, `PRAGMA synchronous = FULL`, and `STRICT` tables. There is no event log, no version-chain table, and no dual-database catalog to drift out of sync.
+- **Zero always-on write daemons**: All mutations are short-lived CLI invocations serialized by one POSIX exclusive file lock (`write.lock`). `wx-db web` opens `archive.db` strictly read-only (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`) and only briefly acquires `write.lock` for explicit owner actions (annotations, `.mhtml` import, purge).
+- **Monotonic idempotent merge**: Re-running collection or re-delivering an outbox batch never duplicates records, never erases recalled message text, never downgrades an original attachment to a thumbnail, and never overwrites a `complete` article with a later 404/deleted/captcha page.
+- **First-class true deletion**: `purge-blob` and `purge-record` physically erase bytes and search entries, verify all reference sites before unlinking shared blobs, and optionally record one-way SHA-256 hashes in `purge_blocklist` so deleted items cannot resurrect on future scans.
+- **Strictly offline reading**: `wx-db web` serves every image, avatar, sticker, voice clip, video, and article illustration from local `/blob/<sha256>` with MIME allowlisting and `X-Content-Type-Options: nosniff`. No external image hotlinking is performed during reading.
+- **Zero AI runtime inside the core binary**: OCR and speech transcription are decoupled via `wx-db enrich` calling either a local CLI (`--cmd`) or an internal HTTP sidecar (`wx-db-enrich`).
 
 ---
 
-## 2. System Topology
+## 2. Deployment Topology
 
 ```mermaid
 flowchart LR
-    subgraph Mac["Mac Collector (launchd every 2-5 min, exit when done)"]
-        WX["WeChat Local Files\n(Read-Only)"] -->|"APFS clonefile +\nstateless temp decrypt"| EXT["wx-db wechat collect\n(.dat / WXGF / SILK decode)"]
-        EXT --> BUF["Plain File Spool\nstate.json + outbox/*.jsonl\n+ staged/xx/sha256"]
+    subgraph Mac["macOS Workstation (WeChat 4.2.1)"]
+        WX["WeChat db_storage/ + msg/ + cache/"]
+        KC["macOS Keychain (64-hex DB key)"]
+        COL["launchd (180s) -> wx-db wechat sync"]
+        SP["Plain-File Spool (state.json, outbox/, staged/)"]
+        WX -->|APFS cp -c + RAM decrypt| COL
+        KC --> COL
+        COL --> SP
     end
 
-    subgraph Sync["SSH Transport (Idempotent)"]
-        BUF -->|"1. rsync --size-only --partial-dir=.rsync-partial\n--compare-dest=../objects/"| INC["Linux: incoming/"]
-        BUF -->|"2. ssh linux wx-db ingest < batch.jsonl"| ING["Linux: wx-db ingest"]
+    subgraph Linux["Linux Archive Host (Docker)"]
+        INC["/data/wx-db/incoming/"]
+        ING["wx-db ingest (write.lock)"]
+        DB["archive.db (SQLite STRICT WAL)"]
+        OBJ["objects/<xx>/<sha256>"]
+        IDX["views/tantivy -> tantivy-<ts>/"]
+        DER["views/derivatives/ (Opus, WebP)"]
+        WEB["wx-db web (:8787, read-only)"]
+        AI["wx-db-enrich sidecar (:8788, internal)\nwhisper.cpp + RapidOCR"]
+        BAK["Restic Encrypted Backup"]
+
+        INC --> ING
+        ING --> DB
+        ING --> OBJ
+        ING --> IDX
+        DB --> WEB
+        OBJ --> WEB
+        IDX --> WEB
+        DER --> WEB
+        OBJ -->|silk-v3-decoder / ffmpeg| DER
+        DB -.->|wx-db enrich| AI
+        DB --> BAK
+        OBJ --> BAK
     end
 
-    subgraph Linux["Linux Primary (single write.lock, no write daemon)"]
-        INC -->|"Verify SHA-256\natomic move"| OBJ["objects/xx/sha256\n(Immutable originals)"]
-        ING --> DB["archive.db\n(Direct-readable SQLite WAL)"]
-        ING -->|"Incremental index_dirty"| IDX["views/tantivy\n(Unified full-text index)"]
-        DB -->|"Pending article URLs"| FET["systemd timer:\nwx-db fetch-articles"]
-        FET --> DB & OBJ
-        MHTML["Manual .mhtml / CSV\nimport"] --> DB & OBJ
-        DB & OBJ -->|"systemd timer:\nwx-db snapshot + restic"| RST["Restic Encrypted Backup\n+ curl webhook alert"]
-        WEB["wx-db web\n(Optional read-only loopback UI)"] -.->|"Read-only WAL +\nlazy views/derivatives"| DB & OBJ & IDX
-    end
+    SP -->|1. rsync --compare-dest=../objects/| INC
+    SP -->|2. ssh wx-db ingest (JSONL stdin)| ING
 ```
 
-**Standalone single-Mac mode:** when no separate Linux host is used, `wx-db wechat collect` writes directly into the local `archive.db` and `objects/` via the exact same monotonic upsert path, skipping `outbox/` and `rsync`/SSH.
+Two-step Mac-to-Linux delivery guarantees crash safety without a network daemon:
+
+1. `rsync -a --size-only --partial-dir=.rsync-partial --compare-dest=../objects/` uploads only blobs not already present in `objects/` into `incoming/`.
+2. Each `outbox/batch-*.jsonl` is streamed over `ssh -T -o BatchMode=yes` into `wx-db ingest`, which installs referenced blobs from `incoming/` into `objects/`, commits the SQLite transaction, syncs dirty Tantivy documents, and exits `0`. Local spool files are deleted only after exit code `0`.
 
 ---
 
-## 3. On-Disk Layout
-
-### Linux Primary Root (`<archive_root>/`)
+## 3. On-Disk Directory Layout
 
 ```text
-<archive_root>/
-├── archive.db                 # Portable authoritative SQLite database (backed up via snapshot)
-├── objects/                   # Immutable content-addressed originals (backed up by Restic)
-│   └── <ab>/<sha256>          # Standard decoded formats (JPG/PNG/WebP/MP4/SILK/HTML/MHTML/CSV)
-├── incoming/                  # Transient rsync landing directory (never backed up)
-├── views/                     # 100% rebuildable local caches (never backed up)
-│   ├── tantivy -> tantivy-<ts>/  # Symlink to active unified Tantivy index (atomic swap)
-│   └── derivatives/           # Lazy playable transcodes (<ab>/<sha256>.ogg | .webp)
-├── local_state.json           # Tiny host-local state: last verify/backup status, known corrupt list
-└── write.lock                 # Single POSIX flock serializing all mutating CLI commands
+/data/wx-db/
+├── archive.db                 # Single authoritative SQLite database (STRICT, WAL)
+├── local_state.json           # Host-local verify/backup timestamps, corrupt_blobs, enrich_attempts
+├── write.lock                 # Single POSIX exclusive lock for all write CLIs
+├── objects/<xx>/<sha256>      # Immutable content-addressed original blobs (mode 0444)
+├── incoming/<xx>/<sha256>     # Transient rsync landing zone (orphans > 7d swept automatically)
+├── models/                    # Persisted local AI weights (e.g. ggml-small-q5_1.bin)
+└── views/
+    ├── tantivy -> tantivy-<ts>/   # Active symlink swapped atomically on offline rebuild
+    │   ├── messages/              # Unified chat + OCR + transcript + forward sub-index
+    │   ├── articles/              # Official-account article sub-index
+    │   └── moments/               # Moments text + location + link + comments sub-index
+    └── derivatives/<xx>/<sha256>.{ogg,webp}  # Lazy singleflight playable cache (disposable)
 ```
-
-### Mac Collector State (`~/Library/Application Support/wx-db/`)
-
-```text
-~/Library/Application Support/wx-db/
-├── state.json                 # Per-shard scan cursors + 30-day pending thumb->original upgrade list
-├── outbox/                    # Transient *.jsonl batches while Linux is unreachable (0 files when online)
-├── staged/                    # Transient decoded blobs awaiting rsync (0 files when online)
-└── collect.lock               # Prevents overlapping launchd runs
-```
-
-**Zero persistent plaintext WeChat database copies:** Mac decryption writes only into a private temporary directory and deletes it immediately after each scan finishes.
 
 ---
 
-## 4. `archive.db` Schema & Monotonic Merge Rules
+## 4. `archive.db` Schema (18 Tables)
 
-`archive.db` is 100% portable and contains **8 domain tables** plus **3 minimal housekeeping tables** (`meta`, `purge_blocklist`, `index_dirty`). No host paths, scrub cursors, transfer offsets, or lock state live in `archive.db`.
+All tables use SQLite `STRICT` typing and foreign keys referencing `blobs(sha256)`. Existing archives are upgraded non-destructively in place via `ensure_extensions()` on read-write open.
 
-### 4.1 Schema (SQLite `STRICT`, WAL Mode)
+### Core, Blobs & Housekeeping
+- `meta` — singleton archive identity (`archive_uid`, `account`, `schema_ver`, `created_ms`).
+- `blobs` — content-addressed object inventory (`sha256`, `bytes`, `mime`, `media_kind`, `status` in `missing | present | purged`, `ocr_text`, `transcript_text`, `transcript_segments_json`, `enrich_model`, `first_seen_ms`, `purged_ms`, `purge_reason`).
+- `purge_blocklist` — one-way SHA-256 anti-resurrection hashes keyed by `(entity_kind, key_hash)`.
+- `index_dirty` — transactional dirty queue `(entity_kind, entity_id, op)` drained into Tantivy after every write.
 
-```sql
--- Housekeeping: archive identity
-CREATE TABLE meta (
-    singleton   INTEGER PRIMARY KEY CHECK (singleton = 1),
-    archive_uid TEXT NOT NULL,
-    account     TEXT NOT NULL,
-    schema_ver  INTEGER NOT NULL,
-    created_ms  INTEGER NOT NULL
-) STRICT;
+### Contacts, Groups & Sessions
+- `contacts` — people, groups, official accounts, and services (`handle`, `kind`, `alias_id`, `nickname`, `remark`, `avatar_sha256`, `announcement`, `announcement_editor`, `announcement_ts`, `owner`, `signature`, `region`, `labels_json`, `extra_json`, `pinned_ts`, `is_hidden`, `draft`, `raw_json`, `updated_ms`).
+- `contact_aliases` — append-only historical names and per-room nicknames `(handle, room_id, name, first_seen_ms, last_seen_ms)`.
+- `room_members` — full group membership graph `(room_id, member_id, display_name, updated_ms)` indexed by `member_id` for reverse shared-group lookups.
+- `friend_requests` — friend verification history from `FMessageTable` (`username`, `req_type`, `ts`, `content`, `is_sender`, `scene`, `remark`, `labels_json`).
 
--- 1. Content-addressed original files + optional inline AI enrichments
-CREATE TABLE blobs (
-    sha256                  TEXT PRIMARY KEY,       -- 64-char lowercase hex
-    bytes                   INTEGER NOT NULL CHECK (bytes >= 0),
-    mime                    TEXT,
-    media_kind              TEXT,                   -- image | video | audio | file | html | mhtml | csv
-    status                  TEXT NOT NULL DEFAULT 'missing'
-                            CHECK (status IN ('missing', 'present', 'purged')),
-    ocr_text                TEXT,                   -- Latest OCR text (optional)
-    transcript_text         TEXT,                   -- Latest speech transcript (optional)
-    transcript_segments_json TEXT,                  -- Timed segments [{start_ms, end_ms, text}]
-    enrich_model            TEXT,
-    first_seen_ms           INTEGER NOT NULL,
-    purged_ms               INTEGER,
-    purge_reason            TEXT
-) STRICT;
+### Chat Messages, Media & Structured Records
+- `messages` — unified timeline (`id`, `msg_key` unique, `source_key` unique partial, `room_id`, `sender`, `server_id`, `msg_type`, `sub_type`, `sent_ts`, `sort_seq`, `outgoing`, `recalled`, `text`, `reply_to_key`, `forwarded_json`, `note`, `tags_json`, `raw_json`, `updated_ms`).
+- `message_attachments` — per-message media slots (`message_id`, `slot`, `role`, `quality` in `none | thumb | original`, `blob_sha256`, `thumb_sha256`, `filename`, `duration_ms`, `width`, `height`).
+- `transfers` — transfer and red-envelope settlement state from `general.db` (`transfer_id`, `kind`, `room_id`, `payer`, `receiver`, `server_id`, `status_code`, `begin_ts`, `modified_ts`).
+- `solitaires` — group solitaire records from `solitaire.db` (`sid`, `room_id`, `title`, `header`, `footer`, `content`, `active_ts`).
 
--- 2. Unified contacts & conversations (people, groups, official/service accounts)
-CREATE TABLE contacts (
-    handle        TEXT PRIMARY KEY,                 -- WeChat username / chatroom ID / gh_xxx
-    kind          TEXT NOT NULL DEFAULT 'person'
-                  CHECK (kind IN ('person', 'group', 'biz', 'service')),
-    alias_id      TEXT,                             -- Human-readable WeChat ID
-    nickname      TEXT,
-    remark        TEXT,
-    avatar_sha256 TEXT REFERENCES blobs(sha256),
-    raw_json      TEXT,
-    updated_ms    INTEGER NOT NULL
-) STRICT;
+### Moments (SNS)
+- `moments` — Moments timeline (`id`, `tid` unique, `author`, `posted_ts`, `text`, `location`, `link_title`, `link_url`, `media_json`, `likes_json`, `comments_json`, `note`, `tags_json`, `raw_xml`, `updated_ms`).
+- `moment_notifications` — likes and comment notifications from `SnsMessage_*` (`local_id` unique, `feed_id`, `notif_type`, `ts`, `from_user`, `from_nick`, `to_user`, `to_nick`, `content`).
 
--- 3. Append-only historical aliases & group nicknames for 10-year name search
-CREATE TABLE contact_aliases (
-    handle        TEXT NOT NULL,
-    room_id       TEXT NOT NULL DEFAULT '',         -- '' = global alias/remark, non-empty = room nickname
-    name          TEXT NOT NULL,
-    first_seen_ms INTEGER NOT NULL,
-    last_seen_ms  INTEGER NOT NULL,
-    PRIMARY KEY (handle, room_id, name)
-) STRICT, WITHOUT ROWID;
+### Official-Account Articles
+- `articles` — captured and queued articles (`id`, `canonical_key` unique, `publisher_id`, `publisher_name`, `title`, `author`, `published_ts`, `canonical_url`, `capture_state` in `pending | partial | complete | blocked | deleted | failed`, `html_sha256`, `body_text`, `assets_json`, `note`, `tags_json`, `captured_ms`, `updated_ms`).
+- `article_refs` — many-to-many links between `articles(id)` and the `messages(id)` that pushed or shared them.
 
--- 4. Logical WeChat messages (direct-readable; raw_json retains original capture)
-CREATE TABLE messages (
-    id             INTEGER PRIMARY KEY,             -- Compact surrogate ID for Tantivy & relations
-    msg_key        TEXT NOT NULL UNIQUE,            -- 'srv:<room>:<server_id>' or 'loc:<batch>:<room>:<local_id>'
-    source_key     TEXT,                            -- Optional '<batch>:<room>:<local_id>' for late server_id backfill
-    room_id        TEXT NOT NULL,
-    sender         TEXT NOT NULL,
-    server_id      INTEGER,
-    msg_type       INTEGER NOT NULL,
-    sub_type       INTEGER NOT NULL DEFAULT 0,
-    sent_ts        INTEGER NOT NULL,                -- Unix seconds
-    sort_seq       INTEGER NOT NULL,                -- Conversation sort order
-    outgoing       INTEGER NOT NULL DEFAULT 0,
-    recalled       INTEGER NOT NULL DEFAULT 0,
-    text           TEXT NOT NULL DEFAULT '',
-    reply_to_key   TEXT,
-    forwarded_json TEXT,                            -- Recursive forwarded-record tree if present
-    note           TEXT,                            -- Owner annotation
-    tags_json      TEXT,                            -- Owner tags JSON array
-    raw_json       TEXT NOT NULL,                   -- Original payload/XML for future re-parsing
-    updated_ms     INTEGER NOT NULL
-) STRICT;
-CREATE INDEX idx_messages_timeline ON messages (room_id, sent_ts, sort_seq, id);
-CREATE INDEX idx_messages_server   ON messages (room_id, server_id) WHERE server_id IS NOT NULL;
-CREATE UNIQUE INDEX idx_messages_source ON messages (source_key) WHERE source_key IS NOT NULL;
-
--- 5. Per-slot message attachments (supports thumb -> original upgrade & forwarded slots)
-CREATE TABLE message_attachments (
-    message_id   INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
-    slot         TEXT NOT NULL,                     -- 'main' | 'fwd:0:img:1' | ...
-    role         TEXT NOT NULL,                     -- image | video | voice | file | sticker | cover
-    quality      TEXT NOT NULL DEFAULT 'none'
-                 CHECK (quality IN ('none', 'thumb', 'original')),
-    blob_sha256  TEXT REFERENCES blobs(sha256),
-    thumb_sha256 TEXT REFERENCES blobs(sha256),
-    filename     TEXT,
-    duration_ms  INTEGER,
-    width        INTEGER,
-    height       INTEGER,
-    PRIMARY KEY (message_id, slot)
-) STRICT, WITHOUT ROWID;
-CREATE INDEX idx_att_blob ON message_attachments (blob_sha256) WHERE blob_sha256 IS NOT NULL;
-
--- 6. Deduplicated official-account articles & offline capture state
-CREATE TABLE articles (
-    id             INTEGER PRIMARY KEY,
-    canonical_key  TEXT NOT NULL UNIQUE,            -- Normalized (__biz, mid, idx) or URL hash
-    publisher_id   TEXT NOT NULL,
-    publisher_name TEXT,
-    title          TEXT,
-    author         TEXT,
-    published_ts   INTEGER,
-    canonical_url  TEXT NOT NULL,
-    capture_state  TEXT NOT NULL DEFAULT 'pending'
-                   CHECK (capture_state IN ('pending', 'partial', 'complete', 'blocked', 'deleted', 'failed')),
-    html_sha256    TEXT REFERENCES blobs(sha256),   -- Raw HTML or MHTML container in objects/
-    body_text      TEXT NOT NULL DEFAULT '',        -- Clean extracted text for search
-    assets_json    TEXT,                            -- {"image_url": "sha256", ...}
-    note           TEXT,
-    tags_json      TEXT,
-    captured_ms    INTEGER,
-    updated_ms     INTEGER NOT NULL
-) STRICT;
-CREATE INDEX idx_articles_state ON articles (capture_state, updated_ms);
-
--- 7. Links between observed pushes/chat shares (messages) and canonical articles
-CREATE TABLE article_refs (
-    article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
-    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
-    item_index INTEGER NOT NULL DEFAULT 0,          -- Position inside a multi-item push card
-    PRIMARY KEY (article_id, message_id, item_index)
-) STRICT, WITHOUT ROWID;
-
--- 8. Raw billing CSV archives (consumed on demand by optional wx-ledger)
-CREATE TABLE statements (
-    id           INTEGER PRIMARY KEY,
-    blob_sha256  TEXT NOT NULL UNIQUE REFERENCES blobs(sha256),
-    source       TEXT NOT NULL,                     -- wechat_pay_csv | alipay_csv | ...
-    period_start INTEGER,
-    period_end   INTEGER,
-    filename     TEXT,
-    imported_ms  INTEGER NOT NULL,
-    note         TEXT
-) STRICT;
-
--- Housekeeping: optional one-way hash blocklist so purged items never re-import on rescan
-CREATE TABLE purge_blocklist (
-    entity_kind TEXT NOT NULL,                      -- message | article | blob
-    key_hash    TEXT NOT NULL,                      -- SHA-256 of msg_key / canonical_key / sha256
-    purged_ms   INTEGER NOT NULL,
-    PRIMARY KEY (entity_kind, key_hash)
-) STRICT, WITHOUT ROWID;
-
--- Housekeeping: incremental Tantivy update queue (drained after index commit)
-CREATE TABLE index_dirty (
-    entity_kind TEXT NOT NULL,                      -- message | article
-    entity_id   INTEGER NOT NULL,
-    op          TEXT NOT NULL CHECK (op IN ('upsert', 'delete')),
-    PRIMARY KEY (entity_kind, entity_id)
-) STRICT, WITHOUT ROWID;
-```
-
-### 4.2 Monotonic Upsert Rules
-
-Every `ingest` and import executes idempotent upserts inside a single SQLite transaction. Good data is never overwritten by degraded data:
-
-| Table | Identity Key | Monotonic Protection |
-|---|---|---|
-| `messages` | `msg_key` (`srv:<room>:<server_id>` when `server_id > 0`; else `loc:<source_batch>:<room>:<local_id>`), with `source_key` fallback | If `msg_key` misses but `source_key` matches an earlier `loc:` row, upgrade that row's `msg_key` and `server_id` in place instead of inserting a duplicate. `recalled = MAX(old.recalled, new.recalled)`; when an independent recall notice (`msg_type = 10002` with `<revokemsg><newmsgid>`) arrives, also set `recalled = 1` on `(room_id, server_id = newmsgid)` and enqueue `index_dirty`. If existing `text` is non-empty and incoming row is a recall notice or empty, **keep the existing `text`**. Never overwrite owner-authored `note` or `tags_json`. |
-| `message_attachments` | `(message_id, slot)` | Strict quality order: `none < thumb < original`. Only replace `blob_sha256` when incoming quality $\ge$ existing quality; a late thumbnail never downgrades an archived original. |
-| `contacts` & `contact_aliases` | `handle` / `(handle, room_id, name)` | Overwrite latest non-empty `nickname`, `remark`, `avatar_sha256` in `contacts`; always accumulate every observed non-empty name into `contact_aliases` so old names remain searchable forever. |
-| `blobs` | `sha256` | If `status = 'purged'`, refuse re-publication. Otherwise allow only `missing -> present`. |
-| `articles` | `canonical_key` | Capture state priority: `pending < failed < blocked/deleted < partial < complete`. Once `complete`, later 404/deleted/captcha fetches **never** overwrite `html_sha256`, `body_text`, or `assets_json`. Manual `.mhtml` import may explicitly force-replace. |
-| `purge_blocklist` | `(entity_kind, key_hash)` | Checked before inserting messages, articles, or blobs; matched records are silently skipped so purged data never resurrects during `--since` rescans. |
+### Emoticons & Billing
+- `emoticon_packages` — store sticker pack metadata (`package_id`, `name`, `author`, `introduction`, `copyright`, `icon_url`, `panel_url`, `install_ts`).
+- `emoticons` — custom favorite, store, and chat-seeded stickers (`md5`, `package_id`, `caption`, `emoticon_type`, `blob_sha256`, `cdn_url`, `thumb_url`, `encrypt_url`, `aes_key`).
+- `statements` — archived billing CSV references (`id`, `blob_sha256` unique, `source`, `period_start`, `period_end`, `filename`, `imported_ms`, `note`).
 
 ---
 
-## 5. Sync, Concurrency & Recovery Flow
+## 5. Monotonic Merge & Integrity Rules
 
-### 5.1 Two-Step SSH Sync (`rsync` + `ssh wx-db ingest`)
-
-1. **Collect on Mac (`launchd`, every 2–5 min):** snapshot changed WeChat `.db`/`.db-wal` files with APFS `clonefile`, decrypt into a temp directory, extract incremental rows (plus a 10-minute lookback window to catch recalls and `server_id` backfills), decode media into `staged/<xx>/<sha256>`, write a JSONL batch to `outbox/`, and delete the temp plaintext DBs immediately.
-2. **Transfer blobs (`rsync`):**
-   ```sh
-   rsync -a --size-only --partial-dir=.rsync-partial --compare-dest=../objects/ \
-     "$STAGED/" "$LINUX_HOST:$ARCHIVE_ROOT/incoming/"
-   ```
-   Existing blobs in `objects/` are skipped automatically with zero transfer; incomplete uploads stay isolated under `.rsync-partial/` and resume cleanly on reconnect without blocking later transfers or confusing `ingest`.
-3. **Ingest records (`ssh wx-db ingest`):**
-   ```sh
-   ssh -T -o BatchMode=yes "$LINUX_HOST" wx-db --root "$ARCHIVE_ROOT" ingest < "$BATCH"
-   ```
-   Under `write.lock` (with `PRAGMA foreign_keys = ON`), Linux:
-   - Verifies SHA-256 of files referenced in `incoming/` and atomically moves valid blobs into `objects/<xx>/<sha256>` (deleting any `incoming/` files for `purged`/blocklisted hashes and sweeping unreferenced `incoming/` orphans older than 7 days).
-   - Runs a single SQLite transaction that upserts all referenced `blobs` placeholders **first** (satisfying foreign keys), then applies monotonic upserts to `contacts`, `messages`, `message_attachments`, `articles`, `article_refs`, and `statements`.
-   - Drains `index_dirty` into Tantivy before returning exit code `0`.
-4. **Cleanup on Mac:** on exit code `0`, Mac deletes the transmitted `outbox/*.jsonl` and `staged/` files and advances `state.json`. On any non-zero exit (offline, timeout, disk full), Mac keeps the files untouched and retries cleanly on the next tick.
-5. **Disaster catch-up after restoring an old Linux backup:** run `wx-db wechat sync --since <last_backup_date>` on Mac; monotonic upsert cleanly replays any missing messages and media without duplicate state machines.
-
-### 5.2 Concurrency & Web UI
-
-- **Single `write.lock`:** every mutating CLI (`ingest`, `fetch-articles`, `import-html`, `import-csv`, `enrich`, `purge-*`, `rebuild`, `repair`, `snapshot`) acquires `write.lock` via blocking `flock`.
-- **Optional `wx-db web`:** opens `archive.db` read-only in SQLite WAL mode and reads Tantivy searchers (reloading on demand). Adding a note/tag or confirming a purge in the UI briefly takes `write.lock` for milliseconds.
-- **No frontend build chain:** `wx-db web` serves embedded HTML templates and minimal vanilla JS from the single Rust binary (unified global search, room facets, infinite-scroll context view, recalled badges, collapsible forwarded records, lazy SILK→Opus voice playback with clickable timed transcripts, offline article reader with drag-and-drop `.mhtml` completion, and a minimal 4-item health badge).
+- **Late `server_id` backfill**: Messages initially captured without a server ID use `loc:<batch>:<room>:<local_id>` and carry `source_key`. When the server ID arrives on a later tick, the row upgrades in place to `srv:<room>:<server_id>` while preserving its `id`, annotations, and attachments.
+- **Recall preservation**: Both in-place recall flags and `msg_type = 10002` `<revokemsg><newmsgid>` notices set `recalled = 1` without overwriting existing non-empty `text`.
+- **Attachment quality lattice**: `none < thumb < original`. A thumbnail never downgrades an archived original; pending upgrades on Mac are tracked for 30 days and skip re-decoding unless a higher-quality file appears on disk.
+- **Article state protection**: Once `capture_state = 'complete'`, later `deleted`, `blocked`, or `failed` observations cannot overwrite archived HTML or `body_text` unless explicitly forced (`import-html --force`).
+- **Article URL deduplication vs. signature preservation**: `canonical_key` normalizes to `mp:<__biz>:<mid>:<idx>` (or `mp:s:<slug>`) for deduplication, while `canonical_url` preserves `sn` and `chksm` query parameters required by `mp.weixin.qq.com` to serve full HTML without `wappoc_appmsgcaptcha` redirects.
+- **8-site blob reference counting**: Before physically deleting any blob during `purge-record`, `archive.db` counts references across `message_attachments.blob_sha256`, `message_attachments.thumb_sha256`, `contacts.avatar_sha256`, `emoticons.blob_sha256`, `articles.html_sha256`, `json_each(articles.assets_json)`, `json_each(moments.media_json)`, and `statements.blob_sha256`.
 
 ---
 
-## 6. Codebase Structure & Refactoring Plan
+## 6. macOS WeChat 4.2.1 Read-Only Collector
 
-The project remains **one main Rust binary crate** organized into clean modules, with the existing billing analytics frozen in an optional workspace member (`crates/wx-ledger/`) so it compiles and runs only when explicitly needed.
+The collector never modifies WeChat files, never requires disabling SIP, and never injects into the WeChat process:
 
-### Target Module Map
+1. **Key management**: The user-supplied 64-hex SQLCipher raw key is stored in macOS Keychain (`wx-db.wechat-key`) or `WX_DB_WECHAT_KEY`. The per-account V2 image AES key is auto-discovered from WeChat's `config.ini` (overrideable via `WX_DB_WECHAT_V2_KEY`), and the V2 XOR tail byte is detected by majority vote on JPEG `FF D9` endings in `msg/attach/`.
+2. **Ephemeral CoW decryption**: Changed `.db` + `-wal` pairs are cloned via APFS `cp -c` into a temporary directory, decrypted in pure Rust (SQLCipher 4.x: `PBKDF2-HMAC-SHA512` 256,000 rounds with salt cache, `HMAC-SHA512` verification, `AES-256-CBC` 4096-byte pages with 80-byte reserve, and two-phase WAL frame patching), validated with `PRAGMA quick_check(1)`, and deleted automatically on drop.
+3. **Fail-closed schema guard**: Every `Msg_<md5>` table is verified for required columns before scanning; unexpected schema changes abort without advancing cursors.
+4. **Media & rich extraction**: Decodes legacy XOR, V1, and V2 `.dat` images, unwraps WXGF containers to HEVC VPS/SPS NAL bitstreams (or embedded JPG/PNG), indexes `msg/{attach,video,file}` + `cache/*/Message/{Bubble,Thumb}` + `hardlink.db` + `media_*.db` SILK voices, and parses rich XML message types (stickers, video channels, mini-programs, links, transfers, red envelopes, locations, contact cards, VoIP, system/pat notices) into readable display text.
 
-```text
-src/
-├── main.rs            # Thin CLI: ingest, snapshot, verify, repair, purge-*, search, rebuild, web, wechat, fetch-articles, enrich
-├── db.rs              # 11-table archive.db, write.lock, monotonic upserts, purge & blocklist
-├── objects.rs         # Content-addressed objects/, incoming/ SHA-256 verification, verify & repair
-├── search.rs          # Thin Tantivy wrapper draining index_dirty (unified messages + articles)
-├── lexical/           # REUSED: mixed-clause-v1 Chinese analyzer, collectors, highlighting
-├── contacts.rs        # ~80-line in-memory pinyin + alias lookup (replaces 2,544-line Tantivy contacts)
-├── wechat/            # NEW: macOS 4.2.1 APFS clonefile, stateless pure-Rust decrypt, 4-way extract, .dat/WXGF/SILK decode
-├── articles/          # REUSED + NEW: ~150-line push XML extractor, polite HTTP fetcher, body.rs, mhtml.rs
-├── media.rs           # REUSED + NEW: media_http.rs Range streaming + lazy SILK->Opus / WXGF->WebP derivatives
-├── enrich.rs          # NEW: decoupled external CLI/HTTP runner for OCR (Vision/PaddleOCR) and whisper.cpp
-└── web.rs             # Embedded HTML/JS local reader (read-only WAL + notes/tags/purge)
-crates/
-└── wx-ledger/         # FROZEN OPTIONAL: existing CSV/money/reconcile/export finance engine
-```
+---
 
-### Existing 41.7k-Line Codebase Disposition
+## 7. Search, Playable Derivatives & Local AI Enrichment
 
-- **Reuse directly (~6,200 lines):** `src/lexical/{analyzer,collector,schema}.rs`, `src/article/{body,preflight}.rs`, `src/mhtml.rs`, `src/media_http.rs`, plus `src/ledger/*` frozen inside `crates/wx-ledger/`.
-- **Retire (~19,500 lines):** 23-table `src/journal*`, custom backup `src/protection*` & `src/protected*`, dual-DB `src/catalog*` & `src/model.rs` & `src/publication*`, daemon `src/owner*` & `src/relay.rs` & `src/inbox.rs` & `src/web/readers.rs`, Tantivy `src/contacts*`, `src/snapshots*`, `src/push/*` (replaced by ~150-line extractor), and `age`/`hmac` dependencies.
-- **Rewrite slim + add missing core (~5,500–6,500 lines):** `db.rs`, `objects.rs`, `search.rs`, `contacts.rs`, `web.rs`, `main.rs`, plus the three previously missing production capabilities: `wechat/`, `articles/fetch.rs`, and `enrich.rs` + ~40-line Restic backup/alert shell script.
+### Unified Tantivy Search & Contacts
+- `views/tantivy` is a symlink to `tantivy-<timestamp>/`, containing `messages/`, `articles/`, and `moments/` sub-indexes built on the `mixed-clause-v1` Chinese/mixed-script analyzer (`src/lexical.rs`).
+- Supports chronological or relevance ranking, room/sender/date/kind filters, room facets, `--same-image` OCR matching, and exclusion clauses.
+- `wx-db web` holds a read-only `SearchReader` that refreshes every 60 seconds and transparently detects atomic symlink swaps after `wx-db rebuild`.
+- Contact lookup (`src/contacts.rs`) loads current and historical aliases into an in-memory index supporting literal, full pinyin, and pinyin-initial queries.
 
-### Delivery Sequence
+### Lazy Media Derivatives
+- `GET /blob/<sha256>` inspects file magic bytes and lazily transcodes into `views/derivatives/<xx>/<sha256>.{ogg,webp}` using per-hash singleflight locking:
+  - WeChat SILK v3 (`\x02#!SILK_V3` or `#!SILK_V3`) -> strips optional `0x02`, decodes via `silk-v3-decoder -Fs_API 24000`, encodes Ogg Opus via `ffmpeg`.
+  - Raw Annex-B HEVC (from WXGF) or HEIC -> decodes via `ffmpeg` (with `-f hevc` for raw HEVC) to WebP.
+- `?raw=1` always streams the untouched original blob with full HTTP `Range` (`206 Partial Content`) support.
 
-1. **Phase 1 — Minimal Core & Search:** implement the new `archive.db` schema, monotonic `ingest`, `objects/` verification/repair, `purge-*`, unified Tantivy wrapper (reusing `src/lexical/*`), ~80-line in-memory contact search, and `snapshot`. Move `src/ledger/*` into `crates/wx-ledger/`.
-2. **Phase 2 — WeChat 4.2.1 Mac Collector & Sync:** implement `src/wechat/*` (`wx-db wechat doctor`, stateless temp decryption, 4-way extraction, media decoding, `thumb -> original` upgrade tracking, and `rsync` + `ssh ingest` sync).
-3. **Phase 3 — Official-Account Offline Solidification:** implement `wx-db fetch-articles` (allowlisted polite fetcher + `body.rs` anti-captcha filtering + partial image retry) and wire up `mhtml.rs` manual completion.
-4. **Phase 4 — Reader, Media Playback, Restic Ops & Optional Enrichment:** deliver the lean `wx-db web` reader, lazy SILK→Opus / WXGF→WebP transcoding, ~40-line Restic backup + webhook alert script, and `wx-db enrich` for OCR/Whisper.
+### Decoupled Local AI Enrichment (`wx-db enrich` + `wx-db-enrich`)
+- `wx-db enrich` scans eligible present blobs (`min_bytes`, optional `--room` / `--since`), skips hashes already recorded in `local_state.json`, normalizes SILK to 16 kHz mono WAV for `--kind transcript` and raw HEVC/HEIC to PNG for `--kind ocr`, invokes `--cmd` or `--endpoint`, writes results into `blobs`, and marks every referencing message dirty for immediate Tantivy re-indexing.
+- The companion Docker sidecar (`ops/enrich-sidecar/`) provides `POST /ocr` via `rapidocr-onnxruntime` (PP-OCRv4 ONNX on CPU, using `cv2.imdecode` to tolerate padded image tails) and `POST /transcribe` via `whisper.cpp` (`whisper-cli` + persisted `ggml-small-q5_1.bin`), exposed only on the internal Docker network.
+
+---
+
+## 8. Integrity, Backups & Security Model
+
+- **Integrity**: `wx-db verify` hashes every `status = 'present'` blob against its SHA-256 filename and records any corrupt hash in `local_state.json`. `wx-db repair <file>` parks damaged bytes under `objects/.suspect/` and restores the verified copy.
+- **Restic backups**: `wx-db snapshot <dest> --corrupt-exclude <file>` creates an atomic SQLite Online Backup copy and writes a Restic exclude list for any known corrupt blobs. `ops/backup-restic.sh` snapshots the DB and runs `restic backup` (tagging `degraded` if exclusions are non-empty so one bad blob never blocks ongoing backups).
+- **Security model**:
+  - `wx-db` is designed for a single owner on loopback (`127.0.0.1:8787`) or a trusted private LAN.
+  - **Current HTTP API status**: `wx-db web` currently serves **unauthenticated plaintext HTTP** (no TLS termination and no bearer token / session login). Do **not** expose port `8787` to the public Internet or untrusted networks without placing it behind a reverse proxy with TLS and authentication (e.g., Caddy, Nginx, or Tailscale Serve) or adding API token middleware.
