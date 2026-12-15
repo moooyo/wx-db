@@ -2,21 +2,44 @@
 **/*.rs.bk
 .DS_Store
 
-# Archive roots, bundles and producer state are private, including their indexes.
+# Archive roots and generated runtime state (never commit)
 /wx-archive/
-**/catalog/current
-**/catalog/*/
-**/indexes/messages/
-**/objects/
-**/staged-objects/
-**/facts.sqlite
-**/facts.sqlite-*
-**/manifest.json
-
-# Local runtime databases & secrets (never commit)
+archive.db
+archive.db-*
 *.db
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite-*
+objects/
+incoming/
+views/
+write.lock
+local_state.json
+meta.json
+
+# macOS collector spool, GUI config, and app bundles
+gui-config.json
+state.json
+outbox/
+staged/
+collect.lock
+*.app/
+
+# Secrets, private exports, media, models, and logs
 *.key
+*.pem
+*.p12
 .env
 .env.*
+*.mhtml
+*.mht
+*.csv
+*.jsonl
+*.dat
+*.silk
+*.wav
+*.log
+models/
+*.bin
+.claude/settings.local.json

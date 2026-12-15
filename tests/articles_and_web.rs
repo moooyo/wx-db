@@ -320,11 +320,26 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
     let r2 = fetch::fetch_pending(&mut db, &policy, 10).await?;
     assert_eq!(r2.completed, 1);
 
-    // Fetch pending emoticon original from local mock CDN into `objects/`.
+    // Emoticon fetcher blocks loopback/private IPs by default (SSRF protection).
+    let blocked_em = em_fetch::fetch_pending(
+        &mut db,
+        &EmoticonFetchPolicy {
+            allowed_hosts: vec!["127.0.0.1".into()],
+            delay_ms: 0,
+            ..Default::default()
+        },
+        10,
+    )
+    .await?;
+    assert_eq!(blocked_em.downloaded, 0);
+    assert_eq!(blocked_em.failed, 1);
+
+    // Fetch pending emoticon original from local mock CDN into `objects/` when allow_private_ips is enabled.
     let em_rep = em_fetch::fetch_pending(
         &mut db,
         &EmoticonFetchPolicy {
             allowed_hosts: vec!["127.0.0.1".into()],
+            allow_private_ips: true,
             delay_ms: 0,
             ..Default::default()
         },
@@ -505,7 +520,8 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
         .await?;
     assert_eq!(prof["shared_rooms"].as_array().unwrap().len(), 1);
 
-    // 5. Verify optional Bearer / X-API-Token / Cookie token authentication middleware.
+    // 5. Verify optional Bearer / X-API-Token / Cookie token authentication middleware,
+    //    security headers, Secure cookie behind HTTPS proxy, and login rate limiting.
     let auth_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let auth_addr = auth_listener.local_addr()?;
     let auth_router =
@@ -513,6 +529,24 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
     tokio::spawn(async move {
         let _ = axum::serve(auth_listener, auth_router).await;
     });
+
+    let ui_resp = client.get(format!("http://{auth_addr}/")).send().await?;
+    assert_eq!(ui_resp.status(), 200);
+    assert_eq!(ui_resp.headers().get("x-frame-options").unwrap(), "DENY");
+    assert_eq!(
+        ui_resp.headers().get("referrer-policy").unwrap(),
+        "no-referrer"
+    );
+    assert_eq!(
+        ui_resp.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    assert!(ui_resp
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()?
+        .contains("frame-ancestors 'none'"));
 
     assert_eq!(
         client
@@ -557,6 +591,21 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
             .status(),
         200
     );
+    // Behind an HTTPS reverse proxy, Set-Cookie must carry Secure.
+    let https_login = client
+        .post(format!("http://{auth_addr}/api/auth/login"))
+        .header("X-Forwarded-Proto", "https")
+        .json(&serde_json::json!({"token": "secret-tok-123"}))
+        .send()
+        .await?;
+    assert_eq!(https_login.status(), 200);
+    assert!(https_login
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()?
+        .contains("Secure"));
+
     let login = client
         .post(format!("http://{auth_addr}/api/auth/login"))
         .json(&serde_json::json!({"token": "secret-tok-123"}))
@@ -581,6 +630,22 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
             .status(),
         200
     );
+
+    // Repeated invalid login attempts trigger 429 Too Many Requests.
+    for _ in 0..10 {
+        let r = client
+            .post(format!("http://{auth_addr}/api/auth/login"))
+            .json(&serde_json::json!({"token": "bad"}))
+            .send()
+            .await?;
+        assert_eq!(r.status(), 401);
+    }
+    let blocked = client
+        .post(format!("http://{auth_addr}/api/auth/login"))
+        .json(&serde_json::json!({"token": "secret-tok-123"}))
+        .send()
+        .await?;
+    assert_eq!(blocked.status(), 429);
 
     Ok(())
 }

@@ -1,7 +1,10 @@
 //! macOS Keychain & environment variable key storage (zero SIP disabling or injection).
 use std::env;
 #[cfg(target_os = "macos")]
-use std::process::Command;
+use std::{
+    io::Write,
+    process::{Command, Stdio},
+};
 
 use anyhow::{bail, ensure, Context, Result};
 
@@ -22,34 +25,56 @@ pub fn parse_raw_key(hex_str: &str) -> Result<[u8; 32]> {
     Ok(arr)
 }
 
+fn validate_account_name(account: &str) -> Result<&str> {
+    let trimmed = account.trim();
+    ensure!(!trimmed.is_empty(), "account name must not be empty");
+    ensure!(
+        trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '@')),
+        "account name contains invalid characters"
+    );
+    Ok(trimmed)
+}
+
 /// Store the user-supplied 64-hex WeChat database key in macOS Keychain.
+/// Uses `security -i` over stdin so the key never appears in process `argv`.
 pub fn store_key(account: &str, hex_str: &str) -> Result<()> {
     let _ = parse_raw_key(hex_str)?;
-    ensure!(!account.trim().is_empty(), "account name must not be empty");
+    let acct = validate_account_name(account)?;
     #[cfg(target_os = "macos")]
     {
-        let status = Command::new("security")
-            .args([
-                "add-generic-password",
-                "-U",
-                "-s",
-                KEYCHAIN_SERVICE,
-                "-a",
-                account.trim(),
-                "-w",
-                hex_str.trim(),
-            ])
-            .status()
+        let mut child = Command::new("security")
+            .arg("-i")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
             .context("failed to invoke macOS `security` CLI")?;
+        {
+            let mut stdin = child
+                .stdin
+                .take()
+                .context("failed to open stdin for `security -i`")?;
+            writeln!(
+                stdin,
+                "add-generic-password -U -s {KEYCHAIN_SERVICE} -a {acct} -w {}",
+                hex_str.trim()
+            )?;
+        }
+        let out = child
+            .wait_with_output()
+            .context("failed to wait for macOS `security` CLI")?;
         ensure!(
-            status.success(),
-            "macOS Keychain `security add-generic-password` exited with {status}"
+            out.status.success(),
+            "macOS Keychain `security -i` exited with {}",
+            out.status
         );
         Ok(())
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (KEYCHAIN_SERVICE, account);
+        let _ = (KEYCHAIN_SERVICE, acct);
         bail!("Keychain storage is only supported on macOS; set WX_DB_WECHAT_KEY env var instead");
     }
 }
@@ -61,6 +86,7 @@ pub fn load_key(account: &str) -> Result<[u8; 32]> {
             return parse_raw_key(&env_key);
         }
     }
+    let acct = validate_account_name(account)?;
     #[cfg(target_os = "macos")]
     {
         let out = Command::new("security")
@@ -70,15 +96,15 @@ pub fn load_key(account: &str) -> Result<[u8; 32]> {
                 "-s",
                 KEYCHAIN_SERVICE,
                 "-a",
-                account.trim(),
+                acct,
             ])
             .output()
             .context("failed to invoke macOS `security` CLI")?;
         if !out.status.success() {
             bail!(
                 "WeChat key not found in macOS Keychain for account {:?} (run `wx-db wechat key-set --account {}` or set WX_DB_WECHAT_KEY)",
-                account,
-                account
+                acct,
+                acct
             );
         }
         let hex_str =
@@ -87,7 +113,7 @@ pub fn load_key(account: &str) -> Result<[u8; 32]> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (KEYCHAIN_SERVICE, account);
+        let _ = (KEYCHAIN_SERVICE, acct);
         bail!("set WX_DB_WECHAT_KEY environment variable on non-macOS hosts");
     }
 }

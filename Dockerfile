@@ -43,7 +43,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=builder /src/target/release/wx-db /usr/local/bin/wx-db
 COPY --from=silk-builder /usr/local/bin/silk-v3-decoder /usr/local/bin/silk-v3-decoder
 COPY ops/backup-restic.sh /usr/local/bin/wx-db-backup-restic.sh
-RUN chmod +x /usr/local/bin/wx-db /usr/local/bin/wx-db-backup-restic.sh
+RUN chmod +x /usr/local/bin/wx-db /usr/local/bin/wx-db-backup-restic.sh \
+    && useradd --system --create-home --uid 1000 --shell /usr/sbin/nologin wxdb
 
 VOLUME ["/data/wx-db"]
 EXPOSE 8787

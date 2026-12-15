@@ -145,7 +145,8 @@ fn render_document(doc: &article::Document, assets: &BTreeMap<String, String>) -
                     .slot
                     .as_deref()
                     .and_then(|s| img_by_slot.get(s).copied().flatten())
-                    .and_then(|u| assets.get(u));
+                    .and_then(|u| assets.get(u))
+                    .filter(|h| objects::validate_sha256(h).is_ok());
                 out.push_str("<figure>");
                 if let Some(hash) = sha {
                     out.push_str(&format!(
@@ -192,4 +193,23 @@ pub fn escape_html(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_document_rejects_malicious_asset_hash() {
+        let html = br#"<html><body><div id="js_content"><p>hello</p><img data-src="https://mmbiz.qpic.cn/a.png"></div></body></html>"#;
+        let doc = article::extract(html).expect("extract");
+        let mut assets = BTreeMap::new();
+        assets.insert(
+            "https://mmbiz.qpic.cn/a.png".to_string(),
+            "deadbeef\" onerror=\"alert(1)".to_string(),
+        );
+        let rendered = render_document(&doc, &assets);
+        assert!(!rendered.contains("onerror"));
+        assert!(rendered.contains("Image unavailable offline"));
+    }
 }

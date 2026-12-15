@@ -2,12 +2,17 @@
 use std::{
     collections::BTreeMap,
     fs,
-    net::{IpAddr, ToSocketAddrs},
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
+    sync::Arc,
     time::Duration,
 };
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use reqwest::{redirect::Policy, Client};
+use reqwest::{
+    dns::{Addrs, Name, Resolve, Resolving},
+    redirect::Policy,
+    Client,
+};
 use serde::Serialize;
 use url::Url;
 
@@ -296,6 +301,39 @@ pub fn is_valid_image(bytes: &[u8]) -> bool {
     )
 }
 
+/// Custom reqwest DNS resolver that rejects any non-public IP at connect time,
+/// preventing DNS-rebinding TOCTOU between preflight validation and socket connect.
+pub(crate) struct PublicIpResolver;
+
+impl Resolve for PublicIpResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?
+                .collect();
+            if addrs.is_empty() {
+                return Err(std::io::Error::other(format!(
+                    "DNS lookup returned no addresses for {host}"
+                ))
+                .into());
+            }
+            for addr in &addrs {
+                if is_non_public_ip(addr.ip()) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("refusing non-public IP {} for host {host}", addr.ip()),
+                    )
+                    .into());
+                }
+            }
+            let iter: Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 fn build_client(policy: &FetchPolicy) -> Result<Client> {
     let allowed = policy.allowed_hosts.clone();
     let allow_priv = policy.allow_private_ips;
@@ -308,11 +346,13 @@ fn build_client(policy: &FetchPolicy) -> Result<Client> {
         }
         attempt.follow()
     });
-    Client::builder()
+    let mut builder = Client::builder()
         .redirect(redirect)
-        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-        .build()
-        .context("failed to build HTTP client")
+        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+    if !allow_priv {
+        builder = builder.dns_resolver(Arc::new(PublicIpResolver));
+    }
+    builder.build().context("failed to build HTTP client")
 }
 
 async fn fetch_bounded(
@@ -388,22 +428,68 @@ fn validate_target_url(url: &Url, allowed_hosts: &[String], allow_private_ips: b
     Ok(())
 }
 
-fn is_non_public_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_non_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
+            let o = v4.octets();
             v4.is_private()
                 || v4.is_loopback()
                 || v4.is_link_local()
                 || v4.is_broadcast()
                 || v4.is_unspecified()
                 || v4.is_multicast()
+                || v4.is_documentation()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xc0) == 64) // CGNAT / Tailscale 100.64.0.0/10
+                || (o[0] == 198 && (o[1] & 0xfe) == 18) // Benchmark 198.18.0.0/15
+                || o[0] >= 240 // Reserved / Class E
         }
         IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_non_public_ip(IpAddr::V4(mapped_v4));
+            }
+            let seg = v6.segments();
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || (seg[0] & 0xfe00) == 0xfc00 // Unique local fc00::/7
+                || (seg[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8) // Documentation 2001:db8::/32
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn non_public_ip_blocks_private_cgnat_and_v4_mapped_v6() {
+        assert!(is_non_public_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+        assert!(is_non_public_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2))));
+        assert!(is_non_public_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
+        assert!(is_non_public_ip(IpAddr::V4(Ipv4Addr::new(
+            100, 127, 255, 254
+        ))));
+        assert!(is_non_public_ip(IpAddr::V4(Ipv4Addr::new(
+            169, 254, 169, 254
+        ))));
+        assert!(is_non_public_ip(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))));
+        assert!(is_non_public_ip(IpAddr::V4(Ipv4Addr::new(240, 0, 0, 1))));
+        assert!(is_non_public_ip(IpAddr::V6(
+            "::ffff:127.0.0.1".parse::<Ipv6Addr>().unwrap()
+        )));
+        assert!(is_non_public_ip(IpAddr::V6(
+            "::ffff:10.0.0.5".parse::<Ipv6Addr>().unwrap()
+        )));
+        assert!(is_non_public_ip(IpAddr::V6(
+            "::ffff:100.64.1.2".parse::<Ipv6Addr>().unwrap()
+        )));
+        assert!(is_non_public_ip(IpAddr::V6(
+            "fc00::1".parse::<Ipv6Addr>().unwrap()
+        )));
+        assert!(!is_non_public_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+        assert!(!is_non_public_ip(IpAddr::V4(Ipv4Addr::new(100, 128, 0, 1))));
     }
 }

@@ -112,29 +112,22 @@ final class SyncManager {
         let uid = getuid()
         if enabled {
             let appPath = Bundle.main.bundlePath
-            let plist = """
-            <?xml version="1.0" encoding="UTF-8"?>
-            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-            <plist version="1.0">
-            <dict>
-              <key>Label</key>
-              <string>com.wx-db.gui</string>
-              <key>ProgramArguments</key>
-              <array>
-                <string>/usr/bin/open</string>
-                <string>-a</string>
-                <string>\(appPath)</string>
-              </array>
-              <key>RunAtLoad</key>
-              <true/>
-            </dict>
-            </plist>
-            """
+            let plistObj: [String: Any] = [
+                "Label": "com.wx-db.gui",
+                "ProgramArguments": ["/usr/bin/open", "-a", appPath],
+                "RunAtLoad": true,
+            ]
             try? FileManager.default.createDirectory(
                 at: plistURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
-            try? plist.write(to: plistURL, atomically: true, encoding: .utf8)
+            if let plistData = try? PropertyListSerialization.data(
+                fromPropertyList: plistObj,
+                format: .xml,
+                options: 0
+            ) {
+                try? plistData.write(to: plistURL, options: .atomic)
+            }
             Self.runSimple("/bin/launchctl", ["bootout", "gui/\(uid)/com.wx-db.gui"])
             Self.runSimple("/bin/launchctl", ["bootstrap", "gui/\(uid)", plistURL.path])
             // Disable the old headless CLI launchd job so only one sync scheduler runs.

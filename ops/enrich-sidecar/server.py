@@ -7,6 +7,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -21,6 +22,7 @@ WHISPER_BIN = os.environ.get("WHISPER_BIN", "/usr/local/bin/whisper-cli")
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "/models/ggml-small-q5_1.bin")
 WHISPER_LANG = os.environ.get("WHISPER_LANG", "zh")
 WHISPER_THREADS = os.environ.get("WHISPER_THREADS", "6")
+BIND_ADDR = os.environ.get("ENRICH_BIND", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8788"))
 
 _ocr_engine = None
@@ -114,14 +116,17 @@ class Handler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "whisper_model_ready": os.path.isfile(WHISPER_MODEL),
-                    "whisper_model": WHISPER_MODEL,
                 },
             )
         else:
             self._send_json(404, {"error": "not found"})
 
     def do_POST(self):
-        length = int(self.headers.get("Content-Length") or "0")
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            self._send_json(400, {"error": "invalid content length"})
+            return
         if length <= 0 or length > 64 * 1024 * 1024:
             self._send_json(400, {"error": "invalid content length"})
             return
@@ -134,9 +139,10 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._send_json(404, {"error": "unknown endpoint"})
         except Exception as exc:
-            self._send_json(500, {"error": str(exc)})
+            print(f"wx-db-enrich error on {self.path}: {exc}", file=sys.stderr, flush=True)
+            self._send_json(500, {"error": "processing failed"})
 
 
 if __name__ == "__main__":
-    print(f"wx-db-enrich listening on 0.0.0.0:{PORT}", flush=True)
-    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+    print(f"wx-db-enrich listening on {BIND_ADDR}:{PORT}", flush=True)
+    ThreadingHTTPServer((BIND_ADDR, PORT), Handler).serve_forever()

@@ -274,6 +274,10 @@ pub fn sync_to_remote(
     remote_bin: &str,
     since_ts: Option<i64>,
 ) -> Result<SyncReport> {
+    let ssh_host = validate_ssh_host(ssh_host)?;
+    let remote_root = validate_remote_path(remote_root, "remote_root")?;
+    let remote_bin = validate_remote_path(remote_bin, "remote_bin")?;
+
     let collected = collect_to_spool(wechat_dir, wxid, raw_key, spool_dir, since_ts)?;
     let _lock = lock_spool(spool_dir)?;
     let outbox_dir = spool_dir.join("outbox");
@@ -295,13 +299,14 @@ pub fn sync_to_remote(
     // Step 1: rsync staged blobs using --size-only --partial-dir=.rsync-partial --compare-dest=../objects/.
     if staged_dir.is_dir() && dir_has_files(&staged_dir) {
         let src_arg = format!("{}/", staged_dir.display());
-        let dst_arg = format!("{ssh_host}:{remote_root}/incoming/");
+        let dst_arg = format!("{ssh_host}:{}/incoming/", remote_root.trim_end_matches('/'));
         let status = Command::new("rsync")
             .args([
                 "-a",
                 "--size-only",
                 "--partial-dir=.rsync-partial",
                 "--compare-dest=../objects/",
+                "--",
             ])
             .arg(&src_arg)
             .arg(&dst_arg)
@@ -313,20 +318,17 @@ pub fn sync_to_remote(
     }
 
     // Step 2: pipe each outbox JSONL batch into `ssh <host> wx-db --root <remote_root> ingest`.
+    // Single-quote the remote binary and root path so the remote login shell cannot interpret metacharacters.
+    let remote_cmd = format!(
+        "{} --root {} ingest",
+        shell_single_quote(remote_bin),
+        shell_single_quote(remote_root)
+    );
     let mut delivered = 0usize;
     for batch in &batches {
         let input = File::open(batch)?;
         let status = Command::new("ssh")
-            .args([
-                "-T",
-                "-o",
-                "BatchMode=yes",
-                ssh_host,
-                remote_bin,
-                "--root",
-                remote_root,
-                "ingest",
-            ])
+            .args(["-T", "-o", "BatchMode=yes", "--", ssh_host, &remote_cmd])
             .stdin(Stdio::from(input))
             .status()
             .context("failed to execute `ssh`")?;
@@ -364,6 +366,36 @@ fn lock_spool(spool_dir: &Path) -> Result<File> {
     Ok(f)
 }
 
+fn validate_ssh_host(host: &str) -> Result<&str> {
+    let h = host.trim();
+    ensure!(!h.is_empty(), "ssh_host must not be empty");
+    ensure!(
+        !h.starts_with('-'),
+        "ssh_host must not start with '-' (option injection)"
+    );
+    ensure!(
+        h.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@' | ':')),
+        "ssh_host contains disallowed characters"
+    );
+    Ok(h)
+}
+
+fn validate_remote_path<'a>(path: &'a str, field: &str) -> Result<&'a str> {
+    let p = path.trim();
+    ensure!(!p.is_empty(), "{field} must not be empty");
+    ensure!(
+        p.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | '~')),
+        "{field} contains disallowed characters"
+    );
+    Ok(p)
+}
+
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 fn dir_has_files(dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
@@ -375,4 +407,21 @@ fn dir_has_files(dir: &Path) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod sync_validation_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_ssh_option_and_shell_injection() {
+        assert!(validate_ssh_host("-oProxyCommand=id").is_err());
+        assert!(validate_ssh_host("host;id").is_err());
+        assert!(validate_ssh_host("user@archive-host.local").is_ok());
+
+        assert!(validate_remote_path("/data/wx-db; rm -rf /", "remote_root").is_err());
+        assert!(validate_remote_path("/data/wx-db$(id)", "remote_root").is_err());
+        assert!(validate_remote_path("/data/wx-db", "remote_root").is_ok());
+        assert_eq!(shell_single_quote("/data/wx'db"), "'/data/wx'\\''db'");
+    }
 }

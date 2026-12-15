@@ -4,11 +4,11 @@
 //! and watching symlink swaps). Owner mutations (notes/tags, purge, MHTML upload) briefly
 //! acquire `write.lock` via `ArchiveDb::open`.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::SocketAddr,
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
@@ -22,6 +22,7 @@ use axum::{
     Router,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{
     articles::{import as article_import, render as article_render},
@@ -32,6 +33,9 @@ use crate::{
 };
 
 const EMBEDDED_UI: &str = include_str!("web_ui.html");
+const UI_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'";
+const LOGIN_RATE_WINDOW: Duration = Duration::from_secs(60);
+const LOGIN_MAX_FAILURES: usize = 10;
 
 struct WebState {
     root: PathBuf,
@@ -40,6 +44,7 @@ struct WebState {
     contacts: Mutex<ContactIndex>,
     derivatives: DerivativeCache,
     api_token: Option<String>,
+    login_failures: Mutex<VecDeque<Instant>>,
 }
 
 impl WebState {
@@ -58,6 +63,7 @@ impl WebState {
             contacts: Mutex::new(contacts),
             derivatives: DerivativeCache::default(),
             api_token: cleaned_token,
+            login_failures: Mutex::new(VecDeque::new()),
         }))
     }
 
@@ -126,7 +132,32 @@ pub fn build_router_with_token(root: PathBuf, api_token: Option<String>) -> Resu
             Arc::clone(&state),
             auth_middleware,
         ))
+        .layer(middleware::from_fn(security_headers_middleware))
         .with_state(state))
+}
+
+async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers
+        .entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    headers
+        .entry(header::X_FRAME_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("DENY"));
+    headers
+        .entry(header::REFERRER_POLICY)
+        .or_insert_with(|| HeaderValue::from_static("no-referrer"));
+    let is_html = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("text/html"));
+    if is_html {
+        headers
+            .entry(header::CONTENT_SECURITY_POLICY)
+            .or_insert_with(|| HeaderValue::from_static(UI_CSP));
+    }
+    resp
 }
 
 /// Start `wx-db web` on a local loopback or LAN address (default `127.0.0.1:8787`).
@@ -143,15 +174,37 @@ pub async fn serve(root: PathBuf, bind: SocketAddr, api_token: Option<String>) -
     Ok(())
 }
 
+/// Fixed-length constant-time comparison via SHA-256 digests so token length is not leaked by timing.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+    let da = Sha256::digest(a);
+    let db = Sha256::digest(b);
     let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
+    for (&x, &y) in da.iter().zip(db.iter()) {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+fn is_https_request(headers: &HeaderMap) -> bool {
+    if headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',')
+                .next()
+                .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
+        })
+    {
+        return true;
+    }
+    headers
+        .get(header::FORWARDED)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.to_ascii_lowercase()
+                .split(';')
+                .any(|part| part.trim() == "proto=https")
+        })
 }
 
 fn extract_request_token(headers: &HeaderMap) -> Option<&str> {
@@ -220,16 +273,49 @@ struct LoginBody {
     token: String,
 }
 
-async fn api_auth_login(State(st): State<Arc<WebState>>, Json(body): Json<LoginBody>) -> Response {
+async fn api_auth_login(
+    State(st): State<Arc<WebState>>,
+    headers: HeaderMap,
+    Json(body): Json<LoginBody>,
+) -> Response {
     let Some(expected) = st.api_token.as_deref() else {
         return Json(serde_json::json!({ "ok": true, "auth_enabled": false })).into_response();
     };
+    let now = Instant::now();
+    {
+        let mut fails = st.login_failures.lock().expect("login_failures lock");
+        while fails
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > LOGIN_RATE_WINDOW)
+        {
+            fails.pop_front();
+        }
+        if fails.len() >= LOGIN_MAX_FAILURES {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, HeaderValue::from_static("60"))],
+                "too many failed login attempts",
+            )
+                .into_response();
+        }
+    }
     if !constant_time_eq(expected.as_bytes(), body.token.trim().as_bytes()) {
+        let mut fails = st.login_failures.lock().expect("login_failures lock");
+        fails.push_back(now);
         return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
     }
+    st.login_failures
+        .lock()
+        .expect("login_failures lock")
+        .clear();
+
+    let secure_attr = if is_https_request(&headers) {
+        "; Secure"
+    } else {
+        ""
+    };
     let cookie = format!(
-        "wx_db_token={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000",
-        expected
+        "wx_db_token={expected}; Path=/; HttpOnly; SameSite=Strict{secure_attr}; Max-Age=2592000"
     );
     let mut resp = Json(serde_json::json!({ "ok": true, "auth_enabled": true })).into_response();
     if let Ok(val) = HeaderValue::from_str(&cookie) {
@@ -238,17 +324,28 @@ async fn api_auth_login(State(st): State<Arc<WebState>>, Json(body): Json<LoginB
     resp
 }
 
-async fn api_auth_logout() -> Response {
+async fn api_auth_logout(headers: HeaderMap) -> Response {
+    let secure_attr = if is_https_request(&headers) {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie = format!("wx_db_token=; Path=/; HttpOnly; SameSite=Strict{secure_attr}; Max-Age=0");
     let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
-    resp.headers_mut().insert(
-        header::SET_COOKIE,
-        HeaderValue::from_static("wx_db_token=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"),
-    );
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, val);
+    }
     resp
 }
 
 fn err_resp(err: anyhow::Error) -> Response {
-    (StatusCode::BAD_REQUEST, err.to_string()).into_response()
+    eprintln!("wx-db web request error: {err:#}");
+    (StatusCode::BAD_REQUEST, "request failed").into_response()
+}
+
+fn not_found_resp(err: anyhow::Error) -> Response {
+    eprintln!("wx-db web not-found error: {err:#}");
+    (StatusCode::NOT_FOUND, "not found").into_response()
 }
 
 async fn api_status(State(st): State<Arc<WebState>>) -> Response {
@@ -448,7 +545,7 @@ async fn api_article_read(
     match ArchiveDb::open_readonly(&st.root).and_then(|db| article_render::render_offline(&db, id))
     {
         Ok(v) => Json(v).into_response(),
-        Err(e) => (StatusCode::NOT_FOUND, e.to_string()).into_response(),
+        Err(e) => not_found_resp(e),
     }
 }
 
@@ -484,7 +581,7 @@ async fn api_message_context(
         Ok(enrich_messages(rows, &cmap, &tmap, &smap, &rmap))
     }) {
         Ok(v) => Json(v).into_response(),
-        Err(e) => (StatusCode::NOT_FOUND, e.to_string()).into_response(),
+        Err(e) => not_found_resp(e),
     }
 }
 

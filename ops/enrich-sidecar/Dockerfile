@@ -41,12 +41,15 @@ RUN pip install --no-cache-dir \
 
 COPY --from=whisper-builder /usr/local/bin/whisper-cli /usr/local/bin/whisper-cli
 COPY server.py /app/server.py
+RUN useradd --system --create-home --uid 1000 --shell /usr/sbin/nologin wxdb \
+    && chown -R wxdb:wxdb /app
 
 ENV WHISPER_MODEL=/models/ggml-small-q5_1.bin \
     WHISPER_LANG=zh \
     WHISPER_THREADS=6 \
     PORT=8788
 
+USER wxdb
 VOLUME ["/models"]
 EXPOSE 8788
 
