@@ -1179,7 +1179,7 @@ pub struct BlobInput {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContactInput {
     pub handle: String,
-    #[serde(default = "default_person_kind")]
+    #[serde(rename = "contact_kind", default = "default_person_kind")]
     pub kind: String,
     #[serde(default)]
     pub alias_id: Option<String>,

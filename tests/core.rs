@@ -488,3 +488,27 @@ fn same_image_ocr_incoming_verify_snapshot_repair_and_purge() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn ingest_record_jsonl_roundtrip_has_no_tag_collision() -> Result<()> {
+    let contact = IngestRecord::Contact(ContactInput {
+        handle: "wxid_demo".into(),
+        kind: "group".into(),
+        alias_id: Some("demo".into()),
+        nickname: Some("测试群".into()),
+        remark: None,
+        avatar_sha256: None,
+        room_nicknames: vec![],
+        raw_json: None,
+    });
+    let json = serde_json::to_string(&contact)?;
+    let decoded: IngestRecord = serde_json::from_str(&json)?;
+    match decoded {
+        IngestRecord::Contact(c) => {
+            assert_eq!(c.handle, "wxid_demo");
+            assert_eq!(c.kind, "group");
+        }
+        _ => panic!("expected Contact"),
+    }
+    Ok(())
+}
