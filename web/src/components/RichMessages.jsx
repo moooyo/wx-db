@@ -166,14 +166,24 @@ export function RichMessageBody({
 
     // 2. Merged Forward -> 3-Card Liquid Glass Stack (49, 19)
     if (fwdItems.length > 0) {
-      const title = m.text?.split('\n')[0] || '合并转发';
+      const title = m.text?.split('\n')[0] || '聊天记录';
+      const fmtPreview = (fi) => {
+        const isLink = fi.datatype === '5' || Boolean(fi.url);
+        const isNested = fi.datatype === '17' || (Array.isArray(fi.items) && fi.items.length > 0);
+        const body = fi.text || fi.title || '';
+        if (isLink && !body.startsWith('[链接]')) return `[链接] ${body}`;
+        if (isNested && !body.startsWith('[聊天记录]')) return `[聊天记录] ${fi.title || body}`;
+        return body;
+      };
       return (
         <div class="rm-stack-wrap">
           <span class="rm-stack-back2" aria-hidden="true" />
           <span class="rm-stack-back1" aria-hidden="true" />
           <SheenCard
             className="rm-stack-front"
-            onClick={(e) => onOpenForward(title, fwdItems, e.currentTarget.getBoundingClientRect())}
+            onClick={(e) =>
+              onOpenForward(title, fwdItems, e.currentTarget.getBoundingClientRect(), m.attachments || [], m.id)
+            }
           >
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontWeight: 600, color: 'var(--ink)' }}>
@@ -185,7 +195,7 @@ export function RichMessageBody({
             {fwdItems.slice(0, 2).map((fi, i) => (
               <div key={i} class="subtle truncate" style={{ fontSize: 'var(--fs-meta)' }}>
                 {fi.sender ? `${fi.sender}：` : ''}
-                {fi.text}
+                {fmtPreview(fi)}
               </div>
             ))}
           </SheenCard>
@@ -523,6 +533,10 @@ export function RichMessageBody({
         return (m.attachments || []).map((a) => {
           // Live Photo video is paired onto the main image card — never render as a standalone file row
           if (a.role === 'live_video' || a.slot === 'main_live_video') {
+            return null;
+          }
+          // Merged-forward child attachments (`fwd_*`) are shown inside ForwardPopover instead of duplicating outside
+          if (m.msg_type === 49 && m.sub_type === 19 && fwdItems.length > 0 && a.slot?.startsWith('fwd_')) {
             return null;
           }
 

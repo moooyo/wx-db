@@ -794,8 +794,8 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
                                     setOcrOpen((prev) => ({ ...prev, [key]: !prev[key] }))
                                   }
                                   onOpenLightbox={onOpenLightbox}
-                                  onOpenForward={(title, items, rect) =>
-                                    setForwardPop({ title, items, rect })
+                                  onOpenForward={(title, items, rect, attachments, messageId) =>
+                                    setForwardPop({ title, items, rect, attachments, messageId })
                                   }
                                   onJumpToMessage={jumpToMessage}
                                 />
@@ -908,8 +908,12 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
         <ForwardPopover
           title={forwardPop.title}
           items={forwardPop.items}
+          attachments={forwardPop.attachments}
+          roomId={roomId}
+          messageId={forwardPop.messageId}
           anchorRect={forwardPop.rect}
           onClose={() => setForwardPop(null)}
+          onOpenLightbox={onOpenLightbox}
         />
       )}
     </div>

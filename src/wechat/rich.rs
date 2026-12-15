@@ -582,42 +582,21 @@ pub fn extract_reply_preview(xml: &str) -> Option<(String, String)> {
 }
 
 /// Extract outer title and structured forwarded chat items from a `(49, 19)` merged-forward XML,
-/// unpacking the nested `<recorditem><![CDATA[<recordinfo>...</recordinfo>]]></recorditem>` payload.
+/// recursively unpacking nested `<recorditem><![CDATA[<recordinfo>...</recordinfo>]]></recorditem>`
+/// as well as directly nested `<recordxml><recordinfo><datalist><dataitem>` trees.
 pub fn extract_forwarded_record(xml: &str) -> (Option<String>, Vec<serde_json::Value>) {
     let mut reader = Reader::from_str(xml);
     let mut stack = Vec::new();
     let mut outer_title = None;
     let mut recorditem_xml = String::new();
-    let mut direct_items = Vec::new();
-    let mut cur_name = String::new();
-    let mut cur_time = String::new();
-    let mut cur_desc = String::new();
-    let mut in_dataitem = false;
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
-                if tag == "dataitem" {
-                    in_dataitem = true;
-                    cur_name.clear();
-                    cur_time.clear();
-                    cur_desc.clear();
-                }
                 stack.push(tag);
             }
-            Ok(Event::End(e)) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
-                if tag == "dataitem" && in_dataitem {
-                    in_dataitem = false;
-                    if !cur_desc.is_empty() || !cur_name.is_empty() {
-                        direct_items.push(serde_json::json!({
-                            "sender": cur_name,
-                            "time": cur_time,
-                            "text": cur_desc,
-                        }));
-                    }
-                }
+            Ok(Event::End(_)) => {
                 stack.pop();
             }
             Ok(Event::Text(e)) => {
@@ -626,18 +605,10 @@ pub fn extract_forwarded_record(xml: &str) -> (Option<String>, Vec<serde_json::V
                     if !s.is_empty() {
                         if stack.last().map(String::as_str) == Some("recorditem") {
                             recorditem_xml.push_str(s);
-                        } else if !in_dataitem
-                            && stack.ends_with(&["appmsg".into(), "title".into()])
+                        } else if stack.ends_with(&["appmsg".into(), "title".into()])
                             && outer_title.is_none()
                         {
                             outer_title = Some(s.to_string());
-                        } else if in_dataitem {
-                            match stack.last().map(String::as_str) {
-                                Some("sourcename") => cur_name = s.to_string(),
-                                Some("sourcetime") => cur_time = s.to_string(),
-                                Some("datadesc") => cur_desc = s.to_string(),
-                                _ => {}
-                            }
                         }
                     }
                 }
@@ -648,18 +619,10 @@ pub fn extract_forwarded_record(xml: &str) -> (Option<String>, Vec<serde_json::V
                 if !s.is_empty() {
                     if stack.last().map(String::as_str) == Some("recorditem") {
                         recorditem_xml.push_str(s);
-                    } else if !in_dataitem
-                        && stack.ends_with(&["appmsg".into(), "title".into()])
+                    } else if stack.ends_with(&["appmsg".into(), "title".into()])
                         && outer_title.is_none()
                     {
                         outer_title = Some(s.to_string());
-                    } else if in_dataitem {
-                        match stack.last().map(String::as_str) {
-                            Some("sourcename") => cur_name = s.to_string(),
-                            Some("sourcetime") => cur_time = s.to_string(),
-                            Some("datadesc") => cur_desc = s.to_string(),
-                            _ => {}
-                        }
                     }
                 }
             }
@@ -669,97 +632,202 @@ pub fn extract_forwarded_record(xml: &str) -> (Option<String>, Vec<serde_json::V
         buf.clear();
     }
     let items = if !recorditem_xml.is_empty() {
-        parse_recordinfo_items(&recorditem_xml)
+        parse_recordinfo_items_depth(&recorditem_xml, 0)
     } else {
-        direct_items
+        parse_recordinfo_items_depth(xml, 0)
     };
     (outer_title, items)
 }
 
-fn parse_recordinfo_items(inner_xml: &str) -> Vec<serde_json::Value> {
+const MAX_FORWARD_NESTING_DEPTH: usize = 12;
+
+#[derive(Default)]
+struct ForwardItemFrame {
+    datatype: String,
+    dataid: String,
+    sender: String,
+    time: String,
+    title: String,
+    desc: String,
+    url: String,
+    ext: String,
+    nested_recorditem_xml: String,
+    nested_title: String,
+    children: Vec<serde_json::Value>,
+    in_recordinfo: bool,
+}
+
+impl ForwardItemFrame {
+    fn into_json(mut self, depth: usize) -> Option<serde_json::Value> {
+        if !self.nested_recorditem_xml.is_empty() && depth < MAX_FORWARD_NESTING_DEPTH {
+            let mut from_cdata =
+                parse_recordinfo_items_depth(&self.nested_recorditem_xml, depth + 1);
+            self.children.append(&mut from_cdata);
+        }
+
+        let is_nested = self.datatype == "17" || !self.children.is_empty();
+        let is_link = self.datatype == "5" || !self.url.is_empty();
+
+        let primary_title = if !self.title.is_empty() {
+            self.title.clone()
+        } else if !self.nested_title.is_empty() {
+            self.nested_title.clone()
+        } else {
+            String::new()
+        };
+
+        let text = if is_link {
+            if !primary_title.is_empty() {
+                primary_title.clone()
+            } else if !self.desc.is_empty() {
+                self.desc.clone()
+            } else {
+                "[链接]".to_string()
+            }
+        } else if is_nested {
+            if !self.desc.is_empty() {
+                self.desc.clone()
+            } else if !primary_title.is_empty() {
+                primary_title.clone()
+            } else {
+                "[聊天记录]".to_string()
+            }
+        } else if !self.desc.is_empty() {
+            self.desc.clone()
+        } else if !primary_title.is_empty() {
+            primary_title.clone()
+        } else {
+            match self.datatype.as_str() {
+                "2" => "[图片]".to_string(),
+                "3" => "[语音]".to_string(),
+                "4" => "[视频]".to_string(),
+                "5" => "[链接]".to_string(),
+                "8" => "[文件]".to_string(),
+                "17" => "[聊天记录]".to_string(),
+                "19" => "[小程序]".to_string(),
+                "22" | "23" => "[视频号]".to_string(),
+                _ => String::new(),
+            }
+        };
+
+        if text.is_empty() && self.sender.is_empty() && self.children.is_empty() {
+            return None;
+        }
+
+        let mut obj = serde_json::Map::new();
+        obj.insert("sender".into(), serde_json::Value::String(self.sender));
+        obj.insert("time".into(), serde_json::Value::String(self.time));
+        obj.insert("text".into(), serde_json::Value::String(text));
+        if !self.datatype.is_empty() {
+            obj.insert("datatype".into(), serde_json::Value::String(self.datatype));
+        }
+        if !self.dataid.is_empty() {
+            obj.insert("dataid".into(), serde_json::Value::String(self.dataid));
+        }
+        if !primary_title.is_empty() {
+            obj.insert("title".into(), serde_json::Value::String(primary_title));
+        }
+        if is_link && !self.desc.is_empty() && self.desc != self.title {
+            obj.insert("desc".into(), serde_json::Value::String(self.desc));
+        }
+        if !self.url.is_empty() {
+            obj.insert("url".into(), serde_json::Value::String(self.url));
+        }
+        if !self.ext.is_empty() {
+            obj.insert("ext".into(), serde_json::Value::String(self.ext));
+        }
+        if !self.children.is_empty() {
+            obj.insert("items".into(), serde_json::Value::Array(self.children));
+        }
+        Some(serde_json::Value::Object(obj))
+    }
+}
+
+fn parse_recordinfo_items_depth(inner_xml: &str, depth: usize) -> Vec<serde_json::Value> {
+    if depth > MAX_FORWARD_NESTING_DEPTH || inner_xml.trim().is_empty() {
+        return Vec::new();
+    }
     let mut reader = Reader::from_str(inner_xml);
-    let mut stack = Vec::new();
-    let mut items = Vec::new();
-    let mut cur_name = String::new();
-    let mut cur_time = String::new();
-    let mut cur_desc = String::new();
-    let mut cur_title = String::new();
-    let mut cur_type = String::new();
-    let mut in_dataitem = false;
+    let mut stack: Vec<String> = Vec::new();
+    let mut frames: Vec<ForwardItemFrame> = Vec::new();
+    let mut items: Vec<serde_json::Value> = Vec::new();
     let mut buf = Vec::new();
+
+    let feed_text = |stack: &[String], frames: &mut [ForwardItemFrame], s: &str| {
+        let Some(frame) = frames.last_mut() else {
+            return;
+        };
+        let Some(cur_tag) = stack.last().map(String::as_str) else {
+            return;
+        };
+        match cur_tag {
+            "recorditem" => frame.nested_recorditem_xml.push_str(s),
+            "sourcename" if frame.sender.is_empty() => frame.sender = s.to_string(),
+            "sourcetime" if frame.time.is_empty() => frame.time = s.to_string(),
+            "datatitle" if frame.title.is_empty() => frame.title = s.to_string(),
+            "datadesc" if frame.desc.is_empty() => frame.desc = s.to_string(),
+            "title" if frame.in_recordinfo && frame.nested_title.is_empty() => {
+                frame.nested_title = s.to_string();
+            }
+            "link" if frame.url.is_empty() => frame.url = s.to_string(),
+            "datafmt" if frame.ext.is_empty() => frame.ext = s.to_string(),
+            _ => {}
+        }
+    };
+
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
                 if tag == "dataitem" {
-                    in_dataitem = true;
-                    cur_name.clear();
-                    cur_time.clear();
-                    cur_desc.clear();
-                    cur_title.clear();
-                    cur_type.clear();
+                    let mut frame = ForwardItemFrame::default();
                     for a in e.attributes().flatten() {
                         if a.key.as_ref().eq_ignore_ascii_case(b"datatype") {
-                            cur_type = String::from_utf8_lossy(&a.value).into_owned();
+                            frame.datatype = String::from_utf8_lossy(&a.value).into_owned();
+                        } else if a.key.as_ref().eq_ignore_ascii_case(b"dataid") {
+                            frame.dataid = String::from_utf8_lossy(&a.value).into_owned();
                         }
+                    }
+                    frames.push(frame);
+                } else if tag == "recordinfo" {
+                    if let Some(frame) = frames.last_mut() {
+                        frame.in_recordinfo = true;
                     }
                 }
                 stack.push(tag);
             }
             Ok(Event::End(e)) => {
                 let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
-                if tag == "dataitem" && in_dataitem {
-                    in_dataitem = false;
-                    let text = if !cur_desc.is_empty() {
-                        cur_desc.clone()
-                    } else if !cur_title.is_empty() {
-                        cur_title.clone()
-                    } else {
-                        match cur_type.as_str() {
-                            "2" => "[图片]".to_string(),
-                            "3" => "[语音]".to_string(),
-                            "4" => "[视频]".to_string(),
-                            "5" => "[链接]".to_string(),
-                            "8" => "[文件]".to_string(),
-                            "17" => "[聊天记录]".to_string(),
-                            _ => String::new(),
+                if tag == "dataitem" {
+                    if let Some(frame) = frames.pop() {
+                        if let Some(val) = frame.into_json(depth + frames.len()) {
+                            if let Some(parent) = frames.last_mut() {
+                                parent.children.push(val);
+                            } else {
+                                items.push(val);
+                            }
                         }
-                    };
-                    if !text.is_empty() || !cur_name.is_empty() {
-                        items.push(serde_json::json!({
-                            "sender": cur_name,
-                            "time": cur_time,
-                            "text": text,
-                        }));
+                    }
+                } else if tag == "recordinfo" {
+                    if let Some(frame) = frames.last_mut() {
+                        frame.in_recordinfo = false;
                     }
                 }
                 stack.pop();
             }
-            Ok(Event::Text(e)) if in_dataitem => {
+            Ok(Event::Text(e)) => {
                 if let Ok(t) = e.unescape() {
                     let s = t.trim();
                     if !s.is_empty() {
-                        match stack.last().map(String::as_str) {
-                            Some("sourcename") => cur_name = s.to_string(),
-                            Some("sourcetime") => cur_time = s.to_string(),
-                            Some("datadesc") => cur_desc = s.to_string(),
-                            Some("datatitle") => cur_title = s.to_string(),
-                            _ => {}
-                        }
+                        feed_text(&stack, &mut frames, s);
                     }
                 }
             }
-            Ok(Event::CData(e)) if in_dataitem => {
+            Ok(Event::CData(e)) => {
                 let raw = String::from_utf8_lossy(e.as_ref());
                 let s = raw.trim();
                 if !s.is_empty() {
-                    match stack.last().map(String::as_str) {
-                        Some("sourcename") => cur_name = s.to_string(),
-                        Some("sourcetime") => cur_time = s.to_string(),
-                        Some("datadesc") => cur_desc = s.to_string(),
-                        Some("datatitle") => cur_title = s.to_string(),
-                        _ => {}
-                    }
+                    feed_text(&stack, &mut frames, s);
                 }
             }
             Ok(Event::Eof) | Err(_) => break,
@@ -880,5 +948,80 @@ mod tests {
             &caps,
         );
         assert_eq!(gift.readable_text.as_deref(), Some("[微信礼物] 一起来抽奖"));
+    }
+
+    #[test]
+    fn parses_forwarded_links_media_ids_and_nested_records() {
+        // 1. Links + image dataid + direct <recordxml> 2-level nested forward
+        let xml = r#"<msg><appmsg><title>群聊的聊天记录</title><recorditem><![CDATA[
+            <recordinfo><datalist>
+                <dataitem datatype="5" dataid="id_link1">
+                    <sourcename>江城子</sourcename>
+                    <sourcetime>2026-12-10 07:17:00</sourcetime>
+                    <datatitle>快捷支付单笔满一千享2倍积分</datatitle>
+                    <datadesc>活动期间报名即享双倍积分</datadesc>
+                    <weburlitem><link>https://example.com/promo-2x</link></weburlitem>
+                </dataitem>
+                <dataitem datatype="2" dataid="id_img1">
+                    <sourcename>林知夏</sourcename>
+                    <sourcetime>2026-12-10 07:18:00</sourcetime>
+                </dataitem>
+                <dataitem datatype="17" dataid="id_nested1">
+                    <sourcename>陈一舟</sourcename>
+                    <sourcetime>2026-12-10 07:19:00</sourcetime>
+                    <datatitle>早期讨论记录</datatitle>
+                    <datadesc>王可: 先按方案B推进</datadesc>
+                    <recordxml><recordinfo><title>早期讨论记录</title><datalist>
+                        <dataitem datatype="1" dataid="id_inner1">
+                            <sourcename>王可</sourcename>
+                            <sourcetime>2026-12-09 20:10:00</sourcetime>
+                            <datadesc>先按方案B推进</datadesc>
+                        </dataitem>
+                        <dataitem datatype="17" dataid="id_nested2">
+                            <sourcename>周屿</sourcename>
+                            <sourcetime>2026-12-09 20:11:00</sourcetime>
+                            <datatitle>第三层备忘</datatitle>
+                            <recordxml><recordinfo><datalist>
+                                <dataitem datatype="1" dataid="id_deep">
+                                    <sourcename>周屿</sourcename>
+                                    <sourcetime>2026-12-08 18:00:00</sourcetime>
+                                    <datadesc>最深层关键词_NESTED_OK</datadesc>
+                                </dataitem>
+                            </datalist></recordinfo></recordxml>
+                        </dataitem>
+                    </datalist></recordinfo></recordxml>
+                </dataitem>
+            </datalist></recordinfo>
+        ]]></recorditem></appmsg></msg>"#;
+
+        let (title, items) = extract_forwarded_record(xml);
+        assert_eq!(title.as_deref(), Some("群聊的聊天记录"));
+        assert_eq!(items.len(), 3);
+
+        assert_eq!(items[0]["datatype"], "5");
+        assert_eq!(items[0]["sender"], "江城子");
+        assert_eq!(items[0]["text"], "快捷支付单笔满一千享2倍积分");
+        assert_eq!(items[0]["desc"], "活动期间报名即享双倍积分");
+        assert_eq!(items[0]["url"], "https://example.com/promo-2x");
+
+        assert_eq!(items[1]["datatype"], "2");
+        assert_eq!(items[1]["dataid"], "id_img1");
+        assert_eq!(items[1]["text"], "[图片]");
+
+        assert_eq!(items[2]["datatype"], "17");
+        assert_eq!(items[2]["title"], "早期讨论记录");
+        let lvl2 = items[2]["items"].as_array().unwrap();
+        assert_eq!(lvl2.len(), 2);
+        assert_eq!(lvl2[0]["text"], "先按方案B推进");
+        let lvl3 = lvl2[1]["items"].as_array().unwrap();
+        assert_eq!(lvl3.len(), 1);
+        assert_eq!(lvl3[0]["text"], "最深层关键词_NESTED_OK");
+
+        // 2. CDATA-escaped <recorditem> inside <dataitem datatype="17">
+        let cdata_nested = r#"<msg><appmsg><title>外层记录</title><recorditem><![CDATA[<recordinfo><datalist><dataitem datatype="17"><sourcename>Alice</sourcename><datatitle>内层记录</datatitle><recorditem>&lt;recordinfo&gt;&lt;datalist&gt;&lt;dataitem datatype="1"&gt;&lt;sourcename&gt;Bob&lt;/sourcename&gt;&lt;datadesc&gt;转义嵌套正文&lt;/datadesc&gt;&lt;/dataitem&gt;&lt;/datalist&gt;&lt;/recordinfo&gt;</recorditem></dataitem></datalist></recordinfo>]]></recorditem></appmsg></msg>"#;
+        let (_, citems) = extract_forwarded_record(cdata_nested);
+        assert_eq!(citems.len(), 1);
+        assert_eq!(citems[0]["items"][0]["sender"], "Bob");
+        assert_eq!(citems[0]["items"][0]["text"], "转义嵌套正文");
     }
 }

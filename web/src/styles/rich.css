@@ -609,6 +609,202 @@
   color: #FFFFFF;
 }
 
+/* ---- Recursive ForwardPopover viewer (links, nested drill-down, inline media) ---- */
+.fwd-crumb {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 10px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--line-inner);
+}
+.fwd-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 10px 0 6px;
+  border: 0;
+  border-radius: 9999px;
+  background: var(--sunken);
+  color: var(--jade-ink);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.fwd-back:hover { background: var(--jade-tint); }
+.fwd-list {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.fwd-row {
+  padding: 10px 12px;
+  border-radius: 13px;
+  background: var(--sunken);
+  font-size: var(--fs-small);
+}
+.fwd-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+}
+.fwd-who { font-size: var(--fs-meta); color: var(--ink); }
+.fwd-time { font-size: var(--fs-micro); }
+.fwd-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--ink-2);
+  line-height: 1.55;
+}
+.fwd-link-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 11px;
+  background: #FFFFFF;
+  box-shadow: var(--ring-soft);
+  color: inherit;
+  text-decoration: none;
+  transition: box-shadow 160ms ease, background-color 160ms ease;
+}
+.fwd-link-card:not(.static):hover {
+  background: var(--hover-2);
+  box-shadow: inset 0 0 0 1px rgba(10, 125, 79, .28);
+}
+.fwd-link-ico {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--jade-tint);
+  color: var(--jade);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+.fwd-link-title {
+  font-size: var(--fs-small);
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.4;
+}
+.fwd-link-desc {
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 2px;
+  line-height: 1.4;
+}
+.fwd-link-host {
+  font-size: 11px;
+  color: var(--subtle);
+  margin-top: 3px;
+}
+.fwd-nested-card {
+  width: 100%;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 11px;
+  background: #FFFFFF;
+  box-shadow: var(--ring-soft), 0 4px 12px -8px rgba(15, 23, 42, .14);
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.fwd-nested-card:disabled { cursor: default; opacity: .8; }
+.fwd-nested-card:not(:disabled):hover {
+  box-shadow: inset 0 0 0 1px rgba(10, 125, 79, .30), 0 6px 16px -8px rgba(10, 125, 79, .18);
+}
+.fwd-nested-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.fwd-nested-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--fs-small);
+  font-weight: 600;
+  color: var(--ink);
+}
+.fwd-nested-cnt {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 11px;
+  color: var(--jade-ink);
+}
+.fwd-nested-previews {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+}
+.fwd-inline-img {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  border-radius: 10px;
+  overflow: hidden;
+  cursor: zoom-in;
+  display: block;
+  max-width: 220px;
+}
+.fwd-inline-img img {
+  display: block;
+  width: 100%;
+  max-height: 160px;
+  object-fit: cover;
+}
+.fwd-inline-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: #FFFFFF;
+  box-shadow: var(--ring-soft);
+  color: var(--ink);
+  font-size: var(--fs-meta);
+  max-width: 100%;
+}
+.fwd-inline-file:hover { background: var(--hover-2); }
+.fwd-extra-media {
+  margin-top: 4px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line-inner);
+}
+.fwd-extra-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.fwd-extra-thumb {
+  width: 72px;
+  height: 72px;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  overflow: hidden;
+  cursor: zoom-in;
+  background: var(--sunken);
+}
+.fwd-extra-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
 /* ---- Optical Blur Reveal for OCR text & Recalled Veil ---- */
 .rm-ocr-reveal {
   margin-top: 6px;

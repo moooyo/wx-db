@@ -415,6 +415,36 @@ def seed(root: str, bin_path: str) -> None:
         msg("hike@chatroom", 128, "wxid_cyz", 49, 2001, base_day3 + 1020, 28, "[微信红包] 周末顺利登顶，发个小红包", raw={
             "content": "<msg><appmsg><type>2001</type><wcpayinfo><sendertitle>周末顺利登顶，发个小红包</sendertitle></wcpayinfo></appmsg></msg>"
         }),
+        # Merged forward containing clickable links + inline forwarded image
+        msg("hike@chatroom", 129, "wxid_me", 49, 19, base_day3 + 1140, 29, "群聊的聊天记录", outgoing=True, fwd=[
+            {
+                "sender": "江城子",
+                "time": "2026-12-15 07:17",
+                "datatype": "5",
+                "title": "快捷支付单笔满一千享2倍积分",
+                "text": "快捷支付单笔满一千享2倍积分",
+                "desc": "本月报名即可参与，户外装备与机酒消费均计入积分。",
+                "url": "https://example.com/demo/promo-2x",
+            },
+            {
+                "sender": "江城子",
+                "time": "2026-12-15 07:17",
+                "datatype": "5",
+                "title": "快捷支付单笔满五千享3倍积分",
+                "text": "快捷支付单笔满五千享3倍积分",
+                "desc": "适合大额装备拼单，月底统一入账。",
+                "url": "https://example.com/demo/promo-3x",
+            },
+            {
+                "sender": "林知夏",
+                "time": "2026-12-15 07:19",
+                "datatype": "2",
+                "dataid": "demo_fwd_img_1",
+                "text": "[图片]",
+            },
+        ], atts=[
+            {"slot": "fwd_0", "role": "image", "quality": "original", "blob_sha256": imgs[3][0], "thumb_sha256": imgs[3][0], "filename": "demo_fwd_img_1", "width": 300, "height": 200}
+        ]),
     ])
 
     records.extend([
@@ -451,6 +481,54 @@ def seed(root: str, bin_path: str) -> None:
         msg("design@chatroom", 304, "wxid_cyz", 49, 2001, 1796200000, 4, "[微信红包] 版本上线大吉", raw={
             "content": "<msg><appmsg><type>2001</type><wcpayinfo><sendertitle>版本上线大吉</sendertitle></wcpayinfo></appmsg></msg>"
         }),
+        # Multi-level nested merged forward (3 levels deep: L1 -> L2 -> L3)
+        msg("design@chatroom", 305, "wxid_lzx", 49, 19, 1796300000, 5, "产品评审与历史讨论记录", fwd=[
+            {
+                "sender": "陈一舟",
+                "time": "2026-12-12 14:20",
+                "datatype": "5",
+                "title": "Apple Liquid Glass 人机界面规范摘录",
+                "text": "Apple Liquid Glass 人机界面规范摘录",
+                "desc": "纯白内容层与悬浮玻璃导航层的分层实践要点。",
+                "url": "https://developer.apple.com/design/human-interface-guidelines/",
+            },
+            {
+                "sender": "林知夏",
+                "time": "2026-12-12 14:22",
+                "datatype": "17",
+                "title": "早期交互方案讨论",
+                "text": "陈一舟：底栏统一 52px 正圆胶囊",
+                "items": [
+                    {
+                        "sender": "陈一舟",
+                        "time": "2026-12-10 19:05",
+                        "datatype": "1",
+                        "text": "底栏统一 52px 全圆角液态玻璃胶囊，右侧搜索保持独立正圆。",
+                    },
+                    {
+                        "sender": "我",
+                        "time": "2026-12-10 19:08",
+                        "datatype": "17",
+                        "title": "核心动效参数备忘（第 3 层）",
+                        "text": "弹簧刚度 k=195，阻尼 c=15.2",
+                        "items": [
+                            {
+                                "sender": "我",
+                                "time": "2026-12-08 11:30",
+                                "datatype": "1",
+                                "text": "分段胶囊 WebGL2 三通道色散系数 1.12 / 1.00 / 0.88，静止零 GPU 占用。",
+                            },
+                            {
+                                "sender": "陈一舟",
+                                "time": "2026-12-08 11:34",
+                                "datatype": "1",
+                                "text": "确认，全站画布改为纯白 #FFFFFF，仅悬浮控件保留液态玻璃材质。",
+                            },
+                        ],
+                    },
+                ],
+            },
+        ]),
         msg("wxid_mom", 401, "wxid_mom", 1, 0, 1796800000, 1, "周末去爬北高峰注意保暖，早上山里温度低，记得吃早饭。"),
         msg("wxid_mom", 402, "wxid_mom", 34, 0, 1796800120, 2, "", atts=[
             {"slot": "0", "role": "voice", "quality": "original", "blob_sha256": wav2[0], "duration_ms": 5000}
