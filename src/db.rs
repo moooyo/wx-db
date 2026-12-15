@@ -2917,7 +2917,7 @@ fn upsert_attachment_tx(
             "UPDATE message_attachments SET
                quality = ?3,
                blob_sha256 = ?4,
-               thumb_sha256 = COALESCE(thumb_sha256, ?5),
+               thumb_sha256 = COALESCE(?5, thumb_sha256),
                filename = COALESCE(filename, ?6),
                duration_ms = COALESCE(duration_ms, ?7),
                width = COALESCE(width, ?8),

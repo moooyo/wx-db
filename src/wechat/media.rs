@@ -148,7 +148,13 @@ pub fn decode_dat(
         let aes_size = u32::from_le_bytes(raw[6..10].try_into().unwrap()) as usize;
         let xor_size = u32::from_le_bytes(raw[10..14].try_into().unwrap()) as usize;
         let body = &raw[V1_V2_HEADER_LEN..];
-        let aes_padded = aes_size.div_ceil(16) * 16;
+        // PKCS7 padding always appends 1..=16 bytes, so an exact 16-byte multiple
+        // (such as WeChat's standard aes_size = 1024) occupies aes_size + 16 bytes.
+        let aes_padded = if aes_size == 0 {
+            0
+        } else {
+            aes_size + (16 - (aes_size % 16))
+        };
         ensure!(
             aes_padded <= body.len() && xor_size <= body.len() - aes_padded,
             "invalid V1/V2 .dat sizes (aes={aes_size}, xor={xor_size}, body={})",
@@ -439,6 +445,33 @@ mod tests {
         assert_eq!(&dec_v2[..4], &[0x89, 0x50, 0x4E, 0x47]);
         assert_eq!(&dec_v2[4..7], b"MID");
         assert_eq!(&dec_v2[7..9], &[0xAA, 0xBB]);
+
+        // 2b. V2 with aes_size an exact multiple of 16 (full 16-byte 0x10 PKCS7 block,
+        // matching WeChat 4.2.1's standard aes_size = 1024 -> 1040 ciphertext bytes).
+        let mut blk0 = [0u8; 16];
+        blk0[..4].copy_from_slice(&[0xFF, 0xD8, 0xFF, 0xE0]);
+        blk0[4..16].copy_from_slice(b"0123456789AB");
+        let mut blk1 = [16u8; 16]; // full PKCS7 padding block
+        cipher.encrypt_block(GenericArray::from_mut_slice(&mut blk0));
+        cipher.encrypt_block(GenericArray::from_mut_slice(&mut blk1));
+
+        let mut v2_exact = Vec::new();
+        v2_exact.extend_from_slice(V2_MAGIC);
+        v2_exact.extend_from_slice(&16u32.to_le_bytes()); // aes_size = 16 -> 32 padded bytes
+        v2_exact.extend_from_slice(&2u32.to_le_bytes()); // xor_size = 2
+        v2_exact.push(1);
+        v2_exact.extend_from_slice(&blk0);
+        v2_exact.extend_from_slice(&blk1);
+        v2_exact.extend_from_slice(b"MID");
+        v2_exact.extend_from_slice(&[0xFF ^ 0x1B, 0xD9 ^ 0x1B]);
+
+        let (dec_exact, mime_exact) = decode_dat(&v2_exact, Some(v2_key), Some(0x1B))?;
+        assert_eq!(mime_exact, "image/jpeg");
+        assert_eq!(dec_exact.len(), 16 + 3 + 2);
+        assert_eq!(&dec_exact[..4], &[0xFF, 0xD8, 0xFF, 0xE0]);
+        assert_eq!(&dec_exact[4..16], b"0123456789AB");
+        assert_eq!(&dec_exact[16..19], b"MID");
+        assert_eq!(&dec_exact[19..21], &[0xFF, 0xD9]);
 
         // 3. WXGF with embedded JPEG.
         let mut wxgf = b"wxgf\x00\x01\x02\x03".to_vec();
