@@ -32,6 +32,9 @@ impl Default for EmoticonFetchPolicy {
                 "szextshort.weixin.qq.com".into(),
                 "res.wx.qq.com".into(),
                 "wx.qlogo.cn".into(),
+                ".wechat.com".into(),
+                ".weixin.qq.com".into(),
+                ".qpic.cn".into(),
             ],
             delay_ms: 150,
             timeout_secs: 15,
@@ -231,10 +234,14 @@ async fn download_allowlisted(
     );
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
     ensure!(
-        policy
-            .allowed_hosts
-            .iter()
-            .any(|h| h.eq_ignore_ascii_case(&host)),
+        policy.allowed_hosts.iter().any(|h| {
+            let h_lc = h.to_ascii_lowercase();
+            if h_lc.starts_with('.') {
+                host.ends_with(&h_lc)
+            } else {
+                host == h_lc
+            }
+        }),
         "host {host} not in allowlist"
     );
     let resp = client.get(url).send().await?;
