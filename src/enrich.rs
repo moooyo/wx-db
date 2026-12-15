@@ -71,7 +71,7 @@ pub async fn run_enrich(db: &mut ArchiveDb, opts: &EnrichOptions) -> Result<Enri
         "b.transcript_text"
     };
 
-    let mut sql = "SELECT DISTINCT b.sha256
+    let mut sql = "SELECT b.sha256
          FROM blobs b
          JOIN message_attachments ma ON ma.blob_sha256 = b.sha256
          JOIN messages m ON m.id = ma.message_id
@@ -88,26 +88,32 @@ pub async fn run_enrich(db: &mut ArchiveDb, opts: &EnrichOptions) -> Result<Enri
     if opts.room.is_some() {
         sql.push_str(" AND m.room_id = ?4");
     }
-    sql.push_str(" ORDER BY m.sent_ts DESC LIMIT ?5");
-
-    let candidates: Vec<String> = {
-        let mut stmt = db.conn().prepare(&sql)?;
-        let rows = stmt
-            .query_map(
-                rusqlite::params![
-                    opts.min_bytes as i64,
-                    role_filter,
-                    opts.since.unwrap_or(0),
-                    opts.room.as_deref().unwrap_or(""),
-                    opts.limit as i64
-                ],
-                |r| r.get::<_, String>(0),
-            )?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows
-    };
+    sql.push_str(" GROUP BY b.sha256 ORDER BY MAX(m.sent_ts) DESC");
 
     let mut state = db.load_local_state()?;
+    let candidates: Vec<String> = {
+        let mut stmt = db.conn().prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params![
+            opts.min_bytes as i64,
+            role_filter,
+            opts.since.unwrap_or(0),
+            opts.room.as_deref().unwrap_or(""),
+        ])?;
+        let mut out = Vec::with_capacity(opts.limit.min(1024));
+        while let Some(r) = rows.next()? {
+            let sha: String = r.get(0)?;
+            let attempt_key = format!("{}:{sha}", opts.kind);
+            if !opts.force && state.enrich_attempts.contains_key(&attempt_key) {
+                continue;
+            }
+            out.push(sha);
+            if out.len() >= opts.limit {
+                break;
+            }
+        }
+        out
+    };
+
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(120))
         .build()?;
@@ -115,9 +121,6 @@ pub async fn run_enrich(db: &mut ArchiveDb, opts: &EnrichOptions) -> Result<Enri
 
     for sha in candidates {
         let attempt_key = format!("{}:{sha}", opts.kind);
-        if !opts.force && state.enrich_attempts.contains_key(&attempt_key) {
-            continue;
-        }
         report.scanned += 1;
         let path = objects::object_path(db.paths(), &sha)?;
         if !path.is_file() {
