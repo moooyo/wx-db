@@ -36,7 +36,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .rail {
   flex: 0 0 var(--rail-w);
   width: var(--rail-w);
-  background: var(--paper-2);
+  background: #FFFFFF;
   border-right: 1px solid var(--line-pane);
   display: flex;
   flex-direction: column;
@@ -293,7 +293,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   flex: 0 0 var(--list-w);
   width: var(--list-w);
   min-width: 280px;
-  background: var(--paper-2);
+  background: #FFFFFF;
   border-right: 1px solid var(--line-pane);
   display: flex;
   flex-direction: column;
@@ -333,8 +333,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 }
 .room-item:hover { background: var(--hover); }
 .room-item.active {
-  background: var(--card);
-  box-shadow: var(--selected);
+  background: var(--sunken);
+  box-shadow: none;
 }
 .room-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .room-row1 { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -369,12 +369,16 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   height: 64px;
   padding: 0 20px;
   border-bottom: 1px solid var(--line-pane);
-  background: var(--paper-2);
+  background: rgba(255, 255, 255, .78);
+  backdrop-filter: blur(26px) saturate(185%);
+  -webkit-backdrop-filter: blur(26px) saturate(185%);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   flex: 0 0 auto;
+  position: relative;
+  z-index: 6;
 }
 .chat-header-id {
   display: flex;
@@ -442,7 +446,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   border-radius: var(--r-msg);
   transition: background-color 140ms ease;
 }
-.msg-row:hover { background: var(--card); box-shadow: var(--ring-soft); }
+.msg-row:hover { background: var(--hover-2); box-shadow: none; }
 .msg-row.recalled { opacity: .62; }
 .msg-row.system {
   justify-content: center;
@@ -489,14 +493,16 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   display: flex;
   align-items: center;
   gap: 2px;
-  padding: 3px;
-  border-radius: 11px;
-  background: var(--card);
-  box-shadow: var(--float);
+  padding: 3px 4px;
+  border-radius: 9999px;
+  background: var(--glass-bg-elevated);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  box-shadow: var(--glass-rim), var(--glass-shadow);
   opacity: 0;
   pointer-events: none;
   transform: translateY(-2px) scale(.96);
-  transition: opacity 150ms ease, transform 180ms var(--ease-press);
+  transition: opacity 160ms ease, transform 220ms var(--ease-press);
 }
 .msg-row:hover .msg-tools,
 .msg-row:focus-within .msg-tools,
@@ -1033,7 +1039,9 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   max-width: calc(100vw - 24px);
   max-height: calc(100vh - 24px);
   overflow-y: auto;
-  background: var(--card);
+  background: rgba(255, 255, 255, .86);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
   box-shadow: var(--float);
   border-radius: var(--r-float);
   padding: 18px;

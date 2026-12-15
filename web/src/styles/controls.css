@@ -22,14 +22,11 @@
   height: 38px;
   padding: 0 14px;
   border: 0;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, .86);
-  backdrop-filter: blur(14px) saturate(1.4);
-  -webkit-backdrop-filter: blur(14px) saturate(1.4);
-  box-shadow:
-    inset 0 1px 0 #FFFFFF,
-    inset 0 0 0 1px var(--line-soft),
-    0 6px 18px -12px rgba(17, 17, 16, .22);
+  border-radius: 9999px;
+  background: var(--glass-bg);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  box-shadow: var(--glass-rim), 0 6px 18px -12px rgba(15, 23, 42, .12);
   color: var(--ink);
   font-size: var(--fs-small);
   font-weight: 500;
@@ -667,20 +664,17 @@
 }
 .rtb-pill {
   pointer-events: auto;
-  height: 40px;
+  height: 42px;
   max-width: min(560px, calc(100% - 24px));
   padding: 0 8px 0 10px;
-  border-radius: 999px;
+  border-radius: 9999px;
   display: inline-flex;
   align-items: center;
   gap: 9px;
-  background: rgba(255, 255, 255, .82);
-  backdrop-filter: blur(22px) saturate(1.7);
-  -webkit-backdrop-filter: blur(22px) saturate(1.7);
-  box-shadow:
-    inset 0 1px 0 #FFFFFF,
-    inset 0 0 0 1px rgba(17, 17, 16, .08),
-    0 16px 36px -14px rgba(17, 17, 16, .24);
+  background: var(--glass-bg);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  box-shadow: var(--glass-rim), var(--glass-shadow);
 }
 .rtb-ring {
   flex-shrink: 0;
@@ -756,13 +750,13 @@
   align-items: center;
   gap: 5px;
   padding: 3px;
-  border-radius: 999px;
-  background: rgba(240, 241, 237, .88);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+  border-radius: 9999px;
+  background: rgba(242, 244, 247, .82);
+  backdrop-filter: blur(20px) saturate(160%);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
   box-shadow:
-    inset 0 1px 2px rgba(17, 17, 16, .06),
-    inset 0 0 0 1px var(--line-soft);
+    inset 0 1px 1.5px rgba(15, 23, 42, .04),
+    inset 0 0 0 0.5px rgba(15, 23, 42, .065);
 }
 .efp-seg {
   position: relative;

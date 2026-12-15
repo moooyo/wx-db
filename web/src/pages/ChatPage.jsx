@@ -536,33 +536,28 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
           )}
         </div>
 
-        {/* Floating Apple Liquid Glass Bottom Dock: Segmented Capsule + Detached Morphing Search Pill */}
+        {/* Floating Apple Liquid Glass Bottom Dock: Semicircular Tab Bar + Detached Circular Morphing Search */}
         <div class="chat-float-dock">
           {searchOpen && (
-            <div class="morph-quick-chips">
-              {[
-                { value: 'all', label: '全部' },
-                { value: 'pinned', label: '置顶' },
-                { value: 'group', label: '群聊' },
-                { value: 'biz', label: '公众号' },
-              ].map((ch, idx) => (
-                <button
-                  key={ch.value}
-                  type="button"
-                  class={`chip press ${roomFilter === ch.value ? 'active' : ''}`}
-                  style={{ animationDelay: `${idx * 45}ms` }}
-                  onClick={() => setRoomFilter(ch.value)}
-                >
-                  {ch.label}
-                </button>
-              ))}
+            <div class="morph-quick-bar">
+              <SegmentedControl
+                ariaLabel="搜索范围筛选"
+                value={roomFilter}
+                onChange={setRoomFilter}
+                items={[
+                  { value: 'all', label: '全部' },
+                  { value: 'pinned', label: '置顶' },
+                  { value: 'group', label: '群聊' },
+                  { value: 'biz', label: '公众号' },
+                ]}
+              />
             </div>
           )}
 
           <div class="chat-dock-row">
             <div
               class={`chat-dock-tabs ${searchOpen ? 'hidden-for-search' : ''}`}
-              style={{ marginRight: '52px' }}
+              style={{ marginRight: '62px' }}
             >
               <SegmentedControl
                 ariaLabel="会话筛选"
@@ -586,11 +581,11 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
                   title="搜索联系人、群、公众号"
                   onClick={() => setSearchOpen(true)}
                 >
-                  <Search size={17} aria-hidden="true" />
+                  <Search size={18} strokeWidth={1.9} aria-hidden="true" />
                 </button>
               ) : (
                 <>
-                  <Search size={15} class="subtle" style={{ flexShrink: 0 }} aria-hidden="true" />
+                  <Search size={16} class="subtle" style={{ flexShrink: 0 }} aria-hidden="true" />
                   <input
                     ref={searchInputRef}
                     type="text"
@@ -610,8 +605,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
                   />
                   <button
                     type="button"
-                    class="icon-btn"
-                    style={{ width: '28px', height: '28px', flexShrink: 0 }}
+                    class="morph-search-close press"
                     aria-label="关闭搜索"
                     onClick={() => {
                       setFindQ('');

@@ -183,14 +183,17 @@ void main() {
     max(0.0, chB - chG) * 1.65
   ) * (0.42 + 0.55 * abs(u_vel) + 0.35 * u_swell);
 
-  // Subtle top-arc white glass highlight + soft jade ambient reflection
-  float topArc = smoothstep(0.0, -b.y, p.y) * smoothstep(0.25, 0.95, edgeT);
-  vec3 glassCol = vec3(1.0) * (0.14 + 0.42 * topArc + 0.28 * fresnel * prism.g)
-                + dispersionEdge
-                + vec3(0.04, 0.49, 0.31) * (0.04 * u_swell * rimBand);
+  // Subtle luminous top-arc specular highlight + crisp edge dispersion (strictly bright on white glass)
+  float topArc = smoothstep(0.0, -b.y, p.y) * smoothstep(0.28, 0.96, edgeT);
+  float rimSheen = rimBand * (0.28 + 0.42 * topArc + 0.25 * fresnel * prism.g);
+  vec3 glassCol = vec3(1.0)
+                + dispersionEdge * 0.65
+                + vec3(0.04, 0.49, 0.31) * (0.03 * u_swell * rimBand);
+  glassCol = clamp(glassCol, vec3(0.92), vec3(1.0));
 
-  // Keep center optically clear so tab label text stays razor sharp
-  float alpha = mask * clamp(0.10 + 0.54 * rimBand + 0.18 * topArc + 0.12 * abs(u_vel) * rimBand, 0.0, 0.86);
+  // Keep center optically clear; brighten edge specular smoothly on hover, press, and glide
+  float motionBoost = 0.22 * abs(u_vel) + 0.16 * u_swell;
+  float alpha = mask * clamp(0.04 + rimSheen * (0.34 + motionBoost) + 0.22 * topArc, 0.0, 0.58);
   outColor = vec4(glassCol, alpha);
 }`;
 

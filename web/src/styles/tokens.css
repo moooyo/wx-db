@@ -1,39 +1,57 @@
 /*
- * wx-db Web · Ink & White Archive design tokens
+ * wx-db Web · Pure White & Apple Liquid Glass design tokens
  * Self-hosted Latin fonts (Inter + JetBrains Mono); system CJK sans & Songti serif.
- * Motion durations tightened to snappy tool-grade cadence (220–420ms).
+ * Follows Apple WWDC Liquid Glass hierarchy: luminous pure-white content canvas
+ * with translucent floating glass exclusively on navigation & interactive controls.
  */
 :root {
-  /* Surfaces */
-  --paper: #F7F7F5;
-  --paper-2: #FBFBFA;
+  /* Pure White Surfaces */
+  --paper: #FFFFFF;
+  --paper-2: #FAFAFC;
   --card: #FFFFFF;
-  --sunken: #EEEEEB;
-  --hover: #EFEFEC;
-  --hover-2: #F4F4F1;
-  --chip: #F1F1EE;
+  --sunken: #F4F5F7;
+  --hover: #F5F6F8;
+  --hover-2: #F8F9FB;
+  --chip: #F2F3F6;
 
   /* Ink */
-  --ink: #111110;
-  --ink-2: #1F1F1D;
-  --ink-3: #3A3A37;
-  --muted: #55554F;
-  --subtle: #6B6B66;
-  --faint: #8A8A84;
+  --ink: #0F1115;
+  --ink-2: #1D2026;
+  --ink-3: #3C4049;
+  --muted: #5C616B;
+  --subtle: #747A86;
+  --faint: #989EA9;
 
-  /* Lines */
-  --line: #E4E4DF;
-  --line-pane: #E7E7E3;
-  --line-inner: #EDEDEA;
-  --line-soft: #ECECE8;
+  /* Hairlines */
+  --line: rgba(15, 23, 42, .09);
+  --line-pane: rgba(15, 23, 42, .065);
+  --line-inner: rgba(15, 23, 42, .055);
+  --line-soft: rgba(15, 23, 42, .065);
+
+  /* Liquid Glass Materials (floating controls & navigation layer only) */
+  --glass-bg: rgba(255, 255, 255, .72);
+  --glass-bg-elevated: rgba(255, 255, 255, .82);
+  --glass-blur: blur(30px) saturate(195%) brightness(1.03);
+  --glass-rim:
+    inset 0 1.5px 0 rgba(255, 255, 255, .98),
+    inset 0 -0.5px 0 rgba(255, 255, 255, .55),
+    0 0 0 0.5px rgba(15, 23, 42, .08);
+  --glass-shadow:
+    0 14px 36px -14px rgba(15, 23, 42, .14),
+    0 2px 8px -2px rgba(15, 23, 42, .05);
+  --glass-pill-shadow:
+    inset 0 1.5px 0 rgba(255, 255, 255, 1),
+    inset 0 -0.5px 0 rgba(15, 23, 42, .03),
+    0 0 0 0.5px rgba(15, 23, 42, .055),
+    0 4px 14px -4px rgba(15, 23, 42, .11);
 
   /* Accent: Jade */
   --jade: #0A7D4F;
-  --jade-strong: #0A6B44;
-  --jade-ink: #0D4A30;
-  --jade-soft: #E3F0E8;
-  --jade-tint: #EAF4EE;
-  --mark: #D5EBDD;
+  --jade-strong: #086942;
+  --jade-ink: #0B4F33;
+  --jade-soft: #E6F4EC;
+  --jade-tint: #EEF8F2;
+  --mark: #D5EEDF;
 
   /* Accent: Vermilion (red packets only) */
   --vermilion: #B4442B;
@@ -41,24 +59,24 @@
 
   /* Status */
   --warn-ink: #7A4A00;
-  --warn-soft: #F6EBD8;
+  --warn-soft: #FBF1DF;
   --danger: #B42318;
   --danger-ink: #8F1D12;
-  --danger-soft: #FBEAE8;
+  --danger-soft: #FDECEB;
 
   /* Search kind chips */
-  --kind-ocr-bg: #E3ECF6;     --kind-ocr-fg: #24507A;
-  --kind-voice-bg: #F6EEDF;   --kind-voice-fg: #7A5418;
-  --kind-forward-bg: #ECE8F4; --kind-forward-fg: #4A3D73;
-  --kind-file-bg: #EEEEEB;    --kind-file-fg: #3A3A37;
-  --kind-recalled-bg: #F3E6E3;--kind-recalled-fg: #7A3B2E;
+  --kind-ocr-bg: #E8F0FA;     --kind-ocr-fg: #24507A;
+  --kind-voice-bg: #FAF2E4;   --kind-voice-fg: #7A5418;
+  --kind-forward-bg: #F0ECF8; --kind-forward-fg: #4A3D73;
+  --kind-file-bg: #F2F3F6;    --kind-file-fg: #3C4049;
+  --kind-recalled-bg: #F8ECEA;--kind-recalled-fg: #7A3B2E;
 
   /* Fallback avatar tones (0..4) */
-  --tone-0-bg: #111110; --tone-0-fg: #F7F7F5;
-  --tone-1-bg: #E3E3DE; --tone-1-fg: #2A2A27;
-  --tone-2-bg: #D3E6DA; --tone-2-fg: #0D4A30;
-  --tone-3-bg: #C8C8C1; --tone-3-fg: #1F1F1D;
-  --tone-4-bg: #F0EEE8; --tone-4-fg: #3A3A37;
+  --tone-0-bg: #111318; --tone-0-fg: #FFFFFF;
+  --tone-1-bg: #ECEEF2; --tone-1-fg: #2C3038;
+  --tone-2-bg: #D9EFE2; --tone-2-fg: #0B4F33;
+  --tone-3-bg: #E2E5EB; --tone-3-fg: #1D2026;
+  --tone-4-bg: #F2F3F7; --tone-4-fg: #3C4049;
 
   /* Night (login only) */
   --night: #0E0E0D;
@@ -83,23 +101,27 @@
   --lh-body: 1.7;
 
   /* Radii */
-  --r-chip: 7px;
-  --r-tok: 10px;
+  --r-chip: 8px;
+  --r-tok: 11px;
   --r-input: 12px;
-  --r-ctl: 13px;
-  --r-row: 15px;
+  --r-ctl: 14px;
+  --r-row: 16px;
   --r-msg: 16px;
-  --r-card: 18px;
-  --r-float: 22px;
-  --r-pill: 999px;
+  --r-card: 20px;
+  --r-float: 24px;
+  --r-pill: 9999px;
 
-  /* Shadows */
+  /* Airy Shadows */
   --ring: inset 0 0 0 1px var(--line);
   --ring-soft: inset 0 0 0 1px var(--line-soft);
-  --lift: 0 18px 40px -28px rgba(17, 17, 16, .35);
-  --selected: inset 0 0 0 1px var(--line), 0 10px 22px -14px rgba(17, 17, 16, .4);
-  --float: 0 0 0 1px var(--line), 0 30px 60px -28px rgba(17, 17, 16, .45);
-  --focus: inset 0 0 0 1.5px var(--ink), 0 22px 44px -26px rgba(17, 17, 16, .45);
+  --lift: 0 14px 32px -20px rgba(15, 23, 42, .16);
+  --selected: inset 0 0 0 1px rgba(15, 23, 42, .06), 0 6px 18px -10px rgba(15, 23, 42, .14);
+  --float:
+    inset 0 1px 0 rgba(255, 255, 255, .95),
+    0 0 0 0.5px rgba(15, 23, 42, .08),
+    0 24px 52px -20px rgba(15, 23, 42, .18),
+    0 4px 14px -4px rgba(15, 23, 42, .06);
+  --focus: inset 0 0 0 1.5px rgba(10, 125, 79, .48), 0 0 0 4px rgba(10, 125, 79, .10);
 
   /* Layout */
   --rail-w: 72px;
