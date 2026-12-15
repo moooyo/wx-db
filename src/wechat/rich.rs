@@ -235,11 +235,37 @@ fn parse_mini_program(xml: &str) -> RichMessageInfo {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ParsedTransfer {
+    pub amount: Option<String>,
+    pub memo: Option<String>,
+    pub pay_subtype: Option<String>,
+    pub transfer_id: Option<String>,
+}
+
+/// Extract structured transfer fields (`feedesc`, `pay_memo`, `paysubtype`, `transferid`) from WeChat XML.
+pub fn extract_transfer_details(xml: &str) -> ParsedTransfer {
+    ParsedTransfer {
+        amount: extract_tag_text(xml, "feedesc"),
+        memo: extract_tag_text(xml, "pay_memo"),
+        pay_subtype: extract_tag_text(xml, "paysubtype"),
+        transfer_id: extract_tag_text(xml, "transferid"),
+    }
+}
+
+/// Extract red-envelope greeting / wish text from WeChat XML.
+pub fn extract_red_envelope_wish(xml: &str) -> Option<String> {
+    extract_tag_text(xml, "sendertitle")
+        .or_else(|| extract_tag_text(xml, "receivertitle"))
+        .or_else(|| extract_tag_text(xml, "title"))
+}
+
 fn parse_transfer(xml: &str) -> RichMessageInfo {
-    let fee = extract_tag_text(xml, "feedesc").unwrap_or_default();
-    let memo = extract_tag_text(xml, "pay_memo").unwrap_or_default();
-    let sub = extract_tag_text(xml, "paysubtype").unwrap_or_default();
-    let tid = extract_tag_text(xml, "transferid");
+    let parsed = extract_transfer_details(xml);
+    let fee = parsed.amount.unwrap_or_default();
+    let memo = parsed.memo.unwrap_or_default();
+    let sub = parsed.pay_subtype.unwrap_or_default();
+    let tid = parsed.transfer_id;
     let status = match sub.as_str() {
         "1" => "发起转账",
         "3" => "已收款",
@@ -263,10 +289,7 @@ fn parse_transfer(xml: &str) -> RichMessageInfo {
 }
 
 fn parse_red_envelope(xml: &str) -> RichMessageInfo {
-    let title = extract_tag_text(xml, "sendertitle")
-        .or_else(|| extract_tag_text(xml, "receivertitle"))
-        .or_else(|| extract_tag_text(xml, "title"))
-        .unwrap_or_default();
+    let title = extract_red_envelope_wish(xml).unwrap_or_default();
     let text = if title.is_empty() {
         "[微信红包]".to_string()
     } else {

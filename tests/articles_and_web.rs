@@ -649,3 +649,331 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn web_redesign_api_endpoints_and_annotations() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut db = ArchiveDb::init(tmp.path(), "wxid_me")?;
+
+    db.ingest_batch(&[
+        IngestRecord::Contact(ContactInput {
+            handle: "wxid_alice".into(),
+            kind: "person".into(),
+            nickname: Some("Alice".into()),
+            remark: Some("林知夏".into()),
+            ..Default::default()
+        }),
+        IngestRecord::Contact(ContactInput {
+            handle: "wxid_bob".into(),
+            kind: "person".into(),
+            nickname: Some("陈一舟".into()),
+            ..Default::default()
+        }),
+        IngestRecord::Contact(ContactInput {
+            handle: "room_hike".into(),
+            kind: "group".into(),
+            nickname: Some("周末徒步小分队".into()),
+            ..Default::default()
+        }),
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_hike:101".into(),
+            source_key: None,
+            room_id: "room_hike".into(),
+            sender: "wxid_alice".into(),
+            server_id: Some(101),
+            msg_type: 49,
+            sub_type: 2000,
+            sent_ts: 1_700_001_000,
+            sort_seq: 1,
+            outgoing: false,
+            recalled: false,
+            text: "[发起转账 ￥86.00] 门票与大巴 AA".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: serde_json::json!({
+                "content": "<msg><appmsg><type>2000</type><wcpayinfo><feedesc>￥86.00</feedesc><pay_memo>门票与大巴 AA</pay_memo><paysubtype>1</paysubtype><transferid>tr_101</transferid></wcpayinfo></appmsg></msg>"
+            })
+            .to_string(),
+            attachments: vec![],
+        }),
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_hike:102".into(),
+            source_key: None,
+            room_id: "room_hike".into(),
+            sender: "wxid_bob".into(),
+            server_id: Some(102),
+            msg_type: 1,
+            sub_type: 0,
+            sent_ts: 1_700_001_100,
+            sort_seq: 2,
+            outgoing: false,
+            recalled: false,
+            text: "韬光段台阶多，记得带登山杖".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![],
+        }),
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_hike:103".into(),
+            source_key: None,
+            room_id: "room_hike".into(),
+            sender: "wxid_me".into(),
+            server_id: Some(103),
+            msg_type: 49,
+            sub_type: 2001,
+            sent_ts: 1_700_001_200,
+            sort_seq: 3,
+            outgoing: true,
+            recalled: false,
+            text: "[微信红包] 登顶奖励，人人有份".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: serde_json::json!({
+                "content": "<msg><appmsg><type>2001</type><wcpayinfo><sendertitle>登顶奖励，人人有份</sendertitle></wcpayinfo></appmsg></msg>"
+            })
+            .to_string(),
+            attachments: vec![],
+        }),
+        IngestRecord::Transfer(TransferInput {
+            transfer_id: "tr_101".into(),
+            kind: "transfer".into(),
+            room_id: Some("room_hike".into()),
+            payer: Some("wxid_alice".into()),
+            receiver: Some("wxid_me".into()),
+            server_id: Some(101),
+            status_code: Some(3),
+            begin_ts: Some(1_700_001_000),
+            modified_ts: None,
+            raw_json: None,
+        }),
+        IngestRecord::Transfer(TransferInput {
+            transfer_id: "rp_103".into(),
+            kind: "red_envelope".into(),
+            room_id: Some("room_hike".into()),
+            payer: Some("wxid_me".into()),
+            receiver: None,
+            server_id: Some(103),
+            status_code: Some(3),
+            begin_ts: Some(1_700_001_200),
+            modified_ts: None,
+            raw_json: None,
+        }),
+        IngestRecord::Article(ArticleInput {
+            canonical_key: "mp:test:refs:1".into(),
+            publisher_id: "gh_trail".into(),
+            publisher_name: Some("山野笔记".into()),
+            title: Some("杭州西湖群山十条经典徒步线路".into()),
+            author: Some("阿树".into()),
+            published_ts: Some(1_700_000_500),
+            canonical_url: "https://mp.weixin.qq.com/s/test-trail".into(),
+            capture_state: "complete".into(),
+            html_sha256: None,
+            body_text: "灵隐进山，北高峰，韬光寺。".into(),
+            assets: BTreeMap::new(),
+            force: false,
+            ref_msg_key: Some("srv:room_hike:102".into()),
+            ref_item_index: 0,
+        }),
+    ])?;
+
+    let msg_bob_id: i64 = db.conn().query_row(
+        "SELECT id FROM messages WHERE msg_key = 'srv:room_hike:102'",
+        [],
+        |r| r.get(0),
+    )?;
+    let art_id: i64 = db.conn().query_row(
+        "SELECT id FROM articles WHERE canonical_key = 'mp:test:refs:1'",
+        [],
+        |r| r.get(0),
+    )?;
+    drop(db);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let router = web::build_router(tmp.path().to_path_buf())?;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let client = reqwest::Client::new();
+
+    // 1. UI CSP allows Google Fonts for Noto Sans SC / Noto Serif SC.
+    let home = client.get(format!("http://{addr}/")).send().await?;
+    assert_eq!(home.status(), 200);
+    let csp = home
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()?;
+    assert!(csp.contains("https://fonts.googleapis.com"));
+    assert!(csp.contains("https://fonts.gstatic.com"));
+    let body = home.text().await?;
+    assert!(body.contains("wx-db Archive"));
+
+    // 2. /api/transfers returns enriched amount, memo, direction, room_title, message_id.
+    let transfers: serde_json::Value = client
+        .get(format!("http://{addr}/api/transfers"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let arr = transfers.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    let tr = arr.iter().find(|x| x["transfer_id"] == "tr_101").unwrap();
+    assert_eq!(tr["amount"], "¥86.00");
+    assert_eq!(tr["memo"], "门票与大巴 AA");
+    assert_eq!(tr["direction"], "in");
+    assert_eq!(tr["room_title"], "周末徒步小分队");
+    assert_eq!(tr["payer_name"], "林知夏");
+    assert_eq!(tr["status_label"], "已收款");
+    assert!(tr["message_id"].as_i64().is_some());
+
+    let rp = arr.iter().find(|x| x["transfer_id"] == "rp_103").unwrap();
+    assert_eq!(rp["kind"], "red_envelope");
+    assert_eq!(rp["memo"], "登顶奖励，人人有份");
+    assert_eq!(rp["direction"], "out");
+    assert_eq!(rp["status_label"], "已领完");
+
+    // 3. Sender filtering without keywords on both /api/rooms/:id/messages and /api/search.
+    let room_bob: serde_json::Value = client
+        .get(format!(
+            "http://{addr}/api/rooms/room_hike/messages?sender=wxid_bob"
+        ))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(room_bob.as_array().unwrap().len(), 1);
+    assert_eq!(room_bob[0]["id"], msg_bob_id);
+
+    let search_bob: serde_json::Value = client
+        .get(format!(
+            "http://{addr}/api/search?room=room_hike&sender=wxid_bob"
+        ))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(search_bob["total"], 1);
+    assert_eq!(search_bob["hits"][0]["id"], msg_bob_id);
+    assert_eq!(search_bob["hits"][0]["room_title"], "周末徒步小分队");
+
+    // 4. Article detail includes canonical_url and message refs.
+    let art: serde_json::Value = client
+        .get(format!("http://{addr}/api/articles/{art_id}"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(art["canonical_url"], "https://mp.weixin.qq.com/s/test-trail");
+    assert_eq!(art["refs"].as_array().unwrap().len(), 1);
+    assert_eq!(art["refs"][0]["message_id"], msg_bob_id);
+    assert_eq!(art["refs"][0]["room_title"], "周末徒步小分队");
+
+    // 5. /api/annotate preserves note when updating tags only, and clears note on explicit null.
+    assert_eq!(
+        client
+            .post(format!("http://{addr}/api/annotate"))
+            .json(&serde_json::json!({"kind":"message","id":msg_bob_id,"note":"AA 已结清"}))
+            .send()
+            .await?
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .post(format!("http://{addr}/api/annotate"))
+            .json(&serde_json::json!({"kind":"message","id":msg_bob_id,"tags":["徒步","2026"]}))
+            .send()
+            .await?
+            .status(),
+        200
+    );
+    let ctx1: serde_json::Value = client
+        .get(format!("http://{addr}/api/messages/{msg_bob_id}/context"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let m1 = ctx1
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == msg_bob_id)
+        .unwrap();
+    assert_eq!(m1["note"], "AA 已结清");
+    assert!(m1["tags_json"].as_str().unwrap().contains("徒步"));
+
+    assert_eq!(
+        client
+            .post(format!("http://{addr}/api/annotate"))
+            .json(&serde_json::json!({"kind":"message","id":msg_bob_id,"note":null}))
+            .send()
+            .await?
+            .status(),
+        200
+    );
+    let ctx2: serde_json::Value = client
+        .get(format!("http://{addr}/api/messages/{msg_bob_id}/context"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let m2 = ctx2
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == msg_bob_id)
+        .unwrap();
+    assert!(m2["note"].is_null());
+
+    // 6. Ledger CSV upload, report, and Beancount/CSV export.
+    #[cfg(feature = "ledger")]
+    {
+        let sample_csv = "\u{feff}微信支付账单明细,,,,,,,,\n\
+交易时间,交易类型,交易对方,商品,收/支,金额(元),支付方式,当前状态,交易单号,商户单号,备注\n\
+2026-11-30 19:42:00,商户消费,生鲜超市,周末食材,支出,¥128.60,零钱,支付成功,4200001001,M1001,/\n\
+2026-11-29 12:10:00,转账,林知夏,十月聚餐 AA,收入,¥120.00,零钱,已收钱,4200001002,M1002,/\n";
+        let imp = client
+            .post(format!("http://{addr}/api/ledger/import-csv"))
+            .header("x-filename", "202611.csv")
+            .body(sample_csv)
+            .send()
+            .await?;
+        assert_eq!(imp.status(), 200);
+
+        let led: serde_json::Value = client
+            .get(format!("http://{addr}/api/ledger"))
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert_eq!(led["enabled"], true);
+        assert_eq!(led["statements"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            led["report"]["confirmed_settlements"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(led["report"]["balance_verified"], true);
+
+        let bc = client
+            .get(format!("http://{addr}/api/ledger/export?format=beancount"))
+            .send()
+            .await?;
+        assert_eq!(bc.status(), 200);
+        let bc_text = bc.text().await?;
+        assert!(bc_text.contains("128.60 CNY"));
+
+        let csv_exp = client
+            .get(format!("http://{addr}/api/ledger/export?format=csv"))
+            .send()
+            .await?;
+        assert_eq!(csv_exp.status(), 200);
+        assert!(csv_exp.text().await?.contains("生鲜超市"));
+    }
+
+    Ok(())
+}

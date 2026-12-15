@@ -12,15 +12,28 @@ use crate::{
 };
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ArticleRefInfo {
+    pub message_id: i64,
+    pub room_id: String,
+    pub room_title: String,
+    pub sender_name: String,
+    pub sent_ts: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct RenderedArticle {
     pub id: i64,
     pub canonical_key: String,
+    pub canonical_url: String,
     pub publisher_id: String,
     pub publisher_name: Option<String>,
     pub title: Option<String>,
     pub author: Option<String>,
     pub published_ts: Option<i64>,
+    pub captured_ms: Option<i64>,
     pub capture_state: String,
+    pub asset_count: usize,
+    pub refs: Vec<ArticleRefInfo>,
     pub note: Option<String>,
     pub tags_json: Option<String>,
     pub safe_html: String,
@@ -28,11 +41,13 @@ pub struct RenderedArticle {
 
 struct ArticleRow {
     canonical_key: String,
+    canonical_url: String,
     publisher_id: String,
     publisher_name: Option<String>,
     title: Option<String>,
     author: Option<String>,
     published_ts: Option<i64>,
+    captured_ms: Option<i64>,
     capture_state: String,
     html_sha256: Option<String>,
     body_text: String,
@@ -46,24 +61,27 @@ pub fn render_offline(db: &ArchiveDb, article_id: i64) -> Result<RenderedArticle
     let row = db
         .conn()
         .query_row(
-            "SELECT canonical_key, publisher_id, publisher_name, title, author, published_ts,
-                    capture_state, html_sha256, body_text, assets_json, note, tags_json
+            "SELECT canonical_key, canonical_url, publisher_id, publisher_name, title, author,
+                    published_ts, captured_ms, capture_state, html_sha256, body_text, assets_json,
+                    note, tags_json
              FROM articles WHERE id = ?1",
             [article_id],
             |r| {
                 Ok(ArticleRow {
                     canonical_key: r.get(0)?,
-                    publisher_id: r.get(1)?,
-                    publisher_name: r.get(2)?,
-                    title: r.get(3)?,
-                    author: r.get(4)?,
-                    published_ts: r.get(5)?,
-                    capture_state: r.get(6)?,
-                    html_sha256: r.get(7)?,
-                    body_text: r.get(8)?,
-                    assets_json: r.get(9)?,
-                    note: r.get(10)?,
-                    tags_json: r.get(11)?,
+                    canonical_url: r.get(1)?,
+                    publisher_id: r.get(2)?,
+                    publisher_name: r.get(3)?,
+                    title: r.get(4)?,
+                    author: r.get(5)?,
+                    published_ts: r.get(6)?,
+                    captured_ms: r.get(7)?,
+                    capture_state: r.get(8)?,
+                    html_sha256: r.get(9)?,
+                    body_text: r.get(10)?,
+                    assets_json: r.get(11)?,
+                    note: r.get(12)?,
+                    tags_json: r.get(13)?,
                 })
             },
         )
@@ -95,19 +113,54 @@ pub fn render_offline(db: &ArchiveDb, article_id: i64) -> Result<RenderedArticle
         render_fallback_text(&row.body_text)
     };
 
+    let refs = load_article_refs(db, article_id).unwrap_or_default();
+
     Ok(RenderedArticle {
         id: article_id,
         canonical_key: row.canonical_key,
+        canonical_url: row.canonical_url,
         publisher_id: row.publisher_id,
         publisher_name: row.publisher_name,
         title: row.title,
         author: row.author,
         published_ts: row.published_ts,
+        captured_ms: row.captured_ms,
         capture_state: row.capture_state,
+        asset_count: assets.len(),
+        refs,
         note: row.note,
         tags_json: row.tags_json,
         safe_html,
     })
+}
+
+fn load_article_refs(db: &ArchiveDb, article_id: i64) -> Result<Vec<ArticleRefInfo>> {
+    let mut stmt = db.conn().prepare(
+        "SELECT m.id,
+                m.room_id,
+                COALESCE(NULLIF(rc.remark,''), NULLIF(rc.nickname,''), m.room_id) AS room_title,
+                COALESCE(NULLIF(sc.remark,''), NULLIF(sc.nickname,''), m.sender) AS sender_name,
+                m.sent_ts
+         FROM article_refs ar
+         JOIN messages m ON m.id = ar.message_id
+         LEFT JOIN contacts rc ON rc.handle = m.room_id
+         LEFT JOIN contacts sc ON sc.handle = m.sender
+         WHERE ar.article_id = ?1
+         ORDER BY m.sent_ts DESC
+         LIMIT 20",
+    )?;
+    let rows = stmt
+        .query_map([article_id], |r| {
+            Ok(ArticleRefInfo {
+                message_id: r.get(0)?,
+                room_id: r.get(1)?,
+                room_title: r.get(2)?,
+                sender_name: r.get(3)?,
+                sent_ts: r.get(4)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 fn render_document(doc: &article::Document, assets: &BTreeMap<String, String>) -> String {

@@ -32,10 +32,26 @@ use crate::{
     search::{self, ArticleSearchQuery, MessageSearchQuery, SearchReader},
 };
 
-const EMBEDDED_UI: &str = include_str!("web_ui.html");
-const UI_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'";
+fn embedded_ui() -> &'static str {
+    static UI: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    UI.get_or_init(|| {
+        let html = include_str!("web_ui/index.html");
+        let css = include_str!("web_ui/style.css");
+        let js = [
+            include_str!("web_ui/core.js"),
+            include_str!("web_ui/chat.js"),
+            include_str!("web_ui/views.js"),
+            include_str!("web_ui/app.js"),
+        ]
+        .join("\n");
+        html.replace("/*__WX_STYLE__*/", css)
+            .replace("/*__WX_SCRIPT__*/", &js)
+    })
+}
+const UI_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; media-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'";
 const LOGIN_RATE_WINDOW: Duration = Duration::from_secs(60);
 const LOGIN_MAX_FAILURES: usize = 10;
+const MAX_CSV_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
 
 struct WebState {
     root: PathBuf,
@@ -102,7 +118,7 @@ pub fn build_router_with_token(root: PathBuf, api_token: Option<String>) -> Resu
     });
 
     Ok(Router::new()
-        .route("/", get(|| async { Html(EMBEDDED_UI) }))
+        .route("/", get(|| async { Html(embedded_ui()) }))
         .route("/api/auth/login", post(api_auth_login))
         .route("/api/auth/logout", post(api_auth_logout))
         .route("/api/status", get(api_status))
@@ -118,6 +134,9 @@ pub fn build_router_with_token(root: PathBuf, api_token: Option<String>) -> Resu
         .route("/api/moments/search", get(api_moments_search))
         .route("/api/moment-notifications", get(api_moment_notifications))
         .route("/api/transfers", get(api_transfers))
+        .route("/api/ledger", get(api_ledger))
+        .route("/api/ledger/export", get(api_ledger_export))
+        .route("/api/ledger/import-csv", post(api_ledger_import_csv))
         .route("/api/emoticons/packages", get(api_emoticon_packages))
         .route("/api/emoticons", get(api_emoticons))
         .route("/api/solitaires", get(api_solitaires))
@@ -356,7 +375,7 @@ async fn api_status(State(st): State<Arc<WebState>>) -> Response {
 }
 
 async fn api_rooms(State(st): State<Arc<WebState>>) -> Response {
-    match ArchiveDb::open_readonly(&st.root).and_then(|db| db.list_rooms(200)) {
+    match ArchiveDb::open_readonly(&st.root).and_then(|db| db.list_rooms(500)) {
         Ok(v) => Json(v).into_response(),
         Err(e) => err_resp(e),
     }
@@ -395,7 +414,7 @@ async fn api_contacts(
 
 #[derive(Deserialize)]
 struct SearchParams {
-    q: String,
+    q: Option<String>,
     room: Option<String>,
     sender: Option<String>,
     after: Option<i64>,
@@ -412,13 +431,13 @@ async fn api_search(
     State(st): State<Arc<WebState>>,
     AxumQuery(p): AxumQuery<SearchParams>,
 ) -> Response {
-    st.refresh_search();
     let db = match ArchiveDb::open_readonly(&st.root) {
         Ok(d) => d,
         Err(e) => return err_resp(e),
     };
+    let text = p.q.unwrap_or_default();
     let q = MessageSearchQuery {
-        text: p.q,
+        text: text.clone(),
         room: p.room,
         sender: p.sender,
         after: p.after,
@@ -430,15 +449,23 @@ async fn api_search(
         limit: p.limit.unwrap_or(30),
         relevance: p.relevance.unwrap_or(false),
     };
-    let guard = st.search.lock().expect("search lock");
-    let Some(reader) = guard.as_ref() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "search index unavailable; run rebuild",
-        )
-            .into_response();
+
+    let result = if text.trim().is_empty() {
+        db.filter_messages(&q)
+    } else {
+        st.refresh_search();
+        let guard = st.search.lock().expect("search lock");
+        let Some(reader) = guard.as_ref() else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "search index unavailable; run rebuild",
+            )
+                .into_response();
+        };
+        reader.search_messages(&db, &q)
     };
-    match reader.search_messages(&db, &q) {
+
+    match result {
         Ok(v) => {
             let cmap = db.contact_display_map().unwrap_or_default();
             let hits: Vec<WebSearchHit> = v
@@ -492,7 +519,7 @@ async fn api_article_search(
     let text = p.q.unwrap_or_default();
     if text.trim().is_empty() {
         // Browse newest articles directly from archive.db when query is empty.
-        let lim = p.limit.unwrap_or(50) as i64;
+        let lim = p.limit.unwrap_or(200) as i64;
         let res = (|| -> Result<search::ArticleSearchResponse> {
             let mut stmt = db.conn().prepare(
                 "SELECT id, canonical_key, publisher_id, publisher_name, title, published_ts, capture_state
@@ -587,6 +614,7 @@ async fn api_message_context(
 
 #[derive(Deserialize)]
 struct RoomMsgParams {
+    sender: Option<String>,
     before_ts: Option<i64>,
     before_seq: Option<i64>,
     before_id: Option<i64>,
@@ -603,7 +631,12 @@ async fn api_room_messages(
         _ => None,
     };
     match ArchiveDb::open_readonly(&st.root).and_then(|db| {
-        let rows = db.room_messages(&room_id, cursor, p.limit.unwrap_or(50))?;
+        let rows = db.room_messages_filtered(
+            &room_id,
+            p.sender.as_deref(),
+            cursor,
+            p.limit.unwrap_or(50),
+        )?;
         let cmap = db.contact_display_map()?;
         let tmap = db.transfer_status_map().unwrap_or_default();
         let smap = db.message_sticker_blobs(&rows).unwrap_or_default();
@@ -913,13 +946,159 @@ struct TransferParams {
     limit: Option<usize>,
 }
 
+#[derive(Serialize)]
+struct WebTransferRow {
+    #[serde(flatten)]
+    transfer: crate::db::TransferRow,
+    room_title: Option<String>,
+    payer_name: Option<String>,
+    receiver_name: Option<String>,
+    status_label: String,
+    direction: &'static str,
+}
+
 async fn api_transfers(
     State(st): State<Arc<WebState>>,
     AxumQuery(p): AxumQuery<TransferParams>,
 ) -> Response {
-    match ArchiveDb::open_readonly(&st.root)
-        .and_then(|db| db.list_transfers(p.limit.unwrap_or(100)))
+    match ArchiveDb::open_readonly(&st.root).and_then(|db| {
+        let rows = db.list_transfers(p.limit.unwrap_or(500))?;
+        let cmap = db.contact_display_map().unwrap_or_default();
+        let account = db.meta().account.clone();
+        let out: Vec<WebTransferRow> = rows
+            .into_iter()
+            .map(|t| {
+                let room_title = t.room_id.as_deref().map(|r| resolve_contact(&cmap, r).0);
+                let payer_name = t.payer.as_deref().map(|u| resolve_contact(&cmap, u).0);
+                let receiver_name = t.receiver.as_deref().map(|u| resolve_contact(&cmap, u).0);
+                let status_label =
+                    format_transfer_status(&t.kind, t.status_code.unwrap_or_default());
+                let is_out = if t.payer.as_deref() == Some(account.as_str()) {
+                    true
+                } else if t.receiver.as_deref() == Some(account.as_str()) {
+                    false
+                } else {
+                    t.outgoing.unwrap_or(false)
+                };
+                let direction = if is_out { "out" } else { "in" };
+                WebTransferRow {
+                    transfer: t,
+                    room_title,
+                    payer_name,
+                    receiver_name,
+                    status_label,
+                    direction,
+                }
+            })
+            .collect();
+        Ok(out)
+    }) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err_resp(e),
+    }
+}
+
+async fn api_ledger(State(st): State<Arc<WebState>>) -> Response {
+    #[cfg(feature = "ledger")]
     {
+        match ArchiveDb::open_readonly(&st.root).and_then(|db| {
+            let statements = db.list_statements()?;
+            let report = db.ledger_report()?;
+            Ok(serde_json::json!({
+                "enabled": true,
+                "report": report,
+                "statements": statements,
+            }))
+        }) {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => err_resp(e),
+        }
+    }
+    #[cfg(not(feature = "ledger"))]
+    {
+        let _ = st;
+        Json(serde_json::json!({ "enabled": false })).into_response()
+    }
+}
+
+#[derive(Deserialize)]
+struct LedgerExportParams {
+    format: Option<String>,
+}
+
+async fn api_ledger_export(
+    State(st): State<Arc<WebState>>,
+    AxumQuery(p): AxumQuery<LedgerExportParams>,
+) -> Response {
+    #[cfg(feature = "ledger")]
+    {
+        let fmt = p.format.as_deref().unwrap_or("beancount");
+        let res = (|| -> Result<(String, &'static str, &'static str)> {
+            let db = ArchiveDb::open_readonly(&st.root)?;
+            let report = db.ledger_report()?;
+            let mut buf: Vec<u8> = Vec::new();
+            let (ct, fname) = match fmt {
+                "csv" => {
+                    wx_ledger::export::write_csv(&report, &mut buf)?;
+                    ("text/csv; charset=utf-8", "wx-db-ledger.csv")
+                }
+                _ => {
+                    wx_ledger::export::write_beancount(&report, &mut buf)?;
+                    ("text/plain; charset=utf-8", "wx-db-ledger.beancount")
+                }
+            };
+            let text = String::from_utf8(buf)?;
+            Ok((text, ct, fname))
+        })();
+        match res {
+            Ok((body, ct, fname)) => {
+                let mut resp = (StatusCode::OK, body).into_response();
+                if let Ok(v) = HeaderValue::from_str(ct) {
+                    resp.headers_mut().insert(header::CONTENT_TYPE, v);
+                }
+                if let Ok(v) =
+                    HeaderValue::from_str(&format!("attachment; filename=\"{fname}\""))
+                {
+                    resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);
+                }
+                resp
+            }
+            Err(e) => err_resp(e),
+        }
+    }
+    #[cfg(not(feature = "ledger"))]
+    {
+        let _ = (&st, &p.format);
+        (StatusCode::NOT_IMPLEMENTED, "ledger feature disabled").into_response()
+    }
+}
+
+async fn api_ledger_import_csv(
+    State(st): State<Arc<WebState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if body.is_empty() || body.len() > MAX_CSV_UPLOAD_BYTES {
+        return (StatusCode::BAD_REQUEST, "invalid csv payload size").into_response();
+    }
+    let filename = headers
+        .get("x-filename")
+        .and_then(|v| v.to_str().ok())
+        .map(|raw| {
+            raw.rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(raw)
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(120)
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty());
+    let res = (|| -> Result<_> {
+        let mut db = ArchiveDb::open(&st.root)?;
+        db.import_csv_bytes(&body, filename, "wechat_pay_csv", None)
+    })();
+    match res {
         Ok(v) => Json(v).into_response(),
         Err(e) => err_resp(e),
     }
@@ -941,23 +1120,28 @@ async fn api_blob(
         .await
 }
 
+fn deserialize_double_option<'de, T, D>(de: D) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(de).map(Some)
+}
+
 #[derive(Deserialize)]
 struct AnnotateBody {
     kind: String,
     id: i64,
-    note: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    note: Option<Option<String>>,
     tags: Option<Vec<String>>,
 }
 
 async fn api_annotate(State(st): State<Arc<WebState>>, Json(body): Json<AnnotateBody>) -> Response {
     let res = (|| -> Result<()> {
         let mut db = ArchiveDb::open(&st.root)?;
-        db.set_annotation(
-            &body.kind,
-            body.id,
-            Some(body.note.as_deref()),
-            body.tags.as_deref(),
-        )?;
+        let note_arg = body.note.as_ref().map(|opt| opt.as_deref());
+        db.set_annotation(&body.kind, body.id, note_arg, body.tags.as_deref())?;
         search::sync_dirty(&db)?;
         Ok(())
     })();

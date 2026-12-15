@@ -11,7 +11,7 @@ license = "MIT"
 description = "Local-first personal archive and searchable catalog"
 
 [features]
-default = []
+default = ["ledger"]
 ledger = ["dep:wx-ledger"]
 
 [dependencies]

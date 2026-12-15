@@ -685,6 +685,32 @@ impl ArchiveDb {
         })
     }
 
+    /// Import raw billing CSV bytes directly into `objects/` and `statements`.
+    pub fn import_csv_bytes(
+        &mut self,
+        raw: &[u8],
+        filename: Option<String>,
+        source: &str,
+        note: Option<String>,
+    ) -> Result<StatementImportReport> {
+        let (sha256, bytes) = objects::put_bytes(&self.paths, raw)?;
+        let rec = IngestRecord::Statement(StatementInput {
+            blob_sha256: sha256.clone(),
+            bytes: Some(bytes),
+            source: source.to_string(),
+            period_start: None,
+            period_end: None,
+            filename,
+            note,
+        });
+        let stats = self.ingest_batch(&[rec])?;
+        Ok(StatementImportReport {
+            sha256,
+            bytes,
+            inserted: stats.statements_upserted,
+        })
+    }
+
     /// Update owner note and/or tags on a message or article and enqueue `index_dirty`.
     pub fn set_annotation(
         &mut self,
@@ -1037,8 +1063,40 @@ impl ArchiveDb {
         before_ts_id: Option<(i64, i64, i64)>,
         limit: usize,
     ) -> Result<Vec<MessageRow>> {
-        let mut rows = if let Some((ts, seq, id)) = before_ts_id {
-            self.query_messages_sql(
+        self.room_messages_filtered(room_id, None, before_ts_id, limit)
+    }
+
+    pub fn room_messages_filtered(
+        &self,
+        room_id: &str,
+        sender: Option<&str>,
+        before_ts_id: Option<(i64, i64, i64)>,
+        limit: usize,
+    ) -> Result<Vec<MessageRow>> {
+        let sender = sender.map(str::trim).filter(|s| !s.is_empty());
+        let mut rows = match (sender, before_ts_id) {
+            (Some(snd), Some((ts, seq, id))) => self.query_messages_sql(
+                "SELECT id, msg_key, room_id, sender, server_id, msg_type, sub_type, sent_ts, sort_seq,
+                        outgoing, recalled, text, reply_to_key, forwarded_json, note, tags_json
+                 FROM messages
+                 WHERE room_id = ?1
+                   AND sender = ?2
+                   AND (sent_ts < ?3 OR (sent_ts = ?3 AND (sort_seq < ?4 OR (sort_seq = ?4 AND id < ?5))))
+                 ORDER BY sent_ts DESC, sort_seq DESC, id DESC
+                 LIMIT ?6",
+                params![room_id, snd, ts, seq, id, limit as i64],
+            )?,
+            (Some(snd), None) => self.query_messages_sql(
+                "SELECT id, msg_key, room_id, sender, server_id, msg_type, sub_type, sent_ts, sort_seq,
+                        outgoing, recalled, text, reply_to_key, forwarded_json, note, tags_json
+                 FROM messages
+                 WHERE room_id = ?1
+                   AND sender = ?2
+                 ORDER BY sent_ts DESC, sort_seq DESC, id DESC
+                 LIMIT ?3",
+                params![room_id, snd, limit as i64],
+            )?,
+            (None, Some((ts, seq, id))) => self.query_messages_sql(
                 "SELECT id, msg_key, room_id, sender, server_id, msg_type, sub_type, sent_ts, sort_seq,
                         outgoing, recalled, text, reply_to_key, forwarded_json, note, tags_json
                  FROM messages
@@ -1047,9 +1105,8 @@ impl ArchiveDb {
                  ORDER BY sent_ts DESC, sort_seq DESC, id DESC
                  LIMIT ?5",
                 params![room_id, ts, seq, id, limit as i64],
-            )?
-        } else {
-            self.query_messages_sql(
+            )?,
+            (None, None) => self.query_messages_sql(
                 "SELECT id, msg_key, room_id, sender, server_id, msg_type, sub_type, sent_ts, sort_seq,
                         outgoing, recalled, text, reply_to_key, forwarded_json, note, tags_json
                  FROM messages
@@ -1057,10 +1114,173 @@ impl ArchiveDb {
                  ORDER BY sent_ts DESC, sort_seq DESC, id DESC
                  LIMIT ?2",
                 params![room_id, limit as i64],
-            )?
+            )?,
         };
         rows.reverse();
         Ok(rows)
+    }
+
+    /// Filter-only message query used when the user searches by room/sender/date/kind without a text keyword.
+    pub fn filter_messages(
+        &self,
+        q: &crate::search::MessageSearchQuery,
+    ) -> Result<crate::search::MessageSearchResponse> {
+        let mut conds: Vec<String> = Vec::new();
+        let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+
+        if let Some(room) = q.room.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            binds.push(rusqlite::types::Value::Text(room.to_string()));
+            conds.push(format!("m.room_id = ?{}", binds.len()));
+        }
+        if let Some(sender) = q.sender.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            binds.push(rusqlite::types::Value::Text(sender.to_string()));
+            conds.push(format!("m.sender = ?{}", binds.len()));
+        }
+        if let Some(after) = q.after {
+            binds.push(rusqlite::types::Value::Integer(after));
+            conds.push(format!("m.sent_ts >= ?{}", binds.len()));
+        }
+        if let Some(before) = q.before {
+            binds.push(rusqlite::types::Value::Integer(before));
+            conds.push(format!("m.sent_ts < ?{}", binds.len()));
+        }
+        if q.has_image || q.same_image {
+            conds.push(
+                "EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.message_id = m.id AND ma.role = 'image')"
+                    .to_string(),
+            );
+        }
+        if let Some(kind) = q.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            match kind {
+                "body" => conds.push("length(trim(m.text)) > 0".to_string()),
+                "ocr" => conds.push(
+                    "EXISTS (SELECT 1 FROM message_attachments ma JOIN blobs b ON b.sha256 = ma.blob_sha256 WHERE ma.message_id = m.id AND b.ocr_text IS NOT NULL AND length(trim(b.ocr_text)) > 0)"
+                        .to_string(),
+                ),
+                "voice" => conds.push(
+                    "EXISTS (SELECT 1 FROM message_attachments ma JOIN blobs b ON b.sha256 = ma.blob_sha256 WHERE ma.message_id = m.id AND b.transcript_text IS NOT NULL AND length(trim(b.transcript_text)) > 0)"
+                        .to_string(),
+                ),
+                "forward" => conds.push(
+                    "m.forwarded_json IS NOT NULL AND length(trim(m.forwarded_json)) > 0"
+                        .to_string(),
+                ),
+                _ => {}
+            }
+        }
+
+        if conds.is_empty() {
+            return Ok(crate::search::MessageSearchResponse {
+                total: 0,
+                facets: BTreeMap::new(),
+                hits: Vec::new(),
+            });
+        }
+
+        let where_sql = conds.join(" AND ");
+        let facet_sql = format!(
+            "SELECT m.room_id, COUNT(*) FROM messages m WHERE {where_sql} GROUP BY m.room_id"
+        );
+        let mut facets = BTreeMap::new();
+        let mut total = 0usize;
+        {
+            let mut stmt = self.conn.prepare(&facet_sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(binds.iter()))?;
+            while let Some(r) = rows.next()? {
+                let rid: String = r.get(0)?;
+                let cnt: i64 = r.get(1)?;
+                let c = cnt.max(0) as usize;
+                total += c;
+                facets.insert(rid, c);
+            }
+        }
+
+        let limit = if q.limit == 0 { 30 } else { q.limit.min(200) };
+        let mut hit_binds = binds;
+        hit_binds.push(rusqlite::types::Value::Integer(limit as i64));
+        let hit_sql = format!(
+            "SELECT m.id, m.msg_key, m.room_id, m.sender, m.sent_ts, m.recalled, m.text, m.forwarded_json
+             FROM messages m
+             WHERE {where_sql}
+             ORDER BY m.sent_ts DESC, m.sort_seq DESC, m.id DESC
+             LIMIT ?{}",
+            hit_binds.len()
+        );
+        let mut stmt = self.conn.prepare(&hit_sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(hit_binds.iter()))?;
+        let mut hits = Vec::new();
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let text: String = r.get(6)?;
+            let forwarded_json: Option<String> = r.get(7)?;
+            let mut snippets = Vec::new();
+            let want_kind = q.kind.as_deref().unwrap_or("");
+            if want_kind == "ocr" {
+                for a in self.attachments_for_message(id)? {
+                    if let Some(ocr) = a.ocr_text.filter(|s| !s.trim().is_empty()) {
+                        snippets.push(crate::search::Snippet {
+                            kind: "ocr".to_string(),
+                            text: ocr,
+                            spans: Vec::new(),
+                        });
+                        break;
+                    }
+                }
+            } else if want_kind == "voice" {
+                for a in self.attachments_for_message(id)? {
+                    if let Some(tr) = a.transcript_text.filter(|s| !s.trim().is_empty()) {
+                        snippets.push(crate::search::Snippet {
+                            kind: "voice".to_string(),
+                            text: tr,
+                            spans: Vec::new(),
+                        });
+                        break;
+                    }
+                }
+            } else if want_kind == "forward" {
+                let fwd_preview = forwarded_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Vec<serde_json::Value>>(s).ok())
+                    .and_then(|arr| {
+                        arr.first().map(|it| {
+                            let who = it.get("sender").and_then(|v| v.as_str()).unwrap_or("");
+                            let txt = it.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                            if who.is_empty() {
+                                txt.to_string()
+                            } else {
+                                format!("{who}：{txt}")
+                            }
+                        })
+                    })
+                    .unwrap_or_else(|| text.clone());
+                snippets.push(crate::search::Snippet {
+                    kind: "forward".to_string(),
+                    text: fwd_preview,
+                    spans: Vec::new(),
+                });
+            } else if !text.trim().is_empty() {
+                snippets.push(crate::search::Snippet {
+                    kind: "body".to_string(),
+                    text,
+                    spans: Vec::new(),
+                });
+            }
+            hits.push(crate::search::MessageHit {
+                id,
+                msg_key: r.get(1)?,
+                room_id: r.get(2)?,
+                sender: r.get(3)?,
+                sent_ts: r.get(4)?,
+                recalled: r.get::<_, i64>(5)? != 0,
+                snippets,
+            });
+        }
+
+        Ok(crate::search::MessageSearchResponse {
+            total,
+            facets,
+            hits,
+        })
     }
 
     fn query_messages_sql<P: rusqlite::Params>(
@@ -1101,7 +1321,8 @@ impl ArchiveDb {
         let mut stmt = self.conn.prepare(
             "SELECT ma.slot, ma.role, ma.quality, ma.blob_sha256, ma.thumb_sha256,
                     ma.filename, ma.duration_ms, ma.width, ma.height,
-                    b.status, b.mime, b.ocr_text, b.transcript_text, b.transcript_segments_json
+                    b.status, b.mime, b.bytes, b.enrich_model, b.ocr_text, b.transcript_text,
+                    b.transcript_segments_json
              FROM message_attachments ma
              LEFT JOIN blobs b ON b.sha256 = ma.blob_sha256
              WHERE ma.message_id = ?1
@@ -1122,9 +1343,11 @@ impl ArchiveDb {
                 height: r.get(8)?,
                 blob_status: r.get(9)?,
                 mime: r.get(10)?,
-                ocr_text: r.get(11)?,
-                transcript_text: r.get(12)?,
-                transcript_segments_json: r.get(13)?,
+                bytes: r.get(11)?,
+                enrich_model: r.get(12)?,
+                ocr_text: r.get(13)?,
+                transcript_text: r.get(14)?,
+                transcript_segments_json: r.get(15)?,
             });
         }
         Ok(out)
@@ -1148,7 +1371,25 @@ impl ArchiveDb {
                     c.draft,
                     (SELECT COUNT(*) FROM room_members rm WHERE rm.room_id = m.room_id) AS member_count,
                     COUNT(*) AS msg_count,
-                    MAX(m.sent_ts) AS last_ts
+                    MIN(m.sent_ts) AS first_ts,
+                    MAX(m.sent_ts) AS last_ts,
+                    (SELECT CASE
+                              WHEN lm.text != '' THEN lm.text
+                              ELSE (SELECT CASE ma.role
+                                      WHEN 'image' THEN '[图片]'
+                                      WHEN 'voice' THEN '[语音]'
+                                      WHEN 'video' THEN '[视频]'
+                                      WHEN 'file'  THEN COALESCE('[文件] ' || ma.filename, '[文件]')
+                                      ELSE ''
+                                    END
+                                    FROM message_attachments ma
+                                    WHERE ma.message_id = lm.id
+                                    ORDER BY ma.slot LIMIT 1)
+                            END
+                     FROM messages lm
+                     WHERE lm.room_id = m.room_id
+                     ORDER BY lm.sent_ts DESC, lm.sort_seq DESC, lm.id DESC
+                     LIMIT 1) AS last_preview
              FROM messages m
              LEFT JOIN contacts c ON c.handle = m.room_id
              GROUP BY m.room_id
@@ -1177,7 +1418,9 @@ impl ArchiveDb {
                 draft: r.get(13)?,
                 member_count: r.get(14)?,
                 message_count: r.get(15)?,
-                last_ts: r.get(16)?,
+                first_ts: r.get(16)?,
+                last_ts: r.get(17)?,
+                last_preview: r.get(18)?,
             });
         }
         Ok(out)
@@ -1654,15 +1897,34 @@ impl ArchiveDb {
 
     pub fn list_transfers(&self, limit: usize) -> Result<Vec<TransferRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT transfer_id, kind, room_id, payer, receiver, server_id, status_code, begin_ts, modified_ts
-             FROM transfers ORDER BY COALESCE(begin_ts, 0) DESC LIMIT ?1",
+            "SELECT t.transfer_id, t.kind, t.room_id, t.payer, t.receiver, t.server_id,
+                    t.status_code, t.begin_ts, t.modified_ts,
+                    m.id, m.outgoing, m.text, m.raw_json
+             FROM transfers t
+             LEFT JOIN messages m
+               ON t.room_id IS NOT NULL
+              AND t.server_id IS NOT NULL
+              AND m.room_id = t.room_id
+              AND m.server_id = t.server_id
+             ORDER BY COALESCE(t.begin_ts, m.sent_ts, 0) DESC
+             LIMIT ?1",
         )?;
         let mut rows = stmt.query([limit as i64])?;
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
+            let kind: String = r.get(1)?;
+            let message_id: Option<i64> = r.get(9)?;
+            let outgoing: Option<bool> = r.get::<_, Option<i64>>(10)?.map(|v| v != 0);
+            let msg_text: Option<String> = r.get(11)?;
+            let msg_raw_json: Option<String> = r.get(12)?;
+            let (amount, memo) = extract_transfer_amount_memo(
+                &kind,
+                msg_text.as_deref(),
+                msg_raw_json.as_deref(),
+            );
             out.push(TransferRow {
                 transfer_id: r.get(0)?,
-                kind: r.get(1)?,
+                kind,
                 room_id: r.get(2)?,
                 payer: r.get(3)?,
                 receiver: r.get(4)?,
@@ -1670,9 +1932,36 @@ impl ArchiveDb {
                 status_code: r.get(6)?,
                 begin_ts: r.get(7)?,
                 modified_ts: r.get(8)?,
+                message_id,
+                outgoing,
+                amount,
+                memo,
             });
         }
         Ok(out)
+    }
+
+    pub fn list_statements(&self) -> Result<Vec<StatementRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, blob_sha256, source, period_start, period_end, filename, imported_ms, note
+             FROM statements
+             ORDER BY imported_ms DESC, id DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(StatementRow {
+                    id: r.get(0)?,
+                    blob_sha256: r.get(1)?,
+                    source: r.get(2)?,
+                    period_start: r.get(3)?,
+                    period_end: r.get(4)?,
+                    filename: r.get(5)?,
+                    imported_ms: r.get(6)?,
+                    note: r.get(7)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// Re-extract clean readable `text` for already-archived rich XML messages from `raw_json`.
@@ -2522,6 +2811,8 @@ pub struct AttachmentRow {
     pub height: Option<i64>,
     pub blob_status: Option<String>,
     pub mime: Option<String>,
+    pub bytes: Option<i64>,
+    pub enrich_model: Option<String>,
     pub ocr_text: Option<String>,
     pub transcript_text: Option<String>,
     pub transcript_segments_json: Option<String>,
@@ -2574,7 +2865,9 @@ pub struct RoomSummary {
     pub draft: Option<String>,
     pub member_count: i64,
     pub message_count: i64,
+    pub first_ts: Option<i64>,
     pub last_ts: i64,
+    pub last_preview: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2695,6 +2988,26 @@ pub struct TransferRow {
     pub status_code: Option<i64>,
     pub begin_ts: Option<i64>,
     pub modified_ts: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outgoing: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memo: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StatementRow {
+    pub id: i64,
+    pub blob_sha256: String,
+    pub source: String,
+    pub period_start: Option<i64>,
+    pub period_end: Option<i64>,
+    pub filename: Option<String>,
+    pub imported_ms: i64,
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2720,6 +3033,74 @@ pub struct StatusSummary {
 // ============================================================================
 // Internal SQLite & Monotonic Upsert Helpers
 // ============================================================================
+
+/// Extract transfer amount + memo (or red-envelope greeting) from the linked message's XML or text.
+fn extract_transfer_amount_memo(
+    kind: &str,
+    msg_text: Option<&str>,
+    msg_raw_json: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let mut amount: Option<String> = None;
+    let mut memo: Option<String> = None;
+
+    if let Some(raw) = msg_raw_json {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+            if let Some(content) = v.get("content").and_then(|c| c.as_str()) {
+                if content.contains('<') {
+                    if kind == "red_envelope" {
+                        memo = crate::wechat::rich::extract_red_envelope_wish(content);
+                    } else {
+                        let parsed = crate::wechat::rich::extract_transfer_details(content);
+                        amount = parsed.amount;
+                        memo = parsed.memo;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(text) = msg_text.map(str::trim).filter(|s| !s.is_empty()) {
+        if kind == "red_envelope" {
+            if memo.is_none() {
+                if let Some(rest) = text
+                    .strip_prefix("[微信红包]")
+                    .or_else(|| text.strip_prefix("[红包]"))
+                {
+                    let rest = rest.trim();
+                    if !rest.is_empty() {
+                        memo = Some(rest.to_string());
+                    }
+                }
+            }
+        } else if let Some(inner_and_rest) = text.strip_prefix('[') {
+            if let Some((bracket, after)) = inner_and_rest.split_once(']') {
+                if amount.is_none() {
+                    if let Some((_, fee)) = bracket.split_once(' ') {
+                        let fee = fee.trim();
+                        if !fee.is_empty()
+                            && (fee.starts_with('¥')
+                                || fee.starts_with('￥')
+                                || fee.starts_with('$')
+                                || fee.chars().next().is_some_and(|c| c.is_ascii_digit()))
+                        {
+                            amount = Some(fee.replace('￥', "¥"));
+                        }
+                    }
+                }
+                if memo.is_none() {
+                    let after = after.trim();
+                    if !after.is_empty() {
+                        memo = Some(after.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // Normalize full-width currency symbol to `¥` for consistent display.
+    let amount = amount.map(|a| a.replace('￥', "¥"));
+    (amount, memo)
+}
 
 fn acquire_write_lock(paths: &ArchivePaths) -> Result<File> {
     fs::create_dir_all(paths.root())?;
