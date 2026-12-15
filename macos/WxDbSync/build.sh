@@ -114,8 +114,20 @@ xcrun swiftc -O -parse-as-library \
   "$APP_SRC/Sources/Views.swift" \
   -o "$APP_BUNDLE/Contents/MacOS/WxDbSync"
 
-echo "4. Ad-hoc signing bundle..."
-codesign --force --deep --sign - "$APP_BUNDLE"
+echo "4. Signing bundle..."
+IDENTITY="${SIGN_IDENTITY:-}"
+if [ -z "$IDENTITY" ]; then
+  IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
+    | awk -F'"' '/Developer ID Application:|Apple Development:/ {print $2; exit}')"
+fi
+if [ -n "$IDENTITY" ]; then
+  echo "   Using signing identity: $IDENTITY"
+  codesign --force --options runtime --sign "$IDENTITY" "$APP_BUNDLE/Contents/MacOS/wx-db"
+  codesign --force --options runtime --sign "$IDENTITY" "$APP_BUNDLE"
+else
+  echo "   No Apple signing certificate found; falling back to ad-hoc signature"
+  codesign --force --deep --sign - "$APP_BUNDLE"
+fi
 
 echo "5. Installing to $OUT_APP..."
 rm -rf "$OUT_APP"
