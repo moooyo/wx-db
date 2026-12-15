@@ -20,8 +20,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 RUN git clone --depth 1 https://github.com/kn007/silk-v3-decoder.git /tmp/silk-v3-decoder \
-    && make -C /tmp/silk-v3-decoder/silk \
-    && install -m 755 /tmp/silk-v3-decoder/silk/decoder /usr/local/bin/silk-v3-decoder
+    && make -C /tmp/silk-v3-decoder/silk lib \
+    && gcc -O3 \
+       -I/tmp/silk-v3-decoder/silk/interface \
+       -I/tmp/silk-v3-decoder/silk/src \
+       -I/tmp/silk-v3-decoder/silk/test \
+       /tmp/silk-v3-decoder/silk/test/Decoder.c \
+       -L/tmp/silk-v3-decoder/silk -lSKP_SILK_SDK -lm \
+       -o /usr/local/bin/silk-v3-decoder
 
 FROM debian:bookworm-slim
 
