@@ -141,10 +141,26 @@ fn detect_needs_transcode(path: &Path) -> Option<TranscodeKind> {
 }
 
 fn transcode_silk_to_opus(src: &Path, dst: &Path) -> Result<()> {
+    // Strip WeChat's leading 0x02 byte when present so any standard SILK v3 SDK decoder accepts it.
+    let raw = fs::read(src)?;
+    let _stripped_guard;
+    let dec_input: &Path = if raw.starts_with(b"\x02#!SILK_V3") {
+        let mut f = tempfile::NamedTempFile::new()?;
+        std::io::Write::write_all(&mut f, &raw[1..])?;
+        _stripped_guard = Some(f);
+        _stripped_guard.as_ref().unwrap().path()
+    } else {
+        _stripped_guard = None;
+        src
+    };
+
     let pcm_tmp = tempfile::NamedTempFile::new()?;
     let dec = Command::new("silk-v3-decoder")
-        .arg(src)
+        .arg(dec_input)
         .arg(pcm_tmp.path())
+        .args(["-Fs_API", "24000"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status()?;
     if !dec.success() {
         anyhow::bail!("silk-v3-decoder failed");
