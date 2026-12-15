@@ -126,7 +126,7 @@ enum Cmd {
         #[arg(long, default_value = "127.0.0.1:8787")]
         bind: SocketAddr,
         /// Optional API token (or set `WX_DB_API_TOKEN`) required on all `/api/*` and `/blob/*` routes.
-        #[arg(long, env = "WX_DB_API_TOKEN")]
+        #[arg(long)]
         token: Option<String>,
     },
     /// Search archived chat messages via the unified Tantivy index.
@@ -499,7 +499,10 @@ async fn main() -> Result<()> {
             let rep = enrich::run_enrich(&mut db, &opts).await?;
             print_json(&rep)
         }
-        Cmd::Web { bind, token } => web::serve(cli.root, bind, token).await,
+        Cmd::Web { bind, token } => {
+            let resolved = token.or_else(|| std::env::var("WX_DB_API_TOKEN").ok());
+            web::serve(cli.root, bind, resolved).await
+        }
         Cmd::Search {
             text,
             room,
