@@ -77,16 +77,12 @@ pub async fn run_enrich(db: &mut ArchiveDb, opts: &EnrichOptions) -> Result<Enri
          JOIN messages m ON m.id = ma.message_id
          WHERE b.status = 'present'
            AND b.bytes >= ?1
-           AND ma.role = ?2"
+           AND ma.role = ?2
+           AND (?3 = 0 OR m.sent_ts >= ?3)
+           AND (?4 = '' OR m.room_id = ?4)"
         .to_string();
     if !opts.force {
         sql.push_str(&format!(" AND {null_col} IS NULL"));
-    }
-    if opts.since.is_some() {
-        sql.push_str(" AND m.sent_ts >= ?3");
-    }
-    if opts.room.is_some() {
-        sql.push_str(" AND m.room_id = ?4");
     }
     sql.push_str(" GROUP BY b.sha256 ORDER BY MAX(m.sent_ts) DESC");
 
