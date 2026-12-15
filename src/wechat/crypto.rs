@@ -72,6 +72,10 @@ pub fn clone_snapshot_file(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// SQLite reserves the 4096-byte page at byte offset `0x4000_0000` (1 GiB, 0-based page 262144)
+/// as the unencrypted `PENDING_BYTE` lock-byte page; SQLCipher leaves it all-zero without HMAC.
+const SQLITE_LOCK_BYTE_PAGE: u32 = (0x4000_0000 / PAGE_SIZE) as u32;
+
 /// Verify HMAC-SHA512 and decrypt one 4096-byte SQLCipher 4.x page (0-based `page_num`).
 pub fn decrypt_page(
     enc_key: &[u8; 32],
@@ -79,6 +83,9 @@ pub fn decrypt_page(
     page_num: u32,
     page: &[u8; PAGE_SIZE],
 ) -> Result<[u8; PAGE_SIZE]> {
+    if page_num == SQLITE_LOCK_BYTE_PAGE && page.iter().all(|&b| b == 0) {
+        return Ok([0u8; PAGE_SIZE]);
+    }
     let offset = if page_num == 0 { SALT_SIZE } else { 0 };
     let cipher_end = PAGE_SIZE - RESERVE_SIZE;
     let iv_end = cipher_end + IV_SIZE;
@@ -367,5 +374,16 @@ mod tests {
         let val: String = conn.query_row("SELECT val FROM items WHERE id = 1", [], |r| r.get(0))?;
         assert_eq!(val, "after_wal_commit");
         Ok(())
+    }
+
+    #[test]
+    fn allows_all_zero_sqlite_lock_byte_page_at_1gib() {
+        let enc_key = [0x11u8; 32];
+        let mac_key = [0x22u8; 32];
+        let zero_page = [0u8; PAGE_SIZE];
+        let out = decrypt_page(&enc_key, &mac_key, SQLITE_LOCK_BYTE_PAGE, &zero_page).unwrap();
+        assert_eq!(out, zero_page);
+        // Non-zero lock-byte page or zero page at another index must still fail HMAC verification.
+        assert!(decrypt_page(&enc_key, &mac_key, 1, &zero_page).is_err());
     }
 }
