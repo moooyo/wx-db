@@ -55,22 +55,29 @@ pub fn normalize_article_url(raw: &str) -> Option<(String, String, String)> {
         let mut mid = None;
         let mut idx = None;
         let mut sn = None;
+        let mut chksm = None;
         for (k, v) in parsed.query_pairs() {
             match k.as_ref() {
                 "__biz" if !v.is_empty() => biz = Some(v.into_owned()),
                 "mid" | "appmsgid" if !v.is_empty() => mid = Some(v.into_owned()),
                 "idx" | "itemidx" if !v.is_empty() => idx = Some(v.into_owned()),
                 "sn" if !v.is_empty() => sn = Some(v.into_owned()),
+                "chksm" if !v.is_empty() => chksm = Some(v.into_owned()),
                 _ => {}
             }
         }
         if let (Some(b), Some(m), Some(i)) = (biz, mid, idx) {
             let key = format!("mp:{b}:{m}:{i}");
             let canon = format!("https://mp.weixin.qq.com/s?__biz={b}&mid={m}&idx={i}");
-            let fetch = match sn {
-                Some(s) => format!("{canon}&sn={s}"),
-                None => canon.clone(),
-            };
+            let mut fetch = canon.clone();
+            if let Some(s) = sn {
+                fetch.push_str("&sn=");
+                fetch.push_str(&s);
+            }
+            if let Some(c) = chksm {
+                fetch.push_str("&chksm=");
+                fetch.push_str(&c);
+            }
             return Some((key, canon, fetch));
         }
         let path = parsed.path().trim_end_matches('/');
@@ -260,7 +267,15 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].canonical_key, "mp:MzA=:100:1");
         assert!(items[0].fetch_url.contains("sn=abc"));
-        assert!(!items[0].fetch_url.contains("chksm"));
+        assert!(!items[0].canonical_url.contains("chksm"));
+        // Verify chksm is preserved in fetch_url when present on the item URL.
+        let (_, _, fetch_with_chksm) = normalize_article_url(
+            "http://mp.weixin.qq.com/s?__biz=MzA=&mid=100&idx=1&sn=abc&chksm=999&scene=0",
+        )
+        .unwrap();
+        assert!(fetch_with_chksm.starts_with("https://"));
+        assert!(fetch_with_chksm.contains("chksm=999"));
+        assert!(!fetch_with_chksm.contains("scene=0"));
         assert_eq!(items[1].canonical_key, "mp:s:ShortSlug123");
         assert_eq!(items[1].title.as_deref(), Some("Second Post"));
     }

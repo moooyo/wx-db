@@ -1643,6 +1643,60 @@ impl ArchiveDb {
         Ok(updated)
     }
 
+    /// Backfill `chksm=` signatures onto existing `articles.canonical_url` rows from archived
+    /// push/share XML in `messages.raw_json` so WeChat does not redirect long URLs to captcha.
+    pub fn repair_article_urls(&mut self) -> Result<usize> {
+        let candidates: Vec<(i64, String, String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT DISTINCT a.id, a.canonical_key, a.canonical_url, m.raw_json
+                 FROM articles a
+                 JOIN article_refs r ON r.article_id = a.id
+                 JOIN messages m ON m.id = r.message_id
+                 WHERE a.canonical_url LIKE '%/s?%'
+                   AND a.canonical_url NOT LIKE '%chksm=%'
+                   AND m.raw_json LIKE '%chksm=%'",
+            )?;
+            let out = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            out
+        };
+
+        let now = now_ms();
+        let tx = self.conn.transaction()?;
+        let mut repaired = 0usize;
+        let mut seen = BTreeSet::new();
+        for (art_id, ckey, _old_url, raw_json) in candidates {
+            if !seen.insert(art_id) {
+                continue;
+            }
+            let body = serde_json::from_str::<serde_json::Value>(&raw_json)
+                .ok()
+                .and_then(|v| {
+                    v.get("content")
+                        .and_then(|c| c.as_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or(raw_json);
+            for item in crate::articles::push::extract_push_articles(&body) {
+                if item.canonical_key == ckey && item.fetch_url.contains("chksm=") {
+                    tx.execute(
+                        "UPDATE articles SET
+                           canonical_url = ?2,
+                           capture_state = CASE WHEN capture_state IN ('failed', 'blocked') THEN 'pending' ELSE capture_state END,
+                           updated_ms = ?3
+                         WHERE id = ?1",
+                        params![art_id, item.fetch_url, now],
+                    )?;
+                    repaired += 1;
+                    break;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(repaired)
+    }
+
     pub fn status_summary(&self) -> Result<StatusSummary> {
         let messages: i64 = self
             .conn

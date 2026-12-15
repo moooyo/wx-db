@@ -634,9 +634,11 @@ async fn main() -> Result<()> {
         Cmd::ReparseMessages => {
             let mut db = ArchiveDb::open(&cli.root)?;
             let updated = db.reparse_existing_messages()?;
+            let urls_repaired = db.repair_article_urls()?;
             let indexed = search::sync_dirty(&db)?;
             print_json(&serde_json::json!({
                 "messages_reparsed": updated,
+                "article_urls_repaired": urls_repaired,
                 "indexed_dirty": indexed,
             }))
         }

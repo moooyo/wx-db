@@ -211,7 +211,14 @@ async fn fetch_one(
         DocumentKind::Notice => ("deleted".to_string(), String::new()),
         DocumentKind::PaywallPreview
         | DocumentKind::UnsupportedTemplate
-        | DocumentKind::Unrelated => ("failed".to_string(), String::new()),
+        | DocumentKind::Unrelated => {
+            let html_str = String::from_utf8_lossy(&html_bytes);
+            if html_str.contains("wappoc_appmsgcaptcha") || html_str.contains("环境异常") {
+                ("blocked".to_string(), String::new())
+            } else {
+                ("failed".to_string(), String::new())
+            }
+        }
         DocumentKind::RichText | DocumentKind::ShortText | DocumentKind::Gallery => {
             let mut missing_any = false;
             for img in &doc.images {
@@ -297,7 +304,7 @@ fn build_client(policy: &FetchPolicy) -> Result<Client> {
     });
     Client::builder()
         .redirect(redirect)
-        .user_agent("Mozilla/5.0 (compatible; wx-db-personal-archive/0.2)")
+        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
         .build()
         .context("failed to build HTTP client")
 }
@@ -314,6 +321,11 @@ async fn fetch_bounded(
 
     let mut resp = client
         .get(parsed)
+        .header(
+            "Accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+        .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
         .timeout(timeout)
         .send()
         .await

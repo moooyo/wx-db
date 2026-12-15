@@ -125,10 +125,32 @@ pub async fn run_enrich(db: &mut ArchiveDb, opts: &EnrichOptions) -> Result<Enri
             continue;
         }
 
+        // For voice transcription, decode WeChat SILK blobs into a temporary 16 kHz mono WAV
+        // so standard Whisper CLI / HTTP engines can transcribe directly without SILK support.
+        let _wav_guard;
+        let effective_path: &Path = if opts.kind == "transcript" && is_silk_file(&path) {
+            match decode_silk_to_wav16k(&path) {
+                Ok(tmp_wav) => {
+                    _wav_guard = Some(tmp_wav);
+                    _wav_guard.as_ref().unwrap().path()
+                }
+                Err(err) => {
+                    state
+                        .enrich_attempts
+                        .insert(attempt_key, format!("err:silk-decode:{err}"));
+                    report.failed += 1;
+                    continue;
+                }
+            }
+        } else {
+            _wav_guard = None;
+            &path
+        };
+
         let res = if let Some(cmd_tpl) = &opts.cmd {
-            invoke_cli(cmd_tpl, &path)
+            invoke_cli(cmd_tpl, effective_path)
         } else if let Some(ep) = &opts.endpoint {
-            invoke_http(&client, ep, &path).await
+            invoke_http(&client, ep, effective_path).await
         } else {
             bail!("no engine configured");
         };
@@ -243,4 +265,62 @@ fn parse_engine_payload(raw: &[u8]) -> Result<(String, Option<String>)> {
         return Ok((parsed.text, seg_str));
     }
     Ok((String::from_utf8_lossy(raw).into_owned(), None))
+}
+
+fn is_silk_file(path: &Path) -> bool {
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 16];
+    let Ok(n) = std::io::Read::read(&mut f, &mut head) else {
+        return false;
+    };
+    let h = &head[..n];
+    h.starts_with(b"\x02#!SILK_V3") || h.starts_with(b"#!SILK_V3")
+}
+
+fn decode_silk_to_wav16k(src: &Path) -> Result<tempfile::NamedTempFile> {
+    let raw = fs::read(src)?;
+    let _stripped;
+    let dec_in: &Path = if raw.starts_with(b"\x02#!SILK_V3") {
+        let mut f = tempfile::NamedTempFile::new()?;
+        std::io::Write::write_all(&mut f, &raw[1..])?;
+        _stripped = Some(f);
+        _stripped.as_ref().unwrap().path()
+    } else {
+        _stripped = None;
+        src
+    };
+    let pcm_tmp = tempfile::NamedTempFile::new()?;
+    let dec = Command::new("silk-v3-decoder")
+        .arg(dec_in)
+        .arg(pcm_tmp.path())
+        .args(["-Fs_API", "24000"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .context("failed to invoke silk-v3-decoder")?;
+    ensure!(dec.success(), "silk-v3-decoder exited with {dec}");
+
+    let wav_tmp = tempfile::Builder::new().suffix(".wav").tempfile()?;
+    let ff = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "s16le",
+            "-ar",
+            "24000",
+            "-ac",
+            "1",
+            "-i",
+        ])
+        .arg(pcm_tmp.path())
+        .args(["-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"])
+        .arg(wav_tmp.path())
+        .status()
+        .context("failed to invoke ffmpeg")?;
+    ensure!(ff.success(), "ffmpeg WAV conversion exited with {ff}");
+    Ok(wav_tmp)
 }

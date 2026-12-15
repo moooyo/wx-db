@@ -9,3 +9,15 @@ services:
     volumes:
       - /data/wx-db:/data/wx-db
     command: ["web", "--bind", "0.0.0.0:8787"]
+
+  wx-db-enrich:
+    build: ./ops/enrich-sidecar
+    image: wx-db-enrich:latest
+    container_name: wx-db-enrich
+    restart: unless-stopped
+    volumes:
+      - /data/wx-db/models:/models
+    environment:
+      - WHISPER_MODEL=/models/ggml-small-q5_1.bin
+      - WHISPER_LANG=zh
+      - WHISPER_THREADS=6
