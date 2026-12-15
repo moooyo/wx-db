@@ -41,10 +41,13 @@
   .member-chip { display:flex; align-items:center; gap:7px; padding:5px 8px; border:1px solid var(--border); border-radius:6px; background:#fafaf8; cursor:pointer; font-size:12px; }
   .member-chip:hover { background:#eef9f2; }
   .card { background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:12px 14px; margin-bottom:10px; }
+  .card.outgoing { border-left:3px solid var(--accent); background:#f4fbf6; }
   .card.anchor { border-color:var(--accent); box-shadow:0 0 0 2px rgba(7,193,96,.18); }
   .card.sys { background:#fafaf8; color:var(--muted); font-size:13px; }
   .meta { font-size:12px; color:var(--muted); display:flex; gap:8px; flex-wrap:wrap; margin-bottom:6px; align-items:center; }
   .badge { font-size:11px; padding:1px 6px; border-radius:4px; background:#eee; color:#444; }
+  .badge.me { background:#dcfce7; color:#15803d; font-weight:600; }
+  .wx-emoji { display:inline-block; font-size:1.15em; line-height:1; vertical-align:-0.1em; }
   .badge.recalled { background:#fef3c7; color:#92400e; }
   .badge.complete { background:#dcfce7; color:#166534; }
   .badge.pending { background:#fee2e2; color:#991b1b; }
@@ -139,17 +142,81 @@ function parseJsonArr(s) {
   try { const a = JSON.parse(s); return Array.isArray(a) ? a : []; } catch { return []; }
 }
 
+const WECHAT_EMOJI_MAP = {
+  // Core WeChat faces (Simplified + Traditional + English)
+  '微笑':'🙂','Smile':'🙂','撇嘴':'😒','Grimace':'😒','色':'😍','Drool':'😍',
+  '发呆':'😳','發呆':'😳','Scowl':'😳','得意':'😎','CoolGuy':'😎',
+  '流泪':'😢','流淚':'😢','Sob':'😢','害羞':'😊','Shy':'😊',
+  '闭嘴':'🤐','閉嘴':'🤐','Silent':'🤐','睡':'😴','Sleep':'😴',
+  '大哭':'😭','Cry':'😭','尴尬':'😅','尷尬':'😅','Awkward':'😅',
+  '发怒':'😠','發怒':'😠','Angry':'😠','调皮':'😜','調皮':'😜','Tongue':'😜',
+  '呲牙':'😁','Grin':'😁','惊讶':'😲','驚訝':'😲','Surprise':'😲',
+  '难过':'☹️','難過':'☹️','Frown':'☹️','囧':'😳','Blush':'😳',
+  '抓狂':'😫','Scream':'😫','吐':'🤮','Puke':'🤮','偷笑':'🤭','Chuckle':'🤭',
+  '愉快':'😄','Joyful':'😄','白眼':'🙄','Slight':'🙄','傲慢':'😤','Smug':'😤',
+  '困':'😪','Drowsy':'😪','惊恐':'😱','驚恐':'😱','Panic':'😱',
+  '憨笑':'😄','Laugh':'😄','悠闲':'😌','悠閒':'😌','Commando':'😌',
+  '咒骂':'🤬','咒罵':'🤬','Scold':'🤬','疑问':'❓','疑問':'❓','Question':'❓',
+  '嘘':'🤫','噓':'🤫','Shhh':'🤫','晕':'😵','暈':'😵','Dizzy':'😵',
+  '衰':'😣','Toasted':'😣','骷髅':'💀','骷髏':'💀','Skull':'💀',
+  '敲打':'🔨','Hammer':'🔨','再见':'👋','再見':'👋','Wave':'👋',
+  '擦汗':'😓','Wipe':'😓','抠鼻':'🤧','摳鼻':'🤧','Dig':'🤧',
+  '鼓掌':'👏','Clap':'👏','坏笑':'😏','壞笑':'😏','Trick':'😏',
+  '右哼哼':'😤','Bah！R':'😤','左哼哼':'😤','Bah！L':'😤',
+  '鄙视':'😒','鄙視':'😒','Duh':'😒','委屈':'🥺','Pout':'🥺',
+  '快哭了':'😢','TearingUp':'😢','阴险':'😈','陰險':'😈','Sly':'😈',
+  '亲亲':'😘','親親':'😘','Kiss':'😘','可怜':'🥺','可憐':'🥺','Pity':'🥺','Whimper':'🥺',
+  '笑脸':'😄','笑臉':'😄','Happy':'😄','生病':'😷','Sick':'😷',
+  '脸红':'😳','臉紅':'😳','Flushed':'😳','破涕为笑':'😂','破涕為笑':'😂','Lol':'😂',
+  '恐惧':'😨','恐懼':'😨','Terror':'😨','失望':'😞','LetDown':'😞',
+  '无语':'😑','無語':'😑','Dull':'😑','嘿哈':'🤣','Hey':'🤣',
+  '捂脸':'🤦','掩面':'🤦','Facepalm':'🤦','奸笑':'😏','Smirk':'😏',
+  '机智':'🧐','機智':'🧐','Smart':'🧐','皱眉':'😟','皺眉':'😟','Concerned':'😟',
+  '耶':'✌️','Yeah!':'✌️','吃瓜':'🍉','Onlooker':'🍉',
+  '加油':'💪','GoForIt':'💪','汗':'😅','Sweats':'😅',
+  '天啊':'😱','OMG':'😱','Emm':'🤔','社会社会':'😎','社會社會':'😎','Respect':'😎',
+  '旺柴':'🐶','Doge':'🐶','好的':'👌','NoProb':'👌',
+  '打脸':'🤦','打臉':'🤦','MyBad':'🤦','哇':'🤩','Wow':'🤩',
+  '翻白眼':'🙄','Boring':'🙄','666':'🤙','Awesome':'🤙',
+  '让我看看':'🫣','讓我看看':'🫣','LetMeSee':'🫣','叹气':'😮‍💨','嘆氣':'😮‍💨','Sigh':'😮‍💨',
+  '苦涩':'🥲','苦澀':'🥲','Hurt':'🥲','裂开':'😵‍💫','裂開':'😵‍💫','Broken':'😵‍💫',
+  '嘴唇':'💋','Lips':'💋','爱心':'❤️','愛心':'❤️','Heart':'❤️',
+  '心碎':'💔','BrokenHeart':'💔','拥抱':'🤗','擁抱':'🤗','Hug':'🤗',
+  '强':'👍','強':'👍','ThumbsUp':'👍','弱':'👎','ThumbsDown':'👎',
+  '握手':'🤝','Shake':'🤝','胜利':'✌️','勝利':'✌️','Peace':'✌️',
+  '抱拳':'🙏','Fight':'🙏','勾引':'🤙','Beckon':'🤙',
+  '拳头':'✊','拳頭':'✊','Fist':'✊','OK':'👌','合十':'🙏','Bless':'🙏',
+  '啤酒':'🍺','Beer':'🍺','咖啡':'☕','Coffee':'☕','蛋糕':'🎂','Cake':'🎂',
+  '玫瑰':'🌹','Rose':'🌹','凋谢':'🥀','凋謝':'🥀','Wilt':'🥀',
+  '菜刀':'🔪','Cleaver':'🔪','炸弹':'💣','炸彈':'💣','Bomb':'💣',
+  '便便':'💩','Poop':'💩','月亮':'🌙','Moon':'🌙','太阳':'☀️','太陽':'☀️','Sun':'☀️',
+  '庆祝':'🎉','慶祝':'🎉','Party':'🎉','礼物':'🎁','禮物':'🎁','Gift':'🎁',
+  '红包':'🧧','紅包':'🧧','Packet':'🧧','發':'🀄','Rich':'🀄','福':'🧧','Blessing':'🧧',
+  '烟花':'🎆','煙花':'🎆','Fireworks':'🎆','爆竹':'🧨','Firecracker':'🧨',
+  '猪头':'🐷','豬頭':'🐷','Pig':'🐷','跳跳':'🤸','Waddle':'🤸',
+  '发抖':'🥶','發抖':'🥶','Tremble':'🥶','转圈':'💫','轉圈':'💫','Twirl':'💫',
+  '闪电':'⚡','閃電':'⚡','西瓜':'🍉','Watermelon':'🍉','累':'😩','汗颜':'😓',
+  '笑哭':'😂','狗头':'🐶','赞':'👍','贊':'👍','怄火':'😡','發火':'😡',
+};
+
+function renderWeChatEmoji(escapedHtml) {
+  return escapedHtml.replace(/\[([^\[\]<>]{1,12})\]/g, (full, key) => {
+    const emoji = WECHAT_EMOJI_MAP[key];
+    return emoji ? `<span class="wx-emoji" title="${full}">${emoji}</span>` : full;
+  });
+}
+
 function renderMarked(text, spans) {
-  if (!spans || !spans.length) return esc(text);
+  if (!spans || !spans.length) return renderWeChatEmoji(esc(text));
   const bytes = new TextEncoder().encode(text);
   const dec = new TextDecoder();
   let out = '', cur = 0;
   for (const [s, e] of spans) {
-    if (s > cur) out += esc(dec.decode(bytes.slice(cur, s)));
-    out += '<mark>' + esc(dec.decode(bytes.slice(s, e))) + '</mark>';
+    if (s > cur) out += renderWeChatEmoji(esc(dec.decode(bytes.slice(cur, s))));
+    out += '<mark>' + renderWeChatEmoji(esc(dec.decode(bytes.slice(s, e)))) + '</mark>';
     cur = e;
   }
-  if (cur < bytes.length) out += esc(dec.decode(bytes.slice(cur)));
+  if (cur < bytes.length) out += renderWeChatEmoji(esc(dec.decode(bytes.slice(cur))));
   return out;
 }
 
@@ -384,11 +451,11 @@ async function openContext(msgId) {
 function renderMessageText(m) {
   const t = m.text || '';
   const payBadge = m.transfer_status ? ` <span class="badge pay">${esc(m.transfer_status)}</span>` : '';
-  if (/^\[(表情|视频号|视频号直播|小程序|转账|红包|位置|名片|通话|系统)/.test(t)) {
+  if (/^\[(表情|视频号|视频号直播|小程序|转账|红包|位置|名片|通话|系统|视频链接|链接|微信红包)/.test(t)) {
     const idx = t.indexOf(']');
-    return `<div style="white-space:pre-wrap"><span class="badge rich">${esc(t.slice(0, idx + 1))}</span> ${esc(t.slice(idx + 1).trim())}${payBadge}</div>`;
+    return `<div style="white-space:pre-wrap"><span class="badge rich">${esc(t.slice(0, idx + 1))}</span> ${renderWeChatEmoji(esc(t.slice(idx + 1).trim()))}${payBadge}</div>`;
   }
-  return `<div style="white-space:pre-wrap">${esc(t)}${payBadge}</div>`;
+  return `<div style="white-space:pre-wrap">${renderWeChatEmoji(esc(t))}${payBadge}</div>`;
 }
 
 function renderMessages(rows, anchorId, showLoadOlder) {
@@ -449,10 +516,11 @@ function renderMessages(rows, anchorId, showLoadOlder) {
     const fwd = m.forwarded_json ? `<details style="margin-top:6px"><summary>展开合并转发</summary><pre style="white-space:pre-wrap;font-size:12px">${esc(m.forwarded_json)}</pre></details>` : '';
     const isSys = m.msg_type === 10000 || m.msg_type === 10002;
     const dispName = m.sender_name || m.sender;
-    return `<div id="msg-${m.id}" class="card ${isSys?'sys':''} ${m.id===anchorId?'anchor':''}">
+    return `<div id="msg-${m.id}" class="card ${isSys?'sys':''} ${m.outgoing && !isSys?'outgoing':''} ${m.id===anchorId?'anchor':''}">
       <div class="meta">
         ${avatarHtml(m.sender_avatar, dispName, 'sm')}
         <strong style="cursor:pointer" onclick="showContactProfile('${esc(m.sender)}')">${esc(dispName)}</strong>
+        ${m.outgoing && !isSys?'<span class="badge me">我</span>':''}
         <span>${fmtTs(m.sent_ts)}</span>
         ${m.recalled?'<span class="badge recalled">已撤回（已留存原文）</span>':''}
         ${m.note?`<span class="badge">备注: ${esc(m.note)}</span>`:''}
@@ -522,7 +590,7 @@ function renderMomentCards(rows) {
       ? `<div class="moment-likes">♥ ${esc(m.like_names.join('、'))}</div>`
       : '';
     const cmtsHtml = (m.comments_resolved || []).map(c =>
-      `<div class="moment-cmt"><strong>${esc(c.name)}</strong>${c.reply_to_name ? ` 回复 <strong>${esc(c.reply_to_name)}</strong>` : ''}：${esc(c.content)}</div>`
+      `<div class="moment-cmt"><strong>${esc(c.name)}</strong>${c.reply_to_name ? ` 回复 <strong>${esc(c.reply_to_name)}</strong>` : ''}：${renderWeChatEmoji(esc(c.content))}</div>`
     ).join('');
     const socialHtml = (likesHtml || cmtsHtml) ? `<div class="moment-social">${likesHtml}${cmtsHtml}</div>` : '';
     const disp = m.author_name || m.author;
@@ -535,7 +603,7 @@ function renderMomentCards(rows) {
             <span>${fmtTs(m.posted_ts)}</span>
             ${m.location ? `<span class="badge">📍 ${esc(m.location)}</span>` : ''}
           </div>
-          ${m.text ? `<div style="white-space:pre-wrap;line-height:1.6">${esc(m.text)}</div>` : ''}
+          ${m.text ? `<div style="white-space:pre-wrap;line-height:1.6">${renderWeChatEmoji(esc(m.text))}</div>` : ''}
           ${mediaHtml}${linkHtml}${socialHtml}
         </div>
       </div>

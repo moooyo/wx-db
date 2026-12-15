@@ -328,8 +328,8 @@ pub fn extract_incremental(
         let conn = open_plain_ro(&plain)?;
         validate_sqlite_integrity(&conn, &shard_name)?;
 
-        // Also check Name2Id inside shard if present.
-        populate_name2id(&conn, &mut md5_to_room);
+        // Load Name2Id inside shard for both md5(user_name) -> room_id and rowid -> real_sender.
+        let id_to_name = populate_name2id(&conn, &mut md5_to_room);
 
         let tables = list_msg_tables(&conn)?;
         for tbl in tables {
@@ -343,6 +343,8 @@ pub fn extract_incremental(
                 &conn,
                 &tbl,
                 &room_id,
+                wxid,
+                &id_to_name,
                 is_biz,
                 &state.source_batch,
                 &cur,
@@ -1168,22 +1170,29 @@ fn extract_sessions(
     Ok(())
 }
 
-fn populate_name2id(conn: &Connection, md5_to_room: &mut HashMap<String, String>) {
+fn populate_name2id(
+    conn: &Connection,
+    md5_to_room: &mut HashMap<String, String>,
+) -> HashMap<i64, String> {
+    let mut id_to_name = HashMap::new();
     if !table_exists(conn, "Name2Id").unwrap_or(false) {
-        return;
+        return id_to_name;
     }
-    if let Ok(mut stmt) = conn.prepare("SELECT user_name FROM Name2Id WHERE user_name IS NOT NULL")
+    if let Ok(mut stmt) =
+        conn.prepare("SELECT rowid, user_name FROM Name2Id WHERE user_name IS NOT NULL")
     {
         if let Ok(mut rows) = stmt.query([]) {
             while let Ok(Some(r)) = rows.next() {
-                if let Ok(u) = r.get::<_, String>(0) {
+                if let (Ok(id), Ok(u)) = (r.get::<_, i64>(0), r.get::<_, String>(1)) {
                     if !u.is_empty() {
-                        md5_to_room.insert(md5_hex(&u), u);
+                        md5_to_room.insert(md5_hex(&u), u.clone());
+                        id_to_name.insert(id, u);
                     }
                 }
             }
         }
     }
+    id_to_name
 }
 
 fn load_hardlinks(
@@ -1372,6 +1381,8 @@ fn extract_msg_table(
     conn: &Connection,
     table: &str,
     room_id: &str,
+    self_wxid: &str,
+    id_to_name: &HashMap<i64, String>,
     is_biz: bool,
     source_batch: &str,
     cursor: &TableCursor,
@@ -1391,6 +1402,7 @@ fn extract_msg_table(
     let has_packed = column_exists(conn, table, "packed_info_data")?;
     let has_status = column_exists(conn, table, "status")?;
     let has_wcdb_ct = column_exists(conn, table, "WCDB_CT_message_content")?;
+    let has_real_sender = column_exists(conn, table, "real_sender_id")?;
     let packed_col = if has_packed {
         "packed_info_data"
     } else {
@@ -1402,12 +1414,17 @@ fn extract_msg_table(
     } else {
         "0"
     };
+    let real_sender_col = if has_real_sender {
+        "real_sender_id"
+    } else {
+        "NULL"
+    };
 
     // Incremental scan + 10-minute / 50-row hot lookback window (or --since override).
     let sql = if let Some(since) = since_ts {
         format!(
             "SELECT local_id, sort_seq, server_id, local_type, create_time, message_content,
-                    {packed_col}, {status_col}, {ct_col}
+                    {packed_col}, {status_col}, {ct_col}, {real_sender_col}
              FROM \"{table}\"
              WHERE create_time >= {since}
              ORDER BY sort_seq ASC, local_id ASC"
@@ -1416,7 +1433,7 @@ fn extract_msg_table(
         let lookback_ts = now_secs - HOT_LOOKBACK_SECS;
         format!(
             "SELECT local_id, sort_seq, server_id, local_type, create_time, message_content,
-                    {packed_col}, {status_col}, {ct_col}
+                    {packed_col}, {status_col}, {ct_col}, {real_sender_col}
              FROM \"{table}\"
              WHERE sort_seq > ?1
                 OR (sort_seq = ?1 AND local_id > ?2)
@@ -1453,11 +1470,31 @@ fn extract_msg_table(
         let content_raw = read_content_string(r.get_ref(5)?, wcdb_ct == 4)?;
         let packed_info: Option<Vec<u8>> = r.get(6).ok().flatten();
         let status: i64 = r.get::<_, Option<i64>>(7)?.unwrap_or(0);
+        let real_sender_id: Option<i64> = r.get(9).ok().flatten();
 
         let msg_type = local_type & 0xFFFF_FFFF;
         let sub_type = (local_type >> 32) & 0xFFFF_FFFF;
 
-        let (sender, body_raw) = split_group_sender(room_id, &content_raw, status);
+        let (sender, outgoing, body_raw) =
+            if let Some(real_name) = real_sender_id.and_then(|id| id_to_name.get(&id)) {
+                let is_self = !self_wxid.is_empty() && real_name == self_wxid;
+                let body = if room_id.ends_with("@chatroom") && !is_self {
+                    if let Some(stripped) = content_raw.strip_prefix(&format!("{real_name}:\n")) {
+                        stripped.to_string()
+                    } else {
+                        split_group_sender(room_id, &content_raw, status).1
+                    }
+                } else {
+                    content_raw.clone()
+                };
+                (real_name.clone(), is_self, body)
+            } else if status == 2 && !self_wxid.is_empty() {
+                (self_wxid.to_string(), true, content_raw.clone())
+            } else {
+                let (fallback_sender, body) = split_group_sender(room_id, &content_raw, status);
+                let is_self = !self_wxid.is_empty() && fallback_sender == self_wxid;
+                (fallback_sender, is_self, body)
+            };
         let source_key = format!("{source_batch}:{room_id}:{local_id}");
         let msg_key = if server_id > 0 {
             format!("srv:{room_id}:{server_id}")
@@ -1665,7 +1702,7 @@ fn extract_msg_table(
             sub_type,
             sent_ts: create_time,
             sort_seq,
-            outgoing: status == 2 || status == 3,
+            outgoing,
             recalled: false,
             text: clean_text,
             reply_to_key,
@@ -2259,4 +2296,125 @@ fn shard_stamp(db_path: &Path) -> Result<ShardStamp> {
         wal_mtime,
         wal_size,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_real_sender_and_outgoing_from_name2id() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);
+             INSERT INTO Name2Id(rowid, user_name, is_session) VALUES (10, 'wxid_me', 0);
+             INSERT INTO Name2Id(rowid, user_name, is_session) VALUES (394, 'friend_a', 1);
+             INSERT INTO Name2Id(rowid, user_name, is_session) VALUES (500, 'member_b', 0);
+             CREATE TABLE Msg_dm(
+               local_id INTEGER PRIMARY KEY, sort_seq INTEGER, server_id INTEGER,
+               local_type INTEGER, create_time INTEGER, message_content TEXT,
+               packed_info_data BLOB, status INTEGER, WCDB_CT_message_content INTEGER,
+               real_sender_id INTEGER
+             );
+             INSERT INTO Msg_dm VALUES (1, 10, 1001, 1, 1700000001, 'self status 3', NULL, 3, 0, 10);
+             INSERT INTO Msg_dm VALUES (2, 11, 1002, 1, 1700000002, 'friend status 3', NULL, 3, 0, 394);
+             INSERT INTO Msg_dm VALUES (3, 12, 1003, 1, 1700000003, 'self status 2', NULL, 2, 0, 10);
+             CREATE TABLE Msg_grp(
+               local_id INTEGER PRIMARY KEY, sort_seq INTEGER, server_id INTEGER,
+               local_type INTEGER, create_time INTEGER, message_content TEXT,
+               packed_info_data BLOB, status INTEGER, WCDB_CT_message_content INTEGER,
+               real_sender_id INTEGER
+             );
+             INSERT INTO Msg_grp VALUES (1, 20, 2001, 1, 1700000010, 'member_b:\nhello group', NULL, 3, 0, 500);
+             INSERT INTO Msg_grp VALUES (2, 21, 2002, 1, 1700000011, 'note:\nmy own msg', NULL, 3, 0, 10);",
+        )?;
+
+        let mut md5_to_room = HashMap::new();
+        let id_to_name = populate_name2id(&conn, &mut md5_to_room);
+        let empty_voices = HashMap::new();
+        let empty_hl = HashMap::new();
+        let empty_files = HashMap::new();
+        let empty_thumbs = HashMap::new();
+        let empty_emos = HashMap::new();
+        let mut pending = Vec::new();
+        let mut out = ExtractOutput {
+            records: Vec::new(),
+            staged_blobs: HashMap::new(),
+            shards_scanned: 0,
+            shards_skipped: 0,
+        };
+
+        extract_msg_table(
+            &conn,
+            "Msg_dm",
+            "friend_a",
+            "wxid_me",
+            &id_to_name,
+            false,
+            "b1",
+            &TableCursor::default(),
+            Some(0),
+            1_800_000_000,
+            1_800_000_000_000,
+            &empty_voices,
+            &empty_hl,
+            &empty_files,
+            &empty_thumbs,
+            &empty_emos,
+            None,
+            None,
+            &mut pending,
+            &mut out,
+        )?;
+        extract_msg_table(
+            &conn,
+            "Msg_grp",
+            "123@chatroom",
+            "wxid_me",
+            &id_to_name,
+            false,
+            "b1",
+            &TableCursor::default(),
+            Some(0),
+            1_800_000_000,
+            1_800_000_000_000,
+            &empty_voices,
+            &empty_hl,
+            &empty_files,
+            &empty_thumbs,
+            &empty_emos,
+            None,
+            None,
+            &mut pending,
+            &mut out,
+        )?;
+
+        let msgs: Vec<&MessageInput> = out
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                IngestRecord::Message(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(msgs.len(), 5);
+        // DM: self status=3 -> sender=wxid_me, outgoing=true
+        assert_eq!(msgs[0].sender, "wxid_me");
+        assert!(msgs[0].outgoing);
+        // DM: friend status=3 -> sender=friend_a, outgoing=false
+        assert_eq!(msgs[1].sender, "friend_a");
+        assert!(!msgs[1].outgoing);
+        // DM: self status=2 -> sender=wxid_me, outgoing=true
+        assert_eq!(msgs[2].sender, "wxid_me");
+        assert!(msgs[2].outgoing);
+        // Group: member_b prefix stripped, outgoing=false
+        assert_eq!(msgs[3].sender, "member_b");
+        assert!(!msgs[3].outgoing);
+        assert_eq!(msgs[3].text, "hello group");
+        // Group: self message preserves user's own `note:\n` text, outgoing=true
+        assert_eq!(msgs[4].sender, "wxid_me");
+        assert!(msgs[4].outgoing);
+        assert_eq!(msgs[4].text, "note:\nmy own msg");
+        Ok(())
+    }
 }
