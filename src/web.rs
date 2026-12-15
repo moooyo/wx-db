@@ -480,7 +480,8 @@ async fn api_message_context(
         let cmap = db.contact_display_map()?;
         let tmap = db.transfer_status_map().unwrap_or_default();
         let smap = db.message_sticker_blobs(&rows).unwrap_or_default();
-        Ok(enrich_messages(rows, &cmap, &tmap, &smap))
+        let rmap = db.message_reply_previews(&rows).unwrap_or_default();
+        Ok(enrich_messages(rows, &cmap, &tmap, &smap, &rmap))
     }) {
         Ok(v) => Json(v).into_response(),
         Err(e) => (StatusCode::NOT_FOUND, e.to_string()).into_response(),
@@ -509,7 +510,8 @@ async fn api_room_messages(
         let cmap = db.contact_display_map()?;
         let tmap = db.transfer_status_map().unwrap_or_default();
         let smap = db.message_sticker_blobs(&rows).unwrap_or_default();
-        Ok(enrich_messages(rows, &cmap, &tmap, &smap))
+        let rmap = db.message_reply_previews(&rows).unwrap_or_default();
+        Ok(enrich_messages(rows, &cmap, &tmap, &smap, &rmap))
     }) {
         Ok(v) => Json(v).into_response(),
         Err(e) => err_resp(e),
@@ -526,6 +528,8 @@ struct WebMessageRow {
     transfer_status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sticker_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply_preview: Option<crate::db::ReplyPreview>,
 }
 
 #[derive(Serialize)]
@@ -584,6 +588,7 @@ fn enrich_messages(
     cmap: &HashMap<String, (String, Option<String>)>,
     tmap: &HashMap<(String, i64), (String, i64)>,
     smap: &HashMap<i64, String>,
+    rmap: &HashMap<i64, crate::db::ReplyPreview>,
 ) -> Vec<WebMessageRow> {
     rows.into_iter()
         .map(|msg| {
@@ -593,12 +598,14 @@ fn enrich_messages(
                 .and_then(|sid| tmap.get(&(msg.room_id.clone(), sid)))
                 .map(|(k, code)| format_transfer_status(k, *code));
             let sticker_sha256 = smap.get(&msg.id).cloned();
+            let reply_preview = rmap.get(&msg.id).cloned();
             WebMessageRow {
                 msg,
                 sender_name,
                 sender_avatar,
                 transfer_status,
                 sticker_sha256,
+                reply_preview,
             }
         })
         .collect()

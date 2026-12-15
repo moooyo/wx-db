@@ -1101,7 +1101,7 @@ impl ArchiveDb {
         let mut stmt = self.conn.prepare(
             "SELECT ma.slot, ma.role, ma.quality, ma.blob_sha256, ma.thumb_sha256,
                     ma.filename, ma.duration_ms, ma.width, ma.height,
-                    b.status, b.ocr_text, b.transcript_text, b.transcript_segments_json
+                    b.status, b.mime, b.ocr_text, b.transcript_text, b.transcript_segments_json
              FROM message_attachments ma
              LEFT JOIN blobs b ON b.sha256 = ma.blob_sha256
              WHERE ma.message_id = ?1
@@ -1121,9 +1121,10 @@ impl ArchiveDb {
                 width: r.get(7)?,
                 height: r.get(8)?,
                 blob_status: r.get(9)?,
-                ocr_text: r.get(10)?,
-                transcript_text: r.get(11)?,
-                transcript_segments_json: r.get(12)?,
+                mime: r.get(10)?,
+                ocr_text: r.get(11)?,
+                transcript_text: r.get(12)?,
+                transcript_segments_json: r.get(13)?,
             });
         }
         Ok(out)
@@ -1330,6 +1331,85 @@ impl ArchiveDb {
                         out.insert(id, sha.clone());
                     }
                 }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn message_reply_previews(
+        &self,
+        rows: &[MessageRow],
+    ) -> Result<HashMap<i64, ReplyPreview>> {
+        let reply_rows: Vec<&MessageRow> = rows
+            .iter()
+            .filter(|m| (m.msg_type == 49 && m.sub_type == 57) || m.reply_to_key.is_some())
+            .collect();
+        if reply_rows.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut out = HashMap::new();
+        let mut raw_stmt = self
+            .conn
+            .prepare("SELECT raw_json FROM messages WHERE id = ?1")?;
+        let mut key_stmt = self.conn.prepare(
+            "SELECT m.id,
+                    COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.sender),
+                    m.text
+             FROM messages m
+             LEFT JOIN contacts c ON c.handle = m.sender
+             WHERE m.msg_key = ?1",
+        )?;
+        for m in reply_rows {
+            let linked: Option<(i64, String, String)> = m.reply_to_key.as_deref().and_then(|rk| {
+                key_stmt
+                    .query_row([rk], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .optional()
+                    .ok()
+                    .flatten()
+            });
+            let xml_preview = raw_stmt
+                .query_row([m.id], |r| r.get::<_, String>(0))
+                .ok()
+                .and_then(|raw| {
+                    let body = serde_json::from_str::<serde_json::Value>(&raw)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("content")
+                                .and_then(|c| c.as_str())
+                                .map(str::to_string)
+                        })
+                        .unwrap_or(raw);
+                    crate::wechat::rich::extract_reply_preview(&body)
+                });
+            if let Some((ref_id, ref_sender, ref_text)) = linked {
+                let (xml_name, xml_text) = xml_preview.unwrap_or_default();
+                let sender_name = if !ref_sender.is_empty() {
+                    ref_sender
+                } else {
+                    xml_name
+                };
+                let text = if !ref_text.is_empty() {
+                    ref_text.chars().take(160).collect()
+                } else {
+                    xml_text
+                };
+                out.insert(
+                    m.id,
+                    ReplyPreview {
+                        msg_id: Some(ref_id),
+                        sender_name,
+                        text,
+                    },
+                );
+            } else if let Some((sender_name, text)) = xml_preview {
+                out.insert(
+                    m.id,
+                    ReplyPreview {
+                        msg_id: None,
+                        sender_name,
+                        text,
+                    },
+                );
             }
         }
         Ok(out)
@@ -1597,15 +1677,37 @@ impl ArchiveDb {
 
     /// Re-extract clean readable `text` for already-archived rich XML messages from `raw_json`.
     pub fn reparse_existing_messages(&mut self) -> Result<usize> {
+        struct ReparseRow {
+            id: i64,
+            room_id: String,
+            sender: String,
+            msg_type: i64,
+            sub_type: i64,
+            text: String,
+            reply_to_key: Option<String>,
+            forwarded_json: Option<String>,
+            raw_json: String,
+        }
         let empty_caps = HashMap::new();
-        let candidates: Vec<(i64, i64, i64, String, String)> = {
+        let candidates: Vec<ReparseRow> = {
             let mut stmt = self.conn.prepare(
-                "SELECT id, msg_type, sub_type, text, raw_json FROM messages
-                 WHERE msg_type IN (42, 47, 48, 49, 50, 10000, 10002)",
+                "SELECT id, room_id, sender, msg_type, sub_type, text, reply_to_key, forwarded_json, raw_json
+                 FROM messages
+                 WHERE msg_type IN (42, 43, 47, 48, 49, 50, 66, 10000, 10002)",
             )?;
             let rows = stmt
                 .query_map([], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                    Ok(ReparseRow {
+                        id: r.get(0)?,
+                        room_id: r.get(1)?,
+                        sender: r.get(2)?,
+                        msg_type: r.get(3)?,
+                        sub_type: r.get(4)?,
+                        text: r.get(5)?,
+                        reply_to_key: r.get(6)?,
+                        forwarded_json: r.get(7)?,
+                        raw_json: r.get(8)?,
+                    })
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             rows
@@ -1614,10 +1716,18 @@ impl ArchiveDb {
         let now = now_ms();
         let tx = self.conn.transaction()?;
         let mut updated = 0usize;
-        for (id, msg_type, sub_type, old_text, raw_json) in candidates {
-            if msg_type == 49 && matches!(sub_type, 6 | 19 | 57) {
-                continue;
-            }
+        for ReparseRow {
+            id,
+            room_id,
+            sender: old_sender,
+            msg_type,
+            sub_type,
+            text: old_text,
+            reply_to_key: old_reply,
+            forwarded_json: old_fwd,
+            raw_json,
+        } in candidates
+        {
             let body = serde_json::from_str::<serde_json::Value>(&raw_json)
                 .ok()
                 .and_then(|v| {
@@ -1626,6 +1736,65 @@ impl ArchiveDb {
                         .map(str::to_string)
                 })
                 .unwrap_or_else(|| old_text.clone());
+
+            if msg_type == 43 {
+                if room_id.ends_with("@chatroom") && old_sender == room_id {
+                    if let Some(from_u) =
+                        crate::wechat::rich::extract_xml_attr(&body, "fromusername")
+                    {
+                        if !from_u.ends_with("@chatroom") && from_u != old_sender {
+                            tx.execute(
+                                "UPDATE messages SET sender = ?1, updated_ms = ?2 WHERE id = ?3",
+                                params![from_u, now, id],
+                            )?;
+                            enqueue_dirty_tx(&tx, "message", id, "upsert")?;
+                            updated += 1;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if msg_type == 49 && sub_type == 6 {
+                continue;
+            }
+
+            if msg_type == 49 && sub_type == 19 {
+                let (title, items) = crate::wechat::rich::extract_forwarded_record(&body);
+                let new_text = title.unwrap_or_else(|| old_text.clone());
+                let new_fwd = if !items.is_empty() {
+                    Some(serde_json::to_string(&items)?)
+                } else {
+                    old_fwd.clone()
+                };
+                if new_text != old_text || new_fwd != old_fwd {
+                    tx.execute(
+                        "UPDATE messages SET text = ?1, forwarded_json = ?2, updated_ms = ?3 WHERE id = ?4",
+                        params![new_text, new_fwd, now, id],
+                    )?;
+                    enqueue_dirty_tx(&tx, "message", id, "upsert")?;
+                    updated += 1;
+                }
+                continue;
+            }
+
+            if msg_type == 49 && sub_type == 57 {
+                if let Some((title, refer_srv)) = crate::wechat::rich::extract_quote_fields(&body) {
+                    let new_reply = refer_srv
+                        .map(|svrid| format!("srv:{room_id}:{svrid}"))
+                        .or_else(|| old_reply.clone());
+                    if title != old_text || new_reply != old_reply {
+                        tx.execute(
+                            "UPDATE messages SET text = ?1, reply_to_key = ?2, updated_ms = ?3 WHERE id = ?4",
+                            params![title, new_reply, now, id],
+                        )?;
+                        enqueue_dirty_tx(&tx, "message", id, "upsert")?;
+                        updated += 1;
+                    }
+                }
+                continue;
+            }
+
             let parsed =
                 crate::wechat::rich::parse_rich_message(msg_type, sub_type, &body, &empty_caps);
             if let Some(new_text) = parsed.readable_text {
@@ -1641,6 +1810,68 @@ impl ArchiveDb {
         }
         tx.commit()?;
         Ok(updated)
+    }
+
+    /// Inspect video attachments on disk and fix JPEG/PNG cover thumbnails that were mislabeled
+    /// as `video/mp4` or erroneously promoted to `quality = 'original'`.
+    pub fn repair_video_attachment_mimes(&mut self) -> Result<usize> {
+        let rows: Vec<(String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT DISTINCT b.sha256, COALESCE(b.mime, '')
+                 FROM message_attachments ma
+                 JOIN blobs b ON b.sha256 = ma.blob_sha256
+                 WHERE ma.role = 'video' AND b.status = 'present'",
+            )?;
+            let out = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            out
+        };
+
+        let tx = self.conn.transaction()?;
+        let mut repaired = 0usize;
+        for (sha, old_mime) in rows {
+            let Ok(path) = objects::object_path(&self.paths, &sha) else {
+                continue;
+            };
+            let Ok(mut f) = std::fs::File::open(&path) else {
+                continue;
+            };
+            let mut hdr = [0u8; 16];
+            let Ok(n) = std::io::Read::read(&mut f, &mut hdr) else {
+                continue;
+            };
+            let magic = &hdr[..n];
+            let detected_img = if magic.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                Some("image/jpeg")
+            } else if magic.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+                Some("image/png")
+            } else if magic.starts_with(b"GIF8") {
+                Some("image/gif")
+            } else if magic.len() >= 12 && &magic[..4] == b"RIFF" && &magic[8..12] == b"WEBP" {
+                Some("image/webp")
+            } else {
+                None
+            };
+            if let Some(img_mime) = detected_img {
+                if old_mime != img_mime {
+                    tx.execute(
+                        "UPDATE blobs SET mime = ?1 WHERE sha256 = ?2",
+                        params![img_mime, sha],
+                    )?;
+                    repaired += 1;
+                }
+                let downgraded = tx.execute(
+                    "UPDATE message_attachments
+                     SET quality = 'thumb', thumb_sha256 = COALESCE(thumb_sha256, blob_sha256)
+                     WHERE role = 'video' AND quality = 'original' AND blob_sha256 = ?1",
+                    [&sha],
+                )?;
+                repaired += downgraded;
+            }
+        }
+        tx.commit()?;
+        Ok(repaired)
     }
 
     /// Backfill `chksm=` signatures onto existing `articles.canonical_url` rows from archived
@@ -2290,9 +2521,18 @@ pub struct AttachmentRow {
     pub width: Option<i64>,
     pub height: Option<i64>,
     pub blob_status: Option<String>,
+    pub mime: Option<String>,
     pub ocr_text: Option<String>,
     pub transcript_text: Option<String>,
     pub transcript_segments_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReplyPreview {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub msg_id: Option<i64>,
+    pub sender_name: String,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

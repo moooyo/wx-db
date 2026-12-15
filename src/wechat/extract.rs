@@ -1475,7 +1475,7 @@ fn extract_msg_table(
         let msg_type = local_type & 0xFFFF_FFFF;
         let sub_type = (local_type >> 32) & 0xFFFF_FFFF;
 
-        let (sender, outgoing, body_raw) =
+        let (mut sender, mut outgoing, body_raw) =
             if let Some(real_name) = real_sender_id.and_then(|id| id_to_name.get(&id)) {
                 let is_self = !self_wxid.is_empty() && real_name == self_wxid;
                 let body = if room_id.ends_with("@chatroom") && !is_self {
@@ -1495,6 +1495,16 @@ fn extract_msg_table(
                 let is_self = !self_wxid.is_empty() && fallback_sender == self_wxid;
                 (fallback_sender, is_self, body)
             };
+        // Older chatroom video messages sometimes store the chatroom ID in `real_sender_id`
+        // while carrying the true sender in `<videomsg fromusername = "..." />`.
+        if room_id.ends_with("@chatroom") && sender == room_id && msg_type == 43 {
+            if let Some(from_u) = crate::wechat::rich::extract_xml_attr(&body_raw, "fromusername") {
+                if !from_u.ends_with("@chatroom") {
+                    outgoing = !self_wxid.is_empty() && from_u == self_wxid;
+                    sender = from_u;
+                }
+            }
+        }
         let source_key = format!("{source_batch}:{room_id}:{local_id}");
         let msg_key = if server_id > 0 {
             format!("srv:{room_id}:{server_id}")
@@ -1583,7 +1593,7 @@ fn extract_msg_table(
                             out.staged_blobs.entry(sha.clone()).or_insert(bytes);
                             resolved_att = Some(AttachmentInput {
                                 slot: "main".into(),
-                                role: "image".into(),
+                                role: role.into(),
                                 quality: "thumb".into(),
                                 blob_sha256: Some(sha.clone()),
                                 thumb_sha256: Some(sha),
@@ -1630,14 +1640,16 @@ fn extract_msg_table(
                     }
                 }
             } else if sub_type == 57 {
-                if let Some((title, refer_srv)) = extract_quote_fields(&body_raw) {
+                if let Some((title, refer_srv)) =
+                    crate::wechat::rich::extract_quote_fields(&body_raw)
+                {
                     clean_text = title;
                     if let Some(svrid) = refer_srv {
                         reply_to_key = Some(format!("srv:{room_id}:{svrid}"));
                     }
                 }
             } else if sub_type == 19 {
-                let (title, items) = extract_forwarded_record(&body_raw);
+                let (title, items) = crate::wechat::rich::extract_forwarded_record(&body_raw);
                 if let Some(t) = title {
                     clean_text = t;
                 }
@@ -1822,13 +1834,25 @@ fn resolve_media_attachment(
             if !p.is_file() {
                 continue;
             }
-            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if fname.ends_with("_t.dat")
-                || fname.ends_with("_b.dat")
-                || fname.ends_with("_thumb.jpg")
-            {
+            let fname_lower = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_thumb_name = fname_lower.ends_with("_t.dat")
+                || fname_lower.ends_with("_b.dat")
+                || fname_lower.ends_with("_thumb.jpg")
+                || (role == "video"
+                    && (fname_lower.ends_with(".jpg")
+                        || fname_lower.ends_with(".jpeg")
+                        || fname_lower.ends_with(".png")
+                        || fname_lower.ends_with(".dat")));
+            if is_thumb_name {
                 best_thumb.get_or_insert_with(|| p.clone());
-            } else if fname.ends_with("_h.dat") || best_orig.is_none() {
+            } else if fname_lower.ends_with("_h.dat")
+                || (role == "video" && fname_lower.ends_with(".mp4"))
+                || best_orig.is_none()
+            {
                 best_orig = Some(p.clone());
             }
         }
@@ -1836,8 +1860,20 @@ fn resolve_media_attachment(
 
     let load = |p: &Path, staged: &mut HashMap<String, Vec<u8>>| -> Option<(String, u64, String)> {
         let raw = fs::read(p).ok()?;
-        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        let is_img_file = role == "image" || fname.ends_with(".dat") || fname.ends_with(".jpg");
+        let fname_lower = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_img_file = role == "image"
+            || fname_lower.ends_with(".dat")
+            || fname_lower.ends_with(".jpg")
+            || fname_lower.ends_with(".jpeg")
+            || fname_lower.ends_with(".png")
+            || raw.starts_with(&[0xFF, 0xD8, 0xFF])
+            || raw.starts_with(&[0x89, 0x50, 0x4E, 0x47])
+            || raw.starts_with(b"GIF8")
+            || (raw.len() >= 12 && &raw[..4] == b"RIFF" && &raw[8..12] == b"WEBP");
         let (bytes, mime) = if is_img_file {
             decode_dat(&raw, v2_key, xor_tail).ok()?
         } else {
@@ -1851,6 +1887,25 @@ fn resolve_media_attachment(
 
     if let Some(op) = best_orig {
         if let Some((sha, len, mime)) = load(&op, staged) {
+            // Guard: if a video candidate actually decoded as an image cover, treat it as `thumb`.
+            if role == "video" && mime.starts_with("image/") {
+                return (
+                    AttachmentInput {
+                        slot: "main".into(),
+                        role: role.into(),
+                        quality: "thumb".into(),
+                        blob_sha256: Some(sha.clone()),
+                        thumb_sha256: Some(sha),
+                        bytes: Some(len),
+                        mime: Some(mime),
+                        filename: None,
+                        duration_ms: None,
+                        width: None,
+                        height: None,
+                    },
+                    true,
+                );
+            }
             let thumb_sha = best_thumb.and_then(|tp| load(&tp, staged).map(|(s, _, _)| s));
             return (
                 AttachmentInput {
@@ -1936,98 +1991,6 @@ fn split_group_sender(room_id: &str, content: &str, status: i64) -> (String, Str
     (room_id.to_string(), content.to_string())
 }
 
-fn extract_quote_fields(xml: &str) -> Option<(String, Option<i64>)> {
-    let mut reader = Reader::from_str(xml);
-    let mut stack = Vec::new();
-    let mut title = None;
-    let mut svrid = None;
-    let mut buf = Vec::new();
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => {
-                stack.push(String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase());
-            }
-            Ok(Event::End(_)) => {
-                stack.pop();
-            }
-            Ok(Event::Text(e)) => {
-                if let Ok(t) = e.unescape() {
-                    let s = t.trim();
-                    if stack.ends_with(&["appmsg".into(), "title".into()]) && title.is_none() {
-                        title = Some(s.to_string());
-                    } else if stack.ends_with(&["refermsg".into(), "svrid".into()])
-                        && svrid.is_none()
-                    {
-                        svrid = s.parse::<i64>().ok();
-                    }
-                }
-            }
-            Ok(Event::Eof) | Err(_) => break,
-            _ => {}
-        }
-        buf.clear();
-    }
-    title.map(|t| (t, svrid))
-}
-
-fn extract_forwarded_record(xml: &str) -> (Option<String>, Vec<serde_json::Value>) {
-    let mut reader = Reader::from_str(xml);
-    let mut stack = Vec::new();
-    let mut outer_title = None;
-    let mut items = Vec::new();
-    let mut cur_name = String::new();
-    let mut cur_desc = String::new();
-    let mut in_dataitem = false;
-    let mut buf = Vec::new();
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
-                if tag == "dataitem" {
-                    in_dataitem = true;
-                    cur_name.clear();
-                    cur_desc.clear();
-                }
-                stack.push(tag);
-            }
-            Ok(Event::End(e)) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
-                if tag == "dataitem" && in_dataitem {
-                    in_dataitem = false;
-                    if !cur_desc.is_empty() || !cur_name.is_empty() {
-                        items.push(serde_json::json!({
-                            "sender": cur_name,
-                            "text": cur_desc,
-                        }));
-                    }
-                }
-                stack.pop();
-            }
-            Ok(Event::Text(e)) => {
-                if let Ok(t) = e.unescape() {
-                    let s = t.trim();
-                    if !in_dataitem
-                        && stack.ends_with(&["appmsg".into(), "title".into()])
-                        && outer_title.is_none()
-                    {
-                        outer_title = Some(s.to_string());
-                    } else if in_dataitem {
-                        match stack.last().map(String::as_str) {
-                            Some("sourcename") => cur_name = s.to_string(),
-                            Some("datadesc") => cur_desc = s.to_string(),
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            Ok(Event::Eof) | Err(_) => break,
-            _ => {}
-        }
-        buf.clear();
-    }
-    (outer_title, items)
-}
-
 /// Minimal protobuf parser for `RoomDataProto` (`repeated tag 1 { tag 1: user_name, tag 2: display_name }`).
 fn parse_room_data_proto(buf: &[u8]) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -2086,16 +2049,13 @@ fn extract_media_md5_from_packed(buf: &[u8], msg_type: i64) -> Option<String> {
     None
 }
 
-/// Extract `md5="..."` (or `cdnmidimgurl`/`newmd5`) 32-hex attribute from WeChat image/video XML.
+/// Extract `md5="..."` or `newmd5="..."` 32-hex attribute from WeChat image/video XML
+/// (tolerating optional whitespace around `=`, as in `<videomsg md5 = "..." />`).
 fn extract_xml_attr_md5(xml: &str) -> Option<String> {
-    for attr in ["md5=\"", "newmd5=\"", "md5='"] {
-        if let Some(pos) = xml.find(attr) {
-            let start = pos + attr.len();
-            if xml.len() >= start + 32 {
-                let cand = &xml[start..start + 32];
-                if cand.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Some(cand.to_ascii_lowercase());
-                }
+    for attr in ["md5", "newmd5", "rawmd5"] {
+        if let Some(val) = crate::wechat::rich::extract_xml_attr(xml, attr) {
+            if val.len() == 32 && val.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some(val.to_ascii_lowercase());
             }
         }
     }

@@ -24,14 +24,15 @@ pub fn parse_rich_message(
         (47, _) | (49, 8) => parse_sticker(body_raw, emoticon_captions),
         // Location
         (48, _) => parse_location(body_raw),
-        // Contact card
-        (42, _) => parse_contact_card(body_raw),
+        // Contact card (personal + WeCom / OpenIM)
+        (42, _) => parse_contact_card(body_raw, false),
+        (66, _) => parse_contact_card(body_raw, true),
         // VoIP voice/video call
         (50, _) => RichMessageInfo {
             readable_text: Some("[语音/视频通话]".into()),
             ..Default::default()
         },
-        // System / pat notices
+        // System / pat / recall notices
         (10000, _) | (10002, _) => RichMessageInfo {
             readable_text: Some(strip_xml_tags(body_raw)),
             ..Default::default()
@@ -49,6 +50,12 @@ pub fn parse_rich_message(
             ),
             ..Default::default()
         },
+        (49, 47) => RichMessageInfo {
+            readable_text: extract_tag_text(body_raw, "content")
+                .map(|c| strip_xml_tags(&c))
+                .or_else(|| extract_tag_text(body_raw, "title")),
+            ..Default::default()
+        },
         (49, 62) => RichMessageInfo {
             readable_text: Some(
                 extract_tag_text(body_raw, "title")
@@ -57,13 +64,22 @@ pub fn parse_rich_message(
             ),
             ..Default::default()
         },
-        (49, 3) | (49, 4) | (49, 5) | (49, 24) | (49, 44) | (49, 53) | (49, 87) | (49, 135) => {
-            parse_link_card(body_raw, sub_type)
-        }
+        (49, 87) => parse_group_announcement_card(body_raw),
+        (49, 124) => parse_wechat_gift(body_raw),
+        (49, 3)
+        | (49, 4)
+        | (49, 5)
+        | (49, 24)
+        | (49, 44)
+        | (49, 53)
+        | (49, 68)
+        | (49, 92)
+        | (49, 135) => parse_link_card(body_raw, sub_type),
         (49, 1) => RichMessageInfo {
             readable_text: extract_tag_text(body_raw, "title"),
             ..Default::default()
         },
+        (49, _) => parse_generic_appmsg_fallback(body_raw),
         _ => RichMessageInfo::default(),
     }
 }
@@ -103,12 +119,78 @@ fn parse_location(xml: &str) -> RichMessageInfo {
     }
 }
 
-fn parse_contact_card(xml: &str) -> RichMessageInfo {
-    let nick = extract_attr(xml, "nickname").unwrap_or_default();
-    let text = if nick.is_empty() {
-        "[联系人名片]".to_string()
+fn parse_contact_card(xml: &str, is_wecom: bool) -> RichMessageInfo {
+    let nick = extract_xml_attr(xml, "nickname").unwrap_or_default();
+    let prefix = if is_wecom {
+        "[企业微信名片]"
     } else {
-        format!("[名片] {nick}")
+        "[名片]"
+    };
+    let text = if nick.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix} {nick}")
+    };
+    RichMessageInfo {
+        readable_text: Some(text),
+        ..Default::default()
+    }
+}
+
+fn parse_group_announcement_card(xml: &str) -> RichMessageInfo {
+    let inner = extract_tag_text(xml, "announcement").unwrap_or_default();
+    let desc = if !inner.is_empty() {
+        extract_tag_text(&inner, "datadesc")
+            .or_else(|| extract_tag_text(&inner, "desc"))
+            .unwrap_or_default()
+    } else {
+        extract_tag_text(xml, "des")
+            .or_else(|| extract_tag_text(xml, "title"))
+            .unwrap_or_default()
+    };
+    let text = if desc.is_empty() {
+        "[群公告]".to_string()
+    } else {
+        format!("[群公告] {desc}")
+    };
+    RichMessageInfo {
+        readable_text: Some(text),
+        ..Default::default()
+    }
+}
+
+fn parse_wechat_gift(xml: &str) -> RichMessageInfo {
+    let wish = extract_tag_text(xml, "wishmessage").unwrap_or_default();
+    let title = extract_tag_text(xml, "title").unwrap_or_default();
+    let text = if !wish.is_empty() {
+        format!("[微信礼物] {wish}")
+    } else if !title.is_empty() && title != "微信礼物" {
+        format!("[微信礼物] {title}")
+    } else {
+        "[微信礼物]".to_string()
+    };
+    RichMessageInfo {
+        readable_text: Some(text),
+        ..Default::default()
+    }
+}
+
+fn parse_generic_appmsg_fallback(xml: &str) -> RichMessageInfo {
+    let trimmed = xml.trim_start();
+    if !(trimmed.starts_with("<?xml") || trimmed.starts_with("<msg")) {
+        return RichMessageInfo::default();
+    }
+    let title = extract_tag_text(xml, "title").unwrap_or_default();
+    let des = extract_tag_text(xml, "des").unwrap_or_default();
+    let content = extract_tag_text(xml, "content")
+        .map(|c| strip_xml_tags(&c))
+        .unwrap_or_default();
+    let text = match (title.is_empty(), des.is_empty()) {
+        (false, false) if des != title => format!("[卡片] {title} — {des}"),
+        (false, _) => format!("[卡片] {title}"),
+        (true, false) => format!("[卡片] {des}"),
+        (true, true) if !content.is_empty() => content,
+        _ => "[卡片]".to_string(),
     };
     RichMessageInfo {
         readable_text: Some(text),
@@ -200,9 +282,9 @@ fn parse_link_card(xml: &str, sub_type: i64) -> RichMessageInfo {
     let title = extract_tag_text(xml, "title").unwrap_or_default();
     let des = extract_tag_text(xml, "des").unwrap_or_default();
     let label = match sub_type {
-        3 => "[音乐]",
+        3 | 92 => "[音乐]",
         4 => "[视频链接]",
-        5 => "[链接]",
+        5 | 68 => "[链接]",
         24 => "[笔记]",
         _ => "[卡片]",
     };
@@ -231,13 +313,20 @@ pub fn strip_xml_tags(input: &str) -> String {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
-                if matches!(name.as_str(), "session" | "newmsgid") {
+                if matches!(
+                    name.as_str(),
+                    "session" | "newmsgid" | "msgid" | "revoketime" | "is_self" | "fromusername"
+                ) {
                     skip_depth += 1;
                 }
             }
             Ok(Event::End(e)) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
-                if matches!(name.as_str(), "session" | "newmsgid") && skip_depth > 0 {
+                if matches!(
+                    name.as_str(),
+                    "session" | "newmsgid" | "msgid" | "revoketime" | "is_self" | "fromusername"
+                ) && skip_depth > 0
+                {
                     skip_depth -= 1;
                 }
             }
@@ -294,20 +383,368 @@ fn extract_tag_text(xml: &str, wanted: &str) -> Option<String> {
     None
 }
 
-fn extract_attr(xml: &str, attr: &str) -> Option<String> {
-    for quote in ['"', '\''] {
-        let pat = format!("{attr}={quote}");
-        if let Some(pos) = xml.find(&pat) {
-            let rest = &xml[pos + pat.len()..];
-            if let Some(end) = rest.find(quote) {
-                let val = rest[..end].trim();
-                if !val.is_empty() {
-                    return Some(val.replace("&amp;", "&"));
+/// Extract an XML attribute value, tolerating optional whitespace around `=`
+/// (e.g. `<videomsg fromusername = "alice" md5 = "..." />`).
+pub fn extract_xml_attr(xml: &str, attr: &str) -> Option<String> {
+    let bytes = xml.as_bytes();
+    let needle = attr.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = xml[search_from..].find(attr) {
+        let pos = search_from + rel;
+        // Require attribute boundary before `attr` (whitespace or `<`).
+        let boundary_ok = pos == 0 || matches!(bytes[pos - 1], b' ' | b'\t' | b'\n' | b'\r' | b'<');
+        let mut i = pos + needle.len();
+        if boundary_ok {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'=' {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                    let quote = bytes[i] as char;
+                    let rest = &xml[i + 1..];
+                    if let Some(end) = rest.find(quote) {
+                        let val = rest[..end].trim();
+                        if !val.is_empty() {
+                            return Some(val.replace("&amp;", "&"));
+                        }
+                    }
                 }
             }
         }
+        search_from = pos + needle.len();
     }
     None
+}
+
+fn extract_attr(xml: &str, attr: &str) -> Option<String> {
+    extract_xml_attr(xml, attr)
+}
+
+/// Extract reply title and referenced `<refermsg><svrid>` from a `(49, 57)` quote message,
+/// supporting both plain text and `<![CDATA[...]]>` payloads.
+pub fn extract_quote_fields(xml: &str) -> Option<(String, Option<i64>)> {
+    let mut reader = Reader::from_str(xml);
+    let mut stack = Vec::new();
+    let mut title = None;
+    let mut svrid = None;
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                stack.push(String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase());
+            }
+            Ok(Event::End(_)) => {
+                stack.pop();
+            }
+            Ok(Event::Text(e)) => {
+                if let Ok(t) = e.unescape() {
+                    let s = t.trim();
+                    if !s.is_empty() {
+                        if stack.ends_with(&["appmsg".into(), "title".into()]) && title.is_none() {
+                            title = Some(s.to_string());
+                        } else if stack.ends_with(&["refermsg".into(), "svrid".into()])
+                            && svrid.is_none()
+                        {
+                            svrid = s.parse::<i64>().ok();
+                        }
+                    }
+                }
+            }
+            Ok(Event::CData(e)) => {
+                let raw = String::from_utf8_lossy(e.as_ref());
+                let s = raw.trim();
+                if !s.is_empty() {
+                    if stack.ends_with(&["appmsg".into(), "title".into()]) && title.is_none() {
+                        title = Some(s.to_string());
+                    } else if stack.ends_with(&["refermsg".into(), "svrid".into()])
+                        && svrid.is_none()
+                    {
+                        svrid = s.parse::<i64>().ok();
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    title.map(|t| (t, svrid))
+}
+
+/// Extract `(display_name, preview_text)` of the quoted `<refermsg>` inside a `(49, 57)` message.
+pub fn extract_reply_preview(xml: &str) -> Option<(String, String)> {
+    let mut reader = Reader::from_str(xml);
+    let mut stack = Vec::new();
+    let mut disp = String::new();
+    let mut content = String::new();
+    let mut rtype: i64 = 1;
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                stack.push(String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase());
+            }
+            Ok(Event::End(_)) => {
+                stack.pop();
+            }
+            Ok(Event::Text(e)) => {
+                if let Ok(t) = e.unescape() {
+                    let s = t.trim();
+                    if !s.is_empty() {
+                        if stack.ends_with(&["refermsg".into(), "displayname".into()])
+                            && disp.is_empty()
+                        {
+                            disp = s.to_string();
+                        } else if stack.ends_with(&["refermsg".into(), "content".into()])
+                            && content.is_empty()
+                        {
+                            content = s.to_string();
+                        } else if stack.ends_with(&["refermsg".into(), "type".into()]) {
+                            if let Ok(n) = s.parse::<i64>() {
+                                rtype = n;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::CData(e)) => {
+                let raw = String::from_utf8_lossy(e.as_ref());
+                let s = raw.trim();
+                if !s.is_empty() {
+                    if stack.ends_with(&["refermsg".into(), "displayname".into()])
+                        && disp.is_empty()
+                    {
+                        disp = s.to_string();
+                    } else if stack.ends_with(&["refermsg".into(), "content".into()])
+                        && content.is_empty()
+                    {
+                        content = s.to_string();
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    if disp.is_empty() && content.is_empty() {
+        return None;
+    }
+    let clean = if content.trim_start().starts_with('<') {
+        match rtype {
+            3 => "[图片]".to_string(),
+            34 => "[语音]".to_string(),
+            43 => "[视频]".to_string(),
+            47 => "[表情]".to_string(),
+            49 => {
+                let sub = extract_tag_text(&content, "type")
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0);
+                parse_rich_message(49, sub, &content, &HashMap::new())
+                    .readable_text
+                    .or_else(|| extract_tag_text(&content, "title"))
+                    .unwrap_or_else(|| "[卡片]".to_string())
+            }
+            _ => strip_xml_tags(&content),
+        }
+    } else {
+        content
+    };
+    let preview: String = clean.chars().take(160).collect();
+    Some((disp, preview))
+}
+
+/// Extract outer title and structured forwarded chat items from a `(49, 19)` merged-forward XML,
+/// unpacking the nested `<recorditem><![CDATA[<recordinfo>...</recordinfo>]]></recorditem>` payload.
+pub fn extract_forwarded_record(xml: &str) -> (Option<String>, Vec<serde_json::Value>) {
+    let mut reader = Reader::from_str(xml);
+    let mut stack = Vec::new();
+    let mut outer_title = None;
+    let mut recorditem_xml = String::new();
+    let mut direct_items = Vec::new();
+    let mut cur_name = String::new();
+    let mut cur_time = String::new();
+    let mut cur_desc = String::new();
+    let mut in_dataitem = false;
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                if tag == "dataitem" {
+                    in_dataitem = true;
+                    cur_name.clear();
+                    cur_time.clear();
+                    cur_desc.clear();
+                }
+                stack.push(tag);
+            }
+            Ok(Event::End(e)) => {
+                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                if tag == "dataitem" && in_dataitem {
+                    in_dataitem = false;
+                    if !cur_desc.is_empty() || !cur_name.is_empty() {
+                        direct_items.push(serde_json::json!({
+                            "sender": cur_name,
+                            "time": cur_time,
+                            "text": cur_desc,
+                        }));
+                    }
+                }
+                stack.pop();
+            }
+            Ok(Event::Text(e)) => {
+                if let Ok(t) = e.unescape() {
+                    let s = t.trim();
+                    if !s.is_empty() {
+                        if stack.last().map(String::as_str) == Some("recorditem") {
+                            recorditem_xml.push_str(s);
+                        } else if !in_dataitem
+                            && stack.ends_with(&["appmsg".into(), "title".into()])
+                            && outer_title.is_none()
+                        {
+                            outer_title = Some(s.to_string());
+                        } else if in_dataitem {
+                            match stack.last().map(String::as_str) {
+                                Some("sourcename") => cur_name = s.to_string(),
+                                Some("sourcetime") => cur_time = s.to_string(),
+                                Some("datadesc") => cur_desc = s.to_string(),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::CData(e)) => {
+                let raw = String::from_utf8_lossy(e.as_ref());
+                let s = raw.trim();
+                if !s.is_empty() {
+                    if stack.last().map(String::as_str) == Some("recorditem") {
+                        recorditem_xml.push_str(s);
+                    } else if !in_dataitem
+                        && stack.ends_with(&["appmsg".into(), "title".into()])
+                        && outer_title.is_none()
+                    {
+                        outer_title = Some(s.to_string());
+                    } else if in_dataitem {
+                        match stack.last().map(String::as_str) {
+                            Some("sourcename") => cur_name = s.to_string(),
+                            Some("sourcetime") => cur_time = s.to_string(),
+                            Some("datadesc") => cur_desc = s.to_string(),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    let items = if !recorditem_xml.is_empty() {
+        parse_recordinfo_items(&recorditem_xml)
+    } else {
+        direct_items
+    };
+    (outer_title, items)
+}
+
+fn parse_recordinfo_items(inner_xml: &str) -> Vec<serde_json::Value> {
+    let mut reader = Reader::from_str(inner_xml);
+    let mut stack = Vec::new();
+    let mut items = Vec::new();
+    let mut cur_name = String::new();
+    let mut cur_time = String::new();
+    let mut cur_desc = String::new();
+    let mut cur_title = String::new();
+    let mut cur_type = String::new();
+    let mut in_dataitem = false;
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                if tag == "dataitem" {
+                    in_dataitem = true;
+                    cur_name.clear();
+                    cur_time.clear();
+                    cur_desc.clear();
+                    cur_title.clear();
+                    cur_type.clear();
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref().eq_ignore_ascii_case(b"datatype") {
+                            cur_type = String::from_utf8_lossy(&a.value).into_owned();
+                        }
+                    }
+                }
+                stack.push(tag);
+            }
+            Ok(Event::End(e)) => {
+                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                if tag == "dataitem" && in_dataitem {
+                    in_dataitem = false;
+                    let text = if !cur_desc.is_empty() {
+                        cur_desc.clone()
+                    } else if !cur_title.is_empty() {
+                        cur_title.clone()
+                    } else {
+                        match cur_type.as_str() {
+                            "2" => "[图片]".to_string(),
+                            "3" => "[语音]".to_string(),
+                            "4" => "[视频]".to_string(),
+                            "5" => "[链接]".to_string(),
+                            "8" => "[文件]".to_string(),
+                            "17" => "[聊天记录]".to_string(),
+                            _ => String::new(),
+                        }
+                    };
+                    if !text.is_empty() || !cur_name.is_empty() {
+                        items.push(serde_json::json!({
+                            "sender": cur_name,
+                            "time": cur_time,
+                            "text": text,
+                        }));
+                    }
+                }
+                stack.pop();
+            }
+            Ok(Event::Text(e)) if in_dataitem => {
+                if let Ok(t) = e.unescape() {
+                    let s = t.trim();
+                    if !s.is_empty() {
+                        match stack.last().map(String::as_str) {
+                            Some("sourcename") => cur_name = s.to_string(),
+                            Some("sourcetime") => cur_time = s.to_string(),
+                            Some("datadesc") => cur_desc = s.to_string(),
+                            Some("datatitle") => cur_title = s.to_string(),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Ok(Event::CData(e)) if in_dataitem => {
+                let raw = String::from_utf8_lossy(e.as_ref());
+                let s = raw.trim();
+                if !s.is_empty() {
+                    match stack.last().map(String::as_str) {
+                        Some("sourcename") => cur_name = s.to_string(),
+                        Some("sourcetime") => cur_time = s.to_string(),
+                        Some("datadesc") => cur_desc = s.to_string(),
+                        Some("datatitle") => cur_title = s.to_string(),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    items
 }
 
 #[cfg(test)]
@@ -360,5 +797,65 @@ mod tests {
             &caps,
         );
         assert_eq!(st.readable_text.as_deref(), Some("[表情: 点赞]"));
+
+        // Recall notice must strip <revoketime>0</revoketime>
+        let rev = parse_rich_message(
+            10000,
+            0,
+            r#"<sysmsg type="revokemsg"><revokemsg><content>"张三" 撤回了一条消息</content><revoketime>0</revoketime></revokemsg></sysmsg>"#,
+            &caps,
+        );
+        assert_eq!(
+            rev.readable_text.as_deref(),
+            Some("\"张三\" 撤回了一条消息")
+        );
+
+        // WeCom contact card (type 66) and whitespace around `=` in attributes
+        let wc = parse_rich_message(66, 0, r#"<msg nickname = "小孙" />"#, &caps);
+        assert_eq!(wc.readable_text.as_deref(), Some("[企业微信名片] 小孙"));
+        assert_eq!(
+            extract_xml_attr(
+                r#"<videomsg fromusername = "alice" md5 = "0123" />"#,
+                "fromusername"
+            )
+            .as_deref(),
+            Some("alice")
+        );
+
+        // Merged forward nested <recorditem><![CDATA[<recordinfo>...]]></recorditem>
+        let fwd_xml = r#"<msg><appmsg><title>聊天记录</title><recorditem><![CDATA[<recordinfo><datalist><dataitem datatype="1"><sourcename>刘飞</sourcename><sourcetime>2026-11-30 15:03:24</sourcetime><datadesc>正文内容</datadesc></dataitem></datalist></recordinfo>]]></recorditem></appmsg></msg>"#;
+        let (ftitle, fitems) = extract_forwarded_record(fwd_xml);
+        assert_eq!(ftitle.as_deref(), Some("聊天记录"));
+        assert_eq!(fitems.len(), 1);
+        assert_eq!(fitems[0]["sender"], "刘飞");
+        assert_eq!(fitems[0]["text"], "正文内容");
+
+        // CDATA quote (49, 57) + reply preview
+        let qxml = r#"<msg><appmsg><title><![CDATA[@Celia 回复正文]]></title><refermsg><type>1</type><svrid>987654</svrid><displayname>Celia</displayname><content>原消息</content></refermsg></appmsg></msg>"#;
+        assert_eq!(
+            extract_quote_fields(qxml),
+            Some(("@Celia 回复正文".to_string(), Some(987654)))
+        );
+        assert_eq!(
+            extract_reply_preview(qxml),
+            Some(("Celia".to_string(), "原消息".to_string()))
+        );
+
+        // Group announcement (49, 87) and WeChat gift (49, 124)
+        let ann = parse_rich_message(
+            49,
+            87,
+            r#"<msg><appmsg><type>87</type><announcement><![CDATA[<group_notice_item><datalist><dataitem datatype="1"><datadesc>活动通知</datadesc></dataitem></datalist></group_notice_item>]]></announcement></appmsg></msg>"#,
+            &caps,
+        );
+        assert_eq!(ann.readable_text.as_deref(), Some("[群公告] 活动通知"));
+
+        let gift = parse_rich_message(
+            49,
+            124,
+            r#"<msg><appmsg><title>微信礼物</title><type>124</type><ecsgift><wishmessage><![CDATA[一起来抽奖]]></wishmessage></ecsgift></appmsg></msg>"#,
+            &caps,
+        );
+        assert_eq!(gift.readable_text.as_deref(), Some("[微信礼物] 一起来抽奖"));
     }
 }
