@@ -4,10 +4,12 @@
 //! (`~/Library/Application Support/MobileSync/Backup/<UDID>/`), locates the plaintext
 //! WeChat container (`AppDomain-com.tencent.xin` -> `Documents/<md5(wxid)>/`), and
 //! extracts contacts (Friend + OpenIMContact + labels + group notices), official-account
-//! pushes (`Brand/BrandMsg.db`), chat messages (`message_*.sqlite` with WCDB Zstd
-//! dictionary decompression), media (`Img/`, `ImgV2/`, `Audio/`, `Video/`, `OpenData/`
-//! including forwarded `.record_*` nested media), Moments (`wc/wc005_008.db`),
-//! emoticon packs/items (`Emoticon.sqlite`), and pinned sessions (`session.db`).
+//! pushes (`Brand/BrandMsg.db` & `brandTimelineMsg/message.db`), chat messages
+//! (`message_*.sqlite` with WCDB Zstd dictionary decompression), media (`Img/`, `ImgV2/`
+//! including Live Photo companion `.mp4`, `Audio/`, `Video/`, `OpenData/` including
+//! forwarded `.record_*` nested media), Moments (`wc/wc005_008.db`), emoticon packs/items
+//! (`Emoticon.sqlite`), pinned sessions (`session.db`), transfer/red-envelope status rows
+//! (`MM.sqlite` `Message*BizExtTable*`), and friend requests (`Hello_*`).
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File},
@@ -31,8 +33,8 @@ use crate::{
     articles::push::{extract_push_articles, normalize_article_url},
     db::{
         now_ms, ArchiveDb, ArticleInput, AttachmentInput, ContactInput, EmoticonInput,
-        EmoticonPackageInput, IngestRecord, MessageInput, MomentInput, RoomMembersInput,
-        SessionMetaInput,
+        EmoticonPackageInput, FriendRequestInput, IngestRecord, MessageInput, MomentInput,
+        RoomMembersInput, SessionMetaInput, TransferInput,
     },
     objects, search,
     wechat::{
@@ -60,6 +62,7 @@ struct IosImagePaths {
     regular: Option<PathBuf>,
     mid: Option<PathBuf>,
     thumb: Option<PathBuf>,
+    live_video: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -88,6 +91,8 @@ struct IosBackupIndex {
     account_md5: String,
     discovered_accounts: Vec<String>,
     contact_db: Option<IosDbFiles>,
+    mm_db: Option<IosDbFiles>,
+    brand_timeline_db: Option<IosDbFiles>,
     message_dbs: Vec<IosDbFiles>,
     moments_db: Option<IosDbFiles>,
     emoticon_db: Option<IosDbFiles>,
@@ -255,12 +260,14 @@ pub struct IosDoctorReport {
     pub discovered_accounts: Vec<String>,
     pub loaded_zstd_dicts: Vec<u32>,
     pub contact_db_found: bool,
+    pub brand_timeline_db_found: bool,
     pub moments_db_found: bool,
     pub emoticon_db_found: bool,
     pub session_db_found: bool,
     pub message_dbs: Vec<String>,
     pub chat_tables_found: usize,
     pub image_entries: usize,
+    pub live_video_entries: usize,
     pub voice_entries: usize,
     pub video_entries: usize,
     pub file_entries: usize,
@@ -276,6 +283,8 @@ pub struct IosImportState {
     #[serde(default)]
     pub extras_done: bool,
     #[serde(default)]
+    pub supplemental_done: bool,
+    #[serde(default)]
     pub completed_tables: BTreeSet<String>,
 }
 
@@ -285,6 +294,7 @@ impl Default for IosImportState {
             source_batch: format!("ios-{}", &Uuid::new_v4().to_string()[..8]),
             contacts_done: false,
             extras_done: false,
+            supplemental_done: false,
             completed_tables: BTreeSet::new(),
         }
     }
@@ -320,6 +330,10 @@ pub struct IosImportReport {
     pub moments_extracted: usize,
     pub emoticons_extracted: usize,
     pub sessions_extracted: usize,
+    pub brand_timeline_extracted: usize,
+    pub transfers_extracted: usize,
+    pub friend_requests_extracted: usize,
+    pub live_videos_extracted: usize,
     pub tables_scanned: usize,
     pub tables_skipped: usize,
     pub messages_extracted: usize,
@@ -360,6 +374,12 @@ pub fn ios_doctor(
         }
     }
 
+    let live_video_entries = idx
+        .images
+        .values()
+        .filter(|img| img.live_video.is_some())
+        .count();
+
     Ok(IosDoctorReport {
         backup_dir: backup_dir.display().to_string(),
         wxid: wxid.to_string(),
@@ -367,12 +387,14 @@ pub fn ios_doctor(
         discovered_accounts: idx.discovered_accounts,
         loaded_zstd_dicts: dict_pool.loaded_ids,
         contact_db_found: idx.contact_db.is_some(),
+        brand_timeline_db_found: idx.brand_timeline_db.is_some(),
         moments_db_found: idx.moments_db.is_some(),
         emoticon_db_found: idx.emoticon_db.is_some(),
         session_db_found: idx.session_db.is_some(),
         message_dbs: idx.message_dbs.iter().map(|d| d.name.clone()).collect(),
         chat_tables_found,
         image_entries: idx.images.len(),
+        live_video_entries,
         voice_entries: idx.voices.len(),
         video_entries: idx.videos.len(),
         file_entries: idx.files.len(),
@@ -410,6 +432,10 @@ pub fn ios_collect_standalone(
         moments_extracted: 0,
         emoticons_extracted: 0,
         sessions_extracted: 0,
+        brand_timeline_extracted: 0,
+        transfers_extracted: 0,
+        friend_requests_extracted: 0,
+        live_videos_extracted: 0,
         tables_scanned: 0,
         tables_skipped: 0,
         messages_extracted: 0,
@@ -450,6 +476,29 @@ pub fn ios_collect_standalone(
         blobs_staged: 0,
         bytes_staged: 0,
     };
+
+    if !state.supplemental_done || force {
+        let sup = load_ios_supplemental(
+            &idx,
+            tmp.path(),
+            wxid,
+            &state,
+            force,
+            &md5_to_handle,
+            &dict_pool,
+            &mut sink,
+        )?;
+        report.brand_timeline_extracted = sup.brand_timeline;
+        report.transfers_extracted = sup.transfers;
+        report.friend_requests_extracted = sup.friend_requests;
+        report.live_videos_extracted += sup.live_videos;
+        if !sup.records.is_empty() {
+            db.ingest_batch(&sup.records)?;
+            report.batches_delivered += 1;
+        }
+        state.supplemental_done = true;
+        state.save(state_path)?;
+    }
 
     let mut batch: Vec<IngestRecord> = Vec::new();
     let mut pending_tables: Vec<String> = Vec::new();
@@ -505,6 +554,7 @@ pub fn ios_collect_standalone(
             report.messages_extracted += tstats.messages;
             report.zstd_decompressed += tstats.zstd_ok;
             report.zstd_failed += tstats.zstd_fail;
+            report.live_videos_extracted += tstats.live_videos;
             pending_tables.push(table_key);
 
             if batch.len() >= DEFAULT_MAX_RECORDS_PER_BATCH {
@@ -592,6 +642,10 @@ pub fn ios_sync_to_remote(
         moments_extracted: 0,
         emoticons_extracted: 0,
         sessions_extracted: 0,
+        brand_timeline_extracted: 0,
+        transfers_extracted: 0,
+        friend_requests_extracted: 0,
+        live_videos_extracted: 0,
         tables_scanned: 0,
         tables_skipped: 0,
         messages_extracted: 0,
@@ -668,6 +722,50 @@ pub fn ios_sync_to_remote(
             );
         }
         state.extras_done = true;
+        state.save(&state_path)?;
+    }
+
+    let mut sup_blobs = 0usize;
+    let mut sup_bytes = 0u64;
+    if !state.supplemental_done || force {
+        let mut sup_sink = SpoolBlobSink::new(&staged_dir);
+        let sup = load_ios_supplemental(
+            &idx,
+            tmp.path(),
+            wxid,
+            &state,
+            force,
+            &md5_to_handle,
+            &dict_pool,
+            &mut sup_sink,
+        )?;
+        report.brand_timeline_extracted = sup.brand_timeline;
+        report.transfers_extracted = sup.transfers;
+        report.friend_requests_extracted = sup.friend_requests;
+        report.live_videos_extracted += sup.live_videos;
+        sup_blobs = sup_sink.total_blobs;
+        sup_bytes = sup_sink.total_bytes;
+        if !sup.records.is_empty() {
+            write_outbox_batch(&outbox_dir, &sup.records)?;
+            report.batches_delivered += deliver_spool_batches(
+                &outbox_dir,
+                &staged_dir,
+                ssh_host,
+                remote_root,
+                remote_bin,
+                no_index,
+            )?;
+            eprintln!(
+                "[ios-sync] synced supplemental: {} brand_timeline, {} transfers, {} friend_requests, {} live_videos ({} blobs, {:.1} MiB)",
+                sup.brand_timeline,
+                sup.transfers,
+                sup.friend_requests,
+                sup.live_videos,
+                sup_blobs,
+                sup_bytes as f64 / (1024.0 * 1024.0),
+            );
+        }
+        state.supplemental_done = true;
         state.save(&state_path)?;
     }
 
@@ -811,6 +909,7 @@ pub fn ios_sync_to_remote(
                 report.messages_extracted += tstats.messages;
                 report.zstd_decompressed += tstats.zstd_ok;
                 report.zstd_failed += tstats.zstd_fail;
+                report.live_videos_extracted += tstats.live_videos;
                 pending_tables.push(table_key);
 
                 if sink.batch_bytes >= batch_byte_limit || batch_records.len() >= batch_record_limit
@@ -896,8 +995,8 @@ pub fn ios_sync_to_remote(
     })?;
 
     report.batches_delivered += delivered_in_pipeline;
-    report.blobs_staged = sink.total_blobs;
-    report.blob_bytes_staged = sink.total_bytes;
+    report.blobs_staged = sup_blobs + sink.total_blobs;
+    report.blob_bytes_staged = sup_bytes + sink.total_bytes;
     Ok(report)
 }
 
@@ -1284,7 +1383,7 @@ fn index_ios_backup(backup_dir: &Path, wxid: &str) -> Result<IosBackupIndex> {
             continue;
         }
 
-        // Images under Img/ and ImgV2/.
+        // Images and Live Photo companion videos under Img/ and ImgV2/.
         if let Some(rest) = sub
             .strip_prefix("Img/")
             .or_else(|| sub.strip_prefix("ImgV2/"))
@@ -1293,7 +1392,24 @@ fn index_ios_backup(backup_dir: &Path, wxid: &str) -> Result<IosBackupIndex> {
             if let Some((room_md5, fname)) = rest.split_once('/') {
                 if !fname.contains('/') {
                     let room_md5 = room_md5.to_ascii_lowercase();
-                    if let Some(id) = fname.strip_suffix(".pic_hd").and_then(|s| s.parse().ok()) {
+                    if let Some(id) = fname
+                        .strip_suffix(".pic_hd.mp4")
+                        .and_then(|s| s.parse().ok())
+                    {
+                        let e = images.entry((room_md5, id)).or_default();
+                        if is_v2 || e.live_video.is_none() {
+                            e.live_video = Some(phys);
+                        }
+                    } else if let Some(id) =
+                        fname.strip_suffix(".pic.mp4").and_then(|s| s.parse().ok())
+                    {
+                        let e = images.entry((room_md5, id)).or_default();
+                        if e.live_video.is_none() {
+                            e.live_video = Some(phys);
+                        }
+                    } else if let Some(id) =
+                        fname.strip_suffix(".pic_hd").and_then(|s| s.parse().ok())
+                    {
                         let e = images.entry((room_md5, id)).or_default();
                         if is_v2 || e.hd.is_none() {
                             e.hd = Some(phys);
@@ -1393,6 +1509,8 @@ fn index_ios_backup(backup_dir: &Path, wxid: &str) -> Result<IosBackupIndex> {
     }
 
     let mut contact_db = None;
+    let mut mm_db = None;
+    let mut brand_timeline_db = None;
     let mut moments_db = None;
     let mut emoticon_db = None;
     let mut session_db = None;
@@ -1412,10 +1530,15 @@ fn index_ios_backup(backup_dir: &Path, wxid: &str) -> Result<IosBackupIndex> {
         };
         match rel_key.as_str() {
             "DB/WCDB_Contact.sqlite" => contact_db = Some(entry),
+            "brandTimelineMsg/message.db" => brand_timeline_db = Some(entry),
             "wc/wc005_008.db" => moments_db = Some(entry),
             "Emoticon/DB/Emoticon.sqlite" => emoticon_db = Some(entry),
             "session/session.db" => session_db = Some(entry),
-            "Brand/BrandMsg.db" | "DB/MM.sqlite" => message_dbs.push(entry),
+            "DB/MM.sqlite" => {
+                mm_db = Some(entry.clone());
+                message_dbs.push(entry);
+            }
+            "Brand/BrandMsg.db" => message_dbs.push(entry),
             k if k.starts_with("DB/message_") && k.ends_with(".sqlite") => message_dbs.push(entry),
             _ => {}
         }
@@ -1427,6 +1550,8 @@ fn index_ios_backup(backup_dir: &Path, wxid: &str) -> Result<IosBackupIndex> {
         account_md5,
         discovered_accounts: discovered_set.into_iter().collect(),
         contact_db,
+        mm_db,
+        brand_timeline_db,
         message_dbs,
         moments_db,
         emoticon_db,
@@ -1449,6 +1574,7 @@ fn matches_tracked_db_rel(sub: &str) -> bool {
         "DB/WCDB_Contact.sqlite"
             | "DB/MM.sqlite"
             | "Brand/BrandMsg.db"
+            | "brandTimelineMsg/message.db"
             | "wc/wc005_008.db"
             | "Emoticon/DB/Emoticon.sqlite"
             | "session/session.db"
@@ -2318,6 +2444,7 @@ struct TableExtractStats {
     messages: usize,
     zstd_ok: usize,
     zstd_fail: usize,
+    live_videos: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2479,6 +2606,10 @@ fn extract_ios_chat_table(
             if let Some(img) = idx.images.get(&(room_md5.to_string(), local_id)) {
                 if let Some(att) = stage_ios_image(img, sink) {
                     attachments.push(att);
+                }
+                if let Some(lv) = stage_ios_live_video(img, sink) {
+                    attachments.push(lv);
+                    stats.live_videos += 1;
                 }
             }
         }
@@ -2697,6 +2828,635 @@ fn stage_ios_record_media(
             });
         }
     }
+}
+
+fn stage_ios_live_video(img: &IosImagePaths, sink: &mut dyn BlobSink) -> Option<AttachmentInput> {
+    let vp = img.live_video.as_ref()?;
+    let (sha, len) = sink.stage_file_streaming(vp).ok()?;
+    if len == 0 {
+        return None;
+    }
+    Some(AttachmentInput {
+        slot: "main_live_video".into(),
+        role: "live_video".into(),
+        quality: "original".into(),
+        blob_sha256: Some(sha),
+        thumb_sha256: None,
+        bytes: Some(len),
+        mime: Some("video/mp4".into()),
+        filename: vp
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string),
+        duration_ms: None,
+        width: None,
+        height: None,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Supplemental: BrandTimeline, MM.sqlite transfers/red-envelopes, Hello_*
+// friend requests, and Live Photo companion video backfill
+// ---------------------------------------------------------------------------
+
+struct IosSupplementalOutput {
+    records: Vec<IngestRecord>,
+    brand_timeline: usize,
+    transfers: usize,
+    friend_requests: usize,
+    live_videos: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_ios_supplemental(
+    idx: &IosBackupIndex,
+    tmp_dir: &Path,
+    self_wxid: &str,
+    state: &IosImportState,
+    force: bool,
+    md5_to_handle: &HashMap<String, String>,
+    dict_pool: &ZstdDictPool,
+    sink: &mut dyn BlobSink,
+) -> Result<IosSupplementalOutput> {
+    let mut records = Vec::new();
+    let brand_timeline = load_ios_brand_timeline(idx, tmp_dir, &state.source_batch, &mut records)?;
+    let transfers = load_ios_transfers_from_mm(idx, tmp_dir, self_wxid, &mut records)?;
+    let friend_requests = load_ios_friend_requests(idx, tmp_dir, &mut records)?;
+    let live_videos = if force {
+        0
+    } else {
+        backfill_ios_live_photos(
+            idx,
+            tmp_dir,
+            self_wxid,
+            state,
+            md5_to_handle,
+            dict_pool,
+            sink,
+            &mut records,
+        )?
+    };
+    Ok(IosSupplementalOutput {
+        records,
+        brand_timeline,
+        transfers,
+        friend_requests,
+        live_videos,
+    })
+}
+
+fn load_ios_brand_timeline(
+    idx: &IosBackupIndex,
+    tmp_dir: &Path,
+    source_batch: &str,
+    out: &mut Vec<IngestRecord>,
+) -> Result<usize> {
+    let Some(btdb) = &idx.brand_timeline_db else {
+        return Ok(0);
+    };
+    let conn = open_ios_sqlite(btdb, tmp_dir)?;
+    let empty_captions = HashMap::new();
+    let mut count = 0usize;
+
+    for (table, tag) in [
+        ("BrandTimeline", "brand_tl"),
+        ("BrandTimelineNotification", "brand_tl_notif"),
+    ] {
+        if !table_exists(&conn, table)? {
+            continue;
+        }
+        let mut stmt = conn.prepare(&format!(
+            "SELECT userName, createTime, msgLocalId, msgServerId, type, message
+             FROM \"{table}\"
+             WHERE userName IS NOT NULL AND message IS NOT NULL
+             ORDER BY createTime ASC, msgLocalId ASC"
+        ))?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let room_id: String = r.get::<_, Option<String>>(0)?.unwrap_or_default();
+            if room_id.is_empty() {
+                continue;
+            }
+            let create_time: i64 = r.get::<_, Option<i64>>(1)?.unwrap_or(0);
+            let local_id: i64 = r.get::<_, Option<i64>>(2)?.unwrap_or(0);
+            let server_id: i64 = r.get::<_, Option<i64>>(3)?.unwrap_or(0);
+            let msg_type: i64 = r.get::<_, Option<i64>>(4)?.unwrap_or(49);
+            let body_raw: String = match r.get_ref(5)? {
+                rusqlite::types::ValueRef::Text(b) => String::from_utf8_lossy(b).into_owned(),
+                rusqlite::types::ValueRef::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+                _ => continue,
+            };
+            if body_raw.is_empty() {
+                continue;
+            }
+
+            let sub_type = if msg_type == 49 {
+                extract_appmsg_type(&body_raw).unwrap_or(0)
+            } else {
+                0
+            };
+            let source_key = format!("{source_batch}:{tag}:{room_id}:{local_id}");
+            let msg_key = if server_id > 0 {
+                format!("srv:{room_id}:{server_id}")
+            } else {
+                format!("loc:{source_key}")
+            };
+            let sort_seq = create_time
+                .saturating_mul(1000)
+                .saturating_add(local_id.rem_euclid(1000));
+
+            if msg_type == 49 {
+                for item in extract_push_articles(&body_raw) {
+                    out.push(IngestRecord::Article(ArticleInput {
+                        canonical_key: item.canonical_key,
+                        publisher_id: room_id.clone(),
+                        publisher_name: None,
+                        title: item.title,
+                        author: item.author,
+                        published_ts: item.pub_time.or(Some(create_time)),
+                        canonical_url: item.fetch_url,
+                        capture_state: "pending".into(),
+                        html_sha256: None,
+                        body_text: String::new(),
+                        assets: BTreeMap::new(),
+                        force: false,
+                        ref_msg_key: Some(msg_key.clone()),
+                        ref_item_index: item.item_index,
+                    }));
+                }
+            }
+
+            let parsed = rich::parse_rich_message(msg_type, sub_type, &body_raw, &empty_captions);
+            let clean_text = parsed.readable_text.unwrap_or_else(|| body_raw.clone());
+
+            let raw_json = serde_json::json!({
+                "source": "ios_brand_timeline",
+                "table": table,
+                "local_id": local_id,
+                "server_id": server_id,
+                "msg_type": msg_type,
+                "sub_type": sub_type,
+                "content": body_raw,
+            })
+            .to_string();
+
+            out.push(IngestRecord::Message(MessageInput {
+                msg_key,
+                source_key: Some(source_key),
+                room_id: room_id.clone(),
+                sender: room_id,
+                server_id: (server_id > 0).then_some(server_id),
+                msg_type,
+                sub_type,
+                sent_ts: create_time,
+                sort_seq,
+                outgoing: false,
+                recalled: false,
+                text: clean_text,
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json,
+                attachments: Vec::new(),
+            }));
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn load_ios_transfers_from_mm(
+    idx: &IosBackupIndex,
+    tmp_dir: &Path,
+    self_wxid: &str,
+    out: &mut Vec<IngestRecord>,
+) -> Result<usize> {
+    let Some(mmdb) = &idx.mm_db else {
+        return Ok(0);
+    };
+    let mm_conn = open_ios_sqlite(mmdb, tmp_dir)?;
+
+    let mut st = mm_conn.prepare(
+        "SELECT name FROM sqlite_master
+         WHERE type='table' AND (name = 'MessageBizExtTable' OR name LIKE 'MessageNewBizExtTable_%')
+         ORDER BY name",
+    )?;
+    let tables: Vec<String> = st
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if tables.is_empty() {
+        return Ok(0);
+    }
+
+    struct RawBizExt {
+        table: String,
+        biz_id: String,
+        chat: String,
+        room_md5: String,
+        local_id: i64,
+        inner_type: i64,
+        ios_status: Option<i64>,
+    }
+
+    let mut raw_rows: Vec<RawBizExt> = Vec::new();
+    let mut needed_rooms: HashMap<String, BTreeSet<i64>> = HashMap::new();
+
+    for tbl in tables {
+        let has_status = column_exists(&mm_conn, &tbl, "status")?;
+        let st_col = if has_status { "status" } else { "NULL" };
+        let mut q = mm_conn.prepare(&format!(
+            "SELECT bizId, chatUsername, msgLocalId, msgInnerType, {st_col}
+             FROM \"{tbl}\"
+             WHERE bizId IS NOT NULL AND chatUsername IS NOT NULL"
+        ))?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            let biz_id: String = r.get::<_, Option<String>>(0)?.unwrap_or_default();
+            let chat: String = r.get::<_, Option<String>>(1)?.unwrap_or_default();
+            let local_id: i64 = r.get::<_, Option<i64>>(2)?.unwrap_or(0);
+            let inner_type: i64 = r.get::<_, Option<i64>>(3)?.unwrap_or(0);
+            let ios_status: Option<i64> = r.get(4).ok().flatten();
+            if biz_id.is_empty() || chat.is_empty() || !matches!(inner_type, 2000 | 2001) {
+                continue;
+            }
+            let room_md5 = md5_hex(&chat);
+            if local_id > 0 {
+                needed_rooms
+                    .entry(room_md5.clone())
+                    .or_default()
+                    .insert(local_id);
+            }
+            raw_rows.push(RawBizExt {
+                table: tbl.clone(),
+                biz_id,
+                chat,
+                room_md5,
+                local_id,
+                inner_type,
+                ios_status,
+            });
+        }
+    }
+
+    if raw_rows.is_empty() {
+        return Ok(0);
+    }
+
+    // Resolve `(MesSvrID, CreateTime, Des)` by primary-key lookup on `DB/message_*.sqlite`.
+    let mut msg_lookup: HashMap<(String, i64), (i64, i64, i64)> = HashMap::new();
+    for mdb in &idx.message_dbs {
+        if mdb.is_biz || mdb.name == "DB/MM.sqlite" {
+            continue;
+        }
+        let conn = open_ios_sqlite(mdb, tmp_dir)?;
+        let chat_tables = list_ios_chat_tables(&conn)?;
+        for tname in chat_tables {
+            let rmd5 = tname
+                .strip_prefix("Chat_")
+                .unwrap_or(&tname)
+                .to_ascii_lowercase();
+            let Some(lids) = needed_rooms.get(&rmd5) else {
+                continue;
+            };
+            let mut q = conn.prepare(&format!(
+                "SELECT MesSvrID, CreateTime, Des FROM \"{tname}\" WHERE MesLocalID = ?1"
+            ))?;
+            for &lid in lids {
+                if let Ok((svr, ts, des)) = q.query_row([lid], |r| {
+                    Ok((
+                        r.get::<_, Option<i64>>(0)?.unwrap_or(0),
+                        r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                        r.get::<_, Option<i64>>(2)?.unwrap_or(1),
+                    ))
+                }) {
+                    msg_lookup.insert((rmd5.clone(), lid), (svr, ts, des));
+                }
+            }
+        }
+    }
+
+    let mut count = 0usize;
+    for row in raw_rows {
+        let meta = msg_lookup.get(&(row.room_md5, row.local_id)).copied();
+        let server_id = meta.and_then(|(svr, _, _)| (svr > 0).then_some(svr));
+        let begin_ts = meta.and_then(|(_, ts, _)| (ts > 0).then_some(ts));
+        let is_group = row.chat.ends_with("@chatroom") || row.chat.ends_with("@im.chatroom");
+        let (payer, receiver) = match meta.map(|(_, _, des)| des) {
+            Some(0) => (
+                (!self_wxid.is_empty()).then(|| self_wxid.to_string()),
+                (!is_group).then(|| row.chat.clone()),
+            ),
+            Some(_) => (
+                (!is_group).then(|| row.chat.clone()),
+                (!is_group && !self_wxid.is_empty()).then(|| self_wxid.to_string()),
+            ),
+            None => (None, None),
+        };
+
+        let (transfer_id, kind, status_code) = if row.inner_type == 2000 {
+            // Verified against macOS WeChat `transfer` status_code: iOS status=1 maps to 3 (received),
+            // status=0 maps to 1 (pending).
+            let mapped = match row.ios_status {
+                Some(1) => Some(3),
+                Some(0) => Some(1),
+                _ => None,
+            };
+            (row.biz_id, "transfer".to_string(), mapped)
+        } else {
+            // For red_envelope, iOS only records presence or binary 0/1; emit None so richer
+            // macOS status_code (1..4) is never overwritten via COALESCE.
+            (format!("hb:{}", row.biz_id), "red_envelope".to_string(), None)
+        };
+
+        let raw_json = serde_json::json!({
+            "source": "ios_backup",
+            "table": row.table,
+            "local_id": row.local_id,
+            "ios_status": row.ios_status,
+        })
+        .to_string();
+
+        out.push(IngestRecord::Transfer(TransferInput {
+            transfer_id,
+            kind,
+            room_id: Some(row.chat),
+            payer,
+            receiver,
+            server_id,
+            status_code,
+            begin_ts,
+            modified_ts: None,
+            raw_json: Some(raw_json),
+        }));
+        count += 1;
+    }
+
+    Ok(count)
+}
+
+fn load_ios_friend_requests(
+    idx: &IosBackupIndex,
+    tmp_dir: &Path,
+    out: &mut Vec<IngestRecord>,
+) -> Result<usize> {
+    let mut count = 0usize;
+    for mdb in &idx.message_dbs {
+        if mdb.is_biz || mdb.name == "DB/MM.sqlite" {
+            continue;
+        }
+        let conn = open_ios_sqlite(mdb, tmp_dir)?;
+        let mut st = conn.prepare(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Hello_%' ORDER BY name",
+        )?;
+        let tables: Vec<String> = st
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for tbl in tables {
+            let has_opcode = column_exists(&conn, &tbl, "OpCode")?;
+            let op_col = if has_opcode { "OpCode" } else { "NULL" };
+            let mut q = conn.prepare(&format!(
+                "SELECT CreateTime, Des, Type, {op_col}, UsrName, Message
+                 FROM \"{tbl}\"
+                 ORDER BY CreateTime ASC, MesLocalID ASC"
+            ))?;
+            let mut rows = q.query([])?;
+            while let Some(r) = rows.next()? {
+                let ts: i64 = r.get::<_, Option<i64>>(0)?.unwrap_or(0);
+                let des: i64 = r.get::<_, Option<i64>>(1)?.unwrap_or(1);
+                let msg_type: i64 = r.get::<_, Option<i64>>(2)?.unwrap_or(37);
+                let opcode: Option<i64> = r.get(3).ok().flatten();
+                let usr_col: String = r.get::<_, Option<String>>(4)?.unwrap_or_default();
+                let xml: String = match r.get_ref(5)? {
+                    rusqlite::types::ValueRef::Text(b) => String::from_utf8_lossy(b).into_owned(),
+                    rusqlite::types::ValueRef::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+                    _ => String::new(),
+                };
+
+                let xml_from = extract_loose_xml_attr(&xml, "fromusername");
+                let username = match xml_from.as_deref() {
+                    Some(u) if !u.is_empty() && !u.ends_with("@stranger") => u.to_string(),
+                    _ if !usr_col.is_empty() => usr_col,
+                    Some(u) if !u.is_empty() => u.to_string(),
+                    _ => continue,
+                };
+                let content = extract_loose_xml_attr(&xml, "content").filter(|s| !s.is_empty());
+                let remark = extract_loose_xml_attr(&xml, "fromnickname").filter(|s| !s.is_empty());
+                let scene =
+                    extract_loose_xml_attr(&xml, "scene").and_then(|s| s.parse::<i64>().ok());
+                let req_type = opcode
+                    .filter(|&v| v > 0)
+                    .or_else(|| {
+                        extract_loose_xml_attr(&xml, "opcode").and_then(|s| s.parse::<i64>().ok())
+                    })
+                    .or(Some(msg_type));
+
+                out.push(IngestRecord::FriendRequest(FriendRequestInput {
+                    username,
+                    req_type,
+                    ts,
+                    content,
+                    is_sender: des == 0,
+                    scene,
+                    remark,
+                    labels_json: None,
+                }));
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn backfill_ios_live_photos(
+    idx: &IosBackupIndex,
+    tmp_dir: &Path,
+    self_wxid: &str,
+    state: &IosImportState,
+    md5_to_handle: &HashMap<String, String>,
+    dict_pool: &ZstdDictPool,
+    sink: &mut dyn BlobSink,
+    out: &mut Vec<IngestRecord>,
+) -> Result<usize> {
+    // Only backfill Live Photos for tables already completed in an earlier sync; uncompleted tables
+    // will emit `main_live_video` directly during `extract_ios_chat_table`.
+    let mut by_room: HashMap<String, Vec<i64>> = HashMap::new();
+    for ((rmd5, lid), img) in &idx.images {
+        if img.live_video.is_some() {
+            by_room.entry(rmd5.clone()).or_default().push(*lid);
+        }
+    }
+    if by_room.is_empty() {
+        return Ok(0);
+    }
+
+    let mut count = 0usize;
+    for mdb in &idx.message_dbs {
+        if mdb.is_biz || mdb.name == "DB/MM.sqlite" {
+            continue;
+        }
+        let conn = open_ios_sqlite(mdb, tmp_dir)?;
+        for tname in list_ios_chat_tables(&conn)? {
+            let table_key = format!("{}:{tname}", mdb.name);
+            if !state.completed_tables.contains(&table_key) {
+                continue;
+            }
+            let room_md5 = tname
+                .strip_prefix("Chat_")
+                .unwrap_or(&tname)
+                .to_ascii_lowercase();
+            let Some(lids) = by_room.get(&room_md5) else {
+                continue;
+            };
+            let room_id = md5_to_handle
+                .get(&room_md5)
+                .cloned()
+                .unwrap_or_else(|| format!("unknown:{room_md5}"));
+            let is_group = room_id.ends_with("@chatroom") || room_id.ends_with("@im.chatroom");
+            let has_ct = column_exists(&conn, &tname, "WCDB_CT_Message")?;
+            let ct_col = if has_ct { "WCDB_CT_Message" } else { "0" };
+            let mut q = conn.prepare(&format!(
+                "SELECT CreateTime, Des, MesLocalID, Message, MesSvrID, Type, {ct_col}
+                 FROM \"{tname}\" WHERE MesLocalID = ?1"
+            ))?;
+
+            for &lid in lids {
+                let Ok(row_opt) = q.query_row([lid], |r| {
+                    let create_time: i64 = r.get::<_, Option<i64>>(0)?.unwrap_or(0);
+                    let des: i64 = r.get::<_, Option<i64>>(1)?.unwrap_or(1);
+                    let local_id: i64 = r.get::<_, Option<i64>>(2)?.unwrap_or(0);
+                    let server_id: i64 = r.get::<_, Option<i64>>(4)?.unwrap_or(0);
+                    let msg_type: i64 = r.get::<_, Option<i64>>(5)?.unwrap_or(0);
+                    let wcdb_ct: i64 = r.get::<_, Option<i64>>(6)?.unwrap_or(0);
+                    let content_raw = match r.get_ref(3)? {
+                        rusqlite::types::ValueRef::Text(b) => {
+                            String::from_utf8_lossy(b).into_owned()
+                        }
+                        rusqlite::types::ValueRef::Blob(b) => {
+                            if (wcdb_ct != 0 || b.starts_with(&ZSTD_FRAME_MAGIC))
+                                && b.starts_with(&ZSTD_FRAME_MAGIC)
+                            {
+                                dict_pool
+                                    .decompress(b)
+                                    .map(|dec| String::from_utf8_lossy(&dec).into_owned())
+                                    .unwrap_or_default()
+                            } else {
+                                String::from_utf8_lossy(b).into_owned()
+                            }
+                        }
+                        _ => String::new(),
+                    };
+                    Ok((create_time, des, local_id, content_raw, server_id, msg_type))
+                }) else {
+                    continue;
+                };
+                let (create_time, des, local_id, content_raw, server_id, msg_type) = row_opt;
+                if msg_type != 3 {
+                    continue;
+                }
+                let Some(img) = idx.images.get(&(room_md5.clone(), local_id)) else {
+                    continue;
+                };
+                let Some(lv_att) = stage_ios_live_video(img, sink) else {
+                    continue;
+                };
+                let mut attachments = Vec::new();
+                if let Some(img_att) = stage_ios_image(img, sink) {
+                    attachments.push(img_att);
+                }
+                attachments.push(lv_att);
+
+                let outgoing = des == 0;
+                let (sender, body_raw) = if outgoing {
+                    (self_wxid.to_string(), content_raw)
+                } else if is_group {
+                    if let Some((s, rest)) = content_raw.split_once(":\n") {
+                        if !s.is_empty() && !s.contains('<') && s.len() < 128 {
+                            (s.to_string(), rest.to_string())
+                        } else {
+                            (room_id.clone(), content_raw)
+                        }
+                    } else {
+                        (room_id.clone(), content_raw)
+                    }
+                } else {
+                    (room_id.clone(), content_raw)
+                };
+
+                let source_key = format!("{}:{room_id}:{local_id}", state.source_batch);
+                let msg_key = if server_id > 0 {
+                    format!("srv:{room_id}:{server_id}")
+                } else {
+                    format!("loc:{source_key}")
+                };
+                let sort_seq = create_time
+                    .saturating_mul(1000)
+                    .saturating_add(local_id.rem_euclid(1000));
+                let raw_json = serde_json::json!({
+                    "source": "ios_backup",
+                    "local_id": local_id,
+                    "server_id": server_id,
+                    "msg_type": msg_type,
+                    "sub_type": 0,
+                    "content": body_raw,
+                })
+                .to_string();
+
+                out.push(IngestRecord::Message(MessageInput {
+                    msg_key,
+                    source_key: Some(source_key),
+                    room_id: room_id.clone(),
+                    sender,
+                    server_id: (server_id > 0).then_some(server_id),
+                    msg_type,
+                    sub_type: 0,
+                    sent_ts: create_time,
+                    sort_seq,
+                    outgoing,
+                    recalled: false,
+                    text: String::new(),
+                    reply_to_key: None,
+                    forwarded_json: None,
+                    recall_target_server_id: None,
+                    raw_json,
+                    attachments,
+                }));
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
+}
+
+/// Forgiving XML attribute extractor that tolerates unquoted sibling attributes
+/// such as `hadmmcontactdelete=1` in iOS WeChat `Hello_*` payloads.
+fn extract_loose_xml_attr(xml: &str, attr: &str) -> Option<String> {
+    let needle = format!("{attr}=\"");
+    let mut offset = 0usize;
+    while let Some(pos) = xml[offset..].find(&needle) {
+        let abs = offset + pos;
+        let boundary_ok = abs == 0
+            || matches!(
+                xml.as_bytes()[abs - 1],
+                b' ' | b'\t' | b'\n' | b'\r' | b'<'
+            );
+        let val_start = abs + needle.len();
+        if boundary_ok {
+            if let Some(end_rel) = xml[val_start..].find('"') {
+                let raw = &xml[val_start..val_start + end_rel];
+                let unescaped = raw
+                    .replace("&quot;", "\"")
+                    .replace("&apos;", "'")
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&amp;", "&");
+                return Some(unescaped);
+            }
+            return None;
+        }
+        offset = val_start;
+    }
+    None
 }
 
 fn stage_ios_image(img: &IosImagePaths, sink: &mut dyn BlobSink) -> Option<AttachmentInput> {
@@ -3167,6 +3927,68 @@ mod tests {
                 [quote_xml],
             )
             .unwrap();
+            c.execute(
+                "CREATE TABLE \"Hello_test\" (CreateTime INTEGER, Des INTEGER, MesLocalID INTEGER, MesSvrID INTEGER, Type INTEGER, OpCode INTEGER, Status INTEGER, UsrName TEXT, Message TEXT)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO \"Hello_test\" VALUES (1700000600, 1, 1, 90011, 37, 2, 4, 'v3_abc@stranger', '<msg  hadmmcontactdelete=1 fromusername=\"wxid_newfriend\" fromnickname=\"Bob\" content=\"Hi &quot;team&quot;\" scene=\"14\" opcode=\"2\"/>')",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Build synthetic DB/MM.sqlite with MessageNewBizExtTable_0 + MessageBizExtTable
+        let mm_src = tmp.path().join("MM.sqlite");
+        {
+            let c = Connection::open(&mm_src).unwrap();
+            c.execute(
+                "CREATE TABLE MessageNewBizExtTable_0 (bizId TEXT, chatUsername TEXT, msgLocalId INTEGER, msgType INTEGER, msgInnerType INTEGER, status INTEGER)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO MessageNewBizExtTable_0 VALUES ('10000500019999', ?1, 1, 49, 2000, 1)",
+                [peer_wxid],
+            )
+            .unwrap();
+            c.execute(
+                "CREATE TABLE MessageBizExtTable (bizId TEXT, chatUsername TEXT, msgLocalId INTEGER, msgType INTEGER, msgInnerType INTEGER)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO MessageBizExtTable VALUES ('10000399018888', ?1, 10, 49, 2001)",
+                [room_wxid],
+            )
+            .unwrap();
+        }
+
+        // Build synthetic brandTimelineMsg/message.db
+        let bt_src = tmp.path().join("brand_timeline.db");
+        {
+            let c = Connection::open(&bt_src).unwrap();
+            c.execute(
+                "CREATE TABLE BrandTimeline (userName TEXT, createTime INTEGER, msgLocalId INTEGER, msgServerId INTEGER, type INTEGER, status INTEGER, message TEXT)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO BrandTimeline VALUES ('gh_demo_pub', 1700000700, 1, 90020, 49, 1, '<msg><appmsg><title>Demo Timeline Post</title><type>5</type><url>https://mp.weixin.qq.com/s?__biz=MzA=&amp;mid=100&amp;idx=1&amp;sn=abc</url></appmsg></msg>')",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "CREATE TABLE BrandTimelineNotification (userName TEXT, createTime INTEGER, msgLocalId INTEGER, msgServerId INTEGER, type INTEGER, message TEXT)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO BrandTimelineNotification VALUES ('gh_demo_pub', 1700000710, 2, 90021, 1, 'Welcome subscriber')",
+                [],
+            )
+            .unwrap();
         }
 
         let manifest = Connection::open(backup_dir.join("Manifest.db")).unwrap();
@@ -3188,13 +4010,31 @@ mod tests {
             &format!("Documents/{acct_md5}/DB/message_1.sqlite"),
             &fs::read(&msg_src).unwrap(),
         );
+        add_backup_file(
+            &manifest,
+            &backup_dir,
+            &format!("Documents/{acct_md5}/DB/MM.sqlite"),
+            &fs::read(&mm_src).unwrap(),
+        );
+        add_backup_file(
+            &manifest,
+            &backup_dir,
+            &format!("Documents/{acct_md5}/brandTimelineMsg/message.db"),
+            &fs::read(&bt_src).unwrap(),
+        );
         let fake_jpg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0xFF, 0xD9];
-        // Put HD image in ImgV2/ to verify ImgV2 support.
+        // Put HD image and Live Photo companion video in ImgV2/ to verify ImgV2 + Live Photo support.
         add_backup_file(
             &manifest,
             &backup_dir,
             &format!("Documents/{acct_md5}/ImgV2/{peer_md5}/2.pic_hd"),
             &fake_jpg,
+        );
+        add_backup_file(
+            &manifest,
+            &backup_dir,
+            &format!("Documents/{acct_md5}/ImgV2/{peer_md5}/2.pic_hd.mp4"),
+            b"\x00\x00\x00\x18ftypmp42fakelive",
         );
         // Ensure OpenData .pic_thum is NOT indexed as a chat file.
         add_backup_file(
@@ -3224,9 +4064,11 @@ mod tests {
 
         let doc = ios_doctor(&backup_dir, self_wxid, None).unwrap();
         assert!(doc.contact_db_found);
-        assert_eq!(doc.message_dbs, vec!["DB/message_1.sqlite"]);
+        assert!(doc.brand_timeline_db_found);
+        assert_eq!(doc.message_dbs, vec!["DB/MM.sqlite", "DB/message_1.sqlite"]);
         assert_eq!(doc.chat_tables_found, 2);
         assert_eq!(doc.image_entries, 1);
+        assert_eq!(doc.live_video_entries, 1);
         assert_eq!(doc.file_entries, 0);
         assert!(doc.errors.is_empty());
 
@@ -3246,9 +4088,60 @@ mod tests {
         .unwrap();
         assert_eq!(rep.tables_scanned, 2);
         assert_eq!(rep.messages_extracted, 5);
+        assert_eq!(rep.brand_timeline_extracted, 2);
+        assert_eq!(rep.transfers_extracted, 2);
+        assert_eq!(rep.friend_requests_extracted, 1);
+        assert_eq!(rep.live_videos_extracted, 1);
         assert_eq!(rep.zstd_decompressed, 1);
         assert_eq!(rep.zstd_failed, 0);
-        assert_eq!(rep.blobs_staged, 3);
+        assert_eq!(rep.blobs_staged, 4);
+
+        // Verify Live Photo attachment sorts strictly after `main` image attachment.
+        let imgs: Vec<(String, String)> = db
+            .conn()
+            .prepare(
+                "SELECT ma.slot, ma.role
+                 FROM message_attachments ma
+                 JOIN messages m ON m.id = ma.message_id
+                 WHERE m.msg_key = ?1
+                 ORDER BY ma.slot",
+            )
+            .unwrap()
+            .query_map([format!("srv:{peer_wxid}:90002")], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            imgs,
+            vec![
+                ("main".to_string(), "image".to_string()),
+                ("main_live_video".to_string(), "live_video".to_string())
+            ]
+        );
+
+        // Verify transfer status mapping (iOS status=1 -> status_code=3) & red_envelope hb: prefix.
+        let transfers = db.list_transfers(10).unwrap();
+        assert_eq!(transfers.len(), 2);
+        let tr = transfers
+            .iter()
+            .find(|t| t.transfer_id == "10000500019999")
+            .unwrap();
+        assert_eq!(tr.status_code, Some(3));
+        assert_eq!(tr.server_id, Some(90001));
+        assert!(transfers
+            .iter()
+            .any(|t| t.transfer_id == "hb:10000399018888" && t.kind == "red_envelope"));
+
+        // Verify Hello_* friend request XML parsing (with unquoted sibling attr + &quot; entity).
+        let frs = db.list_friend_requests(10).unwrap();
+        assert_eq!(frs.len(), 1);
+        assert_eq!(frs[0].username, "wxid_newfriend");
+        assert_eq!(frs[0].content.as_deref(), Some("Hi \"team\""));
+        assert_eq!(frs[0].remark.as_deref(), Some("Bob"));
+        assert_eq!(frs[0].scene, Some(14));
+        assert!(!frs[0].is_sender);
 
         let rep2 = ios_collect_standalone(
             &backup_dir,
@@ -3263,5 +4156,9 @@ mod tests {
         .unwrap();
         assert_eq!(rep2.tables_scanned, 0);
         assert_eq!(rep2.tables_skipped, 2);
+        assert_eq!(rep2.brand_timeline_extracted, 0);
+        assert_eq!(rep2.transfers_extracted, 0);
+        assert_eq!(rep2.friend_requests_extracted, 0);
+        assert_eq!(rep2.live_videos_extracted, 0);
     }
 }
