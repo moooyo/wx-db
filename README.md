@@ -130,3 +130,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 cargo test --workspace --locked --offline
 ```
+
+## License
+
+Licensed under the [MIT License](LICENSE). Intended solely for read-only personal archival of your own local data.
