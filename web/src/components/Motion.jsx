@@ -1,27 +1,35 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { Loader2, Inbox } from 'lucide-preact';
 import { avatarTone, blobUrl, utf8SpansToCharSpans } from '../lib/api';
-import { ensureLiquidGlassFilter, prefersReducedMotion } from '../lib/liquidGlass';
+import {
+  createCapsuleWebGLRenderer,
+  ensureLiquidGlassFilter,
+  prefersReducedMotion,
+} from '../lib/liquidGlass';
 
 /**
- * 01 · Interactive Liquid Glass Lens SegmentedControl
- * - SVG Snell-refraction backdrop filter + chromatic edge dispersion
- * - True underdamped spring gel physics (~620ms) with velocity-coupled squash & stretch
- * - Pointer press swells the glass lens + live drag-to-scrub across tabs
+ * 01 · WebGL2 Liquid Glass Segmented Capsule (clean-room, ref: motion-segmented-capsule)
+ * - Calibrated 3-channel RGB chromatic dispersion (1.12 / 1.00 / 0.88) via WebGL2 overlay
+ * - SVG Snell-refraction backdrop filter bending underlying DOM pixels
+ * - Underdamped spring gel physics (~620ms) + pointer press swell + live drag-to-scrub
  */
 export function SegmentedControl({
   items,
   value,
   onChange,
   vertical = false,
+  pill = true,
   role = 'tablist',
   ariaLabel = '筛选',
   className = '',
 }) {
   const trackRef = useRef(null);
   const lensRef = useRef(null);
+  const glCanvasRef = useRef(null);
+  const glRendererRef = useRef(null);
   const btnRefs = useRef([]);
   const animRef = useRef(null);
+  const pointerRef = useRef({ mx: 0, my: 0 });
   const dragRef = useRef({ active: false, pointerId: null, startX: 0, startY: 0, moved: false });
   const physRef = useRef({
     pos: 0,
@@ -29,6 +37,8 @@ export function SegmentedControl({
     targetPos: 0,
     size: 0,
     targetSize: 0,
+    crossStart: 4,
+    crossSize: 34,
     swell: 1,
     targetSwell: 1,
     initialized: false,
@@ -41,7 +51,46 @@ export function SegmentedControl({
 
   useEffect(() => {
     ensureLiquidGlassFilter();
+    if (glCanvasRef.current) {
+      glRendererRef.current = createCapsuleWebGLRenderer(glCanvasRef.current);
+    }
+    return () => {
+      if (glRendererRef.current) {
+        glRendererRef.current.destroy();
+        glRendererRef.current = null;
+      }
+    };
   }, []);
+
+  const paintWebGL = (stretch = 1, squash = 1) => {
+    const renderer = glRendererRef.current;
+    const track = trackRef.current;
+    if (!renderer || !track) return;
+    const st = physRef.current;
+    const tw = track.clientWidth;
+    const th = track.clientHeight;
+    if (!tw || !th) return;
+
+    const w = vertical ? st.crossSize * squash : st.size * stretch;
+    const h = vertical ? st.size * stretch : st.crossSize * squash;
+    const cx = vertical ? st.crossStart + st.crossSize / 2 : st.pos + st.size / 2;
+    const cy = vertical ? st.pos + st.size / 2 : st.crossStart + st.crossSize / 2;
+    const radius = pill && !vertical ? Math.min(w, h) * 0.5 : 10;
+
+    renderer.render({
+      width: tw,
+      height: th,
+      cx,
+      cy,
+      hw: w / 2,
+      hh: h / 2,
+      radius,
+      mx: pointerRef.current.mx || cx,
+      my: pointerRef.current.my || cy - 6,
+      vel: Math.max(-1, Math.min(1, st.vel / 720)),
+      swell: Math.max(0, (st.swell - 1) / 0.055),
+    });
+  };
 
   const startPhysics = () => {
     const lens = lensRef.current;
@@ -61,12 +110,12 @@ export function SegmentedControl({
         lens.style.width = `${st.size}px`;
         lens.style.transform = `translate3d(${st.pos}px, 0, 0)`;
       }
+      paintWebGL(1, 1);
       return;
     }
 
-    // Underdamped liquid-gel spring (~620ms settle with rich elastic overshoot & wobble)
     const stiffness = 195;
-    const damping = 15.5;
+    const damping = 15.2;
     let lastTime = performance.now();
 
     const step = (now) => {
@@ -80,8 +129,8 @@ export function SegmentedControl({
       st.size += (st.targetSize - st.size) * Math.min(1, dt * 16);
       st.swell += (st.targetSwell - st.swell) * Math.min(1, dt * 18);
 
-      const speed = Math.min(1, Math.abs(st.vel) / 950);
-      const stretch = (1 + speed * 0.18) * st.swell;
+      const speed = Math.min(1, Math.abs(st.vel) / 920);
+      const stretch = (1 + speed * 0.19) * st.swell;
       const squash = (1 - speed * 0.12) * st.swell;
 
       if (vertical) {
@@ -95,6 +144,7 @@ export function SegmentedControl({
           4
         )}, ${squash.toFixed(4)})`;
       }
+      paintWebGL(stretch, squash);
 
       const settled =
         Math.abs(st.targetPos - st.pos) < 0.15 &&
@@ -115,6 +165,7 @@ export function SegmentedControl({
           lens.style.width = `${st.size}px`;
           lens.style.transform = `translate3d(${st.pos}px, 0, 0)`;
         }
+        paintWebGL(1, 1);
         animRef.current = null;
         return;
       }
@@ -135,6 +186,10 @@ export function SegmentedControl({
     const crossStart = vertical ? btn.offsetLeft : btn.offsetTop;
     const crossSize = vertical ? btn.offsetWidth : btn.offsetHeight;
 
+    const st = physRef.current;
+    st.crossStart = crossStart;
+    st.crossSize = crossSize;
+
     if (vertical) {
       lens.style.left = `${crossStart}px`;
       lens.style.width = `${crossSize}px`;
@@ -145,7 +200,6 @@ export function SegmentedControl({
       lens.style.left = '0px';
     }
 
-    const st = physRef.current;
     st.targetPos = targetPos;
     st.targetSize = targetSize;
 
@@ -161,6 +215,7 @@ export function SegmentedControl({
         lens.style.width = `${targetSize}px`;
         lens.style.transform = `translate3d(${targetPos}px, 0, 0)`;
       }
+      paintWebGL(1, 1);
       return;
     }
 
@@ -175,6 +230,12 @@ export function SegmentedControl({
 
   const updateSpecular = (clientX, clientY) => {
     const lens = lensRef.current;
+    const track = trackRef.current;
+    if (track) {
+      const tr = track.getBoundingClientRect();
+      pointerRef.current.mx = clientX - tr.left;
+      pointerRef.current.my = clientY - tr.top;
+    }
     if (!lens) return;
     const rect = lens.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
@@ -182,6 +243,7 @@ export function SegmentedControl({
     const py = ((clientY - rect.top) / rect.height) * 100;
     lens.style.setProperty('--lens-px', `${Math.max(0, Math.min(100, px)).toFixed(1)}%`);
     lens.style.setProperty('--lens-py', `${Math.max(0, Math.min(100, py)).toFixed(1)}%`);
+    if (!animRef.current) paintWebGL(1, 1);
   };
 
   const findNearestIndex = (clientX, clientY) => {
@@ -210,7 +272,7 @@ export function SegmentedControl({
       startY: e.clientY,
       moved: false,
     };
-    physRef.current.targetSwell = 1.045;
+    physRef.current.targetSwell = 1.055;
     lensRef.current?.classList.add('is-active-drag');
     updateSpecular(e.clientX, e.clientY);
     startPhysics();
@@ -258,6 +320,7 @@ export function SegmentedControl({
   };
 
   const itemRole = role === 'radiogroup' ? 'radio' : 'tab';
+  const isCapsule = pill && !vertical;
 
   return (
     <div
@@ -269,9 +332,10 @@ export function SegmentedControl({
       onPointerUp={finishDrag}
       onPointerCancel={finishDrag}
       onPointerLeave={finishDrag}
-      class={`seg-track ${vertical ? 'vertical' : ''} ${className}`}
+      class={`seg-track ${vertical ? 'vertical' : ''} ${isCapsule ? 'capsule' : ''} ${className}`}
     >
       <span ref={lensRef} class="lens" aria-hidden="true" />
+      <canvas ref={glCanvasRef} class="lens-gl" aria-hidden="true" />
       {items.map((it, i) => {
         const selected = it.value === value;
         const ariaProp =

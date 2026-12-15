@@ -778,44 +778,58 @@ export function ForwardPopover({ title, items, anchorRect, onClose }) {
   );
 }
 
-// ---- Voice Player (36 waveform bars + clickable timestamped transcript segments) ----
+// ---- Liquid Glass Waveform Studio Player (clean-room, ref: apple-glass-waveform-trim) ----
+// 42 crisp amplitude bars, luminous active window, sweeping playhead,
+// draggable convex crystal scrub handle, centered frosted time pill, and synced Whisper segments.
 
-const WAVE_HEIGHTS = [
-  32, 54, 42, 78, 66, 90, 48, 36, 72, 86, 62, 40, 58, 94, 70, 50, 38, 82, 68, 44, 76, 88, 52, 34,
-  64, 92, 56, 46, 74, 80, 58, 36, 62, 48, 38, 30,
+const WAVE_42 = [
+  24, 38, 52, 40, 74, 62, 88, 56, 36, 68, 92, 76, 48, 34, 64, 96, 80, 58, 42, 72, 86,
+  60, 44, 78, 90, 66, 38, 54, 84, 70, 46, 62, 88, 74, 52, 36, 66, 58, 42, 48, 34, 26,
 ];
 
 export function VoicePlayer({ attachment }) {
   const audioRef = useRef(null);
+  const trackRef = useRef(null);
+  const scrubbingRef = useRef(false);
   const [playing, setPlaying] = useState(false);
+  const [scrubbing, setScrubbing] = useState(false);
   const [curMs, setCurMs] = useState(0);
   const [durMs, setDurMs] = useState(attachment.duration_ms || 0);
   const [expanded, setExpanded] = useState(false);
 
   const segments = parseJsonSafe(attachment.transcript_segments_json, []);
   const hasTranscript = Boolean(attachment.transcript_text || segments.length > 0);
-  const progress = durMs > 0 ? Math.min(1, curMs / durMs) : 0;
+  const progress = durMs > 0 ? Math.max(0, Math.min(1, curMs / durMs)) : 0;
+
+  const activeSeg = segments.find((s) => curMs >= (s.start_ms ?? 0) && curMs <= (s.end_ms ?? 0));
 
   const togglePlay = () => {
     const a = audioRef.current;
     if (!a) return;
-    if (playing) {
-      a.pause();
-    } else {
-      a.play().catch(() => {});
+    if (playing) a.pause();
+    else a.play().catch(() => {});
+  };
+
+  const seekToMs = (ms, autoPlay = false) => {
+    const a = audioRef.current;
+    const clamped = Math.max(0, durMs ? Math.min(durMs, ms) : ms);
+    setCurMs(clamped);
+    if (a) {
+      a.currentTime = clamped / 1000;
+      if (autoPlay && !playing) a.play().catch(() => {});
     }
   };
 
-  const seekToMs = (ms) => {
-    const a = audioRef.current;
-    if (!a) return;
-    a.currentTime = Math.max(0, ms / 1000);
-    setCurMs(ms);
-    if (!playing) a.play().catch(() => {});
+  const seekFromClientX = (clientX) => {
+    const tr = trackRef.current;
+    if (!tr || !durMs) return;
+    const rect = tr.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    seekToMs(Math.round(ratio * durMs), false);
   };
 
   return (
-    <div class="voice-card">
+    <div class="vg-card">
       {attachment.blob_sha256 && (
         <audio
           ref={audioRef}
@@ -832,61 +846,107 @@ export function VoicePlayer({ attachment }) {
               setDurMs(Math.round(e.currentTarget.duration * 1000));
             }
           }}
-          onTimeUpdate={(e) => setCurMs(Math.round(e.currentTarget.currentTime * 1000))}
+          onTimeUpdate={(e) => {
+            if (!scrubbingRef.current) {
+              setCurMs(Math.round(e.currentTarget.currentTime * 1000));
+            }
+          }}
         />
       )}
-      <div class="voice-top">
+
+      {/* Centered frosted range/time pill above waveform */}
+      <div class="vg-top-row">
         <button
           type="button"
-          class="voice-play press"
+          class="vg-play press"
           aria-label={playing ? '暂停语音' : '播放语音'}
           disabled={!attachment.blob_sha256}
           onClick={togglePlay}
         >
-          {playing ? <Pause size={15} aria-hidden="true" /> : <Play size={15} aria-hidden="true" />}
+          {playing ? <Pause size={14} aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}
         </button>
-        <div
-          class="voice-bars"
-          role="slider"
-          aria-label="语音播放进度"
-          aria-valuemin={0}
-          aria-valuemax={durMs || 100}
-          aria-valuenow={curMs}
-          onClick={(e) => {
-            if (!durMs) return;
-            const rect = e.currentTarget.getBoundingClientRect();
-            const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-            seekToMs(Math.round(ratio * durMs));
-          }}
-        >
-          {WAVE_HEIGHTS.map((h, idx) => {
-            const played = idx / WAVE_HEIGHTS.length <= progress;
+
+        <div class="vg-range-pill mono">
+          <span class="vg-time-cur">{fmtDuration(curMs)}</span>
+          <span class="subtle">/</span>
+          <span class="subtle">{fmtDuration(durMs)}</span>
+        </div>
+
+        {hasTranscript ? (
+          <button
+            type="button"
+            class="vg-tr-btn press"
+            aria-label={expanded ? '收起转写' : '展开转写'}
+            onClick={() => setExpanded((v) => !v)}
+          >
+            <span>转写</span>
+            {expanded ? <ChevronUp size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
+          </button>
+        ) : (
+          <span style={{ width: '32px' }} />
+        )}
+      </div>
+
+      {/* 42-bar waveform stage with luminous played window, sweeping playhead & draggable crystal handle */}
+      <div
+        ref={trackRef}
+        class="vg-stage"
+        role="slider"
+        aria-label="语音波形进度"
+        aria-valuemin={0}
+        aria-valuemax={durMs || 100}
+        aria-valuenow={curMs}
+        onPointerDown={(e) => {
+          e.currentTarget.setPointerCapture(e.pointerId);
+          scrubbingRef.current = true;
+          setScrubbing(true);
+          seekFromClientX(e.clientX);
+        }}
+        onPointerMove={(e) => {
+          if (scrubbingRef.current) seekFromClientX(e.clientX);
+        }}
+        onPointerUp={(e) => {
+          if (!scrubbingRef.current) return;
+          scrubbingRef.current = false;
+          setScrubbing(false);
+          e.currentTarget.releasePointerCapture?.(e.pointerId);
+        }}
+        onPointerCancel={() => {
+          scrubbingRef.current = false;
+          setScrubbing(false);
+        }}
+      >
+        <div class="vg-window" style={{ width: `${(progress * 100).toFixed(2)}%` }} aria-hidden="true" />
+        <div class="vg-bars">
+          {WAVE_42.map((h, idx) => {
+            const barPos = (idx + 0.5) / WAVE_42.length;
+            const played = barPos <= progress;
+            const nearHead = playing && Math.abs(barPos - progress) < 0.08;
             return (
               <span
                 key={idx}
-                class={`wave-bar ${played ? 'played' : ''} ${playing ? 'live' : ''}`}
+                class={`vg-bar ${played ? 'played' : ''} ${nearHead ? 'live' : ''}`}
                 style={{
                   height: `${h}%`,
-                  animationDelay: playing ? `${(idx % 6) * 110}ms` : undefined,
+                  animationDelay: nearHead ? `${(idx % 5) * 90}ms` : undefined,
                 }}
               />
             );
           })}
         </div>
-        <span class="mono subtle" style={{ fontSize: 'var(--fs-micro)', minWidth: '34px', textAlign: 'right' }}>
-          {fmtDuration(playing ? curMs : durMs)}
-        </span>
-        {hasTranscript && (
-          <button
-            type="button"
-            class="icon-btn"
-            aria-label={expanded ? '收起转写' : '展开转写'}
-            onClick={() => setExpanded((v) => !v)}
-          >
-            {expanded ? <ChevronUp size={15} aria-hidden="true" /> : <ChevronDown size={15} aria-hidden="true" />}
-          </button>
-        )}
+        <div
+          class={`vg-handle ${scrubbing ? 'dragging' : ''}`}
+          style={{ left: `${(progress * 100).toFixed(2)}%` }}
+          aria-hidden="true"
+        >
+          <span class="vg-needle" />
+          <span class="vg-crystal" />
+        </div>
       </div>
+
+      {activeSeg && !expanded && playing && (
+        <div class="vg-live-caption truncate">{activeSeg.text}</div>
+      )}
 
       {expanded && hasTranscript && (
         <div class="voice-segs">
@@ -900,7 +960,7 @@ export function VoicePlayer({ attachment }) {
                   key={idx}
                   type="button"
                   class={`voice-seg ${active ? 'active' : ''}`}
-                  onClick={() => seekToMs(start)}
+                  onClick={() => seekToMs(start, true)}
                 >
                   <span class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
                     {fmtOffset(start)}

@@ -36,6 +36,7 @@ import {
   SheenCard,
 } from '../components/Motion';
 import { Drawer } from '../components/Overlays';
+import { DateRangePillPicker } from '../components/DateRangePicker';
 
 const SCOPES = [
   { value: 'all', label: '全部' },
@@ -62,6 +63,8 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
   const urlRoom = params.get('room') || '';
   const urlSender = params.get('sender') || '';
   const urlMonth = params.get('month') || '';
+  const urlAfter = params.get('after') ? Number(params.get('after')) : null;
+  const urlBefore = params.get('before') ? Number(params.get('before')) : null;
   const urlKind = params.get('kind') || '';
   const urlHasImage = params.get('has_image') === '1';
   const urlScope = params.get('scope') || 'all';
@@ -127,6 +130,8 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
       room: urlRoom,
       sender: urlSender,
       month: urlMonth,
+      after: urlAfter || '',
+      before: urlBefore || '',
       kind: urlKind,
       has_image: urlHasImage ? '1' : '',
       scope: urlScope,
@@ -137,7 +142,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
   };
 
   const hasCriteria = Boolean(
-    inputVal.trim() || urlRoom || urlSender || urlMonth || urlKind || urlHasImage
+    inputVal.trim() || urlRoom || urlSender || urlMonth || urlAfter || urlBefore || urlKind || urlHasImage
   );
 
   // Sync typed input into URL with 150ms debounce
@@ -151,7 +156,16 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
 
   // Execute search queries whenever URL parameters change
   useEffect(() => {
-    if (!urlQ.trim() && !urlRoom && !urlSender && !urlMonth && !urlKind && !urlHasImage) {
+    if (
+      !urlQ.trim() &&
+      !urlRoom &&
+      !urlSender &&
+      !urlMonth &&
+      !urlAfter &&
+      !urlBefore &&
+      !urlKind &&
+      !urlHasImage
+    ) {
       setCounts(null);
       setMsgRes(null);
       setIndexUnavailable(false);
@@ -161,7 +175,9 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
     let alive = true;
     const { q: parsedQ, exclude } = parseQueryInput(urlQ);
     const excludeStr = exclude.join(' ');
-    const { after, before } = monthToUnixRange(urlMonth);
+    const monthBounds = monthToUnixRange(urlMonth);
+    const after = urlAfter ?? monthBounds.after;
+    const before = urlBefore ?? monthBounds.before;
 
     setLoading(true);
     setIndexUnavailable(false);
@@ -293,7 +309,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
     return () => {
       alive = false;
     };
-  }, [urlQ, urlRoom, urlSender, urlMonth, urlKind, urlHasImage, urlScope, urlRel]);
+  }, [urlQ, urlRoom, urlSender, urlMonth, urlAfter, urlBefore, urlKind, urlHasImage, urlScope, urlRel]);
 
   const commitRecent = () => {
     pushRecentSearch({
@@ -309,7 +325,9 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
     const name = window.prompt('保存搜索名称', defaultName);
     if (!name || !name.trim()) return;
     const { q: parsedQ, exclude } = parseQueryInput(inputVal);
-    const { after, before } = monthToUnixRange(urlMonth);
+    const mb = monthToUnixRange(urlMonth);
+    const after = urlAfter ?? mb.after;
+    const before = urlBefore ?? mb.before;
     try {
       await apiJson('/api/saved-searches', {
         method: 'POST',
@@ -375,7 +393,9 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
   const loadMoreMessages = async () => {
     if (!msgRes?.next_cursor) return;
     const { q: parsedQ, exclude } = parseQueryInput(urlQ);
-    const { after, before } = monthToUnixRange(urlMonth);
+    const mb = monthToUnixRange(urlMonth);
+    const after = urlAfter ?? mb.after;
+    const before = urlBefore ?? mb.before;
     const more = await apiJson(
       `/api/search${qs({
         q: parsedQ,
@@ -403,13 +423,21 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
   if (urlRoom) tokens.push({ key: 'room', label: '在', value: facetTitles[urlRoom] || urlRoom });
   if (urlSender) tokens.push({ key: 'sender', label: '来自', value: facetTitles[urlSender] || urlSender });
   if (urlMonth) tokens.push({ key: 'month', label: '时间', value: urlMonth });
+  if (urlAfter || urlBefore) {
+    const aStr = urlAfter ? fmtShortDate(urlAfter) : '…';
+    const bStr = urlBefore ? fmtShortDate(urlBefore - 1) : '…';
+    tokens.push({ key: 'range', label: '日期', value: `${aStr} — ${bStr}` });
+  }
   if (urlKind) {
     const kl = KINDS.find((k) => k.value === urlKind)?.label || urlKind;
     tokens.push({ key: 'kind', label: '类型', value: kl });
   }
   if (urlHasImage) tokens.push({ key: 'has_image', label: '筛选', value: '仅含图片' });
 
-  const removeToken = (key) => updateUrl({ [key]: '' });
+  const removeToken = (key) => {
+    if (key === 'range') updateUrl({ after: '', before: '' });
+    else updateUrl({ [key]: '' });
+  };
 
   // Histogram data for selected year
   const monthFacets = msgRes?.facets?.month || {};
@@ -502,9 +530,23 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
       <div class="page-inner">
         <div class="page-head">
           <h1 class="page-title">检索</h1>
-          <span class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
-            ⌘K / 聚焦 · "短语" · -排除
-          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+            <DateRangePillPicker
+              align="right"
+              after={urlAfter}
+              before={urlBefore}
+              onChange={({ after, before }) =>
+                updateUrl({
+                  month: '',
+                  after: after || '',
+                  before: before || '',
+                })
+              }
+            />
+            <span class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
+              ⌘K / 聚焦 · "短语" · -排除
+            </span>
+          </div>
         </div>
 
         {/* TokenField + Dynamic Island SuggestPanel */}

@@ -10,11 +10,13 @@ import {
 } from 'lucide-preact';
 import { apiJson, fmtFullDateTime, fmtMinorMoney, fmtShortDate, navigate } from '../lib/api';
 import { EmptyState, LoadingState, SegmentedControl, SheenCard } from '../components/Motion';
+import { DateRangePillPicker } from '../components/DateRangePicker';
 
 export function LedgerPage({ subroute = 'entries' }) {
   const [summary, setSummary] = useState(null);
   const [month, setMonth] = useState('all');
   const [currency, setCurrency] = useState('CNY');
+  const [dateRange, setDateRange] = useState({ after: null, before: null });
   const [entries, setEntries] = useState([]);
   const [entriesCursor, setEntriesCursor] = useState(null);
   const [issues, setIssues] = useState(null);
@@ -51,9 +53,11 @@ export function LedgerPage({ subroute = 'entries' }) {
     } else {
       const kind = subroute === 'transfers' ? 'transfer' : 'red_envelope';
       const dirQ = direction === 'all' ? '' : `&direction=${direction}`;
+      const afterQ = dateRange.after ? `&after=${dateRange.after}` : '';
+      const beforeQ = dateRange.before ? `&before=${dateRange.before}` : '';
       Promise.all([
         apiJson('/api/ledger/summary'),
-        apiJson(`/api/transfers?kind=${kind}${dirQ}&limit=200`),
+        apiJson(`/api/transfers?kind=${kind}${dirQ}${afterQ}${beforeQ}&limit=200`),
       ])
         .then(([sum, tr]) => {
           if (!alive) return;
@@ -66,7 +70,7 @@ export function LedgerPage({ subroute = 'entries' }) {
     return () => {
       alive = false;
     };
-  }, [subroute, month, currency, direction]);
+  }, [subroute, month, currency, direction, dateRange.after, dateRange.before]);
 
   const loadMoreEntries = async () => {
     if (!entriesCursor) return;
@@ -100,12 +104,28 @@ export function LedgerPage({ subroute = 'entries' }) {
           <div>
             <h1 class="page-title">账单</h1>
           </div>
-          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-            <a href="/api/ledger/export?format=beancount" class="btn btn-secondary press">
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+            <DateRangePillPicker
+              align="right"
+              after={dateRange.after}
+              before={dateRange.before}
+              onChange={setDateRange}
+            />
+            <a
+              href={`/api/ledger/export?format=beancount${
+                dateRange.after ? `&from=${dateRange.after}` : ''
+              }${dateRange.before ? `&to=${dateRange.before}` : ''}`}
+              class="btn btn-secondary press"
+            >
               <Download size={15} aria-hidden="true" />
               导出 Beancount
             </a>
-            <a href="/api/ledger/export?format=csv" class="btn btn-secondary press">
+            <a
+              href={`/api/ledger/export?format=csv${
+                dateRange.after ? `&from=${dateRange.after}` : ''
+              }${dateRange.before ? `&to=${dateRange.before}` : ''}`}
+              class="btn btn-secondary press"
+            >
               <Download size={15} aria-hidden="true" />
               导出 CSV
             </a>

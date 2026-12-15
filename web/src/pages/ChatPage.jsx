@@ -68,10 +68,11 @@ const INFO_TABSETS = {
 export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
   const [roomFilter, setRoomFilter] = useState('all'); // all | pinned | group | biz
   const [findQ, setFindQ] = useState('');
+  const [searchOpen, setSearchOpen] = useState(false);
   const [rooms, setRooms] = useState([]);
   const [dirPeople, setDirPeople] = useState([]);
   const [loadingRooms, setLoadingRooms] = useState(true);
-  const [syncText, setSyncText] = useState('已同步');
+  const searchInputRef = useRef(null);
 
   const [messages, setMessages] = useState([]);
   const [loadingMsgs, setLoadingMsgs] = useState(false);
@@ -100,17 +101,13 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
   const activeKind = activeRoom?.kind || 'person';
   const infoTabs = INFO_TABSETS[activeKind] || INFO_TABSETS.person;
 
-  // Load sync timestamp once
+  // Focus morphing search input when expanded
   useEffect(() => {
-    apiJson('/api/status')
-      .then((st) => {
-        const ts = st.last_ingest_ms
-          ? Math.floor(st.last_ingest_ms / 1000)
-          : st.last_message_ts;
-        if (ts) setSyncText(`已同步 ${fmtTime(ts)}`);
-      })
-      .catch(() => {});
-  }, []);
+    if (searchOpen) {
+      const id = setTimeout(() => searchInputRef.current?.focus(), 90);
+      return () => clearTimeout(id);
+    }
+  }, [searchOpen]);
 
   // Load room list + directory matches when filter or findQ changes
   useEffect(() => {
@@ -452,47 +449,11 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
     <div class={`chat-layout ${roomId ? 'has-room' : ''}`}>
       {/* Left: Room List */}
       <aside class="chat-list-pane">
-        <div class="chat-list-top">
+        <div class="chat-list-top" style={{ paddingBottom: '8px' }}>
           <h1 class="pane-title">聊天</h1>
-          <SegmentedControl
-            ariaLabel="会话筛选"
-            value={roomFilter}
-            onChange={setRoomFilter}
-            items={[
-              { value: 'all', label: '全部' },
-              { value: 'pinned', label: '置顶' },
-              { value: 'group', label: '群聊' },
-              { value: 'biz', label: '公众号' },
-            ]}
-          />
-          <div class="find-field">
-            <Search size={15} class="subtle" aria-hidden="true" />
-            <input
-              type="text"
-              value={findQ}
-              onInput={(e) => setFindQ(e.currentTarget.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Escape') setFindQ('');
-                else if (e.key === 'Enter' && rooms.length > 0) openRoom(rooms[0].room_id);
-              }}
-              placeholder="联系人、群、公众号"
-              aria-label="筛选会话"
-            />
-            {findQ && (
-              <button
-                type="button"
-                class="icon-btn"
-                style={{ width: '24px', height: '24px' }}
-                aria-label="清空搜索"
-                onClick={() => setFindQ('')}
-              >
-                <X size={14} aria-hidden="true" />
-              </button>
-            )}
-          </div>
         </div>
 
-        <div class="chat-list-scroll">
+        <div class="chat-list-scroll with-dock">
           {loadingRooms ? (
             <LoadingState />
           ) : rooms.length === 0 && dirPeople.length === 0 ? (
@@ -575,14 +536,95 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
           )}
         </div>
 
-        <button
-          type="button"
-          class="chat-sync-foot"
-          onClick={() => navigate('/archive')}
-        >
-          <span class="pulse" aria-hidden="true" />
-          <span class="mono">{syncText}</span>
-        </button>
+        {/* Floating Apple Liquid Glass Bottom Dock: Segmented Capsule + Detached Morphing Search Pill */}
+        <div class="chat-float-dock">
+          {searchOpen && (
+            <div class="morph-quick-chips">
+              {[
+                { value: 'all', label: '全部' },
+                { value: 'pinned', label: '置顶' },
+                { value: 'group', label: '群聊' },
+                { value: 'biz', label: '公众号' },
+              ].map((ch, idx) => (
+                <button
+                  key={ch.value}
+                  type="button"
+                  class={`chip press ${roomFilter === ch.value ? 'active' : ''}`}
+                  style={{ animationDelay: `${idx * 45}ms` }}
+                  onClick={() => setRoomFilter(ch.value)}
+                >
+                  {ch.label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <div class="chat-dock-row">
+            <div
+              class={`chat-dock-tabs ${searchOpen ? 'hidden-for-search' : ''}`}
+              style={{ marginRight: '52px' }}
+            >
+              <SegmentedControl
+                ariaLabel="会话筛选"
+                value={roomFilter}
+                onChange={setRoomFilter}
+                items={[
+                  { value: 'all', label: '全部' },
+                  { value: 'pinned', label: '置顶' },
+                  { value: 'group', label: '群聊' },
+                  { value: 'biz', label: '公众号' },
+                ]}
+              />
+            </div>
+
+            <div class={`morph-search ${searchOpen ? 'expanded' : ''}`}>
+              {!searchOpen ? (
+                <button
+                  type="button"
+                  class="morph-search-trigger press"
+                  aria-label="展开联系人搜索"
+                  title="搜索联系人、群、公众号"
+                  onClick={() => setSearchOpen(true)}
+                >
+                  <Search size={17} aria-hidden="true" />
+                </button>
+              ) : (
+                <>
+                  <Search size={15} class="subtle" style={{ flexShrink: 0 }} aria-hidden="true" />
+                  <input
+                    ref={searchInputRef}
+                    type="text"
+                    class="morph-search-input"
+                    value={findQ}
+                    onInput={(e) => setFindQ(e.currentTarget.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        setFindQ('');
+                        setSearchOpen(false);
+                      } else if (e.key === 'Enter' && rooms.length > 0) {
+                        openRoom(rooms[0].room_id);
+                      }
+                    }}
+                    placeholder="搜索联系人、群、公众号…"
+                    aria-label="搜索会话"
+                  />
+                  <button
+                    type="button"
+                    class="icon-btn"
+                    style={{ width: '28px', height: '28px', flexShrink: 0 }}
+                    aria-label="关闭搜索"
+                    onClick={() => {
+                      setFindQ('');
+                      setSearchOpen(false);
+                    }}
+                  >
+                    <X size={15} aria-hidden="true" />
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
       </aside>
 
       {/* Center: Timeline */}
