@@ -717,6 +717,8 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
                       const isArticleLink =
                         m.msg_type === 49 && [3, 4, 5, 24, 44, 53, 68, 92, 135].includes(m.sub_type);
 
+                      const tailIdx = messages.length - 1 - idx;
+                      const riseDelay = tailIdx < 10 ? (9 - Math.min(9, tailIdx)) * 50 : null;
                       return (
                         <div key={m.id}>
                           {showDivider && (
@@ -730,9 +732,10 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
                           ) : (
                             <div
                               id={`msg-${m.id}`}
-                              class={`msg-row ${m.recalled ? 'recalled' : ''} ${
+                              class={`msg-row ${riseDelay != null ? 'rise' : ''} ${m.recalled ? 'recalled' : ''} ${
                                 flashId === m.id ? 'flash' : ''
                               }`}
+                              style={riseDelay != null ? { animationDelay: `${riseDelay}ms` } : undefined}
                             >
                               <button
                                 type="button"

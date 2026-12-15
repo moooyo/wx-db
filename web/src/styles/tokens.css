@@ -109,17 +109,17 @@
   --content-max: 1180px;
   --reading-max: 760px;
 
-  /* Motion (snappy 220–420ms tool-grade rhythm) */
+  /* Motion (full expressive optical liquid-glass rhythm) */
   --ease-spring: cubic-bezier(.34, 1.42, .5, 1);
   --ease-island: cubic-bezier(.32, 1.32, .42, 1);
   --ease-glide: cubic-bezier(.2, .8, .2, 1);
   --ease-press: cubic-bezier(.34, 1.56, .64, 1);
-  --dur-spring: 340ms;
-  --dur-island: 340ms;
-  --dur-rise: 320ms;
-  --dur-ink: 380ms;
-  --dur-sheen: 420ms;
-  --dur-count: 420ms;
-  --dur-press: 220ms;
-  --stagger: 32ms;
+  --dur-spring: 620ms;
+  --dur-island: 620ms;
+  --dur-rise: 740ms;
+  --dur-ink: 860ms;
+  --dur-sheen: 920ms;
+  --dur-count: 1180ms;
+  --dur-press: 440ms;
+  --stagger: 50ms;
 }

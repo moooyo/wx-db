@@ -1,19 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { Loader2, Inbox } from 'lucide-preact';
 import { avatarTone, blobUrl, utf8SpansToCharSpans } from '../lib/api';
-
-function prefersReducedMotion() {
-  return (
-    typeof window !== 'undefined' &&
-    window.matchMedia &&
-    window.matchMedia('(prefers-reduced-motion: reduce)').matches
-  );
-}
+import { ensureLiquidGlassFilter, prefersReducedMotion } from '../lib/liquidGlass';
 
 /**
- * 01 · Liquid Glass Lens SegmentedControl
- * Clean-room damped-spring physics for velocity-coupled squash & stretch
- * plus pointer-reactive frosted glass specular rim highlight.
+ * 01 · Interactive Liquid Glass Lens SegmentedControl
+ * - SVG Snell-refraction backdrop filter + chromatic edge dispersion
+ * - True underdamped spring gel physics (~620ms) with velocity-coupled squash & stretch
+ * - Pointer press swells the glass lens + live drag-to-scrub across tabs
  */
 export function SegmentedControl({
   items,
@@ -28,12 +22,107 @@ export function SegmentedControl({
   const lensRef = useRef(null);
   const btnRefs = useRef([]);
   const animRef = useRef(null);
-  const physRef = useRef({ pos: 0, vel: 0, size: 0, initialized: false });
+  const dragRef = useRef({ active: false, pointerId: null, startX: 0, startY: 0, moved: false });
+  const physRef = useRef({
+    pos: 0,
+    vel: 0,
+    targetPos: 0,
+    size: 0,
+    targetSize: 0,
+    swell: 1,
+    targetSwell: 1,
+    initialized: false,
+  });
 
   const activeIdx = Math.max(
     0,
     items.findIndex((it) => it.value === value)
   );
+
+  useEffect(() => {
+    ensureLiquidGlassFilter();
+  }, []);
+
+  const startPhysics = () => {
+    const lens = lensRef.current;
+    if (!lens) return;
+    if (animRef.current) return;
+
+    const st = physRef.current;
+    if (prefersReducedMotion()) {
+      st.pos = st.targetPos;
+      st.size = st.targetSize;
+      st.swell = 1;
+      st.vel = 0;
+      if (vertical) {
+        lens.style.height = `${st.size}px`;
+        lens.style.transform = `translate3d(0, ${st.pos}px, 0)`;
+      } else {
+        lens.style.width = `${st.size}px`;
+        lens.style.transform = `translate3d(${st.pos}px, 0, 0)`;
+      }
+      return;
+    }
+
+    // Underdamped liquid-gel spring (~620ms settle with rich elastic overshoot & wobble)
+    const stiffness = 195;
+    const damping = 15.5;
+    let lastTime = performance.now();
+
+    const step = (now) => {
+      const dt = Math.min(0.032, Math.max(0.001, (now - lastTime) / 1000));
+      lastTime = now;
+
+      const force = (st.targetPos - st.pos) * stiffness;
+      const accel = force - st.vel * damping;
+      st.vel += accel * dt;
+      st.pos += st.vel * dt;
+      st.size += (st.targetSize - st.size) * Math.min(1, dt * 16);
+      st.swell += (st.targetSwell - st.swell) * Math.min(1, dt * 18);
+
+      const speed = Math.min(1, Math.abs(st.vel) / 950);
+      const stretch = (1 + speed * 0.18) * st.swell;
+      const squash = (1 - speed * 0.12) * st.swell;
+
+      if (vertical) {
+        lens.style.height = `${st.size.toFixed(2)}px`;
+        lens.style.transform = `translate3d(0, ${st.pos.toFixed(2)}px, 0) scale(${squash.toFixed(
+          4
+        )}, ${stretch.toFixed(4)})`;
+      } else {
+        lens.style.width = `${st.size.toFixed(2)}px`;
+        lens.style.transform = `translate3d(${st.pos.toFixed(2)}px, 0, 0) scale(${stretch.toFixed(
+          4
+        )}, ${squash.toFixed(4)})`;
+      }
+
+      const settled =
+        Math.abs(st.targetPos - st.pos) < 0.15 &&
+        Math.abs(st.vel) < 1.2 &&
+        Math.abs(st.targetSize - st.size) < 0.2 &&
+        Math.abs(st.targetSwell - st.swell) < 0.003 &&
+        !dragRef.current.active;
+
+      if (settled) {
+        st.pos = st.targetPos;
+        st.size = st.targetSize;
+        st.swell = st.targetSwell;
+        st.vel = 0;
+        if (vertical) {
+          lens.style.height = `${st.size}px`;
+          lens.style.transform = `translate3d(0, ${st.pos}px, 0)`;
+        } else {
+          lens.style.width = `${st.size}px`;
+          lens.style.transform = `translate3d(${st.pos}px, 0, 0)`;
+        }
+        animRef.current = null;
+        return;
+      }
+      animRef.current = requestAnimationFrame(step);
+    };
+
+    animRef.current = requestAnimationFrame(step);
+  };
 
   useLayoutEffect(() => {
     const track = trackRef.current;
@@ -50,83 +139,122 @@ export function SegmentedControl({
       lens.style.left = `${crossStart}px`;
       lens.style.width = `${crossSize}px`;
       lens.style.top = '0px';
-      lens.style.height = `${targetSize}px`;
     } else {
       lens.style.top = `${crossStart}px`;
       lens.style.height = `${crossSize}px`;
       lens.style.left = '0px';
-      lens.style.width = `${targetSize}px`;
     }
 
     const st = physRef.current;
+    st.targetPos = targetPos;
+    st.targetSize = targetSize;
+
     if (!st.initialized || prefersReducedMotion()) {
       st.pos = targetPos;
-      st.vel = 0;
       st.size = targetSize;
+      st.vel = 0;
       st.initialized = true;
-      lens.style.transform = vertical
-        ? `translate3d(0, ${targetPos}px, 0)`
-        : `translate3d(${targetPos}px, 0, 0)`;
+      if (vertical) {
+        lens.style.height = `${targetSize}px`;
+        lens.style.transform = `translate3d(0, ${targetPos}px, 0)`;
+      } else {
+        lens.style.width = `${targetSize}px`;
+        lens.style.transform = `translate3d(${targetPos}px, 0, 0)`;
+      }
       return;
     }
 
-    if (animRef.current) cancelAnimationFrame(animRef.current);
+    startPhysics();
+  }, [activeIdx, vertical, items.length]);
 
-    // Snappy underdamped spring (~320ms settle) with velocity-coupled liquid squash/stretch.
-    const stiffness = 340;
-    const damping = 24;
-    let lastTime = performance.now();
-
-    const step = (now) => {
-      const dt = Math.min(0.032, Math.max(0.001, (now - lastTime) / 1000));
-      lastTime = now;
-
-      const force = (targetPos - st.pos) * stiffness;
-      const accel = force - st.vel * damping;
-      st.vel += accel * dt;
-      st.pos += st.vel * dt;
-
-      const speed = Math.min(1, Math.abs(st.vel) / 1400);
-      const stretch = 1 + speed * 0.14;
-      const squash = 1 - speed * 0.1;
-
-      if (vertical) {
-        lens.style.transform = `translate3d(0, ${st.pos.toFixed(2)}px, 0) scale(${squash.toFixed(
-          3
-        )}, ${stretch.toFixed(3)})`;
-      } else {
-        lens.style.transform = `translate3d(${st.pos.toFixed(2)}px, 0, 0) scale(${stretch.toFixed(
-          3
-        )}, ${squash.toFixed(3)})`;
-      }
-
-      if (Math.abs(targetPos - st.pos) < 0.25 && Math.abs(st.vel) < 2) {
-        st.pos = targetPos;
-        st.vel = 0;
-        lens.style.transform = vertical
-          ? `translate3d(0, ${targetPos}px, 0)`
-          : `translate3d(${targetPos}px, 0, 0)`;
-        animRef.current = null;
-        return;
-      }
-      animRef.current = requestAnimationFrame(step);
-    };
-
-    animRef.current = requestAnimationFrame(step);
+  useEffect(() => {
     return () => {
       if (animRef.current) cancelAnimationFrame(animRef.current);
     };
-  }, [activeIdx, vertical, items.length]);
+  }, []);
 
-  const handlePointerMove = (e) => {
+  const updateSpecular = (clientX, clientY) => {
     const lens = lensRef.current;
     if (!lens) return;
     const rect = lens.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
-    const px = ((e.clientX - rect.left) / rect.width) * 100;
-    const py = ((e.clientY - rect.top) / rect.height) * 100;
+    const px = ((clientX - rect.left) / rect.width) * 100;
+    const py = ((clientY - rect.top) / rect.height) * 100;
     lens.style.setProperty('--lens-px', `${Math.max(0, Math.min(100, px)).toFixed(1)}%`);
     lens.style.setProperty('--lens-py', `${Math.max(0, Math.min(100, py)).toFixed(1)}%`);
+  };
+
+  const findNearestIndex = (clientX, clientY) => {
+    let bestIdx = activeIdx;
+    let bestDist = Infinity;
+    btnRefs.current.forEach((b, i) => {
+      if (!b || i >= items.length) return;
+      const r = b.getBoundingClientRect();
+      const center = vertical ? r.top + r.height / 2 : r.left + r.width / 2;
+      const coord = vertical ? clientY : clientX;
+      const d = Math.abs(coord - center);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    });
+    return bestIdx;
+  };
+
+  const handlePointerDown = (e) => {
+    if (e.button !== 0) return;
+    dragRef.current = {
+      active: true,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      moved: false,
+    };
+    physRef.current.targetSwell = 1.045;
+    lensRef.current?.classList.add('is-active-drag');
+    updateSpecular(e.clientX, e.clientY);
+    startPhysics();
+  };
+
+  const handlePointerMove = (e) => {
+    updateSpecular(e.clientX, e.clientY);
+    const dg = dragRef.current;
+    if (!dg.active) return;
+
+    const dist = Math.hypot(e.clientX - dg.startX, e.clientY - dg.startY);
+    if (dist > 6) {
+      dg.moved = true;
+      const track = trackRef.current;
+      const st = physRef.current;
+      if (track) {
+        const tr = track.getBoundingClientRect();
+        const pad = 4;
+        const maxPos = (vertical ? tr.height : tr.width) - st.size - pad;
+        const raw = (vertical ? e.clientY - tr.top : e.clientX - tr.left) - st.size / 2;
+        st.targetPos = Math.max(pad, Math.min(maxPos, raw));
+        startPhysics();
+      }
+    }
+  };
+
+  const finishDrag = (e) => {
+    const dg = dragRef.current;
+    if (!dg.active) return;
+    dg.active = false;
+    physRef.current.targetSwell = 1;
+    lensRef.current?.classList.remove('is-active-drag');
+
+    if (dg.moved) {
+      const idx = findNearestIndex(e.clientX, e.clientY);
+      const targetItem = items[idx];
+      if (targetItem && targetItem.value !== value) {
+        onChange(targetItem.value);
+      } else {
+        const btn = btnRefs.current[activeIdx];
+        if (btn) physRef.current.targetPos = vertical ? btn.offsetTop : btn.offsetLeft;
+      }
+    }
+    startPhysics();
   };
 
   const itemRole = role === 'radiogroup' ? 'radio' : 'tab';
@@ -136,7 +264,11 @@ export function SegmentedControl({
       ref={trackRef}
       role={role}
       aria-label={ariaLabel}
+      onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
+      onPointerUp={finishDrag}
+      onPointerCancel={finishDrag}
+      onPointerLeave={finishDrag}
       class={`seg-track ${vertical ? 'vertical' : ''} ${className}`}
     >
       <span ref={lensRef} class="lens" aria-hidden="true" />
@@ -156,7 +288,9 @@ export function SegmentedControl({
             role={itemRole}
             {...ariaProp}
             class="seg-btn"
-            onClick={() => onChange(it.value)}
+            onClick={() => {
+              if (!dragRef.current.moved) onChange(it.value);
+            }}
           >
             <span>{it.label}</span>
             {it.count !== undefined && it.count !== null && (
@@ -171,20 +305,33 @@ export function SegmentedControl({
 
 /**
  * 03 · Optical Specular Light-Beam Sheen Card
- * Pointer-tracked specular glow + single-pass beam sweep on hover.
+ * Pointer-tracked prismatic surface reflection + dual-band optical sweep + subtle 3D specular tilt.
  */
-export function SheenCard({ as = 'button', className = '', onClick, children, ...rest }) {
+export function SheenCard({ as = 'button', className = '', onClick, children, style, ...rest }) {
   const Tag = as;
   const handleMove = (e) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    e.currentTarget.style.setProperty('--sheen-x', `${e.clientX - rect.left}px`);
-    e.currentTarget.style.setProperty('--sheen-y', `${e.clientY - rect.top}px`);
+    const el = e.currentTarget;
+    const rect = el.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    el.style.setProperty('--sheen-x', `${x.toFixed(1)}px`);
+    el.style.setProperty('--sheen-y', `${y.toFixed(1)}px`);
+    if (!prefersReducedMotion() && rect.width > 0 && rect.height > 0) {
+      const rx = ((0.5 - y / rect.height) * 4.2).toFixed(2);
+      const ry = ((x / rect.width - 0.5) * 4.2).toFixed(2);
+      el.style.transform = `perspective(700px) translateY(-2px) rotateX(${rx}deg) rotateY(${ry}deg)`;
+    }
+  };
+  const handleLeave = (e) => {
+    e.currentTarget.style.transform = '';
   };
   return (
     <Tag
       type={as === 'button' ? 'button' : undefined}
       class={`sheen ${className}`}
+      style={style}
       onPointerMove={handleMove}
+      onPointerLeave={handleLeave}
       onClick={onClick}
       {...rest}
     >
@@ -220,7 +367,7 @@ export function HighlightText({ text, byteSpans = null, query = '' }) {
   spans.forEach(([s, e], i) => {
     if (s > cursor) parts.push(str.slice(cursor, s));
     parts.push(
-      <mark key={`${s}-${e}-${i}`} class="wx-mark" style={{ animationDelay: `${i * 35}ms` }}>
+      <mark key={`${s}-${e}-${i}`} class="wx-mark" style={{ animationDelay: `${i * 55}ms` }}>
         {str.slice(s, e)}
       </mark>
     );
@@ -231,7 +378,7 @@ export function HighlightText({ text, byteSpans = null, query = '' }) {
 }
 
 /**
- * 06 · Per-Digit Odometer Reel (rolls once on first mount)
+ * 06 · Masked Per-Digit Odometer Reel (high digit settles first, low digit last)
  */
 export function Odometer({ value }) {
   const [armed, setArmed] = useState(prefersReducedMotion);
@@ -242,7 +389,7 @@ export function Odometer({ value }) {
       setArmed(true);
       return;
     }
-    const id = requestAnimationFrame(() => setArmed(true));
+    const id = requestAnimationFrame(() => requestAnimationFrame(() => setArmed(true)));
     return () => cancelAnimationFrame(id);
   }, [value]);
 
@@ -252,13 +399,13 @@ export function Odometer({ value }) {
       {formatted.split('').map((ch, idx) => {
         if (ch >= '0' && ch <= '9') {
           const d = Number(ch);
-          const delay = digitIdx++ * 28;
+          const delay = digitIdx++ * 65;
           return (
             <span key={idx} class="odo-digit" aria-hidden="true">
               <span
                 class="odo-strip"
                 style={{
-                  transform: armed ? `translateY(${-d * 1.15}em)` : 'translateY(0)',
+                  transform: armed ? `translateY(${-d * 1.2}em)` : 'translateY(0)',
                   transitionDelay: `${delay}ms`,
                 }}
               >
