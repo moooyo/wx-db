@@ -1,0 +1,508 @@
+/**
+ * Clean-room Dinggao-archetype rich message renderers covering every WeChat
+ * message variant supported by `src/wechat/rich.rs`.
+ */
+import {
+  BookOpen,
+  Gift,
+  Layers,
+  MapPin,
+  Radio,
+  Play,
+  Phone,
+  Megaphone,
+  AppWindow,
+  UserSquare2,
+  Building2,
+  Music2,
+  Package,
+  ArrowUpRight,
+  ScanText,
+} from 'lucide-preact';
+import { blobUrl, fmtBytes, navigate, parseJsonSafe } from '../lib/api';
+import { Avatar, SheenCard } from './Motion';
+import { VoicePlayer } from './Overlays';
+
+function parseTransferDisplay(text) {
+  const m = /^\[([^\]]+)\]\s*(.*)$/.exec(text || '');
+  if (!m) return { amount: text || '转账', memo: '' };
+  const inner = m[1];
+  const amtMatch = /[¥￥$][\d.,]+/.exec(inner);
+  return {
+    amount: amtMatch ? amtMatch[0].replace('￥', '¥') : inner,
+    memo: m[2] || '',
+  };
+}
+
+function parseLocationDisplay(text) {
+  const clean = (text || '').replace(/^\[位置(?:共享)?\]\s*/, '').trim();
+  const m = /^(.+?)\s*\((.+)\)$/.exec(clean);
+  if (m) return { poi: m[1].trim(), addr: m[2].trim() };
+  return { poi: clean || '位置信息', addr: '' };
+}
+
+function parseMusicDisplay(text) {
+  const clean = (text || '').replace(/^\[音乐\]\s*/, '').trim();
+  const [title, artist] = clean.split(/\s*-\s*/);
+  return { title: title || clean || '音乐', artist: artist || '音频分享' };
+}
+
+export function RichMessageBody({
+  message,
+  roomId,
+  ocrOpen,
+  onToggleOcr,
+  onOpenLightbox,
+  onOpenForward,
+}) {
+  const m = message;
+  const fwd = parseJsonSafe(m.forwarded_json, null);
+  const fwdItems = Array.isArray(fwd) ? fwd : fwd?.items || [];
+
+  const renderPrimary = () => {
+    // 1. Sticker / Emoticon (47, _) | (49, 8)
+    if (m.sticker_sha256) {
+      return (
+        <div style={{ marginTop: '4px', display: 'inline-flex', flexDirection: 'column', gap: '4px' }}>
+          <img
+            src={blobUrl(m.sticker_sha256)}
+            alt={m.text || '表情'}
+            loading="lazy"
+            style={{
+              width: '108px',
+              height: '108px',
+              objectFit: 'contain',
+              borderRadius: '14px',
+              background: 'var(--paper-2)',
+              padding: '6px',
+              boxShadow: 'var(--ring-soft)',
+            }}
+          />
+        </div>
+      );
+    }
+
+    // 2. Merged Forward -> 3-Card Liquid Glass Stack (49, 19)
+    if (fwdItems.length > 0) {
+      const title = m.text?.split('\n')[0] || '合并转发';
+      return (
+        <div class="rm-stack-wrap">
+          <span class="rm-stack-back2" aria-hidden="true" />
+          <span class="rm-stack-back1" aria-hidden="true" />
+          <SheenCard
+            className="rm-stack-front"
+            onClick={(e) => onOpenForward(title, fwdItems, e.currentTarget.getBoundingClientRect())}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontWeight: 600, color: 'var(--ink)' }}>
+                <Layers size={15} aria-hidden="true" />
+                {title}
+              </span>
+              <span class="chip mono">{fwdItems.length} 条</span>
+            </div>
+            {fwdItems.slice(0, 2).map((fi, i) => (
+              <div key={i} class="subtle truncate" style={{ fontSize: 'var(--fs-meta)' }}>
+                {fi.sender ? `${fi.sender}：` : ''}
+                {fi.text}
+              </div>
+            ))}
+          </SheenCard>
+        </div>
+      );
+    }
+
+    // 3. Transfer -> Apple Cash / Wire Transfer Flow Card (49, 2000)
+    if (m.msg_type === 49 && m.sub_type === 2000) {
+      const { amount, memo } = parseTransferDisplay(m.text);
+      return (
+        <SheenCard className="rm-transfer" onClick={() => navigate('/ledger/transfers')}>
+          <div class="rm-transfer-top">
+            <span class="rm-transfer-orb">¥</span>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div class="mono" style={{ fontSize: '20px', fontWeight: 600, color: 'var(--ink)' }}>
+                {amount}
+              </div>
+              <div class="subtle truncate" style={{ fontSize: 'var(--fs-meta)' }}>
+                {memo || '微信转账'}
+              </div>
+            </div>
+            {m.transfer_status && (
+              <span class={`chip ${m.transfer_status === '已收款' ? 'jade' : ''}`}>
+                {m.transfer_status}
+              </span>
+            )}
+          </div>
+          <div class="rm-transfer-flow">
+            <span>微信转账 · {m.outgoing ? '转出' : '收到'}</span>
+            <span class="rm-flow-dots" aria-hidden="true">
+              <i />
+              <i />
+              <i />
+            </span>
+          </div>
+        </SheenCard>
+      );
+    }
+
+    // 4. Red Packet -> Spatial Tilt Vermilion Foil Pass (49, 2001/2003)
+    if (m.msg_type === 49 && (m.sub_type === 2001 || m.sub_type === 2003)) {
+      const wish = (m.text || '').replace(/^\[(?:微信)?红包\]\s*/, '') || '恭喜发财，大吉大利';
+      return (
+        <SheenCard className="rm-redpacket" onClick={() => navigate('/ledger/red-packets')}>
+          <div class="rm-redpacket-body">
+            <span class="rm-redpacket-seal">
+              <Gift size={19} aria-hidden="true" />
+            </span>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ fontSize: 'var(--fs-h2)', fontWeight: 600 }}>{wish}</div>
+              <div style={{ fontSize: 'var(--fs-meta)', opacity: .82, marginTop: '2px' }}>
+                {m.transfer_status || '微信红包'}
+              </div>
+            </div>
+          </div>
+          <div class="rm-redpacket-foot">
+            <span>微信红包</span>
+            <span>{m.outgoing ? '我发出' : '查看详情 ↗'}</span>
+          </div>
+        </SheenCard>
+      );
+    }
+
+    // 5. Location (48, 0) & Live Location Share (49, 17) -> Apple Maps Pin / Live Route Card
+    if (m.msg_type === 48 || (m.msg_type === 49 && m.sub_type === 17)) {
+      const isLive = m.msg_type === 49 && m.sub_type === 17;
+      const { poi, addr } = parseLocationDisplay(m.text);
+      return (
+        <div class="rm-map">
+          <div class="rm-map-canvas">
+            <span class={`rm-map-pin ${isLive ? 'live' : ''}`}>
+              {isLive ? <Radio size={15} aria-hidden="true" /> : <MapPin size={15} aria-hidden="true" />}
+            </span>
+          </div>
+          <div class="rm-map-info">
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+              <strong style={{ color: 'var(--ink)', fontSize: 'var(--fs-ui)' }}>{poi}</strong>
+              <span class={`chip ${isLive ? 'jade' : ''}`}>{isLive ? '实时位置' : '位置'}</span>
+            </div>
+            {addr && (
+              <div class="subtle truncate" style={{ fontSize: 'var(--fs-meta)' }}>
+                {addr}
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    // 6. Personal Contact Card (42, 0) & WeCom Contact Card (66, 0) -> Spatial Contact Pass
+    if (m.msg_type === 42 || m.msg_type === 66) {
+      const isWecom = m.msg_type === 66;
+      const cleanName = (m.text || '').replace(/^\[(?:企业微信)?名片\]\s*/, '') || '联系人';
+      return (
+        <SheenCard as="div" className="rm-contact">
+          <div class="rm-contact-top">
+            <Avatar id={cleanName} name={cleanName} size={40} />
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div class="truncate" style={{ fontWeight: 600, color: 'var(--ink)' }}>
+                {cleanName}
+              </div>
+              <div class="subtle" style={{ fontSize: 'var(--fs-meta)' }}>
+                {isWecom ? '企业微信联系人' : '微信联系人'}
+              </div>
+            </div>
+          </div>
+          <div class="rm-contact-foot">
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+              {isWecom ? <Building2 size={12} aria-hidden="true" /> : <UserSquare2 size={12} aria-hidden="true" />}
+              {isWecom ? '企业微信名片' : '个人名片'}
+            </span>
+            <span class="mono">CARD</span>
+          </div>
+        </SheenCard>
+      );
+    }
+
+    // 7. VoIP Call (50, 0) -> Liquid Glass Incoming Call Pill
+    if (m.msg_type === 50) {
+      const label = (m.text || '').replace(/^\[语音\/视频通话\]\s*/, '') || '语音/视频通话';
+      return (
+        <div class="rm-call-pill">
+          <span class="rm-call-icon">
+            <Phone size={13} aria-hidden="true" />
+          </span>
+          <span>{label}</span>
+        </div>
+      );
+    }
+
+    // 8. Channels Video (49, 51) & Channels Live (49, 63) -> Cinema Viewport Card
+    if (m.msg_type === 49 && (m.sub_type === 51 || m.sub_type === 63)) {
+      const isLive = m.sub_type === 63;
+      const clean = (m.text || '').replace(/^\[视频号(?:直播)?\]\s*/, '') || '视频号内容';
+      return (
+        <SheenCard as="div" className="rm-finder">
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <span
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                fontSize: 'var(--fs-micro)',
+                padding: '3px 8px',
+                borderRadius: '999px',
+                background: 'rgba(255, 255, 255, .10)',
+              }}
+            >
+              {isLive ? <span class="rm-live-dot" /> : <Play size={11} aria-hidden="true" />}
+              {isLive ? '视频号直播' : '视频号'}
+            </span>
+            <ArrowUpRight size={14} style={{ opacity: .55 }} aria-hidden="true" />
+          </div>
+          <div style={{ fontSize: 'var(--fs-ui)', fontWeight: 550, lineHeight: 1.45 }}>{clean}</div>
+        </SheenCard>
+      );
+    }
+
+    // 9. Mini-Program (49, 33 | 36) -> Fluid Bento Card
+    if (m.msg_type === 49 && (m.sub_type === 33 || m.sub_type === 36)) {
+      const clean = (m.text || '').replace(/^\[小程序\]\s*/, '') || '小程序';
+      const [appName, desc] = clean.split(/\s*·\s*/);
+      return (
+        <SheenCard as="div" className="rm-miniapp">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '7px', fontSize: 'var(--fs-meta)', color: 'var(--subtle)' }}>
+            <AppWindow size={14} style={{ color: 'var(--jade)' }} aria-hidden="true" />
+            <span>{appName}</span>
+            <span class="chip" style={{ marginLeft: 'auto' }}>小程序</span>
+          </div>
+          <div style={{ fontSize: 'var(--fs-ui)', fontWeight: 550, color: 'var(--ink)' }}>
+            {desc || appName}
+          </div>
+        </SheenCard>
+      );
+    }
+
+    // 10. Music Card (49, 3) -> Tactile Vinyl Deck
+    if (m.msg_type === 49 && m.sub_type === 3) {
+      const { title, artist } = parseMusicDisplay(m.text);
+      return (
+        <SheenCard as="div" className="rm-vinyl">
+          <span class="rm-vinyl-disc" aria-hidden="true" />
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div class="truncate" style={{ fontWeight: 600, color: 'var(--ink)' }}>{title}</div>
+            <div class="subtle truncate" style={{ fontSize: 'var(--fs-meta)', display: 'flex', alignItems: 'center', gap: '4px' }}>
+              <Music2 size={12} aria-hidden="true" />
+              {artist}
+            </div>
+          </div>
+        </SheenCard>
+      );
+    }
+
+    // 11. Group Announcement Card (49, 87) -> Editorial Banner
+    if (m.msg_type === 49 && m.sub_type === 87) {
+      const clean = (m.text || '').replace(/^\[群公告\]\s*/, '');
+      return (
+        <div class="rm-announce">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: 'var(--fs-micro)', fontWeight: 600, color: 'var(--jade-ink)' }}>
+            <Megaphone size={13} aria-hidden="true" />
+            <span>群公告</span>
+          </div>
+          <div class="msg-text" style={{ fontSize: 'var(--fs-small)' }}>{clean}</div>
+        </div>
+      );
+    }
+
+    // 12. WeChat Gift (49, 124) -> Warm Foil Gift Pass
+    if (m.msg_type === 49 && m.sub_type === 124) {
+      const clean = (m.text || '').replace(/^\[微信礼物\]\s*/, '') || '收到一份微信礼物';
+      return (
+        <SheenCard as="div" className="rm-gift">
+          <span class="rm-gift-icon">
+            <Package size={18} aria-hidden="true" />
+          </span>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div style={{ fontSize: 'var(--fs-micro)', color: 'var(--warn-ink)', fontWeight: 600 }}>微信礼物</div>
+            <div style={{ fontSize: 'var(--fs-ui)', fontWeight: 550, color: 'var(--ink)', marginTop: '2px' }}>{clean}</div>
+          </div>
+        </SheenCard>
+      );
+    }
+
+    // 13. Article / Link Card (49, 4/5/24/44/53/68/92/135) -> Editorial Share Card
+    if (m.msg_type === 49 && [4, 5, 24, 44, 53, 68, 92, 135].includes(m.sub_type)) {
+      return (
+        <SheenCard className="rm-article" onClick={() => navigate('/articles')}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: 'var(--fs-micro)', color: 'var(--subtle)' }}>
+              <BookOpen size={13} aria-hidden="true" />
+              公众号文章
+            </span>
+            <span class="chip jade">已离线</span>
+          </div>
+          <div class="serif" style={{ fontSize: 'var(--fs-article)', fontWeight: 600, color: 'var(--ink)', lineHeight: 1.4 }}>
+            {m.text || '文章链接'}
+          </div>
+        </SheenCard>
+      );
+    }
+
+    // 14. Plain text (with frosted veil when recalled)
+    if (m.text) {
+      return <div class={`msg-text ${m.recalled ? 'rm-recalled-veil' : ''}`}>{m.text}</div>;
+    }
+    return null;
+  };
+
+  return (
+    <>
+      {m.reply_preview && (
+        <div class="rm-quote">
+          <span class="rm-quote-who">{m.reply_preview.sender_name}</span>
+          <span class="truncate">{m.reply_preview.text}</span>
+        </div>
+      )}
+
+      {renderPrimary()}
+
+      {/* Attachments: image (split-prism + OCR unblur), voice (EQ scrubber), video, file (download bar) */}
+      {(m.attachments || []).map((a) => {
+        if (a.role === 'image') {
+          const sha = a.blob_sha256 || a.thumb_sha256;
+          const ocrKey = `${m.id}-${a.slot}`;
+          return (
+            <div key={a.slot} class="msg-img-wrap">
+              {sha ? (
+                <SheenCard
+                  className="msg-img-card"
+                  onClick={() =>
+                    onOpenLightbox({
+                      sha256: a.blob_sha256 || sha,
+                      kind: 'image',
+                      roomId,
+                      messageId: m.id,
+                    })
+                  }
+                >
+                  <img src={blobUrl(sha, { thumb: 480 })} alt="图片" loading="lazy" />
+                </SheenCard>
+              ) : (
+                <span class="chip">图片未离线</span>
+              )}
+              {a.ocr_text && (
+                <div>
+                  <button
+                    type="button"
+                    class="chip kind-ocr press"
+                    style={{ border: 0, cursor: 'pointer' }}
+                    onClick={() => onToggleOcr(ocrKey)}
+                  >
+                    <ScanText size={11} aria-hidden="true" />
+                    {ocrOpen[ocrKey] ? '收起图片文字' : '图片文字'}
+                  </button>
+                  {ocrOpen[ocrKey] && <div class="rm-ocr-reveal">{a.ocr_text}</div>}
+                </div>
+              )}
+            </div>
+          );
+        }
+
+        if (a.role === 'voice') {
+          return <VoicePlayer key={a.slot} attachment={a} />;
+        }
+
+        if (a.role === 'video') {
+          const poster = a.thumb_sha256;
+          return (
+            <SheenCard
+              key={a.slot}
+              className="rm-finder"
+              style={{ padding: 0, overflow: 'hidden', width: 'min(280px, 100%)' }}
+              onClick={() =>
+                a.blob_sha256 &&
+                onOpenLightbox({
+                  sha256: a.blob_sha256,
+                  kind: 'video',
+                  roomId,
+                  messageId: m.id,
+                })
+              }
+            >
+              <div style={{ position: 'relative', height: '160px', background: '#171716' }}>
+                {poster && (
+                  <img
+                    src={blobUrl(poster, { thumb: 480 })}
+                    alt="视频封面"
+                    style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block', opacity: .88 }}
+                  />
+                )}
+                <span
+                  style={{
+                    position: 'absolute',
+                    left: '50%',
+                    top: '50%',
+                    transform: 'translate(-50%, -50%)',
+                    width: '44px',
+                    height: '44px',
+                    borderRadius: '50%',
+                    background: 'rgba(255, 255, 255, .24)',
+                    backdropFilter: 'blur(12px)',
+                    boxShadow: 'inset 0 1px 0 rgba(255,255,255,.55)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    color: '#fff',
+                  }}
+                >
+                  <Play size={18} fill="currentColor" aria-hidden="true" />
+                </span>
+                {a.duration_ms && (
+                  <span
+                    class="mono"
+                    style={{
+                      position: 'absolute',
+                      right: '10px',
+                      bottom: '8px',
+                      fontSize: '11px',
+                      padding: '2px 7px',
+                      borderRadius: '6px',
+                      background: 'rgba(14,14,13,.65)',
+                      backdropFilter: 'blur(6px)',
+                    }}
+                  >
+                    {Math.round(a.duration_ms / 1000)}s
+                  </span>
+                )}
+              </div>
+            </SheenCard>
+          );
+        }
+
+        // File attachment -> Precision File Download Bar
+        const fname = a.filename || '文件';
+        const ext = fname.includes('.') ? fname.split('.').pop().slice(0, 4).toUpperCase() : 'FILE';
+        return (
+          <a
+            key={a.slot}
+            href={a.blob_sha256 ? blobUrl(a.blob_sha256, { raw: true }) : '#'}
+            target="_blank"
+            rel="noopener noreferrer"
+            class="rm-file sheen"
+          >
+            <span class="rm-file-badge">{ext}</span>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div class="truncate" style={{ color: 'var(--ink)', fontWeight: 550 }}>
+                {fname}
+              </div>
+              <div class="mono subtle" style={{ fontSize: 'var(--fs-micro)', marginTop: '2px' }}>
+                {a.bytes != null ? fmtBytes(a.bytes) : '离线文件'}
+              </div>
+              <div class="rm-file-bar" aria-hidden="true">
+                <i />
+              </div>
+            </div>
+          </a>
+        );
+      })}
+    </>
+  );
+}

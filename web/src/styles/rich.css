@@ -1,0 +1,478 @@
+/*
+ * wx-db Web · Clean-room Dinggao-archetype optical rich-message components
+ * Palette strictly follows Ink & White Archive (--paper, --ink, --jade, --vermilion red-packet only).
+ */
+
+/* ---- Quote Snippet Card (49, 57) ---- */
+.rm-quote {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  padding: 5px 11px 5px 10px;
+  margin-bottom: 6px;
+  border-radius: 10px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, .82), rgba(241, 241, 238, .82));
+  backdrop-filter: blur(8px);
+  box-shadow: inset 2.5px 0 0 var(--jade), inset 0 0 0 1px var(--line-soft);
+  font-size: var(--fs-meta);
+  color: var(--muted);
+}
+.rm-quote-who { color: var(--ink); font-weight: 600; flex-shrink: 0; }
+
+/* ---- Wire Transfer / Apple Cash Flow Card (49, 2000) ---- */
+.rm-transfer {
+  margin-top: 6px;
+  width: min(350px, 100%);
+  padding: 15px 17px;
+  border: 0;
+  border-radius: var(--r-card);
+  background: linear-gradient(155deg, #FFFFFF 0%, #F7FAF8 100%);
+  box-shadow: inset 0 1px 0 #FFFFFF, var(--ring);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+}
+.rm-transfer-top {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.rm-transfer-orb {
+  width: 42px;
+  height: 42px;
+  border-radius: 14px;
+  background: linear-gradient(160deg, #1E1E1C 0%, #0E0E0D 100%);
+  color: var(--paper);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 18px;
+  font-weight: 600;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .24), 0 8px 16px -8px rgba(17, 17, 16, .45);
+  flex: 0 0 42px;
+}
+.rm-transfer-flow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 8px;
+  border-top: 1px solid var(--line-inner);
+  font-size: var(--fs-micro);
+  color: var(--subtle);
+}
+.rm-flow-dots {
+  display: inline-flex;
+  gap: 3px;
+  align-items: center;
+}
+.rm-flow-dots i {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--jade);
+  opacity: .35;
+  transition: opacity 260ms ease, transform 320ms var(--ease-spring);
+}
+.rm-transfer:hover .rm-flow-dots i:nth-child(1) { opacity: 1; transform: translateX(2px); transition-delay: 0ms; }
+.rm-transfer:hover .rm-flow-dots i:nth-child(2) { opacity: 1; transform: translateX(2px); transition-delay: 60ms; }
+.rm-transfer:hover .rm-flow-dots i:nth-child(3) { opacity: 1; transform: translateX(2px); transition-delay: 120ms; }
+
+/* ---- Spatial Tilt Vermilion Red Packet Pass (49, 2001/2003) ---- */
+.rm-redpacket {
+  margin-top: 6px;
+  width: min(340px, 100%);
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-card);
+  background: linear-gradient(140deg, #C24C31 0%, #A93B22 52%, #8F2D18 100%);
+  color: #FFF8F6;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 232, 210, .38),
+    inset 0 0 0 1px rgba(255, 255, 255, .12),
+    0 16px 32px -20px rgba(150, 45, 24, .62);
+  text-align: left;
+  cursor: pointer;
+}
+.rm-redpacket-body {
+  padding: 16px 18px 14px;
+  display: flex;
+  align-items: center;
+  gap: 13px;
+}
+.rm-redpacket-seal {
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 30%, #F9DFB5 0%, #D9A760 100%);
+  color: #7D2715;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, .75), 0 6px 14px -6px rgba(60, 12, 5, .55);
+  flex: 0 0 42px;
+}
+.rm-redpacket-foot {
+  padding: 8px 18px;
+  background: rgba(0, 0, 0, .14);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: var(--fs-micro);
+  color: rgba(255, 244, 240, .82);
+}
+
+/* ---- Liquid Glass 3-Card Stack for Merged Forward (49, 19) ---- */
+.rm-stack-wrap {
+  position: relative;
+  margin-top: 8px;
+  margin-bottom: 10px;
+  width: min(370px, 100%);
+}
+.rm-stack-back1,
+.rm-stack-back2 {
+  position: absolute;
+  inset: 0;
+  border-radius: var(--r-card);
+  background: var(--card);
+  box-shadow: var(--ring);
+  pointer-events: none;
+  transition: transform 460ms var(--ease-spring), opacity 300ms ease;
+}
+.rm-stack-back2 {
+  transform: translateY(7px) scale(.94);
+  opacity: .55;
+  z-index: 0;
+}
+.rm-stack-back1 {
+  transform: translateY(3.5px) scale(.97);
+  opacity: .8;
+  z-index: 1;
+}
+.rm-stack-wrap:hover .rm-stack-back1 { transform: translateY(6px) rotate(-0.8deg) scale(.97); }
+.rm-stack-wrap:hover .rm-stack-back2 { transform: translateY(12px) rotate(1deg) scale(.94); }
+.rm-stack-front {
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  padding: 15px 17px;
+  border: 0;
+  border-radius: var(--r-card);
+  background: var(--card);
+  box-shadow: var(--ring);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  text-align: left;
+  cursor: pointer;
+}
+
+/* ---- Precision File Download Bar (49, 6) ---- */
+.rm-file {
+  margin-top: 6px;
+  width: min(370px, 100%);
+  padding: 13px 15px;
+  border-radius: var(--r-card);
+  background: var(--card);
+  box-shadow: var(--ring);
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  color: inherit;
+}
+.rm-file-badge {
+  width: 40px;
+  height: 44px;
+  border-radius: 10px;
+  background: linear-gradient(180deg, #FBFBFA 0%, #EFEFEC 100%);
+  box-shadow: var(--ring);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--ink);
+  flex: 0 0 40px;
+  position: relative;
+}
+.rm-file-badge::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 10px;
+  height: 10px;
+  background: linear-gradient(225deg, var(--paper) 50%, var(--line) 50%);
+  border-radius: 0 10px 0 3px;
+}
+.rm-file-bar {
+  height: 3px;
+  border-radius: 2px;
+  background: var(--sunken);
+  margin-top: 6px;
+  overflow: hidden;
+}
+.rm-file-bar > i {
+  display: block;
+  width: 32%;
+  height: 100%;
+  background: var(--jade);
+  border-radius: 2px;
+  transition: width 520ms var(--ease-glide);
+}
+.rm-file:hover .rm-file-bar > i { width: 100%; }
+
+/* ---- Apple Maps Route / Location Pin Card (48, 0 & 49, 17) ---- */
+.rm-map {
+  margin-top: 6px;
+  width: min(360px, 100%);
+  border-radius: var(--r-card);
+  background: var(--card);
+  box-shadow: var(--ring);
+  overflow: hidden;
+}
+.rm-map-canvas {
+  height: 76px;
+  position: relative;
+  background:
+    radial-gradient(circle at 72% 48%, rgba(10, 125, 79, .14), transparent 55%),
+    repeating-linear-gradient(0deg, rgba(17, 17, 16, .035) 0 1px, transparent 1px 18px),
+    repeating-linear-gradient(90deg, rgba(17, 17, 16, .035) 0 1px, transparent 1px 18px),
+    #F3F4F0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.rm-map-pin {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: var(--jade);
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 8px 18px -4px rgba(10, 125, 79, .55);
+  position: relative;
+}
+.rm-map-pin.live::after {
+  content: "";
+  position: absolute;
+  inset: -8px;
+  border-radius: 50%;
+  border: 2px solid var(--jade);
+  animation: pingPulse 2s var(--ease-glide) infinite;
+}
+.rm-map-info {
+  padding: 11px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* ---- Tactile Vinyl Deck Music Card (49, 3) ---- */
+.rm-vinyl {
+  margin-top: 6px;
+  width: min(340px, 100%);
+  padding: 13px 16px;
+  border: 0;
+  border-radius: var(--r-card);
+  background: linear-gradient(160deg, #FFFFFF 0%, #F5F5F2 100%);
+  box-shadow: var(--ring);
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  text-align: left;
+  cursor: pointer;
+}
+.rm-vinyl-disc {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background:
+    radial-gradient(circle, var(--paper) 0 5px, var(--jade) 5.5px 11px, #1D1D1B 11.5px 15px, #2E2E2B 15.5px 16.5px, #151514 17px 22px);
+  box-shadow: 0 6px 14px -6px rgba(17, 17, 16, .45);
+  flex: 0 0 44px;
+  transition: transform 900ms var(--ease-glide);
+}
+.rm-vinyl:hover .rm-vinyl-disc {
+  transform: rotate(135deg);
+}
+
+/* ---- Channels Video / Live Viewport Card (49, 51 & 49, 63) ---- */
+.rm-finder {
+  margin-top: 6px;
+  width: min(350px, 100%);
+  padding: 14px 16px;
+  border: 0;
+  border-radius: var(--r-card);
+  background: linear-gradient(145deg, #1B1B19 0%, #10100F 100%);
+  color: #F4F4F2;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .14), 0 16px 32px -20px rgba(0, 0, 0, .65);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+}
+.rm-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #3EE09A;
+  box-shadow: 0 0 8px #3EE09A;
+  display: inline-block;
+}
+
+/* ---- Mini-Program Bento Card (49, 33/36) ---- */
+.rm-miniapp {
+  margin-top: 6px;
+  width: min(340px, 100%);
+  padding: 13px 15px;
+  border: 0;
+  border-radius: var(--r-card);
+  background: var(--card);
+  box-shadow: var(--ring);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+}
+
+/* ---- Spatial Contact Pass Card (42, 0 & 66, 0) ---- */
+.rm-contact {
+  margin-top: 6px;
+  width: min(310px, 100%);
+  border: 0;
+  border-radius: var(--r-card);
+  background: linear-gradient(160deg, #FFFFFF 0%, #F7F7F4 100%);
+  box-shadow: var(--ring);
+  overflow: hidden;
+  text-align: left;
+  cursor: pointer;
+}
+.rm-contact-top {
+  padding: 14px 16px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.rm-contact-foot {
+  padding: 7px 16px;
+  border-top: 1px solid var(--line-inner);
+  background: var(--paper-2);
+  font-size: var(--fs-micro);
+  color: var(--subtle);
+  display: flex;
+  justify-content: space-between;
+}
+
+/* ---- Incoming Call Pill (50, 0) ---- */
+.rm-call-pill {
+  margin-top: 4px;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 15px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, .94), rgba(244, 244, 241, .9));
+  backdrop-filter: blur(10px);
+  box-shadow: inset 0 1px 0 #fff, var(--ring);
+  font-size: var(--fs-small);
+  color: var(--ink);
+}
+.rm-call-icon {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: var(--jade-soft);
+  color: var(--jade-ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* ---- Group Announcement Banner Card (49, 87) ---- */
+.rm-announce {
+  margin-top: 6px;
+  max-width: 440px;
+  padding: 13px 16px;
+  border-radius: var(--r-card);
+  background: var(--card);
+  box-shadow: inset 3px 0 0 var(--jade), var(--ring);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* ---- Gift Boarding Pass Card (49, 124) ---- */
+.rm-gift {
+  margin-top: 6px;
+  width: min(350px, 100%);
+  padding: 14px 16px;
+  border: 0;
+  border-radius: var(--r-card);
+  background: linear-gradient(135deg, #FBF9F2 0%, #F4EFE1 100%);
+  box-shadow: inset 0 1px 0 #FFFFFF, inset 0 0 0 1px #E6DEC8;
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.rm-gift-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  background: var(--ink);
+  color: #F6EBD8;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 40px;
+}
+
+/* ---- Editorial Article Share Card (49, 5) ---- */
+.rm-article {
+  margin-top: 6px;
+  width: min(380px, 100%);
+  padding: 15px 17px;
+  border: 0;
+  border-radius: var(--r-card);
+  background: var(--card);
+  box-shadow: var(--ring);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+}
+
+/* ---- Optical Blur Reveal for OCR text & Recalled Veil ---- */
+.rm-ocr-reveal {
+  margin-top: 6px;
+  padding: 10px 13px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, .86);
+  backdrop-filter: blur(10px);
+  box-shadow: var(--ring-soft);
+  font-size: var(--fs-meta);
+  color: var(--ink-2);
+  white-space: pre-wrap;
+  animation: opticalReveal 440ms var(--ease-glide) both;
+}
+.rm-recalled-veil {
+  filter: blur(1.4px);
+  opacity: .68;
+  transition: filter 320ms var(--ease-glide), opacity 320ms var(--ease-glide);
+}
+.msg-row:hover .rm-recalled-veil {
+  filter: none;
+  opacity: .92;
+}

@@ -42,8 +42,8 @@ import {
   ForwardPopover,
   MessageDetailPopover,
   ProfilePopover,
-  VoicePlayer,
 } from '../components/Overlays';
+import { RichMessageBody } from '../components/RichMessages';
 
 const INFO_TABSETS = {
   group: [
@@ -710,13 +710,6 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
                       prevDay = dayKey;
                       const isSystem = m.msg_type === 10000 || m.msg_type === 10002;
                       const tags = parseJsonSafe(m.tags_json, []);
-                      const fwd = parseJsonSafe(m.forwarded_json, null);
-                      const fwdItems = Array.isArray(fwd) ? fwd : fwd?.items || [];
-                      const isTransfer = m.msg_type === 49 && m.sub_type === 2000;
-                      const isRedPacket = m.msg_type === 49 && (m.sub_type === 2001 || m.sub_type === 2003);
-                      const isArticleLink =
-                        m.msg_type === 49 && [3, 4, 5, 24, 44, 53, 68, 92, 135].includes(m.sub_type);
-
                       const tailIdx = messages.length - 1 - idx;
                       const riseDelay = tailIdx < 10 ? (9 - Math.min(9, tailIdx)) * 50 : null;
                       return (
@@ -765,206 +758,18 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
                                   {m.recalled && <KindChip kind="recalled" />}
                                 </div>
 
-                                {m.reply_preview && (
-                                  <div class="msg-reply truncate">
-                                    {m.reply_preview.sender_name}：{m.reply_preview.text}
-                                  </div>
-                                )}
-
-                                {/* Sticker */}
-                                {m.sticker_sha256 && (
-                                  <img
-                                    src={blobUrl(m.sticker_sha256)}
-                                    alt={m.text || '表情'}
-                                    loading="lazy"
-                                    style={{ maxWidth: '128px', maxHeight: '128px', borderRadius: '10px', marginTop: '4px' }}
-                                  />
-                                )}
-
-                                {/* Merged Forward Card */}
-                                {fwdItems.length > 0 ? (
-                                  <SheenCard
-                                    className="rich-card"
-                                    onClick={(e) =>
-                                      setForwardPop({
-                                        title: m.text?.split('\n')[0] || '合并转发',
-                                        items: fwdItems,
-                                        rect: e.currentTarget.getBoundingClientRect(),
-                                      })
-                                    }
-                                  >
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 600 }}>
-                                      <Layers size={15} aria-hidden="true" />
-                                      <span>{m.text?.split('\n')[0] || '合并转发'}</span>
-                                    </div>
-                                    {fwdItems.slice(0, 2).map((fi, i) => (
-                                      <div key={i} class="subtle truncate" style={{ fontSize: 'var(--fs-meta)' }}>
-                                        {fi.sender ? `${fi.sender}：` : ''}
-                                        {fi.text}
-                                      </div>
-                                    ))}
-                                    {fwdItems.length > 2 && (
-                                      <div class="subtle" style={{ fontSize: 'var(--fs-micro)' }}>
-                                        …共 {fwdItems.length} 条记录
-                                      </div>
-                                    )}
-                                  </SheenCard>
-                                ) : isTransfer ? (
-                                  <SheenCard
-                                    className="rich-card row"
-                                    onClick={() => navigate('/ledger/transfers')}
-                                  >
-                                    <span class="transfer-badge">¥</span>
-                                    <div style={{ flex: 1, minWidth: 0 }}>
-                                      <div style={{ fontWeight: 600 }}>{m.text}</div>
-                                      <div class="subtle" style={{ fontSize: 'var(--fs-meta)' }}>
-                                        微信转账
-                                      </div>
-                                    </div>
-                                    {m.transfer_status && <span class="chip jade">{m.transfer_status}</span>}
-                                  </SheenCard>
-                                ) : isRedPacket ? (
-                                  <SheenCard
-                                    className="rich-card row redpacket-card"
-                                    onClick={() => navigate('/ledger/red-packets')}
-                                  >
-                                    <Gift size={22} aria-hidden="true" />
-                                    <div style={{ flex: 1, minWidth: 0 }}>
-                                      <div style={{ fontWeight: 600 }}>
-                                        {m.text.replace(/^\[微信红包\]\s*/, '') || '微信红包'}
-                                      </div>
-                                      <div class="subtle" style={{ fontSize: 'var(--fs-meta)' }}>
-                                        {m.transfer_status || '微信红包'}
-                                      </div>
-                                    </div>
-                                  </SheenCard>
-                                ) : isArticleLink ? (
-                                  <SheenCard
-                                    className="rich-card"
-                                    onClick={() => navigate('/articles')}
-                                  >
-                                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
-                                      <strong style={{ fontSize: 'var(--fs-ui)' }}>{m.text || '链接卡片'}</strong>
-                                      <span class="chip jade">文章</span>
-                                    </div>
-                                  </SheenCard>
-                                ) : (
-                                  m.text && !m.sticker_sha256 && <div class="msg-text">{m.text}</div>
-                                )}
-
-                                {/* Attachments (image / video / voice / file) */}
-                                {(m.attachments || []).map((a) => {
-                                  if (a.role === 'image') {
-                                    const sha = a.blob_sha256 || a.thumb_sha256;
-                                    return (
-                                      <div key={a.slot} class="msg-img-wrap">
-                                        {sha ? (
-                                          <SheenCard
-                                            className="msg-img-card"
-                                            onClick={() =>
-                                              onOpenLightbox({
-                                                sha256: a.blob_sha256 || sha,
-                                                kind: 'image',
-                                                roomId,
-                                                messageId: m.id,
-                                              })
-                                            }
-                                          >
-                                            <img
-                                              src={blobUrl(sha, { thumb: 480 })}
-                                              alt="图片"
-                                              loading="lazy"
-                                            />
-                                          </SheenCard>
-                                        ) : (
-                                          <span class="chip">图片未离线</span>
-                                        )}
-                                        {a.ocr_text && (
-                                          <div>
-                                            <button
-                                              type="button"
-                                              class="chip kind-ocr press"
-                                              style={{ border: 0, cursor: 'pointer' }}
-                                              onClick={() =>
-                                                setOcrOpen((prev) => ({
-                                                  ...prev,
-                                                  [`${m.id}-${a.slot}`]: !prev[`${m.id}-${a.slot}`],
-                                                }))
-                                              }
-                                            >
-                                              图片文字
-                                            </button>
-                                            {ocrOpen[`${m.id}-${a.slot}`] && (
-                                              <div class="ocr-box" style={{ marginTop: '6px' }}>
-                                                {a.ocr_text}
-                                              </div>
-                                            )}
-                                          </div>
-                                        )}
-                                      </div>
-                                    );
+                                <RichMessageBody
+                                  message={m}
+                                  roomId={roomId}
+                                  ocrOpen={ocrOpen}
+                                  onToggleOcr={(key) =>
+                                    setOcrOpen((prev) => ({ ...prev, [key]: !prev[key] }))
                                   }
-                                  if (a.role === 'voice') {
-                                    return <VoicePlayer key={a.slot} attachment={a} />;
+                                  onOpenLightbox={onOpenLightbox}
+                                  onOpenForward={(title, items, rect) =>
+                                    setForwardPop({ title, items, rect })
                                   }
-                                  if (a.role === 'video') {
-                                    const poster = a.thumb_sha256;
-                                    return (
-                                      <SheenCard
-                                        key={a.slot}
-                                        className="rich-card row"
-                                        onClick={() =>
-                                          a.blob_sha256 &&
-                                          onOpenLightbox({
-                                            sha256: a.blob_sha256,
-                                            kind: 'video',
-                                            roomId,
-                                            messageId: m.id,
-                                          })
-                                        }
-                                      >
-                                        {poster ? (
-                                          <img
-                                            src={blobUrl(poster, { thumb: 240 })}
-                                            alt="视频封面"
-                                            style={{ width: '64px', height: '48px', borderRadius: '8px', objectFit: 'cover' }}
-                                          />
-                                        ) : (
-                                          <Play size={18} aria-hidden="true" />
-                                        )}
-                                        <div>
-                                          <div style={{ fontWeight: 500 }}>视频</div>
-                                          {a.bytes != null && (
-                                            <div class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
-                                              {fmtBytes(a.bytes)}
-                                            </div>
-                                          )}
-                                        </div>
-                                      </SheenCard>
-                                    );
-                                  }
-                                  return (
-                                    <a
-                                      key={a.slot}
-                                      href={a.blob_sha256 ? blobUrl(a.blob_sha256, { raw: true }) : '#'}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      class="rich-card row sheen"
-                                    >
-                                      <FileText size={18} aria-hidden="true" />
-                                      <div style={{ minWidth: 0 }}>
-                                        <div class="truncate" style={{ color: 'var(--ink)', fontWeight: 500 }}>
-                                          {a.filename || '文件'}
-                                        </div>
-                                        {a.bytes != null && (
-                                          <div class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
-                                            {fmtBytes(a.bytes)}
-                                          </div>
-                                        )}
-                                      </div>
-                                    </a>
-                                  );
-                                })}
+                                />
 
                                 {(m.note || tags.length > 0) && (
                                   <div class="msg-annotations">

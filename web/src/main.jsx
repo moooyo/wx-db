@@ -8,6 +8,7 @@ import '@fontsource/jetbrains-mono/latin-500.css';
 import './styles/tokens.css';
 import './styles/motion.css';
 import './styles/app.css';
+import './styles/rich.css';
 import { App } from './App';
 
 render(<App />, document.getElementById('app'));
