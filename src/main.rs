@@ -121,13 +121,16 @@ enum Cmd {
         #[arg(long, default_value_t = 10_240)]
         min_bytes: u64,
     },
-    /// Start the optional lightweight local read-only Web UI (loopback only).
+    /// Start the lightweight local read-only Web UI and HTTP JSON API (Token auth enabled by default).
     Web {
         #[arg(long, default_value = "127.0.0.1:8787")]
         bind: SocketAddr,
-        /// Optional API token (or set `WX_DB_API_TOKEN`) required on all `/api/*` and `/blob/*` routes.
+        /// API token (or set `WX_DB_API_TOKEN`) required on all `/api/*` and `/blob/*` routes.
         #[arg(long)]
         token: Option<String>,
+        /// Explicitly disable API token authentication (for local loopback debugging only).
+        #[arg(long)]
+        no_auth: bool,
     },
     /// Search archived chat messages via the unified Tantivy index.
     Search {
@@ -499,9 +502,30 @@ async fn main() -> Result<()> {
             let rep = enrich::run_enrich(&mut db, &opts).await?;
             print_json(&rep)
         }
-        Cmd::Web { bind, token } => {
-            let resolved = token.or_else(|| std::env::var("WX_DB_API_TOKEN").ok());
-            web::serve(cli.root, bind, resolved).await
+        Cmd::Web {
+            bind,
+            token,
+            no_auth,
+        } => {
+            let resolved = token
+                .or_else(|| std::env::var("WX_DB_API_TOKEN").ok())
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty());
+            if no_auth {
+                if !bind.ip().is_loopback() {
+                    eprintln!(
+                        "WARNING: running wx-db web on non-loopback address {bind} with --no-auth"
+                    );
+                }
+                web::serve(cli.root, bind, None).await
+            } else {
+                let Some(tok) = resolved else {
+                    anyhow::bail!(
+                        "API token authentication is enabled by default; set WX_DB_API_TOKEN or pass --token <TOKEN> (or pass --no-auth for local loopback debugging only)"
+                    );
+                };
+                web::serve(cli.root, bind, Some(tok)).await
+            }
         }
         Cmd::Search {
             text,

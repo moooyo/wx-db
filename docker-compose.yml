@@ -8,6 +8,8 @@ services:
       - "8787:8787"
     volumes:
       - /data/wx-db:/data/wx-db
+    environment:
+      - WX_DB_API_TOKEN=${WX_DB_API_TOKEN:?set WX_DB_API_TOKEN before starting wx-db}
     command: ["web", "--bind", "0.0.0.0:8787"]
 
   wx-db-enrich:

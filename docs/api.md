@@ -17,9 +17,9 @@ This document describes the HTTP JSON & media streaming API exposed by `wx-db we
 
 ### Authentication & Transport Security
 
-`wx-db web` supports optional constant-time API token authentication via `--token <TOKEN>` or the `WX_DB_API_TOKEN` environment variable.
+`wx-db web` enforces constant-time API token authentication **by default** via `--token <TOKEN>` or the `WX_DB_API_TOKEN` environment variable. Starting `wx-db web` without a token fails closed unless `--no-auth` is explicitly passed (intended strictly for `127.0.0.1` loopback debugging).
 
-When a token is configured, **all `/api/*` and `/blob/*` routes** require one of:
+**All `/api/*` and `/blob/*` routes** require one of:
 - `Authorization: Bearer <token>`
 - `X-API-Token: <token>`
 - `Cookie: wx_db_token=<token>` (set via `POST /api/auth/login`)
@@ -48,8 +48,6 @@ handle @wxdb {
     }
 }
 ```
-
-When `WX_DB_API_TOKEN` is **not** set, the server runs unauthenticated plaintext HTTP intended strictly for `127.0.0.1` loopback use.
 
 ---
 

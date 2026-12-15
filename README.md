@@ -96,7 +96,7 @@ All commands accept `--root <dir>` (default `.`; inside Docker, `ENTRYPOINT` set
 - `wx-db reparse-messages` — re-parse rich XML message text and backfill missing `chksm` signatures on existing article URLs.
 
 ### Search, Reading & Annotations
-- `wx-db web [--bind 127.0.0.1:8787]` — start the local read-only-first Web UI and HTTP JSON API.
+- `wx-db web [--bind 127.0.0.1:8787] [--token <secret>] [--no-auth]` — start the local read-only-first Web UI and HTTP JSON API (requires `--token` / `WX_DB_API_TOKEN` by default unless `--no-auth` is passed).
 - `wx-db search <query> [--room <id>] [--sender <handle>] [--after <ts>] [--before <ts>] [--kind <body|ocr|voice|forward>] [--has-image] [--same-image] [--exclude <terms>] [--limit 30] [--relevance]` — search messages via Tantivy.
 - `wx-db article-search <query> [--publisher <id>] [--limit 20] [--relevance]` — search captured articles.
 - `wx-db context <message_id> [--before 20] [--after 20]` — print surrounding conversation rows.
