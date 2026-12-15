@@ -356,11 +356,24 @@ fn is_hevc_or_heic(path: &Path) -> bool {
 }
 
 fn decode_image_to_png(src: &Path) -> Result<tempfile::NamedTempFile> {
+    let mut head = [0u8; 4];
+    let is_raw_hevc = fs::File::open(src)
+        .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
+        .map(|n| {
+            (n >= 4 && head == [0x00, 0x00, 0x00, 0x01])
+                || (n >= 3 && head[..3] == [0x00, 0x00, 0x01])
+        })
+        .unwrap_or(false);
     let png_tmp = tempfile::Builder::new().suffix(".png").tempfile()?;
-    let ff = Command::new("ffmpeg")
-        .args(["-y", "-loglevel", "error", "-i"])
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-y", "-loglevel", "error"]);
+    if is_raw_hevc {
+        cmd.args(["-f", "hevc"]);
+    }
+    let ff = cmd
+        .arg("-i")
         .arg(src)
-        .args(["-frames:v", "1"])
+        .args(["-frames:v", "1", "-update", "1"])
         .arg(png_tmp.path())
         .status()
         .context("failed to invoke ffmpeg")?;

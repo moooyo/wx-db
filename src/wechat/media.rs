@@ -232,8 +232,10 @@ fn maybe_unwrap_wxgf(bytes: Vec<u8>, mime: &'static str) -> Result<(Vec<u8>, &'s
     if let Some(pos) = find_subslice(&bytes[..scan_end], &[0x89, 0x50, 0x4E, 0x47]) {
         return Ok((bytes[pos..].to_vec(), "image/png"));
     }
-    // Extract raw HEVC bitstream (Annex-B start code) for lazy ffmpeg WebP transcode on Linux.
-    if let Some(pos) = find_subslice(&bytes[..scan_end], &[0x00, 0x00, 0x00, 0x01])
+    // Extract raw HEVC bitstream (prefer real VPS/SPS NAL start code over earlier header bytes).
+    if let Some(pos) = find_subslice(&bytes[..scan_end], &[0x00, 0x00, 0x00, 0x01, 0x40])
+        .or_else(|| find_subslice(&bytes[..scan_end], &[0x00, 0x00, 0x00, 0x01, 0x42]))
+        .or_else(|| find_subslice(&bytes[..scan_end], &[0x00, 0x00, 0x00, 0x01]))
         .or_else(|| find_subslice(&bytes[..scan_end], &[0x00, 0x00, 0x01]))
     {
         return Ok((bytes[pos..].to_vec(), "video/hevc"));

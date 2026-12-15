@@ -189,10 +189,23 @@ fn transcode_silk_to_opus(src: &Path, dst: &Path) -> Result<()> {
 }
 
 fn transcode_image_to_webp(src: &Path, dst: &Path) -> Result<()> {
-    let ff = Command::new("ffmpeg")
-        .args(["-y", "-loglevel", "error", "-i"])
+    let mut head = [0u8; 4];
+    let is_raw_hevc = File::open(src)
+        .and_then(|mut f| f.read(&mut head))
+        .map(|n| {
+            (n >= 4 && head == [0x00, 0x00, 0x00, 0x01])
+                || (n >= 3 && head[..3] == [0x00, 0x00, 0x01])
+        })
+        .unwrap_or(false);
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-y", "-loglevel", "error"]);
+    if is_raw_hevc {
+        cmd.args(["-f", "hevc"]);
+    }
+    let ff = cmd
+        .arg("-i")
         .arg(src)
-        .args(["-frames:v", "1"])
+        .args(["-frames:v", "1", "-update", "1"])
         .arg(dst)
         .status()?;
     if !ff.success() {
