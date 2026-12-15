@@ -169,27 +169,64 @@ export function Rail({ active, onLogout }) {
   );
 }
 
-// ---- Viewport-clamped Popover ----
+// ---- Viewport-clamped Scrollable Popover ----
 
 export function Popover({ anchorRect, onClose, title, children, width = 340 }) {
   const ref = useRef(null);
-  const [pos, setPos] = useState({ left: 16, top: 16 });
+  const bodyRef = useRef(null);
+  const [pos, setPos] = useState({ left: 16, top: 16, maxHeight: 560 });
 
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el || !anchorRect) return;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    const pw = Math.min(width, vw - 24);
-    const ph = el.offsetHeight || 320;
-    let left = anchorRect.right + 10;
-    if (left + pw > vw - 12) left = anchorRect.left - pw - 10;
-    if (left < 12) left = Math.max(12, Math.min(vw - pw - 12, anchorRect.left));
-    let top = anchorRect.top;
-    if (top + ph > vh - 12) top = vh - ph - 12;
-    if (top < 12) top = 12;
-    setPos({ left, top });
-  }, [anchorRect, width]);
+
+    const reposition = () => {
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const margin = 16;
+      const pw = Math.min(width, vw - margin * 2);
+      const availMax = Math.max(240, vh - margin * 2);
+
+      // Measure natural content height so short popovers hug content while tall ones shift up & scroll
+      const headH = el.firstElementChild?.classList?.contains('popover-head')
+        ? el.firstElementChild.offsetHeight
+        : 0;
+      const bodyScrollH = bodyRef.current ? bodyRef.current.scrollHeight : 320;
+      const naturalH = Math.min(availMax, headH + bodyScrollH + 2);
+
+      let left = anchorRect.right + 10;
+      if (left + pw > vw - margin) left = anchorRect.left - pw - 10;
+      if (left < margin) left = Math.max(margin, Math.min(vw - pw - margin, anchorRect.left));
+
+      let top = anchorRect.top;
+      if (top + naturalH > vh - margin) {
+        top = Math.max(margin, vh - naturalH - margin);
+      }
+      if (top < margin) top = margin;
+
+      const maxHeight = Math.max(200, vh - top - margin);
+      setPos((prev) =>
+        prev.left === left && prev.top === top && prev.maxHeight === maxHeight
+          ? prev
+          : { left, top, maxHeight }
+      );
+    };
+
+    reposition();
+    window.addEventListener('resize', reposition);
+    let ro = null;
+    if (typeof ResizeObserver !== 'undefined' && bodyRef.current) {
+      ro = new ResizeObserver(reposition);
+      ro.observe(bodyRef.current);
+      if (bodyRef.current.firstElementChild) {
+        ro.observe(bodyRef.current.firstElementChild);
+      }
+    }
+    return () => {
+      window.removeEventListener('resize', reposition);
+      ro && ro.disconnect();
+    };
+  }, [anchorRect, width, title]);
 
   useEffect(() => {
     const prevFocus = document.activeElement;
@@ -211,24 +248,26 @@ export function Popover({ anchorRect, onClose, title, children, width = 340 }) {
         role="dialog"
         aria-label={title || '详情'}
         class="popover pop-in"
-        style={{ left: `${pos.left}px`, top: `${pos.top}px`, width: `${width}px` }}
+        style={{
+          left: `${pos.left}px`,
+          top: `${pos.top}px`,
+          width: `${width}px`,
+          maxHeight: `${pos.maxHeight}px`,
+        }}
       >
         {title && (
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              marginBottom: '12px',
-            }}
-          >
-            <strong style={{ fontSize: 'var(--fs-h2)', color: 'var(--ink)' }}>{title}</strong>
+          <div class="popover-head">
+            <strong class="truncate" style={{ fontSize: 'var(--fs-h2)', color: 'var(--ink)' }}>
+              {title}
+            </strong>
             <button type="button" class="icon-btn" aria-label="关闭" onClick={onClose}>
               <X size={16} aria-hidden="true" />
             </button>
           </div>
         )}
-        {children}
+        <div ref={bodyRef} class={`popover-body ${title ? 'has-head' : ''}`}>
+          <div>{children}</div>
+        </div>
       </div>
     </>
   );
@@ -1106,16 +1145,101 @@ const WAVE_42 = [
 export function VoicePlayer({ attachment }) {
   const audioRef = useRef(null);
   const trackRef = useRef(null);
+  const windowRef = useRef(null);
+  const playedBarsRef = useRef(null);
+  const handleRef = useRef(null);
+  const timeTextRef = useRef(null);
+  const rafRef = useRef(null);
+  const progressRef = useRef(0);
+  const lastSecRef = useRef(0);
   const dragRef = useRef({ active: false, startX: 0, moved: false });
   const [playing, setPlaying] = useState(false);
   const [scrubbing, setScrubbing] = useState(false);
-  const [curMs, setCurMs] = useState(0);
   const [durMs, setDurMs] = useState(attachment.duration_ms || 0);
+  const [activeSegIdx, setActiveSegIdx] = useState(-1);
   const [expanded, setExpanded] = useState(false);
 
   const segments = parseJsonSafe(attachment.transcript_segments_json, []);
   const hasTranscript = Boolean(attachment.transcript_text || segments.length > 0);
-  const progress = durMs > 0 ? Math.max(0, Math.min(1, curMs / durMs)) : 0;
+
+  // Pure GPU-composited progress paint (zero React re-renders, zero CSS layout thrash)
+  const paintProgress = (ratio, ms) => {
+    const p = Math.max(0, Math.min(1, ratio));
+    progressRef.current = p;
+    if (windowRef.current) {
+      windowRef.current.style.transform = `scaleX(${p.toFixed(5)})`;
+    }
+    if (playedBarsRef.current) {
+      playedBarsRef.current.style.clipPath = `inset(0 ${((1 - p) * 100).toFixed(3)}% 0 0)`;
+    }
+    if (handleRef.current && trackRef.current) {
+      const w = trackRef.current.clientWidth;
+      handleRef.current.style.transform = `translate3d(${(p * w).toFixed(2)}px, 0, 0) translateX(-50%)`;
+    }
+    const sec = Math.floor(ms / 1000);
+    if (timeTextRef.current && sec !== lastSecRef.current) {
+      lastSecRef.current = sec;
+      timeTextRef.current.textContent = fmtDuration(ms);
+    }
+    if (expanded && segments.length > 0) {
+      const idx = segments.findIndex((seg) => {
+        const s = seg.start_ms ?? 0;
+        const e = seg.end_ms ?? s + 4000;
+        return ms >= s && ms <= e;
+      });
+      setActiveSegIdx((prev) => (prev === idx ? prev : idx));
+    }
+  };
+
+  // Sync initial / resized handle position
+  useLayoutEffect(() => {
+    paintProgress(progressRef.current, progressRef.current * durMs);
+  }, [durMs]);
+
+  // Locked 60/120fps requestAnimationFrame loop while playing
+  useEffect(() => {
+    if (!playing) {
+      if (rafRef.current) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      return;
+    }
+
+    let lastAudioT = audioRef.current?.currentTime ?? 0;
+    let lastPerf = performance.now();
+
+    const tick = (now) => {
+      const a = audioRef.current;
+      if (!a || a.paused || a.ended) {
+        rafRef.current = null;
+        return;
+      }
+      if (!dragRef.current.active) {
+        const rawT = a.currentTime;
+        const dur = isFinite(a.duration) && a.duration > 0 ? a.duration : durMs / 1000;
+        // Interpolate smoothly between browser audio-clock ticks while clamping drift
+        if (Math.abs(rawT - lastAudioT) > 0.0005) {
+          lastAudioT = rawT;
+          lastPerf = now;
+        }
+        const elapsed = Math.min(0.08, Math.max(0, (now - lastPerf) / 1000));
+        const smoothT = Math.min(dur || rawT, lastAudioT + elapsed);
+        const ms = Math.round(smoothT * 1000);
+        const ratio = dur > 0 ? smoothT / dur : 0;
+        paintProgress(ratio, ms);
+      }
+      rafRef.current = requestAnimationFrame(tick);
+    };
+
+    rafRef.current = requestAnimationFrame(tick);
+    return () => {
+      if (rafRef.current) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
+  }, [playing, durMs, expanded]);
 
   const togglePlay = () => {
     const a = audioRef.current;
@@ -1126,8 +1250,11 @@ export function VoicePlayer({ attachment }) {
 
   const seekToMs = (ms, autoPlay = false) => {
     const a = audioRef.current;
-    const clamped = Math.max(0, durMs ? Math.min(durMs, ms) : ms);
-    setCurMs(clamped);
+    const total = (a && isFinite(a.duration) && a.duration > 0 ? Math.round(a.duration * 1000) : durMs) || 0;
+    const clamped = Math.max(0, total ? Math.min(total, ms) : ms);
+    const ratio = total > 0 ? clamped / total : 0;
+    lastSecRef.current = -1;
+    paintProgress(ratio, clamped);
     if (a) {
       a.currentTime = clamped / 1000;
       if (autoPlay && !playing) a.play().catch(() => {});
@@ -1136,10 +1263,12 @@ export function VoicePlayer({ attachment }) {
 
   const seekFromClientX = (clientX) => {
     const tr = trackRef.current;
-    if (!tr || !durMs) return;
+    const a = audioRef.current;
+    const total = (a && isFinite(a.duration) && a.duration > 0 ? Math.round(a.duration * 1000) : durMs) || 0;
+    if (!tr || !total) return;
     const rect = tr.getBoundingClientRect();
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    seekToMs(Math.round(ratio * durMs), false);
+    seekToMs(Math.round(ratio * total), false);
   };
 
   return (
@@ -1148,21 +1277,18 @@ export function VoicePlayer({ attachment }) {
         <audio
           ref={audioRef}
           src={blobUrl(attachment.blob_sha256)}
-          preload="none"
+          preload="metadata"
           onPlay={() => setPlaying(true)}
           onPause={() => setPlaying(false)}
           onEnded={() => {
             setPlaying(false);
-            setCurMs(0);
+            setActiveSegIdx(-1);
+            lastSecRef.current = -1;
+            paintProgress(0, 0);
           }}
           onLoadedMetadata={(e) => {
             if (isFinite(e.currentTarget.duration)) {
               setDurMs(Math.round(e.currentTarget.duration * 1000));
-            }
-          }}
-          onTimeUpdate={(e) => {
-            if (!dragRef.current.active) {
-              setCurMs(Math.round(e.currentTarget.currentTime * 1000));
             }
           }}
         />
@@ -1173,7 +1299,7 @@ export function VoicePlayer({ attachment }) {
         <span class="vg-spacer" aria-hidden="true" />
         <div class="vg-range-pill mono">
           {playing && <span class="vg-live-dot" aria-hidden="true" />}
-          <span class="vg-time-cur">{fmtDuration(curMs)}</span>
+          <span ref={timeTextRef} class="vg-time-cur">0:00</span>
           <span class="subtle">/</span>
           <span class="subtle">{fmtDuration(durMs)}</span>
         </div>
@@ -1192,7 +1318,7 @@ export function VoicePlayer({ attachment }) {
         )}
       </div>
 
-      {/* 42-bar waveform stage: click directly to play/pause, drag to scrub */}
+      {/* 42-bar waveform stage: click directly to play/pause, drag to scrub at locked 60/120fps */}
       <div
         ref={trackRef}
         class="vg-stage"
@@ -1235,27 +1361,22 @@ export function VoicePlayer({ attachment }) {
           setScrubbing(false);
         }}
       >
-        <div class="vg-window" style={{ width: `${(progress * 100).toFixed(2)}%` }} aria-hidden="true" />
-        <div class="vg-bars">
-          {WAVE_42.map((h, idx) => {
-            const barPos = (idx + 0.5) / WAVE_42.length;
-            const played = barPos <= progress;
-            const nearHead = playing && Math.abs(barPos - progress) < 0.08;
-            return (
-              <span
-                key={idx}
-                class={`vg-bar ${played ? 'played' : ''} ${nearHead ? 'live' : ''}`}
-                style={{
-                  height: `${h}%`,
-                  animationDelay: nearHead ? `${(idx % 5) * 90}ms` : undefined,
-                }}
-              />
-            );
-          })}
+        <div ref={windowRef} class="vg-window" aria-hidden="true" />
+        {/* Base unplayed waveform bars */}
+        <div class="vg-bars vg-bars-base" aria-hidden="true">
+          {WAVE_42.map((h, idx) => (
+            <span key={idx} class="vg-bar" style={{ height: `${h}%` }} />
+          ))}
+        </div>
+        {/* GPU-clipped played waveform bars sweeping seamlessly behind the playhead */}
+        <div ref={playedBarsRef} class="vg-bars vg-bars-played" aria-hidden="true">
+          {WAVE_42.map((h, idx) => (
+            <span key={idx} class="vg-bar played" style={{ height: `${h}%` }} />
+          ))}
         </div>
         <div
+          ref={handleRef}
           class={`vg-handle ${scrubbing ? 'dragging' : ''}`}
-          style={{ left: `${(progress * 100).toFixed(2)}%` }}
           aria-hidden="true"
         >
           <span class="vg-needle" />
@@ -1268,8 +1389,7 @@ export function VoicePlayer({ attachment }) {
           {segments.length > 0 ? (
             segments.map((seg, idx) => {
               const start = seg.start_ms ?? 0;
-              const end = seg.end_ms ?? start + 4000;
-              const active = playing && curMs >= start && curMs <= end;
+              const active = playing && activeSegIdx === idx;
               return (
                 <button
                   key={idx}
