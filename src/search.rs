@@ -191,89 +191,103 @@ pub fn resolve_active_dir(paths: &ArchivePaths) -> Result<PathBuf> {
     }
 }
 
-/// Drain all rows from `index_dirty` into Tantivy incrementally (caller holds `write.lock`).
-pub fn sync_dirty(db: &ArchiveDb) -> Result<usize> {
-    let dirty: Vec<(String, i64, String)> = {
-        let mut stmt = db.conn().prepare(
-            "SELECT entity_kind, entity_id, op FROM index_dirty ORDER BY entity_kind, entity_id",
-        )?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows
-    };
-    if dirty.is_empty() {
-        return Ok(0);
-    }
+const INDEX_CHUNK_SIZE: usize = 50_000;
 
+/// Drain all rows from `index_dirty` into Tantivy incrementally in bounded chunks (caller holds `write.lock`).
+pub fn sync_dirty(db: &ArchiveDb) -> Result<usize> {
     let epoch = &db.meta().archive_uid;
     let dir = ensure_index_dir(db.paths(), epoch)?;
+    let mut total_processed = 0usize;
 
-    let mut msg_upserts = Vec::new();
-    let mut msg_deletes = Vec::new();
-    let mut art_upserts = Vec::new();
-    let mut art_deletes = Vec::new();
-    let mut mom_upserts = Vec::new();
-    let mut mom_deletes = Vec::new();
-
-    for (kind, id, op) in &dirty {
-        match (kind.as_str(), op.as_str()) {
-            ("message", "delete") => msg_deletes.push(*id as u64),
-            ("message", _) => {
-                if let Some(doc) = load_message_doc(db, *id)? {
-                    msg_upserts.push(doc);
-                } else {
-                    msg_deletes.push(*id as u64);
-                }
-            }
-            ("article", "delete") => art_deletes.push(*id as u64),
-            ("article", _) => {
-                if let Some(doc) = load_article_doc(db, *id)? {
-                    art_upserts.push(doc);
-                } else {
-                    art_deletes.push(*id as u64);
-                }
-            }
-            ("moment", "delete") => mom_deletes.push(*id as u64),
-            ("moment", _) => {
-                if let Some(doc) = load_moment_doc(db, *id)? {
-                    mom_upserts.push(doc);
-                } else {
-                    mom_deletes.push(*id as u64);
-                }
-            }
-            _ => {}
+    loop {
+        let dirty: Vec<(String, i64, String)> = {
+            let mut stmt = db.conn().prepare(
+                "SELECT entity_kind, entity_id, op FROM index_dirty
+                 ORDER BY entity_kind, entity_id
+                 LIMIT ?1",
+            )?;
+            let rows = stmt
+                .query_map([INDEX_CHUNK_SIZE as i64], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        if dirty.is_empty() {
+            break;
         }
+
+        let mut msg_upserts = Vec::new();
+        let mut msg_deletes = Vec::new();
+        let mut art_upserts = Vec::new();
+        let mut art_deletes = Vec::new();
+        let mut mom_upserts = Vec::new();
+        let mut mom_deletes = Vec::new();
+
+        for (kind, id, op) in &dirty {
+            match (kind.as_str(), op.as_str()) {
+                ("message", "delete") => msg_deletes.push(*id as u64),
+                ("message", _) => {
+                    if let Some(doc) = load_message_doc(db, *id)? {
+                        msg_upserts.push(doc);
+                    } else {
+                        msg_deletes.push(*id as u64);
+                    }
+                }
+                ("article", "delete") => art_deletes.push(*id as u64),
+                ("article", _) => {
+                    if let Some(doc) = load_article_doc(db, *id)? {
+                        art_upserts.push(doc);
+                    } else {
+                        art_deletes.push(*id as u64);
+                    }
+                }
+                ("moment", "delete") => mom_deletes.push(*id as u64),
+                ("moment", _) => {
+                    if let Some(doc) = load_moment_doc(db, *id)? {
+                        mom_upserts.push(doc);
+                    } else {
+                        mom_deletes.push(*id as u64);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if !msg_upserts.is_empty() || !msg_deletes.is_empty() {
+            let mut idx = Lexical::open(&dir.join("messages"), epoch)?;
+            let next_seq = idx.seq() + 1;
+            idx.apply(&msg_upserts, &msg_deletes, next_seq)?;
+        }
+        if !art_upserts.is_empty() || !art_deletes.is_empty() {
+            let mut idx = Lexical::open(&dir.join("articles"), epoch)?;
+            let next_seq = idx.seq() + 1;
+            idx.apply(&art_upserts, &art_deletes, next_seq)?;
+        }
+        if !mom_upserts.is_empty() || !mom_deletes.is_empty() {
+            let mut idx = Lexical::open(&dir.join("moments"), epoch)?;
+            let next_seq = idx.seq() + 1;
+            idx.apply(&mom_upserts, &mom_deletes, next_seq)?;
+        }
+
+        // Remove processed chunk inside a single transaction.
+        let tx = db.conn().unchecked_transaction()?;
+        {
+            let mut del =
+                tx.prepare("DELETE FROM index_dirty WHERE entity_kind = ?1 AND entity_id = ?2")?;
+            for (kind, id, _) in &dirty {
+                del.execute(params![kind, id])?;
+            }
+        }
+        tx.commit()?;
+        total_processed += dirty.len();
     }
 
-    if !msg_upserts.is_empty() || !msg_deletes.is_empty() {
-        let mut idx = Lexical::open(&dir.join("messages"), epoch)?;
-        let next_seq = idx.seq() + 1;
-        idx.apply(&msg_upserts, &msg_deletes, next_seq)?;
-    }
-    if !art_upserts.is_empty() || !art_deletes.is_empty() {
-        let mut idx = Lexical::open(&dir.join("articles"), epoch)?;
-        let next_seq = idx.seq() + 1;
-        idx.apply(&art_upserts, &art_deletes, next_seq)?;
-    }
-    if !mom_upserts.is_empty() || !mom_deletes.is_empty() {
-        let mut idx = Lexical::open(&dir.join("moments"), epoch)?;
-        let next_seq = idx.seq() + 1;
-        idx.apply(&mom_upserts, &mom_deletes, next_seq)?;
-    }
-
-    // Remove processed entries from index_dirty.
-    for (kind, id, _) in &dirty {
-        db.conn().execute(
-            "DELETE FROM index_dirty WHERE entity_kind = ?1 AND entity_id = ?2",
-            params![kind, id],
-        )?;
-    }
-
-    Ok(dirty.len())
+    Ok(total_processed)
 }
 
-/// Full offline rebuild into `views/tantivy-<ts>/`, verify counts, atomically swap `views/tantivy`
+/// Full offline rebuild into `views/tantivy-<ts>/` using bounded keyset-paginated streaming
+/// (constant RAM even at 10M+ messages), verify counts, atomically swap `views/tantivy`
 /// symlink, and remove superseded `views/tantivy-*` directories.
 pub fn rebuild(db: &ArchiveDb) -> Result<RebuildReport> {
     let epoch = &db.meta().archive_uid;
@@ -284,79 +298,122 @@ pub fn rebuild(db: &ArchiveDb) -> Result<RebuildReport> {
     let staging = views.join(&stamp);
     fs::create_dir_all(staging.join("messages"))?;
     fs::create_dir_all(staging.join("articles"))?;
+    fs::create_dir_all(staging.join("moments"))?;
 
-    // Build messages sub-index.
-    let msg_ids: Vec<i64> = {
-        let mut stmt = db.conn().prepare("SELECT id FROM messages ORDER BY id")?;
-        let rows = stmt
-            .query_map([], |r| r.get(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows
-    };
-    let mut msg_docs = Vec::with_capacity(msg_ids.len());
-    for id in msg_ids {
-        if let Some(doc) = load_message_doc(db, id)? {
-            msg_docs.push(doc);
+    // Stream messages sub-index in 50k-row chunks using 2 range queries per chunk
+    // (eliminating N+1 queries) and a wider multi-threaded Tantivy writer budget.
+    let rebuild_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 8);
+    let rebuild_budget = 512 * 1024 * 1024;
+    let mut msg_idx = Lexical::open_with_writer_config(
+        &staging.join("messages"),
+        epoch,
+        rebuild_threads,
+        rebuild_budget,
+    )?;
+    let mut expected_msgs = 0u64;
+    let mut last_id = 0i64;
+    let mut chunk_docs = Vec::with_capacity(INDEX_CHUNK_SIZE);
+    loop {
+        let next_last = load_message_docs_chunk(db, last_id, INDEX_CHUNK_SIZE, &mut chunk_docs)?;
+        let Some(new_last) = next_last else {
+            break;
+        };
+        last_id = new_last;
+        if !chunk_docs.is_empty() {
+            msg_idx.add_fresh_docs(&chunk_docs)?;
+            expected_msgs += chunk_docs.len() as u64;
+            if expected_msgs % 500_000 < INDEX_CHUNK_SIZE as u64 {
+                eprintln!("[rebuild] messages streamed: {expected_msgs}");
+            }
         }
     }
-    let mut msg_idx = Lexical::open(&staging.join("messages"), epoch)?;
-    if !msg_docs.is_empty() {
-        msg_idx.apply(&msg_docs, &[], 1)?;
+    if expected_msgs > 0 {
+        msg_idx.commit_fresh(1)?;
     }
     let messages_indexed = msg_idx.num_docs();
     ensure!(
-        messages_indexed == msg_docs.len() as u64,
+        messages_indexed == expected_msgs,
         "message index count mismatch ({} vs {})",
         messages_indexed,
-        msg_docs.len()
+        expected_msgs
     );
     drop(msg_idx);
 
-    // Build articles sub-index.
-    let art_ids: Vec<i64> = {
-        let mut stmt = db.conn().prepare("SELECT id FROM articles ORDER BY id")?;
-        let rows = stmt
-            .query_map([], |r| r.get(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows
-    };
-    let mut art_docs = Vec::with_capacity(art_ids.len());
-    for id in art_ids {
-        if let Some(doc) = load_article_doc(db, id)? {
-            art_docs.push(doc);
+    // Stream articles sub-index in 50k-row chunks.
+    let mut art_idx = Lexical::open(&staging.join("articles"), epoch)?;
+    let mut expected_arts = 0u64;
+    let mut last_art_id = 0i64;
+    loop {
+        let ids: Vec<i64> = {
+            let mut stmt = db
+                .conn()
+                .prepare("SELECT id FROM articles WHERE id > ?1 ORDER BY id LIMIT ?2")?;
+            let rows = stmt
+                .query_map(params![last_art_id, INDEX_CHUNK_SIZE as i64], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        if ids.is_empty() {
+            break;
+        }
+        last_art_id = *ids.last().unwrap();
+        chunk_docs.clear();
+        for id in ids {
+            if let Some(doc) = load_article_doc(db, id)? {
+                chunk_docs.push(doc);
+            }
+        }
+        if !chunk_docs.is_empty() {
+            art_idx.add_fresh_docs(&chunk_docs)?;
+            expected_arts += chunk_docs.len() as u64;
         }
     }
-    let mut art_idx = Lexical::open(&staging.join("articles"), epoch)?;
-    if !art_docs.is_empty() {
-        art_idx.apply(&art_docs, &[], 1)?;
+    if expected_arts > 0 {
+        art_idx.commit_fresh(1)?;
     }
     let articles_indexed = art_idx.num_docs();
     ensure!(
-        articles_indexed == art_docs.len() as u64,
+        articles_indexed == expected_arts,
         "article index count mismatch ({} vs {})",
         articles_indexed,
-        art_docs.len()
+        expected_arts
     );
     drop(art_idx);
 
-    // Build moments sub-index.
-    fs::create_dir_all(staging.join("moments"))?;
-    let mom_ids: Vec<i64> = {
-        let mut stmt = db.conn().prepare("SELECT id FROM moments ORDER BY id")?;
-        let rows = stmt
-            .query_map([], |r| r.get(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows
-    };
-    let mut mom_docs = Vec::with_capacity(mom_ids.len());
-    for id in mom_ids {
-        if let Some(doc) = load_moment_doc(db, id)? {
-            mom_docs.push(doc);
+    // Stream moments sub-index in 50k-row chunks.
+    let mut mom_idx = Lexical::open(&staging.join("moments"), epoch)?;
+    let mut expected_moms = 0u64;
+    let mut last_mom_id = 0i64;
+    loop {
+        let ids: Vec<i64> = {
+            let mut stmt = db
+                .conn()
+                .prepare("SELECT id FROM moments WHERE id > ?1 ORDER BY id LIMIT ?2")?;
+            let rows = stmt
+                .query_map(params![last_mom_id, INDEX_CHUNK_SIZE as i64], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        if ids.is_empty() {
+            break;
+        }
+        last_mom_id = *ids.last().unwrap();
+        chunk_docs.clear();
+        for id in ids {
+            if let Some(doc) = load_moment_doc(db, id)? {
+                chunk_docs.push(doc);
+            }
+        }
+        if !chunk_docs.is_empty() {
+            mom_idx.add_fresh_docs(&chunk_docs)?;
+            expected_moms += chunk_docs.len() as u64;
         }
     }
-    let mut mom_idx = Lexical::open(&staging.join("moments"), epoch)?;
-    if !mom_docs.is_empty() {
-        mom_idx.apply(&mom_docs, &[], 1)?;
+    if expected_moms > 0 {
+        mom_idx.commit_fresh(1)?;
     }
     let moments_indexed = mom_idx.num_docs();
     drop(mom_idx);
@@ -791,7 +848,18 @@ fn execute_article_search(
 fn load_ord_maps(db: &ArchiveDb) -> Result<(HashMap<u64, String>, HashMap<u64, String>)> {
     let mut room_map = HashMap::new();
     {
-        let mut stmt = db.conn().prepare("SELECT DISTINCT room_id FROM messages")?;
+        // Loose index scan over `idx_messages_timeline(room_id, ...)` so distinct room lookup
+        // runs in O(distinct_rooms * log N) milliseconds even on 10M+ message tables.
+        let mut stmt = db.conn().prepare(
+            "WITH RECURSIVE rooms(room_id) AS (
+                 SELECT MIN(room_id) FROM messages
+                 UNION ALL
+                 SELECT (SELECT MIN(room_id) FROM messages WHERE room_id > rooms.room_id)
+                 FROM rooms
+                 WHERE rooms.room_id IS NOT NULL
+             )
+             SELECT room_id FROM rooms WHERE room_id IS NOT NULL",
+        )?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let room: String = r.get(0)?;
@@ -808,6 +876,196 @@ fn load_ord_maps(db: &ArchiveDb) -> Result<(HashMap<u64, String>, HashMap<u64, S
         }
     }
     Ok((room_map, sender_map))
+}
+
+struct AttDocPart {
+    role: String,
+    filename: Option<String>,
+    ocr_text: Option<String>,
+    transcript_text: Option<String>,
+}
+
+/// Batch-load up to `limit` message documents with `id > after_id` using 2 range queries
+/// (1 for `messages`, 1 for `message_attachments LEFT JOIN blobs`), returning the max `id` seen.
+fn load_message_docs_chunk(
+    db: &ArchiveDb,
+    after_id: i64,
+    limit: usize,
+    out: &mut Vec<Document>,
+) -> Result<Option<i64>> {
+    out.clear();
+    let msg_rows: Vec<(i64, MsgDocRow)> = {
+        let mut stmt = db.conn().prepare(
+            "SELECT id, room_id, sender, sent_ts, sort_seq, text, forwarded_json, note, tags_json, updated_ms
+             FROM messages
+             WHERE id > ?1
+             ORDER BY id
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![after_id, limit as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    MsgDocRow {
+                        room_id: r.get(1)?,
+                        sender: r.get(2)?,
+                        sent_ts: r.get(3)?,
+                        sort_seq: r.get(4)?,
+                        text: r.get(5)?,
+                        fwd_json: r.get(6)?,
+                        note: r.get(7)?,
+                        tags_json: r.get(8)?,
+                        updated_ms: r.get(9)?,
+                    },
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows
+    };
+    if msg_rows.is_empty() {
+        return Ok(None);
+    }
+    let min_id = msg_rows.first().unwrap().0;
+    let max_id = msg_rows.last().unwrap().0;
+
+    let mut atts_by_msg: HashMap<i64, Vec<AttDocPart>> = HashMap::new();
+    {
+        let mut stmt = db.conn().prepare(
+            "SELECT ma.message_id, ma.role, ma.filename, b.ocr_text, b.transcript_text
+             FROM message_attachments ma
+             LEFT JOIN blobs b ON b.sha256 = ma.blob_sha256
+             WHERE ma.message_id BETWEEN ?1 AND ?2
+             ORDER BY ma.message_id, ma.slot",
+        )?;
+        let mut rows = stmt.query(params![min_id, max_id])?;
+        while let Some(r) = rows.next()? {
+            let mid: i64 = r.get(0)?;
+            atts_by_msg.entry(mid).or_default().push(AttDocPart {
+                role: r.get(1)?,
+                filename: r.get(2)?,
+                ocr_text: r.get(3)?,
+                transcript_text: r.get(4)?,
+            });
+        }
+    }
+
+    for (id, m) in msg_rows {
+        let mut passages = Vec::new();
+        if !m.text.trim().is_empty() {
+            passages.push(Passage {
+                kind: "body".into(),
+                text: m.text,
+            });
+        }
+        if let Some(n) = m.note.filter(|s| !s.trim().is_empty()) {
+            passages.push(Passage {
+                kind: "body".into(),
+                text: n,
+            });
+        }
+        if let Some(tj) = m.tags_json {
+            if let Ok(tags) = serde_json::from_str::<Vec<String>>(&tj) {
+                let joined = tags.join(" ");
+                if !joined.trim().is_empty() {
+                    passages.push(Passage {
+                        kind: "body".into(),
+                        text: joined,
+                    });
+                }
+            }
+        }
+        if let Some(fj) = m.fwd_json {
+            for piece in extract_forwarded_texts(&fj) {
+                if !piece.trim().is_empty() {
+                    passages.push(Passage {
+                        kind: "forward".into(),
+                        text: piece,
+                    });
+                }
+            }
+        }
+        let mut has_image = false;
+        if let Some(atts) = atts_by_msg.remove(&id) {
+            for att in atts {
+                if att.role == "image" {
+                    has_image = true;
+                }
+                if let Some(fname) = att.filename.filter(|s| !s.trim().is_empty()) {
+                    passages.push(Passage {
+                        kind: "file".into(),
+                        text: fname,
+                    });
+                }
+                if let Some(ocr) = att.ocr_text.filter(|s| !s.trim().is_empty()) {
+                    passages.push(Passage {
+                        kind: "ocr".into(),
+                        text: ocr,
+                    });
+                }
+                if let Some(tr) = att.transcript_text.filter(|s| !s.trim().is_empty()) {
+                    passages.push(Passage {
+                        kind: "voice".into(),
+                        text: tr,
+                    });
+                }
+            }
+        }
+        sanitize_passages(&mut passages);
+        out.push(Document {
+            key: id as u64,
+            version: m.updated_ms.max(0) as u64,
+            room: stable_ord(&m.room_id),
+            sender: stable_ord(&m.sender),
+            time: m.sent_ts,
+            order: m.sort_seq,
+            has_image,
+            passages,
+        });
+    }
+
+    Ok(Some(max_id))
+}
+
+const MAX_PASSAGE_CONTIGUOUS_RUN: usize = 400;
+const MAX_PASSAGE_BYTES: usize = 512 * 1024;
+const MAX_DOC_PASSAGES: usize = 4_096;
+
+/// Ensure archived real-world chat spam (e.g. a 5,453-digit continuous string with no spaces
+/// or a huge forwarded chain) never violates `mixed-clause-v1` term/position/passage budgets.
+fn sanitize_passages(passages: &mut Vec<Passage>) {
+    if passages.len() > MAX_DOC_PASSAGES {
+        passages.truncate(MAX_DOC_PASSAGES);
+    }
+    for p in passages.iter_mut() {
+        if p.text.len() <= MAX_PASSAGE_CONTIGUOUS_RUN {
+            continue;
+        }
+        let mut src = p.text.as_str();
+        if src.len() > MAX_PASSAGE_BYTES {
+            let mut end = MAX_PASSAGE_BYTES;
+            while end > 0 && !src.is_char_boundary(end) {
+                end -= 1;
+            }
+            src = &src[..end];
+        }
+        let mut out = String::with_capacity(src.len() + src.len() / MAX_PASSAGE_CONTIGUOUS_RUN);
+        let mut run_len = 0usize;
+        for ch in src.chars() {
+            let is_alnum = ch.is_ascii_alphanumeric()
+                || matches!(ch, '\u{FF10}'..='\u{FF19}' | '\u{FF21}'..='\u{FF3A}' | '\u{FF41}'..='\u{FF5A}');
+            if is_alnum {
+                if run_len >= MAX_PASSAGE_CONTIGUOUS_RUN {
+                    out.push(' ');
+                    run_len = 0;
+                }
+                run_len += 1;
+            } else {
+                run_len = 0;
+            }
+            out.push(ch);
+        }
+        p.text = out;
+    }
 }
 
 struct MsgDocRow {
@@ -921,6 +1179,7 @@ fn load_message_doc(db: &ArchiveDb, id: i64) -> Result<Option<Document>> {
         }
     }
 
+    sanitize_passages(&mut passages);
     Ok(Some(Document {
         key: id as u64,
         version: updated_ms.max(0) as u64,
@@ -1011,6 +1270,7 @@ fn load_article_doc(db: &ArchiveDb, id: i64) -> Result<Option<Document>> {
         });
     }
 
+    sanitize_passages(&mut passages);
     Ok(Some(Document {
         key: id as u64,
         version: updated_ms.max(0) as u64,
@@ -1455,6 +1715,7 @@ fn load_moment_doc(db: &ArchiveDb, id: i64) -> Result<Option<Document>> {
             }
         }
     }
+    sanitize_passages(&mut passages);
     Ok(Some(Document {
         key: id as u64,
         version: m.updated_ms.max(0) as u64,

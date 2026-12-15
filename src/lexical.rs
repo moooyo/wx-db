@@ -339,6 +339,53 @@ impl Lexical {
         Ok(())
     }
 
+    /// Streams a chunk of unique documents into a freshly created index without issuing
+    /// per-document `delete_term` tombstones or intermediate commits. Call `commit_fresh`
+    /// once all chunks have been added.
+    pub fn add_fresh_docs(&mut self, docs: &[Document]) -> Result<()> {
+        if docs.is_empty() {
+            return Ok(());
+        }
+        let mut prepared = Vec::with_capacity(docs.len());
+        for doc in docs {
+            prepared.push(build_tantivy_document(&self.fields, doc)?);
+        }
+        let writer = self
+            .writer
+            .get_mut()
+            .map_err(|_| anyhow!("lexical index writer mutex poisoned"))?;
+        for tdoc in prepared {
+            writer.add_document(tdoc)?;
+        }
+        Ok(())
+    }
+
+    /// Commits all documents previously streamed via `add_fresh_docs` and reloads the reader.
+    pub fn commit_fresh(&mut self, seq: u64) -> Result<()> {
+        let payload = serde_json::to_string(&CommitMeta::new(self.epoch.clone(), seq))?;
+        let writer = self
+            .writer
+            .get_mut()
+            .map_err(|_| anyhow!("lexical index writer mutex poisoned"))?;
+        let commit_res: Result<()> = (|| {
+            let mut prepared = writer.prepare_commit()?;
+            prepared.set_payload(&payload);
+            prepared.commit()?;
+            Ok(())
+        })();
+        if let Err(err) = commit_res {
+            let _ = writer.rollback();
+            return Err(err);
+        }
+        self.reader.reload()?;
+        let new_searcher = self.reader.searcher();
+        self.published = PublishedSnapshot {
+            searcher: new_searcher,
+            seq,
+        };
+        Ok(())
+    }
+
     /// Waits for any background segment merges to finish and reloads the published reader.
     pub fn wait_merging_threads(&mut self) -> Result<()> {
         let writer = self

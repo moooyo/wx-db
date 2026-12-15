@@ -3,6 +3,7 @@
 pub mod crypto;
 pub mod emoticons;
 pub mod extract;
+pub mod ios;
 pub mod keychain;
 pub mod media;
 pub mod rich;
@@ -354,7 +355,7 @@ pub fn sync_to_remote(
     })
 }
 
-fn lock_spool(spool_dir: &Path) -> Result<File> {
+pub(crate) fn lock_spool(spool_dir: &Path) -> Result<File> {
     let f = OpenOptions::new()
         .create(true)
         .read(true)
@@ -366,7 +367,7 @@ fn lock_spool(spool_dir: &Path) -> Result<File> {
     Ok(f)
 }
 
-fn validate_ssh_host(host: &str) -> Result<&str> {
+pub(crate) fn validate_ssh_host(host: &str) -> Result<&str> {
     let h = host.trim();
     ensure!(!h.is_empty(), "ssh_host must not be empty");
     ensure!(
@@ -381,7 +382,7 @@ fn validate_ssh_host(host: &str) -> Result<&str> {
     Ok(h)
 }
 
-fn validate_remote_path<'a>(path: &'a str, field: &str) -> Result<&'a str> {
+pub(crate) fn validate_remote_path<'a>(path: &'a str, field: &str) -> Result<&'a str> {
     let p = path.trim();
     ensure!(!p.is_empty(), "{field} must not be empty");
     ensure!(
@@ -392,11 +393,11 @@ fn validate_remote_path<'a>(path: &'a str, field: &str) -> Result<&'a str> {
     Ok(p)
 }
 
-fn shell_single_quote(s: &str) -> String {
+pub(crate) fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-fn dir_has_files(dir: &Path) -> bool {
+pub(crate) fn dir_has_files(dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
     };

@@ -1,6 +1,6 @@
 //! Content-addressed immutable original files under `objects/<xx>/<sha256>`.
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -151,6 +151,110 @@ pub fn install_from_incoming(paths: &ArchivePaths, sha256: &str) -> Result<Optio
         .with_context(|| format!("failed to install {} into objects/", sha256))?;
     sync_dir(parent)?;
     Ok(Some(len))
+}
+
+/// Parallel batch version of `install_from_incoming`: verifies SHA-256 and atomically renames
+/// files from `incoming/` into `objects/` across CPU cores, then calls `sync_dir` once per
+/// touched 256-way shard directory instead of issuing two serial `fsync` barriers per blob.
+pub fn install_batch_from_incoming(
+    paths: &ArchivePaths,
+    shas: &[String],
+) -> Result<HashMap<String, u64>> {
+    if shas.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut shards_needed: BTreeSet<&str> = BTreeSet::new();
+    for s in shas {
+        validate_sha256(s)?;
+        shards_needed.insert(&s[..2]);
+    }
+    for shard in &shards_needed {
+        fs::create_dir_all(paths.objects_dir().join(shard))?;
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 12)
+        .min(shas.len());
+    let chunk_size = shas.len().div_ceil(workers);
+
+    let mut installed = HashMap::with_capacity(shas.len());
+    let mut touched_shards: BTreeSet<String> = BTreeSet::new();
+
+    type WorkerBatchResult = Result<(Vec<(String, u64)>, BTreeSet<String>)>;
+
+    std::thread::scope(|scope| -> Result<()> {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in shas.chunks(chunk_size) {
+            handles.push(scope.spawn(move || -> WorkerBatchResult {
+                let mut local_installed = Vec::with_capacity(chunk.len());
+                let mut local_shards = BTreeSet::new();
+                for sha in chunk {
+                    let dst = object_path(paths, sha)?;
+                    let src = incoming_path(paths, sha)?;
+                    if dst.exists() {
+                        let meta = fs::metadata(&dst)?;
+                        let _ = fs::remove_file(&src);
+                        local_installed.push((sha.clone(), meta.len()));
+                        continue;
+                    }
+                    if !src.exists() {
+                        continue;
+                    }
+                    let (actual, len) = sha256_file(&src)?;
+                    if actual != *sha {
+                        bail!(
+                            "incoming blob {} failed SHA-256 check (got {})",
+                            sha,
+                            actual
+                        );
+                    }
+                    fs::rename(&src, &dst)
+                        .with_context(|| format!("failed to install {} into objects/", sha))?;
+                    local_shards.insert(sha[..2].to_string());
+                    local_installed.push((sha.clone(), len));
+                }
+                Ok((local_installed, local_shards))
+            }));
+        }
+
+        for h in handles {
+            let (local_inst, local_sh) = h
+                .join()
+                .map_err(|_| anyhow::anyhow!("blob install worker thread panicked"))??;
+            for (k, v) in local_inst {
+                installed.insert(k, v);
+            }
+            touched_shards.extend(local_sh);
+        }
+        Ok(())
+    })?;
+
+    // Sync each touched shard directory once (<= 256 dirs total) in parallel.
+    let shard_list: Vec<String> = touched_shards.into_iter().collect();
+    if !shard_list.is_empty() {
+        let sw = workers.min(shard_list.len());
+        let sc = shard_list.len().div_ceil(sw);
+        std::thread::scope(|scope| -> Result<()> {
+            let mut handles = Vec::with_capacity(sw);
+            for chunk in shard_list.chunks(sc) {
+                handles.push(scope.spawn(move || -> Result<()> {
+                    for sh in chunk {
+                        sync_dir(&paths.objects_dir().join(sh))?;
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                h.join()
+                    .map_err(|_| anyhow::anyhow!("shard sync worker panicked"))??;
+            }
+            Ok(())
+        })?;
+    }
+
+    Ok(installed)
 }
 
 /// Delete a file from `incoming/` if present (e.g. for blocklisted/purged hashes).

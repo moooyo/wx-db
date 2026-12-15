@@ -43,6 +43,7 @@ CREATE TABLE blobs (
     purged_ms                INTEGER,
     purge_reason             TEXT
 ) STRICT;
+CREATE INDEX idx_blobs_status ON blobs (status);
 
 CREATE TABLE contacts (
     handle              TEXT PRIMARY KEY,
@@ -109,6 +110,29 @@ CREATE TABLE messages (
 CREATE INDEX idx_messages_timeline ON messages (room_id, sent_ts, sort_seq, id);
 CREATE INDEX idx_messages_server   ON messages (room_id, server_id) WHERE server_id IS NOT NULL;
 CREATE UNIQUE INDEX idx_messages_source ON messages (source_key) WHERE source_key IS NOT NULL;
+
+CREATE TABLE room_stats (
+    room_id    TEXT PRIMARY KEY,
+    msg_count  INTEGER NOT NULL DEFAULT 0,
+    last_ts    INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE TRIGGER trg_messages_ai_room_stats AFTER INSERT ON messages BEGIN
+    INSERT INTO room_stats (room_id, msg_count, last_ts)
+    VALUES (NEW.room_id, 1, NEW.sent_ts)
+    ON CONFLICT(room_id) DO UPDATE SET
+        msg_count = msg_count + 1,
+        last_ts = MAX(last_ts, excluded.last_ts);
+END;
+CREATE TRIGGER trg_messages_ad_room_stats AFTER DELETE ON messages BEGIN
+    UPDATE room_stats
+    SET msg_count = MAX(0, msg_count - 1),
+        last_ts = COALESCE(
+            (SELECT MAX(sent_ts) FROM messages WHERE room_id = OLD.room_id),
+            0
+        )
+    WHERE room_id = OLD.room_id;
+    DELETE FROM room_stats WHERE room_id = OLD.room_id AND msg_count <= 0;
+END;
 
 CREATE TABLE message_attachments (
     message_id   INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
@@ -524,21 +548,44 @@ impl ArchiveDb {
         }
 
         let mut blocked_blobs: BTreeSet<String> = BTreeSet::new();
-        let mut installed_blobs: HashMap<String, u64> = HashMap::new();
+        let mut candidate_shas: Vec<String> = Vec::with_capacity(referenced_blobs.len());
+
+        // Preload blocklisted blob key-hashes & purged blob hashes in 2 queries instead of 2*N queries.
+        let blocked_key_hashes: BTreeSet<String> = {
+            let mut st = self
+                .conn
+                .prepare("SELECT key_hash FROM purge_blocklist WHERE entity_kind = 'blob'")?;
+            let rows = st
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<BTreeSet<_>, _>>()?;
+            rows
+        };
+        let purged_shas: BTreeSet<String> = {
+            let mut st = self
+                .conn
+                .prepare("SELECT sha256 FROM blobs WHERE status = 'purged'")?;
+            let rows = st
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<BTreeSet<_>, _>>()?;
+            rows
+        };
 
         for sha in referenced_blobs.keys() {
             objects::validate_sha256(sha)?;
-            if self.is_blocklisted("blob", sha)? || self.is_blob_purged(sha)? {
+            let is_blocked = (!blocked_key_hashes.is_empty()
+                && blocked_key_hashes.contains(&objects::sha256_bytes(sha.as_bytes())))
+                || purged_shas.contains(sha);
+            if is_blocked {
                 objects::remove_incoming(&self.paths, sha);
                 blocked_blobs.insert(sha.clone());
                 stats.skipped_blocklisted += 1;
                 continue;
             }
-            if let Some(len) = objects::install_from_incoming(&self.paths, sha)? {
-                installed_blobs.insert(sha.clone(), len);
-                stats.blobs_installed += 1;
-            }
+            candidate_shas.push(sha.clone());
         }
+
+        let installed_blobs = objects::install_batch_from_incoming(&self.paths, &candidate_shas)?;
+        stats.blobs_installed = installed_blobs.len();
 
         let now = now_ms();
         let tx = self.conn.transaction()?;
@@ -1010,18 +1057,6 @@ impl ArchiveDb {
         is_blocklisted_tx(&self.conn, entity_kind, key)
     }
 
-    fn is_blob_purged(&self, sha256: &str) -> Result<bool> {
-        let status: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT status FROM blobs WHERE sha256 = ?1",
-                [sha256],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(status.as_deref() == Some("purged"))
-    }
-
     /// Fetch conversation context around `message_id` (up to `before` earlier and `after` later).
     pub fn message_context(
         &self,
@@ -1046,7 +1081,7 @@ impl ArchiveDb {
                     outgoing, recalled, text, reply_to_key, forwarded_json, note, tags_json
              FROM messages
              WHERE room_id = ?1
-               AND (sent_ts < ?2 OR (sent_ts = ?2 AND (sort_seq < ?3 OR (sort_seq = ?3 AND id < ?4))))
+               AND (sent_ts, sort_seq, id) < (?2, ?3, ?4)
              ORDER BY sent_ts DESC, sort_seq DESC, id DESC
              LIMIT ?5",
             params![room_id, sent_ts, sort_seq, message_id, before as i64],
@@ -1065,7 +1100,7 @@ impl ArchiveDb {
                     outgoing, recalled, text, reply_to_key, forwarded_json, note, tags_json
              FROM messages
              WHERE room_id = ?1
-               AND (sent_ts > ?2 OR (sent_ts = ?2 AND (sort_seq > ?3 OR (sort_seq = ?3 AND id > ?4))))
+               AND (sent_ts, sort_seq, id) > (?2, ?3, ?4)
              ORDER BY sent_ts ASC, sort_seq ASC, id ASC
              LIMIT ?5",
             params![room_id, sent_ts, sort_seq, message_id, after as i64],
@@ -1120,7 +1155,7 @@ impl ArchiveDb {
                         outgoing, recalled, text, reply_to_key, forwarded_json, note, tags_json
                  FROM messages
                  WHERE room_id = ?1
-                   AND (sent_ts < ?2 OR (sent_ts = ?2 AND (sort_seq < ?3 OR (sort_seq = ?3 AND id < ?4))))
+                   AND (sent_ts, sort_seq, id) < (?2, ?3, ?4)
                  ORDER BY sent_ts DESC, sort_seq DESC, id DESC
                  LIMIT ?5",
                 params![room_id, ts, seq, id, limit as i64],
@@ -1559,8 +1594,72 @@ impl ArchiveDb {
         Ok(out)
     }
 
+    fn has_room_stats(&self) -> bool {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='room_stats')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+    }
+
     pub fn list_rooms(&self, limit: usize) -> Result<Vec<RoomSummary>> {
-        let mut stmt = self.conn.prepare(
+        let sql = if self.has_room_stats() {
+            "SELECT rs.room_id,
+                    COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), rs.room_id) AS title,
+                    COALESCE(c.kind, 'person') AS kind,
+                    c.avatar_sha256,
+                    c.announcement,
+                    c.announcement_editor,
+                    c.announcement_ts,
+                    c.owner,
+                    c.signature,
+                    c.region,
+                    c.labels_json,
+                    c.pinned_ts,
+                    COALESCE(c.is_hidden, 0) AS is_hidden,
+                    c.draft,
+                    (SELECT COUNT(*) FROM room_members rm WHERE rm.room_id = rs.room_id) AS member_count,
+                    rs.msg_count,
+                    (SELECT MIN(fm.sent_ts) FROM messages fm WHERE fm.room_id = rs.room_id) AS first_ts,
+                    rs.last_ts,
+                    (SELECT CASE
+                              WHEN lm.text != '' THEN lm.text
+                              ELSE (SELECT CASE ma.role
+                                      WHEN 'image' THEN '[图片]'
+                                      WHEN 'voice' THEN '[语音]'
+                                      WHEN 'video' THEN '[视频]'
+                                      WHEN 'file'  THEN COALESCE('[文件] ' || ma.filename, '[文件]')
+                                      ELSE ''
+                                    END
+                                    FROM message_attachments ma
+                                    WHERE ma.message_id = lm.id
+                                    ORDER BY ma.slot LIMIT 1)
+                            END
+                     FROM messages lm
+                     WHERE lm.room_id = rs.room_id
+                     ORDER BY lm.sent_ts DESC, lm.sort_seq DESC, lm.id DESC
+                     LIMIT 1) AS last_preview,
+                    (SELECT COALESCE(NULLIF(sc.remark,''), NULLIF(sc.nickname,''), lm.sender)
+                     FROM messages lm
+                     LEFT JOIN contacts sc ON sc.handle = lm.sender
+                     WHERE lm.room_id = rs.room_id
+                     ORDER BY lm.sent_ts DESC, lm.sort_seq DESC, lm.id DESC
+                     LIMIT 1) AS last_sender_name,
+                    (SELECT lm.msg_type
+                     FROM messages lm
+                     WHERE lm.room_id = rs.room_id
+                     ORDER BY lm.sent_ts DESC, lm.sort_seq DESC, lm.id DESC
+                     LIMIT 1) AS last_msg_type
+             FROM room_stats rs
+             LEFT JOIN contacts c ON c.handle = rs.room_id
+             WHERE rs.msg_count > 0
+             ORDER BY (CASE WHEN c.pinned_ts IS NOT NULL AND c.pinned_ts > 0 THEN 1 ELSE 0 END) DESC,
+                      COALESCE(c.pinned_ts, 0) DESC,
+                      rs.last_ts DESC
+             LIMIT ?1"
+        } else {
             "SELECT m.room_id,
                     COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.room_id) AS title,
                     COALESCE(c.kind, 'person') AS kind,
@@ -1613,8 +1712,9 @@ impl ArchiveDb {
              ORDER BY (CASE WHEN c.pinned_ts IS NOT NULL AND c.pinned_ts > 0 THEN 1 ELSE 0 END) DESC,
                       COALESCE(c.pinned_ts, 0) DESC,
                       last_ts DESC
-             LIMIT ?1",
-        )?;
+             LIMIT ?1"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
         let mut rows = stmt.query([limit as i64])?;
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
@@ -3019,27 +3119,43 @@ impl ArchiveDb {
     }
 
     pub fn status_summary(&self) -> Result<StatusSummary> {
-        let messages: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+        let (messages, last_message_ts): (i64, Option<i64>) = if self.has_room_stats() {
+            self.conn.query_row(
+                "SELECT COALESCE(SUM(msg_count), 0), MAX(last_ts) FROM room_stats WHERE msg_count > 0",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+        } else {
+            let m: i64 = self
+                .conn
+                .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+            let ts: Option<i64> =
+                self.conn
+                    .query_row("SELECT MAX(sent_ts) FROM messages", [], |r| r.get(0))?;
+            (m, ts)
+        };
         let contacts: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM contacts", [], |r| r.get(0))?;
-        let blobs_present: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM blobs WHERE status = 'present'",
-            [],
-            |r| r.get(0),
-        )?;
-        let blobs_missing: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM blobs WHERE status = 'missing'",
-            [],
-            |r| r.get(0),
-        )?;
-        let blobs_purged: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM blobs WHERE status = 'purged'",
-            [],
-            |r| r.get(0),
-        )?;
+        let mut blobs_present = 0i64;
+        let mut blobs_missing = 0i64;
+        let mut blobs_purged = 0i64;
+        {
+            let mut st = self
+                .conn
+                .prepare("SELECT status, COUNT(*) FROM blobs GROUP BY status")?;
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                let status: String = r.get(0)?;
+                let cnt: i64 = r.get(1)?;
+                match status.as_str() {
+                    "present" => blobs_present = cnt,
+                    "missing" => blobs_missing = cnt,
+                    "purged" => blobs_purged = cnt,
+                    _ => {}
+                }
+            }
+        }
         let articles_total: i64 =
             self.conn
                 .query_row("SELECT COUNT(*) FROM articles", [], |r| r.get(0))?;
@@ -3054,9 +3170,6 @@ impl ArchiveDb {
         let index_dirty: i64 =
             self.conn
                 .query_row("SELECT COUNT(*) FROM index_dirty", [], |r| r.get(0))?;
-        let last_message_ts: Option<i64> =
-            self.conn
-                .query_row("SELECT MAX(sent_ts) FROM messages", [], |r| r.get(0))?;
         let moments: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM moments", [], |r| r.get(0))
@@ -4846,6 +4959,51 @@ fn ensure_extensions(conn: &Connection) -> Result<()> {
     ] {
         if !cols.iter().any(|c| c == col) {
             conn.execute(ddl, [])?;
+        }
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_blobs_status ON blobs (status);
+         CREATE TABLE IF NOT EXISTS room_stats (
+             room_id    TEXT PRIMARY KEY,
+             msg_count  INTEGER NOT NULL DEFAULT 0,
+             last_ts    INTEGER NOT NULL DEFAULT 0
+         ) STRICT;
+         CREATE TRIGGER IF NOT EXISTS trg_messages_ai_room_stats AFTER INSERT ON messages BEGIN
+             INSERT INTO room_stats (room_id, msg_count, last_ts)
+             VALUES (NEW.room_id, 1, NEW.sent_ts)
+             ON CONFLICT(room_id) DO UPDATE SET
+                 msg_count = msg_count + 1,
+                 last_ts = MAX(last_ts, excluded.last_ts);
+         END;
+         CREATE TRIGGER IF NOT EXISTS trg_messages_ad_room_stats AFTER DELETE ON messages BEGIN
+             UPDATE room_stats
+             SET msg_count = MAX(0, msg_count - 1),
+                 last_ts = COALESCE(
+                     (SELECT MAX(sent_ts) FROM messages WHERE room_id = OLD.room_id),
+                     0
+                 )
+             WHERE room_id = OLD.room_id;
+             DELETE FROM room_stats WHERE room_id = OLD.room_id AND msg_count <= 0;
+         END;",
+    )?;
+    let rs_empty: bool = conn.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM room_stats LIMIT 1)",
+        [],
+        |r| r.get(0),
+    )?;
+    if rs_empty {
+        let has_msgs: bool =
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM messages LIMIT 1)", [], |r| {
+                r.get(0)
+            })?;
+        if has_msgs {
+            conn.execute(
+                "INSERT OR REPLACE INTO room_stats (room_id, msg_count, last_ts)
+                 SELECT room_id, COUNT(*), COALESCE(MAX(sent_ts), 0)
+                 FROM messages
+                 GROUP BY room_id",
+                [],
+            )?;
         }
     }
     Ok(())

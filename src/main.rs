@@ -48,6 +48,9 @@ enum Cmd {
     Ingest {
         /// Input JSONL path (reads stdin when omitted or `-`).
         input: Option<PathBuf>,
+        /// Skip incremental Tantivy indexing after SQLite commit (run `wx-db rebuild` after bulk imports).
+        #[arg(long)]
+        no_index: bool,
     },
     /// Archive an original billing CSV into `objects/` and `statements`.
     ImportCsv {
@@ -290,6 +293,70 @@ enum WechatCmd {
         #[arg(long)]
         since: Option<i64>,
     },
+    /// Read-only diagnostic inspecting an unencrypted iOS Finder backup for WeChat data.
+    IosDoctor {
+        /// Path to the iOS UDID backup folder containing `Manifest.db`.
+        #[arg(long)]
+        backup_dir: PathBuf,
+        #[arg(long)]
+        wxid: String,
+        /// Optional directory containing WCDB Zstd dictionaries (`*.bin` or encrypted `*.zstd`).
+        #[arg(long)]
+        dict_dir: Option<PathBuf>,
+    },
+    /// Standalone local import from an unencrypted iOS Finder backup into `--root`.
+    IosCollect {
+        /// Path to the iOS UDID backup folder containing `Manifest.db`.
+        #[arg(long)]
+        backup_dir: PathBuf,
+        #[arg(long)]
+        wxid: String,
+        #[arg(long)]
+        state: PathBuf,
+        /// Optional directory containing WCDB Zstd dictionaries (`*.bin` or encrypted `*.zstd`).
+        #[arg(long)]
+        dict_dir: Option<PathBuf>,
+        #[arg(long)]
+        since: Option<i64>,
+        /// Stop after importing this many chat tables (useful for 1% sample verification).
+        #[arg(long)]
+        limit_tables: Option<usize>,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Streaming, resumable Mac -> Linux import from an unencrypted iOS Finder backup.
+    IosSync {
+        /// Path to the iOS UDID backup folder containing `Manifest.db`.
+        #[arg(long)]
+        backup_dir: PathBuf,
+        #[arg(long)]
+        wxid: String,
+        #[arg(long)]
+        spool: PathBuf,
+        #[arg(long)]
+        ssh_host: String,
+        #[arg(long)]
+        remote_root: String,
+        #[arg(long, default_value = "wx-db")]
+        remote_bin: String,
+        /// Optional directory containing WCDB Zstd dictionaries (`*.bin` or encrypted `*.zstd`).
+        #[arg(long)]
+        dict_dir: Option<PathBuf>,
+        #[arg(long)]
+        since: Option<i64>,
+        /// Flush staged blobs to remote host once batch size reaches this many MiB.
+        #[arg(long, default_value_t = 512)]
+        batch_mb: u64,
+        /// Flush staged records to remote host once batch reaches this many records.
+        #[arg(long, default_value_t = 20_000)]
+        batch_records: usize,
+        /// Pass `--no-index` to remote `wx-db ingest` (much faster for bulk imports; run `wx-db rebuild` afterward).
+        #[arg(long)]
+        no_index: bool,
+        /// Ignore previous `ios-state.json` checkpoints and re-import all chat tables.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[cfg(feature = "ledger")]
@@ -337,11 +404,15 @@ async fn main() -> Result<()> {
             search::ensure_index_dir(db.paths(), &db.meta().archive_uid)?;
             print_json(db.meta())
         }
-        Cmd::Ingest { input } => {
+        Cmd::Ingest { input, no_index } => {
             let records = read_ingest_records(input)?;
             let mut db = ArchiveDb::open(&cli.root)?;
             let stats = db.ingest_batch(&records)?;
-            let indexed = search::sync_dirty(&db)?;
+            let indexed = if no_index {
+                0
+            } else {
+                search::sync_dirty(&db)?
+            };
             print_json(&serde_json::json!({
                 "stats": stats,
                 "indexed_dirty": indexed,
@@ -472,6 +543,66 @@ async fn main() -> Result<()> {
                     &remote_root,
                     &remote_bin,
                     since,
+                )?;
+                print_json(&rep)
+            }
+            WechatCmd::IosDoctor {
+                backup_dir,
+                wxid,
+                dict_dir,
+            } => {
+                let rep = wechat::ios::ios_doctor(&backup_dir, &wxid, dict_dir.as_deref())?;
+                print_json(&rep)
+            }
+            WechatCmd::IosCollect {
+                backup_dir,
+                wxid,
+                state,
+                dict_dir,
+                since,
+                limit_tables,
+                force,
+            } => {
+                let mut db = ArchiveDb::open(&cli.root)?;
+                let rep = wechat::ios::ios_collect_standalone(
+                    &backup_dir,
+                    &wxid,
+                    &state,
+                    &mut db,
+                    dict_dir.as_deref(),
+                    since,
+                    limit_tables,
+                    force,
+                )?;
+                print_json(&rep)
+            }
+            WechatCmd::IosSync {
+                backup_dir,
+                wxid,
+                spool,
+                ssh_host,
+                remote_root,
+                remote_bin,
+                dict_dir,
+                since,
+                batch_mb,
+                batch_records,
+                no_index,
+                force,
+            } => {
+                let rep = wechat::ios::ios_sync_to_remote(
+                    &backup_dir,
+                    &wxid,
+                    &spool,
+                    &ssh_host,
+                    &remote_root,
+                    &remote_bin,
+                    dict_dir.as_deref(),
+                    since,
+                    batch_mb,
+                    batch_records,
+                    no_index,
+                    force,
                 )?;
                 print_json(&rep)
             }
