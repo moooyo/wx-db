@@ -1,38 +1,88 @@
 #!/usr/bin/env python3
 """Minimal local offline HTTP sidecar providing RapidOCR (/ocr) and whisper.cpp (/transcribe)
 for `wx-db enrich --endpoint`.
+
+Features:
+- Persistent `whisper-server` child process (keeps model resident in GPU/RAM with zero cold-start
+  reload per request), with automatic restart and fallback to `whisper-cli`.
+- Thread-safe pool of RapidOCR workers so concurrent `/ocr` requests scale cleanly across cores.
 """
 
+import atexit
+import http.client
 import io
 import json
 import os
+import queue
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cv2
 import numpy as np
+import onnxruntime as ort
+import rapidocr_onnxruntime.utils as rapid_utils
 from PIL import Image, ImageFile
 from rapidocr_onnxruntime import RapidOCR
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 WHISPER_BIN = os.environ.get("WHISPER_BIN", "/usr/local/bin/whisper-cli")
+WHISPER_SERVER_BIN = os.environ.get("WHISPER_SERVER_BIN", "/usr/local/bin/whisper-server")
+WHISPER_USE_SERVER = os.environ.get("WHISPER_USE_SERVER", "1") != "0"
+WHISPER_SERVER_PORT = int(os.environ.get("WHISPER_SERVER_PORT", "8789"))
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "/models/ggml-small-q5_1.bin")
 WHISPER_LANG = os.environ.get("WHISPER_LANG", "zh")
 WHISPER_THREADS = os.environ.get("WHISPER_THREADS", "6")
+WHISPER_NO_GPU = os.environ.get("WHISPER_NO_GPU", "0") == "1"
+
+OCR_WORKERS = max(1, int(os.environ.get("OCR_WORKERS", "4")))
+OCR_INTRA_THREADS = max(1, int(os.environ.get("OCR_INTRA_THREADS", "2")))
+OCR_MAX_SIDE = max(0, int(os.environ.get("OCR_MAX_SIDE", "0")))
+
 BIND_ADDR = os.environ.get("ENRICH_BIND", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8788"))
 
-_ocr_engine = None
+_ocr_pool_lock = threading.Lock()
+_ocr_pool = None
+
+_whisper_lock = threading.Lock()
+_whisper_proc = None
 
 
-def get_ocr():
-    global _ocr_engine
-    if _ocr_engine is None:
-        _ocr_engine = RapidOCR()
-    return _ocr_engine
+_ORIG_SESSION_OPTIONS = ort.SessionOptions
+
+
+def _patched_session_options():
+    opts = _ORIG_SESSION_OPTIONS()
+    opts.intra_op_num_threads = OCR_INTRA_THREADS
+    opts.inter_op_num_threads = 1
+    return opts
+
+
+def _build_ocr_engine():
+    # rapidocr-onnxruntime does not expose SessionOptions thread counts in its YAML config,
+    # causing ONNX Runtime to spawn 1 thread per host CPU per model with invalid affinity masks
+    # inside containers. Set explicit intra/inter op thread counts on every session it builds.
+    rapid_utils.SessionOptions = _patched_session_options
+    return RapidOCR()
+
+
+def _get_ocr_pool():
+    global _ocr_pool
+    if _ocr_pool is None:
+        with _ocr_pool_lock:
+            if _ocr_pool is None:
+                pool = queue.Queue(maxsize=OCR_WORKERS)
+                for _ in range(OCR_WORKERS):
+                    pool.put(_build_ocr_engine())
+                _ocr_pool = pool
+    return _ocr_pool
 
 
 def run_ocr(raw_bytes: bytes) -> dict:
@@ -43,16 +93,170 @@ def run_ocr(raw_bytes: bytes) -> dict:
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
     else:
         rgb = np.array(Image.open(io.BytesIO(raw_bytes)).convert("RGB"))
-    result, _ = get_ocr()(rgb)
+
+    if OCR_MAX_SIDE > 0:
+        h, w = rgb.shape[:2]
+        longest = max(h, w)
+        if longest > OCR_MAX_SIDE:
+            scale = OCR_MAX_SIDE / float(longest)
+            rgb = cv2.resize(
+                rgb,
+                (max(1, int(w * scale)), max(1, int(h * scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+
+    pool = _get_ocr_pool()
+    engine = pool.get()
+    try:
+        result, _ = engine(rgb)
+    finally:
+        pool.put(engine)
+
     if not result:
         return {"text": ""}
     lines = [str(item[1]).strip() for item in result if len(item) >= 2 and str(item[1]).strip()]
     return {"text": "\n".join(lines)}
 
 
-def run_transcribe(raw_bytes: bytes) -> dict:
-    if not os.path.isfile(WHISPER_MODEL):
-        raise RuntimeError(f"whisper model not found at {WHISPER_MODEL}")
+def _can_use_whisper_server() -> bool:
+    return (
+        WHISPER_USE_SERVER
+        and os.path.isfile(WHISPER_SERVER_BIN)
+        and os.access(WHISPER_SERVER_BIN, os.X_OK)
+        and os.path.isfile(WHISPER_MODEL)
+    )
+
+
+def _port_open(host: str, port: int, timeout: float = 0.5) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _ensure_whisper_server() -> bool:
+    global _whisper_proc
+    if not _can_use_whisper_server():
+        return False
+    with _whisper_lock:
+        if _whisper_proc is not None and _whisper_proc.poll() is None:
+            return True
+        cmd = [
+            WHISPER_SERVER_BIN,
+            "-m",
+            WHISPER_MODEL,
+            "-l",
+            WHISPER_LANG,
+            "-t",
+            WHISPER_THREADS,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(WHISPER_SERVER_PORT),
+        ]
+        if WHISPER_NO_GPU:
+            cmd.append("--no-gpu")
+        print(f"starting whisper-server: {' '.join(cmd)}", flush=True)
+        _whisper_proc = subprocess.Popen(cmd, stdout=sys.stdout, stderr=sys.stderr)
+        deadline = time.monotonic() + 45.0
+        while time.monotonic() < deadline:
+            if _whisper_proc.poll() is not None:
+                print(
+                    f"whisper-server exited early with code {_whisper_proc.returncode}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                _whisper_proc = None
+                return False
+            if _port_open("127.0.0.1", WHISPER_SERVER_PORT):
+                print("whisper-server is ready", flush=True)
+                return True
+            time.sleep(0.2)
+        print("whisper-server timed out waiting for port", file=sys.stderr, flush=True)
+        return False
+
+
+def _stop_whisper_server():
+    global _whisper_proc
+    proc = _whisper_proc
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+atexit.register(_stop_whisper_server)
+
+
+def _encode_multipart(wav_bytes: bytes) -> tuple[bytes, str]:
+    boundary = f"----wxdb{uuid.uuid4().hex}"
+    b = boundary.encode("ascii")
+    parts = [
+        b"--" + b + b"\r\n"
+        b'Content-Disposition: form-data; name="response_format"\r\n\r\n'
+        b"verbose_json\r\n",
+        b"--" + b + b"\r\n"
+        b'Content-Disposition: form-data; name="temperature"\r\n\r\n'
+        b"0.0\r\n",
+        b"--" + b + b"\r\n"
+        b'Content-Disposition: form-data; name="file"; filename="in.wav"\r\n'
+        b"Content-Type: audio/wav\r\n\r\n" + wav_bytes + b"\r\n",
+        b"--" + b + b"--\r\n",
+    ]
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def _parse_whisper_server_json(data: dict) -> dict:
+    segments = []
+    parts = []
+    raw_segs = data.get("segments") or data.get("transcription") or []
+    for item in raw_segs:
+        txt = (item.get("text") or "").strip()
+        if not txt:
+            continue
+        if "offsets" in item and isinstance(item["offsets"], dict):
+            start_ms = int(item["offsets"].get("from", 0))
+            end_ms = int(item["offsets"].get("to", 0))
+        elif "start" in item or "end" in item:
+            start_ms = int(round(float(item.get("start", 0.0)) * 1000.0))
+            end_ms = int(round(float(item.get("end", 0.0)) * 1000.0))
+        else:
+            start_ms = int(item.get("t0", 0)) * 10
+            end_ms = int(item.get("t1", 0)) * 10
+        segments.append({"start_ms": start_ms, "end_ms": end_ms, "text": txt})
+        parts.append(txt)
+    full_text = " ".join(parts).strip() if parts else (data.get("text") or "").strip()
+    return {"text": full_text, "segments": segments}
+
+
+def _run_transcribe_server(raw_bytes: bytes) -> dict:
+    body, content_type = _encode_multipart(raw_bytes)
+    conn = http.client.HTTPConnection("127.0.0.1", WHISPER_SERVER_PORT, timeout=180)
+    try:
+        conn.request(
+            "POST",
+            "/inference",
+            body=body,
+            headers={
+                "Content-Type": content_type,
+                "Content-Length": str(len(body)),
+            },
+        )
+        resp = conn.getresponse()
+        payload = resp.read()
+        if resp.status != 200:
+            raise RuntimeError(
+                f"whisper-server HTTP {resp.status}: {payload.decode('utf-8', 'replace')[:300]}"
+            )
+    finally:
+        conn.close()
+    return _parse_whisper_server_json(json.loads(payload.decode("utf-8")))
+
+
+def _run_transcribe_cli(raw_bytes: bytes) -> dict:
     with tempfile.TemporaryDirectory() as td:
         wav_path = os.path.join(td, "in.wav")
         out_prefix = os.path.join(td, "out")
@@ -73,28 +277,23 @@ def run_transcribe(raw_bytes: bytes) -> dict:
             out_prefix,
             "-np",
         ]
+        if WHISPER_NO_GPU:
+            cmd.append("--no-gpu")
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
         if proc.returncode != 0:
             raise RuntimeError(proc.stderr.decode("utf-8", "replace")[:400])
         json_path = out_prefix + ".json"
         with open(json_path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        segments = []
-        parts = []
-        for item in data.get("transcription") or []:
-            txt = (item.get("text") or "").strip()
-            if not txt:
-                continue
-            off = item.get("offsets") or {}
-            segments.append(
-                {
-                    "start_ms": int(off.get("from", 0)),
-                    "end_ms": int(off.get("to", 0)),
-                    "text": txt,
-                }
-            )
-            parts.append(txt)
-        return {"text": " ".join(parts), "segments": segments}
+        return _parse_whisper_server_json(data)
+
+
+def run_transcribe(raw_bytes: bytes) -> dict:
+    if not os.path.isfile(WHISPER_MODEL):
+        raise RuntimeError(f"whisper model not found at {WHISPER_MODEL}")
+    if _ensure_whisper_server():
+        return _run_transcribe_server(raw_bytes)
+    return _run_transcribe_cli(raw_bytes)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -111,11 +310,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
+            server_ready = _whisper_proc is not None and _whisper_proc.poll() is None
             self._send_json(
                 200,
                 {
                     "ok": True,
                     "whisper_model_ready": os.path.isfile(WHISPER_MODEL),
+                    "whisper_backend": "server" if server_ready else "cli",
+                    "ocr_workers": OCR_WORKERS,
                 },
             )
         else:
@@ -144,5 +346,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    print(f"wx-db-enrich listening on {BIND_ADDR}:{PORT}", flush=True)
+    if _can_use_whisper_server():
+        _ensure_whisper_server()
+    print(
+        f"wx-db-enrich listening on {BIND_ADDR}:{PORT} "
+        f"(ocr_workers={OCR_WORKERS}, ocr_intra_threads={OCR_INTRA_THREADS})",
+        flush=True,
+    )
     ThreadingHTTPServer((BIND_ADDR, PORT), Handler).serve_forever()

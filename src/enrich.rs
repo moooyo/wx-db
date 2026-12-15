@@ -2,10 +2,19 @@
 //!
 //! Invokes a user-configured local CLI command (`--cmd`) or local HTTP endpoint (`--endpoint`).
 //! No AI model or GPU runtime is compiled into `wx-db`.
-use std::{fs, path::Path, process::Command, time::Duration};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+    time::Duration,
+};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 use crate::{db::ArchiveDb, objects, search};
 
@@ -20,6 +29,7 @@ pub struct EnrichOptions {
     pub limit: usize,
     pub force: bool,
     pub min_bytes: u64,
+    pub concurrency: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -71,23 +81,59 @@ pub async fn run_enrich(db: &mut ArchiveDb, opts: &EnrichOptions) -> Result<Enri
         "b.transcript_text"
     };
 
-    let mut sql = "SELECT b.sha256
-         FROM blobs b
-         JOIN message_attachments ma ON ma.blob_sha256 = b.sha256
-         JOIN messages m ON m.id = ma.message_id
-         WHERE b.status = 'present'
-           AND b.bytes >= ?1
-           AND ma.role = ?2
-           AND (?3 = 0 OR m.sent_ts >= ?3)
-           AND (?4 = '' OR m.room_id = ?4)"
-        .to_string();
-    if !opts.force {
-        sql.push_str(&format!(" AND {null_col} IS NULL"));
-    }
-    sql.push_str(" GROUP BY b.sha256 ORDER BY MAX(m.sent_ts) DESC");
-
     let mut state = db.load_local_state()?;
-    let candidates: Vec<String> = {
+    let candidates: Vec<String> = if opts.since.is_none() && opts.room.is_none() {
+        // Fast path: scan `message_attachments` in reverse PK (`message_id DESC`) order and probe
+        // `blobs` by PK without touching the multi-million-row `messages` table or sorting all
+        // un-enriched blobs.
+        let mut sql = "SELECT ma.blob_sha256
+             FROM message_attachments ma
+             CROSS JOIN blobs b ON b.sha256 = ma.blob_sha256
+             WHERE ma.role = ?2
+               AND ma.blob_sha256 IS NOT NULL
+               AND b.status = 'present'
+               AND b.bytes >= ?1"
+            .to_string();
+        if !opts.force {
+            sql.push_str(&format!(" AND {null_col} IS NULL"));
+        }
+        sql.push_str(" ORDER BY ma.message_id DESC");
+
+        let mut stmt = db.conn().prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params![opts.min_bytes as i64, role_filter])?;
+        let mut seen = HashSet::with_capacity(opts.limit.min(1024));
+        let mut out = Vec::with_capacity(opts.limit.min(1024));
+        while let Some(r) = rows.next()? {
+            let sha: String = r.get(0)?;
+            if !seen.insert(sha.clone()) {
+                continue;
+            }
+            let attempt_key = format!("{}:{sha}", opts.kind);
+            if !opts.force && state.enrich_attempts.contains_key(&attempt_key) {
+                continue;
+            }
+            out.push(sha);
+            if out.len() >= opts.limit {
+                break;
+            }
+        }
+        out
+    } else {
+        let mut sql = "SELECT b.sha256
+             FROM blobs b
+             JOIN message_attachments ma ON ma.blob_sha256 = b.sha256
+             JOIN messages m ON m.id = ma.message_id
+             WHERE b.status = 'present'
+               AND b.bytes >= ?1
+               AND ma.role = ?2
+               AND (?3 = 0 OR m.sent_ts >= ?3)
+               AND (?4 = '' OR m.room_id = ?4)"
+            .to_string();
+        if !opts.force {
+            sql.push_str(&format!(" AND {null_col} IS NULL"));
+        }
+        sql.push_str(" GROUP BY b.sha256 ORDER BY MAX(m.sent_ts) DESC");
+
         let mut stmt = db.conn().prepare(&sql)?;
         let mut rows = stmt.query(rusqlite::params![
             opts.min_bytes as i64,
@@ -110,67 +156,124 @@ pub async fn run_enrich(db: &mut ArchiveDb, opts: &EnrichOptions) -> Result<Enri
         out
     };
 
+    let concurrency = opts.concurrency.clamp(1, 32);
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
+        .timeout(Duration::from_secs(180))
+        .pool_max_idle_per_host(concurrency.max(8))
         .build()?;
     let mut report = EnrichReport::default();
 
+    enum WorkerResult {
+        MissingFile,
+        DecodeErr(String),
+        EngineOk(String, Option<String>),
+        EngineErr(String),
+    }
+
+    let sem = Arc::new(Semaphore::new(concurrency));
+    let mut join_set: JoinSet<(String, String, WorkerResult)> = JoinSet::new();
+
     for sha in candidates {
         let attempt_key = format!("{}:{sha}", opts.kind);
-        report.scanned += 1;
         let path = objects::object_path(db.paths(), &sha)?;
-        if !path.is_file() {
-            report.failed += 1;
-            continue;
-        }
+        report.scanned += 1;
 
-        // Normalize WeChat-specific formats before handing to external AI engines:
-        // - `transcript`: SILK v3 -> temporary 16 kHz mono WAV
-        // - `ocr`: raw Annex-B HEVC (WXGF) / HEIC -> temporary PNG
-        let _tmp_guard;
-        let effective_path: &Path = if opts.kind == "transcript" && is_silk_file(&path) {
-            match decode_silk_to_wav16k(&path) {
-                Ok(tmp_wav) => {
-                    _tmp_guard = Some(tmp_wav);
-                    _tmp_guard.as_ref().unwrap().path()
-                }
-                Err(err) => {
-                    state
-                        .enrich_attempts
-                        .insert(attempt_key, format!("err:silk-decode:{err}"));
-                    report.failed += 1;
-                    continue;
-                }
+        let sem_clone = Arc::clone(&sem);
+        let client_clone = client.clone();
+        let kind = opts.kind.clone();
+        let cmd_tpl = opts.cmd.clone();
+        let endpoint = opts.endpoint.clone();
+
+        join_set.spawn(async move {
+            let _permit = sem_clone
+                .acquire_owned()
+                .await
+                .expect("enrich semaphore closed");
+
+            if !path.is_file() {
+                return (sha, attempt_key, WorkerResult::MissingFile);
             }
-        } else if opts.kind == "ocr" && is_hevc_or_heic(&path) {
-            match decode_image_to_png(&path) {
-                Ok(tmp_png) => {
-                    _tmp_guard = Some(tmp_png);
-                    _tmp_guard.as_ref().unwrap().path()
-                }
+
+            // Normalize WeChat-specific formats on a blocking worker thread so CPU decoding
+            // runs in parallel without blocking the async HTTP runtime:
+            // - `transcript`: SILK v3 -> temporary 16 kHz mono WAV
+            // - `ocr`: raw Annex-B HEVC (WXGF) / HEIC -> temporary PNG
+            let decode_path = path.clone();
+            let decode_kind = kind.clone();
+            let prepared = tokio::task::spawn_blocking(
+                move || -> std::result::Result<(PathBuf, Option<tempfile::NamedTempFile>), String> {
+                    if decode_kind == "transcript" && is_silk_file(&decode_path) {
+                        match decode_silk_to_wav16k(&decode_path) {
+                            Ok(tmp) => {
+                                let p = tmp.path().to_path_buf();
+                                Ok((p, Some(tmp)))
+                            }
+                            Err(err) => Err(format!("err:silk-decode:{err}")),
+                        }
+                    } else if decode_kind == "ocr" && is_hevc_or_heic(&decode_path) {
+                        match decode_image_to_png(&decode_path) {
+                            Ok(tmp) => {
+                                let p = tmp.path().to_path_buf();
+                                Ok((p, Some(tmp)))
+                            }
+                            Err(err) => Err(format!("err:img-decode:{err}")),
+                        }
+                    } else {
+                        Ok((decode_path, None))
+                    }
+                },
+            )
+            .await;
+
+            let (effective_path, _tmp_guard) = match prepared {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(msg)) => return (sha, attempt_key, WorkerResult::DecodeErr(msg)),
                 Err(err) => {
-                    state
-                        .enrich_attempts
-                        .insert(attempt_key, format!("err:img-decode:{err}"));
-                    report.failed += 1;
-                    continue;
+                    return (
+                        sha,
+                        attempt_key,
+                        WorkerResult::DecodeErr(format!("err:decode-join:{err}")),
+                    );
                 }
+            };
+
+            let res = if let Some(tpl) = cmd_tpl {
+                let p = effective_path.clone();
+                match tokio::task::spawn_blocking(move || invoke_cli(&tpl, &p)).await {
+                    Ok(r) => r,
+                    Err(e) => Err(anyhow::anyhow!("cli task panicked: {e}")),
+                }
+            } else if let Some(ep) = endpoint {
+                invoke_http(&client_clone, &ep, &effective_path).await
+            } else {
+                Err(anyhow::anyhow!("no engine configured"))
+            };
+
+            let outcome = match res {
+                Ok((text, segments_json)) => WorkerResult::EngineOk(text, segments_json),
+                Err(err) => WorkerResult::EngineErr(format!("err:{err}")),
+            };
+            (sha, attempt_key, outcome)
+        });
+    }
+
+    while let Some(joined) = join_set.join_next().await {
+        let (sha, attempt_key, outcome) = match joined {
+            Ok(v) => v,
+            Err(_) => {
+                report.failed += 1;
+                continue;
             }
-        } else {
-            _tmp_guard = None;
-            &path
         };
-
-        let res = if let Some(cmd_tpl) = &opts.cmd {
-            invoke_cli(cmd_tpl, effective_path)
-        } else if let Some(ep) = &opts.endpoint {
-            invoke_http(&client, ep, effective_path).await
-        } else {
-            bail!("no engine configured");
-        };
-
-        match res {
-            Ok((text, segments_json)) => {
+        match outcome {
+            WorkerResult::MissingFile => {
+                report.failed += 1;
+            }
+            WorkerResult::DecodeErr(msg) | WorkerResult::EngineErr(msg) => {
+                state.enrich_attempts.insert(attempt_key, msg);
+                report.failed += 1;
+            }
+            WorkerResult::EngineOk(text, segments_json) => {
                 let clean = text.trim();
                 if clean.is_empty() {
                     state.enrich_attempts.insert(attempt_key, "empty".into());
@@ -191,12 +294,6 @@ pub async fn run_enrich(db: &mut ArchiveDb, opts: &EnrichOptions) -> Result<Enri
                 state.enrich_attempts.insert(attempt_key, "ok".into());
                 report.enriched += 1;
                 report.messages_reindexed += affected;
-            }
-            Err(err) => {
-                state
-                    .enrich_attempts
-                    .insert(attempt_key, format!("err:{err}"));
-                report.failed += 1;
             }
         }
     }

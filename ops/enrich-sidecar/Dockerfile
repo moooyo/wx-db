@@ -19,10 +19,12 @@ RUN git clone --depth 1 https://github.com/ggml-org/whisper.cpp.git /tmp/whisper
        -DCMAKE_BUILD_TYPE=Release \
        -DBUILD_SHARED_LIBS=OFF \
        -DWHISPER_BUILD_EXAMPLES=ON \
+       -DWHISPER_BUILD_SERVER=ON \
        -DWHISPER_BUILD_TESTS=OFF \
        -DGGML_NATIVE=OFF \
-    && cmake --build /tmp/whisper.cpp/build --target whisper-cli -j"$(nproc)" \
-    && install -m 755 /tmp/whisper.cpp/build/bin/whisper-cli /usr/local/bin/whisper-cli
+    && cmake --build /tmp/whisper.cpp/build --target whisper-cli whisper-server -j"$(nproc)" \
+    && install -m 755 /tmp/whisper.cpp/build/bin/whisper-cli /usr/local/bin/whisper-cli \
+    && install -m 755 /tmp/whisper.cpp/build/bin/whisper-server /usr/local/bin/whisper-server
 
 FROM python:3.11-slim-bookworm
 
@@ -40,6 +42,7 @@ RUN pip install --no-cache-dir \
     rapidocr-onnxruntime
 
 COPY --from=whisper-builder /usr/local/bin/whisper-cli /usr/local/bin/whisper-cli
+COPY --from=whisper-builder /usr/local/bin/whisper-server /usr/local/bin/whisper-server
 COPY server.py /app/server.py
 RUN useradd --system --create-home --uid 1000 --shell /usr/sbin/nologin wxdb \
     && chown -R wxdb:wxdb /app

@@ -123,6 +123,9 @@ enum Cmd {
         force: bool,
         #[arg(long, default_value_t = 10_240)]
         min_bytes: u64,
+        /// Number of concurrent decode + inference requests (1..=32).
+        #[arg(short = 'j', long, default_value_t = 4)]
+        concurrency: usize,
     },
     /// Start the lightweight local read-only Web UI and HTTP JSON API (Token auth enabled by default).
     Web {
@@ -617,6 +620,7 @@ async fn main() -> Result<()> {
             limit,
             force,
             min_bytes,
+            concurrency,
         } => {
             let mut db = ArchiveDb::open(&cli.root)?;
             let opts = EnrichOptions {
@@ -629,6 +633,7 @@ async fn main() -> Result<()> {
                 limit,
                 force,
                 min_bytes,
+                concurrency,
             };
             let rep = enrich::run_enrich(&mut db, &opts).await?;
             print_json(&rep)
