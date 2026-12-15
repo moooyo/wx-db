@@ -1270,8 +1270,9 @@ fn index_msg_media_dirs(
     files_by_name: &mut HashMap<String, PathBuf>,
     msg_thumbs: &mut HashMap<(String, i64), PathBuf>,
 ) {
-    walk_media_dir(&wechat_dir.join("msg/attach"), by_md5, 0);
-    walk_media_dir(&wechat_dir.join("msg/video"), by_md5, 0);
+    walk_media_dir(&wechat_dir.join("msg/attach"), by_md5, files_by_name, 0, false);
+    walk_media_dir(&wechat_dir.join("msg/record"), by_md5, files_by_name, 0, true);
+    walk_media_dir(&wechat_dir.join("msg/video"), by_md5, files_by_name, 0, false);
     walk_file_dir(&wechat_dir.join("msg/file"), files_by_name, 0);
     // Scan `cache/*/Message/<room_md5>/{Bubble,Thumb}/`.
     if let Ok(months) = fs::read_dir(wechat_dir.join("cache")) {
@@ -1289,7 +1290,7 @@ fn index_msg_media_dirs(
                     let room_md5 = r.file_name().to_string_lossy().to_ascii_lowercase();
                     let bubble = rpath.join("Bubble");
                     if bubble.is_dir() {
-                        walk_media_dir(&bubble, by_md5, 0);
+                        walk_media_dir(&bubble, by_md5, files_by_name, 0, false);
                     }
                     let thumb = rpath.join("Thumb");
                     if let Ok(tfiles) = fs::read_dir(&thumb) {
@@ -1313,8 +1314,14 @@ fn index_msg_media_dirs(
     }
 }
 
-fn walk_media_dir(dir: &Path, by_md5: &mut HashMap<String, Vec<PathBuf>>, depth: usize) {
-    if depth > 5 {
+fn walk_media_dir(
+    dir: &Path,
+    by_md5: &mut HashMap<String, Vec<PathBuf>>,
+    files_by_name: &mut HashMap<String, PathBuf>,
+    depth: usize,
+    in_record_dir: bool,
+) {
+    if depth > 7 {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
@@ -1323,20 +1330,38 @@ fn walk_media_dir(dir: &Path, by_md5: &mut HashMap<String, Vec<PathBuf>>, depth:
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_dir() {
-            walk_media_dir(&p, by_md5, depth + 1);
+            let dir_name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let child_is_rec = in_record_dir || dir_name == "rec" || dir_name == "record";
+            walk_media_dir(&p, by_md5, files_by_name, depth + 1, child_is_rec);
         } else if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-            let stem = fname
+            let fl = fname.to_ascii_lowercase();
+            let stem = fl
                 .strip_suffix("_t.dat")
-                .or_else(|| fname.strip_suffix("_b.dat"))
-                .or_else(|| fname.strip_suffix("_h.dat"))
-                .or_else(|| fname.strip_suffix(".dat"))
-                .or_else(|| fname.strip_suffix("_thumb.jpg"))
-                .or_else(|| fname.strip_suffix(".mp4"))
-                .or_else(|| fname.strip_suffix(".jpg"));
+                .or_else(|| fl.strip_suffix("_b.dat"))
+                .or_else(|| fl.strip_suffix("_h.dat"))
+                .or_else(|| fl.strip_suffix("_thumb.dat"))
+                .or_else(|| fl.strip_suffix(".dat"))
+                .or_else(|| fl.strip_suffix("_thumb.jpg"))
+                .or_else(|| fl.strip_suffix("_t.jpg"))
+                .or_else(|| fl.strip_suffix(".mp4"))
+                .or_else(|| fl.strip_suffix(".mov"))
+                .or_else(|| fl.strip_suffix(".jpeg"))
+                .or_else(|| fl.strip_suffix(".jpg"))
+                .or_else(|| fl.strip_suffix(".png"))
+                .or_else(|| fl.strip_suffix(".gif"))
+                .or_else(|| fl.strip_suffix(".webp"));
             if let Some(s) = stem {
-                if s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    by_md5.entry(s.to_ascii_lowercase()).or_default().push(p);
+                let is_md5 = s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
+                if is_md5 || (in_record_dir && !s.is_empty()) {
+                    by_md5.entry(s.to_string()).or_default().push(p.clone());
                 }
+            }
+            if in_record_dir && !fl.ends_with(".dat") {
+                files_by_name.entry(fname.to_string()).or_insert(p);
             }
         }
     }
@@ -1656,6 +1681,15 @@ fn extract_msg_table(
                 if !items.is_empty() {
                     forwarded_json = Some(serde_json::to_string(&items)?);
                 }
+                stage_macos_forwarded_media(
+                    &body_raw,
+                    hardlinks,
+                    files_by_name,
+                    v2_key,
+                    xor_tail,
+                    &mut out.staged_blobs,
+                    &mut attachments,
+                );
             }
 
             // Collect official-account pushes (biz_message_*) and chat-shared articles (sub_type == 5).
@@ -1815,6 +1849,201 @@ fn check_pending_upgrades(
         }
     }
     state.pending_upgrades = keep;
+}
+
+/// Resolve and stage embedded media/file attachments referenced by a `(49, 19)` merged-forward XML
+/// from macOS `msg/attach/.../Rec/`, `msg/record/`, `hardlink.db`, and `msg/file/`.
+fn stage_macos_forwarded_media(
+    xml: &str,
+    hardlinks: &HashMap<String, Vec<PathBuf>>,
+    files_by_name: &HashMap<String, PathBuf>,
+    v2_key: Option<[u8; 16]>,
+    xor_tail: Option<u8>,
+    staged: &mut HashMap<String, Vec<u8>>,
+    attachments: &mut Vec<AttachmentInput>,
+) {
+    let refs = crate::wechat::rich::extract_forwarded_media_refs(xml);
+    if refs.is_empty() {
+        return;
+    }
+
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut slot_idx = 0usize;
+
+    for r in refs {
+        let dedup_key = if !r.dataid.is_empty() {
+            format!("id:{}", r.dataid.to_ascii_lowercase())
+        } else if let Some(m) = &r.fullmd5 {
+            format!("md5:{m}")
+        } else if let Some(f) = &r.filename {
+            format!("file:{f}")
+        } else {
+            continue;
+        };
+        if !seen.insert(dedup_key) {
+            continue;
+        }
+
+        let role = match r.datatype.as_str() {
+            "2" => "image",
+            "3" => "voice",
+            "4" => "video",
+            "8" => "file",
+            _ => continue,
+        };
+
+        let mut cand_paths: Vec<PathBuf> = Vec::new();
+        if let Some(m) = &r.fullmd5 {
+            if let Some(ps) = hardlinks.get(m) {
+                cand_paths.extend(ps.iter().cloned());
+            }
+        }
+        if !r.dataid.is_empty() {
+            if let Some(ps) = hardlinks.get(&r.dataid.to_ascii_lowercase()) {
+                cand_paths.extend(ps.iter().cloned());
+            }
+        }
+        if let Some(fname) = &r.filename {
+            if let Some(fp) = files_by_name.get(fname) {
+                cand_paths.push(fp.clone());
+            }
+        }
+
+        let mut thumb_paths: Vec<PathBuf> = Vec::new();
+        if let Some(tm) = &r.thumb_md5 {
+            if let Some(ps) = hardlinks.get(tm) {
+                thumb_paths.extend(ps.iter().cloned());
+            }
+        }
+
+        let mut best_orig: Option<PathBuf> = None;
+        let mut best_thumb: Option<PathBuf> = None;
+        for p in cand_paths {
+            if !p.is_file() {
+                continue;
+            }
+            let fl = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_thumb = fl.ends_with("_t.dat")
+                || fl.ends_with("_b.dat")
+                || fl.ends_with("_thumb.dat")
+                || fl.ends_with("_thumb.jpg")
+                || fl.ends_with("_t.jpg");
+            if is_thumb {
+                best_thumb.get_or_insert(p);
+            } else if fl.ends_with("_h.dat") || best_orig.is_none() {
+                best_orig = Some(p);
+            }
+        }
+        for p in thumb_paths {
+            if p.is_file() {
+                best_thumb.get_or_insert(p);
+            }
+        }
+
+        let load_file = |p: &Path, expect_image: bool, staged: &mut HashMap<String, Vec<u8>>|
+            -> Option<(String, u64, Option<String>)> {
+            let raw = fs::read(p).ok()?;
+            if raw.is_empty() {
+                return None;
+            }
+            let fl = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let try_decode_img = expect_image
+                || fl.ends_with(".dat")
+                || fl.ends_with(".jpg")
+                || fl.ends_with(".jpeg")
+                || fl.ends_with(".png")
+                || fl.ends_with(".gif")
+                || fl.ends_with(".webp");
+            let (bytes, mime) = if try_decode_img {
+                if let Ok((dec, m)) = decode_dat(&raw, v2_key, xor_tail) {
+                    (dec, Some(m.to_string()))
+                } else if expect_image {
+                    return None;
+                } else {
+                    (raw, guess_forwarded_mime(&fl))
+                }
+            } else {
+                (raw, guess_forwarded_mime(&fl))
+            };
+            let sha = objects::sha256_bytes(&bytes);
+            let len = bytes.len() as u64;
+            staged.entry(sha.clone()).or_insert(bytes);
+            Some((sha, len, mime))
+        };
+
+        // Keep `dataid` in `filename` when available so Web ForwardPopover binds the attachment inline
+        let att_name = if !r.dataid.is_empty() {
+            Some(r.dataid.clone())
+        } else {
+            r.filename.clone()
+        };
+
+        let thumb_sha = best_thumb
+            .as_deref()
+            .and_then(|tp| load_file(tp, true, staged).map(|(s, _, _)| s));
+
+        if let Some(op) = best_orig {
+            if let Some((sha, len, mime)) = load_file(&op, role == "image", staged) {
+                attachments.push(AttachmentInput {
+                    slot: format!("fwd_{slot_idx}"),
+                    role: role.into(),
+                    quality: "original".into(),
+                    blob_sha256: Some(sha),
+                    thumb_sha256: thumb_sha,
+                    bytes: Some(len),
+                    mime,
+                    filename: att_name,
+                    duration_ms: None,
+                    width: None,
+                    height: None,
+                });
+                slot_idx += 1;
+                continue;
+            }
+        }
+
+        if let Some(ts) = thumb_sha {
+            let tlen = staged.get(&ts).map(|b| b.len() as u64);
+            attachments.push(AttachmentInput {
+                slot: format!("fwd_{slot_idx}"),
+                role: role.into(),
+                quality: "thumb".into(),
+                blob_sha256: Some(ts.clone()),
+                thumb_sha256: Some(ts),
+                bytes: tlen,
+                mime: Some("image/jpeg".into()),
+                filename: att_name,
+                duration_ms: None,
+                width: None,
+                height: None,
+            });
+            slot_idx += 1;
+        }
+    }
+}
+
+fn guess_forwarded_mime(fl: &str) -> Option<String> {
+    if fl.ends_with(".mp4") {
+        Some("video/mp4".into())
+    } else if fl.ends_with(".mov") {
+        Some("video/quicktime".into())
+    } else if fl.ends_with(".pdf") {
+        Some("application/pdf".into())
+    } else if fl.ends_with(".wav") {
+        Some("audio/wav".into())
+    } else if fl.ends_with(".mp3") {
+        Some("audio/mpeg".into())
+    } else {
+        None
+    }
 }
 
 fn resolve_media_attachment(
@@ -2375,6 +2604,93 @@ mod tests {
         assert_eq!(msgs[4].sender, "wxid_me");
         assert!(msgs[4].outgoing);
         assert_eq!(msgs[4].text, "note:\nmy own msg");
+        Ok(())
+    }
+
+    #[test]
+    fn macos_forwarded_record_media_stages_rec_images_and_files() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let rec_dir = tmp
+            .path()
+            .join("msg/attach/aabbccdd00112233445566778899aabb/2026-12/Rec/42");
+        fs::create_dir_all(&rec_dir)?;
+
+        // Valid minimal PNG bytes (decode_dat passes through raw PNG directly)
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 125, 79, 255]));
+        let mut png_bytes = Vec::new();
+        img.write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )?;
+        let img2 = image::RgbaImage::from_pixel(2, 2, image::Rgba([180, 68, 43, 255]));
+        let mut png2_bytes = Vec::new();
+        img2.write_to(
+            &mut std::io::Cursor::new(&mut png2_bytes),
+            image::ImageFormat::Png,
+        )?;
+
+        fs::write(rec_dir.join("rec_img_1.dat"), &png_bytes)?;
+        fs::write(rec_dir.join("rec_img_1_t.dat"), &png_bytes)?;
+        fs::write(
+            rec_dir.join("0123456789abcdef0123456789abcdef.dat"),
+            &png2_bytes,
+        )?;
+        fs::write(rec_dir.join("会议纪要.pdf"), b"%PDF-1.4\n% demo\n")?;
+
+        let mut by_md5 = HashMap::new();
+        let mut files_by_name = HashMap::new();
+        let mut msg_thumbs = HashMap::new();
+        index_msg_media_dirs(tmp.path(), &mut by_md5, &mut files_by_name, &mut msg_thumbs);
+
+        let xml = r#"<msg><appmsg><title>群聊的聊天记录</title><recorditem><![CDATA[
+            <recordinfo><datalist>
+                <dataitem datatype="2" dataid="rec_img_1">
+                    <sourcename>林知夏</sourcename>
+                </dataitem>
+                <dataitem datatype="8" dataid="rec_file_1">
+                    <sourcename>王可</sourcename>
+                    <datatitle>会议纪要.pdf</datatitle>
+                </dataitem>
+                <dataitem datatype="17" dataid="rec_nested_1">
+                    <sourcename>陈一舟</sourcename>
+                    <recordxml><recordinfo><datalist>
+                        <dataitem datatype="2" dataid="rec_inner_img">
+                            <sourcename>周屿</sourcename>
+                            <fullmd5>0123456789abcdef0123456789abcdef</fullmd5>
+                        </dataitem>
+                    </datalist></recordinfo></recordxml>
+                </dataitem>
+            </datalist></recordinfo>
+        ]]></recorditem></appmsg></msg>"#;
+
+        let mut staged = HashMap::new();
+        let mut atts = Vec::new();
+        stage_macos_forwarded_media(
+            xml,
+            &by_md5,
+            &files_by_name,
+            None,
+            None,
+            &mut staged,
+            &mut atts,
+        );
+
+        assert_eq!(atts.len(), 3);
+        assert_eq!(atts[0].slot, "fwd_0");
+        assert_eq!(atts[0].role, "image");
+        assert_eq!(atts[0].filename.as_deref(), Some("rec_img_1"));
+        assert!(atts[0].blob_sha256.is_some());
+        assert!(atts[0].thumb_sha256.is_some());
+
+        assert_eq!(atts[1].slot, "fwd_1");
+        assert_eq!(atts[1].role, "file");
+        assert_eq!(atts[1].filename.as_deref(), Some("rec_file_1"));
+        assert_eq!(atts[1].mime.as_deref(), Some("application/pdf"));
+
+        assert_eq!(atts[2].slot, "fwd_2");
+        assert_eq!(atts[2].role, "image");
+        assert_eq!(atts[2].filename.as_deref(), Some("rec_inner_img"));
+        assert!(staged.len() >= 3);
         Ok(())
     }
 }

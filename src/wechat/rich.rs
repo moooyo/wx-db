@@ -838,6 +838,163 @@ fn parse_recordinfo_items_depth(inner_xml: &str, depth: usize) -> Vec<serde_json
     items
 }
 
+/// Media or file reference extracted recursively from a `(49, 19)` merged-forward XML
+/// (including nested `<recordxml>` and CDATA `<recorditem>` layers).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardedMediaRef {
+    pub dataid: String,
+    pub datatype: String,
+    pub fullmd5: Option<String>,
+    pub thumb_md5: Option<String>,
+    pub filename: Option<String>,
+}
+
+/// Recursively collect all image (`2`), voice (`3`), video (`4`), and file (`8`) media
+/// references from a `(49, 19)` merged-forward XML payload.
+pub fn extract_forwarded_media_refs(xml: &str) -> Vec<ForwardedMediaRef> {
+    let mut reader = Reader::from_str(xml);
+    let mut stack = Vec::new();
+    let mut recorditem_xml = String::new();
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                stack.push(String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase());
+            }
+            Ok(Event::End(_)) => {
+                stack.pop();
+            }
+            Ok(Event::Text(e)) => {
+                if stack.last().map(String::as_str) == Some("recorditem") {
+                    if let Ok(t) = e.unescape() {
+                        recorditem_xml.push_str(t.trim());
+                    }
+                }
+            }
+            Ok(Event::CData(e)) => {
+                if stack.last().map(String::as_str) == Some("recorditem") {
+                    recorditem_xml.push_str(String::from_utf8_lossy(e.as_ref()).trim());
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    let mut out = Vec::new();
+    if !recorditem_xml.is_empty() {
+        collect_forwarded_media_depth(&recorditem_xml, 0, &mut out);
+    } else {
+        collect_forwarded_media_depth(xml, 0, &mut out);
+    }
+    out
+}
+
+#[derive(Default)]
+struct MediaRefFrame {
+    datatype: String,
+    dataid: String,
+    fullmd5: String,
+    thumb_md5: String,
+    filename: String,
+    nested_recorditem_xml: String,
+}
+
+fn collect_forwarded_media_depth(inner_xml: &str, depth: usize, out: &mut Vec<ForwardedMediaRef>) {
+    if depth > MAX_FORWARD_NESTING_DEPTH || inner_xml.trim().is_empty() {
+        return;
+    }
+    let mut reader = Reader::from_str(inner_xml);
+    let mut stack: Vec<String> = Vec::new();
+    let mut frames: Vec<MediaRefFrame> = Vec::new();
+    let mut buf = Vec::new();
+
+    let feed = |stack: &[String], frames: &mut [MediaRefFrame], s: &str| {
+        let Some(frame) = frames.last_mut() else {
+            return;
+        };
+        let Some(tag) = stack.last().map(String::as_str) else {
+            return;
+        };
+        match tag {
+            "recorditem" => frame.nested_recorditem_xml.push_str(s),
+            "fullmd5" | "md5" if frame.fullmd5.is_empty() => frame.fullmd5 = s.to_ascii_lowercase(),
+            "thumbfullmd5" | "thumbmd5" if frame.thumb_md5.is_empty() => {
+                frame.thumb_md5 = s.to_ascii_lowercase();
+            }
+            "datatitle" if frame.filename.is_empty() => frame.filename = s.to_string(),
+            _ => {}
+        }
+    };
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                if tag == "dataitem" {
+                    let mut frame = MediaRefFrame::default();
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref().eq_ignore_ascii_case(b"datatype") {
+                            frame.datatype = String::from_utf8_lossy(&a.value).into_owned();
+                        } else if a.key.as_ref().eq_ignore_ascii_case(b"dataid") {
+                            frame.dataid = String::from_utf8_lossy(&a.value).into_owned();
+                        }
+                    }
+                    frames.push(frame);
+                }
+                stack.push(tag);
+            }
+            Ok(Event::End(e)) => {
+                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                if tag == "dataitem" {
+                    if let Some(frame) = frames.pop() {
+                        if matches!(frame.datatype.as_str(), "2" | "3" | "4" | "8")
+                            && (!frame.dataid.is_empty()
+                                || !frame.fullmd5.is_empty()
+                                || !frame.thumb_md5.is_empty()
+                                || !frame.filename.is_empty())
+                        {
+                            out.push(ForwardedMediaRef {
+                                dataid: frame.dataid,
+                                datatype: frame.datatype,
+                                fullmd5: (!frame.fullmd5.is_empty()).then_some(frame.fullmd5),
+                                thumb_md5: (!frame.thumb_md5.is_empty()).then_some(frame.thumb_md5),
+                                filename: (!frame.filename.is_empty()).then_some(frame.filename),
+                            });
+                        }
+                        if !frame.nested_recorditem_xml.is_empty() {
+                            collect_forwarded_media_depth(
+                                &frame.nested_recorditem_xml,
+                                depth + 1,
+                                out,
+                            );
+                        }
+                    }
+                }
+                stack.pop();
+            }
+            Ok(Event::Text(e)) => {
+                if let Ok(t) = e.unescape() {
+                    let s = t.trim();
+                    if !s.is_empty() {
+                        feed(&stack, &mut frames, s);
+                    }
+                }
+            }
+            Ok(Event::CData(e)) => {
+                let raw = String::from_utf8_lossy(e.as_ref());
+                let s = raw.trim();
+                if !s.is_empty() {
+                    feed(&stack, &mut frames, s);
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
