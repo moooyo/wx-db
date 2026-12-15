@@ -6,6 +6,7 @@ import {
   useLocation,
 } from './lib/api';
 import { Lightbox, Rail } from './components/Overlays';
+import { ToastDeck } from './components/Controls';
 import { LoginPage } from './pages/LoginPage';
 import { ChatPage } from './pages/ChatPage';
 import { SearchPage } from './pages/SearchPage';
@@ -39,13 +40,35 @@ export function App() {
   const route = parseRoute(loc.pathname);
   const returnToRef = useRef('/chat');
   const [lightbox, setLightbox] = useState(null);
-  const [toast, setToast] = useState(null);
-  const toastTimerRef = useRef(null);
+  const [toasts, setToasts] = useState([]);
+  const toastSeqRef = useRef(1);
+  const toastPausedRef = useRef(false);
 
-  const showToast = useCallback((msg) => {
-    setToast(msg);
-    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => setToast(null), 2400);
+  const dismissToast = useCallback((id) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const showToast = useCallback((msg, tone) => {
+    const text = String(msg || '');
+    const inferred =
+      tone ||
+      (/失败|错误|无法/.test(text)
+        ? 'error'
+        : /已保存|已导入|已加入|已复制|已导出|已开始/.test(text)
+        ? 'success'
+        : 'default');
+    const id = toastSeqRef.current++;
+    setToasts((prev) => [...prev.slice(-3), { id, message: text, tone: inferred }]);
+    const scheduleRemove = () => {
+      setTimeout(() => {
+        if (toastPausedRef.current) {
+          scheduleRemove();
+          return;
+        }
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, 2800);
+    };
+    scheduleRemove();
   }, []);
 
   useEffect(() => {
@@ -106,7 +129,7 @@ export function App() {
         {route.page === 'articles' && (
           <ArticlesPage articleId={route.articleId} showToast={showToast} />
         )}
-        {route.page === 'ledger' && <LedgerPage subroute={route.subroute} />}
+        {route.page === 'ledger' && <LedgerPage subroute={route.subroute} showToast={showToast} />}
         {route.page === 'archive' && <ArchivePage />}
       </div>
 
@@ -116,11 +139,13 @@ export function App() {
         onLocate={(rid, mid) => navigate(`/chat/${encodeURIComponent(rid)}?around=${mid}`)}
       />
 
-      {toast && (
-        <div class="toast pop-in" role="status" aria-live="polite">
-          {toast}
-        </div>
-      )}
+      <ToastDeck
+        toasts={toasts}
+        onDismiss={dismissToast}
+        onHoverChange={(paused) => {
+          toastPausedRef.current = paused;
+        }}
+      />
     </div>
   );
 }

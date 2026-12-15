@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import {
   BookOpen,
   ExternalLink,
-  Upload,
   RefreshCw,
   ArrowLeft,
   Tag,
@@ -10,6 +9,7 @@ import {
 } from 'lucide-preact';
 import { apiFetch, apiJson, fmtFullDateTime, fmtShortDate, navigate, parseJsonSafe } from '../lib/api';
 import { EmptyState, LoadingState, SegmentedControl } from '../components/Motion';
+import { LiquidDropzone, ReadingTimeBar, TagAutocomplete } from '../components/Controls';
 
 const STATE_LABELS = {
   complete: { label: '已离线', cls: 'jade' },
@@ -28,11 +28,11 @@ export function ArticlesPage({ articleId, showToast }) {
   const [detail, setDetail] = useState(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [queuedIds, setQueuedIds] = useState({});
-  const [dragOver, setDragOver] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [note, setNote] = useState('');
-  const [tagsText, setTagsText] = useState('');
+  const [tags, setTags] = useState([]);
   const fileRef = useRef(null);
+  const readerRef = useRef(null);
 
   const loadList = async (st = filter) => {
     setLoadingList(true);
@@ -65,7 +65,7 @@ export function ArticlesPage({ articleId, showToast }) {
         if (!alive) return;
         setDetail(d);
         setNote(d.note || '');
-        setTagsText(parseJsonSafe(d.tags_json, []).join(', '));
+        setTags(parseJsonSafe(d.tags_json, []));
       })
       .catch(() => alive && setDetail(null))
       .finally(() => alive && setLoadingDetail(false));
@@ -75,7 +75,7 @@ export function ArticlesPage({ articleId, showToast }) {
   }, [articleId]);
 
   const handleImportMhtml = async (file) => {
-    if (!file) return;
+    if (!file) return false;
     try {
       const buf = await file.arrayBuffer();
       const resp = await apiFetch('/api/articles/import-mhtml', {
@@ -87,8 +87,10 @@ export function ArticlesPage({ articleId, showToast }) {
       showToast('已导入 .mhtml 文章');
       await loadList(filter);
       if (res.article_id) navigate(`/articles/${res.article_id}`);
+      return true;
     } catch (e) {
       showToast(`导入失败：${e.message}`);
+      return false;
     }
   };
 
@@ -105,10 +107,6 @@ export function ArticlesPage({ articleId, showToast }) {
 
   const handleSaveNote = async () => {
     if (!detail) return;
-    const tags = tagsText
-      .split(/[,，]/)
-      .map((s) => s.trim())
-      .filter(Boolean);
     await apiJson('/api/annotate', {
       method: 'POST',
       body: {
@@ -198,38 +196,16 @@ export function ArticlesPage({ articleId, showToast }) {
           )}
         </div>
 
-        <input
-          ref={fileRef}
-          type="file"
+        <LiquidDropzone
+          inputRef={fileRef}
           accept=".mhtml,.mht"
-          hidden
-          onChange={(e) => {
-            handleImportMhtml(e.currentTarget.files?.[0]);
-            e.currentTarget.value = '';
-          }}
+          label="导入 .mhtml"
+          hint="拖放文件到此，或点击选取"
+          onFile={handleImportMhtml}
         />
-        <div
-          class={`dropzone ${dragOver ? 'over' : ''}`}
-          role="button"
-          tabIndex={0}
-          onClick={() => fileRef.current?.click()}
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragOver(true);
-          }}
-          onDragLeave={() => setDragOver(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setDragOver(false);
-            handleImportMhtml(e.dataTransfer?.files?.[0]);
-          }}
-        >
-          <Upload size={15} style={{ verticalAlign: '-3px', marginRight: '6px' }} aria-hidden="true" />
-          导入 .mhtml（拖放或点击）
-        </div>
       </aside>
 
-      <main class="articles-reader">
+      <main ref={readerRef} class="articles-reader">
         {!articleId ? (
           <EmptyState icon={BookOpen} text="选择一篇文章开始阅读" />
         ) : loadingDetail ? (
@@ -237,7 +213,14 @@ export function ArticlesPage({ articleId, showToast }) {
         ) : !detail ? (
           <EmptyState icon={BookOpen} text="文章不存在" />
         ) : (
-          <article class="article-prose">
+          <>
+            <ReadingTimeBar
+              scrollRef={readerRef}
+              title={detail.title || detail.canonical_key}
+              publisher={detail.publisher_name || detail.publisher_id}
+              html={detail.safe_html || ''}
+            />
+            <article class="article-prose">
             <div
               style={{
                 display: 'flex',
@@ -356,7 +339,7 @@ export function ArticlesPage({ articleId, showToast }) {
             )}
 
             {editOpen && (
-              <div class="card" style={{ padding: '14px 16px', marginBottom: '18px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              <div class="card pop-in" style={{ padding: '14px 16px', marginBottom: '18px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
                 <textarea
                   rows={2}
                   value={note}
@@ -364,18 +347,16 @@ export function ArticlesPage({ articleId, showToast }) {
                   placeholder="文章备注…"
                   style={{ padding: '8px 10px', borderRadius: '10px', border: 0, background: 'var(--paper)', boxShadow: 'var(--ring)' }}
                 />
-                <input
-                  type="text"
-                  value={tagsText}
-                  onInput={(e) => setTagsText(e.currentTarget.value)}
-                  placeholder="标签（逗号分隔）"
-                  style={{ height: '34px', padding: '0 10px', borderRadius: '10px', border: 0, background: 'var(--paper)', boxShadow: 'var(--ring)' }}
+                <TagAutocomplete
+                  tags={tags}
+                  onChange={setTags}
+                  placeholder="输入文章标签，回车或逗号确认…"
                 />
                 <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
                   <button type="button" class="btn btn-ghost btn-sm" onClick={() => setEditOpen(false)}>
                     取消
                   </button>
-                  <button type="button" class="btn btn-primary btn-sm" onClick={handleSaveNote}>
+                  <button type="button" class="btn btn-primary btn-sm press" onClick={handleSaveNote}>
                     保存
                   </button>
                 </div>
@@ -438,6 +419,7 @@ export function ArticlesPage({ articleId, showToast }) {
               </div>
             )}
           </article>
+          </>
         )}
       </main>
     </div>

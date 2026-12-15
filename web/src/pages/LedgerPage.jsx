@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
 import {
-  Download,
   Receipt,
   ArrowLeftRight,
   Gift,
@@ -11,8 +10,9 @@ import {
 import { apiJson, fmtFullDateTime, fmtMinorMoney, fmtShortDate, navigate } from '../lib/api';
 import { EmptyState, LoadingState, SegmentedControl, SheenCard } from '../components/Motion';
 import { DateRangePillPicker } from '../components/DateRangePicker';
+import { ExportFormatPill, PillCombobox } from '../components/Controls';
 
-export function LedgerPage({ subroute = 'entries' }) {
+export function LedgerPage({ subroute = 'entries', showToast }) {
   const [summary, setSummary] = useState(null);
   const [month, setMonth] = useState('all');
   const [currency, setCurrency] = useState('CNY');
@@ -104,31 +104,20 @@ export function LedgerPage({ subroute = 'entries' }) {
           <div>
             <h1 class="page-title">账单</h1>
           </div>
-          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+          <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
             <DateRangePillPicker
               align="right"
               after={dateRange.after}
               before={dateRange.before}
               onChange={setDateRange}
             />
-            <a
-              href={`/api/ledger/export?format=beancount${
-                dateRange.after ? `&from=${dateRange.after}` : ''
-              }${dateRange.before ? `&to=${dateRange.before}` : ''}`}
-              class="btn btn-secondary press"
-            >
-              <Download size={15} aria-hidden="true" />
-              导出 Beancount
-            </a>
-            <a
-              href={`/api/ledger/export?format=csv${
-                dateRange.after ? `&from=${dateRange.after}` : ''
-              }${dateRange.before ? `&to=${dateRange.before}` : ''}`}
-              class="btn btn-secondary press"
-            >
-              <Download size={15} aria-hidden="true" />
-              导出 CSV
-            </a>
+            <ExportFormatPill
+              from={dateRange.after}
+              to={dateRange.before}
+              onExported={(fmt) =>
+                showToast && showToast(`已开始导出 ${fmt === 'beancount' ? 'Beancount' : 'CSV'} 账单`)
+              }
+            />
           </div>
         </div>
 
@@ -161,27 +150,16 @@ export function LedgerPage({ subroute = 'entries' }) {
               }}
             >
               <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
-                <select
-                  aria-label="选择月份"
+                <PillCombobox
+                  ariaLabel="选择月份"
+                  placeholder="筛选月份…"
                   value={month}
-                  onChange={(e) => setMonth(e.currentTarget.value)}
-                  style={{
-                    height: '36px',
-                    padding: '0 12px',
-                    borderRadius: 'var(--r-ctl)',
-                    border: 0,
-                    background: 'var(--card)',
-                    boxShadow: 'var(--ring)',
-                    fontFamily: 'var(--font-mono)',
-                  }}
-                >
-                  <option value="all">全部月份</option>
-                  {(summary?.months || []).map((m) => (
-                    <option key={m} value={m}>
-                      {m}
-                    </option>
-                  ))}
-                </select>
+                  onChange={setMonth}
+                  options={[
+                    { value: 'all', label: '全部月份' },
+                    ...(summary?.months || []).map((m) => ({ value: m, label: m })),
+                  ]}
+                />
                 {(summary?.currencies || ['CNY']).length > 1 && (
                   <SegmentedControl
                     ariaLabel="币种"

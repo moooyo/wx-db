@@ -37,6 +37,7 @@ import {
 } from '../components/Motion';
 import { Drawer } from '../components/Overlays';
 import { DateRangePillPicker } from '../components/DateRangePicker';
+import { GlassLoupeBars } from '../components/Controls';
 
 const SCOPES = [
   { value: 'all', label: '全部' },
@@ -448,7 +449,6 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
     const m = `${histYear}-${String(i + 1).padStart(2, '0')}`;
     return { ym: m, label: String(i + 1), count: monthFacets[m] || 0 };
   });
-  const maxMonthCount = Math.max(1, ...monthsOfYear.map((x) => x.count));
 
   const topRooms = Object.entries(msgRes?.facets?.room || {})
     .sort((a, b) => b[1] - a[1])
@@ -1048,25 +1048,11 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
                         />
                       </div>
                     </div>
-                    <div class="hist-bars">
-                      {monthsOfYear.map((m) => {
-                        const h = m.count > 0 ? Math.max(10, Math.round((m.count / maxMonthCount) * 68)) : 3;
-                        const active = urlMonth === m.ym;
-                        return (
-                          <button
-                            key={m.ym}
-                            type="button"
-                            class={`hist-col ${active ? 'active' : ''}`}
-                            disabled={m.count === 0}
-                            title={`${m.ym} · ${m.count} 条`}
-                            onClick={() => updateUrl({ month: active ? '' : m.ym })}
-                          >
-                            <span class="hist-bar" style={{ height: `${h}px` }} />
-                            <span class="hist-label">{m.label}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
+                    <GlassLoupeBars
+                      months={monthsOfYear}
+                      activeMonth={urlMonth}
+                      onSelectMonth={(ym) => updateUrl({ month: ym })}
+                    />
                   </div>
 
                   {!msgRes?.hits?.length ? (

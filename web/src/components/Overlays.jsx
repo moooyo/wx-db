@@ -8,14 +8,14 @@ import {
   HardDrive,
   LogOut,
   X,
-  Play,
-  Pause,
   ChevronDown,
   ChevronUp,
   MapPin,
-  Tag,
   ExternalLink,
   Filter,
+  ZoomIn,
+  ZoomOut,
+  Maximize2,
 } from 'lucide-preact';
 import {
   apiJson,
@@ -28,6 +28,7 @@ import {
   parseJsonSafe,
 } from '../lib/api';
 import { Avatar, KindChip } from './Motion';
+import { TagAutocomplete } from './Controls';
 import { ensureLiquidGlassFilter, prefersReducedMotion } from '../lib/liquidGlass';
 
 // ---- Primary Navigation Rail (with spring-physics Liquid Glass Lens) ----
@@ -276,19 +277,52 @@ export function Drawer({ title, subtitle, onClose, footer, children, width }) {
   );
 }
 
-// ---- Media Lightbox ----
+// ---- Media Lightbox with spring zoom/pan & floating liquid-glass pill (ref: motion-picture-zoom-pill) ----
 
 export function Lightbox({ media, onClose, onLocate }) {
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [dragging, setDragging] = useState(false);
+  const dragRef = useRef({ active: false, startX: 0, startY: 0, baseX: 0, baseY: 0, moved: false });
+
   useEffect(() => {
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+  }, [media?.sha256]);
+
+  const applyZoom = (next) => {
+    const clamped = Math.max(1, Math.min(4, Number(next.toFixed(2))));
+    setZoom(clamped);
+    if (clamped <= 1.01) setPan({ x: 0, y: 0 });
+  };
+
+  useEffect(() => {
+    if (!media) return;
     const onKey = (e) => {
       if (e.key === 'Escape') onClose();
+      else if (media.kind !== 'video' && (e.key === '+' || e.key === '=')) {
+        e.preventDefault();
+        setZoom((z) => Math.min(4, Number((z + 0.5).toFixed(2))));
+      } else if (media.kind !== 'video' && e.key === '-') {
+        e.preventDefault();
+        setZoom((z) => {
+          const nz = Math.max(1, Number((z - 0.5).toFixed(2)));
+          if (nz <= 1.01) setPan({ x: 0, y: 0 });
+          return nz;
+        });
+      } else if (media.kind !== 'video' && (e.key === '0' || e.key.toLowerCase() === 'r')) {
+        e.preventDefault();
+        setZoom(1);
+        setPan({ x: 0, y: 0 });
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, [media, onClose]);
 
   if (!media) return null;
   const src = blobUrl(media.sha256);
+  const isVideo = media.kind === 'video';
 
   return (
     <div
@@ -300,36 +334,150 @@ export function Lightbox({ media, onClose, onLocate }) {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      {media.kind === 'video' ? (
-        <video src={src} controls autoPlay />
-      ) : (
-        <img src={src} alt={media.alt || '原图预览'} />
-      )}
-      <div class="lightbox-bar">
+      <div
+        class="lb-stage"
+        onClick={(e) => {
+          if (e.target === e.currentTarget) onClose();
+        }}
+        onWheel={(e) => {
+          if (isVideo) return;
+          e.preventDefault();
+          const step = e.deltaY < 0 ? 0.25 : -0.25;
+          applyZoom(zoom + step);
+        }}
+      >
+        {isVideo ? (
+          <video src={src} controls autoPlay />
+        ) : (
+          <img
+            src={src}
+            alt={media.alt || '原图预览'}
+            draggable={false}
+            class={`lb-img ${zoom > 1 ? 'zoomed' : ''} ${dragging ? 'dragging' : ''}`}
+            style={{
+              transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+            }}
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              if (zoom > 1.05) {
+                applyZoom(1);
+              } else {
+                applyZoom(2.2);
+              }
+            }}
+            onPointerDown={(e) => {
+              if (e.button !== 0 || zoom <= 1) return;
+              e.stopPropagation();
+              e.currentTarget.setPointerCapture?.(e.pointerId);
+              dragRef.current = {
+                active: true,
+                startX: e.clientX,
+                startY: e.clientY,
+                baseX: pan.x,
+                baseY: pan.y,
+                moved: false,
+              };
+              setDragging(true);
+            }}
+            onPointerMove={(e) => {
+              const dg = dragRef.current;
+              if (!dg.active) return;
+              const dx = e.clientX - dg.startX;
+              const dy = e.clientY - dg.startY;
+              if (Math.abs(dx) > 3 || Math.abs(dy) > 3) dg.moved = true;
+              const maxPan = (zoom - 1) * 460;
+              setPan({
+                x: Math.max(-maxPan, Math.min(maxPan, dg.baseX + dx)),
+                y: Math.max(-maxPan, Math.min(maxPan, dg.baseY + dy)),
+              });
+            }}
+            onPointerUp={(e) => {
+              if (!dragRef.current.active) return;
+              dragRef.current.active = false;
+              setDragging(false);
+              e.currentTarget.releasePointerCapture?.(e.pointerId);
+            }}
+            onPointerCancel={() => {
+              dragRef.current.active = false;
+              setDragging(false);
+            }}
+          />
+        )}
+      </div>
+
+      {/* Floating dark liquid-glass zoom & action pill */}
+      <div class="lb-pill pop-in" role="toolbar" aria-label="媒体工具条">
+        {!isVideo && (
+          <>
+            <button
+              type="button"
+              class="lb-btn icon-only press"
+              aria-label="缩小"
+              disabled={zoom <= 1}
+              onClick={() => applyZoom(zoom - 0.5)}
+            >
+              <ZoomOut size={15} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              class="lb-btn lb-pct mono press"
+              aria-label="重置缩放"
+              title="点击恢复 100%"
+              onClick={() => applyZoom(1)}
+            >
+              {Math.round(zoom * 100)}%
+            </button>
+            <button
+              type="button"
+              class="lb-btn icon-only press"
+              aria-label="放大"
+              disabled={zoom >= 4}
+              onClick={() => applyZoom(zoom + 0.5)}
+            >
+              <ZoomIn size={15} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              class="lb-btn icon-only press"
+              aria-label="适应屏幕"
+              title="适应屏幕 (0)"
+              onClick={() => applyZoom(1)}
+            >
+              <Maximize2 size={14} aria-hidden="true" />
+            </button>
+            <span class="lb-sep" aria-hidden="true" />
+          </>
+        )}
         {media.roomId && media.messageId && onLocate && (
           <button
             type="button"
-            class="btn btn-secondary btn-sm press"
+            class="lb-btn press"
             onClick={() => {
               onLocate(media.roomId, media.messageId);
               onClose();
             }}
           >
             <MapPin size={14} aria-hidden="true" />
-            定位到消息
+            定位消息
           </button>
         )}
         <a
           href={blobUrl(media.sha256, { raw: true })}
           target="_blank"
           rel="noopener noreferrer"
-          class="btn btn-secondary btn-sm"
+          class="lb-btn"
         >
           <ExternalLink size={14} aria-hidden="true" />
-          打开原文件
+          原文件
         </a>
-        <button type="button" class="btn btn-primary btn-sm press" onClick={onClose}>
-          关闭
+        <span class="lb-sep" aria-hidden="true" />
+        <button
+          type="button"
+          class="lb-btn icon-only primary press"
+          aria-label="关闭预览"
+          onClick={onClose}
+        >
+          <X size={15} aria-hidden="true" />
         </button>
       </div>
     </div>
@@ -529,15 +677,7 @@ export function ProfilePopover({
 export function MessageDetailPopover({ message, anchorRect, onClose, onUpdated, showToast }) {
   const [note, setNote] = useState(message.note || '');
   const [tags, setTags] = useState(() => parseJsonSafe(message.tags_json, []));
-  const [tagInput, setTagInput] = useState('');
-  const [allTags, setAllTags] = useState([]);
   const [saving, setSaving] = useState(false);
-
-  useEffect(() => {
-    apiJson('/api/tags')
-      .then((t) => setAllTags(t || []))
-      .catch(() => {});
-  }, []);
 
   const saveAnnotations = async () => {
     setSaving(true);
@@ -560,16 +700,6 @@ export function MessageDetailPopover({ message, anchorRect, onClose, onUpdated, 
       setSaving(false);
     }
   };
-
-  const addTag = (raw) => {
-    const clean = raw.trim();
-    if (clean && !tags.includes(clean)) setTags([...tags, clean]);
-    setTagInput('');
-  };
-
-  const suggestions = allTags
-    .filter((t) => !tags.includes(t.tag) && (!tagInput.trim() || t.tag.includes(tagInput.trim())))
-    .slice(0, 6);
 
   return (
     <Popover anchorRect={anchorRect} onClose={onClose} title="消息详情" width={380}>
@@ -669,63 +799,7 @@ export function MessageDetailPopover({ message, anchorRect, onClose, onUpdated, 
           <div class="subtle" style={{ marginBottom: '6px' }}>
             标签
           </div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginBottom: '8px' }}>
-            {tags.map((t) => (
-              <span key={t} class="chip jade">
-                <Tag size={11} aria-hidden="true" />
-                {t}
-                <button
-                  type="button"
-                  aria-label={`移除标签 ${t}`}
-                  style={{ border: 0, background: 'transparent', cursor: 'pointer', padding: 0 }}
-                  onClick={() => setTags(tags.filter((x) => x !== t))}
-                >
-                  ×
-                </button>
-              </span>
-            ))}
-          </div>
-          <div style={{ display: 'flex', gap: '6px' }}>
-            <input
-              type="text"
-              value={tagInput}
-              onInput={(e) => setTagInput(e.currentTarget.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  addTag(tagInput);
-                }
-              }}
-              placeholder="输入标签回车添加"
-              style={{
-                flex: 1,
-                height: '32px',
-                padding: '0 10px',
-                borderRadius: '9px',
-                border: 0,
-                background: 'var(--paper)',
-                boxShadow: 'var(--ring)',
-              }}
-            />
-            <button type="button" class="btn btn-secondary btn-sm" onClick={() => addTag(tagInput)}>
-              添加
-            </button>
-          </div>
-          {suggestions.length > 0 && (
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', marginTop: '6px' }}>
-              {suggestions.map((s) => (
-                <button
-                  key={s.tag}
-                  type="button"
-                  class="chip"
-                  style={{ border: 0, cursor: 'pointer' }}
-                  onClick={() => addTag(s.tag)}
-                >
-                  + {s.tag}
-                </button>
-              ))}
-            </div>
-          )}
+          <TagAutocomplete tags={tags} onChange={setTags} />
         </div>
 
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', paddingTop: '6px' }}>
@@ -790,7 +864,7 @@ const WAVE_42 = [
 export function VoicePlayer({ attachment }) {
   const audioRef = useRef(null);
   const trackRef = useRef(null);
-  const scrubbingRef = useRef(false);
+  const dragRef = useRef({ active: false, startX: 0, moved: false });
   const [playing, setPlaying] = useState(false);
   const [scrubbing, setScrubbing] = useState(false);
   const [curMs, setCurMs] = useState(0);
@@ -801,11 +875,9 @@ export function VoicePlayer({ attachment }) {
   const hasTranscript = Boolean(attachment.transcript_text || segments.length > 0);
   const progress = durMs > 0 ? Math.max(0, Math.min(1, curMs / durMs)) : 0;
 
-  const activeSeg = segments.find((s) => curMs >= (s.start_ms ?? 0) && curMs <= (s.end_ms ?? 0));
-
   const togglePlay = () => {
     const a = audioRef.current;
-    if (!a) return;
+    if (!a || !attachment.blob_sha256) return;
     if (playing) a.pause();
     else a.play().catch(() => {});
   };
@@ -829,7 +901,7 @@ export function VoicePlayer({ attachment }) {
   };
 
   return (
-    <div class="vg-card">
+    <div class={`vg-card ${playing ? 'playing' : ''}`}>
       {attachment.blob_sha256 && (
         <audio
           ref={audioRef}
@@ -847,31 +919,22 @@ export function VoicePlayer({ attachment }) {
             }
           }}
           onTimeUpdate={(e) => {
-            if (!scrubbingRef.current) {
+            if (!dragRef.current.active) {
               setCurMs(Math.round(e.currentTarget.currentTime * 1000));
             }
           }}
         />
       )}
 
-      {/* Centered frosted range/time pill above waveform */}
+      {/* Centered frosted range/time pill above waveform (no play button) */}
       <div class="vg-top-row">
-        <button
-          type="button"
-          class="vg-play press"
-          aria-label={playing ? '暂停语音' : '播放语音'}
-          disabled={!attachment.blob_sha256}
-          onClick={togglePlay}
-        >
-          {playing ? <Pause size={14} aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}
-        </button>
-
+        <span class="vg-spacer" aria-hidden="true" />
         <div class="vg-range-pill mono">
+          {playing && <span class="vg-live-dot" aria-hidden="true" />}
           <span class="vg-time-cur">{fmtDuration(curMs)}</span>
           <span class="subtle">/</span>
           <span class="subtle">{fmtDuration(durMs)}</span>
         </div>
-
         {hasTranscript ? (
           <button
             type="button"
@@ -883,36 +946,50 @@ export function VoicePlayer({ attachment }) {
             {expanded ? <ChevronUp size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
           </button>
         ) : (
-          <span style={{ width: '32px' }} />
+          <span class="vg-spacer" aria-hidden="true" />
         )}
       </div>
 
-      {/* 42-bar waveform stage with luminous played window, sweeping playhead & draggable crystal handle */}
+      {/* 42-bar waveform stage: click directly to play/pause, drag to scrub */}
       <div
         ref={trackRef}
         class="vg-stage"
-        role="slider"
-        aria-label="语音波形进度"
-        aria-valuemin={0}
-        aria-valuemax={durMs || 100}
-        aria-valuenow={curMs}
+        role="button"
+        tabIndex={0}
+        aria-label={playing ? '点击暂停语音，拖动调整进度' : '点击播放语音，拖动调整进度'}
+        title="点击播放 / 暂停，拖动滑块调整进度"
+        onKeyDown={(e) => {
+          if (e.key === ' ' || e.key === 'Enter') {
+            e.preventDefault();
+            togglePlay();
+          }
+        }}
         onPointerDown={(e) => {
+          if (e.button !== 0 || !attachment.blob_sha256) return;
           e.currentTarget.setPointerCapture(e.pointerId);
-          scrubbingRef.current = true;
+          dragRef.current = { active: true, startX: e.clientX, moved: false };
           setScrubbing(true);
-          seekFromClientX(e.clientX);
         }}
         onPointerMove={(e) => {
-          if (scrubbingRef.current) seekFromClientX(e.clientX);
+          const dg = dragRef.current;
+          if (!dg.active) return;
+          if (!dg.moved && Math.abs(e.clientX - dg.startX) > 5) {
+            dg.moved = true;
+          }
+          if (dg.moved) seekFromClientX(e.clientX);
         }}
         onPointerUp={(e) => {
-          if (!scrubbingRef.current) return;
-          scrubbingRef.current = false;
+          const dg = dragRef.current;
+          if (!dg.active) return;
+          dg.active = false;
           setScrubbing(false);
           e.currentTarget.releasePointerCapture?.(e.pointerId);
+          if (!dg.moved) {
+            togglePlay();
+          }
         }}
         onPointerCancel={() => {
-          scrubbingRef.current = false;
+          dragRef.current.active = false;
           setScrubbing(false);
         }}
       >
@@ -943,10 +1020,6 @@ export function VoicePlayer({ attachment }) {
           <span class="vg-crystal" />
         </div>
       </div>
-
-      {activeSeg && !expanded && playing && (
-        <div class="vg-live-caption truncate">{activeSeg.text}</div>
-      )}
 
       {expanded && hasTranscript && (
         <div class="voice-segs">
