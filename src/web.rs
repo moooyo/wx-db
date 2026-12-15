@@ -1375,7 +1375,8 @@ async fn api_message_get(
         let tmap = db.transfer_status_map().unwrap_or_default();
         let smap = db.message_sticker_blobs(&rows).unwrap_or_default();
         let rmap = db.message_reply_previews(&rows).unwrap_or_default();
-        Ok(enrich_messages(rows, &cmap, &tmap, &smap, &rmap)
+        let amap = db.message_article_refs(&rows).unwrap_or_default();
+        Ok(enrich_messages(rows, &cmap, &tmap, &smap, &rmap, &amap)
             .into_iter()
             .next()
             .expect("one message"))
@@ -1396,7 +1397,8 @@ async fn api_message_context(
         let tmap = db.transfer_status_map().unwrap_or_default();
         let smap = db.message_sticker_blobs(&rows).unwrap_or_default();
         let rmap = db.message_reply_previews(&rows).unwrap_or_default();
-        Ok(enrich_messages(rows, &cmap, &tmap, &smap, &rmap))
+        let amap = db.message_article_refs(&rows).unwrap_or_default();
+        Ok(enrich_messages(rows, &cmap, &tmap, &smap, &rmap, &amap))
     }) {
         Ok(v) => Json(v).into_response(),
         Err(e) => not_found_resp(e),
@@ -1453,7 +1455,8 @@ async fn api_room_messages(
         let tmap = db.transfer_status_map().unwrap_or_default();
         let smap = db.message_sticker_blobs(&rows).unwrap_or_default();
         let rmap = db.message_reply_previews(&rows).unwrap_or_default();
-        Ok(enrich_messages(rows, &cmap, &tmap, &smap, &rmap))
+        let amap = db.message_article_refs(&rows).unwrap_or_default();
+        Ok(enrich_messages(rows, &cmap, &tmap, &smap, &rmap, &amap))
     }) {
         Ok(v) => Json(v).into_response(),
         Err(e) => err_resp(e),
@@ -1503,6 +1506,8 @@ struct WebMessageRow {
     sticker_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reply_preview: Option<crate::db::ReplyPreview>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    articles: Vec<crate::db::MessageArticleRef>,
 }
 
 #[derive(Serialize)]
@@ -1534,7 +1539,8 @@ fn resolve_contact(
     }
 }
 
-fn format_transfer_status(kind: &str, code: i64) -> String {
+fn format_transfer_status(kind: &str, code: Option<i64>) -> String {
+    let code = code.unwrap_or(0);
     if kind == "red_envelope" {
         match code {
             1 => "待领取",
@@ -1562,6 +1568,7 @@ fn enrich_messages(
     tmap: &HashMap<(String, i64), (String, i64)>,
     smap: &HashMap<i64, String>,
     rmap: &HashMap<i64, crate::db::ReplyPreview>,
+    amap: &HashMap<i64, Vec<crate::db::MessageArticleRef>>,
 ) -> Vec<WebMessageRow> {
     rows.into_iter()
         .map(|msg| {
@@ -1569,9 +1576,10 @@ fn enrich_messages(
             let transfer_status = msg
                 .server_id
                 .and_then(|sid| tmap.get(&(msg.room_id.clone(), sid)))
-                .map(|(k, code)| format_transfer_status(k, *code));
+                .map(|(k, code)| format_transfer_status(k, Some(*code)));
             let sticker_sha256 = smap.get(&msg.id).cloned();
             let reply_preview = rmap.get(&msg.id).cloned();
+            let articles = amap.get(&msg.id).cloned().unwrap_or_default();
             WebMessageRow {
                 msg,
                 sender_name,
@@ -1579,6 +1587,7 @@ fn enrich_messages(
                 transfer_status,
                 sticker_sha256,
                 reply_preview,
+                articles,
             }
         })
         .collect()
@@ -1648,8 +1657,51 @@ async fn api_solitaires(
     }
 }
 
-async fn api_friend_requests(State(st): State<Arc<WebState>>) -> Response {
-    match ArchiveDb::open_readonly(&st.root).and_then(|db| db.list_friend_requests(100)) {
+#[derive(Deserialize)]
+struct FriendRequestParams {
+    limit: Option<usize>,
+    direction: Option<String>, // in | out
+    q: Option<String>,
+}
+
+async fn api_friend_requests(
+    State(st): State<Arc<WebState>>,
+    AxumQuery(p): AxumQuery<FriendRequestParams>,
+) -> Response {
+    let lim = p.limit.unwrap_or(500).clamp(1, 2_000);
+    let dir = p
+        .direction
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| matches!(*s, "in" | "out"));
+    let q_low = p
+        .q
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .unwrap_or_default();
+    match ArchiveDb::open_readonly(&st.root).and_then(|db| {
+        let mut rows = db.list_friend_requests(lim)?;
+        if let Some(d) = dir {
+            rows.retain(|r| if d == "out" { r.is_sender } else { !r.is_sender });
+        }
+        if !q_low.is_empty() {
+            rows.retain(|r| {
+                r.display_name.to_lowercase().contains(&q_low)
+                    || r.username.to_lowercase().contains(&q_low)
+                    || r.content
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_lowercase()
+                        .contains(&q_low)
+                    || r.remark
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_lowercase()
+                        .contains(&q_low)
+            });
+        }
+        Ok(rows)
+    }) {
         Ok(v) => Json(v).into_response(),
         Err(e) => err_resp(e),
     }
@@ -2029,7 +2081,7 @@ async fn api_transfers(
             let room_title = t.room_id.as_deref().map(|r| resolve_contact(&cmap, r).0);
             let payer_name = t.payer.as_deref().map(|u| resolve_contact(&cmap, u).0);
             let receiver_name = t.receiver.as_deref().map(|u| resolve_contact(&cmap, u).0);
-            let status_text = format_transfer_status(&t.kind, t.status_code.unwrap_or_default());
+            let status_text = format_transfer_status(&t.kind, t.status_code);
             let is_mine = if t.payer.as_deref() == Some(account.as_str()) {
                 true
             } else if t.receiver.as_deref() == Some(account.as_str()) {

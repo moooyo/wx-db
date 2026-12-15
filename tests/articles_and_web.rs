@@ -1185,3 +1185,250 @@ async fn web_redesign_api_endpoints_and_annotations() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn ios_rich_data_web_api_support() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut db = ArchiveDb::init(tmp.path(), "wxid_me")?;
+    let (img_sha, img_len) = objects::put_bytes(db.paths(), &minimal_png())?;
+    let (live_sha, live_len) = objects::put_bytes(db.paths(), b"fake-live-photo-mp4")?;
+
+    db.ingest_batch(&[
+        IngestRecord::Contact(ContactInput {
+            handle: "gh_techweekly".into(),
+            kind: "official".into(),
+            nickname: Some("科技周刊".into()),
+            ..Default::default()
+        }),
+        IngestRecord::Contact(ContactInput {
+            handle: "room_ios".into(),
+            kind: "person".into(),
+            nickname: Some("小林".into()),
+            ..Default::default()
+        }),
+        // 1. Live Photo message: main image + main_live_video (role = live_video)
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_ios:1".into(),
+            source_key: None,
+            room_id: "room_ios".into(),
+            sender: "wxid_me".into(),
+            server_id: Some(1),
+            msg_type: 3,
+            sub_type: 0,
+            sent_ts: 1_700_010_050,
+            sort_seq: 1,
+            outgoing: true,
+            recalled: false,
+            text: String::new(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![
+                AttachmentInput {
+                    slot: "main".into(),
+                    role: "image".into(),
+                    blob_sha256: Some(img_sha),
+                    thumb_sha256: None,
+                    quality: "original".into(),
+                    filename: None,
+                    duration_ms: None,
+                    width: Some(1200),
+                    height: Some(900),
+                    bytes: Some(img_len),
+                    mime: Some("image/png".into()),
+                },
+                AttachmentInput {
+                    slot: "main_live_video".into(),
+                    role: "live_video".into(),
+                    blob_sha256: Some(live_sha),
+                    thumb_sha256: None,
+                    quality: "original".into(),
+                    filename: None,
+                    duration_ms: Some(2500),
+                    width: None,
+                    height: None,
+                    bytes: Some(live_len),
+                    mime: Some("video/mp4".into()),
+                },
+            ],
+        }),
+        // 2. Multi-article brand timeline push in gh_* room
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:gh_techweekly:10".into(),
+            source_key: None,
+            room_id: "gh_techweekly".into(),
+            sender: "gh_techweekly".into(),
+            server_id: Some(10),
+            msg_type: 49,
+            sub_type: 5,
+            sent_ts: 1_700_010_000,
+            sort_seq: 1,
+            outgoing: false,
+            recalled: false,
+            text: "本周头条与次条".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: r#"{"source":"ios_brand_timeline"}"#.into(),
+            attachments: vec![],
+        }),
+        IngestRecord::Article(ArticleInput {
+            canonical_key: "mp:gh:1".into(),
+            publisher_id: "gh_techweekly".into(),
+            publisher_name: Some("科技周刊".into()),
+            title: Some("头条：本地优先架构实践".into()),
+            author: None,
+            published_ts: Some(1_700_010_000),
+            canonical_url: "https://mp.weixin.qq.com/s/gh-1".into(),
+            capture_state: "complete".into(),
+            html_sha256: None,
+            body_text: "本地优先架构详解".into(),
+            assets: BTreeMap::new(),
+            force: false,
+            ref_msg_key: Some("srv:gh_techweekly:10".into()),
+            ref_item_index: 0,
+        }),
+        IngestRecord::Article(ArticleInput {
+            canonical_key: "mp:gh:2".into(),
+            publisher_id: "gh_techweekly".into(),
+            publisher_name: Some("科技周刊".into()),
+            title: Some("次条：SQLite 索引调优".into()),
+            author: None,
+            published_ts: Some(1_700_010_000),
+            canonical_url: "https://mp.weixin.qq.com/s/gh-2".into(),
+            capture_state: "pending".into(),
+            html_sha256: None,
+            body_text: String::new(),
+            assets: BTreeMap::new(),
+            force: false,
+            ref_msg_key: Some("srv:gh_techweekly:10".into()),
+            ref_item_index: 1,
+        }),
+        // 3. iOS red envelope with status_code = NULL
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_ios:2".into(),
+            source_key: None,
+            room_id: "room_ios".into(),
+            sender: "room_ios".into(),
+            server_id: Some(2),
+            msg_type: 49,
+            sub_type: 2001,
+            sent_ts: 1_700_010_100,
+            sort_seq: 2,
+            outgoing: false,
+            recalled: false,
+            text: "[微信红包] 新年快乐".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![],
+        }),
+        IngestRecord::Transfer(TransferInput {
+            transfer_id: "hb:ios_999".into(),
+            kind: "red_envelope".into(),
+            room_id: Some("room_ios".into()),
+            payer: Some("room_ios".into()),
+            receiver: Some("wxid_me".into()),
+            server_id: Some(2),
+            status_code: None,
+            begin_ts: Some(1_700_010_100),
+            modified_ts: None,
+            raw_json: Some(r#"{"ios_status":1}"#.into()),
+        }),
+        // 4. Historical stranger friend request with remark (fromnickname) & scene
+        IngestRecord::FriendRequest(wx_db::db::FriendRequestInput {
+            username: "v3_abc123@stranger".into(),
+            req_type: Some(1),
+            ts: 1_700_010_200,
+            content: Some("你好，我是摄影群里的阿杰".into()),
+            is_sender: false,
+            scene: Some(14),
+            remark: Some("阿杰".into()),
+            labels_json: None,
+        }),
+    ])?;
+
+    let a1: i64 = db
+        .conn()
+        .query_row("SELECT id FROM articles WHERE canonical_key = 'mp:gh:1'", [], |r| r.get(0))?;
+    let a2: i64 = db
+        .conn()
+        .query_row("SELECT id FROM articles WHERE canonical_key = 'mp:gh:2'", [], |r| r.get(0))?;
+    drop(db);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let router = web::build_router(tmp.path().to_path_buf())?;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let client = reqwest::Client::new();
+
+    // 1. Live Photo attachments preserved; live_video excluded from room video tab
+    let ios_msgs: serde_json::Value = client
+        .get(format!("http://{addr}/api/rooms/room_ios/messages"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let lp = ios_msgs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["msg_type"] == 3)
+        .unwrap();
+    assert_eq!(lp["attachments"][0]["slot"], "main");
+    assert_eq!(lp["attachments"][1]["slot"], "main_live_video");
+    assert_eq!(lp["attachments"][1]["role"], "live_video");
+
+    let video_tab: serde_json::Value = client
+        .get(format!("http://{addr}/api/rooms/room_ios/media?kind=video"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(video_tab["total"], 0);
+
+    // 2. Multi-article gh_* push returns ordered `articles[]`
+    let gh_msgs: serde_json::Value = client
+        .get(format!("http://{addr}/api/rooms/gh_techweekly/messages"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let arts = gh_msgs[0]["articles"].as_array().unwrap();
+    assert_eq!(arts.len(), 2);
+    assert_eq!(arts[0]["article_id"], a1);
+    assert_eq!(arts[1]["article_id"], a2);
+
+    // 3. iOS red envelope with NULL status_code defaults cleanly to "红包"
+    let rp_msg = ios_msgs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["sub_type"] == 2001)
+        .unwrap();
+    assert_eq!(rp_msg["transfer_status"], "红包");
+    let tr_res: serde_json::Value = client
+        .get(format!("http://{addr}/api/transfers?kind=red_envelope"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(tr_res["items"][0]["status_text"], "红包");
+
+    // 4. Friend requests prioritize remark over @stranger username and support filtering
+    let frs: serde_json::Value = client
+        .get(format!("http://{addr}/api/friend-requests?limit=200&direction=in&q=阿杰"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(frs.as_array().unwrap().len(), 1);
+    assert_eq!(frs[0]["display_name"], "阿杰");
+    assert_eq!(frs[0]["scene"], 14);
+
+    Ok(())
+}

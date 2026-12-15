@@ -1,7 +1,35 @@
 import { useEffect, useState } from 'preact/hooks';
-import { HardDrive, ShieldCheck, Cpu, Smile, UserPlus, ListOrdered } from 'lucide-preact';
+import { ShieldCheck, Cpu, Smile, UserPlus, ListOrdered, Search, X } from 'lucide-preact';
 import { apiJson, blobUrl, fmtFullDateTime, fmtShortDate, fmtTime } from '../lib/api';
 import { Avatar, EmptyState, LoadingState, Odometer, SegmentedControl } from '../components/Motion';
+
+const SCENE_LABELS = {
+  1: 'QQ 号',
+  3: '搜索微信号',
+  6: '手机通讯录',
+  8: '群聊',
+  13: '手机通讯录',
+  14: '群聊',
+  15: '搜索手机号',
+  17: '名片分享',
+  18: '附近的人',
+  25: '漂流瓶',
+  29: '摇一摇',
+  30: '扫一扫',
+  48: '雷达加朋友',
+  65: '企业微信',
+  1000003: '搜索微信号',
+  1000014: '群聊',
+  1000015: '搜索手机号',
+  1000017: '名片分享',
+  1000030: '扫一扫',
+  1000065: '企业微信',
+};
+
+function formatFriendScene(scene) {
+  if (scene == null || scene === 0) return null;
+  return SCENE_LABELS[scene] || `来源 #${scene}`;
+}
 
 export function ArchivePage() {
   const [status, setStatus] = useState(null);
@@ -10,6 +38,8 @@ export function ArchivePage() {
   const [emoticons, setEmoticons] = useState([]);
   const [activePkg, setActivePkg] = useState('');
   const [requests, setRequests] = useState([]);
+  const [reqDir, setReqDir] = useState('all');
+  const [reqQ, setReqQ] = useState('');
   const [solitaires, setSolitaires] = useState([]);
   const [loading, setLoading] = useState(true);
 
@@ -19,7 +49,7 @@ export function ArchivePage() {
       apiJson('/api/status'),
       apiJson('/api/emoticons/packages'),
       apiJson('/api/emoticons?limit=120'),
-      apiJson('/api/friend-requests'),
+      apiJson('/api/friend-requests?limit=500'),
       apiJson('/api/solitaires'),
     ])
       .then(([st, pkgs, ems, reqs, sols]) => {
@@ -190,7 +220,7 @@ export function ArchivePage() {
             onChange={setTab}
             items={[
               { value: 'emoticons', label: '表情', count: emoticons.length },
-              { value: 'requests', label: '好友申请', count: requests.length },
+              { value: 'requests', label: '好友验证', count: requests.length },
               { value: 'solitaires', label: '群接龙', count: solitaires.length },
             ]}
           />
@@ -266,36 +296,96 @@ export function ArchivePage() {
 
         {tab === 'requests' && (
           <div class="card" style={{ padding: '16px 20px' }}>
-            {requests.length === 0 ? (
-              <EmptyState icon={UserPlus} text="暂无好友申请记录" />
-            ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                {requests.map((r) => (
-                  <div
-                    key={r.id}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '12px',
-                      padding: '10px 12px',
-                      borderRadius: '12px',
-                      background: 'var(--paper)',
-                    }}
-                  >
-                    <Avatar id={r.username} name={r.display_name} sha256={r.avatar_sha256} size={36} />
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ fontWeight: 600 }}>{r.display_name}</div>
-                      <div class="muted" style={{ fontSize: 'var(--fs-meta)' }}>
-                        {r.content || '请求添加好友'}
-                      </div>
-                    </div>
-                    <span class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
-                      {fmtShortDate(r.ts)}
-                    </span>
-                  </div>
-                ))}
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '10px', marginBottom: '14px' }}>
+              <div style={{ width: '240px' }}>
+                <SegmentedControl
+                  ariaLabel="好友验证方向"
+                  value={reqDir}
+                  onChange={setReqDir}
+                  items={[
+                    { value: 'all', label: '全部' },
+                    { value: 'in', label: '收到' },
+                    { value: 'out', label: '我发出' },
+                  ]}
+                />
               </div>
-            )}
+              <div class="find-field" style={{ width: 'min(260px, 100%)', borderRadius: '9999px' }}>
+                <Search size={14} class="subtle" aria-hidden="true" />
+                <input
+                  type="text"
+                  value={reqQ}
+                  onInput={(e) => setReqQ(e.currentTarget.value)}
+                  placeholder="搜索昵称、验证语…"
+                  aria-label="筛选好友验证记录"
+                />
+                {reqQ && (
+                  <button type="button" class="icon-btn" style={{ width: '22px', height: '22px' }} aria-label="清空" onClick={() => setReqQ('')}>
+                    <X size={13} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {(() => {
+              const qLow = reqQ.trim().toLowerCase();
+              const filteredReqs = requests.filter((r) => {
+                if (reqDir === 'in' && r.is_sender) return false;
+                if (reqDir === 'out' && !r.is_sender) return false;
+                if (!qLow) return true;
+                const name = (r.display_name || r.remark || r.username || '').toLowerCase();
+                const content = (r.content || '').toLowerCase();
+                const scene = (formatFriendScene(r.scene) || '').toLowerCase();
+                return name.includes(qLow) || content.includes(qLow) || scene.includes(qLow);
+              });
+
+              if (filteredReqs.length === 0) {
+                return <EmptyState icon={UserPlus} text="暂无匹配的好友验证记录" />;
+              }
+
+              return (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                  {filteredReqs.map((r) => {
+                    const isStranger = r.username?.endsWith('@stranger');
+                    const title =
+                      r.display_name && r.display_name !== r.username
+                        ? r.display_name
+                        : r.remark || (isStranger ? '陌生人' : r.username);
+                    const sceneLabel = formatFriendScene(r.scene);
+                    return (
+                      <div
+                        key={r.id}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'flex-start',
+                          gap: '12px',
+                          padding: '11px 14px',
+                          borderRadius: '14px',
+                          background: 'var(--sunken)',
+                        }}
+                      >
+                        <Avatar id={r.username} name={title} sha256={r.avatar_sha256} size={38} />
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '6px' }}>
+                            <strong style={{ color: 'var(--ink)' }}>{title}</strong>
+                            <span class={`chip ${r.is_sender ? 'jade' : ''}`}>
+                              {r.is_sender ? '我发出' : '收到'}
+                            </span>
+                            {sceneLabel && <span class="chip">{sceneLabel}</span>}
+                            {isStranger && <span class="chip">陌生人</span>}
+                          </div>
+                          <div class="muted" style={{ fontSize: 'var(--fs-meta)', marginTop: '4px', lineHeight: 1.5 }}>
+                            {r.content || '请求添加好友'}
+                          </div>
+                        </div>
+                        <span class="mono subtle" style={{ fontSize: 'var(--fs-micro)', whiteSpace: 'nowrap', marginTop: '2px' }}>
+                          {fmtShortDate(r.ts)}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })()}
           </div>
         )}
 

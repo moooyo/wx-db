@@ -522,6 +522,13 @@
   color: #FFFFFF;
 }
 .lb-btn.primary:hover { background: rgba(255, 255, 255, .26); }
+.lb-btn.live-on {
+  background: rgba(10, 125, 79, .78);
+  color: #FFFFFF;
+}
+.lb-btn.live-on:hover {
+  background: rgba(10, 125, 79, .92);
+}
 .lb-pct {
   min-width: 48px;
   text-align: center;

@@ -2,6 +2,7 @@
  * Clean-room Dinggao-archetype rich message renderers covering every WeChat
  * message variant supported by `src/wechat/rich.rs`.
  */
+import { useRef, useState } from 'preact/hooks';
 import {
   BookOpen,
   Gift,
@@ -19,10 +20,89 @@ import {
   ArrowUpRight,
   ScanText,
   CornerUpLeft,
+  CircleDot,
 } from 'lucide-preact';
 import { blobUrl, fmtBytes, navigate, parseJsonSafe } from '../lib/api';
 import { Avatar, SheenCard } from './Motion';
 import { VoicePlayer } from './Overlays';
+
+const ARTICLE_STATE_CHIP = {
+  complete: { label: '已离线', cls: 'jade' },
+  pending: { label: '待抓取', cls: 'warn' },
+  partial: { label: '部分保存', cls: 'warn' },
+  blocked: { label: '被拦截', cls: 'danger' },
+  failed: { label: '抓取失败', cls: 'danger' },
+  deleted: { label: '已删除', cls: 'kind-recalled' },
+};
+
+function LivePhotoCard({ imageSha, liveVideoSha, onOpenLightbox }) {
+  const videoRef = useRef(null);
+  const [liveActive, setLiveActive] = useState(false);
+  const [withSound, setWithSound] = useState(false);
+
+  const startLive = (unmuted = false) => {
+    setWithSound(unmuted);
+    setLiveActive(true);
+    requestAnimationFrame(() => {
+      const v = videoRef.current;
+      if (!v) return;
+      v.muted = !unmuted;
+      v.currentTime = 0;
+      v.play().catch(() => {
+        v.muted = true;
+        v.play().catch(() => {});
+      });
+    });
+  };
+
+  const stopLive = () => {
+    const v = videoRef.current;
+    if (v) {
+      v.pause();
+      v.currentTime = 0;
+    }
+    setLiveActive(false);
+    setWithSound(false);
+  };
+
+  return (
+    <SheenCard
+      className={`msg-img-card rm-live-card ${liveActive ? 'playing' : ''}`}
+      onMouseEnter={() => liveVideoSha && startLive(false)}
+      onMouseLeave={() => liveVideoSha && stopLive()}
+      onClick={onOpenLightbox}
+    >
+      <img src={blobUrl(imageSha, { thumb: 480 })} alt="实况照片" loading="lazy" />
+      {liveVideoSha && (
+        <>
+          <video
+            ref={videoRef}
+            class={`rm-live-video ${liveActive ? 'visible' : ''}`}
+            src={blobUrl(liveVideoSha)}
+            muted={!withSound}
+            playsInline
+            loop
+            preload="metadata"
+          />
+          <button
+            type="button"
+            class={`rm-live-badge ${liveActive ? 'active' : ''}`}
+            aria-label={liveActive ? '停止播放实况' : '播放实况照片'}
+            title="悬停或点击播放实况"
+            onClick={(e) => {
+              e.stopPropagation();
+              if (liveActive) stopLive();
+              else startLive(true);
+            }}
+          >
+            <CircleDot size={12} aria-hidden="true" />
+            <span>实况</span>
+          </button>
+        </>
+      )}
+    </SheenCard>
+  );
+}
 
 function parseTransferDisplay(text) {
   const m = /^\[([^\]]+)\]\s*(.*)$/.exec(text || '');
@@ -330,20 +410,77 @@ export function RichMessageBody({
       );
     }
 
-    // 13. Article / Link Card (49, 4/5/24/44/53/68/92/135) -> Editorial Share Card
-    if (m.msg_type === 49 && [4, 5, 24, 44, 53, 68, 92, 135].includes(m.sub_type)) {
+    // 13. Article / Subscription Feed Push (single or multi-article via m.articles, or 49 link subtypes)
+    if (
+      (m.articles && m.articles.length > 0) ||
+      (m.msg_type === 49 && [4, 5, 24, 44, 53, 68, 92, 135].includes(m.sub_type))
+    ) {
+      const arts = m.articles || [];
+      if (arts.length > 1) {
+        const hero = arts[0];
+        const rest = arts.slice(1);
+        const heroSt = ARTICLE_STATE_CHIP[hero.capture_state] || { label: hero.capture_state, cls: '' };
+        return (
+          <div class="rm-digest">
+            <button
+              type="button"
+              class="rm-digest-hero press"
+              onClick={() => navigate(`/articles/${hero.article_id}`)}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                <span class="rm-digest-pub">
+                  <BookOpen size={13} aria-hidden="true" />
+                  {hero.publisher_name || '订阅号推送'}
+                  <span class="mono subtle">· {arts.length} 篇</span>
+                </span>
+                <span class={`chip ${heroSt.cls}`}>{heroSt.label}</span>
+              </div>
+              <div class="serif rm-digest-title">{hero.title || '头条文章'}</div>
+              {hero.digest && <div class="rm-digest-sub">{hero.digest}</div>}
+            </button>
+            <div class="rm-digest-list">
+              {rest.map((art) => {
+                const st = ARTICLE_STATE_CHIP[art.capture_state] || { label: art.capture_state, cls: '' };
+                return (
+                  <button
+                    key={`${art.article_id}-${art.item_index}`}
+                    type="button"
+                    class="rm-digest-item"
+                    onClick={() => navigate(`/articles/${art.article_id}`)}
+                  >
+                    <span class="rm-digest-item-title">{art.title || art.canonical_url}</span>
+                    <span class={`chip ${st.cls}`}>{st.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        );
+      }
+      const single = arts[0];
+      const st = single
+        ? ARTICLE_STATE_CHIP[single.capture_state] || { label: single.capture_state, cls: '' }
+        : { label: '链接', cls: '' };
       return (
-        <SheenCard className="rm-article" onClick={() => navigate('/articles')}>
+        <SheenCard
+          className="rm-article"
+          onClick={() => navigate(single ? `/articles/${single.article_id}` : '/articles')}
+        >
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: 'var(--fs-micro)', color: 'var(--subtle)' }}>
               <BookOpen size={13} aria-hidden="true" />
-              公众号文章
+              {single?.publisher_name || '公众号文章'}
             </span>
-            <span class="chip jade">已离线</span>
+            <span class={`chip ${st.cls}`}>{st.label}</span>
           </div>
           <div class="serif" style={{ fontSize: 'var(--fs-article)', fontWeight: 600, color: 'var(--ink)', lineHeight: 1.4 }}>
-            {m.text || '文章链接'}
+            {single?.title || m.text || '文章链接'}
           </div>
+          {single?.digest && (
+            <div class="subtle" style={{ fontSize: 'var(--fs-meta)', lineHeight: 1.5 }}>
+              {single.digest}
+            </div>
+          )}
         </SheenCard>
       );
     }
@@ -378,47 +515,73 @@ export function RichMessageBody({
 
       {renderPrimary()}
 
-      {/* Attachments: image (split-prism + OCR unblur), voice (EQ scrubber), video, file (download bar) */}
-      {(m.attachments || []).map((a) => {
-        if (a.role === 'image') {
-          const sha = a.blob_sha256 || a.thumb_sha256;
-          const ocrKey = `${m.id}-${a.slot}`;
-          return (
-            <div key={a.slot} class="msg-img-wrap">
-              {sha ? (
-                <SheenCard
-                  className="msg-img-card"
-                  onClick={() =>
-                    onOpenLightbox({
-                      sha256: a.blob_sha256 || sha,
-                      kind: 'image',
-                      roomId,
-                      messageId: m.id,
-                    })
-                  }
-                >
-                  <img src={blobUrl(sha, { thumb: 480 })} alt="图片" loading="lazy" />
-                </SheenCard>
-              ) : (
-                <span class="chip">图片未离线</span>
-              )}
-              {a.ocr_text && (
-                <div>
-                  <button
-                    type="button"
-                    class="chip kind-ocr press"
-                    style={{ border: 0, cursor: 'pointer' }}
-                    onClick={() => onToggleOcr(ocrKey)}
-                  >
-                    <ScanText size={11} aria-hidden="true" />
-                    {ocrOpen[ocrKey] ? '收起图片文字' : '图片文字'}
-                  </button>
-                  {ocrOpen[ocrKey] && <div class="rm-ocr-reveal">{a.ocr_text}</div>}
-                </div>
-              )}
-            </div>
-          );
-        }
+      {/* Attachments: image (+ paired Live Photo video), voice, video, file */}
+      {(() => {
+        const liveVideo = (m.attachments || []).find(
+          (x) => x.role === 'live_video' || x.slot === 'main_live_video'
+        );
+        return (m.attachments || []).map((a) => {
+          // Live Photo video is paired onto the main image card — never render as a standalone file row
+          if (a.role === 'live_video' || a.slot === 'main_live_video') {
+            return null;
+          }
+
+          if (a.role === 'image') {
+            const sha = a.blob_sha256 || a.thumb_sha256;
+            const ocrKey = `${m.id}-${a.slot}`;
+            const pairedLiveSha = liveVideo?.blob_sha256 || null;
+            return (
+              <div key={a.slot} class="msg-img-wrap">
+                {sha ? (
+                  pairedLiveSha ? (
+                    <LivePhotoCard
+                      imageSha={sha}
+                      liveVideoSha={pairedLiveSha}
+                      onOpenLightbox={() =>
+                        onOpenLightbox({
+                          sha256: a.blob_sha256 || sha,
+                          liveVideoSha256: pairedLiveSha,
+                          kind: 'image',
+                          roomId,
+                          messageId: m.id,
+                        })
+                      }
+                    />
+                  ) : (
+                    <SheenCard
+                      className="msg-img-card"
+                      onClick={() =>
+                        onOpenLightbox({
+                          sha256: a.blob_sha256 || sha,
+                          kind: 'image',
+                          roomId,
+                          messageId: m.id,
+                        })
+                      }
+                    >
+                      <img src={blobUrl(sha, { thumb: 480 })} alt="图片" loading="lazy" />
+                    </SheenCard>
+                  )
+                ) : (
+                  <span class="chip">图片未离线</span>
+                )}
+                {a.ocr_text && (
+                  <div>
+                    <button
+                      type="button"
+                      class="chip kind-ocr press"
+                      style={{ border: 0, cursor: 'pointer' }}
+                      onClick={() => onToggleOcr(ocrKey)}
+                    >
+                      <ScanText size={11} aria-hidden="true" />
+                      {ocrOpen[ocrKey] ? '收起图片文字' : '图片文字'}
+                    </button>
+                    {ocrOpen[ocrKey] && <div class="rm-ocr-reveal">{a.ocr_text}</div>}
+                  </div>
+                )}
+              </div>
+            );
+          }
 
         if (a.role === 'voice') {
           return <VoicePlayer key={a.slot} attachment={a} />;
@@ -516,7 +679,8 @@ export function RichMessageBody({
             </div>
           </a>
         );
-      })}
+      });
+      })()}
     </>
   );
 }

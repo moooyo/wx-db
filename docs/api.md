@@ -167,7 +167,7 @@ Fetches chronological messages for a room using bidirectional keyset pagination 
 | `after_ts`, `after_seq`, `after_id` | integer | no | Load newer messages strictly after cursor |
 | `around` | integer | no | Center window on `messages.id` |
 
-Response items include message fields, `sender_name`, `sender_avatar`, optional `transfer_status`, `sticker_sha256`, `reply_preview`, and `attachments[]` (with `bytes`, `mime`, `width`, `height`, `ocr_text`, `transcript_text`, `transcript_segments_json`).
+Response items include message fields, `sender_name`, `sender_avatar`, optional `transfer_status`, `sticker_sha256`, `reply_preview`, optional `articles[]` (ordered by `item_index` for single or multi-article subscription feed pushes), and `attachments[]` (with `bytes`, `mime`, `width`, `height`, `ocr_text`, `transcript_text`, `transcript_segments_json`; Live Photo messages pair `slot = "main"` `role = "image"` with `slot = "main_live_video"` `role = "live_video"`).
 
 ### `GET /api/messages/{id}`
 
@@ -281,7 +281,7 @@ Web ledger endpoints are strictly **read-only** (billing CSV statements are impo
 - `GET /api/transfers?kind=&direction=&after=&before=&q=&cursor=&limit=100` — Transfer and red-envelope records (`kind`: `transfer` or `red_envelope` / `red_packet`; `direction`: `in` or `out`) returning `{ "total", "items", "summary": { "in_count", "in_sum_cents", "out_count", "out_sum_cents" }, "next_cursor" }`. Each item includes `amount`, `amount_cents`, `currency`, `memo`, `direction`, `is_mine`, `counterpart_name`, `room_title`, `message_id`, and `status_text`.
 - `GET /api/emoticons/packages` & `GET /api/emoticons?package_id=&limit=200` — Archived store emoticon packages and items.
 - `GET /api/solitaires?room=&limit=100` — Group solitaire records, optionally filtered by `room`.
-- `GET /api/friend-requests` — Friend verification history.
+- `GET /api/friend-requests?limit=500&direction=&q=` — Friend verification history (`limit` default `500`, max `2000`; `direction`: `in` or `out`; `q` filters by display name, `remark`, username, or greeting text). `display_name` prioritizes contact remark/nickname, then `friend_requests.remark` (captured `fromnickname` for stranger IDs), then `username`.
 
 ---
 

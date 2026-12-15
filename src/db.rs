@@ -1929,6 +1929,45 @@ impl ArchiveDb {
         Ok(out)
     }
 
+    pub fn message_article_refs(
+        &self,
+        rows: &[MessageRow],
+    ) -> Result<HashMap<i64, Vec<MessageArticleRef>>> {
+        let ids: Vec<i64> = rows
+            .iter()
+            .filter(|m| m.msg_type == 49)
+            .map(|m| m.id)
+            .collect();
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT r.message_id, a.id, r.item_index, COALESCE(a.title, ''), a.author,
+                    a.publisher_name, a.canonical_url, a.capture_state
+             FROM article_refs r
+             JOIN articles a ON a.id = r.article_id
+             WHERE r.message_id IN ({placeholders})
+             ORDER BY r.message_id ASC, r.item_index ASC, a.id ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut qrows = stmt.query(rusqlite::params_from_iter(ids.iter()))?;
+        let mut out: HashMap<i64, Vec<MessageArticleRef>> = HashMap::new();
+        while let Some(r) = qrows.next()? {
+            let msg_id: i64 = r.get(0)?;
+            out.entry(msg_id).or_default().push(MessageArticleRef {
+                article_id: r.get(1)?,
+                item_index: r.get(2)?,
+                title: r.get(3)?,
+                author: r.get(4)?,
+                publisher_name: r.get(5)?,
+                canonical_url: r.get(6)?,
+                capture_state: r.get(7)?,
+            });
+        }
+        Ok(out)
+    }
+
     pub fn message_reply_previews(
         &self,
         rows: &[MessageRow],
@@ -2115,7 +2154,7 @@ impl ArchiveDb {
     pub fn list_friend_requests(&self, limit: usize) -> Result<Vec<FriendRequestRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT f.id, f.username,
-                    COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), f.username) AS display_name,
+                    COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), NULLIF(f.remark,''), f.username) AS display_name,
                     c.avatar_sha256, f.req_type, f.ts, f.content, f.is_sender, f.scene, f.remark, f.labels_json
              FROM friend_requests f
              LEFT JOIN contacts c ON c.handle = f.username
@@ -3745,6 +3784,19 @@ pub struct ReplyPreview {
     pub msg_id: Option<i64>,
     pub sender_name: String,
     pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MessageArticleRef {
+    pub article_id: i64,
+    pub item_index: i64,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publisher_name: Option<String>,
+    pub canonical_url: String,
+    pub capture_state: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

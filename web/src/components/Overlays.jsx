@@ -16,6 +16,7 @@ import {
   ZoomIn,
   ZoomOut,
   Maximize2,
+  CircleDot,
 } from 'lucide-preact';
 import {
   apiJson,
@@ -283,12 +284,14 @@ export function Lightbox({ media, onClose, onLocate }) {
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
+  const [liveMode, setLiveMode] = useState(false);
   const dragRef = useRef({ active: false, startX: 0, startY: 0, baseX: 0, baseY: 0, moved: false });
 
   useEffect(() => {
     setZoom(1);
     setPan({ x: 0, y: 0 });
-  }, [media?.sha256]);
+    setLiveMode(false);
+  }, [media?.sha256, media?.liveVideoSha256]);
 
   const applyZoom = (next) => {
     const clamped = Math.max(1, Math.min(4, Number(next.toFixed(2))));
@@ -322,7 +325,9 @@ export function Lightbox({ media, onClose, onLocate }) {
 
   if (!media) return null;
   const src = blobUrl(media.sha256);
-  const isVideo = media.kind === 'video';
+  const hasLive = Boolean(media.liveVideoSha256);
+  const isVideo = media.kind === 'video' || (hasLive && liveMode);
+  const videoSrc = media.kind === 'video' ? src : blobUrl(media.liveVideoSha256);
 
   return (
     <div
@@ -347,7 +352,7 @@ export function Lightbox({ media, onClose, onLocate }) {
         }}
       >
         {isVideo ? (
-          <video src={src} controls autoPlay />
+          <video key={videoSrc} src={videoSrc} controls autoPlay loop={hasLive && liveMode} playsInline />
         ) : (
           <img
             src={src}
@@ -407,6 +412,24 @@ export function Lightbox({ media, onClose, onLocate }) {
 
       {/* Floating dark liquid-glass zoom & action pill */}
       <div class="lb-pill pop-in" role="toolbar" aria-label="媒体工具条">
+        {hasLive && (
+          <>
+            <button
+              type="button"
+              class={`lb-btn press ${liveMode ? 'live-on' : ''}`}
+              aria-pressed={liveMode}
+              onClick={() => {
+                setLiveMode((v) => !v);
+                setZoom(1);
+                setPan({ x: 0, y: 0 });
+              }}
+            >
+              <CircleDot size={14} aria-hidden="true" />
+              <span>{liveMode ? '切换静态图' : '播放实况'}</span>
+            </button>
+            <span class="lb-sep" aria-hidden="true" />
+          </>
+        )}
         {!isVideo && (
           <>
             <button

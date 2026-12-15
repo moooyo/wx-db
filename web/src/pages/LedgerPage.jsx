@@ -6,6 +6,8 @@ import {
   AlertCircle,
   FileSpreadsheet,
   CheckCircle2,
+  Search,
+  X,
 } from 'lucide-preact';
 import { apiJson, fmtFullDateTime, fmtMinorMoney, fmtShortDate, navigate } from '../lib/api';
 import { EmptyState, LoadingState, SegmentedControl, SheenCard } from '../components/Motion';
@@ -22,8 +24,16 @@ export function LedgerPage({ subroute = 'entries', showToast }) {
   const [issues, setIssues] = useState(null);
   const [statements, setStatements] = useState([]);
   const [direction, setDirection] = useState('all');
+  const [transferQ, setTransferQ] = useState('');
+  const [debouncedQ, setDebouncedQ] = useState('');
   const [transferData, setTransferData] = useState(null);
+  const [loadingMoreTr, setLoadingMoreTr] = useState(false);
   const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedQ(transferQ.trim()), 180);
+    return () => clearTimeout(t);
+  }, [transferQ]);
 
   useEffect(() => {
     let alive = true;
@@ -55,9 +65,10 @@ export function LedgerPage({ subroute = 'entries', showToast }) {
       const dirQ = direction === 'all' ? '' : `&direction=${direction}`;
       const afterQ = dateRange.after ? `&after=${dateRange.after}` : '';
       const beforeQ = dateRange.before ? `&before=${dateRange.before}` : '';
+      const qParam = debouncedQ ? `&q=${encodeURIComponent(debouncedQ)}` : '';
       Promise.all([
         apiJson('/api/ledger/summary'),
-        apiJson(`/api/transfers?kind=${kind}${dirQ}${afterQ}${beforeQ}&limit=200`),
+        apiJson(`/api/transfers?kind=${kind}${dirQ}${afterQ}${beforeQ}${qParam}&limit=120`),
       ])
         .then(([sum, tr]) => {
           if (!alive) return;
@@ -70,7 +81,30 @@ export function LedgerPage({ subroute = 'entries', showToast }) {
     return () => {
       alive = false;
     };
-  }, [subroute, month, currency, direction, dateRange.after, dateRange.before]);
+  }, [subroute, month, currency, direction, dateRange.after, dateRange.before, debouncedQ]);
+
+  const loadMoreTransfers = async () => {
+    if (!transferData?.next_cursor || loadingMoreTr) return;
+    setLoadingMoreTr(true);
+    try {
+      const kind = subroute === 'transfers' ? 'transfer' : 'red_envelope';
+      const dirQ = direction === 'all' ? '' : `&direction=${direction}`;
+      const afterQ = dateRange.after ? `&after=${dateRange.after}` : '';
+      const beforeQ = dateRange.before ? `&before=${dateRange.before}` : '';
+      const qParam = debouncedQ ? `&q=${encodeURIComponent(debouncedQ)}` : '';
+      const res = await apiJson(
+        `/api/transfers?kind=${kind}${dirQ}${afterQ}${beforeQ}${qParam}&limit=120&cursor=${encodeURIComponent(
+          transferData.next_cursor
+        )}`
+      );
+      setTransferData((prev) => ({
+        ...res,
+        items: [...(prev?.items || []), ...(res.items || [])],
+      }));
+    } finally {
+      setLoadingMoreTr(false);
+    }
+  };
 
   const loadMoreEntries = async () => {
     if (!entriesCursor) return;
@@ -356,17 +390,34 @@ export function LedgerPage({ subroute = 'entries', showToast }) {
           </>
         ) : subroute === 'transfers' ? (
           <>
-            <div style={{ marginBottom: '18px', maxWidth: '300px' }}>
-              <SegmentedControl
-                ariaLabel="转账方向"
-                value={direction}
-                onChange={setDirection}
-                items={[
-                  { value: 'all', label: '全部' },
-                  { value: 'in', label: '收到' },
-                  { value: 'out', label: '转出' },
-                ]}
-              />
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '12px', marginBottom: '18px' }}>
+              <div style={{ width: '280px' }}>
+                <SegmentedControl
+                  ariaLabel="转账方向"
+                  value={direction}
+                  onChange={setDirection}
+                  items={[
+                    { value: 'all', label: '全部' },
+                    { value: 'in', label: '收到' },
+                    { value: 'out', label: '转出' },
+                  ]}
+                />
+              </div>
+              <div class="find-field" style={{ width: 'min(280px, 100%)', borderRadius: '9999px' }}>
+                <Search size={14} class="subtle" aria-hidden="true" />
+                <input
+                  type="text"
+                  value={transferQ}
+                  onInput={(e) => setTransferQ(e.currentTarget.value)}
+                  placeholder="搜索对方、会话、备注、金额…"
+                  aria-label="筛选转账记录"
+                />
+                {transferQ && (
+                  <button type="button" class="icon-btn" style={{ width: '22px', height: '22px' }} aria-label="清空" onClick={() => setTransferQ('')}>
+                    <X size={13} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
             </div>
 
             <div class="stat-grid" style={{ maxWidth: '520px' }}>
@@ -389,78 +440,130 @@ export function LedgerPage({ subroute = 'entries', showToast }) {
                 <EmptyState icon={ArrowLeftRight} text="暂无转账记录" />
               </div>
             ) : (
-              <div class="data-table-wrap">
-                <table class="data-table">
-                  <thead>
-                    <tr>
-                      <th>时间</th>
-                      <th>会话</th>
-                      <th>对方</th>
-                      <th>备注</th>
-                      <th>状态</th>
-                      <th class="num">金额</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {transferData.items.map((t) => (
-                      <tr key={t.transfer_id}>
-                        <td class="mono subtle">{fmtShortDate(t.begin_ts)}</td>
-                        <td>
-                          {t.room_id ? (
-                            <a
-                              href={`/chat/${encodeURIComponent(t.room_id)}${t.message_id ? `?around=${t.message_id}` : ''}`}
-                              onClick={(e) => {
-                                e.preventDefault();
-                                navigate(
-                                  `/chat/${encodeURIComponent(t.room_id)}${
-                                    t.message_id ? `?around=${t.message_id}` : ''
-                                  }`
-                                );
-                              }}
-                            >
-                              {t.room_title || t.room_id}
-                            </a>
-                          ) : (
-                            '—'
-                          )}
-                        </td>
-                        <td>{t.counterpart_name || '—'}</td>
-                        <td class="muted">{t.memo || '—'}</td>
-                        <td>
-                          <span class={`chip ${t.status_text === '已收款' ? 'jade' : ''}`}>
-                            {t.status_text}
-                          </span>
-                        </td>
-                        <td
-                          class="num"
-                          style={{
-                            color: t.direction === 'in' ? 'var(--jade)' : 'var(--ink)',
-                            fontWeight: 550,
-                          }}
-                        >
-                          {t.direction === 'in' ? '+' : '-'}
-                          {t.amount || '—'}
-                        </td>
+              <>
+                <div class="data-table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>时间</th>
+                        <th>会话</th>
+                        <th>对方</th>
+                        <th>备注</th>
+                        <th>状态</th>
+                        <th class="num">金额</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                    </thead>
+                    <tbody>
+                      {transferData.items.map((t) => (
+                        <tr key={t.transfer_id}>
+                          <td class="mono subtle">{fmtShortDate(t.begin_ts)}</td>
+                          <td>
+                            {t.room_id ? (
+                              <a
+                                href={`/chat/${encodeURIComponent(t.room_id)}${t.message_id ? `?around=${t.message_id}` : ''}`}
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  navigate(
+                                    `/chat/${encodeURIComponent(t.room_id)}${
+                                      t.message_id ? `?around=${t.message_id}` : ''
+                                    }`
+                                  );
+                                }}
+                              >
+                                {t.room_title || t.room_id}
+                              </a>
+                            ) : (
+                              '—'
+                            )}
+                          </td>
+                          <td>{t.counterpart_name || '—'}</td>
+                          <td class="muted">{t.memo || '—'}</td>
+                          <td>
+                            <span
+                              class={`chip ${
+                                t.status_text === '已收款'
+                                  ? 'jade'
+                                  : t.status_text === '待收款'
+                                  ? 'warn'
+                                  : ''
+                              }`}
+                            >
+                              {t.status_text || '已记录'}
+                            </span>
+                          </td>
+                          <td
+                            class="num"
+                            style={{
+                              color: t.direction === 'in' ? 'var(--jade)' : 'var(--ink)',
+                              fontWeight: 550,
+                            }}
+                          >
+                            {t.direction === 'in' ? '+' : '-'}
+                            {t.amount || '—'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                {transferData.next_cursor && (
+                  <div style={{ marginTop: '14px', textAlign: 'center' }}>
+                    <button
+                      type="button"
+                      class="btn btn-secondary press"
+                      disabled={loadingMoreTr}
+                      onClick={loadMoreTransfers}
+                    >
+                      {loadingMoreTr
+                        ? '正在加载…'
+                        : `加载更多（已显示 ${transferData.items.length} / ${transferData.total}）`}
+                    </button>
+                  </div>
+                )}
+              </>
             )}
           </>
         ) : (
           <>
-            <div style={{ marginBottom: '18px', maxWidth: '300px' }}>
-              <SegmentedControl
-                ariaLabel="红包方向"
-                value={direction}
-                onChange={setDirection}
-                items={[
-                  { value: 'all', label: '全部' },
-                  { value: 'in', label: '收到' },
-                  { value: 'out', label: '我发出' },
-                ]}
-              />
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '12px', marginBottom: '18px' }}>
+              <div style={{ width: '280px' }}>
+                <SegmentedControl
+                  ariaLabel="红包方向"
+                  value={direction}
+                  onChange={setDirection}
+                  items={[
+                    { value: 'all', label: '全部' },
+                    { value: 'in', label: '收到' },
+                    { value: 'out', label: '我发出' },
+                  ]}
+                />
+              </div>
+              <div class="find-field" style={{ width: 'min(280px, 100%)', borderRadius: '9999px' }}>
+                <Search size={14} class="subtle" aria-hidden="true" />
+                <input
+                  type="text"
+                  value={transferQ}
+                  onInput={(e) => setTransferQ(e.currentTarget.value)}
+                  placeholder="搜索会话、发送人、祝福语…"
+                  aria-label="筛选红包记录"
+                />
+                {transferQ && (
+                  <button type="button" class="icon-btn" style={{ width: '22px', height: '22px' }} aria-label="清空" onClick={() => setTransferQ('')}>
+                    <X size={13} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div class="stat-grid" style={{ maxWidth: '520px' }}>
+              <div class="stat-card">
+                <div class="stat-k">收到红包</div>
+                <div class="stat-v jade">{transferData?.summary?.in_count || 0} 个</div>
+              </div>
+              <div class="stat-card">
+                <div class="stat-k">我发出红包</div>
+                <div class="stat-v">{transferData?.summary?.out_count || 0} 个</div>
+              </div>
             </div>
 
             {!transferData?.items?.length ? (
@@ -468,81 +571,97 @@ export function LedgerPage({ subroute = 'entries', showToast }) {
                 <EmptyState icon={Gift} text="暂无红包记录" />
               </div>
             ) : (
-              <div class="card-grid-3">
-                {transferData.items.map((rp) => (
-                  <SheenCard
-                    key={rp.transfer_id}
-                    className="card"
-                    style={{
-                      padding: 0,
-                      border: 0,
-                      textAlign: 'left',
-                      cursor: rp.room_id ? 'pointer' : 'default',
-                      display: 'flex',
-                      flexDirection: 'column',
-                    }}
-                    onClick={() => {
-                      if (rp.room_id) {
-                        navigate(
-                          `/chat/${encodeURIComponent(rp.room_id)}${
-                            rp.message_id ? `?around=${rp.message_id}` : ''
-                          }`
-                        );
-                      }
-                    }}
-                  >
-                    <div
-                      class="redpacket-card"
+              <>
+                <div class="card-grid-3">
+                  {transferData.items.map((rp) => (
+                    <SheenCard
+                      key={rp.transfer_id}
+                      className="card"
                       style={{
-                        padding: '18px',
-                        borderRadius: '18px 18px 0 0',
+                        padding: 0,
+                        border: 0,
+                        textAlign: 'left',
+                        cursor: rp.room_id ? 'pointer' : 'default',
                         display: 'flex',
                         flexDirection: 'column',
-                        gap: '8px',
+                      }}
+                      onClick={() => {
+                        if (rp.room_id) {
+                          navigate(
+                            `/chat/${encodeURIComponent(rp.room_id)}${
+                              rp.message_id ? `?around=${rp.message_id}` : ''
+                            }`
+                          );
+                        }
                       }}
                     >
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <Gift size={18} aria-hidden="true" />
-                        {rp.is_mine && (
-                          <span
-                            style={{
-                              fontSize: '11px',
-                              padding: '2px 8px',
-                              borderRadius: '6px',
-                              background: 'rgba(255,255,255,.18)',
-                            }}
-                          >
-                            我发出
-                          </span>
-                        )}
+                      <div
+                        class="redpacket-card"
+                        style={{
+                          padding: '18px',
+                          borderRadius: '18px 18px 0 0',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '8px',
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <Gift size={18} aria-hidden="true" />
+                          {rp.is_mine && (
+                            <span
+                              style={{
+                                fontSize: '11px',
+                                padding: '2px 8px',
+                                borderRadius: '6px',
+                                background: 'rgba(255,255,255,.18)',
+                              }}
+                            >
+                              我发出
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ fontSize: 'var(--fs-h2)', fontWeight: 600 }}>
+                          {rp.memo || '恭喜发财，大吉大利'}
+                        </div>
                       </div>
-                      <div style={{ fontSize: 'var(--fs-h2)', fontWeight: 600 }}>
-                        {rp.memo || '恭喜发财，大吉大利'}
+                      <div
+                        style={{
+                          padding: '12px 16px',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '8px',
+                          fontSize: 'var(--fs-meta)',
+                        }}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div class="truncate" style={{ fontWeight: 500, color: 'var(--ink)' }}>
+                            {rp.room_title || rp.counterpart_name || '会话'}
+                          </div>
+                          <div class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
+                            {fmtShortDate(rp.begin_ts)}
+                          </div>
+                        </div>
+                        <span class="chip vermilion">{rp.status_text || '红包'}</span>
                       </div>
-                    </div>
-                    <div
-                      style={{
-                        padding: '12px 16px',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: '8px',
-                        fontSize: 'var(--fs-meta)',
-                      }}
+                    </SheenCard>
+                  ))}
+                </div>
+                {transferData.next_cursor && (
+                  <div style={{ marginTop: '16px', textAlign: 'center' }}>
+                    <button
+                      type="button"
+                      class="btn btn-secondary press"
+                      disabled={loadingMoreTr}
+                      onClick={loadMoreTransfers}
                     >
-                      <div style={{ minWidth: 0 }}>
-                        <div class="truncate" style={{ fontWeight: 500, color: 'var(--ink)' }}>
-                          {rp.room_title || rp.counterpart_name || '会话'}
-                        </div>
-                        <div class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
-                          {fmtShortDate(rp.begin_ts)}
-                        </div>
-                      </div>
-                      <span class="chip vermilion">{rp.status_text}</span>
-                    </div>
-                  </SheenCard>
-                ))}
-              </div>
+                      {loadingMoreTr
+                        ? '正在加载…'
+                        : `加载更多（已显示 ${transferData.items.length} / ${transferData.total}）`}
+                    </button>
+                  </div>
+                )}
+              </>
             )}
           </>
         )}
