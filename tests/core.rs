@@ -261,7 +261,7 @@ fn monotonic_upserts_recall_backfill_and_quality_lattice() -> Result<()> {
         },
     )?;
     assert_eq!(mres.total, 1);
-    assert_eq!(mres.facets.get("room_1"), Some(&1));
+    assert_eq!(mres.facets.room.get("room_1"), Some(&1));
 
     let ares = search::search_articles(
         &ro,

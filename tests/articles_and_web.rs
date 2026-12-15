@@ -457,8 +457,9 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
         .await?
         .json()
         .await?;
-    assert_eq!(rooms_json[0]["announcement"], "欢迎新人");
-    assert_eq!(rooms_json[0]["avatar_sha256"], img_sha);
+    assert_eq!(rooms_json["items"][0]["announcement"], "欢迎新人");
+    assert_eq!(rooms_json["items"][0]["avatar_sha256"], img_sha);
+    assert!(rooms_json["items"][0]["last_message"]["preview"].is_string());
 
     let msgs_json: serde_json::Value = client
         .get(format!("http://{web_addr}/api/rooms/room_a/messages"))
@@ -494,7 +495,39 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
         .await?
         .json()
         .await?;
-    assert_eq!(transfers_json.as_array().unwrap().len(), 1);
+    assert_eq!(transfers_json["items"].as_array().unwrap().len(), 1);
+
+    let notif_json: serde_json::Value = client
+        .get(format!("http://{web_addr}/api/moment-notifications"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(notif_json["total"], 1);
+    assert_eq!(notif_json["items"].as_array().unwrap().len(), 1);
+
+    // Thumbnail endpoint (allowlisted size succeeds, arbitrary size rejected).
+    let thumb_ok = client
+        .get(format!("http://{web_addr}/blob/{img_sha}?thumb=240"))
+        .send()
+        .await?;
+    assert_eq!(thumb_ok.status(), 200);
+    let thumb_bad = client
+        .get(format!("http://{web_addr}/blob/{img_sha}?thumb=123"))
+        .send()
+        .await?;
+    assert_eq!(thumb_bad.status(), 400);
+
+    // Blob refs endpoint (referenced by both a chat attachment and a moment).
+    let refs_json: serde_json::Value = client
+        .get(format!("http://{web_addr}/api/blobs/{img_sha}/refs"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(refs_json.as_array().unwrap().len(), 2);
+    assert!(refs_json.as_array().unwrap().iter().any(|r| r["role"] == "original"));
+    assert!(refs_json.as_array().unwrap().iter().any(|r| r["role"] == "moment"));
 
     for (path, expected_len) in [
         ("/api/rooms/room_a/members", 1usize),
@@ -502,7 +535,6 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
         ("/api/emoticons", 1),
         ("/api/solitaires", 1),
         ("/api/friend-requests", 1),
-        ("/api/moment-notifications", 1),
     ] {
         let arr: serde_json::Value = client
             .get(format!("http://{web_addr}{path}"))
@@ -790,6 +822,21 @@ async fn web_redesign_api_endpoints_and_annotations() -> Result<()> {
         [],
         |r| r.get(0),
     )?;
+    // Import a CSV statement via CLI/DB API (Web CSV upload is disabled by design).
+    #[cfg(feature = "ledger")]
+    {
+        let sample_csv = "\u{feff}微信支付账单明细,,,,,,,,\n\
+交易时间,交易类型,交易对方,商品,收/支,金额(元),支付方式,当前状态,交易单号,商户单号,备注\n\
+2026-11-30 19:42:00,商户消费,生鲜超市,周末食材,支出,¥128.60,零钱,支付成功,4200001001,M1001,/\n\
+2026-11-29 12:10:00,转账,林知夏,十月聚餐 AA,收入,¥120.00,零钱,已收钱,4200001002,M1002,/\n";
+        db.import_csv_bytes(
+            sample_csv.as_bytes(),
+            Some("202611.csv".into()),
+            "wechat_pay_csv",
+            None,
+        )?;
+    }
+    search::rebuild(&db)?;
     drop(db);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -800,7 +847,7 @@ async fn web_redesign_api_endpoints_and_annotations() -> Result<()> {
     });
     let client = reqwest::Client::new();
 
-    // 1. UI CSP allows Google Fonts for Noto Sans SC / Noto Serif SC.
+    // 1. UI CSP strictly forbids external CDNs and inline scripts.
     let home = client.get(format!("http://{addr}/")).send().await?;
     assert_eq!(home.status(), 200);
     let csp = home
@@ -808,36 +855,47 @@ async fn web_redesign_api_endpoints_and_annotations() -> Result<()> {
         .get("content-security-policy")
         .unwrap()
         .to_str()?;
-    assert!(csp.contains("https://fonts.googleapis.com"));
-    assert!(csp.contains("https://fonts.gstatic.com"));
+    assert!(!csp.contains("fonts.googleapis.com"));
+    assert!(!csp.contains("fonts.gstatic.com"));
+    assert!(csp.contains("script-src 'self'"));
+    assert!(csp.contains("font-src 'self'"));
     let body = home.text().await?;
     assert!(body.contains("wx-db Archive"));
 
-    // 2. /api/transfers returns enriched amount, memo, direction, room_title, message_id.
+    // SPA History API fallback serves index.html on client routes.
+    let spa_search = client.get(format!("http://{addr}/search")).send().await?;
+    assert_eq!(spa_search.status(), 200);
+    assert!(spa_search.text().await?.contains("wx-db Archive"));
+
+    // 2. /api/transfers returns enriched items + summary (no fabricated red-packet counts).
     let transfers: serde_json::Value = client
         .get(format!("http://{addr}/api/transfers"))
         .send()
         .await?
         .json()
         .await?;
-    let arr = transfers.as_array().unwrap();
+    let arr = transfers["items"].as_array().unwrap();
     assert_eq!(arr.len(), 2);
+    assert_eq!(transfers["summary"]["in_count"], 1);
+    assert_eq!(transfers["summary"]["in_sum_cents"], 8600);
     let tr = arr.iter().find(|x| x["transfer_id"] == "tr_101").unwrap();
     assert_eq!(tr["amount"], "¥86.00");
+    assert_eq!(tr["amount_cents"], 8600);
     assert_eq!(tr["memo"], "门票与大巴 AA");
     assert_eq!(tr["direction"], "in");
     assert_eq!(tr["room_title"], "周末徒步小分队");
     assert_eq!(tr["payer_name"], "林知夏");
-    assert_eq!(tr["status_label"], "已收款");
+    assert_eq!(tr["status_text"], "已收款");
     assert!(tr["message_id"].as_i64().is_some());
 
     let rp = arr.iter().find(|x| x["transfer_id"] == "rp_103").unwrap();
     assert_eq!(rp["kind"], "red_envelope");
     assert_eq!(rp["memo"], "登顶奖励，人人有份");
     assert_eq!(rp["direction"], "out");
-    assert_eq!(rp["status_label"], "已领完");
+    assert_eq!(rp["is_mine"], true);
+    assert_eq!(rp["status_text"], "已领完");
 
-    // 3. Sender filtering without keywords on both /api/rooms/:id/messages and /api/search.
+    // 3. Sender filtering, disjunctive structured facets, and /api/search/counts.
     let room_bob: serde_json::Value = client
         .get(format!(
             "http://{addr}/api/rooms/room_hike/messages?sender=wxid_bob"
@@ -848,6 +906,25 @@ async fn web_redesign_api_endpoints_and_annotations() -> Result<()> {
         .await?;
     assert_eq!(room_bob.as_array().unwrap().len(), 1);
     assert_eq!(room_bob[0]["id"], msg_bob_id);
+
+    let around_bob: serde_json::Value = client
+        .get(format!(
+            "http://{addr}/api/rooms/room_hike/messages?around={msg_bob_id}&limit=10"
+        ))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(around_bob.as_array().unwrap().len(), 3);
+
+    let single_msg: serde_json::Value = client
+        .get(format!("http://{addr}/api/messages/{msg_bob_id}"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(single_msg["id"], msg_bob_id);
+    assert_eq!(single_msg["sender_name"], "陈一舟");
 
     let search_bob: serde_json::Value = client
         .get(format!(
@@ -860,8 +937,51 @@ async fn web_redesign_api_endpoints_and_annotations() -> Result<()> {
     assert_eq!(search_bob["total"], 1);
     assert_eq!(search_bob["hits"][0]["id"], msg_bob_id);
     assert_eq!(search_bob["hits"][0]["room_title"], "周末徒步小分队");
+    assert!(search_bob["facets"]["room"].is_object());
+    assert!(search_bob["facets"]["sender"].is_object());
+    assert!(search_bob["facets"]["kind"].is_object());
+    assert!(search_bob["facets"]["month"].is_object());
+    // Disjunctive sender facet still includes other senders in the room!
+    assert_eq!(search_bob["facets"]["sender"]["wxid_alice"], 1);
 
-    // 4. Article detail includes canonical_url and message refs.
+    let counts: serde_json::Value = client
+        .get(format!("http://{addr}/api/search/counts?q=登山杖"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(counts["messages"], 1);
+
+    // Directory search by pinyin initials.
+    let dir: serde_json::Value = client
+        .get(format!("http://{addr}/api/directory?q=lzx"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(dir["people"][0]["handle"], "wxid_alice");
+
+    // Rooms search by pinyin / title.
+    let rooms_q: serde_json::Value = client
+        .get(format!("http://{addr}/api/rooms?q=徒步"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(rooms_q["items"].as_array().unwrap().len(), 1);
+    assert_eq!(rooms_q["items"][0]["room_id"], "room_hike");
+
+    // Room media endpoint.
+    let media_empty: serde_json::Value = client
+        .get(format!("http://{addr}/api/rooms/room_hike/media?kind=link"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(media_empty["total"], 1);
+    assert_eq!(media_empty["items"][0]["article_id"], art_id);
+
+    // 4. Article detail includes canonical_url, missing_images, refs, and refetch queue.
     let art: serde_json::Value = client
         .get(format!("http://{addr}/api/articles/{art_id}"))
         .send()
@@ -869,11 +989,28 @@ async fn web_redesign_api_endpoints_and_annotations() -> Result<()> {
         .json()
         .await?;
     assert_eq!(art["canonical_url"], "https://mp.weixin.qq.com/s/test-trail");
+    assert_eq!(art["missing_images"], 0);
     assert_eq!(art["refs"].as_array().unwrap().len(), 1);
     assert_eq!(art["refs"][0]["message_id"], msg_bob_id);
     assert_eq!(art["refs"][0]["room_title"], "周末徒步小分队");
 
-    // 5. /api/annotate preserves note when updating tags only, and clears note on explicit null.
+    let refetch: serde_json::Value = client
+        .post(format!("http://{addr}/api/articles/{art_id}/refetch"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(refetch["queued"], true);
+    let art_after: serde_json::Value = client
+        .get(format!("http://{addr}/api/articles/search?state=pending"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(art_after["total"], 1);
+    assert_eq!(art_after["state_counts"]["pending"], 1);
+
+    // 5. /api/annotate + /api/tags + /api/saved-searches CRUD.
     assert_eq!(
         client
             .post(format!("http://{addr}/api/annotate"))
@@ -892,6 +1029,59 @@ async fn web_redesign_api_endpoints_and_annotations() -> Result<()> {
             .status(),
         200
     );
+    let tags: serde_json::Value = client
+        .get(format!("http://{addr}/api/tags"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(tags.as_array().unwrap().len(), 2);
+
+    let created_ss: serde_json::Value = client
+        .post(format!("http://{addr}/api/saved-searches"))
+        .json(&serde_json::json!({
+            "name": "徒步装备",
+            "q": "登山杖",
+            "filters": { "room": "room_hike" }
+        }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let ss_id = created_ss["id"].as_i64().unwrap();
+    let list_ss: serde_json::Value = client
+        .get(format!("http://{addr}/api/saved-searches"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(list_ss.as_array().unwrap().len(), 1);
+    assert_eq!(list_ss[0]["name"], "徒步装备");
+    assert_eq!(
+        client
+            .patch(format!("http://{addr}/api/saved-searches/{ss_id}"))
+            .json(&serde_json::json!({"last_seen_ts": 1_700_000_000}))
+            .send()
+            .await?
+            .status(),
+        200
+    );
+    let list_ss2: serde_json::Value = client
+        .get(format!("http://{addr}/api/saved-searches"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(list_ss2[0]["new_count"], 1);
+    assert_eq!(
+        client
+            .delete(format!("http://{addr}/api/saved-searches/{ss_id}"))
+            .send()
+            .await?
+            .status(),
+        200
+    );
+
     let ctx1: serde_json::Value = client
         .get(format!("http://{addr}/api/messages/{msg_bob_id}/context"))
         .send()
@@ -930,34 +1120,52 @@ async fn web_redesign_api_endpoints_and_annotations() -> Result<()> {
         .unwrap();
     assert!(m2["note"].is_null());
 
-    // 6. Ledger CSV upload, report, and Beancount/CSV export.
+    // 6. Read-only Ledger endpoints (Web CSV upload must be disabled).
     #[cfg(feature = "ledger")]
     {
-        let sample_csv = "\u{feff}微信支付账单明细,,,,,,,,\n\
-交易时间,交易类型,交易对方,商品,收/支,金额(元),支付方式,当前状态,交易单号,商户单号,备注\n\
-2026-11-30 19:42:00,商户消费,生鲜超市,周末食材,支出,¥128.60,零钱,支付成功,4200001001,M1001,/\n\
-2026-11-29 12:10:00,转账,林知夏,十月聚餐 AA,收入,¥120.00,零钱,已收钱,4200001002,M1002,/\n";
-        let imp = client
+        let upload_disabled = client
             .post(format!("http://{addr}/api/ledger/import-csv"))
-            .header("x-filename", "202611.csv")
-            .body(sample_csv)
+            .body("test")
             .send()
             .await?;
-        assert_eq!(imp.status(), 200);
+        assert!(matches!(upload_disabled.status().as_u16(), 404 | 405));
 
-        let led: serde_json::Value = client
-            .get(format!("http://{addr}/api/ledger"))
+        let summary: serde_json::Value = client
+            .get(format!("http://{addr}/api/ledger/summary?month=2026-11&currency=CNY"))
             .send()
             .await?
             .json()
             .await?;
-        assert_eq!(led["enabled"], true);
-        assert_eq!(led["statements"].as_array().unwrap().len(), 1);
-        assert_eq!(
-            led["report"]["confirmed_settlements"].as_array().unwrap().len(),
-            2
-        );
-        assert_eq!(led["report"]["balance_verified"], true);
+        assert_eq!(summary["enabled"], true);
+        assert_eq!(summary["expense_minor"], 12860);
+        assert_eq!(summary["income_minor"], 12000);
+        assert_eq!(summary["counts"]["entries"], 2);
+        assert_eq!(summary["counts"]["transfers"], 1);
+        assert_eq!(summary["counts"]["red_packets"], 1);
+
+        let entries: serde_json::Value = client
+            .get(format!("http://{addr}/api/ledger/entries?month=2026-11&currency=CNY"))
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert_eq!(entries["total"], 2);
+
+        let stmts: serde_json::Value = client
+            .get(format!("http://{addr}/api/ledger/statements"))
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert_eq!(stmts.as_array().unwrap().len(), 1);
+
+        let issues: serde_json::Value = client
+            .get(format!("http://{addr}/api/ledger/issues"))
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert!(issues["issues"].is_array());
 
         let bc = client
             .get(format!("http://{addr}/api/ledger/export?format=beancount"))

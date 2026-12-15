@@ -12,8 +12,8 @@ use super::analyzer::{
 };
 use super::Document;
 
-/// Schema version committed into index metadata.
-pub const SCHEMA_VERSION: u32 = 1;
+/// Schema version committed into index metadata (v2 adds fast `sender_ord` for sender faceting).
+pub const SCHEMA_VERSION: u32 = 2;
 
 pub const FIELD_ROOT_KEY: &str = "root_key";
 pub const FIELD_SEARCH_VERSION: &str = "search_version";
@@ -180,8 +180,10 @@ pub fn build_schema() -> (Schema, SchemaFields) {
         FIELD_ROOM_ORD,
         NumericOptions::default().set_indexed().set_fast(),
     );
-    let sender_ord =
-        builder.add_u64_field(FIELD_SENDER_ORD, NumericOptions::default().set_indexed());
+    let sender_ord = builder.add_u64_field(
+        FIELD_SENDER_ORD,
+        NumericOptions::default().set_indexed().set_fast(),
+    );
     let event_time = builder.add_i64_field(FIELD_EVENT_TIME, NumericOptions::default().set_fast());
     let timeline_order =
         builder.add_i64_field(FIELD_TIMELINE_ORDER, NumericOptions::default().set_fast());
@@ -239,7 +241,7 @@ pub fn validate_schema(schema: &Schema) -> Result<SchemaFields> {
     let root_key = check_field(FIELD_ROOT_KEY, Type::U64, true, true)?;
     let search_version = check_field(FIELD_SEARCH_VERSION, Type::U64, true, false)?;
     let room_ord = check_field(FIELD_ROOM_ORD, Type::U64, true, true)?;
-    let sender_ord = check_field(FIELD_SENDER_ORD, Type::U64, false, true)?;
+    let sender_ord = check_field(FIELD_SENDER_ORD, Type::U64, true, true)?;
     let event_time = check_field(FIELD_EVENT_TIME, Type::I64, true, false)?;
     let timeline_order = check_field(FIELD_TIMELINE_ORDER, Type::I64, true, false)?;
     let has_image = check_field(FIELD_HAS_IMAGE, Type::U64, false, true)?;

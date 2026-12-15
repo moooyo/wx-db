@@ -277,6 +277,16 @@ CREATE TABLE index_dirty (
     op          TEXT NOT NULL CHECK (op IN ('upsert', 'delete')),
     PRIMARY KEY (entity_kind, entity_id)
 ) STRICT, WITHOUT ROWID;
+
+CREATE TABLE saved_searches (
+    id           INTEGER PRIMARY KEY,
+    name         TEXT NOT NULL,
+    q            TEXT NOT NULL DEFAULT '',
+    filters_json TEXT NOT NULL DEFAULT '{}',
+    last_seen_ts INTEGER NOT NULL,
+    created_ms   INTEGER NOT NULL,
+    updated_ms   INTEGER NOT NULL
+) STRICT;
 "#;
 
 pub fn now_ms() -> i64 {
@@ -341,6 +351,8 @@ pub struct LocalState {
     pub last_verify_ms: Option<i64>,
     #[serde(default)]
     pub last_backup_ms: Option<i64>,
+    #[serde(default)]
+    pub last_ingest_ms: Option<i64>,
     #[serde(default)]
     pub corrupt_blobs: BTreeSet<String>,
     #[serde(default)]
@@ -650,6 +662,13 @@ impl ArchiveDb {
         }
 
         tx.commit()?;
+
+        if !records.is_empty() {
+            if let Ok(mut local) = self.load_local_state() {
+                local.last_ingest_ms = Some(now);
+                let _ = self.save_local_state(&local);
+            }
+        }
 
         // Best-effort cleanup of stale unreferenced incoming/ orphans (> 7 days).
         let _ = objects::sweep_stale_incoming(&self.paths, STALE_INCOMING_AGE);
@@ -1120,88 +1139,208 @@ impl ArchiveDb {
         Ok(rows)
     }
 
+    /// Forward keyset pagination for loading newer messages after jumping to an older anchor.
+    pub fn room_messages_after(
+        &self,
+        room_id: &str,
+        sender: Option<&str>,
+        after_ts_id: (i64, i64, i64),
+        limit: usize,
+    ) -> Result<Vec<MessageRow>> {
+        let sender = sender.map(str::trim).filter(|s| !s.is_empty());
+        let (ts, seq, id) = after_ts_id;
+        match sender {
+            Some(snd) => self.query_messages_sql(
+                "SELECT id, msg_key, room_id, sender, server_id, msg_type, sub_type, sent_ts, sort_seq,
+                        outgoing, recalled, text, reply_to_key, forwarded_json, note, tags_json
+                 FROM messages
+                 WHERE room_id = ?1
+                   AND sender = ?2
+                   AND (sent_ts > ?3 OR (sent_ts = ?3 AND (sort_seq > ?4 OR (sort_seq = ?4 AND id > ?5))))
+                 ORDER BY sent_ts ASC, sort_seq ASC, id ASC
+                 LIMIT ?6",
+                params![room_id, snd, ts, seq, id, limit as i64],
+            ),
+            None => self.query_messages_sql(
+                "SELECT id, msg_key, room_id, sender, server_id, msg_type, sub_type, sent_ts, sort_seq,
+                        outgoing, recalled, text, reply_to_key, forwarded_json, note, tags_json
+                 FROM messages
+                 WHERE room_id = ?1
+                   AND (sent_ts > ?2 OR (sent_ts = ?2 AND (sort_seq > ?3 OR (sort_seq = ?3 AND id > ?4))))
+                 ORDER BY sent_ts ASC, sort_seq ASC, id ASC
+                 LIMIT ?5",
+                params![room_id, ts, seq, id, limit as i64],
+            ),
+        }
+    }
+
+    /// Fetch a single message by primary key `messages.id`.
+    pub fn get_message_by_id(&self, id: i64) -> Result<Option<MessageRow>> {
+        let mut rows = self.query_messages_sql(
+            "SELECT id, msg_key, room_id, sender, server_id, msg_type, sub_type, sent_ts, sort_seq,
+                    outgoing, recalled, text, reply_to_key, forwarded_json, note, tags_json
+             FROM messages WHERE id = ?1",
+            [id],
+        )?;
+        Ok(rows.pop())
+    }
+
     /// Filter-only message query used when the user searches by room/sender/date/kind without a text keyword.
     pub fn filter_messages(
         &self,
         q: &crate::search::MessageSearchQuery,
     ) -> Result<crate::search::MessageSearchResponse> {
-        let mut conds: Vec<String> = Vec::new();
-        let mut binds: Vec<rusqlite::types::Value> = Vec::new();
-
-        if let Some(room) = q.room.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            binds.push(rusqlite::types::Value::Text(room.to_string()));
-            conds.push(format!("m.room_id = ?{}", binds.len()));
-        }
-        if let Some(sender) = q.sender.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            binds.push(rusqlite::types::Value::Text(sender.to_string()));
-            conds.push(format!("m.sender = ?{}", binds.len()));
-        }
-        if let Some(after) = q.after {
-            binds.push(rusqlite::types::Value::Integer(after));
-            conds.push(format!("m.sent_ts >= ?{}", binds.len()));
-        }
-        if let Some(before) = q.before {
-            binds.push(rusqlite::types::Value::Integer(before));
-            conds.push(format!("m.sent_ts < ?{}", binds.len()));
-        }
-        if q.has_image || q.same_image {
-            conds.push(
-                "EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.message_id = m.id AND ma.role = 'image')"
-                    .to_string(),
-            );
-        }
-        if let Some(kind) = q.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            match kind {
-                "body" => conds.push("length(trim(m.text)) > 0".to_string()),
-                "ocr" => conds.push(
-                    "EXISTS (SELECT 1 FROM message_attachments ma JOIN blobs b ON b.sha256 = ma.blob_sha256 WHERE ma.message_id = m.id AND b.ocr_text IS NOT NULL AND length(trim(b.ocr_text)) > 0)"
-                        .to_string(),
-                ),
-                "voice" => conds.push(
-                    "EXISTS (SELECT 1 FROM message_attachments ma JOIN blobs b ON b.sha256 = ma.blob_sha256 WHERE ma.message_id = m.id AND b.transcript_text IS NOT NULL AND length(trim(b.transcript_text)) > 0)"
-                        .to_string(),
-                ),
-                "forward" => conds.push(
-                    "m.forwarded_json IS NOT NULL AND length(trim(m.forwarded_json)) > 0"
-                        .to_string(),
-                ),
-                _ => {}
+        let build_where = |skip: Option<&str>| -> (Vec<String>, Vec<rusqlite::types::Value>) {
+            let mut conds: Vec<String> = Vec::new();
+            let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+            if skip != Some("room") {
+                if let Some(room) = q.room.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    binds.push(rusqlite::types::Value::Text(room.to_string()));
+                    conds.push(format!("m.room_id = ?{}", binds.len()));
+                }
             }
-        }
+            if skip != Some("sender") {
+                if let Some(sender) = q.sender.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    binds.push(rusqlite::types::Value::Text(sender.to_string()));
+                    conds.push(format!("m.sender = ?{}", binds.len()));
+                }
+            }
+            if skip != Some("month") {
+                if let Some(after) = q.after {
+                    binds.push(rusqlite::types::Value::Integer(after));
+                    conds.push(format!("m.sent_ts >= ?{}", binds.len()));
+                }
+                if let Some(before) = q.before {
+                    binds.push(rusqlite::types::Value::Integer(before));
+                    conds.push(format!("m.sent_ts < ?{}", binds.len()));
+                }
+            }
+            if q.has_image || q.same_image {
+                conds.push(
+                    "EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.message_id = m.id AND ma.role = 'image')"
+                        .to_string(),
+                );
+            }
+            if skip != Some("kind") {
+                if let Some(kind) = q.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(expr) = kind_sql_predicate(kind) {
+                        conds.push(expr.to_string());
+                    }
+                }
+            }
+            (conds, binds)
+        };
 
+        let (conds, binds) = build_where(None);
         if conds.is_empty() {
             return Ok(crate::search::MessageSearchResponse {
                 total: 0,
-                facets: BTreeMap::new(),
+                facets: crate::search::StructuredFacets::default(),
                 hits: Vec::new(),
+                next_cursor: None,
             });
         }
 
         let where_sql = conds.join(" AND ");
-        let facet_sql = format!(
-            "SELECT m.room_id, COUNT(*) FROM messages m WHERE {where_sql} GROUP BY m.room_id"
-        );
-        let mut facets = BTreeMap::new();
-        let mut total = 0usize;
+        let total: usize = self
+            .conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM messages m WHERE {where_sql}"),
+                rusqlite::params_from_iter(binds.iter()),
+                |r| r.get::<_, i64>(0),
+            )?
+            .max(0) as usize;
+
+        // Disjunctive facets: room, sender, month, kind.
+        let mut facets = crate::search::StructuredFacets::default();
         {
-            let mut stmt = self.conn.prepare(&facet_sql)?;
-            let mut rows = stmt.query(rusqlite::params_from_iter(binds.iter()))?;
+            let (rc, rb) = build_where(Some("room"));
+            let w = if rc.is_empty() {
+                "1=1".to_string()
+            } else {
+                rc.join(" AND ")
+            };
+            let mut stmt = self
+                .conn
+                .prepare(&format!("SELECT m.room_id, COUNT(*) FROM messages m WHERE {w} GROUP BY m.room_id"))?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(rb.iter()))?;
             while let Some(r) = rows.next()? {
-                let rid: String = r.get(0)?;
-                let cnt: i64 = r.get(1)?;
-                let c = cnt.max(0) as usize;
-                total += c;
-                facets.insert(rid, c);
+                facets.room.insert(r.get(0)?, r.get::<_, i64>(1)?.max(0) as usize);
+            }
+        }
+        {
+            let (sc, sb) = build_where(Some("sender"));
+            let w = if sc.is_empty() {
+                "1=1".to_string()
+            } else {
+                sc.join(" AND ")
+            };
+            let mut stmt = self
+                .conn
+                .prepare(&format!("SELECT m.sender, COUNT(*) FROM messages m WHERE {w} GROUP BY m.sender"))?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(sb.iter()))?;
+            while let Some(r) = rows.next()? {
+                facets.sender.insert(r.get(0)?, r.get::<_, i64>(1)?.max(0) as usize);
+            }
+        }
+        {
+            let (mc, mb) = build_where(Some("month"));
+            let w = if mc.is_empty() {
+                "1=1".to_string()
+            } else {
+                mc.join(" AND ")
+            };
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT strftime('%Y-%m', m.sent_ts, 'unixepoch') AS ym, COUNT(*) FROM messages m WHERE {w} GROUP BY ym"
+            ))?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(mb.iter()))?;
+            while let Some(r) = rows.next()? {
+                if let Ok(Some(ym)) = r.get::<_, Option<String>>(0) {
+                    facets.month.insert(ym, r.get::<_, i64>(1)?.max(0) as usize);
+                }
+            }
+        }
+        {
+            let (kc, kb) = build_where(Some("kind"));
+            let base_w = if kc.is_empty() {
+                "1=1".to_string()
+            } else {
+                kc.join(" AND ")
+            };
+            for k in ["body", "ocr", "voice", "forward", "file"] {
+                if let Some(pred) = kind_sql_predicate(k) {
+                    let cnt: i64 = self.conn.query_row(
+                        &format!("SELECT COUNT(*) FROM messages m WHERE {base_w} AND {pred}"),
+                        rusqlite::params_from_iter(kb.iter()),
+                        |r| r.get(0),
+                    )?;
+                    if cnt > 0 {
+                        facets.kind.insert(k.to_string(), cnt as usize);
+                    }
+                }
             }
         }
 
         let limit = if q.limit == 0 { 30 } else { q.limit.min(200) };
+        let mut hit_conds = conds;
         let mut hit_binds = binds;
-        hit_binds.push(rusqlite::types::Value::Integer(limit as i64));
+        if let Some(cur) = q.cursor.as_deref().and_then(parse_sql_msg_cursor) {
+            let i1 = hit_binds.len() + 1;
+            let i2 = i1 + 1;
+            let i3 = i1 + 2;
+            hit_binds.push(rusqlite::types::Value::Integer(cur.0));
+            hit_binds.push(rusqlite::types::Value::Integer(cur.1));
+            hit_binds.push(rusqlite::types::Value::Integer(cur.2));
+            hit_conds.push(format!(
+                "(m.sent_ts < ?{i1} OR (m.sent_ts = ?{i1} AND (m.sort_seq < ?{i2} OR (m.sort_seq = ?{i2} AND m.id < ?{i3}))))"
+            ));
+        }
+        hit_binds.push(rusqlite::types::Value::Integer((limit + 1) as i64));
+        let hit_where = hit_conds.join(" AND ");
         let hit_sql = format!(
-            "SELECT m.id, m.msg_key, m.room_id, m.sender, m.sent_ts, m.recalled, m.text, m.forwarded_json
+            "SELECT m.id, m.msg_key, m.room_id, m.sender, m.sent_ts, m.sort_seq, m.recalled, m.text, m.forwarded_json
              FROM messages m
-             WHERE {where_sql}
+             WHERE {hit_where}
              ORDER BY m.sent_ts DESC, m.sort_seq DESC, m.id DESC
              LIMIT ?{}",
             hit_binds.len()
@@ -1209,19 +1348,40 @@ impl ArchiveDb {
         let mut stmt = self.conn.prepare(&hit_sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(hit_binds.iter()))?;
         let mut hits = Vec::new();
+        let mut last_cursor_tuple: Option<(i64, i64, i64)> = None;
+        let mut has_more = false;
         while let Some(r) = rows.next()? {
+            if hits.len() >= limit {
+                has_more = true;
+                break;
+            }
             let id: i64 = r.get(0)?;
-            let text: String = r.get(6)?;
-            let forwarded_json: Option<String> = r.get(7)?;
+            let sent_ts: i64 = r.get(4)?;
+            let sort_seq: i64 = r.get(5)?;
+            let text: String = r.get(7)?;
+            let forwarded_json: Option<String> = r.get(8)?;
             let mut snippets = Vec::new();
+            let mut hit_attachment: Option<crate::search::SearchHitAttachment> = None;
+            let mut forward_title: Option<String> = None;
             let want_kind = q.kind.as_deref().unwrap_or("");
+            let to_hit_att = |a: &AttachmentRow| crate::search::SearchHitAttachment {
+                blob_sha256: a.blob_sha256.clone(),
+                thumb_sha256: a.thumb_sha256.clone(),
+                filename: a.filename.clone(),
+                size_bytes: a.bytes,
+                mime: a.mime.clone(),
+                width: a.width,
+                height: a.height,
+            };
             if want_kind == "ocr" {
                 for a in self.attachments_for_message(id)? {
-                    if let Some(ocr) = a.ocr_text.filter(|s| !s.trim().is_empty()) {
+                    if let Some(ocr) = a.ocr_text.as_deref().filter(|s| !s.trim().is_empty()) {
+                        hit_attachment = Some(to_hit_att(&a));
                         snippets.push(crate::search::Snippet {
                             kind: "ocr".to_string(),
-                            text: ocr,
+                            text: ocr.to_string(),
                             spans: Vec::new(),
+                            offset_ms: None,
                         });
                         break;
                     }
@@ -1233,6 +1393,20 @@ impl ArchiveDb {
                             kind: "voice".to_string(),
                             text: tr,
                             spans: Vec::new(),
+                            offset_ms: None,
+                        });
+                        break;
+                    }
+                }
+            } else if want_kind == "file" {
+                for a in self.attachments_for_message(id)? {
+                    if let Some(fname) = a.filename.as_deref().filter(|s| !s.trim().is_empty()) {
+                        hit_attachment = Some(to_hit_att(&a));
+                        snippets.push(crate::search::Snippet {
+                            kind: "file".to_string(),
+                            text: fname.to_string(),
+                            spans: Vec::new(),
+                            offset_ms: None,
                         });
                         break;
                     }
@@ -1253,33 +1427,65 @@ impl ArchiveDb {
                         })
                     })
                     .unwrap_or_else(|| text.clone());
+                forward_title = text.lines().next().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
                 snippets.push(crate::search::Snippet {
                     kind: "forward".to_string(),
                     text: fwd_preview,
                     spans: Vec::new(),
+                    offset_ms: None,
                 });
-            } else if !text.trim().is_empty() {
-                snippets.push(crate::search::Snippet {
-                    kind: "body".to_string(),
-                    text,
-                    spans: Vec::new(),
-                });
+            } else {
+                if q.has_image {
+                    if let Some(img_att) = self
+                        .attachments_for_message(id)?
+                        .into_iter()
+                        .find(|a| a.role == "image")
+                    {
+                        hit_attachment = Some(to_hit_att(&img_att));
+                        if let Some(ocr) = img_att.ocr_text.filter(|s| !s.trim().is_empty()) {
+                            snippets.push(crate::search::Snippet {
+                                kind: "ocr".to_string(),
+                                text: ocr,
+                                spans: Vec::new(),
+                                offset_ms: None,
+                            });
+                        }
+                    }
+                }
+                if snippets.is_empty() && !text.trim().is_empty() {
+                    snippets.push(crate::search::Snippet {
+                        kind: "body".to_string(),
+                        text,
+                        spans: Vec::new(),
+                        offset_ms: None,
+                    });
+                }
             }
+            last_cursor_tuple = Some((sent_ts, sort_seq, id));
             hits.push(crate::search::MessageHit {
                 id,
                 msg_key: r.get(1)?,
                 room_id: r.get(2)?,
                 sender: r.get(3)?,
-                sent_ts: r.get(4)?,
-                recalled: r.get::<_, i64>(5)? != 0,
+                sent_ts,
+                recalled: r.get::<_, i64>(6)? != 0,
                 snippets,
+                attachment: hit_attachment,
+                forward_title,
             });
         }
+
+        let next_cursor = if has_more {
+            last_cursor_tuple.map(|(ts, seq, id)| format!("s:{ts}:{seq}:{id}"))
+        } else {
+            None
+        };
 
         Ok(crate::search::MessageSearchResponse {
             total,
             facets,
             hits,
+            next_cursor,
         })
     }
 
@@ -1389,7 +1595,18 @@ impl ArchiveDb {
                      FROM messages lm
                      WHERE lm.room_id = m.room_id
                      ORDER BY lm.sent_ts DESC, lm.sort_seq DESC, lm.id DESC
-                     LIMIT 1) AS last_preview
+                     LIMIT 1) AS last_preview,
+                    (SELECT COALESCE(NULLIF(sc.remark,''), NULLIF(sc.nickname,''), lm.sender)
+                     FROM messages lm
+                     LEFT JOIN contacts sc ON sc.handle = lm.sender
+                     WHERE lm.room_id = m.room_id
+                     ORDER BY lm.sent_ts DESC, lm.sort_seq DESC, lm.id DESC
+                     LIMIT 1) AS last_sender_name,
+                    (SELECT lm.msg_type
+                     FROM messages lm
+                     WHERE lm.room_id = m.room_id
+                     ORDER BY lm.sent_ts DESC, lm.sort_seq DESC, lm.id DESC
+                     LIMIT 1) AS last_msg_type
              FROM messages m
              LEFT JOIN contacts c ON c.handle = m.room_id
              GROUP BY m.room_id
@@ -1401,6 +1618,16 @@ impl ArchiveDb {
         let mut rows = stmt.query([limit as i64])?;
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
+            let last_ts: i64 = r.get(17)?;
+            let last_preview: Option<String> = r.get(18)?;
+            let last_sender_name: Option<String> = r.get(19)?;
+            let last_msg_type: Option<i64> = r.get(20)?;
+            let last_message = last_sender_name.map(|sender_name| RoomLastMessage {
+                sender_name,
+                preview: last_preview.clone().unwrap_or_default(),
+                msg_type: last_msg_type.unwrap_or(1),
+                sent_ts: last_ts,
+            });
             out.push(RoomSummary {
                 room_id: r.get(0)?,
                 title: r.get(1)?,
@@ -1419,8 +1646,10 @@ impl ArchiveDb {
                 member_count: r.get(14)?,
                 message_count: r.get(15)?,
                 first_ts: r.get(16)?,
-                last_ts: r.get(17)?,
-                last_preview: r.get(18)?,
+                last_ts,
+                last_preview,
+                last_message,
+                match_info: None,
             });
         }
         Ok(out)
@@ -1501,6 +1730,24 @@ impl ArchiveDb {
         let shared_rooms: Vec<(String, String)> = stmt
             .query_map([&handle], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        let has_dm: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE room_id = ?1 LIMIT 1)",
+                [&handle],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            != 0;
+        let dm_room_id = has_dm.then(|| handle.clone());
+        let (first_ts, last_ts): (Option<i64>, Option<i64>) = self
+            .conn
+            .query_row(
+                "SELECT MIN(sent_ts), MAX(sent_ts) FROM messages WHERE sender = ?1 OR room_id = ?1",
+                [&handle],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or((None, None));
         Ok(Some(ContactProfile {
             handle,
             kind,
@@ -1512,6 +1759,9 @@ impl ArchiveDb {
             region,
             labels_json,
             extra_json,
+            dm_room_id,
+            first_ts,
+            last_ts,
             shared_rooms,
         }))
     }
@@ -1727,15 +1977,25 @@ impl ArchiveDb {
     }
 
     pub fn list_solitaires(&self, limit: usize) -> Result<Vec<SolitaireRow>> {
+        self.list_solitaires_filtered(None, limit)
+    }
+
+    pub fn list_solitaires_filtered(
+        &self,
+        room_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SolitaireRow>> {
+        let room_filter = room_id.map(str::trim).filter(|s| !s.is_empty());
         let mut stmt = self.conn.prepare(
             "SELECT s.sid, s.room_id,
                     COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), s.room_id) AS room_title,
                     s.title, s.header, s.footer, s.content, s.active_ts
              FROM solitaires s
              LEFT JOIN contacts c ON c.handle = s.room_id
-             ORDER BY COALESCE(s.active_ts, 0) DESC LIMIT ?1",
+             WHERE (?1 IS NULL OR s.room_id = ?1)
+             ORDER BY COALESCE(s.active_ts, 0) DESC LIMIT ?2",
         )?;
-        let mut rows = stmt.query([limit as i64])?;
+        let mut rows = stmt.query(params![room_filter, limit as i64])?;
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
             out.push(SolitaireRow {
@@ -1782,14 +2042,52 @@ impl ArchiveDb {
     }
 
     pub fn list_moment_notifications(&self, limit: usize) -> Result<Vec<MomentNotificationRow>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, local_id, feed_id, notif_type, ts, from_user, from_nick, to_user, to_nick, content
-             FROM moment_notifications ORDER BY ts DESC LIMIT ?1",
-        )?;
-        let mut rows = stmt.query([limit as i64])?;
-        let mut out = Vec::new();
+        Ok(self.list_moment_notifications_paged(None, limit)?.items)
+    }
+
+    pub fn list_moment_notifications_paged(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<MomentNotificationPage> {
+        let lim = if limit == 0 { 50 } else { limit.min(200) };
+        let total: usize = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM moment_notifications", [], |r| {
+                r.get::<_, i64>(0)
+            })?
+            .max(0) as usize;
+        let parsed = cursor.and_then(|c| {
+            let mut it = c.split(':');
+            let ts = it.next()?.parse::<i64>().ok()?;
+            let id = it.next()?.parse::<i64>().ok()?;
+            Some((ts, id))
+        });
+        let mut rows_vec = Vec::new();
+        let mut has_more = false;
+        let (sql, binds): (&str, Vec<rusqlite::types::Value>) = match parsed {
+            Some((ts, id)) => (
+                "SELECT id, local_id, feed_id, notif_type, ts, from_user, from_nick, to_user, to_nick, content
+                 FROM moment_notifications
+                 WHERE ts < ?1 OR (ts = ?1 AND id < ?2)
+                 ORDER BY ts DESC, id DESC LIMIT ?3",
+                vec![ts.into(), id.into(), ((lim + 1) as i64).into()],
+            ),
+            None => (
+                "SELECT id, local_id, feed_id, notif_type, ts, from_user, from_nick, to_user, to_nick, content
+                 FROM moment_notifications
+                 ORDER BY ts DESC, id DESC LIMIT ?1",
+                vec![((lim + 1) as i64).into()],
+            ),
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(binds.iter()))?;
         while let Some(r) = rows.next()? {
-            out.push(MomentNotificationRow {
+            if rows_vec.len() >= lim {
+                has_more = true;
+                break;
+            }
+            rows_vec.push(MomentNotificationRow {
                 id: r.get(0)?,
                 local_id: r.get(1)?,
                 feed_id: r.get(2)?,
@@ -1802,7 +2100,510 @@ impl ArchiveDb {
                 content: r.get(9)?,
             });
         }
+        let next_cursor = if has_more {
+            rows_vec.last().map(|r| format!("{}:{}", r.ts, r.id))
+        } else {
+            None
+        };
+        Ok(MomentNotificationPage {
+            total,
+            items: rows_vec,
+            next_cursor,
+        })
+    }
+
+    /// Paginated media/files/links belonging to a conversation for the chat InfoPane (B-6).
+    pub fn list_room_media(
+        &self,
+        room_id: &str,
+        kind: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<RoomMediaPage> {
+        let lim = if limit == 0 { 60 } else { limit.min(200) };
+        let parsed_cur = cursor.and_then(|c| {
+            let mut it = c.split(':');
+            let ts = it.next()?.parse::<i64>().ok()?;
+            let id = it.next()?.parse::<i64>().ok()?;
+            Some((ts, id))
+        });
+
+        if kind == "link" || kind == "article" {
+            let total: usize = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM messages m
+                     WHERE m.room_id = ?1
+                       AND ((m.msg_type = 49 AND m.sub_type IN (3, 4, 5, 24, 44, 53, 68, 92, 135))
+                            OR EXISTS (SELECT 1 FROM article_refs ar WHERE ar.message_id = m.id))",
+                    [room_id],
+                    |r| r.get::<_, i64>(0),
+                )?
+                .max(0) as usize;
+            let (sql, binds): (&str, Vec<rusqlite::types::Value>) = match parsed_cur {
+                Some((ts, id)) => (
+                    "SELECT m.id, m.sent_ts,
+                            COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.sender),
+                            m.text,
+                            (SELECT a.id FROM article_refs ar JOIN articles a ON a.id = ar.article_id WHERE ar.message_id = m.id LIMIT 1),
+                            (SELECT a.title FROM article_refs ar JOIN articles a ON a.id = ar.article_id WHERE ar.message_id = m.id LIMIT 1),
+                            (SELECT a.canonical_url FROM article_refs ar JOIN articles a ON a.id = ar.article_id WHERE ar.message_id = m.id LIMIT 1),
+                            (SELECT a.capture_state FROM article_refs ar JOIN articles a ON a.id = ar.article_id WHERE ar.message_id = m.id LIMIT 1)
+                     FROM messages m
+                     LEFT JOIN contacts c ON c.handle = m.sender
+                     WHERE m.room_id = ?1
+                       AND ((m.msg_type = 49 AND m.sub_type IN (3, 4, 5, 24, 44, 53, 68, 92, 135))
+                            OR EXISTS (SELECT 1 FROM article_refs ar WHERE ar.message_id = m.id))
+                       AND (m.sent_ts < ?2 OR (m.sent_ts = ?2 AND m.id < ?3))
+                     ORDER BY m.sent_ts DESC, m.id DESC
+                     LIMIT ?4",
+                    vec![
+                        room_id.to_string().into(),
+                        ts.into(),
+                        id.into(),
+                        ((lim + 1) as i64).into(),
+                    ],
+                ),
+                None => (
+                    "SELECT m.id, m.sent_ts,
+                            COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.sender),
+                            m.text,
+                            (SELECT a.id FROM article_refs ar JOIN articles a ON a.id = ar.article_id WHERE ar.message_id = m.id LIMIT 1),
+                            (SELECT a.title FROM article_refs ar JOIN articles a ON a.id = ar.article_id WHERE ar.message_id = m.id LIMIT 1),
+                            (SELECT a.canonical_url FROM article_refs ar JOIN articles a ON a.id = ar.article_id WHERE ar.message_id = m.id LIMIT 1),
+                            (SELECT a.capture_state FROM article_refs ar JOIN articles a ON a.id = ar.article_id WHERE ar.message_id = m.id LIMIT 1)
+                     FROM messages m
+                     LEFT JOIN contacts c ON c.handle = m.sender
+                     WHERE m.room_id = ?1
+                       AND ((m.msg_type = 49 AND m.sub_type IN (3, 4, 5, 24, 44, 53, 68, 92, 135))
+                            OR EXISTS (SELECT 1 FROM article_refs ar WHERE ar.message_id = m.id))
+                     ORDER BY m.sent_ts DESC, m.id DESC
+                     LIMIT ?2",
+                    vec![room_id.to_string().into(), ((lim + 1) as i64).into()],
+                ),
+            };
+            let mut stmt = self.conn.prepare(sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(binds.iter()))?;
+            let mut items = Vec::new();
+            let mut has_more = false;
+            while let Some(r) = rows.next()? {
+                if items.len() >= lim {
+                    has_more = true;
+                    break;
+                }
+                let msg_text: String = r.get(3)?;
+                let art_id: Option<i64> = r.get(4)?;
+                let art_title: Option<String> = r.get(5)?;
+                let art_url: Option<String> = r.get(6)?;
+                let art_state: Option<String> = r.get(7)?;
+                items.push(RoomMediaItem {
+                    message_id: r.get(0)?,
+                    sent_ts: r.get(1)?,
+                    sender_name: r.get(2)?,
+                    blob_sha256: None,
+                    thumb_sha256: None,
+                    filename: None,
+                    size_bytes: None,
+                    duration_ms: None,
+                    width: None,
+                    height: None,
+                    link_title: art_title.or_else(|| {
+                        let t = msg_text.trim();
+                        (!t.is_empty()).then(|| t.to_string())
+                    }),
+                    link_url: art_url,
+                    article_id: art_id,
+                    capture_state: art_state,
+                });
+            }
+            let next_cursor = if has_more {
+                items.last().map(|it| format!("{}:{}", it.sent_ts, it.message_id))
+            } else {
+                None
+            };
+            return Ok(RoomMediaPage {
+                total,
+                items,
+                next_cursor,
+            });
+        }
+
+        let role = match kind {
+            "image" | "video" | "file" => kind,
+            other => bail!("unsupported media kind {other:?}; expected image, video, file, or link"),
+        };
+        let total: usize = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM message_attachments ma
+                 JOIN messages m ON m.id = ma.message_id
+                 WHERE m.room_id = ?1 AND ma.role = ?2",
+                params![room_id, role],
+                |r| r.get::<_, i64>(0),
+            )?
+            .max(0) as usize;
+        let (sql, binds): (&str, Vec<rusqlite::types::Value>) = match parsed_cur {
+            Some((ts, id)) => (
+                "SELECT m.id, m.sent_ts,
+                        COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.sender),
+                        ma.blob_sha256, ma.thumb_sha256, ma.filename, b.bytes,
+                        ma.duration_ms, ma.width, ma.height
+                 FROM message_attachments ma
+                 JOIN messages m ON m.id = ma.message_id
+                 LEFT JOIN blobs b ON b.sha256 = ma.blob_sha256
+                 LEFT JOIN contacts c ON c.handle = m.sender
+                 WHERE m.room_id = ?1 AND ma.role = ?2
+                   AND (m.sent_ts < ?3 OR (m.sent_ts = ?3 AND m.id < ?4))
+                 ORDER BY m.sent_ts DESC, m.id DESC
+                 LIMIT ?5",
+                vec![
+                    room_id.to_string().into(),
+                    role.to_string().into(),
+                    ts.into(),
+                    id.into(),
+                    ((lim + 1) as i64).into(),
+                ],
+            ),
+            None => (
+                "SELECT m.id, m.sent_ts,
+                        COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.sender),
+                        ma.blob_sha256, ma.thumb_sha256, ma.filename, b.bytes,
+                        ma.duration_ms, ma.width, ma.height
+                 FROM message_attachments ma
+                 JOIN messages m ON m.id = ma.message_id
+                 LEFT JOIN blobs b ON b.sha256 = ma.blob_sha256
+                 LEFT JOIN contacts c ON c.handle = m.sender
+                 WHERE m.room_id = ?1 AND ma.role = ?2
+                 ORDER BY m.sent_ts DESC, m.id DESC
+                 LIMIT ?3",
+                vec![
+                    room_id.to_string().into(),
+                    role.to_string().into(),
+                    ((lim + 1) as i64).into(),
+                ],
+            ),
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(binds.iter()))?;
+        let mut items = Vec::new();
+        let mut has_more = false;
+        while let Some(r) = rows.next()? {
+            if items.len() >= lim {
+                has_more = true;
+                break;
+            }
+            items.push(RoomMediaItem {
+                message_id: r.get(0)?,
+                sent_ts: r.get(1)?,
+                sender_name: r.get(2)?,
+                blob_sha256: r.get(3)?,
+                thumb_sha256: r.get(4)?,
+                filename: r.get(5)?,
+                size_bytes: r.get(6)?,
+                duration_ms: r.get(7)?,
+                width: r.get(8)?,
+                height: r.get(9)?,
+                link_title: None,
+                link_url: None,
+                article_id: None,
+                capture_state: None,
+            });
+        }
+        let next_cursor = if has_more {
+            items.last().map(|it| format!("{}:{}", it.sent_ts, it.message_id))
+        } else {
+            None
+        };
+        Ok(RoomMediaPage {
+            total,
+            items,
+            next_cursor,
+        })
+    }
+
+    /// List all message and moment occurrences of a content-addressed blob (B-8).
+    pub fn blob_refs(&self, sha256: &str) -> Result<Vec<BlobRefItem>> {
+        objects::validate_sha256(sha256)?;
+        let mut out = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT m.id, m.room_id,
+                        COALESCE(NULLIF(rc.remark,''), NULLIF(rc.nickname,''), m.room_id) AS room_title,
+                        COALESCE(NULLIF(sc.remark,''), NULLIF(sc.nickname,''), m.sender) AS sender_name,
+                        m.sent_ts
+                 FROM message_attachments ma
+                 JOIN messages m ON m.id = ma.message_id
+                 LEFT JOIN contacts rc ON rc.handle = m.room_id
+                 LEFT JOIN contacts sc ON sc.handle = m.sender
+                 WHERE ma.blob_sha256 = ?1 OR ma.thumb_sha256 = ?1
+                 GROUP BY m.id
+                 ORDER BY m.sent_ts ASC, m.id ASC
+                 LIMIT 200",
+            )?;
+            let mut rows = stmt.query([sha256])?;
+            let mut idx = 0usize;
+            while let Some(r) = rows.next()? {
+                out.push(BlobRefItem {
+                    kind: "message".into(),
+                    id: r.get(0)?,
+                    room_id: Some(r.get(1)?),
+                    room_title: Some(r.get(2)?),
+                    sender_name: r.get(3)?,
+                    ts: r.get(4)?,
+                    role: if idx == 0 { "original" } else { "forward" }.into(),
+                });
+                idx += 1;
+            }
+        }
+        {
+            let pat = format!("%{sha256}%");
+            let mut stmt = self.conn.prepare(
+                "SELECT m.id,
+                        COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author) AS sender_name,
+                        m.posted_ts
+                 FROM moments m
+                 LEFT JOIN contacts c ON c.handle = m.author
+                 WHERE m.media_json LIKE ?1
+                 ORDER BY m.posted_ts ASC
+                 LIMIT 100",
+            )?;
+            let mut rows = stmt.query([pat])?;
+            while let Some(r) = rows.next()? {
+                out.push(BlobRefItem {
+                    kind: "moment".into(),
+                    id: r.get(0)?,
+                    room_id: None,
+                    room_title: None,
+                    sender_name: r.get(1)?,
+                    ts: r.get(2)?,
+                    role: "moment".into(),
+                });
+            }
+        }
+        out.sort_by_key(|it| it.ts);
         Ok(out)
+    }
+
+    /// Aggregate all user-assigned tags across messages, articles, and moments (B-15).
+    pub fn list_tags(&self) -> Result<Vec<TagCountRow>> {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for sql in [
+            "SELECT tags_json FROM messages WHERE tags_json IS NOT NULL AND tags_json != ''",
+            "SELECT tags_json FROM articles WHERE tags_json IS NOT NULL AND tags_json != ''",
+            "SELECT tags_json FROM moments WHERE tags_json IS NOT NULL AND tags_json != ''",
+        ] {
+            let mut stmt = self.conn.prepare(sql)?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                if let Ok(raw) = r.get::<_, String>(0) {
+                    if let Ok(arr) = serde_json::from_str::<Vec<String>>(&raw) {
+                        for t in arr {
+                            let clean = t.trim();
+                            if !clean.is_empty() {
+                                *counts.entry(clean.to_string()).or_default() += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut out: Vec<TagCountRow> = counts
+            .into_iter()
+            .map(|(tag, count)| TagCountRow { tag, count })
+            .collect();
+        out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.tag.cmp(&b.tag)));
+        Ok(out)
+    }
+
+    /// Count articles grouped by `capture_state` (B-12).
+    pub fn article_state_counts(&self) -> Result<BTreeMap<String, usize>> {
+        let mut out = BTreeMap::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT capture_state, COUNT(*) FROM articles GROUP BY capture_state")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            out.insert(r.get(0)?, r.get::<_, i64>(1)?.max(0) as usize);
+        }
+        Ok(out)
+    }
+
+    /// Reset a non-deleted article back to `pending` so the scheduled/CLI fetcher retries it (B-12).
+    pub fn queue_article_refetch(&mut self, article_id: i64) -> Result<bool> {
+        let state: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT capture_state FROM articles WHERE id = ?1",
+                [article_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(st) = state else {
+            bail!("article {article_id} not found");
+        };
+        if st == "deleted" {
+            bail!("deleted articles cannot be refetched");
+        }
+        let now = now_ms();
+        self.conn.execute(
+            "UPDATE articles SET capture_state = 'pending', updated_ms = ?2 WHERE id = ?1",
+            params![article_id, now],
+        )?;
+        Ok(true)
+    }
+
+    /// Saved searches CRUD (B-14).
+    pub fn list_saved_searches(&self) -> Result<Vec<SavedSearchRow>> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id, name, q, filters_json, last_seen_ts, created_ms, updated_ms
+             FROM saved_searches ORDER BY updated_ms DESC, id DESC",
+        ) else {
+            return Ok(Vec::new());
+        };
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(SavedSearchRow {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    q: r.get(2)?,
+                    filters_json: r.get(3)?,
+                    last_seen_ts: r.get(4)?,
+                    created_ms: r.get(5)?,
+                    updated_ms: r.get(6)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn create_saved_search(
+        &mut self,
+        name: &str,
+        q: &str,
+        filters_json: &str,
+    ) -> Result<SavedSearchRow> {
+        let clean_name = name.trim();
+        ensure!(!clean_name.is_empty(), "saved search name must not be empty");
+        let now = now_ms();
+        let last_seen_ts = now / 1000;
+        self.conn.execute(
+            "INSERT INTO saved_searches (name, q, filters_json, last_seen_ts, created_ms, updated_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            params![clean_name, q.trim(), filters_json, last_seen_ts, now],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        Ok(SavedSearchRow {
+            id,
+            name: clean_name.to_string(),
+            q: q.trim().to_string(),
+            filters_json: filters_json.to_string(),
+            last_seen_ts,
+            created_ms: now,
+            updated_ms: now,
+        })
+    }
+
+    pub fn update_saved_search(
+        &mut self,
+        id: i64,
+        name: Option<&str>,
+        last_seen_ts: Option<i64>,
+    ) -> Result<SavedSearchRow> {
+        let cur = self
+            .conn
+            .query_row(
+                "SELECT id, name, q, filters_json, last_seen_ts, created_ms, updated_ms
+                 FROM saved_searches WHERE id = ?1",
+                [id],
+                |r| {
+                    Ok(SavedSearchRow {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        q: r.get(2)?,
+                        filters_json: r.get(3)?,
+                        last_seen_ts: r.get(4)?,
+                        created_ms: r.get(5)?,
+                        updated_ms: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("saved search {id} not found"))?;
+        let new_name = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cur.name)
+            .to_string();
+        let new_seen = last_seen_ts.unwrap_or(cur.last_seen_ts);
+        let now = now_ms();
+        self.conn.execute(
+            "UPDATE saved_searches SET name = ?2, last_seen_ts = ?3, updated_ms = ?4 WHERE id = ?1",
+            params![id, new_name, new_seen, now],
+        )?;
+        Ok(SavedSearchRow {
+            id: cur.id,
+            name: new_name,
+            q: cur.q,
+            filters_json: cur.filters_json,
+            last_seen_ts: new_seen,
+            created_ms: cur.created_ms,
+            updated_ms: now,
+        })
+    }
+
+    pub fn delete_saved_search(&mut self, id: i64) -> Result<bool> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM saved_searches WHERE id = ?1", [id])?;
+        Ok(changed > 0)
+    }
+
+    /// Lightweight fingerprint of `statements` table to cache `ledger_report()` in memory.
+    pub fn statements_fingerprint(&self) -> Result<(i64, i64, i64)> {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(MAX(imported_ms), 0), COALESCE(MAX(id), 0) FROM statements",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(Into::into)
+    }
+
+    /// Coverage counts for OCR and voice transcription enrichment (honest status metrics for B-7).
+    pub fn enrich_coverage(&self) -> Result<(i64, i64, i64, i64)> {
+        let ocr_total: i64 = self.conn.query_row(
+            "SELECT COUNT(DISTINCT ma.blob_sha256)
+             FROM message_attachments ma
+             JOIN blobs b ON b.sha256 = ma.blob_sha256
+             WHERE ma.role = 'image' AND b.status = 'present'",
+            [],
+            |r| r.get(0),
+        )?;
+        let ocr_done: i64 = self.conn.query_row(
+            "SELECT COUNT(DISTINCT ma.blob_sha256)
+             FROM message_attachments ma
+             JOIN blobs b ON b.sha256 = ma.blob_sha256
+             WHERE ma.role = 'image' AND b.status = 'present' AND b.ocr_text IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        let voice_total: i64 = self.conn.query_row(
+            "SELECT COUNT(DISTINCT ma.blob_sha256)
+             FROM message_attachments ma
+             JOIN blobs b ON b.sha256 = ma.blob_sha256
+             WHERE ma.role = 'voice' AND b.status = 'present'",
+            [],
+            |r| r.get(0),
+        )?;
+        let voice_done: i64 = self.conn.query_row(
+            "SELECT COUNT(DISTINCT ma.blob_sha256)
+             FROM message_attachments ma
+             JOIN blobs b ON b.sha256 = ma.blob_sha256
+             WHERE ma.role = 'voice' AND b.status = 'present' AND b.transcript_text IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok((ocr_done, ocr_total, voice_done, voice_total))
     }
 
     /// Record a freshly downloaded emoticon original blob in `blobs` + `emoticons.blob_sha256`.
@@ -2261,6 +3062,8 @@ impl ArchiveDb {
             .query_row("SELECT COUNT(*) FROM moments", [], |r| r.get(0))
             .unwrap_or(0);
         let local = self.load_local_state()?;
+        let (ocr_done, ocr_total, voice_done, voice_total) =
+            self.enrich_coverage().unwrap_or((0, 0, 0, 0));
 
         Ok(StatusSummary {
             archive_uid: self.meta.archive_uid.clone(),
@@ -2276,9 +3079,14 @@ impl ArchiveDb {
             statements,
             index_dirty,
             last_message_ts,
+            last_ingest_ms: local.last_ingest_ms,
             last_verify_ms: local.last_verify_ms,
             last_backup_ms: local.last_backup_ms,
             corrupt_blobs: local.corrupt_blobs.len(),
+            ocr_done,
+            ocr_total,
+            voice_done,
+            voice_total,
         })
     }
 
@@ -2868,6 +3676,90 @@ pub struct RoomSummary {
     pub first_ts: Option<i64>,
     pub last_ts: i64,
     pub last_preview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_message: Option<RoomLastMessage>,
+    #[serde(rename = "match", skip_serializing_if = "Option::is_none")]
+    pub match_info: Option<RoomMatchInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RoomLastMessage {
+    pub sender_name: String,
+    pub preview: String,
+    pub msg_type: i64,
+    pub sent_ts: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RoomMatchInfo {
+    pub field: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RoomMediaItem {
+    pub message_id: i64,
+    pub sent_ts: i64,
+    pub sender_name: String,
+    pub blob_sha256: Option<String>,
+    pub thumb_sha256: Option<String>,
+    pub filename: Option<String>,
+    pub size_bytes: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub link_title: Option<String>,
+    pub link_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub article_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture_state: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RoomMediaPage {
+    pub total: usize,
+    pub items: Vec<RoomMediaItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BlobRefItem {
+    pub kind: String,
+    pub id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_title: Option<String>,
+    pub sender_name: String,
+    pub ts: i64,
+    pub role: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TagCountRow {
+    pub tag: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SavedSearchRow {
+    pub id: i64,
+    pub name: String,
+    pub q: String,
+    pub filters_json: String,
+    pub last_seen_ts: i64,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MomentNotificationPage {
+    pub total: usize,
+    pub items: Vec<MomentNotificationRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2891,6 +3783,9 @@ pub struct ContactProfile {
     pub region: Option<String>,
     pub labels_json: Option<String>,
     pub extra_json: Option<String>,
+    pub dm_room_id: Option<String>,
+    pub first_ts: Option<i64>,
+    pub last_ts: Option<i64>,
     pub shared_rooms: Vec<(String, String)>,
 }
 
@@ -3025,9 +3920,43 @@ pub struct StatusSummary {
     pub statements: i64,
     pub index_dirty: i64,
     pub last_message_ts: Option<i64>,
+    pub last_ingest_ms: Option<i64>,
     pub last_verify_ms: Option<i64>,
     pub last_backup_ms: Option<i64>,
     pub corrupt_blobs: usize,
+    pub ocr_done: i64,
+    pub ocr_total: i64,
+    pub voice_done: i64,
+    pub voice_total: i64,
+}
+
+fn kind_sql_predicate(kind: &str) -> Option<&'static str> {
+    match kind {
+        "body" => Some("length(trim(m.text)) > 0"),
+        "ocr" => Some(
+            "EXISTS (SELECT 1 FROM message_attachments ma JOIN blobs b ON b.sha256 = ma.blob_sha256 WHERE ma.message_id = m.id AND b.ocr_text IS NOT NULL AND length(trim(b.ocr_text)) > 0)",
+        ),
+        "voice" => Some(
+            "EXISTS (SELECT 1 FROM message_attachments ma JOIN blobs b ON b.sha256 = ma.blob_sha256 WHERE ma.message_id = m.id AND b.transcript_text IS NOT NULL AND length(trim(b.transcript_text)) > 0)",
+        ),
+        "forward" => Some("m.forwarded_json IS NOT NULL AND length(trim(m.forwarded_json)) > 0"),
+        "file" => Some(
+            "EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.message_id = m.id AND ma.filename IS NOT NULL AND length(trim(ma.filename)) > 0)",
+        ),
+        _ => None,
+    }
+}
+
+fn parse_sql_msg_cursor(raw: &str) -> Option<(i64, i64, i64)> {
+    let parts: Vec<&str> = raw.split(':').collect();
+    if parts.len() != 4 || parts[0] != "s" {
+        return None;
+    }
+    Some((
+        parts[1].parse().ok()?,
+        parts[2].parse().ok()?,
+        parts[3].parse().ok()?,
+    ))
 }
 
 // ============================================================================
@@ -3862,7 +4791,16 @@ fn ensure_extensions(conn: &Connection) -> Result<()> {
             aes_key       TEXT,
             updated_ms    INTEGER NOT NULL
          ) STRICT;
-         CREATE INDEX IF NOT EXISTS idx_emoticons_pkg ON emoticons (package_id) WHERE package_id IS NOT NULL;",
+         CREATE INDEX IF NOT EXISTS idx_emoticons_pkg ON emoticons (package_id) WHERE package_id IS NOT NULL;
+         CREATE TABLE IF NOT EXISTS saved_searches (
+            id           INTEGER PRIMARY KEY,
+            name         TEXT NOT NULL,
+            q            TEXT NOT NULL DEFAULT '',
+            filters_json TEXT NOT NULL DEFAULT '{}',
+            last_seen_ts INTEGER NOT NULL,
+            created_ms   INTEGER NOT NULL,
+            updated_ms   INTEGER NOT NULL
+         ) STRICT;",
     )?;
     let mut stmt = conn.prepare("PRAGMA table_info(contacts)")?;
     let cols: Vec<String> = stmt

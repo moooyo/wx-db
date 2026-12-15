@@ -1,0 +1,320 @@
+/*
+ * wx-db Web · Clean-room high-craft motion system
+ * 6 motion primitives: Liquid Glass Lens, Dynamic Island, Specular Light Sheen,
+ * Staggered Rise, Ink Highlight, and Per-Digit Odometer Reel.
+ * Zero external animation libraries; full prefers-reduced-motion compliance.
+ */
+
+/* 01 · Liquid Glass Lens (physics-coupled specular glass pill) */
+.seg-track {
+  position: relative;
+  display: flex;
+  padding: 4px;
+  border-radius: var(--r-ctl);
+  background: var(--sunken);
+  box-shadow: inset 0 1px 2px rgba(17, 17, 16, .06);
+  user-select: none;
+}
+.seg-track.vertical {
+  flex-direction: column;
+  gap: 2px;
+}
+.lens {
+  position: absolute;
+  border-radius: var(--r-tok);
+  background: linear-gradient(180deg, rgba(255, 255, 255, .98) 0%, rgba(250, 250, 248, .92) 100%);
+  backdrop-filter: blur(8px) saturate(1.15);
+  box-shadow:
+    inset 0 0 0 .5px rgba(17, 17, 16, .10),
+    inset 0 1px 0 rgba(255, 255, 255, .95),
+    0 1px 2px rgba(17, 17, 16, .08),
+    0 6px 14px -6px rgba(17, 17, 16, .22);
+  pointer-events: none;
+  will-change: transform;
+  transform-origin: center center;
+}
+.lens::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: radial-gradient(
+    90px circle at var(--lens-px, 50%) var(--lens-py, 20%),
+    rgba(255, 255, 255, .75),
+    transparent 68%
+  );
+  opacity: .75;
+  pointer-events: none;
+}
+.seg-btn {
+  position: relative;
+  z-index: 1;
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 0;
+  background: transparent;
+  border-radius: var(--r-tok);
+  color: var(--muted);
+  font-size: var(--fs-small);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 180ms var(--ease-glide);
+}
+.seg-track.vertical .seg-btn {
+  justify-content: space-between;
+  padding: 0 12px;
+  min-height: 34px;
+}
+.seg-btn[aria-selected="true"],
+.seg-btn[aria-checked="true"] {
+  color: var(--ink);
+  font-weight: 600;
+}
+.seg-btn:hover:not([aria-selected="true"]):not([aria-checked="true"]) {
+  color: var(--ink-2);
+}
+.seg-count {
+  font-family: var(--font-mono);
+  font-size: var(--fs-micro);
+  color: var(--subtle);
+}
+.seg-btn[aria-selected="true"] .seg-count,
+.seg-btn[aria-checked="true"] .seg-count {
+  color: var(--ink-3);
+}
+
+/* 02 · Dynamic Island Morph */
+.island-panel {
+  transform-origin: 50% 0;
+  animation: islandOpen var(--dur-island) var(--ease-island) both;
+}
+.island-panel > .island-in {
+  animation: fadeUp 260ms 60ms var(--ease-glide) both;
+}
+@keyframes islandOpen {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(.96, .74);
+    border-radius: 28px;
+  }
+  to {
+    opacity: 1;
+    transform: none;
+    border-radius: var(--r-float);
+  }
+}
+.island-morph {
+  transition:
+    width var(--dur-island) var(--ease-island),
+    height var(--dur-island) var(--ease-island),
+    border-radius 300ms var(--ease-glide),
+    box-shadow 220ms var(--ease-glide);
+}
+
+/* 03 · Optical Specular Light-Beam Sheen (pointer-reactive + single hover sweep) */
+.sheen {
+  position: relative;
+  overflow: hidden;
+  transition:
+    transform 220ms var(--ease-glide),
+    box-shadow 220ms var(--ease-glide);
+}
+.sheen::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  background: radial-gradient(
+    220px circle at var(--sheen-x, 50%) var(--sheen-y, 50%),
+    rgba(255, 255, 255, .42),
+    transparent 65%
+  );
+  transition: opacity 220ms var(--ease-glide);
+}
+.sheen::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  pointer-events: none;
+  background: linear-gradient(
+    108deg,
+    transparent 28%,
+    rgba(255, 255, 255, .82) 50%,
+    transparent 72%
+  );
+  transform: translateX(-135%);
+  transition: transform var(--dur-sheen) var(--ease-glide);
+}
+.sheen:hover {
+  transform: translateY(-1px);
+  box-shadow: inset 0 0 0 1px var(--ink-3), 0 14px 28px -22px rgba(17, 17, 16, .35);
+}
+.sheen:hover::before {
+  opacity: 1;
+}
+.sheen:hover::after {
+  transform: translateX(135%);
+}
+
+/* 04 · Staggered Rise (lightweight translate+opacity, first 10 items only) */
+.rise {
+  animation: riseIn var(--dur-rise) var(--ease-glide) both;
+}
+@keyframes riseIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* 05 · Ink Highlight Wash */
+mark.wx-mark {
+  color: inherit;
+  padding: 0 2px;
+  margin: 0 -1px;
+  border-radius: 4px;
+  background: linear-gradient(var(--mark), var(--mark)) no-repeat 0 0 / 100% 100%;
+  animation: inkWash var(--dur-ink) var(--ease-glide) both;
+}
+@keyframes inkWash {
+  from { background-size: 0% 100%; }
+  to { background-size: 100% 100%; }
+}
+
+/* 06 · Per-Digit Odometer Reel */
+.odo {
+  display: inline-flex;
+  align-items: baseline;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
+}
+.odo-digit {
+  display: inline-block;
+  height: 1.15em;
+  overflow: hidden;
+  vertical-align: top;
+}
+.odo-strip {
+  display: flex;
+  flex-direction: column;
+  transform: translateY(0);
+  transition: transform var(--dur-count) var(--ease-glide);
+}
+.odo-strip span {
+  height: 1.15em;
+  line-height: 1.15em;
+}
+.odo-sep {
+  color: var(--subtle);
+}
+
+/* Micro-interactions */
+.press {
+  transition: transform var(--dur-press) var(--ease-press), background-color 160ms ease, color 160ms ease;
+}
+.press:active {
+  transform: scale(.94);
+}
+.pop-in {
+  animation: popIn 240ms cubic-bezier(.34, 1.3, .5, 1) both;
+}
+@keyframes popIn {
+  from { opacity: 0; transform: scale(.94); }
+  to { opacity: 1; transform: none; }
+}
+.drawer-in {
+  animation: drawerIn 280ms var(--ease-island) both;
+}
+@keyframes drawerIn {
+  from { opacity: 0; transform: translateX(24px); }
+  to { opacity: 1; transform: none; }
+}
+.scrim-in {
+  animation: fadeIn 200ms ease both;
+}
+@keyframes fadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes fadeUp {
+  from { opacity: 0; transform: translateY(5px); }
+  to { opacity: 1; transform: none; }
+}
+.tok-in {
+  animation: tokIn 220ms var(--ease-press) both;
+}
+@keyframes tokIn {
+  from { opacity: 0; transform: scale(.86); }
+  to { opacity: 1; transform: none; }
+}
+.flash {
+  animation: flashHit 1.2s var(--ease-glide);
+}
+@keyframes flashHit {
+  0% { box-shadow: inset 0 0 0 1.5px var(--jade), 0 0 0 0 rgba(10, 125, 79, .32); }
+  45% { box-shadow: inset 0 0 0 1.5px var(--jade), 0 0 0 10px rgba(10, 125, 79, 0); }
+  100% { box-shadow: inset 0 0 0 1.5px var(--jade), 0 0 0 4px rgba(10, 125, 79, .08); }
+}
+.shake {
+  animation: shakeX 360ms cubic-bezier(.36, .07, .19, .97);
+}
+@keyframes shakeX {
+  15%, 85% { transform: translateX(-2px); }
+  30%, 70% { transform: translateX(5px); }
+  45%, 55% { transform: translateX(-6px); }
+}
+.pulse {
+  position: relative;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--jade);
+  flex: 0 0 8px;
+}
+.pulse::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+  border-radius: 50%;
+  border: 1px solid var(--jade);
+  animation: pingPulse 2.4s var(--ease-glide) infinite;
+}
+@keyframes pingPulse {
+  0% { opacity: .65; transform: scale(.6); }
+  100% { opacity: 0; transform: scale(1.6); }
+}
+.wave-bar.live {
+  animation: waveBounce 850ms ease-in-out infinite;
+  transform-origin: center;
+}
+@keyframes waveBounce {
+  0%, 100% { transform: scaleY(1); }
+  50% { transform: scaleY(.45); }
+}
+.spin {
+  animation: spin360 900ms linear infinite;
+  transform-origin: center;
+}
+@keyframes spin360 {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

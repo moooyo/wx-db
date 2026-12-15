@@ -43,3 +43,7 @@ collect.lock
 models/
 *.bin
 .claude/settings.local.json
+
+# Web frontend build artifacts and dependencies
+web/node_modules/
+web/dist/

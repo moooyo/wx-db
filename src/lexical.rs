@@ -66,12 +66,48 @@ pub struct Hit {
     pub version: u64,
 }
 
-/// Exact search results, untruncated per-room facets, and bounded top-K hits.
+/// Exact search results, untruncated room/sender/month facets, and bounded top-K hits.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Results {
     pub total: usize,
     pub facets: BTreeMap<u64, usize>,
+    pub sender_facets: BTreeMap<u64, usize>,
+    pub month_facets: BTreeMap<String, usize>,
     pub hits: Vec<Hit>,
+    pub next_cursor: Option<String>,
+}
+
+pub(crate) fn unix_secs_to_month_string(ts: i64) -> Option<String> {
+    collector::unix_secs_to_month_key(ts).map(|ym| {
+        let year = ym.div_euclid(12);
+        let month = ym.rem_euclid(12) + 1;
+        format!("{year:04}-{month:02}")
+    })
+}
+
+fn parse_chrono_cursor(raw: &str) -> Result<(i64, i64, u64)> {
+    let parts: Vec<&str> = raw.split(':').collect();
+    if parts.len() != 4 || parts[0] != "c" {
+        bail!("invalid chronological cursor");
+    }
+    Ok((
+        parts[1].parse::<i64>()?,
+        parts[2].parse::<i64>()?,
+        parts[3].parse::<u64>()?,
+    ))
+}
+
+fn parse_rel_cursor(raw: &str) -> Result<(u32, i64, i64, u64)> {
+    let parts: Vec<&str> = raw.split(':').collect();
+    if parts.len() != 5 || parts[0] != "r" {
+        bail!("invalid relevance cursor");
+    }
+    Ok((
+        parts[1].parse::<u32>()?,
+        parts[2].parse::<i64>()?,
+        parts[3].parse::<i64>()?,
+        parts[4].parse::<u64>()?,
+    ))
 }
 
 /// Typed lexical query plan.
@@ -412,11 +448,20 @@ impl LexicalReadOnly {
     }
 
     pub fn search(&self, q: &Query) -> Result<Results> {
+        self.search_cursor(q, None)
+    }
+
+    pub fn search_cursor(&self, q: &Query, cursor: Option<&str>) -> Result<Results> {
         let reader = LexicalReader {
             fields: self.fields,
             published: self.published.clone(),
         };
-        reader.page(q, DEFAULT_DENSE_BUDGET_BYTES, None)
+        let (chrono_cur, rel_cur) = match cursor.map(str::trim).filter(|s| !s.is_empty()) {
+            None => (None, None),
+            Some(c) if q.relevance => (None, Some(parse_rel_cursor(c)?)),
+            Some(c) => (Some(parse_chrono_cursor(c)?), None),
+        };
+        reader.page_with_rel(q, DEFAULT_DENSE_BUDGET_BYTES, chrono_cur, rel_cur)
     }
 }
 
@@ -426,6 +471,16 @@ impl LexicalReader {
         q: &Query,
         dense_budget_bytes: usize,
         boundary: Option<(i64, i64, u64)>,
+    ) -> Result<Results> {
+        self.page_with_rel(q, dense_budget_bytes, boundary, None)
+    }
+
+    fn page_with_rel(
+        &self,
+        q: &Query,
+        dense_budget_bytes: usize,
+        boundary: Option<(i64, i64, u64)>,
+        rel_boundary: Option<(u32, i64, i64, u64)>,
     ) -> Result<Results> {
         if q.relevance && boundary.is_some() {
             bail!("continuation requires chronological order");
@@ -447,7 +502,10 @@ impl LexicalReader {
                 return Ok(Results {
                     total: 0,
                     facets: BTreeMap::new(),
+                    sender_facets: BTreeMap::new(),
+                    month_facets: BTreeMap::new(),
                     hits: Vec::new(),
+                    next_cursor: None,
                 });
             }
         }
@@ -456,7 +514,10 @@ impl LexicalReader {
             return Ok(Results {
                 total: 0,
                 facets: BTreeMap::new(),
+                sender_facets: BTreeMap::new(),
+                month_facets: BTreeMap::new(),
                 hits: Vec::new(),
+                next_cursor: None,
             });
         }
 
@@ -525,8 +586,9 @@ impl LexicalReader {
         let num_segments = searcher.segment_readers().len();
 
         let results = if q.relevance {
-            let collector =
+            let mut collector =
                 RelevanceFacetCollector::new(q.limit, q.room, num_segments, dense_budget_bytes);
+            collector.before_rel = rel_boundary;
             searcher.search(&tantivy_query, &collector)?
         } else {
             let mut collector =

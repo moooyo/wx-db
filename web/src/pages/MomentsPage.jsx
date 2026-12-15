@@ -1,0 +1,297 @@
+import { useEffect, useRef, useState } from 'preact/hooks';
+import { Bell, ArrowUp, MapPin, Link2, Heart, MessageCircle, Aperture } from 'lucide-preact';
+import { apiJson, blobUrl, fmtFullDateTime, fmtShortDate, parseJsonSafe } from '../lib/api';
+import { Avatar, EmptyState, LoadingState, SheenCard } from '../components/Motion';
+import { Drawer } from '../components/Overlays';
+
+export function MomentsPage({ onOpenLightbox }) {
+  const [items, setItems] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [hasMore, setHasMore] = useState(true);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [notifTotal, setNotifTotal] = useState(0);
+  const [notifs, setNotifs] = useState([]);
+  const [notifCursor, setNotifCursor] = useState(null);
+  const [showTop, setShowTop] = useState(false);
+  const scrollRef = useRef(null);
+
+  useEffect(() => {
+    let alive = true;
+    setLoading(true);
+    Promise.all([
+      apiJson('/api/moments?limit=30'),
+      apiJson('/api/moment-notifications?limit=30'),
+    ])
+      .then(([m, n]) => {
+        if (!alive) return;
+        setItems(m || []);
+        setHasMore((m || []).length >= 30);
+        setNotifTotal(n?.total || 0);
+        setNotifs(n?.items || []);
+        setNotifCursor(n?.next_cursor || null);
+      })
+      .catch(() => {})
+      .finally(() => alive && setLoading(false));
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const loadMore = async () => {
+    if (loadingMore || !hasMore || items.length === 0) return;
+    const lastTs = items[items.length - 1].posted_ts;
+    setLoadingMore(true);
+    try {
+      const next = await apiJson(`/api/moments?before_ts=${lastTs}&limit=30`);
+      if (!next || next.length === 0) {
+        setHasMore(false);
+      } else {
+        setItems((prev) => [...prev, ...next]);
+        if (next.length < 30) setHasMore(false);
+      }
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  const loadMoreNotifs = async () => {
+    if (!notifCursor) return;
+    const res = await apiJson(
+      `/api/moment-notifications?cursor=${encodeURIComponent(notifCursor)}&limit=50`
+    );
+    setNotifs((prev) => [...prev, ...(res.items || [])]);
+    setNotifCursor(res.next_cursor || null);
+  };
+
+  const handleScroll = (e) => {
+    const el = e.currentTarget;
+    setShowTop(el.scrollTop > 480);
+    if (el.scrollHeight - el.scrollTop - el.clientHeight < 360) {
+      loadMore();
+    }
+  };
+
+  // Group moments by year.
+  const grouped = [];
+  let curYear = null;
+  items.forEach((m) => {
+    const y = m.posted_ts ? new Date(m.posted_ts * 1000).getFullYear() : '未知';
+    if (y !== curYear) {
+      curYear = y;
+      grouped.push({ year: y, list: [] });
+    }
+    grouped[grouped.length - 1].list.push(m);
+  });
+
+  return (
+    <div ref={scrollRef} class="page-scroll" onScroll={handleScroll}>
+      <div class="page-inner reading">
+        <div class="page-head">
+          <h1 class="page-title">朋友圈</h1>
+          <button
+            type="button"
+            class="btn btn-secondary press"
+            onClick={() => setNotifOpen(true)}
+          >
+            <Bell size={15} aria-hidden="true" />
+            <span>赞与评论</span>
+            <span class="mono subtle">{notifTotal}</span>
+          </button>
+        </div>
+
+        {loading ? (
+          <LoadingState />
+        ) : items.length === 0 ? (
+          <EmptyState icon={Aperture} text="暂无朋友圈记录" />
+        ) : (
+          grouped.map((g) => (
+            <section key={g.year} style={{ marginBottom: '28px' }}>
+              <div
+                class="mono subtle"
+                style={{
+                  fontSize: 'var(--fs-meta)',
+                  letterSpacing: '0.08em',
+                  marginBottom: '12px',
+                  paddingLeft: '4px',
+                }}
+              >
+                {g.year}
+              </div>
+              {g.list.map((m, idx) => {
+                const media = parseJsonSafe(m.media_json, []).filter((x) => x && x.blob_sha256);
+                const gridClass =
+                  media.length === 1 ? 'single' : media.length === 2 || media.length === 4 ? 'two' : '';
+                return (
+                  <article
+                    key={m.id}
+                    class={`card moment-card ${idx < 10 ? 'rise' : ''}`}
+                    style={idx < 10 ? { animationDelay: `${idx * 30}ms` } : undefined}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '10px' }}>
+                      <Avatar id={m.author} name={m.author_name} sha256={m.author_avatar} size={40} />
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ fontWeight: 600, color: 'var(--ink)' }}>{m.author_name}</div>
+                        <div class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
+                          {fmtFullDateTime(m.posted_ts)}
+                        </div>
+                      </div>
+                    </div>
+
+                    {m.text && (
+                      <div class="msg-text" style={{ marginBottom: media.length ? '10px' : '0' }}>
+                        {m.text}
+                      </div>
+                    )}
+
+                    {media.length > 0 && (
+                      <div class={`moment-grid ${gridClass}`}>
+                        {media.slice(0, 9).map((it, mi) => (
+                          <SheenCard
+                            key={mi}
+                            className="moment-img"
+                            onClick={() =>
+                              onOpenLightbox({
+                                sha256: it.blob_sha256,
+                                kind: it.kind === 'video' ? 'video' : 'image',
+                                alt: m.author_name,
+                              })
+                            }
+                          >
+                            <img src={blobUrl(it.blob_sha256, { thumb: 480 })} alt="" loading="lazy" />
+                          </SheenCard>
+                        ))}
+                      </div>
+                    )}
+
+                    {(m.link_title || m.link_url) && (
+                      <a
+                        href={m.link_url || '#'}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="rich-card row sheen"
+                        style={{ maxWidth: '100%', marginTop: '10px' }}
+                      >
+                        <Link2 size={16} aria-hidden="true" />
+                        <span class="truncate" style={{ color: 'var(--ink)' }}>
+                          {m.link_title || m.link_url}
+                        </span>
+                      </a>
+                    )}
+
+                    {m.location && (
+                      <div
+                        class="subtle"
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '5px',
+                          fontSize: 'var(--fs-meta)',
+                          marginTop: '10px',
+                        }}
+                      >
+                        <MapPin size={13} aria-hidden="true" />
+                        <span>{m.location}</span>
+                      </div>
+                    )}
+
+                    {((m.like_names && m.like_names.length > 0) ||
+                      (m.comments_resolved && m.comments_resolved.length > 0)) && (
+                      <div class="moment-social">
+                        {m.like_names && m.like_names.length > 0 && (
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: 'var(--jade-ink)' }}>
+                            <Heart size={13} aria-hidden="true" />
+                            <span>{m.like_names.join('、')}</span>
+                          </div>
+                        )}
+                        {(m.comments_resolved || []).map((c, ci) => (
+                          <div key={ci} style={{ display: 'flex', gap: '6px', lineHeight: 1.5 }}>
+                            <MessageCircle size={12} style={{ marginTop: '4px', flexShrink: 0, color: 'var(--subtle)' }} aria-hidden="true" />
+                            <div>
+                              <strong style={{ color: 'var(--ink)' }}>{c.name}</strong>
+                              {c.reply_to_name && (
+                                <span class="subtle"> 回复 {c.reply_to_name}</span>
+                              )}
+                              <span>：{c.content}</span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+            </section>
+          ))
+        )}
+
+        {loadingMore && <LoadingState text="载入更早的朋友圈" />}
+        {!loading && items.length > 0 && !hasMore && (
+          <div class="mono subtle" style={{ textAlign: 'center', padding: '20px 0', fontSize: 'var(--fs-micro)' }}>
+            — 已到底部 —
+          </div>
+        )}
+      </div>
+
+      {showTop && (
+        <button
+          type="button"
+          class="btn btn-primary press"
+          aria-label="回到顶部"
+          onClick={() => scrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' })}
+          style={{
+            position: 'fixed',
+            right: '28px',
+            bottom: '28px',
+            width: '44px',
+            height: '44px',
+            padding: 0,
+            borderRadius: '22px',
+            boxShadow: 'var(--float)',
+          }}
+        >
+          <ArrowUp size={18} aria-hidden="true" />
+        </button>
+      )}
+
+      {notifOpen && (
+        <Drawer
+          title="赞与评论"
+          subtitle={`共 ${notifTotal} 条互动`}
+          onClose={() => setNotifOpen(false)}
+        >
+          {notifs.length === 0 ? (
+            <EmptyState text="暂无互动通知" />
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              {notifs.map((n) => (
+                <div
+                  key={n.id}
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: '12px',
+                    background: 'var(--paper)',
+                    fontSize: 'var(--fs-small)',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '4px' }}>
+                    <strong>{n.from_nick || n.from_user || '联系人'}</strong>
+                    <span class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
+                      {fmtShortDate(n.ts)}
+                    </span>
+                  </div>
+                  <div class="muted">{n.content || (n.notif_type === 1 ? '赞了你的朋友圈' : '评论了朋友圈')}</div>
+                </div>
+              ))}
+              {notifCursor && (
+                <button type="button" class="btn btn-secondary press" onClick={loadMoreNotifs}>
+                  加载更多
+                </button>
+              )}
+            </div>
+          )}
+        </Drawer>
+      )}
+    </div>
+  );
+}

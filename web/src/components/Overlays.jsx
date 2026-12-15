@@ -1,0 +1,860 @@
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import {
+  MessageSquare,
+  Search,
+  Aperture,
+  BookOpen,
+  Receipt,
+  HardDrive,
+  LogOut,
+  X,
+  Play,
+  Pause,
+  ChevronDown,
+  ChevronUp,
+  MapPin,
+  Tag,
+  Trash2,
+  ExternalLink,
+  Filter,
+} from 'lucide-preact';
+import {
+  apiJson,
+  blobUrl,
+  fmtBytes,
+  fmtDuration,
+  fmtFullDateTime,
+  fmtOffset,
+  navigate,
+  parseJsonSafe,
+} from '../lib/api';
+import { Avatar, KindChip } from './Motion';
+
+// ---- Primary Navigation Rail ----
+
+const NAV_ITEMS = [
+  { key: 'chat', label: '聊天', path: '/chat', Icon: MessageSquare },
+  { key: 'search', label: '检索', path: '/search', Icon: Search },
+  { key: 'moments', label: '朋友圈', path: '/moments', Icon: Aperture },
+  { key: 'articles', label: '文章', path: '/articles', Icon: BookOpen },
+  { key: 'ledger', label: '账单', path: '/ledger', Icon: Receipt },
+  { key: 'archive', label: '档案', path: '/archive', Icon: HardDrive },
+];
+
+export function Rail({ active, onLogout }) {
+  return (
+    <aside class="rail" aria-label="主导航">
+      <button
+        type="button"
+        class="rail-brand press"
+        onClick={() => navigate('/chat')}
+        aria-label="wx-db 首页"
+      >
+        wx
+      </button>
+      <nav class="rail-nav">
+        {NAV_ITEMS.map(({ key, label, path, Icon }) => (
+          <button
+            key={key}
+            type="button"
+            class={`rail-item press ${active === key ? 'active' : ''}`}
+            aria-current={active === key ? 'page' : undefined}
+            onClick={() => navigate(path)}
+          >
+            <Icon size={20} strokeWidth={1.7} aria-hidden="true" />
+            <span>{label}</span>
+          </button>
+        ))}
+      </nav>
+      <button
+        type="button"
+        class="rail-logout press"
+        onClick={onLogout}
+        aria-label="退出登录"
+        title="退出登录"
+      >
+        <LogOut size={18} strokeWidth={1.7} aria-hidden="true" />
+      </button>
+    </aside>
+  );
+}
+
+// ---- Viewport-clamped Popover ----
+
+export function Popover({ anchorRect, onClose, title, children, width = 340 }) {
+  const ref = useRef(null);
+  const [pos, setPos] = useState({ left: 16, top: 16 });
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || !anchorRect) return;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const pw = Math.min(width, vw - 24);
+    const ph = el.offsetHeight || 320;
+    let left = anchorRect.right + 10;
+    if (left + pw > vw - 12) left = anchorRect.left - pw - 10;
+    if (left < 12) left = Math.max(12, Math.min(vw - pw - 12, anchorRect.left));
+    let top = anchorRect.top;
+    if (top + ph > vh - 12) top = vh - ph - 12;
+    if (top < 12) top = 12;
+    setPos({ left, top });
+  }, [anchorRect, width]);
+
+  useEffect(() => {
+    const prevFocus = document.activeElement;
+    const onKey = (e) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      if (prevFocus && typeof prevFocus.focus === 'function') prevFocus.focus();
+    };
+  }, [onClose]);
+
+  return (
+    <>
+      <div class="popover-backdrop" onClick={onClose} />
+      <div
+        ref={ref}
+        role="dialog"
+        aria-label={title || '详情'}
+        class="popover pop-in"
+        style={{ left: `${pos.left}px`, top: `${pos.top}px`, width: `${width}px` }}
+      >
+        {title && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              marginBottom: '12px',
+            }}
+          >
+            <strong style={{ fontSize: 'var(--fs-h2)', color: 'var(--ink)' }}>{title}</strong>
+            <button type="button" class="icon-btn" aria-label="关闭" onClick={onClose}>
+              <X size={16} aria-hidden="true" />
+            </button>
+          </div>
+        )}
+        {children}
+      </div>
+    </>
+  );
+}
+
+// ---- Right Drawer ----
+
+export function Drawer({ title, subtitle, onClose, footer, children, width }) {
+  useEffect(() => {
+    const prevFocus = document.activeElement;
+    const onKey = (e) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      if (prevFocus && typeof prevFocus.focus === 'function') prevFocus.focus();
+    };
+  }, [onClose]);
+
+  return (
+    <div
+      class="scrim scrim-in"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        class="drawer drawer-in"
+        style={width ? { width: `min(${width}px, 100vw)` } : undefined}
+      >
+        <div class="drawer-head">
+          <div style={{ minWidth: 0 }}>
+            <h2 class="truncate">{title}</h2>
+            {subtitle && (
+              <div class="subtle" style={{ fontSize: 'var(--fs-meta)', marginTop: '2px' }}>
+                {subtitle}
+              </div>
+            )}
+          </div>
+          <button type="button" class="icon-btn" aria-label="关闭抽屉" onClick={onClose}>
+            <X size={18} aria-hidden="true" />
+          </button>
+        </div>
+        <div class="drawer-body">{children}</div>
+        {footer && <div class="drawer-foot">{footer}</div>}
+      </div>
+    </div>
+  );
+}
+
+// ---- Media Lightbox ----
+
+export function Lightbox({ media, onClose, onLocate }) {
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  if (!media) return null;
+  const src = blobUrl(media.sha256);
+
+  return (
+    <div
+      class="lightbox scrim-in"
+      role="dialog"
+      aria-modal="true"
+      aria-label="媒体预览"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      {media.kind === 'video' ? (
+        <video src={src} controls autoPlay />
+      ) : (
+        <img src={src} alt={media.alt || '原图预览'} />
+      )}
+      <div class="lightbox-bar">
+        {media.roomId && media.messageId && onLocate && (
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm press"
+            onClick={() => {
+              onLocate(media.roomId, media.messageId);
+              onClose();
+            }}
+          >
+            <MapPin size={14} aria-hidden="true" />
+            定位到消息
+          </button>
+        )}
+        <a
+          href={blobUrl(media.sha256, { raw: true })}
+          target="_blank"
+          rel="noopener noreferrer"
+          class="btn btn-secondary btn-sm"
+        >
+          <ExternalLink size={14} aria-hidden="true" />
+          打开原文件
+        </a>
+        <button type="button" class="btn btn-primary btn-sm press" onClick={onClose}>
+          关闭
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ---- Contact / Group Profile Popover ----
+
+export function ProfilePopover({
+  handle,
+  roomContext,
+  anchorRect,
+  onClose,
+  onFilterSender,
+  onOpenChat,
+}) {
+  const [profile, setProfile] = useState(null);
+  const [solitaires, setSolitaires] = useState([]);
+  const [err, setErr] = useState(null);
+
+  useEffect(() => {
+    let alive = true;
+    setProfile(null);
+    setErr(null);
+    apiJson(`/api/contacts/${encodeURIComponent(handle)}/profile`)
+      .then((d) => {
+        if (!alive) return;
+        setProfile(d);
+        if (d.kind === 'group') {
+          apiJson(`/api/solitaires?room=${encodeURIComponent(handle)}`)
+            .then((s) => alive && setSolitaires(s || []))
+            .catch(() => {});
+        }
+      })
+      .catch((e) => alive && setErr(e.message));
+    return () => {
+      alive = false;
+    };
+  }, [handle]);
+
+  const labels = parseJsonSafe(profile?.labels_json, []);
+  const displayName = profile?.remark || profile?.nickname || profile?.alias_id || handle;
+
+  return (
+    <Popover anchorRect={anchorRect} onClose={onClose} width={356}>
+      {err ? (
+        <div class="subtle" style={{ padding: '12px 0' }}>
+          暂无资料（{handle}）
+        </div>
+      ) : !profile ? (
+        <div class="subtle" style={{ padding: '12px 0' }}>
+          正在载入资料…
+        </div>
+      ) : (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+            <Avatar id={profile.handle} name={displayName} sha256={profile.avatar_sha256} size={48} />
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div style={{ fontSize: 'var(--fs-h2)', fontWeight: 600, color: 'var(--ink)' }}>
+                {displayName}
+              </div>
+              {profile.nickname && profile.remark && profile.nickname !== profile.remark && (
+                <div class="subtle" style={{ fontSize: 'var(--fs-meta)' }}>
+                  昵称：{profile.nickname}
+                </div>
+              )}
+              <div class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
+                {profile.alias_id || profile.handle}
+              </div>
+            </div>
+            <button type="button" class="icon-btn" aria-label="关闭" onClick={onClose}>
+              <X size={16} aria-hidden="true" />
+            </button>
+          </div>
+
+          {(profile.region || profile.signature) && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: 'var(--fs-meta)' }}>
+              {profile.region && <div class="subtle">地区：{profile.region}</div>}
+              {profile.signature && <div class="muted">{profile.signature}</div>}
+            </div>
+          )}
+
+          {labels.length > 0 && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+              {labels.map((lb) => (
+                <span key={lb} class="chip">
+                  {lb}
+                </span>
+              ))}
+            </div>
+          )}
+
+          {profile.shared_rooms && profile.shared_rooms.length > 0 && (
+            <div>
+              <div class="subtle" style={{ fontSize: 'var(--fs-micro)', marginBottom: '6px' }}>
+                共同群聊（{profile.shared_rooms.length}）
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                {profile.shared_rooms.slice(0, 8).map(([rid, rtitle]) => (
+                  <button
+                    key={rid}
+                    type="button"
+                    class="chip press"
+                    style={{ border: 0, cursor: 'pointer' }}
+                    onClick={() => {
+                      onClose();
+                      onOpenChat(rid);
+                    }}
+                  >
+                    {rtitle}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {solitaires.length > 0 && (
+            <div>
+              <div class="subtle" style={{ fontSize: 'var(--fs-micro)', marginBottom: '6px' }}>
+                本群接龙（{solitaires.length}）
+              </div>
+              {solitaires.slice(0, 3).map((s) => (
+                <div
+                  key={s.sid}
+                  style={{
+                    fontSize: 'var(--fs-meta)',
+                    padding: '6px 8px',
+                    borderRadius: '8px',
+                    background: 'var(--paper)',
+                    marginBottom: '4px',
+                  }}
+                >
+                  {s.title || s.content.slice(0, 60)}
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              gap: '8px',
+              paddingTop: '10px',
+              borderTop: '1px solid var(--line-inner)',
+            }}
+          >
+            {roomContext && profile.kind === 'person' && onFilterSender && (
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm press"
+                onClick={() => {
+                  onFilterSender(profile.handle, displayName);
+                  onClose();
+                }}
+              >
+                <Filter size={13} aria-hidden="true" />
+                只看 TA 的发言
+              </button>
+            )}
+            {profile.dm_room_id && profile.dm_room_id !== roomContext && (
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm press"
+                onClick={() => {
+                  onClose();
+                  onOpenChat(profile.dm_room_id);
+                }}
+              >
+                聊天记录
+              </button>
+            )}
+            <button
+              type="button"
+              class="btn btn-primary btn-sm press"
+              onClick={() => {
+                onClose();
+                if (profile.kind === 'group') {
+                  navigate(`/search?room=${encodeURIComponent(profile.handle)}`);
+                } else {
+                  navigate(`/search?sender=${encodeURIComponent(profile.handle)}`);
+                }
+              }}
+            >
+              <Search size={13} aria-hidden="true" />
+              {profile.kind === 'group' ? '搜索群内消息' : '搜索 TA 的消息'}
+            </button>
+          </div>
+        </div>
+      )}
+    </Popover>
+  );
+}
+
+// ---- Message Detail Popover (metadata + OCR/transcript + editable note/tags + purge blob) ----
+
+export function MessageDetailPopover({ message, anchorRect, onClose, onUpdated, showToast }) {
+  const [note, setNote] = useState(message.note || '');
+  const [tags, setTags] = useState(() => parseJsonSafe(message.tags_json, []));
+  const [tagInput, setTagInput] = useState('');
+  const [allTags, setAllTags] = useState([]);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    apiJson('/api/tags')
+      .then((t) => setAllTags(t || []))
+      .catch(() => {});
+  }, []);
+
+  const saveAnnotations = async () => {
+    setSaving(true);
+    try {
+      await apiJson('/api/annotate', {
+        method: 'POST',
+        body: {
+          kind: 'message',
+          id: message.id,
+          note: note.trim() ? note.trim() : null,
+          tags,
+        },
+      });
+      showToast('已保存备注与标签');
+      onUpdated && onUpdated({ ...message, note: note.trim() || null, tags_json: JSON.stringify(tags) });
+      onClose();
+    } catch (e) {
+      showToast(`保存失败：${e.message}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const addTag = (raw) => {
+    const clean = raw.trim();
+    if (clean && !tags.includes(clean)) setTags([...tags, clean]);
+    setTagInput('');
+  };
+
+  const purgeBlob = async (sha) => {
+    if (!window.confirm('确认永久清除该附件文件？消息文字将保留。')) return;
+    try {
+      await apiJson('/api/purge-blob', {
+        method: 'POST',
+        body: { sha256: sha, reason: 'owner purge', block_rescan: true },
+      });
+      showToast('已清除附件文件');
+      onClose();
+    } catch (e) {
+      showToast(`清除失败：${e.message}`);
+    }
+  };
+
+  const suggestions = allTags
+    .filter((t) => !tags.includes(t.tag) && (!tagInput.trim() || t.tag.includes(tagInput.trim())))
+    .slice(0, 6);
+
+  return (
+    <Popover anchorRect={anchorRect} onClose={onClose} title="消息详情" width={380}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', fontSize: 'var(--fs-meta)' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: '72px 1fr', gap: '6px 10px' }}>
+          <span class="subtle">发送时间</span>
+          <span class="mono">{fmtFullDateTime(message.sent_ts)}</span>
+          <span class="subtle">消息类型</span>
+          <span class="mono">
+            type {message.msg_type} / sub {message.sub_type}
+          </span>
+          {message.server_id != null && (
+            <>
+              <span class="subtle">Server ID</span>
+              <span class="mono">{message.server_id}</span>
+            </>
+          )}
+          <span class="subtle">Msg Key</span>
+          <span class="mono truncate" title={message.msg_key}>
+            {message.msg_key}
+          </span>
+        </div>
+
+        {(message.attachments || []).length > 0 && (
+          <div style={{ borderTop: '1px solid var(--line-inner)', paddingTop: '10px' }}>
+            <div class="subtle" style={{ marginBottom: '6px' }}>
+              附件（{message.attachments.length}）
+            </div>
+            {message.attachments.map((a) => (
+              <div
+                key={a.slot}
+                style={{
+                  padding: '8px 10px',
+                  borderRadius: '10px',
+                  background: 'var(--paper)',
+                  marginBottom: '6px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '4px',
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <strong>{a.filename || a.role}</strong>
+                  <span class="chip">{a.blob_status || a.quality}</span>
+                </div>
+                <div class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
+                  {[
+                    a.bytes != null ? fmtBytes(a.bytes) : null,
+                    a.width && a.height ? `${a.width}×${a.height}` : null,
+                    a.mime || null,
+                    a.quality,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </div>
+                {a.ocr_text && <div class="ocr-box">{a.ocr_text}</div>}
+                {a.transcript_text && <div class="ocr-box">{a.transcript_text}</div>}
+                {a.blob_sha256 && a.blob_status === 'present' && (
+                  <div style={{ display: 'flex', gap: '8px', marginTop: '4px' }}>
+                    <a
+                      href={blobUrl(a.blob_sha256, { raw: true })}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="btn btn-secondary btn-sm"
+                    >
+                      下载原文件
+                    </a>
+                    <button
+                      type="button"
+                      class="btn btn-danger btn-sm press"
+                      onClick={() => purgeBlob(a.blob_sha256)}
+                    >
+                      <Trash2 size={12} aria-hidden="true" />
+                      清除文件
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div style={{ borderTop: '1px solid var(--line-inner)', paddingTop: '10px' }}>
+          <label class="subtle" style={{ display: 'block', marginBottom: '4px' }}>
+            备注
+          </label>
+          <textarea
+            rows={2}
+            value={note}
+            onInput={(e) => setNote(e.currentTarget.value)}
+            placeholder="添加备注…"
+            style={{
+              width: '100%',
+              padding: '8px 10px',
+              borderRadius: '10px',
+              border: 0,
+              background: 'var(--paper)',
+              boxShadow: 'var(--ring)',
+              resize: 'vertical',
+            }}
+          />
+        </div>
+
+        <div>
+          <div class="subtle" style={{ marginBottom: '6px' }}>
+            标签
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginBottom: '8px' }}>
+            {tags.map((t) => (
+              <span key={t} class="chip jade">
+                <Tag size={11} aria-hidden="true" />
+                {t}
+                <button
+                  type="button"
+                  aria-label={`移除标签 ${t}`}
+                  style={{ border: 0, background: 'transparent', cursor: 'pointer', padding: 0 }}
+                  onClick={() => setTags(tags.filter((x) => x !== t))}
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </div>
+          <div style={{ display: 'flex', gap: '6px' }}>
+            <input
+              type="text"
+              value={tagInput}
+              onInput={(e) => setTagInput(e.currentTarget.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  addTag(tagInput);
+                }
+              }}
+              placeholder="输入标签回车添加"
+              style={{
+                flex: 1,
+                height: '32px',
+                padding: '0 10px',
+                borderRadius: '9px',
+                border: 0,
+                background: 'var(--paper)',
+                boxShadow: 'var(--ring)',
+              }}
+            />
+            <button type="button" class="btn btn-secondary btn-sm" onClick={() => addTag(tagInput)}>
+              添加
+            </button>
+          </div>
+          {suggestions.length > 0 && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', marginTop: '6px' }}>
+              {suggestions.map((s) => (
+                <button
+                  key={s.tag}
+                  type="button"
+                  class="chip"
+                  style={{ border: 0, cursor: 'pointer' }}
+                  onClick={() => addTag(s.tag)}
+                >
+                  + {s.tag}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', paddingTop: '6px' }}>
+          <button type="button" class="btn btn-ghost btn-sm" onClick={onClose}>
+            取消
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary btn-sm press"
+            disabled={saving}
+            onClick={saveAnnotations}
+          >
+            {saving ? '保存中…' : '保存'}
+          </button>
+        </div>
+      </div>
+    </Popover>
+  );
+}
+
+// ---- Merged Forward Popover ----
+
+export function ForwardPopover({ title, items, anchorRect, onClose }) {
+  return (
+    <Popover anchorRect={anchorRect} onClose={onClose} title={title || '合并转发'} width={420}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+        {(items || []).map((it, i) => (
+          <div
+            key={i}
+            style={{
+              padding: '8px 10px',
+              borderRadius: '10px',
+              background: 'var(--paper)',
+              fontSize: 'var(--fs-small)',
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '3px' }}>
+              <strong style={{ fontSize: 'var(--fs-meta)' }}>{it.sender || '成员'}</strong>
+              {it.time && (
+                <span class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
+                  {it.time}
+                </span>
+              )}
+            </div>
+            <div style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{it.text || ''}</div>
+          </div>
+        ))}
+      </div>
+    </Popover>
+  );
+}
+
+// ---- Voice Player (36 waveform bars + clickable timestamped transcript segments) ----
+
+const WAVE_HEIGHTS = [
+  32, 54, 42, 78, 66, 90, 48, 36, 72, 86, 62, 40, 58, 94, 70, 50, 38, 82, 68, 44, 76, 88, 52, 34,
+  64, 92, 56, 46, 74, 80, 58, 36, 62, 48, 38, 30,
+];
+
+export function VoicePlayer({ attachment }) {
+  const audioRef = useRef(null);
+  const [playing, setPlaying] = useState(false);
+  const [curMs, setCurMs] = useState(0);
+  const [durMs, setDurMs] = useState(attachment.duration_ms || 0);
+  const [expanded, setExpanded] = useState(false);
+
+  const segments = parseJsonSafe(attachment.transcript_segments_json, []);
+  const hasTranscript = Boolean(attachment.transcript_text || segments.length > 0);
+  const progress = durMs > 0 ? Math.min(1, curMs / durMs) : 0;
+
+  const togglePlay = () => {
+    const a = audioRef.current;
+    if (!a) return;
+    if (playing) {
+      a.pause();
+    } else {
+      a.play().catch(() => {});
+    }
+  };
+
+  const seekToMs = (ms) => {
+    const a = audioRef.current;
+    if (!a) return;
+    a.currentTime = Math.max(0, ms / 1000);
+    setCurMs(ms);
+    if (!playing) a.play().catch(() => {});
+  };
+
+  return (
+    <div class="voice-card">
+      {attachment.blob_sha256 && (
+        <audio
+          ref={audioRef}
+          src={blobUrl(attachment.blob_sha256)}
+          preload="none"
+          onPlay={() => setPlaying(true)}
+          onPause={() => setPlaying(false)}
+          onEnded={() => {
+            setPlaying(false);
+            setCurMs(0);
+          }}
+          onLoadedMetadata={(e) => {
+            if (isFinite(e.currentTarget.duration)) {
+              setDurMs(Math.round(e.currentTarget.duration * 1000));
+            }
+          }}
+          onTimeUpdate={(e) => setCurMs(Math.round(e.currentTarget.currentTime * 1000))}
+        />
+      )}
+      <div class="voice-top">
+        <button
+          type="button"
+          class="voice-play press"
+          aria-label={playing ? '暂停语音' : '播放语音'}
+          disabled={!attachment.blob_sha256}
+          onClick={togglePlay}
+        >
+          {playing ? <Pause size={15} aria-hidden="true" /> : <Play size={15} aria-hidden="true" />}
+        </button>
+        <div
+          class="voice-bars"
+          role="slider"
+          aria-label="语音播放进度"
+          aria-valuemin={0}
+          aria-valuemax={durMs || 100}
+          aria-valuenow={curMs}
+          onClick={(e) => {
+            if (!durMs) return;
+            const rect = e.currentTarget.getBoundingClientRect();
+            const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+            seekToMs(Math.round(ratio * durMs));
+          }}
+        >
+          {WAVE_HEIGHTS.map((h, idx) => {
+            const played = idx / WAVE_HEIGHTS.length <= progress;
+            return (
+              <span
+                key={idx}
+                class={`wave-bar ${played ? 'played' : ''} ${playing ? 'live' : ''}`}
+                style={{
+                  height: `${h}%`,
+                  animationDelay: playing ? `${(idx % 6) * 110}ms` : undefined,
+                }}
+              />
+            );
+          })}
+        </div>
+        <span class="mono subtle" style={{ fontSize: 'var(--fs-micro)', minWidth: '34px', textAlign: 'right' }}>
+          {fmtDuration(playing ? curMs : durMs)}
+        </span>
+        {hasTranscript && (
+          <button
+            type="button"
+            class="icon-btn"
+            aria-label={expanded ? '收起转写' : '展开转写'}
+            onClick={() => setExpanded((v) => !v)}
+          >
+            {expanded ? <ChevronUp size={15} aria-hidden="true" /> : <ChevronDown size={15} aria-hidden="true" />}
+          </button>
+        )}
+      </div>
+
+      {expanded && hasTranscript && (
+        <div class="voice-segs">
+          {segments.length > 0 ? (
+            segments.map((seg, idx) => {
+              const start = seg.start_ms ?? 0;
+              const end = seg.end_ms ?? start + 4000;
+              const active = playing && curMs >= start && curMs <= end;
+              return (
+                <button
+                  key={idx}
+                  type="button"
+                  class={`voice-seg ${active ? 'active' : ''}`}
+                  onClick={() => seekToMs(start)}
+                >
+                  <span class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
+                    {fmtOffset(start)}
+                  </span>
+                  <span>{seg.text}</span>
+                </button>
+              );
+            })
+          ) : (
+            <div style={{ fontSize: 'var(--fs-meta)', color: 'var(--muted)' }}>
+              {attachment.transcript_text}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

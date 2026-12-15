@@ -17,9 +17,37 @@ use tantivy::columnar::Column;
 use tantivy::{DocId, Score, SegmentOrdinal, SegmentReader, TantivyError};
 
 use super::schema::{
-    FIELD_EVENT_TIME, FIELD_ROOM_ORD, FIELD_ROOT_KEY, FIELD_SEARCH_VERSION, FIELD_TIMELINE_ORDER,
+    FIELD_EVENT_TIME, FIELD_ROOM_ORD, FIELD_ROOT_KEY, FIELD_SEARCH_VERSION, FIELD_SENDER_ORD,
+    FIELD_TIMELINE_ORDER,
 };
 use super::{Hit, Results};
+
+/// Convert Unix seconds to UTC `YYYY-MM` key for month histogram faceting.
+/// Uses Howard Hinnant's civil-from-days algorithm (exact across Gregorian calendar).
+#[inline]
+pub(crate) fn unix_secs_to_month_key(ts: i64) -> Option<i32> {
+    if ts == i64::MIN || !(-62_135_596_800..=253_402_300_799).contains(&ts) {
+        return None;
+    }
+    let days = ts.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as i32;
+    let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
+    Some(year * 12 + (m - 1))
+}
+
+#[inline]
+fn format_month_key(ym: i32) -> String {
+    let year = ym.div_euclid(12);
+    let month = ym.rem_euclid(12) + 1;
+    format!("{year:04}-{month:02}")
+}
 
 /// Default per-query memory budget for dense per-segment room counter arrays (256 KiB).
 pub const DEFAULT_DENSE_BUDGET_BYTES: usize = 256 * 1024;
@@ -173,6 +201,39 @@ fn max_dense_slots_for_query(dense_budget_bytes: usize, num_segments: usize) -> 
     (dense_budget_bytes / std::mem::size_of::<u32>() / segs).min(MAX_DENSE_SLOTS_PER_SEGMENT)
 }
 
+fn merge_u64_map(
+    target: &mut BTreeMap<u64, usize>,
+    pairs: Vec<(u64, u64)>,
+) -> tantivy::Result<()> {
+    for (k, count) in pairs {
+        let count_usize = usize::try_from(count).map_err(|_| {
+            TantivyError::InternalError("facet count overflowed usize".to_string())
+        })?;
+        let entry = target.entry(k).or_insert(0);
+        *entry = entry
+            .checked_add(count_usize)
+            .ok_or_else(|| TantivyError::InternalError("facet count overflow".to_string()))?;
+    }
+    Ok(())
+}
+
+fn merge_month_map(
+    target: &mut BTreeMap<String, usize>,
+    pairs: Vec<(i32, u64)>,
+) -> tantivy::Result<()> {
+    for (ym, count) in pairs {
+        let count_usize = usize::try_from(count).map_err(|_| {
+            TantivyError::InternalError("month facet count overflowed usize".to_string())
+        })?;
+        let key = format_month_key(ym);
+        let entry = target.entry(key).or_insert(0);
+        *entry = entry
+            .checked_add(count_usize)
+            .ok_or_else(|| TantivyError::InternalError("month facet count overflow".to_string()))?;
+    }
+    Ok(())
+}
+
 fn merge_facets(
     total_acc: &mut usize,
     facets: &mut BTreeMap<u64, usize>,
@@ -185,17 +246,7 @@ fn merge_facets(
     *total_acc = total_acc
         .checked_add(seg_total_usize)
         .ok_or_else(|| TantivyError::InternalError("total match count overflow".to_string()))?;
-
-    for (room, count) in room_pairs {
-        let count_usize = usize::try_from(count).map_err(|_| {
-            TantivyError::InternalError("room facet count overflowed usize".to_string())
-        })?;
-        let entry = facets.entry(room).or_insert(0);
-        *entry = entry
-            .checked_add(count_usize)
-            .ok_or_else(|| TantivyError::InternalError("room facet count overflow".to_string()))?;
-    }
-    Ok(())
+    merge_u64_map(facets, room_pairs)
 }
 
 // ============================================================================
@@ -237,11 +288,14 @@ struct ChronoWinner {
 
 pub struct ChronoSegmentFruit {
     total: u64,
+    eligible_total: u64,
     room_pairs: Vec<(u64, u64)>,
+    sender_pairs: Vec<(u64, u64)>,
+    month_pairs: Vec<(i32, u64)>,
     winners: Vec<ChronoWinner>,
 }
 
-/// No-score collector returning exact totals, exact per-room facets, and deterministic
+/// No-score collector returning exact totals, exact room/sender/month facets, and deterministic
 /// chronological top-K hits ordered descending by `(event_time, timeline_order, root_key)`.
 pub struct ChronologicalFacetCollector {
     pub before_key: Option<(i64, i64, u64)>,
@@ -270,12 +324,16 @@ pub struct ChronologicalSegmentCollector {
     before_key: Option<(i64, i64, u64)>,
     limit: usize,
     room_col: Column<u64>,
+    sender_col: Column<u64>,
     time_col: Column<i64>,
     order_col: Column<i64>,
     key_col: Column<u64>,
     version_col: Column<u64>,
     counter: RoomCounter,
+    sender_counts: HashMap<u64, u32, BuildFxHasher>,
+    month_counts: HashMap<i32, u32, BuildFxHasher>,
     total: u64,
+    eligible_total: u64,
     heap: BinaryHeap<Reverse<ChronoCandidate>>,
 }
 
@@ -290,6 +348,7 @@ impl Collector for ChronologicalFacetCollector {
     ) -> tantivy::Result<Self::Child> {
         let ff = reader.fast_fields();
         let room_col = ff.u64(FIELD_ROOM_ORD)?;
+        let sender_col = ff.u64(FIELD_SENDER_ORD)?;
         let time_col = ff.i64(FIELD_EVENT_TIME)?;
         let order_col = ff.i64(FIELD_TIMELINE_ORDER)?;
         let key_col = ff.u64(FIELD_ROOT_KEY)?;
@@ -305,12 +364,16 @@ impl Collector for ChronologicalFacetCollector {
             before_key: self.before_key,
             limit: self.limit,
             room_col,
+            sender_col,
             time_col,
             order_col,
             key_col,
             version_col,
             counter,
+            sender_counts: HashMap::with_hasher(BuildFxHasher),
+            month_counts: HashMap::with_hasher(BuildFxHasher),
             total: 0,
+            eligible_total: 0,
             heap: BinaryHeap::with_capacity(self.limit),
         })
     }
@@ -321,11 +384,17 @@ impl Collector for ChronologicalFacetCollector {
 
     fn merge_fruits(&self, segment_fruits: Vec<ChronoSegmentFruit>) -> tantivy::Result<Results> {
         let mut total = 0usize;
+        let mut eligible_total = 0u64;
         let mut facets = BTreeMap::new();
+        let mut sender_facets = BTreeMap::new();
+        let mut month_facets = BTreeMap::new();
         let mut all_winners = Vec::with_capacity(self.limit.saturating_mul(segment_fruits.len()));
 
         for fruit in segment_fruits {
+            eligible_total = eligible_total.saturating_add(fruit.eligible_total);
             merge_facets(&mut total, &mut facets, fruit.total, fruit.room_pairs)?;
+            merge_u64_map(&mut sender_facets, fruit.sender_pairs)?;
+            merge_month_map(&mut month_facets, fruit.month_pairs)?;
             all_winners.extend(fruit.winners);
         }
 
@@ -336,6 +405,14 @@ impl Collector for ChronologicalFacetCollector {
                 .then_with(|| b.key.cmp(&a.key))
         });
         all_winners.truncate(self.limit);
+
+        let next_cursor = if self.limit > 0 && eligible_total > all_winners.len() as u64 {
+            all_winners
+                .last()
+                .map(|w| format!("c:{}:{}:{}", w.time, w.order, w.key))
+        } else {
+            None
+        };
 
         let hits = all_winners
             .into_iter()
@@ -348,7 +425,10 @@ impl Collector for ChronologicalFacetCollector {
         Ok(Results {
             total,
             facets,
+            sender_facets,
+            month_facets,
             hits,
+            next_cursor,
         })
     }
 }
@@ -360,12 +440,18 @@ impl SegmentCollector for ChronologicalSegmentCollector {
     fn collect(&mut self, doc: DocId, _score: Score) {
         self.total += 1;
         self.counter.record(doc, &self.room_col);
+        if let Some(sender) = self.sender_col.first(doc) {
+            *self.sender_counts.entry(sender).or_insert(0) += 1;
+        }
+        let time = self.time_col.first(doc).unwrap_or(i64::MIN);
+        if let Some(ym) = unix_secs_to_month_key(time) {
+            *self.month_counts.entry(ym).or_insert(0) += 1;
+        }
 
         if self.limit == 0 {
             return;
         }
 
-        let time = self.time_col.first(doc).unwrap_or(i64::MIN);
         // The continuation constrains winners, never the total or conversation histogram.
         if let Some(boundary) = self.before_key {
             if time > boundary.0 {
@@ -379,6 +465,7 @@ impl SegmentCollector for ChronologicalSegmentCollector {
                 }
             }
         }
+        self.eligible_total += 1;
         if self.heap.len() < self.limit {
             let order = self.order_col.first(doc).unwrap_or(i64::MIN);
             let key = self.key_col.first(doc).unwrap_or(0);
@@ -433,7 +520,18 @@ impl SegmentCollector for ChronologicalSegmentCollector {
 
         ChronoSegmentFruit {
             total: self.total,
+            eligible_total: self.eligible_total,
             room_pairs: self.counter.into_pairs(),
+            sender_pairs: self
+                .sender_counts
+                .into_iter()
+                .map(|(k, c)| (k, u64::from(c)))
+                .collect(),
+            month_pairs: self
+                .month_counts
+                .into_iter()
+                .map(|(k, c)| (k, u64::from(c)))
+                .collect(),
             winners,
         }
     }
@@ -518,13 +616,17 @@ struct RelWinner {
 
 pub struct RelSegmentFruit {
     total: u64,
+    eligible_total: u64,
     room_pairs: Vec<(u64, u64)>,
+    sender_pairs: Vec<(u64, u64)>,
+    month_pairs: Vec<(i32, u64)>,
     winners: Vec<RelWinner>,
 }
 
-/// Relevance collector returning exact totals, exact per-room facets, and top-K hits ordered
+/// Relevance collector returning exact totals, exact room/sender/month facets, and top-K hits ordered
 /// descending by `(score, event_time, timeline_order, root_key)`.
 pub struct RelevanceFacetCollector {
+    pub before_rel: Option<(u32, i64, i64, u64)>,
     limit: usize,
     fixed_room: Option<u64>,
     max_dense_slots: usize,
@@ -538,6 +640,7 @@ impl RelevanceFacetCollector {
         dense_budget_bytes: usize,
     ) -> Self {
         Self {
+            before_rel: None,
             limit,
             fixed_room,
             max_dense_slots: max_dense_slots_for_query(dense_budget_bytes, num_segments),
@@ -546,14 +649,19 @@ impl RelevanceFacetCollector {
 }
 
 pub struct RelevanceSegmentCollector {
+    before_rel: Option<(OrderedScore, i64, i64, u64)>,
     limit: usize,
     room_col: Column<u64>,
+    sender_col: Column<u64>,
     time_col: Column<i64>,
     order_col: Column<i64>,
     key_col: Column<u64>,
     version_col: Column<u64>,
     counter: RoomCounter,
+    sender_counts: HashMap<u64, u32, BuildFxHasher>,
+    month_counts: HashMap<i32, u32, BuildFxHasher>,
     total: u64,
+    eligible_total: u64,
     heap: BinaryHeap<Reverse<RelCandidate>>,
 }
 
@@ -568,6 +676,7 @@ impl Collector for RelevanceFacetCollector {
     ) -> tantivy::Result<Self::Child> {
         let ff = reader.fast_fields();
         let room_col = ff.u64(FIELD_ROOM_ORD)?;
+        let sender_col = ff.u64(FIELD_SENDER_ORD)?;
         let time_col = ff.i64(FIELD_EVENT_TIME)?;
         let order_col = ff.i64(FIELD_TIMELINE_ORDER)?;
         let key_col = ff.u64(FIELD_ROOT_KEY)?;
@@ -580,14 +689,21 @@ impl Collector for RelevanceFacetCollector {
         );
 
         Ok(RelevanceSegmentCollector {
+            before_rel: self
+                .before_rel
+                .map(|(sb, t, o, k)| (OrderedScore(f32::from_bits(sb)), t, o, k)),
             limit: self.limit,
             room_col,
+            sender_col,
             time_col,
             order_col,
             key_col,
             version_col,
             counter,
+            sender_counts: HashMap::with_hasher(BuildFxHasher),
+            month_counts: HashMap::with_hasher(BuildFxHasher),
             total: 0,
+            eligible_total: 0,
             heap: BinaryHeap::with_capacity(self.limit),
         })
     }
@@ -598,11 +714,17 @@ impl Collector for RelevanceFacetCollector {
 
     fn merge_fruits(&self, segment_fruits: Vec<RelSegmentFruit>) -> tantivy::Result<Results> {
         let mut total = 0usize;
+        let mut eligible_total = 0u64;
         let mut facets = BTreeMap::new();
+        let mut sender_facets = BTreeMap::new();
+        let mut month_facets = BTreeMap::new();
         let mut all_winners = Vec::with_capacity(self.limit.saturating_mul(segment_fruits.len()));
 
         for fruit in segment_fruits {
+            eligible_total = eligible_total.saturating_add(fruit.eligible_total);
             merge_facets(&mut total, &mut facets, fruit.total, fruit.room_pairs)?;
+            merge_u64_map(&mut sender_facets, fruit.sender_pairs)?;
+            merge_month_map(&mut month_facets, fruit.month_pairs)?;
             all_winners.extend(fruit.winners);
         }
 
@@ -615,6 +737,20 @@ impl Collector for RelevanceFacetCollector {
         });
         all_winners.truncate(self.limit);
 
+        let next_cursor = if self.limit > 0 && eligible_total > all_winners.len() as u64 {
+            all_winners.last().map(|w| {
+                format!(
+                    "r:{}:{}:{}:{}",
+                    w.score.canonical().to_bits(),
+                    w.time,
+                    w.order,
+                    w.key
+                )
+            })
+        } else {
+            None
+        };
+
         let hits = all_winners
             .into_iter()
             .map(|w| Hit {
@@ -626,7 +762,10 @@ impl Collector for RelevanceFacetCollector {
         Ok(Results {
             total,
             facets,
+            sender_facets,
+            month_facets,
             hits,
+            next_cursor,
         })
     }
 }
@@ -638,14 +777,34 @@ impl SegmentCollector for RelevanceSegmentCollector {
     fn collect(&mut self, doc: DocId, score: Score) {
         self.total += 1;
         self.counter.record(doc, &self.room_col);
+        if let Some(sender) = self.sender_col.first(doc) {
+            *self.sender_counts.entry(sender).or_insert(0) += 1;
+        }
+        let time = self.time_col.first(doc).unwrap_or(i64::MIN);
+        if let Some(ym) = unix_secs_to_month_key(time) {
+            *self.month_counts.entry(ym).or_insert(0) += 1;
+        }
 
         if self.limit == 0 {
             return;
         }
 
         let score = OrderedScore(score);
+        if let Some((bs, bt, bo, bk)) = self.before_rel {
+            match score.cmp(&bs) {
+                Ordering::Greater => return,
+                Ordering::Equal => {
+                    let order = self.order_col.first(doc).unwrap_or(i64::MIN);
+                    let key = self.key_col.first(doc).unwrap_or(0);
+                    if (time, order, key) >= (bt, bo, bk) {
+                        return;
+                    }
+                }
+                Ordering::Less => {}
+            }
+        }
+        self.eligible_total += 1;
         if self.heap.len() < self.limit {
-            let time = self.time_col.first(doc).unwrap_or(i64::MIN);
             let order = self.order_col.first(doc).unwrap_or(i64::MIN);
             let key = self.key_col.first(doc).unwrap_or(0);
             self.heap.push(Reverse(RelCandidate {
@@ -664,7 +823,6 @@ impl SegmentCollector for RelevanceSegmentCollector {
         match score.cmp(&worst.score) {
             Ordering::Less => (),
             Ordering::Equal => {
-                let time = self.time_col.first(doc).unwrap_or(i64::MIN);
                 if time < worst.time {
                     return;
                 }
@@ -687,7 +845,6 @@ impl SegmentCollector for RelevanceSegmentCollector {
                 }
             }
             Ordering::Greater => {
-                let time = self.time_col.first(doc).unwrap_or(i64::MIN);
                 let order = self.order_col.first(doc).unwrap_or(i64::MIN);
                 let key = self.key_col.first(doc).unwrap_or(0);
                 if let Some(mut slot) = self.heap.peek_mut() {
@@ -718,7 +875,18 @@ impl SegmentCollector for RelevanceSegmentCollector {
 
         RelSegmentFruit {
             total: self.total,
+            eligible_total: self.eligible_total,
             room_pairs: self.counter.into_pairs(),
+            sender_pairs: self
+                .sender_counts
+                .into_iter()
+                .map(|(k, c)| (k, u64::from(c)))
+                .collect(),
+            month_pairs: self
+                .month_counts
+                .into_iter()
+                .map(|(k, c)| (k, u64::from(c)))
+                .collect(),
             winners,
         }
     }

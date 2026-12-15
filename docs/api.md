@@ -7,47 +7,29 @@ This document describes the HTTP JSON & media streaming API exposed by `wx-db we
 ## General Conventions
 
 - **Base URL**: `http://127.0.0.1:8787` (or your LAN host, e.g. `http://<archive-host>:8787`).
-- **Format**: JSON (`application/json`) for all `/api/*` endpoints, except `POST /api/articles/import-mhtml` which accepts raw `.mhtml` bytes.
-- **Timestamps**: Unix seconds (`sent_ts`, `posted_ts`, `published_ts`, `active_ts`, `pinned_ts`, `begin_ts`) unless suffixed with `_ms` (Unix milliseconds).
+- **Format**: JSON (`application/json`) for all `/api/*` endpoints, except `POST /api/articles/import-mhtml` which accepts raw `.mhtml` bytes, and `GET /api/ledger/export` which returns Beancount plain text or CSV.
+- **Timestamps**: Unix seconds (`sent_ts`, `posted_ts`, `published_ts`, `active_ts`, `pinned_ts`, `begin_ts`, `occurred_at`) unless suffixed with `_ms` (Unix milliseconds).
 - **Error Responses**: Plain-text error message with status code:
-  - `400 Bad Request` — invalid parameter, invalid SHA-256, or query error
+  - `400 Bad Request` — invalid parameter, invalid SHA-256, invalid thumbnail size, or query error
   - `404 Not Found` — entity or blob not found
   - `416 Range Not Satisfiable` — invalid `Range` header on `/blob/{sha256}`
   - `503 Service Unavailable` — Tantivy search index unavailable (run `wx-db rebuild`)
 
-### Authentication & Transport Security
+### Frontend Hosting & Authentication
+
+The Vite + Preact SPA is embedded directly into the `wx-db` binary at compile time (`web/dist/`), served at `/` (with History API fallback for client routes) and `/ui/assets/*` (`Cache-Control: public, max-age=31536000, immutable`). All fonts and icons are self-hosted with a strict zero-CDN Content Security Policy (`script-src 'self'; font-src 'self'`).
 
 `wx-db web` enforces constant-time API token authentication **by default** via `--token <TOKEN>` or the `WX_DB_API_TOKEN` environment variable. Starting `wx-db web` without a token fails closed unless `--no-auth` is explicitly passed (intended strictly for `127.0.0.1` loopback debugging).
 
-**All `/api/*` and `/blob/*` routes** require one of:
+**All `/api/*` and `/blob/*` routes** (except `/api/auth/login` and `/api/auth/logout`) require one of:
 - `Authorization: Bearer <token>`
 - `X-API-Token: <token>`
 - `Cookie: wx_db_token=<token>` (set via `POST /api/auth/login`)
 
 Missing or invalid credentials return `401 Unauthorized` with `WWW-Authenticate: Bearer realm="wx-db"`.
 
-- **`POST /api/auth/login`** — Body: `{"token": "<token>"}`. Verifies the token and sets an `HttpOnly; SameSite=Strict` `wx_db_token` cookie (30 days).
+- **`POST /api/auth/login`** — Body: `{"token": "<token>"}`. Verifies the token and sets an `HttpOnly; SameSite=Strict` `wx_db_token` cookie (30 days; rate-limited after 10 failures/min).
 - **`POST /api/auth/logout`** — Clears the `wx_db_token` cookie.
-
-#### Integrating with Caddy + Tinyauth (Zero-Prompt Web UI + Bearer API)
-
-Place Caddy with TLS in front of `wx-db` so browsers authenticate seamlessly via your existing `tinyauth` `forward_auth` while external projects call the API directly with `Authorization: Bearer <token>`:
-
-```caddyfile
-@wxdb host wx.example.com
-handle @wxdb {
-    @has_token header Authorization Bearer*
-    handle @has_token {
-        reverse_proxy http://<archive-host>:8787
-    }
-    handle {
-        import tinyauth
-        reverse_proxy http://<archive-host>:8787 {
-            header_up Authorization "Bearer <WX_DB_API_TOKEN>"
-        }
-    }
-}
-```
 
 ---
 
@@ -55,7 +37,7 @@ handle @wxdb {
 
 ### `GET /api/status`
 
-Returns high-level archive counts and integrity/backup timestamps.
+Returns archive counts, integrity/backup/ingest timestamps, honest search index readiness, and local enrichment coverage metrics.
 
 ```json
 {
@@ -69,137 +51,164 @@ Returns high-level archive counts and integrity/backup timestamps.
   "articles_total": 180,
   "articles_pending": 12,
   "moments": 95,
-  "statements": 0,
+  "statements": 2,
   "index_dirty": 0,
   "last_message_ts": 1700000000,
+  "last_ingest_ms": 1700003500000,
   "last_verify_ms": 1700003600000,
   "last_backup_ms": null,
-  "corrupt_blobs": 0
+  "corrupt_blobs": 0,
+  "index": { "state": "ready", "dirty_count": 0 },
+  "enrich": {
+    "ocr_done": 1400,
+    "ocr_total": 2100,
+    "voice_done": 320,
+    "voice_total": 350,
+    "ffmpeg_available": true,
+    "silk_decoder_available": true
+  }
 }
 ```
 
 ---
 
-## 2. Rooms & Contacts
+## 2. Rooms, Directory & Contacts
 
 ### `GET /api/rooms`
 
-Lists up to 200 active conversations ordered by pinned sessions first (`pinned_ts DESC`), then most recent message (`last_ts DESC`).
-
-Response item fields:
-- `room_id`, `title`, `kind` (`person | group | biz | service`)
-- `avatar_sha256` (`string | null`) — fetch via `GET /blob/{sha256}`
-- `announcement`, `announcement_editor`, `announcement_ts`
-- `owner` (group owner handle), `member_count`
-- `signature`, `region`, `labels_json` (JSON array string of friend label names)
-- `pinned_ts`, `is_hidden`, `draft`
-- `message_count`, `last_ts`
-
-### `GET /api/rooms/{room_id}/members`
-
-Returns the complete membership list for a group chat, sorted with the group owner first.
-
-```json
-[
-  {
-    "member_id": "wxid_example",
-    "display_name": "Alice",
-    "room_nickname": "Team Lead Alice",
-    "avatar_sha256": "<64-hex>",
-    "is_owner": true
-  }
-]
-```
-
-### `GET /api/contacts`
-
-Searches current and historical contact names using literal text, full pinyin, or pinyin initials.
+Lists active conversations ordered by pinned sessions first (`pinned_ts DESC`), then most recent message (`last_ts DESC`). When `q` is given, direct title/remark/pinyin hits rank ahead of label/signature and group-member hits.
 
 | Query Param | Type | Required | Description |
 | --- | --- | --- | --- |
-| `q` | string | yes | Name, remark, alias, full pinyin, or initials |
-| `room` | string | no | Restrict/boost room-specific nicknames for this `room_id` |
-| `limit` | integer | no | Max hits (default `20`) |
+| `q` | string | no | Match room title, remark, labels, signature, full/initial pinyin, or group members |
+| `kind` | string | no | Filter by `person`, `group`, `biz`, or `service` |
+| `pinned` | `0 \| 1` | no | When `1`, restrict to pinned conversations |
+| `cursor` | integer | no | Pagination offset cursor |
+| `limit` | integer | no | Page size (default `200`, max `1000`) |
 
-Response items: `handle`, `display_name`, `matched_name`, `is_historical`, `room_id`, `score`.
+Response: `{ "total": <int>, "items": [...], "next_cursor": <string | null> }`.
 
-### `GET /api/contacts/{handle}/profile`
+Each item includes `room_id`, `title`, `kind`, `avatar_sha256`, `announcement`, `announcement_editor`, `announcement_ts`, `owner`, `member_count`, `signature`, `region`, `labels_json`, `pinned_ts`, `is_hidden`, `draft`, `message_count`, `first_ts`, `last_ts`, `last_preview`, `last_message` (`{ sender_name, preview, msg_type, sent_ts }`), and (when `q` is set) `match` (`{ field, text }`).
 
-Returns a contact's profile along with all shared group chats.
+### `GET /api/directory`
 
-```json
-{
-  "handle": "wxid_example",
-  "kind": "person",
-  "alias_id": "alice_wx",
-  "nickname": "Alice",
-  "remark": "Alice (Work)",
-  "avatar_sha256": "<64-hex>",
-  "signature": "Stay curious",
-  "region": "CN Zhejiang Hangzhou",
-  "labels_json": "[\"Colleagues\"]",
-  "extra_json": "{\"remark_desc\":\"...\"}",
-  "shared_rooms": [
-    ["12345@chatroom", "Engineering Group"]
-  ]
-}
-```
-
----
-
-## 3. Chat Messages & Unified Search
-
-### `GET /api/rooms/{room_id}/messages`
-
-Fetches chronological messages for a room using keyset pagination.
+Unified people and group/official-account lookup across contacts, aliases, labels, signatures, and group memberships (literal, full pinyin, and initials).
 
 | Query Param | Type | Required | Description |
 | --- | --- | --- | --- |
-| `limit` | integer | no | Page size (default `50`) |
-| `before_ts` | integer | no | Cursor `sent_ts` of the earliest loaded message |
-| `before_seq` | integer | no | Cursor `sort_seq` (must supply all three `before_*` params together) |
-| `before_id` | integer | no | Cursor `id` |
-
-Response item fields:
-- Core message fields: `id`, `msg_key`, `room_id`, `sender`, `server_id`, `msg_type`, `sub_type`, `sent_ts`, `sort_seq`, `outgoing`, `recalled`, `text`, `reply_to_key`, `forwarded_json`, `note`, `tags_json`
-- Resolved display fields: `sender_name`, `sender_avatar`
-- Optional enrichments: `transfer_status` (e.g. `"已收款"`, `"已领完"`), `sticker_sha256` (local blob hash for archived stickers)
-- `attachments[]`: `slot`, `role`, `quality` (`none | thumb | original`), `blob_sha256`, `thumb_sha256`, `filename`, `duration_ms`, `width`, `height`, `blob_status`, `ocr_text`, `transcript_text`, `transcript_segments_json`
-
-### `GET /api/messages/{id}/context`
-
-Returns the conversation window surrounding a specific `messages.id` (same response schema as `GET /api/rooms/{room_id}/messages`).
-
-| Query Param | Type | Required | Description |
-| --- | --- | --- | --- |
-| `before` | integer | no | Rows before target (default `20`) |
-| `after` | integer | no | Rows after target (default `20`) |
-
-### `GET /api/search`
-
-Full-text search over chat bodies, image OCR, voice transcripts, and forwarded records via Tantivy.
-
-| Query Param | Type | Required | Description |
-| --- | --- | --- | --- |
-| `q` | string | yes | Search query (Chinese/English mixed script supported) |
-| `room` | string | no | Filter to a single `room_id` |
-| `sender` | string | no | Filter to a single sender `handle` |
-| `after` | integer | no | Lower bound `sent_ts` (inclusive) |
-| `before` | integer | no | Upper bound `sent_ts` (inclusive) |
-| `kind` | string | no | One of `body`, `ocr`, `voice`, `forward` |
-| `has_image` | boolean | no | Restrict to messages with an image attachment |
-| `same_image` | boolean | no | Require all query terms to match inside the same image's OCR (chronological order only) |
-| `exclude` | string | no | Space-separated terms to exclude |
-| `limit` | integer | no | Max hits (default `30`) |
-| `relevance` | boolean | no | Sort by BM25 relevance instead of reverse chronological (default `false`) |
+| `q` | string | no | Search string (required unless `room` is supplied) |
+| `kind` | string | no | `person`, `group`, `biz`, `service`, or `room` |
+| `room` | string | no | Restrict lookup to members of a single group `room_id` |
+| `limit` | integer | no | Max hits per section (default `20`, max `200`) |
 
 Response:
 
 ```json
 {
+  "people": [
+    {
+      "handle": "wxid_example",
+      "display_name": "Alice",
+      "avatar_sha256": "<64-hex>",
+      "dm_room_id": "wxid_example",
+      "matched": { "field": "room_nickname", "text": "Team Lead", "room_id": "123@chatroom", "room_title": "Engineering" }
+    }
+  ],
+  "rooms": [
+    {
+      "room_id": "123@chatroom",
+      "title": "Engineering",
+      "kind": "group",
+      "avatar_sha256": null,
+      "member_count": 12,
+      "matched": { "field": "title", "text": "Engineering" }
+    }
+  ]
+}
+```
+
+### `GET /api/rooms/{room_id}/members`
+
+Returns the complete membership list for a group chat, sorted with the group owner first (`member_id`, `display_name`, `room_nickname`, `avatar_sha256`, `is_owner`).
+
+### `GET /api/rooms/{room_id}/media`
+
+Paginated conversation media/files/links for the chat info pane.
+
+| Query Param | Type | Required | Description |
+| --- | --- | --- | --- |
+| `kind` | string | no | `image` (default), `video`, `file`, or `link` |
+| `cursor` | string | no | Keyset cursor returned in `next_cursor` |
+| `limit` | integer | no | Page size (default `60`, max `200`) |
+
+Response: `{ "total": <int>, "items": [{ "message_id", "sent_ts", "sender_name", "blob_sha256", "thumb_sha256", "filename", "size_bytes", "duration_ms", "width", "height", "link_title", "link_url", "article_id?", "capture_state?" }], "next_cursor": <string | null> }`.
+
+### `GET /api/contacts`
+
+Legacy pinyin contact lookup (`q`, optional `room`, `limit`).
+
+### `GET /api/contacts/{handle}/profile`
+
+Returns a contact's profile (`handle`, `kind`, `alias_id`, `nickname`, `remark`, `avatar_sha256`, `signature`, `region`, `labels_json`, `extra_json`, `dm_room_id`, `first_ts`, `last_ts`, `shared_rooms`).
+
+---
+
+## 3. Chat Messages, Unified Search & Saved Searches
+
+### `GET /api/rooms/{room_id}/messages`
+
+Fetches chronological messages for a room using bidirectional keyset pagination or centered around an anchor message.
+
+| Query Param | Type | Required | Description |
+| --- | --- | --- | --- |
+| `sender` | string | no | Restrict to messages sent by a single `handle` |
+| `limit` | integer | no | Page size (default `50`, max `200`) |
+| `before_ts`, `before_seq`, `before_id` | integer | no | Load older messages strictly before cursor |
+| `after_ts`, `after_seq`, `after_id` | integer | no | Load newer messages strictly after cursor |
+| `around` | integer | no | Center window on `messages.id` |
+
+Response items include message fields, `sender_name`, `sender_avatar`, optional `transfer_status`, `sticker_sha256`, `reply_preview`, and `attachments[]` (with `bytes`, `mime`, `width`, `height`, `ocr_text`, `transcript_text`, `transcript_segments_json`).
+
+### `GET /api/messages/{id}`
+
+Returns a single enriched message object with the same schema as `GET /api/rooms/{room_id}/messages`.
+
+### `GET /api/messages/{id}/context`
+
+Returns the conversation window surrounding `messages.id` (`before`, `after`, default `20` each).
+
+### `GET /api/search`
+
+Full-text search over chat bodies, image OCR, voice transcripts, forwarded records, and filenames via Tantivy (Schema v2; existing v1 indexes require a one-time `wx-db rebuild`). Also supports filter-only queries when `q` is omitted or empty.
+
+| Query Param | Type | Required | Description |
+| --- | --- | --- | --- |
+| `q` | string | no | Search query (optional when at least one filter is active) |
+| `room` | string | no | Filter to a single `room_id` |
+| `sender` | string | no | Filter to a single sender `handle` |
+| `after` | integer | no | Lower bound `sent_ts` (inclusive) |
+| `before` | integer | no | Upper bound `sent_ts` (exclusive) |
+| `kind` | string | no | One of `body`, `ocr`, `voice`, `forward`, `file` |
+| `has_image` | boolean | no | Restrict to messages with an image attachment |
+| `same_image` | boolean | no | Require all query terms inside the same image's OCR |
+| `exclude` | string | no | Space-separated terms to exclude |
+| `limit` | integer | no | Page size (default `30`) |
+| `relevance` | boolean | no | Sort by BM25 relevance instead of reverse chronological |
+| `cursor` | string | no | Continuation cursor from `next_cursor` |
+
+Response includes **disjunctive** structured facets (each facet dimension drops its own active filter):
+
+```json
+{
   "total": 12,
-  "facets": { "room_1@chatroom": 9, "wxid_bob": 3 },
+  "facets": {
+    "room": { "room_1@chatroom": 9 },
+    "sender": { "wxid_bob": 3 },
+    "kind": { "body": 8, "ocr": 2, "voice": 1, "file": 1 },
+    "month": { "2026-12": 7, "2026-11": 5 }
+  },
   "facet_titles": { "room_1@chatroom": "Engineering Group", "wxid_bob": "Bob" },
+  "next_cursor": "c:1700000000:12:1024",
   "hits": [
     {
       "id": 1024,
@@ -212,113 +221,76 @@ Response:
       "sender_avatar": "<64-hex>",
       "sent_ts": 1700000000,
       "recalled": false,
+      "forward_title": null,
+      "attachment": { "blob_sha256": "<64-hex>", "thumb_sha256": null, "filename": "receipt.png", "size_bytes": 18234, "mime": "image/png", "width": 800, "height": 600 },
       "snippets": [
-        { "kind": "ocr", "text": "Invoice total 520", "spans": [[0, 7]] }
+        { "kind": "ocr", "text": "Invoice total 520", "spans": [[0, 7]], "offset_ms": null }
       ]
     }
   ]
 }
 ```
 
-Note: `spans` are UTF-8 byte offsets `[start, end)` within `snippet.text`.
+Note: `spans` are UTF-8 byte offsets `[start, end)` within `snippet.text`. Voice hits include `offset_ms` pointing to the matching transcript segment when segment timings are available.
+
+### `GET /api/search/counts`
+
+Accepts the same filter parameters as `GET /api/search` and returns cross-domain hit counts for the 8 search scope tabs:
+
+```json
+{ "messages": 11, "contacts": 3, "images": 2, "files": 2, "moments": 2, "articles": 3, "ledger": 2 }
+```
+
+### Saved Searches & Tags
+
+- `GET /api/saved-searches` — Lists saved searches stored in `archive.db` (`saved_searches`), computing `new_count` (matches since `last_seen_ts`).
+- `POST /api/saved-searches` — Body: `{ "name", "q", "filters": { "kind", "room", "sender", "after", "before", "has_image", "exclude" } }`.
+- `PATCH /api/saved-searches/{id}` — Updates `name` and/or `last_seen_ts`.
+- `DELETE /api/saved-searches/{id}` — Deletes a saved search.
+- `GET /api/tags` — Returns `[{ "tag", "count" }]` aggregated across messages, articles, and moments.
 
 ---
 
 ## 4. Moments (SNS)
 
-### `GET /api/moments`
-
-Lists Moments in reverse chronological order.
-
-| Query Param | Type | Required | Description |
-| --- | --- | --- | --- |
-| `before_ts` | integer | no | Return posts strictly older than `posted_ts` |
-| `limit` | integer | no | Page size (default `40`) |
-
-Response item fields: `id`, `tid`, `author`, `author_name`, `author_avatar`, `posted_ts`, `text`, `location`, `link_title`, `link_url`, `media_json` (array of `{kind, blob_sha256?, url?, thumb_url?, md5?}`), `likes_json`, `like_names` (resolved display names), `comments_json`, `comments_resolved` (`[{user, name, avatar, content, reply_to_name, ts}]`), `note`, `tags_json`.
-
-### `GET /api/moments/search`
-
-Searches Moments (post text, location, link title, and comment text) via Tantivy.
-
-| Query Param | Type | Required | Description |
-| --- | --- | --- | --- |
-| `q` | string | yes | Search query |
-| `limit` | integer | no | Max hits (default `30`) |
-
-Response: `{ "total": <int>, "hits": [ <same enriched moment objects as /api/moments> ] }`.
-
-### `GET /api/moment-notifications`
-
-Lists up to 100 recent Moments like/comment interaction notifications (`id`, `local_id`, `feed_id`, `notif_type`, `ts`, `from_user`, `from_nick`, `to_user`, `to_nick`, `content`).
+- `GET /api/moments?before_ts=&limit=40` — Reverse chronological Moments feed with resolved `like_names` and `comments_resolved`.
+- `GET /api/moments/search?q=&author=&after=&before=&cursor=&limit=30` — Full-text (Tantivy) or filter-only Moments search returning `{ "total", "hits", "next_cursor" }`.
+- `GET /api/moment-notifications?cursor=&limit=50` — Paginated like/comment notifications returning `{ "total", "items", "next_cursor" }`.
 
 ---
 
 ## 5. Official-Account Articles
 
-### `GET /api/articles/search`
-
-Searches captured articles via Tantivy, or browses newest articles directly from SQLite when `q` is omitted or empty.
-
-| Query Param | Type | Required | Description |
-| --- | --- | --- | --- |
-| `q` | string | no | Search text (empty = list latest articles) |
-| `publisher` | string | no | Filter by `publisher_id` |
-| `limit` | integer | no | Max hits (default `50` when browsing, `20` when searching) |
-| `relevance` | boolean | no | Relevance ranking (default `false`) |
-
-Response: `{ "total": <int>, "hits": [{ "id", "canonical_key", "publisher_id", "publisher_name", "title", "published_ts", "capture_state", "snippets" }] }`.
-
-### `GET /api/articles/{id}`
-
-Returns a sanitized, completely offline-safe HTML rendering of an archived article with all captured image URLs rewritten to `/blob/<sha256>`.
-
-```json
-{
-  "id": 1,
-  "canonical_key": "mp:s:ExampleArticleSlug0001",
-  "publisher_id": "gh_example",
-  "publisher_name": "Signal Desk",
-  "title": "Offline Archiving Guide",
-  "author": "Lin",
-  "published_ts": 1700000000,
-  "capture_state": "complete",
-  "safe_html": "<article>...<img src=\"/blob/<sha256>\">...</article>"
-}
-```
-
-### `POST /api/articles/import-mhtml`
-
-Imports a raw Chromium/Edge `.mhtml` snapshot sent directly as the HTTP request body (`Content-Type: application/octet-stream` or `multipart/related`), archiving HTML and embedded images into `objects/` and upgrading any matching `blocked` / `pending` article to `complete`.
-
-```bash
-curl -X POST --data-binary @saved-article.mhtml \
-  http://127.0.0.1:8787/api/articles/import-mhtml
-```
+- `GET /api/articles/search?q=&publisher=&state=&after=&before=&cursor=&limit=&relevance=` — Searches via Tantivy or browses from SQLite when `q` is empty. `state` accepts `all`, `complete`, `todo` (`pending|partial|blocked|failed`), or an exact `capture_state`. Returns `{ "total", "hits", "next_cursor", "state_counts" }`.
+- `GET /api/articles/{id}` — Returns sanitized offline `safe_html`, `missing_images` count, `asset_count`, `refs` (messages where the article was shared), `note`, and `tags_json`.
+- `POST /api/articles/{id}/refetch` — Resets a non-deleted article's `capture_state` to `pending` so the scheduled/CLI `wx-db fetch-articles` runner retries it (`{ "queued": true }`).
+- `POST /api/articles/import-mhtml` — Imports raw Chromium/Edge `.mhtml` bytes directly in the request body.
 
 ---
 
-## 6. Transfers, Emoticons, Solitaires & Friend Requests
+## 6. Read-Only Ledger, Transfers & Archive Extras
 
-- `GET /api/transfers?limit=100` — transfer & red-envelope settlement rows (`transfer_id`, `kind`, `room_id`, `payer`, `receiver`, `server_id`, `status_code`, `begin_ts`, `modified_ts`).
-- `GET /api/emoticons/packages` — installed store emoticon package metadata (`package_id`, `name`, `author`, `introduction`, `copyright`, `icon_url`, `install_ts`, `item_count`).
-- `GET /api/emoticons?package_id=<id>&limit=200` — emoticon rows (`md5`, `package_id`, `caption`, `emoticon_type`, `blob_sha256`, `cdn_url`, `thumb_url`), ordered with locally archived originals first.
-- `GET /api/solitaires` — group solitaire records (`sid`, `room_id`, `room_title`, `title`, `header`, `footer`, `content`, `active_ts`).
-- `GET /api/friend-requests` — friend verification history (`id`, `username`, `display_name`, `avatar_sha256`, `req_type`, `ts`, `content`, `is_sender`, `scene`, `remark`, `labels_json`).
+Web ledger endpoints are strictly **read-only** (billing CSV statements are imported via CLI `wx-db import-csv`) and backed by an in-memory `Report` cache invalidated automatically whenever the `statements` table changes.
+
+- `GET /api/ledger` — Full cached `wx_ledger::Report` plus `statements` metadata (`{ "enabled", "report", "statements" }`).
+- `GET /api/ledger/summary?month=YYYY-MM&currency=CNY` — Monthly/currency totals (`expense_minor`, `income_minor`, `refund_minor`, `net_expense_minor`), available `months`/`currencies`, `balance_verified`, and tab counts (`entries`, `transfers`, `red_packets`, `issues`).
+- `GET /api/ledger/entries?month=&currency=&q=&cursor=&limit=100` — Paginated confirmed settlements (`{ "total", "items", "next_cursor" }`).
+- `GET /api/ledger/issues` — Read-only reconciliation diagnostics (`issues`, `pending_refunds`, `match_candidates`, `parse_issues`).
+- `GET /api/ledger/statements` — Imported statement files paired with per-file `statement_controls` verification status.
+- `GET /api/ledger/export?format=beancount|csv&from=&to=` — Downloads Beancount or CSV ledger export, optionally filtered by Unix seconds `[from, to)`.
+- `GET /api/transfers?kind=&direction=&after=&before=&q=&cursor=&limit=100` — Transfer and red-envelope records (`kind`: `transfer` or `red_envelope` / `red_packet`; `direction`: `in` or `out`) returning `{ "total", "items", "summary": { "in_count", "in_sum_cents", "out_count", "out_sum_cents" }, "next_cursor" }`. Each item includes `amount`, `amount_cents`, `currency`, `memo`, `direction`, `is_mine`, `counterpart_name`, `room_title`, `message_id`, and `status_text`.
+- `GET /api/emoticons/packages` & `GET /api/emoticons?package_id=&limit=200` — Archived store emoticon packages and items.
+- `GET /api/solitaires?room=&limit=100` — Group solitaire records, optionally filtered by `room`.
+- `GET /api/friend-requests` — Friend verification history.
 
 ---
 
-## 7. Blob & Media Streaming
+## 7. Blob Streaming & Thumbnails
 
-### `GET /blob/{sha256}`
-
-Streams a content-addressed file from `objects/<xx>/<sha256>` with full single-range HTTP `Range` support (`200 OK`, `206 Partial Content`, `416 Range Not Satisfiable`) and `X-Content-Type-Options: nosniff`.
-
-| Query Param | Type | Default | Description |
-| --- | --- | --- | --- |
-| `raw` | `0 \| 1` | `0` | When `0`, lazily transcodes WeChat SILK v3 to `audio/ogg` (Opus) and raw HEVC/HEIC to `image/webp`. When `1`, always serves original untouched bytes. |
-
-MIME safety: Only allowlisted raster images, audio, and video formats are served `inline`; HTML, SVG, scripts, and arbitrary binaries are forced to `Content-Disposition: attachment` with `application/octet-stream`.
+- `GET /blob/{sha256}` — Streams a content-addressed file from `objects/<xx>/<sha256>` with HTTP `Range` support (`200`, `206`, `416`) and `X-Content-Type-Options: nosniff`.
+  - `raw=0|1` (default `0`): lazily transcodes SILK v3 to `audio/ogg` (Opus) and raw HEVC/HEIC to `image/webp`.
+  - `thumb=240|480|800` (optional): lazily generates and caches a longest-edge WebP thumbnail in `views/derivatives/`. Non-allowlisted pixel sizes return `400 Bad Request`.
+- `GET /api/blobs/{sha256}/refs` — Lists every message (`original` / `forward`) and moment (`moment`) referencing `sha256`.
 
 ---
 
@@ -326,48 +298,15 @@ MIME safety: Only allowlisted raster images, audio, and video formats are served
 
 These endpoints briefly acquire `write.lock` and sync Tantivy before returning.
 
-### `POST /api/annotate`
-
-Sets or clears an owner note and/or tags on a message or article.
-
-```json
-{
-  "kind": "message",
-  "id": 1024,
-  "note": "Tax receipt",
-  "tags": ["finance", "2026"]
-}
-```
-
-### `POST /api/purge-blob`
-
-Physically deletes a blob from `objects/` while retaining message text (`blobs.status = 'purged'`) and returns the matching `restic rewrite --exclude` command.
-
-```json
-{
-  "sha256": "<64-hex>",
-  "reason": "owner purge",
-  "block_rescan": true
-}
-```
-
-### `POST /api/purge-record`
-
-Permanently deletes a `message` or `article`, removes it from Tantivy, deletes any newly unreferenced blobs, and optionally adds its key hash to `purge_blocklist`.
-
-```json
-{
-  "kind": "message",
-  "id": 1024,
-  "block_rescan": true
-}
-```
+- `POST /api/annotate` — Sets or clears `note` and/or `tags` on a `message` or `article`.
+- `POST /api/purge-blob` — Physically deletes a blob from `objects/` while retaining message text.
+- `POST /api/purge-record` — Permanently deletes a `message` or `article`, removes it from Tantivy, deletes unreferenced blobs, and optionally adds its key hash to `purge_blocklist`.
 
 ---
 
 ## 9. Internal AI Enrichment Sidecar Contract (`wx-db-enrich`)
 
-External projects can also supply any compatible local HTTP server to `wx-db enrich --endpoint <url>`:
+External projects can supply any compatible local HTTP server to `wx-db enrich --endpoint <url>`:
 
 - `GET /health` -> `{"ok": true, "whisper_model_ready": true, "whisper_model": "..."}`
 - `POST /ocr` (raw PNG/JPEG/WebP image bytes) -> `{"text": "recognized text..."}`

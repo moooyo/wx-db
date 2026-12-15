@@ -33,6 +33,7 @@ pub struct RenderedArticle {
     pub captured_ms: Option<i64>,
     pub capture_state: String,
     pub asset_count: usize,
+    pub missing_images: usize,
     pub refs: Vec<ArticleRefInfo>,
     pub note: Option<String>,
     pub tags_json: Option<String>,
@@ -94,7 +95,7 @@ pub fn render_offline(db: &ArchiveDb, article_id: i64) -> Result<RenderedArticle
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
 
-    let safe_html = if let Some(sha) = &row.html_sha256 {
+    let (safe_html, missing_images) = if let Some(sha) = &row.html_sha256 {
         let p = objects::object_path(db.paths(), sha)?;
         if p.exists() {
             let raw = fs::read(&p)?;
@@ -103,14 +104,14 @@ pub fn render_offline(db: &ArchiveDb, article_id: i64) -> Result<RenderedArticle
                 Err(_) => raw,
             };
             match article::extract(&html) {
-                Ok(doc) => render_document(&doc, &assets),
-                Err(_) => render_fallback_text(&row.body_text),
+                Ok(doc) => render_document_with_stats(&doc, &assets),
+                Err(_) => (render_fallback_text(&row.body_text), 0),
             }
         } else {
-            render_fallback_text(&row.body_text)
+            (render_fallback_text(&row.body_text), 0)
         }
     } else {
-        render_fallback_text(&row.body_text)
+        (render_fallback_text(&row.body_text), 0)
     };
 
     let refs = load_article_refs(db, article_id).unwrap_or_default();
@@ -127,6 +128,7 @@ pub fn render_offline(db: &ArchiveDb, article_id: i64) -> Result<RenderedArticle
         captured_ms: row.captured_ms,
         capture_state: row.capture_state,
         asset_count: assets.len(),
+        missing_images,
         refs,
         note: row.note,
         tags_json: row.tags_json,
@@ -163,7 +165,15 @@ fn load_article_refs(db: &ArchiveDb, article_id: i64) -> Result<Vec<ArticleRefIn
     Ok(rows)
 }
 
+#[cfg(test)]
 fn render_document(doc: &article::Document, assets: &BTreeMap<String, String>) -> String {
+    render_document_with_stats(doc, assets).0
+}
+
+fn render_document_with_stats(
+    doc: &article::Document,
+    assets: &BTreeMap<String, String>,
+) -> (String, usize) {
     let img_by_slot: BTreeMap<&str, Option<&str>> = doc
         .images
         .iter()
@@ -171,6 +181,7 @@ fn render_document(doc: &article::Document, assets: &BTreeMap<String, String>) -
         .collect();
 
     let mut out = String::new();
+    let mut missing = 0usize;
     for node in &doc.nodes {
         let txt = escape_html(&node.text);
         match node.kind {
@@ -206,6 +217,7 @@ fn render_document(doc: &article::Document, assets: &BTreeMap<String, String>) -
                         "<img src=\"/blob/{hash}\" loading=\"lazy\" alt=\"illustration\">"
                     ));
                 } else {
+                    missing += 1;
                     out.push_str("<div class=\"missing-img\">[Image unavailable offline]</div>");
                 }
                 if !node.text.trim().is_empty() {
@@ -220,7 +232,7 @@ fn render_document(doc: &article::Document, assets: &BTreeMap<String, String>) -
             }
         }
     }
-    out
+    (out, missing)
 }
 
 fn render_fallback_text(body: &str) -> String {

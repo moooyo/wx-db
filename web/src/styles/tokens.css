@@ -1,0 +1,125 @@
+/*
+ * wx-db Web · Ink & White Archive design tokens
+ * Self-hosted Latin fonts (Inter + JetBrains Mono); system CJK sans & Songti serif.
+ * Motion durations tightened to snappy tool-grade cadence (220–420ms).
+ */
+:root {
+  /* Surfaces */
+  --paper: #F7F7F5;
+  --paper-2: #FBFBFA;
+  --card: #FFFFFF;
+  --sunken: #EEEEEB;
+  --hover: #EFEFEC;
+  --hover-2: #F4F4F1;
+  --chip: #F1F1EE;
+
+  /* Ink */
+  --ink: #111110;
+  --ink-2: #1F1F1D;
+  --ink-3: #3A3A37;
+  --muted: #55554F;
+  --subtle: #6B6B66;
+  --faint: #8A8A84;
+
+  /* Lines */
+  --line: #E4E4DF;
+  --line-pane: #E7E7E3;
+  --line-inner: #EDEDEA;
+  --line-soft: #ECECE8;
+
+  /* Accent: Jade */
+  --jade: #0A7D4F;
+  --jade-strong: #0A6B44;
+  --jade-ink: #0D4A30;
+  --jade-soft: #E3F0E8;
+  --jade-tint: #EAF4EE;
+  --mark: #D5EBDD;
+
+  /* Accent: Vermilion (red packets only) */
+  --vermilion: #B4442B;
+  --vermilion-soft: #FBEAE8;
+
+  /* Status */
+  --warn-ink: #7A4A00;
+  --warn-soft: #F6EBD8;
+  --danger: #B42318;
+  --danger-ink: #8F1D12;
+  --danger-soft: #FBEAE8;
+
+  /* Search kind chips */
+  --kind-ocr-bg: #E3ECF6;     --kind-ocr-fg: #24507A;
+  --kind-voice-bg: #F6EEDF;   --kind-voice-fg: #7A5418;
+  --kind-forward-bg: #ECE8F4; --kind-forward-fg: #4A3D73;
+  --kind-file-bg: #EEEEEB;    --kind-file-fg: #3A3A37;
+  --kind-recalled-bg: #F3E6E3;--kind-recalled-fg: #7A3B2E;
+
+  /* Fallback avatar tones (0..4) */
+  --tone-0-bg: #111110; --tone-0-fg: #F7F7F5;
+  --tone-1-bg: #E3E3DE; --tone-1-fg: #2A2A27;
+  --tone-2-bg: #D3E6DA; --tone-2-fg: #0D4A30;
+  --tone-3-bg: #C8C8C1; --tone-3-fg: #1F1F1D;
+  --tone-4-bg: #F0EEE8; --tone-4-fg: #3A3A37;
+
+  /* Night (login only) */
+  --night: #0E0E0D;
+  --night-2: #151514;
+  --night-ink: #F4F4F2;
+
+  /* Typography */
+  --font-sans: "Inter", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-serif: "Songti SC", "STSong", "Noto Serif CJK SC", "Source Han Serif SC", Georgia, serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --fs-display: 34px;
+  --fs-title: 26px;
+  --fs-amount: 32px;
+  --fs-article: 18px;
+  --fs-h2: 16px;
+  --fs-body: 15px;
+  --fs-ui: 14px;
+  --fs-small: 13.5px;
+  --fs-meta: 12.5px;
+  --fs-micro: 11px;
+  --lh-body: 1.7;
+
+  /* Radii */
+  --r-chip: 7px;
+  --r-tok: 10px;
+  --r-input: 12px;
+  --r-ctl: 13px;
+  --r-row: 15px;
+  --r-msg: 16px;
+  --r-card: 18px;
+  --r-float: 22px;
+  --r-pill: 999px;
+
+  /* Shadows */
+  --ring: inset 0 0 0 1px var(--line);
+  --ring-soft: inset 0 0 0 1px var(--line-soft);
+  --lift: 0 18px 40px -28px rgba(17, 17, 16, .35);
+  --selected: inset 0 0 0 1px var(--line), 0 10px 22px -14px rgba(17, 17, 16, .4);
+  --float: 0 0 0 1px var(--line), 0 30px 60px -28px rgba(17, 17, 16, .45);
+  --focus: inset 0 0 0 1.5px var(--ink), 0 22px 44px -26px rgba(17, 17, 16, .45);
+
+  /* Layout */
+  --rail-w: 72px;
+  --list-w: 340px;
+  --info-w: 300px;
+  --drawer-w: 460px;
+  --content-max: 1180px;
+  --reading-max: 760px;
+
+  /* Motion (snappy 220–420ms tool-grade rhythm) */
+  --ease-spring: cubic-bezier(.34, 1.42, .5, 1);
+  --ease-island: cubic-bezier(.32, 1.32, .42, 1);
+  --ease-glide: cubic-bezier(.2, .8, .2, 1);
+  --ease-press: cubic-bezier(.34, 1.56, .64, 1);
+  --dur-spring: 340ms;
+  --dur-island: 340ms;
+  --dur-rise: 320ms;
+  --dur-ink: 380ms;
+  --dur-sheen: 420ms;
+  --dur-count: 420ms;
+  --dur-press: 220ms;
+  --stagger: 32ms;
+}

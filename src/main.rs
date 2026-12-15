@@ -553,6 +553,7 @@ async fn main() -> Result<()> {
                 exclude,
                 limit,
                 relevance,
+                cursor: None,
             };
             let res = search::search_messages(&db, &q)?;
             print_json(&res)
@@ -569,6 +570,7 @@ async fn main() -> Result<()> {
                 publisher,
                 limit,
                 relevance,
+                ..Default::default()
             };
             let res = search::search_articles(&db, &q)?;
             print_json(&res)

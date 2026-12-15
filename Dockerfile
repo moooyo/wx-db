@@ -1,11 +1,20 @@
 # Multi-stage production Docker image for wx-db (Linux primary archive + Web UI)
+FROM node:22-slim AS web-builder
+
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY web ./
+RUN npm run build
+
 FROM rust:1-slim-bookworm AS builder
 
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY crates ./crates
 COPY src ./src
 COPY docs ./docs
+COPY --from=web-builder /web/dist ./web/dist
 
 RUN cargo build --release --locked --bin wx-db
 

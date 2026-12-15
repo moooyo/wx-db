@@ -17,6 +17,20 @@ use axum::{
 
 use crate::{db::ArchivePaths, media_http, objects};
 
+/// Allowed thumbnail edge sizes (longest edge in pixels) to prevent cache amplification DoS.
+pub const ALLOWED_THUMB_SIZES: &[u32] = &[240, 480, 800];
+
+/// Check whether an external CLI tool is available on PATH (used for honest status reporting).
+pub fn tool_available(bin: &str) -> bool {
+    Command::new("which")
+        .arg(bin)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 /// Singleflight cache preventing duplicate concurrent transcodes of the same blob.
 #[derive(Default)]
 pub struct DerivativeCache {
@@ -24,20 +38,23 @@ pub struct DerivativeCache {
 }
 
 impl DerivativeCache {
-    fn lock_for(&self, sha256: &str) -> Arc<tokio::sync::Mutex<()>> {
+    fn lock_for(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut map = self.locks.lock().expect("derivative lock map");
-        map.entry(sha256.to_string())
+        map.entry(key.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
 
     /// Serve a blob from `objects/`, lazily transcoding SILK -> Ogg Opus or HEVC/HEIC -> WebP
     /// into `views/derivatives/` unless `raw == true` or external tools are unavailable.
+    /// When `thumb` is provided (allowlisted longest-edge pixels), lazily generates and caches
+    /// a WebP thumbnail.
     pub async fn serve_blob(
         &self,
         paths: &ArchivePaths,
         sha256: &str,
         raw: bool,
+        thumb: Option<u32>,
         headers: &HeaderMap,
     ) -> Response {
         let Ok(orig_path) = objects::object_path(paths, sha256) else {
@@ -45,6 +62,35 @@ impl DerivativeCache {
         };
         if !orig_path.is_file() {
             return (StatusCode::NOT_FOUND, "blob not found").into_response();
+        }
+
+        if let Some(px) = thumb {
+            if !ALLOWED_THUMB_SIZES.contains(&px) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "invalid thumb size; allowed values: 240, 480, 800",
+                )
+                    .into_response();
+            }
+            if !raw {
+                // First ensure HEVC/HEIC is converted to a standard image if needed.
+                let src_for_thumb = match detect_needs_transcode(&orig_path) {
+                    Some(TranscodeKind::HevcOrHeicToWebp) => self
+                        .ensure_derivative(paths, sha256, &orig_path, TranscodeKind::HevcOrHeicToWebp)
+                        .await
+                        .unwrap_or_else(|_| orig_path.clone()),
+                    Some(TranscodeKind::SilkToOpus) => orig_path.clone(),
+                    None => orig_path.clone(),
+                };
+                if let Ok(thumb_path) = self
+                    .ensure_thumbnail(paths, sha256, &src_for_thumb, px)
+                    .await
+                {
+                    if let Ok(file) = File::open(&thumb_path) {
+                        return media_http::stream(file, headers.clone()).await;
+                    }
+                }
+            }
         }
 
         let target_path = if raw {
@@ -67,6 +113,47 @@ impl DerivativeCache {
             Ok(file) => media_http::stream(file, headers.clone()).await,
             Err(_) => (StatusCode::NOT_FOUND, "unable to open blob").into_response(),
         }
+    }
+
+    async fn ensure_thumbnail(
+        &self,
+        paths: &ArchivePaths,
+        sha256: &str,
+        src_path: &Path,
+        max_edge: u32,
+    ) -> Result<PathBuf> {
+        let shard = paths.derivatives_dir().join(&sha256[..2]);
+        let dst = shard.join(format!("{sha256}.thumb-{max_edge}.webp"));
+        if dst.is_file() {
+            return Ok(dst);
+        }
+
+        let lock_key = format!("{sha256}:thumb:{max_edge}");
+        let gate = self.lock_for(&lock_key);
+        let _guard = gate.lock().await;
+        if dst.is_file() {
+            return Ok(dst);
+        }
+
+        let src = src_path.to_path_buf();
+        let dst_clone = dst.clone();
+        tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+            fs::create_dir_all(&shard)?;
+            let img = image::ImageReader::open(&src)?
+                .with_guessed_format()?
+                .decode()?;
+            let resized = if img.width() > max_edge || img.height() > max_edge {
+                img.resize(max_edge, max_edge, image::imageops::FilterType::Triangle)
+            } else {
+                img
+            };
+            let tmp = tempfile::NamedTempFile::new_in(&shard)?;
+            let tmp_out = tmp.path().with_extension("webp");
+            resized.save_with_format(&tmp_out, image::ImageFormat::WebP)?;
+            fs::rename(&tmp_out, &dst_clone)?;
+            Ok(dst_clone)
+        })
+        .await?
     }
 
     async fn ensure_derivative(

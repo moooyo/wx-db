@@ -39,6 +39,7 @@ pub struct MessageSearchQuery {
     pub exclude: Option<String>,
     pub limit: usize,
     pub relevance: bool,
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -46,6 +47,19 @@ pub struct Snippet {
     pub kind: String,
     pub text: String,
     pub spans: Vec<(usize, usize)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchHitAttachment {
+    pub blob_sha256: Option<String>,
+    pub thumb_sha256: Option<String>,
+    pub filename: Option<String>,
+    pub size_bytes: Option<i64>,
+    pub mime: Option<String>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -57,19 +71,37 @@ pub struct MessageHit {
     pub sent_ts: i64,
     pub recalled: bool,
     pub snippets: Vec<Snippet>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<SearchHitAttachment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forward_title: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct StructuredFacets {
+    pub room: BTreeMap<String, usize>,
+    pub sender: BTreeMap<String, usize>,
+    pub kind: BTreeMap<String, usize>,
+    pub month: BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MessageSearchResponse {
     pub total: usize,
-    pub facets: BTreeMap<String, usize>,
+    pub facets: StructuredFacets,
     pub hits: Vec<MessageHit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ArticleSearchQuery {
     pub text: String,
     pub publisher: Option<String>,
+    pub state: Option<String>,
+    pub after: Option<i64>,
+    pub before: Option<i64>,
+    pub cursor: Option<String>,
     pub limit: usize,
     pub relevance: bool,
 }
@@ -90,12 +122,28 @@ pub struct ArticleHit {
 pub struct ArticleSearchResponse {
     pub total: usize,
     pub hits: Vec<ArticleHit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub state_counts: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MomentSearchQuery {
+    pub text: String,
+    pub author: Option<String>,
+    pub after: Option<i64>,
+    pub before: Option<i64>,
+    pub cursor: Option<String>,
+    pub limit: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MomentSearchResponse {
     pub total: usize,
     pub hits: Vec<crate::db::MomentRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -404,13 +452,75 @@ impl SearchReader {
         text: &str,
         limit: usize,
     ) -> Result<MomentSearchResponse> {
+        self.search_moments_query(
+            db,
+            &MomentSearchQuery {
+                text: text.to_string(),
+                limit,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn search_moments_query(
+        &self,
+        db: &ArchiveDb,
+        q: &MomentSearchQuery,
+    ) -> Result<MomentSearchResponse> {
         let Some(reader) = self.moments.as_ref() else {
             return Ok(MomentSearchResponse {
                 total: 0,
                 hits: vec![],
+                next_cursor: None,
             });
         };
-        execute_moment_search(db, reader, text, limit)
+        execute_moment_search(db, reader, q)
+    }
+
+    /// Count-only fast query against the message lexical index.
+    pub fn count_messages(&self, q: &MessageSearchQuery) -> Result<usize> {
+        let lex_q = Query {
+            text: q.text.clone(),
+            room: q.room.as_deref().map(stable_ord),
+            sender: q.sender.as_deref().map(stable_ord),
+            after: q.after,
+            before: q.before,
+            kind: q.kind.clone(),
+            has_image: q.has_image || q.same_image,
+            exclude: q.exclude.clone(),
+            limit: 0,
+            relevance: false,
+        };
+        Ok(self.messages.search(&lex_q)?.total)
+    }
+
+    /// Count-only fast query against the moments lexical index.
+    pub fn count_moments(&self, q: &MomentSearchQuery) -> Result<usize> {
+        let Some(reader) = self.moments.as_ref() else {
+            return Ok(0);
+        };
+        let lex_q = Query {
+            text: q.text.clone(),
+            sender: q.author.as_deref().map(stable_ord),
+            after: q.after,
+            before: q.before,
+            limit: 0,
+            ..Default::default()
+        };
+        Ok(reader.search(&lex_q)?.total)
+    }
+
+    /// Count-only fast query against the articles lexical index.
+    pub fn count_articles(&self, q: &ArticleSearchQuery) -> Result<usize> {
+        let lex_q = Query {
+            text: q.text.clone(),
+            sender: q.publisher.as_deref().map(stable_ord),
+            after: q.after,
+            before: q.before,
+            limit: 0,
+            ..Default::default()
+        };
+        Ok(self.articles.search(&lex_q)?.total)
     }
 }
 
@@ -468,8 +578,12 @@ fn execute_message_search(
         relevance: q.relevance,
     };
 
-    let res = reader.search(&lex_q)?;
-    let room_map = load_room_ord_map(db)?;
+    let res = if q.same_image {
+        reader.search(&lex_q)?
+    } else {
+        reader.search_cursor(&lex_q, q.cursor.as_deref())?
+    };
+    let (room_map, sender_map) = load_ord_maps(db)?;
 
     if q.same_image {
         if res.total > SAME_IMAGE_CANDIDATE_CAP {
@@ -480,13 +594,18 @@ fn execute_message_search(
             );
         }
         let mut verified_hits = Vec::new();
-        let mut verified_facets: BTreeMap<String, usize> = BTreeMap::new();
+        let mut facets = StructuredFacets::default();
         let mut total_verified = 0usize;
         for hit in &res.hits {
             let id = hit.key as i64;
             if let Some((msg_hit, room_id)) = verify_and_hydrate_same_image(db, id, &q.text)? {
                 total_verified += 1;
-                *verified_facets.entry(room_id).or_default() += 1;
+                *facets.room.entry(room_id).or_default() += 1;
+                *facets.sender.entry(msg_hit.sender.clone()).or_default() += 1;
+                *facets.kind.entry("ocr".to_string()).or_default() += 1;
+                if let Some(m) = lexical::unix_secs_to_month_string(msg_hit.sent_ts) {
+                    *facets.month.entry(m).or_default() += 1;
+                }
                 if verified_hits.len() < limit {
                     verified_hits.push(msg_hit);
                 }
@@ -494,18 +613,71 @@ fn execute_message_search(
         }
         return Ok(MessageSearchResponse {
             total: total_verified,
-            facets: verified_facets,
+            facets,
             hits: verified_hits,
+            next_cursor: None,
         });
     }
 
-    let mut facets = BTreeMap::new();
-    for (ord, count) in res.facets {
+    // Disjunctive faceting: each facet dimension drops its own active filter so users
+    // can switch rooms/senders/months/kinds without clearing first.
+    let room_raw = if lex_q.room.is_some() {
+        let mut fq = lex_q.clone();
+        fq.room = None;
+        fq.limit = 0;
+        fq.relevance = false;
+        reader.search(&fq)?.facets
+    } else {
+        res.facets
+    };
+    let sender_raw = if lex_q.sender.is_some() {
+        let mut fq = lex_q.clone();
+        fq.sender = None;
+        fq.limit = 0;
+        fq.relevance = false;
+        reader.search(&fq)?.sender_facets
+    } else {
+        res.sender_facets
+    };
+    let month_facets = if lex_q.after.is_some() || lex_q.before.is_some() {
+        let mut fq = lex_q.clone();
+        fq.after = None;
+        fq.before = None;
+        fq.limit = 0;
+        fq.relevance = false;
+        reader.search(&fq)?.month_facets
+    } else {
+        res.month_facets
+    };
+
+    let mut kind_facets = BTreeMap::new();
+    for k in ["body", "ocr", "voice", "forward", "file"] {
+        let mut fq = lex_q.clone();
+        fq.kind = Some(k.to_string());
+        fq.limit = 0;
+        fq.relevance = false;
+        if let Ok(kr) = reader.search(&fq) {
+            if kr.total > 0 {
+                kind_facets.insert(k.to_string(), kr.total);
+            }
+        }
+    }
+
+    let mut room_facets = BTreeMap::new();
+    for (ord, count) in room_raw {
         let room_name = room_map
             .get(&ord)
             .cloned()
             .unwrap_or_else(|| format!("ord:{ord}"));
-        facets.insert(room_name, count);
+        room_facets.insert(room_name, count);
+    }
+    let mut sender_facets = BTreeMap::new();
+    for (ord, count) in sender_raw {
+        let sender_name = sender_map
+            .get(&ord)
+            .cloned()
+            .unwrap_or_else(|| format!("ord:{ord}"));
+        sender_facets.insert(sender_name, count);
     }
 
     let mut hits = Vec::with_capacity(res.hits.len());
@@ -518,8 +690,14 @@ fn execute_message_search(
 
     Ok(MessageSearchResponse {
         total: res.total,
-        facets,
+        facets: StructuredFacets {
+            room: room_facets,
+            sender: sender_facets,
+            kind: kind_facets,
+            month: month_facets,
+        },
         hits,
+        next_cursor: res.next_cursor,
     })
 }
 
@@ -529,40 +707,107 @@ fn execute_article_search(
     q: &ArticleSearchQuery,
 ) -> Result<ArticleSearchResponse> {
     let limit = if q.limit == 0 { 20 } else { q.limit };
+    let state_filter = q
+        .state
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all");
+
     let lex_q = Query {
         text: q.text.clone(),
         room: None,
         sender: q.publisher.as_deref().map(stable_ord),
-        after: None,
-        before: None,
+        after: q.after,
+        before: q.before,
         kind: None,
         has_image: false,
         exclude: None,
-        limit,
+        // Fetch slightly more when post-filtering by capture_state so we can fill a page cleanly.
+        limit: if state_filter.is_some() { 2_000 } else { limit },
         relevance: q.relevance,
     };
-    let res = reader.search(&lex_q)?;
-    let mut hits = Vec::with_capacity(res.hits.len());
+    let res = if state_filter.is_some() {
+        reader.search(&lex_q)?
+    } else {
+        reader.search_cursor(&lex_q, q.cursor.as_deref())?
+    };
+
+    let mut state_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut hits = Vec::new();
+    let mut filtered_total = 0usize;
+    let skip_after_id: Option<i64> = if state_filter.is_some() {
+        q.cursor.as_deref().and_then(|c| c.parse::<i64>().ok())
+    } else {
+        None
+    };
+    let mut past_cursor = skip_after_id.is_none();
+
     for hit in res.hits {
         if let Some(h) = hydrate_article_hit(db, hit.key as i64, &q.text)? {
-            hits.push(h);
+            *state_counts.entry(h.capture_state.clone()).or_default() += 1;
+            let matches_state = match state_filter {
+                None => true,
+                Some("todo") => matches!(
+                    h.capture_state.as_str(),
+                    "pending" | "partial" | "blocked" | "failed"
+                ),
+                Some(st) => h.capture_state == st,
+            };
+            if matches_state {
+                filtered_total += 1;
+                if !past_cursor {
+                    if Some(h.id) == skip_after_id {
+                        past_cursor = true;
+                    }
+                    continue;
+                }
+                if hits.len() < limit {
+                    hits.push(h);
+                }
+            }
         }
     }
+
+    let (total, next_cursor) = if state_filter.is_some() {
+        let has_more = filtered_total > hits.len();
+        let nc = if has_more {
+            hits.last().map(|h| h.id.to_string())
+        } else {
+            None
+        };
+        (filtered_total, nc)
+    } else {
+        (res.total, res.next_cursor)
+    };
+
     Ok(ArticleSearchResponse {
-        total: res.total,
+        total,
         hits,
+        next_cursor,
+        state_counts,
     })
 }
 
-fn load_room_ord_map(db: &ArchiveDb) -> Result<HashMap<u64, String>> {
-    let mut stmt = db.conn().prepare("SELECT DISTINCT room_id FROM messages")?;
-    let mut rows = stmt.query([])?;
-    let mut map = HashMap::new();
-    while let Some(r) = rows.next()? {
-        let room: String = r.get(0)?;
-        map.insert(stable_ord(&room), room);
+fn load_ord_maps(db: &ArchiveDb) -> Result<(HashMap<u64, String>, HashMap<u64, String>)> {
+    let mut room_map = HashMap::new();
+    {
+        let mut stmt = db.conn().prepare("SELECT DISTINCT room_id FROM messages")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let room: String = r.get(0)?;
+            room_map.insert(stable_ord(&room), room);
+        }
     }
-    Ok(map)
+    let mut sender_map = HashMap::new();
+    {
+        let mut stmt = db.conn().prepare("SELECT DISTINCT sender FROM messages")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let sender: String = r.get(0)?;
+            sender_map.insert(stable_ord(&sender), sender);
+        }
+    }
+    Ok((room_map, sender_map))
 }
 
 struct MsgDocRow {
@@ -830,6 +1075,8 @@ fn hydrate_message_hit(
     };
 
     let mut snippets = Vec::new();
+    let mut hit_attachment: Option<SearchHitAttachment> = None;
+    let mut forward_title: Option<String> = None;
     let allow = |k: &str| kind_filter.is_none() || kind_filter == Some(k);
 
     if allow("body") {
@@ -840,6 +1087,7 @@ fn hydrate_message_hit(
                     kind: "body".into(),
                     text: text.clone(),
                     spans,
+                    offset_ms: None,
                 });
             }
         }
@@ -850,45 +1098,84 @@ fn hydrate_message_hit(
                     kind: "note".into(),
                     text: n,
                     spans,
+                    offset_ms: None,
                 });
             }
         }
     }
     if allow("forward") {
-        if let Some(fj) = fwd_json {
-            for piece in extract_forwarded_texts(&fj) {
+        if let Some(fj) = &fwd_json {
+            for piece in extract_forwarded_texts(fj) {
                 let spans = lexical::spans(&piece, query_text).unwrap_or_default();
                 if !spans.is_empty() {
+                    if forward_title.is_none() {
+                        forward_title = extract_forward_title(fj, &text);
+                    }
                     snippets.push(Snippet {
                         kind: "forward".into(),
                         text: piece,
                         spans,
+                        offset_ms: None,
                     });
                 }
             }
         }
     }
     for att in db.attachments_for_message(id)? {
+        let to_hit_att = |a: &crate::db::AttachmentRow| SearchHitAttachment {
+            blob_sha256: a.blob_sha256.clone(),
+            thumb_sha256: a.thumb_sha256.clone(),
+            filename: a.filename.clone(),
+            size_bytes: a.bytes,
+            mime: a.mime.clone(),
+            width: a.width,
+            height: a.height,
+        };
         if allow("ocr") {
-            if let Some(ocr) = att.ocr_text.filter(|s| !s.is_empty()) {
-                let spans = lexical::spans(&ocr, query_text).unwrap_or_default();
+            if let Some(ocr) = att.ocr_text.as_deref().filter(|s| !s.is_empty()) {
+                let spans = lexical::spans(ocr, query_text).unwrap_or_default();
                 if !spans.is_empty() {
+                    if hit_attachment.is_none() {
+                        hit_attachment = Some(to_hit_att(&att));
+                    }
                     snippets.push(Snippet {
                         kind: "ocr".into(),
-                        text: ocr,
+                        text: ocr.to_string(),
                         spans,
+                        offset_ms: None,
                     });
                 }
             }
         }
         if allow("voice") {
-            if let Some(tr) = att.transcript_text.filter(|s| !s.is_empty()) {
-                let spans = lexical::spans(&tr, query_text).unwrap_or_default();
+            if let Some(tr) = att.transcript_text.as_deref().filter(|s| !s.is_empty()) {
+                let spans = lexical::spans(tr, query_text).unwrap_or_default();
                 if !spans.is_empty() {
+                    let offset_ms = find_voice_segment_offset(
+                        att.transcript_segments_json.as_deref(),
+                        query_text,
+                    );
                     snippets.push(Snippet {
                         kind: "voice".into(),
-                        text: tr,
+                        text: tr.to_string(),
                         spans,
+                        offset_ms,
+                    });
+                }
+            }
+        }
+        if allow("file") {
+            if let Some(fname) = att.filename.as_deref().filter(|s| !s.is_empty()) {
+                let spans = lexical::spans(fname, query_text).unwrap_or_default();
+                if !spans.is_empty() {
+                    if hit_attachment.is_none() {
+                        hit_attachment = Some(to_hit_att(&att));
+                    }
+                    snippets.push(Snippet {
+                        kind: "file".into(),
+                        text: fname.to_string(),
+                        spans,
+                        offset_ms: None,
                     });
                 }
             }
@@ -899,6 +1186,7 @@ fn hydrate_message_hit(
             kind: "body".into(),
             text,
             spans: vec![],
+            offset_ms: None,
         });
     }
 
@@ -910,7 +1198,46 @@ fn hydrate_message_hit(
         sent_ts,
         recalled: recalled != 0,
         snippets,
+        attachment: hit_attachment,
+        forward_title,
     }))
+}
+
+fn find_voice_segment_offset(segments_json: Option<&str>, query_text: &str) -> Option<i64> {
+    let raw = segments_json?;
+    let segs: Vec<serde_json::Value> = serde_json::from_str(raw).ok()?;
+    for seg in segs {
+        let seg_text = seg.get("text").and_then(|v| v.as_str()).unwrap_or("");
+        if !seg_text.is_empty()
+            && lexical::spans(seg_text, query_text)
+                .map(|sp| !sp.is_empty())
+                .unwrap_or(false)
+        {
+            if let Some(ms) = seg.get("start_ms").and_then(|v| v.as_i64()) {
+                return Some(ms);
+            }
+        }
+    }
+    None
+}
+
+fn extract_forward_title(fwd_json: &str, fallback_text: &str) -> Option<String> {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(fwd_json) {
+        if let Some(title) = val
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(title.to_string());
+        }
+    }
+    let first_line = fallback_text.lines().next().map(str::trim).unwrap_or("");
+    if !first_line.is_empty() {
+        Some(first_line.to_string())
+    } else {
+        None
+    }
 }
 
 fn verify_and_hydrate_same_image(
@@ -920,14 +1247,27 @@ fn verify_and_hydrate_same_image(
 ) -> Result<Option<(MessageHit, String)>> {
     let atts = db.attachments_for_message(id)?;
     let mut matching_snippets = Vec::new();
+    let mut hit_attachment: Option<SearchHitAttachment> = None;
     for att in atts {
-        if let Some(ocr) = att.ocr_text.filter(|s| !s.is_empty()) {
-            let spans = lexical::passage_spans(&ocr, query_text, true)?;
+        if let Some(ocr) = att.ocr_text.as_deref().filter(|s| !s.is_empty()) {
+            let spans = lexical::passage_spans(ocr, query_text, true)?;
             if !spans.is_empty() {
+                if hit_attachment.is_none() {
+                    hit_attachment = Some(SearchHitAttachment {
+                        blob_sha256: att.blob_sha256.clone(),
+                        thumb_sha256: att.thumb_sha256.clone(),
+                        filename: att.filename.clone(),
+                        size_bytes: att.bytes,
+                        mime: att.mime.clone(),
+                        width: att.width,
+                        height: att.height,
+                    });
+                }
                 matching_snippets.push(Snippet {
                     kind: "ocr".into(),
-                    text: ocr,
+                    text: ocr.to_string(),
                     spans,
+                    offset_ms: None,
                 });
             }
         }
@@ -954,6 +1294,8 @@ fn verify_and_hydrate_same_image(
         sent_ts,
         recalled: recalled != 0,
         snippets: matching_snippets,
+        attachment: hit_attachment,
+        forward_title: None,
     };
     Ok(Some((hit, room_id)))
 }
@@ -1010,6 +1352,7 @@ fn hydrate_article_hit(db: &ArchiveDb, id: i64, query_text: &str) -> Result<Opti
                 kind: "title".into(),
                 text: t.clone(),
                 spans,
+                offset_ms: None,
             });
         }
     }
@@ -1030,6 +1373,7 @@ fn hydrate_article_hit(db: &ArchiveDb, id: i64, query_text: &str) -> Result<Opti
                 kind: "body".into(),
                 text: slice,
                 spans: adj_spans,
+                offset_ms: None,
             });
         }
     }
@@ -1126,16 +1470,18 @@ fn load_moment_doc(db: &ArchiveDb, id: i64) -> Result<Option<Document>> {
 fn execute_moment_search(
     db: &ArchiveDb,
     reader: &LexicalReadOnly,
-    text: &str,
-    limit: usize,
+    q: &MomentSearchQuery,
 ) -> Result<MomentSearchResponse> {
-    let lim = if limit == 0 { 30 } else { limit };
+    let lim = if q.limit == 0 { 30 } else { q.limit };
     let lex_q = Query {
-        text: text.to_string(),
+        text: q.text.clone(),
+        sender: q.author.as_deref().map(stable_ord),
+        after: q.after,
+        before: q.before,
         limit: lim,
         ..Default::default()
     };
-    let res = reader.search(&lex_q)?;
+    let res = reader.search_cursor(&lex_q, q.cursor.as_deref())?;
     let mut hits = Vec::with_capacity(res.hits.len());
     for h in res.hits {
         let id = h.key as i64;
@@ -1178,6 +1524,7 @@ fn execute_moment_search(
     Ok(MomentSearchResponse {
         total: res.total,
         hits,
+        next_cursor: res.next_cursor,
     })
 }
 
