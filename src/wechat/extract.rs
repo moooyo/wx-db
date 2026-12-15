@@ -101,25 +101,66 @@ pub fn extract_incremental(
     let contact_changed =
         since_ts.is_some() || contact_stamp.as_ref() != state.shard_stamps.get("contact.db");
 
+    let head_img_db = db_storage.join("head_image/head_image.db");
+    let head_img_stamp = if head_img_db.exists() {
+        Some(shard_stamp(&head_img_db)?)
+    } else {
+        None
+    };
+    let head_img_changed =
+        since_ts.is_some() || head_img_stamp.as_ref() != state.shard_stamps.get("head_image.db");
+
+    let sns_db = db_storage.join("sns/sns.db");
+    let sns_stamp = if sns_db.exists() {
+        Some(shard_stamp(&sns_db)?)
+    } else {
+        None
+    };
+    let sns_changed = since_ts.is_some() || sns_stamp.as_ref() != state.shard_stamps.get("sns.db");
+
+    let general_db = db_storage.join("general/general.db");
+    let general_stamp = if general_db.exists() {
+        Some(shard_stamp(&general_db)?)
+    } else {
+        None
+    };
+    let general_changed =
+        since_ts.is_some() || general_stamp.as_ref() != state.shard_stamps.get("general.db");
+
     // Fast path: nothing changed and no pending media upgrades -> zero decryption I/O!
-    if changed_shards.is_empty() && !contact_changed && state.pending_upgrades.is_empty() {
+    if changed_shards.is_empty()
+        && !contact_changed
+        && !head_img_changed
+        && !sns_changed
+        && !general_changed
+        && state.pending_upgrades.is_empty()
+    {
         return Ok(out);
     }
 
-    // 1. Contacts & md5(talker) reverse map.
+    // 0. Avatars from head_image.db (2,200+ contact/group avatars, ~12 MB total).
+    let mut avatars_by_user: HashMap<String, String> = HashMap::new();
+    if head_img_db.exists() && head_img_changed {
+        let plain = decrypt_db_with_wal(&head_img_db, raw_key, &mut key_cache, temp_dir.path())?;
+        let conn = open_plain_ro(&plain)?;
+        extract_head_images(&conn, &mut avatars_by_user, &mut out.staged_blobs)?;
+        if let Some(st) = head_img_stamp {
+            state.shard_stamps.insert("head_image.db".into(), st);
+        }
+    }
+
+    // 1. Contacts (with avatars, group announcements, labels) & md5(talker) reverse map.
     let mut md5_to_room: HashMap<String, String> = HashMap::new();
-    if contact_db.exists() && (contact_changed || !changed_shards.is_empty()) {
+    if contact_db.exists() && (contact_changed || head_img_changed || !changed_shards.is_empty()) {
         let plain = decrypt_db_with_wal(&contact_db, raw_key, &mut key_cache, temp_dir.path())?;
         let conn = open_plain_ro(&plain)?;
         let mut sink = Vec::new();
+        let emit = contact_changed || head_img_changed;
         extract_contacts(
             &conn,
+            &avatars_by_user,
             &mut md5_to_room,
-            if contact_changed {
-                &mut out.records
-            } else {
-                &mut sink
-            },
+            if emit { &mut out.records } else { &mut sink },
         )?;
         if let Some(st) = contact_stamp {
             state.shard_stamps.insert("contact.db".into(), st);
@@ -130,6 +171,48 @@ pub fn extract_incremental(
         let plain = decrypt_db_with_wal(&session_db, raw_key, &mut key_cache, temp_dir.path())?;
         let conn = open_plain_ro(&plain)?;
         populate_session_talkers(&conn, &mut md5_to_room)?;
+    }
+
+    // 1b. Emoticon captions from emoticon.db (for readable [表情: caption] display).
+    let mut emoticon_captions: HashMap<String, String> = HashMap::new();
+    let emoticon_db = db_storage.join("emoticon/emoticon.db");
+    if emoticon_db.exists() && !changed_shards.is_empty() {
+        if let Ok(plain) =
+            decrypt_db_with_wal(&emoticon_db, raw_key, &mut key_cache, temp_dir.path())
+        {
+            if let Ok(conn) = open_plain_ro(&plain) {
+                let _ = load_emoticon_captions(&conn, &mut emoticon_captions);
+            }
+        }
+    }
+
+    // 1c. Transfers & red-envelope status from general.db.
+    if general_db.exists() && general_changed {
+        if let Ok(plain) =
+            decrypt_db_with_wal(&general_db, raw_key, &mut key_cache, temp_dir.path())
+        {
+            if let Ok(conn) = open_plain_ro(&plain) {
+                let _ = extract_transfers(&conn, &mut out.records);
+            }
+        }
+        if let Some(st) = general_stamp {
+            state.shard_stamps.insert("general.db".into(), st);
+        }
+    }
+
+    // 1d. Moments from sns/sns.db + decoded cache/*/Sns media.
+    if sns_db.exists() && sns_changed {
+        let plain = decrypt_db_with_wal(&sns_db, raw_key, &mut key_cache, temp_dir.path())?;
+        let sns_cache = crate::wechat::sns::index_sns_cache_by_md5(wechat_dir, v2_key, xor_tail);
+        let _ = crate::wechat::sns::extract_moments(
+            &plain,
+            &sns_cache,
+            &mut out.records,
+            &mut out.staged_blobs,
+        )?;
+        if let Some(st) = sns_stamp {
+            state.shard_stamps.insert("sns.db".into(), st);
+        }
     }
 
     // 2. Physical media lookup: direct scan of msg/attach + msg/video + hardlink.db + msg/file.
@@ -188,6 +271,7 @@ pub fn extract_incremental(
                 &voice_by_svrid,
                 &hardlink_map,
                 &files_by_name,
+                &emoticon_captions,
                 v2_key,
                 xor_tail,
                 &mut state.pending_upgrades,
@@ -243,6 +327,7 @@ fn verify_msg_table_schema(conn: &Connection, table: &str) -> Result<()> {
 
 fn extract_contacts(
     conn: &Connection,
+    avatars_by_user: &HashMap<String, String>,
     md5_to_room: &mut HashMap<String, String>,
     records: &mut Vec<IngestRecord>,
 ) -> Result<()> {
@@ -269,6 +354,25 @@ fn extract_contacts(
         }
     }
 
+    // Load group announcements from chat_room_info_detail.
+    let mut announcements: HashMap<String, String> = HashMap::new();
+    if table_exists(conn, "chat_room_info_detail")? {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT username_, announcement_ FROM chat_room_info_detail WHERE announcement_ IS NOT NULL",
+        ) {
+            if let Ok(mut rows) = stmt.query([]) {
+                while let Ok(Some(r)) = rows.next() {
+                    if let (Ok(u), Ok(ann)) = (r.get::<_, String>(0), r.get::<_, String>(1)) {
+                        let clean = ann.trim();
+                        if !clean.is_empty() {
+                            announcements.insert(u, clean.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut stmt = conn.prepare(
         "SELECT username, alias, remark, nick_name FROM contact WHERE username IS NOT NULL",
     )?;
@@ -289,16 +393,132 @@ fn extract_contacts(
             "person"
         };
         let room_nicknames = room_members.remove(&username).unwrap_or_default();
+        let avatar_sha256 = avatars_by_user.get(&username).cloned();
+        let announcement = announcements.remove(&username);
         records.push(IngestRecord::Contact(ContactInput {
             handle: username,
             kind: kind.into(),
             alias_id: r.get::<_, Option<String>>(1)?.filter(|s| !s.is_empty()),
             remark: r.get::<_, Option<String>>(2)?.filter(|s| !s.is_empty()),
             nickname: r.get::<_, Option<String>>(3)?.filter(|s| !s.is_empty()),
-            avatar_sha256: None,
+            avatar_sha256,
+            announcement,
+            labels_json: None,
             room_nicknames,
             raw_json: None,
         }));
+    }
+    Ok(())
+}
+
+fn extract_head_images(
+    conn: &Connection,
+    avatars: &mut HashMap<String, String>,
+    staged_blobs: &mut HashMap<String, Vec<u8>>,
+) -> Result<()> {
+    if !table_exists(conn, "head_image")? {
+        return Ok(());
+    }
+    let mut stmt = conn
+        .prepare("SELECT username, image_buffer FROM head_image WHERE image_buffer IS NOT NULL")?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        if let (Ok(user), Ok(bytes)) = (r.get::<_, String>(0), r.get::<_, Vec<u8>>(1)) {
+            if !user.is_empty() && bytes.len() >= 16 {
+                let sha = objects::sha256_bytes(&bytes);
+                staged_blobs.entry(sha.clone()).or_insert(bytes);
+                avatars.insert(user, sha);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn load_emoticon_captions(conn: &Connection, captions: &mut HashMap<String, String>) -> Result<()> {
+    for (tbl, md5_col, cap_col) in [
+        ("kNonStoreEmoticonTable", "md5", "caption"),
+        ("kStoreEmoticonCaptionsTable", "md5_", "caption_"),
+    ] {
+        if !table_exists(conn, tbl)? {
+            continue;
+        }
+        if let Ok(mut stmt) = conn.prepare(&format!(
+            "SELECT {md5_col}, {cap_col} FROM \"{tbl}\" WHERE {cap_col} IS NOT NULL"
+        )) {
+            if let Ok(mut rows) = stmt.query([]) {
+                while let Ok(Some(r)) = rows.next() {
+                    if let (Ok(m), Ok(c)) = (r.get::<_, String>(0), r.get::<_, String>(1)) {
+                        let clean = c.trim();
+                        if !clean.is_empty() {
+                            captions
+                                .entry(m.to_ascii_lowercase())
+                                .or_insert_with(|| clean.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_transfers(conn: &Connection, records: &mut Vec<IngestRecord>) -> Result<()> {
+    if table_exists(conn, "transferTable")? {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT transfer_id, session_name, pay_payer, pay_receiver, message_server_id,
+                    pay_sub_type, begin_transfer_time, last_modified_time
+             FROM transferTable WHERE transfer_id IS NOT NULL",
+        ) {
+            if let Ok(mut rows) = stmt.query([]) {
+                while let Ok(Some(r)) = rows.next() {
+                    if let Ok(tid) = r.get::<_, String>(0) {
+                        if tid.is_empty() {
+                            continue;
+                        }
+                        records.push(IngestRecord::Transfer(crate::db::TransferInput {
+                            transfer_id: tid,
+                            kind: "transfer".into(),
+                            room_id: r.get(1).ok().flatten(),
+                            payer: r.get(2).ok().flatten(),
+                            receiver: r.get(3).ok().flatten(),
+                            server_id: r.get(4).ok().flatten(),
+                            status_code: r.get(5).ok().flatten(),
+                            begin_ts: r.get(6).ok().flatten(),
+                            modified_ts: r.get(7).ok().flatten(),
+                            raw_json: None,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    if table_exists(conn, "redEnvelopeTable")? {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT send_id, session_name, sender_user_name, message_server_id, hb_status
+             FROM redEnvelopeTable WHERE send_id IS NOT NULL",
+        ) {
+            if let Ok(mut rows) = stmt.query([]) {
+                while let Ok(Some(r)) = rows.next() {
+                    if let Ok(sid) = r.get::<_, String>(0) {
+                        if sid.is_empty() {
+                            continue;
+                        }
+                        records.push(IngestRecord::Transfer(crate::db::TransferInput {
+                            transfer_id: format!("hb:{sid}"),
+                            kind: "red_envelope".into(),
+                            room_id: r.get(1).ok().flatten(),
+                            payer: r.get(2).ok().flatten(),
+                            receiver: None,
+                            server_id: r.get(3).ok().flatten(),
+                            status_code: r.get(4).ok().flatten(),
+                            begin_ts: None,
+                            modified_ts: None,
+                            raw_json: None,
+                        }));
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -493,6 +713,7 @@ fn extract_msg_table(
     voices: &HashMap<i64, Vec<u8>>,
     hardlinks: &HashMap<String, Vec<PathBuf>>,
     files_by_name: &HashMap<String, PathBuf>,
+    emoticon_captions: &HashMap<String, String>,
     v2_key: Option<[u8; 16]>,
     xor_tail: Option<u8>,
     pending_upgrades: &mut Vec<PendingUpgrade>,
@@ -701,6 +922,20 @@ fn extract_msg_table(
                         ref_item_index: item.item_index,
                     }));
                 }
+            }
+        }
+
+        // Convert remaining rich XML types (stickers, video channels, mini-programs, transfers,
+        // red envelopes, locations, contact cards, VoIP, system/pat notices) into readable text.
+        if !(msg_type == 49 && matches!(sub_type, 6 | 19 | 57)) {
+            let rich = crate::wechat::rich::parse_rich_message(
+                msg_type,
+                sub_type,
+                &body_raw,
+                emoticon_captions,
+            );
+            if let Some(readable) = rich.readable_text {
+                clean_text = readable;
             }
         }
 

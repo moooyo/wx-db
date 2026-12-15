@@ -208,6 +208,8 @@ enum Cmd {
     },
     /// Rebuild `views/tantivy` offline and atomically swap the active symlink.
     Rebuild,
+    /// Re-parse existing archived rich XML messages (stickers, video channels, mini-programs, etc.) into readable text.
+    ReparseMessages,
     /// Print archive health and counts as JSON.
     Status,
     /// Optional multi-currency billing report (requires `--features ledger`).
@@ -597,6 +599,15 @@ async fn main() -> Result<()> {
             let db = ArchiveDb::open(&cli.root)?;
             let rep = search::rebuild(&db)?;
             print_json(&rep)
+        }
+        Cmd::ReparseMessages => {
+            let mut db = ArchiveDb::open(&cli.root)?;
+            let updated = db.reparse_existing_messages()?;
+            let indexed = search::sync_dirty(&db)?;
+            print_json(&serde_json::json!({
+                "messages_reparsed": updated,
+                "indexed_dirty": indexed,
+            }))
         }
         Cmd::Status => {
             let db = ArchiveDb::open_readonly(&cli.root)?;

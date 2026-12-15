@@ -7,17 +7,21 @@
 <style>
   :root { --bg:#f7f7f5; --panel:#fff; --border:#e4e4e0; --ink:#1d1d1b; --muted:#6e6e68; --accent:#07c160; --warn:#d97706; --danger:#dc2626; }
   * { box-sizing:border-box; }
-  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--ink); display:grid; grid-template-columns:280px 1fr; height:100vh; overflow:hidden; }
+  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--ink); display:grid; grid-template-columns:290px 1fr; height:100vh; overflow:hidden; }
   aside { background:var(--panel); border-right:1px solid var(--border); display:flex; flex-direction:column; overflow:hidden; }
   header.brand { padding:14px 16px; border-bottom:1px solid var(--border); display:flex; align-items:center; justify-content:space-between; font-weight:600; }
   .tabs { display:flex; border-bottom:1px solid var(--border); }
-  .tabs button { flex:1; padding:10px; border:0; background:none; cursor:pointer; font-weight:500; color:var(--muted); }
+  .tabs button { flex:1; padding:10px 6px; border:0; background:none; cursor:pointer; font-weight:500; color:var(--muted); font-size:13px; }
   .tabs button.active { color:var(--accent); border-bottom:2px solid var(--accent); }
   .sidebar-list { flex:1; overflow-y:auto; }
-  .room-item { padding:10px 14px; border-bottom:1px solid #f0f0ec; cursor:pointer; display:flex; justify-content:space-between; gap:8px; font-size:13px; }
+  .room-item { padding:9px 12px; border-bottom:1px solid #f0f0ec; cursor:pointer; display:flex; align-items:center; gap:9px; font-size:13px; }
   .room-item:hover, .room-item.active { background:#eef9f2; }
-  .room-title { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:500; }
-  .room-count { color:var(--muted); font-size:12px; }
+  .room-title { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:500; }
+  .room-count { color:var(--muted); font-size:12px; flex-shrink:0; }
+  .avatar { width:32px; height:32px; border-radius:6px; object-fit:cover; background:#e8e8e4; flex-shrink:0; display:inline-flex; align-items:center; justify-content:center; font-size:13px; font-weight:600; color:#555; overflow:hidden; }
+  .avatar.sm { width:24px; height:24px; font-size:11px; border-radius:4px; }
+  .avatar.lg { width:40px; height:40px; font-size:15px; border-radius:8px; }
+  .avatar img { width:100%; height:100%; object-fit:cover; display:block; }
   .health { padding:10px 14px; border-top:1px solid var(--border); font-size:12px; color:var(--muted); display:grid; grid-template-columns:1fr 1fr; gap:4px; }
   .dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:5px; background:var(--accent); }
   .dot.warn { background:var(--warn); }
@@ -28,17 +32,21 @@
   .search-bar select, .search-bar button { padding:8px 12px; border:1px solid var(--border); border-radius:6px; background:var(--panel); cursor:pointer; font-size:13px; }
   .search-bar button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
   .content { flex:1; overflow-y:auto; padding:16px 22px; }
+  .announce { background:#fffbeb; border:1px solid #fde68a; color:#92400e; border-radius:8px; padding:10px 14px; margin-bottom:12px; font-size:13px; white-space:pre-wrap; }
   .card { background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:12px 14px; margin-bottom:10px; }
   .card.anchor { border-color:var(--accent); box-shadow:0 0 0 2px rgba(7,193,96,.18); }
-  .meta { font-size:12px; color:var(--muted); display:flex; gap:10px; flex-wrap:wrap; margin-bottom:6px; align-items:center; }
+  .card.sys { background:#fafaf8; color:var(--muted); font-size:13px; }
+  .meta { font-size:12px; color:var(--muted); display:flex; gap:8px; flex-wrap:wrap; margin-bottom:6px; align-items:center; }
   .badge { font-size:11px; padding:1px 6px; border-radius:4px; background:#eee; color:#444; }
   .badge.recalled { background:#fef3c7; color:#92400e; }
   .badge.complete { background:#dcfce7; color:#166534; }
   .badge.pending { background:#fee2e2; color:#991b1b; }
+  .badge.rich { background:#eff6ff; color:#1d4ed8; }
   mark { background:#fef08a; padding:0 1px; border-radius:2px; }
   .att img { max-width:320px; max-height:240px; border-radius:6px; margin-top:6px; cursor:pointer; display:block; }
   .att audio, .att video { max-width:360px; margin-top:6px; display:block; }
-  .seg-btn { border:0; background:#f3f4f6; margin:2px; padding:2px 6px; border-radius:4px; font-size:12px; cursor:pointer; }
+  .seg-btn { border:0; background:#f3f4f6; margin:2px; padding:3px 8px; border-radius:4px; font-size:12px; cursor:pointer; }
+  .seg-btn:hover { background:#e5e7eb; }
   .actions { margin-top:8px; display:flex; gap:8px; font-size:12px; }
   .actions button { border:1px solid var(--border); background:#fff; border-radius:4px; padding:3px 8px; cursor:pointer; font-size:12px; }
   .actions button.danger { color:var(--danger); border-color:#fecaca; }
@@ -50,6 +58,18 @@
   .contact-menu { position:absolute; top:38px; left:0; width:260px; background:#fff; border:1px solid var(--border); border-radius:6px; box-shadow:0 6px 20px rgba(0,0,0,.08); z-index:20; max-height:240px; overflow-y:auto; display:none; }
   .contact-opt { padding:8px 10px; cursor:pointer; font-size:13px; border-bottom:1px solid #f4f4f0; }
   .contact-opt:hover { background:#eef9f2; }
+  .moment-head { display:flex; gap:10px; align-items:flex-start; }
+  .moment-body { flex:1; min-width:0; }
+  .moment-grid { display:grid; grid-template-columns:repeat(3, minmax(0, 140px)); gap:6px; margin-top:8px; }
+  .moment-grid img { width:100%; height:130px; object-fit:cover; border-radius:6px; cursor:pointer; display:block; }
+  .moment-grid video { grid-column:1 / -1; max-width:360px; border-radius:6px; }
+  .moment-link { display:block; margin-top:8px; padding:8px 10px; background:#f5f5f2; border-radius:6px; color:var(--ink); text-decoration:none; font-size:13px; border:1px solid var(--border); }
+  .moment-link:hover { background:#eef9f2; }
+  .moment-social { margin-top:8px; background:#f8f8f5; border-radius:6px; padding:8px 10px; font-size:12px; }
+  .moment-likes { color:#2563eb; margin-bottom:4px; }
+  .moment-cmt { margin-top:3px; line-height:1.5; }
+  .load-more { display:block; width:100%; padding:10px; border:1px solid var(--border); background:var(--panel); border-radius:8px; cursor:pointer; font-size:13px; color:var(--muted); margin-bottom:10px; }
+  .load-more:hover { background:#eef9f2; color:var(--ink); }
 </style>
 </head>
 <body>
@@ -57,6 +77,7 @@
   <header class="brand"><span>wx-db Archive</span><span id="accountLabel" style="font-size:12px;color:var(--muted)"></span></header>
   <div class="tabs">
     <button id="tabChat" class="active" onclick="switchTab('chat')">聊天</button>
+    <button id="tabMoments" onclick="switchTab('moments')">朋友圈</button>
     <button id="tabArticles" onclick="switchTab('articles')">文章</button>
   </div>
   <div class="sidebar-list" id="sidebarList"></div>
@@ -64,7 +85,7 @@
 </aside>
 <main>
   <div class="search-bar">
-    <input id="qInput" type="text" placeholder="搜索消息、OCR、语音转写或文章…" onkeydown="if(event.key==='Enter')runSearch()">
+    <input id="qInput" type="text" placeholder="搜索消息、朋友圈、OCR、语音转写或文章…" onkeydown="if(event.key==='Enter')runSearch()">
     <div class="contact-pop">
       <input id="contactInput" type="text" style="width:150px;min-width:130px" placeholder="按人/拼音筛选…" oninput="lookupContacts()">
       <div class="contact-menu" id="contactMenu"></div>
@@ -83,8 +104,16 @@
 </main>
 <script>
 let activeTab = 'chat', activeRoom = '', selectedSender = '';
+let cachedRooms = [], roomMetaById = {};
+let currentRoomRows = [], currentMomentRows = [];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmtTs = ts => ts ? new Date(ts * 1000).toLocaleString() : '';
+
+function avatarHtml(sha, label, cls='') {
+  const ch = esc((label || '?').trim().slice(0, 1).toUpperCase());
+  if (sha) return `<span class="avatar ${cls}"><img src="/blob/${esc(sha)}" loading="lazy" alt="${ch}"></span>`;
+  return `<span class="avatar ${cls}">${ch}</span>`;
+}
 
 function renderMarked(text, spans) {
   if (!spans || !spans.length) return esc(text);
@@ -106,17 +135,24 @@ async function init() {
   const dot = st.corrupt_blobs > 0 ? 'bad' : (st.articles_pending > 0 ? 'warn' : '');
   document.getElementById('healthBox').innerHTML =
     `<div><span class="dot ${dot}"></span>消息 ${st.messages}</div>` +
+    `<div>朋友圈 ${st.moments ?? 0}</div>` +
     `<div>原件 ${st.blobs_present}</div>` +
-    `<div>待抓文章 ${st.articles_pending}</div>` +
-    `<div>坏块 ${st.corrupt_blobs}</div>`;
+    `<div>待抓文章 ${st.articles_pending}</div>`;
   await loadRooms();
 }
 
 async function loadRooms() {
-  const rooms = await (await fetch('/api/rooms')).json();
+  cachedRooms = await (await fetch('/api/rooms')).json();
+  roomMetaById = {};
+  for (const r of cachedRooms) roomMetaById[r.room_id] = r;
+  renderRoomSidebar();
+}
+
+function renderRoomSidebar() {
   const el = document.getElementById('sidebarList');
-  el.innerHTML = rooms.map(r =>
+  el.innerHTML = cachedRooms.map(r =>
     `<div class="room-item ${r.room_id===activeRoom?'active':''}" onclick="openRoom('${esc(r.room_id)}')">
+      ${avatarHtml(r.avatar_sha256, r.title)}
       <span class="room-title">${esc(r.title)}</span>
       <span class="room-count">${r.message_count}</span>
     </div>`
@@ -126,9 +162,17 @@ async function loadRooms() {
 function switchTab(t) {
   activeTab = t;
   document.getElementById('tabChat').classList.toggle('active', t==='chat');
+  document.getElementById('tabMoments').classList.toggle('active', t==='moments');
   document.getElementById('tabArticles').classList.toggle('active', t==='articles');
-  if (t === 'articles') loadArticles('');
-  else loadRooms();
+  if (t === 'articles') {
+    loadArticles('');
+  } else if (t === 'moments') {
+    currentMomentRows = [];
+    loadMoments(null);
+  } else {
+    renderRoomSidebar();
+    if (activeRoom) openRoom(activeRoom);
+  }
 }
 
 async function lookupContacts() {
@@ -154,6 +198,10 @@ function pickContact(handle, label) {
 async function runSearch() {
   const q = document.getElementById('qInput').value.trim();
   if (activeTab === 'articles') return loadArticles(q);
+  if (activeTab === 'moments') {
+    if (!q) { currentMomentRows = []; return loadMoments(null); }
+    return searchMoments(q);
+  }
   if (!q) return activeRoom ? openRoom(activeRoom) : null;
   const params = new URLSearchParams({ q });
   if (activeRoom) params.set('room', activeRoom);
@@ -162,15 +210,19 @@ async function runSearch() {
   if (kind) params.set('kind', kind);
   if (document.getElementById('sameImg').checked) params.set('same_image', 'true');
   const res = await (await fetch('/api/search?' + params)).json();
+  const titles = res.facet_titles || {};
   const facetHtml = Object.entries(res.facets || {}).map(([r, c]) =>
-    `<button class="seg-btn" onclick="activeRoom='${esc(r)}';runSearch()">${esc(r)} (${c})</button>`
+    `<button class="seg-btn" onclick="activeRoom='${esc(r)}';runSearch()">${esc(titles[r] || r)} (${c})</button>`
   ).join('');
   document.getElementById('content').innerHTML =
     `<div class="meta">命中 <strong>${res.total}</strong> 条 ${activeRoom?`<button class="seg-btn" onclick="activeRoom='';runSearch()">清除群筛选</button>`:''}</div>` +
     `<div style="margin-bottom:10px">${facetHtml}</div>` +
     (res.hits || []).map(h => `<div class="card">
       <div class="meta">
-        <strong>${esc(h.sender)}</strong><span>${esc(h.room_id)}</span><span>${fmtTs(h.sent_ts)}</span>
+        ${avatarHtml(h.sender_avatar, h.sender_name || h.sender, 'sm')}
+        <strong>${esc(h.sender_name || h.sender)}</strong>
+        <span>${esc(h.room_title || h.room_id)}</span>
+        <span>${fmtTs(h.sent_ts)}</span>
         ${h.recalled?'<span class="badge recalled">已撤回</span>':''}
         <button class="seg-btn" onclick="openContext(${h.id})">查看上下文</button>
       </div>
@@ -179,26 +231,57 @@ async function runSearch() {
 }
 
 async function openRoom(roomId) {
+  activeTab = 'chat';
+  document.getElementById('tabChat').classList.add('active');
+  document.getElementById('tabMoments').classList.remove('active');
+  document.getElementById('tabArticles').classList.remove('active');
   activeRoom = roomId;
-  loadRooms();
+  renderRoomSidebar();
   const rows = await (await fetch('/api/rooms/' + encodeURIComponent(roomId) + '/messages?limit=60')).json();
-  renderMessages(rows, null);
+  currentRoomRows = rows;
+  renderMessages(currentRoomRows, null, true);
+}
+
+async function loadOlderRoomMessages() {
+  if (!activeRoom || !currentRoomRows.length) return;
+  const first = currentRoomRows[0];
+  const url = `/api/rooms/${encodeURIComponent(activeRoom)}/messages?limit=60&before_ts=${first.sent_ts}&before_seq=${first.sort_seq}&before_id=${first.id}`;
+  const older = await (await fetch(url)).json();
+  if (!older.length) return;
+  currentRoomRows = older.concat(currentRoomRows);
+  renderMessages(currentRoomRows, null, older.length >= 60);
 }
 
 async function openContext(msgId) {
   const rows = await (await fetch('/api/messages/' + msgId + '/context?before=20&after=20')).json();
-  renderMessages(rows, msgId);
+  currentRoomRows = rows;
+  renderMessages(rows, msgId, false);
   const el = document.getElementById('msg-' + msgId);
   if (el) el.scrollIntoView({ block: 'center' });
 }
 
-function renderMessages(rows, anchorId) {
-  document.getElementById('content').innerHTML = rows.map(m => {
+function renderMessageText(m) {
+  const t = m.text || '';
+  if (/^\[(表情|视频号|视频号直播|小程序|转账|红包|位置|名片|通话|系统)/.test(t)) {
+    return `<div style="white-space:pre-wrap"><span class="badge rich">${esc(t.split(']')[0] + ']')}</span> ${esc(t.slice(t.indexOf(']') + 1).trim())}</div>`;
+  }
+  return `<div style="white-space:pre-wrap">${esc(t)}</div>`;
+}
+
+function renderMessages(rows, anchorId, showLoadOlder) {
+  const roomMeta = activeRoom ? roomMetaById[activeRoom] : null;
+  const annHtml = roomMeta && roomMeta.announcement
+    ? `<div class="announce">📢 <strong>群公告</strong>\n${esc(roomMeta.announcement)}</div>`
+    : '';
+  const olderBtn = showLoadOlder && rows.length >= 60
+    ? `<button class="load-more" onclick="loadOlderRoomMessages()">加载更早消息…</button>`
+    : '';
+  document.getElementById('content').innerHTML = annHtml + olderBtn + (rows.map(m => {
     const atts = (m.attachments || []).map(a => {
       if (a.blob_status === 'purged') return '<div class="badge">原件已由主人清理</div>';
       if (!a.blob_sha256) return '<div class="badge">附件未下载</div>';
       const url = '/blob/' + a.blob_sha256;
-      if (a.role === 'image') return `<div class="att"><img src="${url}" loading="lazy">${a.quality==='thumb'?'<span class="badge">仅缩略图</span>':''}</div>`;
+      if (a.role === 'image') return `<div class="att"><a href="${url}" target="_blank"><img src="${url}" loading="lazy"></a>${a.quality==='thumb'?'<span class="badge">仅缩略图</span>':''}</div>`;
       if (a.role === 'voice') {
         let segs = '';
         if (a.transcript_segments_json) {
@@ -214,20 +297,23 @@ function renderMessages(rows, anchorId) {
       return `<div class="att"><a href="${url}?raw=1" target="_blank">${esc(a.filename || a.blob_sha256.slice(0,12))}</a></div>`;
     }).join('');
     const fwd = m.forwarded_json ? `<details style="margin-top:6px"><summary>展开合并转发</summary><pre style="white-space:pre-wrap;font-size:12px">${esc(m.forwarded_json)}</pre></details>` : '';
-    return `<div id="msg-${m.id}" class="card ${m.id===anchorId?'anchor':''}">
+    const isSys = m.msg_type === 10000 || m.msg_type === 10002;
+    const dispName = m.sender_name || m.sender;
+    return `<div id="msg-${m.id}" class="card ${isSys?'sys':''} ${m.id===anchorId?'anchor':''}">
       <div class="meta">
-        <strong>${esc(m.sender)}</strong><span>${fmtTs(m.sent_ts)}</span>
+        ${avatarHtml(m.sender_avatar, dispName, 'sm')}
+        <strong>${esc(dispName)}</strong><span>${fmtTs(m.sent_ts)}</span>
         ${m.recalled?'<span class="badge recalled">已撤回（已留存原文）</span>':''}
         ${m.note?`<span class="badge">备注: ${esc(m.note)}</span>`:''}
       </div>
-      <div style="white-space:pre-wrap">${esc(m.text)}</div>
+      ${renderMessageText(m)}
       ${atts}${fwd}
       <div class="actions">
         <button onclick="annotateMsg(${m.id})">备注</button>
         <button class="danger" onclick="purgeRecord('message',${m.id})">彻底删除</button>
       </div>
     </div>`;
-  }).join('') || '<div class="card">暂无消息</div>';
+  }).join('') || '<div class="card">暂无消息</div>');
 }
 
 function seekAudio(id, sec) {
@@ -252,6 +338,72 @@ async function purgeRecord(kind, id) {
     body: JSON.stringify({ kind, id, block_rescan: true })
   });
   if (activeRoom) openRoom(activeRoom); else loadArticles('');
+}
+
+async function loadMoments(beforeTs) {
+  const params = new URLSearchParams({ limit: '40' });
+  if (beforeTs) params.set('before_ts', String(beforeTs));
+  const rows = await (await fetch('/api/moments?' + params)).json();
+  currentMomentRows = beforeTs ? currentMomentRows.concat(rows) : rows;
+  renderMoments(currentMomentRows, rows.length >= 40);
+}
+
+function renderMomentCards(rows) {
+  return rows.map(m => {
+    let media = [];
+    try { media = JSON.parse(m.media_json || '[]'); } catch {}
+    const mediaHtml = media.length ? `<div class="moment-grid">${media.map(item => {
+      const sha = item.blob_sha256 || item.sha256;
+      if (sha) {
+        const url = '/blob/' + esc(sha);
+        if (item.kind === 'video') return `<video controls src="${url}"></video>`;
+        return `<a href="${url}" target="_blank"><img src="${url}" loading="lazy"></a>`;
+      }
+      return '';
+    }).join('')}</div>` : '';
+    const linkHtml = (m.link_url || m.link_title)
+      ? `<a class="moment-link" href="${esc(m.link_url || '#')}" target="_blank" rel="noopener">🔗 ${esc(m.link_title || m.link_url)}</a>`
+      : '';
+    const likesHtml = (m.like_names && m.like_names.length)
+      ? `<div class="moment-likes">♥ ${esc(m.like_names.join('、'))}</div>`
+      : '';
+    const cmtsHtml = (m.comments_resolved || []).map(c =>
+      `<div class="moment-cmt"><strong>${esc(c.name)}</strong>${c.reply_to_name ? ` 回复 <strong>${esc(c.reply_to_name)}</strong>` : ''}：${esc(c.content)}</div>`
+    ).join('');
+    const socialHtml = (likesHtml || cmtsHtml) ? `<div class="moment-social">${likesHtml}${cmtsHtml}</div>` : '';
+    const disp = m.author_name || m.author;
+    return `<div class="card">
+      <div class="moment-head">
+        ${avatarHtml(m.author_avatar, disp, 'lg')}
+        <div class="moment-body">
+          <div class="meta">
+            <strong>${esc(disp)}</strong>
+            <span>${fmtTs(m.posted_ts)}</span>
+            ${m.location ? `<span class="badge">📍 ${esc(m.location)}</span>` : ''}
+          </div>
+          ${m.text ? `<div style="white-space:pre-wrap;line-height:1.6">${esc(m.text)}</div>` : ''}
+          ${mediaHtml}${linkHtml}${socialHtml}
+        </div>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function renderMoments(rows, hasMore) {
+  const cards = renderMomentCards(rows);
+  const lastTs = rows.length ? rows[rows.length - 1].posted_ts : null;
+  const moreBtn = hasMore && lastTs
+    ? `<button class="load-more" onclick="loadMoments(${lastTs})">加载更多朋友圈…</button>`
+    : '';
+  document.getElementById('content').innerHTML = (cards || '<div class="card">暂无朋友圈记录</div>') + moreBtn;
+}
+
+async function searchMoments(q) {
+  const params = new URLSearchParams({ q, limit: '40' });
+  const res = await (await fetch('/api/moments/search?' + params)).json();
+  document.getElementById('content').innerHTML =
+    `<div class="meta">朋友圈命中 <strong>${res.total}</strong> 条 <button class="seg-btn" onclick="document.getElementById('qInput').value='';currentMomentRows=[];loadMoments(null)">返回时间线</button></div>` +
+    (renderMomentCards(res.hits || []) || '<div class="card">无匹配朋友圈</div>');
 }
 
 async function loadArticles(q) {

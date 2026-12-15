@@ -52,6 +52,8 @@ CREATE TABLE contacts (
     nickname      TEXT,
     remark        TEXT,
     avatar_sha256 TEXT REFERENCES blobs(sha256),
+    announcement  TEXT,
+    labels_json   TEXT,
     raw_json      TEXT,
     updated_ms    INTEGER NOT NULL
 ) STRICT;
@@ -143,6 +145,39 @@ CREATE TABLE statements (
     filename     TEXT,
     imported_ms  INTEGER NOT NULL,
     note         TEXT
+) STRICT;
+
+CREATE TABLE moments (
+    id            INTEGER PRIMARY KEY,
+    tid           TEXT NOT NULL UNIQUE,
+    author        TEXT NOT NULL,
+    posted_ts     INTEGER NOT NULL,
+    text          TEXT NOT NULL DEFAULT '',
+    location      TEXT,
+    link_title    TEXT,
+    link_url      TEXT,
+    media_json    TEXT,
+    likes_json    TEXT,
+    comments_json TEXT,
+    note          TEXT,
+    tags_json     TEXT,
+    raw_xml       TEXT NOT NULL,
+    updated_ms    INTEGER NOT NULL
+) STRICT;
+CREATE INDEX idx_moments_time ON moments (posted_ts DESC, id DESC);
+
+CREATE TABLE transfers (
+    transfer_id   TEXT PRIMARY KEY,
+    kind          TEXT NOT NULL DEFAULT 'transfer',
+    room_id       TEXT,
+    payer         TEXT,
+    receiver      TEXT,
+    server_id     INTEGER,
+    status_code   INTEGER,
+    begin_ts      INTEGER,
+    modified_ts   INTEGER,
+    raw_json      TEXT,
+    updated_ms    INTEGER NOT NULL
 ) STRICT;
 
 CREATE TABLE purge_blocklist (
@@ -308,6 +343,7 @@ impl ArchiveDb {
             meta.schema_ver,
             SCHEMA_VERSION
         );
+        ensure_extensions(&conn)?;
         Ok(Self {
             paths,
             conn,
@@ -485,6 +521,18 @@ impl ArchiveDb {
                     }
                     upsert_statement_tx(&tx, s, now)?;
                     stats.statements_upserted += 1;
+                }
+                IngestRecord::Moment(m) => {
+                    if is_blocklisted_tx(&tx, "moment", &m.tid)? {
+                        stats.skipped_blocklisted += 1;
+                        continue;
+                    }
+                    upsert_moment_tx(&tx, m, now)?;
+                    stats.moments_upserted += 1;
+                }
+                IngestRecord::Transfer(t) => {
+                    upsert_transfer_tx(&tx, t, now)?;
+                    stats.transfers_upserted += 1;
                 }
             }
         }
@@ -974,6 +1022,8 @@ impl ArchiveDb {
             "SELECT m.room_id,
                     COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.room_id) AS title,
                     COALESCE(c.kind, 'person') AS kind,
+                    c.avatar_sha256,
+                    c.announcement,
                     COUNT(*) AS msg_count,
                     MAX(m.sent_ts) AS last_ts
              FROM messages m
@@ -989,11 +1039,147 @@ impl ArchiveDb {
                 room_id: r.get(0)?,
                 title: r.get(1)?,
                 kind: r.get(2)?,
-                message_count: r.get(3)?,
-                last_ts: r.get(4)?,
+                avatar_sha256: r.get(3)?,
+                announcement: r.get(4)?,
+                message_count: r.get(5)?,
+                last_ts: r.get(6)?,
             });
         }
         Ok(out)
+    }
+
+    pub fn contact_display_map(&self) -> Result<HashMap<String, (String, Option<String>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT handle, COALESCE(NULLIF(remark,''), NULLIF(nickname,''), handle), avatar_sha256
+             FROM contacts",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut map = HashMap::new();
+        while let Some(r) = rows.next()? {
+            map.insert(r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?));
+        }
+        Ok(map)
+    }
+
+    pub fn list_moments(&self, before_ts: Option<i64>, limit: usize) -> Result<Vec<MomentRow>> {
+        let sql = if before_ts.is_some() {
+            "SELECT m.id, m.tid, m.author,
+                    COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author) AS author_name,
+                    c.avatar_sha256, m.posted_ts, m.text, m.location, m.link_title, m.link_url,
+                    m.media_json, m.likes_json, m.comments_json, m.note, m.tags_json
+             FROM moments m
+             LEFT JOIN contacts c ON c.handle = m.author
+             WHERE m.posted_ts < ?1
+             ORDER BY m.posted_ts DESC, m.id DESC
+             LIMIT ?2"
+        } else {
+            "SELECT m.id, m.tid, m.author,
+                    COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author) AS author_name,
+                    c.avatar_sha256, m.posted_ts, m.text, m.location, m.link_title, m.link_url,
+                    m.media_json, m.likes_json, m.comments_json, m.note, m.tags_json
+             FROM moments m
+             LEFT JOIN contacts c ON c.handle = m.author
+             ORDER BY m.posted_ts DESC, m.id DESC
+             LIMIT ?1"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let mut rows = if let Some(ts) = before_ts {
+            stmt.query(params![ts, limit as i64])?
+        } else {
+            stmt.query(params![limit as i64])?
+        };
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(MomentRow {
+                id: r.get(0)?,
+                tid: r.get(1)?,
+                author: r.get(2)?,
+                author_name: r.get(3)?,
+                author_avatar: r.get(4)?,
+                posted_ts: r.get(5)?,
+                text: r.get(6)?,
+                location: r.get(7)?,
+                link_title: r.get(8)?,
+                link_url: r.get(9)?,
+                media_json: r.get(10)?,
+                likes_json: r.get(11)?,
+                comments_json: r.get(12)?,
+                note: r.get(13)?,
+                tags_json: r.get(14)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_transfers(&self, limit: usize) -> Result<Vec<TransferRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT transfer_id, kind, room_id, payer, receiver, server_id, status_code, begin_ts, modified_ts
+             FROM transfers ORDER BY COALESCE(begin_ts, 0) DESC LIMIT ?1",
+        )?;
+        let mut rows = stmt.query([limit as i64])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(TransferRow {
+                transfer_id: r.get(0)?,
+                kind: r.get(1)?,
+                room_id: r.get(2)?,
+                payer: r.get(3)?,
+                receiver: r.get(4)?,
+                server_id: r.get(5)?,
+                status_code: r.get(6)?,
+                begin_ts: r.get(7)?,
+                modified_ts: r.get(8)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Re-extract clean readable `text` for already-archived rich XML messages from `raw_json`.
+    pub fn reparse_existing_messages(&mut self) -> Result<usize> {
+        let empty_caps = HashMap::new();
+        let candidates: Vec<(i64, i64, i64, String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, msg_type, sub_type, text, raw_json FROM messages
+                 WHERE msg_type IN (42, 47, 48, 49, 50, 10000, 10002)",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        let now = now_ms();
+        let tx = self.conn.transaction()?;
+        let mut updated = 0usize;
+        for (id, msg_type, sub_type, old_text, raw_json) in candidates {
+            if msg_type == 49 && matches!(sub_type, 6 | 19 | 57) {
+                continue;
+            }
+            let body = serde_json::from_str::<serde_json::Value>(&raw_json)
+                .ok()
+                .and_then(|v| {
+                    v.get("content")
+                        .and_then(|c| c.as_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| old_text.clone());
+            let parsed =
+                crate::wechat::rich::parse_rich_message(msg_type, sub_type, &body, &empty_caps);
+            if let Some(new_text) = parsed.readable_text {
+                if new_text != old_text {
+                    tx.execute(
+                        "UPDATE messages SET text = ?1, updated_ms = ?2 WHERE id = ?3",
+                        params![new_text, now, id],
+                    )?;
+                    enqueue_dirty_tx(&tx, "message", id, "upsert")?;
+                    updated += 1;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
     }
 
     pub fn status_summary(&self) -> Result<StatusSummary> {
@@ -1035,6 +1221,10 @@ impl ArchiveDb {
         let last_message_ts: Option<i64> =
             self.conn
                 .query_row("SELECT MAX(sent_ts) FROM messages", [], |r| r.get(0))?;
+        let moments: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM moments", [], |r| r.get(0))
+            .unwrap_or(0);
         let local = self.load_local_state()?;
 
         Ok(StatusSummary {
@@ -1047,6 +1237,7 @@ impl ArchiveDb {
             blobs_purged,
             articles_total,
             articles_pending,
+            moments,
             statements,
             index_dirty,
             last_message_ts,
@@ -1094,6 +1285,8 @@ pub enum IngestRecord {
     },
     Article(ArticleInput),
     Statement(StatementInput),
+    Moment(MomentInput),
+    Transfer(TransferInput),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1152,7 +1345,19 @@ impl IngestRecord {
             IngestRecord::Statement(s) => {
                 add(&s.blob_sha256, s.bytes, Some("text/csv"), Some("csv"));
             }
-            IngestRecord::Recall { .. } => {}
+            IngestRecord::Moment(m) => {
+                if let Some(mj) = &m.media_json {
+                    if let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(mj) {
+                        for it in items {
+                            if let Some(sha) = it.get("blob_sha256").and_then(|v| v.as_str()) {
+                                let mk = it.get("kind").and_then(|v| v.as_str());
+                                add(sha, None, None, mk);
+                            }
+                        }
+                    }
+                }
+            }
+            IngestRecord::Recall { .. } | IngestRecord::Transfer(_) => {}
         }
     }
 }
@@ -1189,6 +1394,10 @@ pub struct ContactInput {
     pub remark: Option<String>,
     #[serde(default)]
     pub avatar_sha256: Option<String>,
+    #[serde(default)]
+    pub announcement: Option<String>,
+    #[serde(default)]
+    pub labels_json: Option<String>,
     #[serde(default)]
     pub room_nicknames: Vec<(String, String)>,
     #[serde(default)]
@@ -1312,6 +1521,56 @@ pub struct StatementInput {
     pub note: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MomentInput {
+    pub tid: String,
+    pub author: String,
+    pub posted_ts: i64,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub location: Option<String>,
+    #[serde(default)]
+    pub link_title: Option<String>,
+    #[serde(default)]
+    pub link_url: Option<String>,
+    #[serde(default)]
+    pub media_json: Option<String>,
+    #[serde(default)]
+    pub likes_json: Option<String>,
+    #[serde(default)]
+    pub comments_json: Option<String>,
+    #[serde(default)]
+    pub raw_xml: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferInput {
+    pub transfer_id: String,
+    #[serde(rename = "transfer_kind", default = "default_transfer_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub room_id: Option<String>,
+    #[serde(default)]
+    pub payer: Option<String>,
+    #[serde(default)]
+    pub receiver: Option<String>,
+    #[serde(default)]
+    pub server_id: Option<i64>,
+    #[serde(default)]
+    pub status_code: Option<i64>,
+    #[serde(default)]
+    pub begin_ts: Option<i64>,
+    #[serde(default)]
+    pub modified_ts: Option<i64>,
+    #[serde(default)]
+    pub raw_json: Option<String>,
+}
+
+fn default_transfer_kind() -> String {
+    "transfer".to_string()
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct IngestStats {
     pub blobs_installed: usize,
@@ -1320,6 +1579,8 @@ pub struct IngestStats {
     pub recalls_applied: usize,
     pub articles_upserted: usize,
     pub statements_upserted: usize,
+    pub moments_upserted: usize,
+    pub transfers_upserted: usize,
     pub skipped_blocklisted: usize,
 }
 
@@ -1394,8 +1655,42 @@ pub struct RoomSummary {
     pub room_id: String,
     pub title: String,
     pub kind: String,
+    pub avatar_sha256: Option<String>,
+    pub announcement: Option<String>,
     pub message_count: i64,
     pub last_ts: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MomentRow {
+    pub id: i64,
+    pub tid: String,
+    pub author: String,
+    pub author_name: String,
+    pub author_avatar: Option<String>,
+    pub posted_ts: i64,
+    pub text: String,
+    pub location: Option<String>,
+    pub link_title: Option<String>,
+    pub link_url: Option<String>,
+    pub media_json: Option<String>,
+    pub likes_json: Option<String>,
+    pub comments_json: Option<String>,
+    pub note: Option<String>,
+    pub tags_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TransferRow {
+    pub transfer_id: String,
+    pub kind: String,
+    pub room_id: Option<String>,
+    pub payer: Option<String>,
+    pub receiver: Option<String>,
+    pub server_id: Option<i64>,
+    pub status_code: Option<i64>,
+    pub begin_ts: Option<i64>,
+    pub modified_ts: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1409,6 +1704,7 @@ pub struct StatusSummary {
     pub blobs_purged: i64,
     pub articles_total: i64,
     pub articles_pending: i64,
+    pub moments: i64,
     pub statements: i64,
     pub index_dirty: i64,
     pub last_message_ts: Option<i64>,
@@ -1572,14 +1868,16 @@ fn upsert_contact_tx(
         _ => "person",
     };
     tx.execute(
-        "INSERT INTO contacts (handle, kind, alias_id, nickname, remark, avatar_sha256, raw_json, updated_ms)
-         VALUES (?1, ?2, NULLIF(?3, ''), NULLIF(?4, ''), NULLIF(?5, ''), ?6, ?7, ?8)
+        "INSERT INTO contacts (handle, kind, alias_id, nickname, remark, avatar_sha256, announcement, labels_json, raw_json, updated_ms)
+         VALUES (?1, ?2, NULLIF(?3, ''), NULLIF(?4, ''), NULLIF(?5, ''), ?6, NULLIF(?7, ''), ?8, ?9, ?10)
          ON CONFLICT(handle) DO UPDATE SET
            kind = excluded.kind,
            alias_id = COALESCE(excluded.alias_id, contacts.alias_id),
            nickname = COALESCE(excluded.nickname, contacts.nickname),
            remark = COALESCE(excluded.remark, contacts.remark),
            avatar_sha256 = COALESCE(excluded.avatar_sha256, contacts.avatar_sha256),
+           announcement = COALESCE(excluded.announcement, contacts.announcement),
+           labels_json = COALESCE(excluded.labels_json, contacts.labels_json),
            raw_json = COALESCE(excluded.raw_json, contacts.raw_json),
            updated_ms = excluded.updated_ms",
         params![
@@ -1589,6 +1887,8 @@ fn upsert_contact_tx(
             c.nickname.as_deref().unwrap_or(""),
             c.remark.as_deref().unwrap_or(""),
             avatar,
+            c.announcement.as_deref().unwrap_or(""),
+            c.labels_json,
             c.raw_json,
             now
         ],
@@ -2053,7 +2353,151 @@ fn upsert_statement_tx(tx: &Transaction<'_>, s: &StatementInput, now: i64) -> Re
     Ok(())
 }
 
-/// Count references to `sha256` across ALL 6 reference sites in `archive.db`.
+fn ensure_extensions(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS moments (
+            id            INTEGER PRIMARY KEY,
+            tid           TEXT NOT NULL UNIQUE,
+            author        TEXT NOT NULL,
+            posted_ts     INTEGER NOT NULL,
+            text          TEXT NOT NULL DEFAULT '',
+            location      TEXT,
+            link_title    TEXT,
+            link_url      TEXT,
+            media_json    TEXT,
+            likes_json    TEXT,
+            comments_json TEXT,
+            note          TEXT,
+            tags_json     TEXT,
+            raw_xml       TEXT NOT NULL,
+            updated_ms    INTEGER NOT NULL
+         ) STRICT;
+         CREATE INDEX IF NOT EXISTS idx_moments_time ON moments (posted_ts DESC, id DESC);
+         CREATE TABLE IF NOT EXISTS transfers (
+            transfer_id   TEXT PRIMARY KEY,
+            kind          TEXT NOT NULL DEFAULT 'transfer',
+            room_id       TEXT,
+            payer         TEXT,
+            receiver      TEXT,
+            server_id     INTEGER,
+            status_code   INTEGER,
+            begin_ts      INTEGER,
+            modified_ts   INTEGER,
+            raw_json      TEXT,
+            updated_ms    INTEGER NOT NULL
+         ) STRICT;",
+    )?;
+    let mut stmt = conn.prepare("PRAGMA table_info(contacts)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if !cols.iter().any(|c| c == "announcement") {
+        conn.execute("ALTER TABLE contacts ADD COLUMN announcement TEXT", [])?;
+    }
+    if !cols.iter().any(|c| c == "labels_json") {
+        conn.execute("ALTER TABLE contacts ADD COLUMN labels_json TEXT", [])?;
+    }
+    Ok(())
+}
+
+fn upsert_moment_tx(tx: &Transaction<'_>, m: &MomentInput, now: i64) -> Result<i64> {
+    let existing: Option<i64> = tx
+        .query_row("SELECT id FROM moments WHERE tid = ?1", [&m.tid], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let id = if let Some(id) = existing {
+        tx.execute(
+            "UPDATE moments SET
+               author = CASE WHEN length(?2) > 0 THEN ?2 ELSE author END,
+               posted_ts = CASE WHEN ?3 > 0 THEN ?3 ELSE posted_ts END,
+               text = CASE WHEN length(?4) > 0 THEN ?4 ELSE text END,
+               location = COALESCE(?5, location),
+               link_title = COALESCE(?6, link_title),
+               link_url = COALESCE(?7, link_url),
+               media_json = COALESCE(?8, media_json),
+               likes_json = COALESCE(?9, likes_json),
+               comments_json = COALESCE(?10, comments_json),
+               raw_xml = CASE WHEN length(?11) > 0 THEN ?11 ELSE raw_xml END,
+               updated_ms = ?12
+             WHERE id = ?1",
+            params![
+                id,
+                m.author,
+                m.posted_ts,
+                m.text,
+                m.location,
+                m.link_title,
+                m.link_url,
+                m.media_json,
+                m.likes_json,
+                m.comments_json,
+                m.raw_xml,
+                now
+            ],
+        )?;
+        id
+    } else {
+        tx.execute(
+            "INSERT INTO moments (
+               tid, author, posted_ts, text, location, link_title, link_url,
+               media_json, likes_json, comments_json, raw_xml, updated_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                m.tid,
+                m.author,
+                m.posted_ts,
+                m.text,
+                m.location,
+                m.link_title,
+                m.link_url,
+                m.media_json,
+                m.likes_json,
+                m.comments_json,
+                m.raw_xml,
+                now
+            ],
+        )?;
+        tx.last_insert_rowid()
+    };
+    enqueue_dirty_tx(tx, "moment", id, "upsert")?;
+    Ok(id)
+}
+
+fn upsert_transfer_tx(tx: &Transaction<'_>, t: &TransferInput, now: i64) -> Result<()> {
+    tx.execute(
+        "INSERT INTO transfers (
+           transfer_id, kind, room_id, payer, receiver, server_id,
+           status_code, begin_ts, modified_ts, raw_json, updated_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(transfer_id) DO UPDATE SET
+           room_id = COALESCE(excluded.room_id, transfers.room_id),
+           payer = COALESCE(excluded.payer, transfers.payer),
+           receiver = COALESCE(excluded.receiver, transfers.receiver),
+           server_id = COALESCE(excluded.server_id, transfers.server_id),
+           status_code = COALESCE(excluded.status_code, transfers.status_code),
+           begin_ts = COALESCE(excluded.begin_ts, transfers.begin_ts),
+           modified_ts = MAX(COALESCE(transfers.modified_ts, 0), COALESCE(excluded.modified_ts, 0)),
+           raw_json = COALESCE(excluded.raw_json, transfers.raw_json),
+           updated_ms = excluded.updated_ms",
+        params![
+            t.transfer_id,
+            t.kind,
+            t.room_id,
+            t.payer,
+            t.receiver,
+            t.server_id,
+            t.status_code,
+            t.begin_ts,
+            t.modified_ts,
+            t.raw_json,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+/// Count references to `sha256` across ALL reference sites in `archive.db` (including moments).
 fn blob_ref_count_tx(tx: &Transaction<'_>, sha256: &str) -> Result<i64> {
     let count: i64 = tx.query_row(
         "SELECT
@@ -2063,6 +2507,9 @@ fn blob_ref_count_tx(tx: &Transaction<'_>, sha256: &str) -> Result<i64> {
            (SELECT COUNT(*) FROM articles WHERE html_sha256 = ?1) +
            (SELECT COUNT(*) FROM articles, json_each(articles.assets_json)
              WHERE articles.assets_json IS NOT NULL AND json_each.value = ?1) +
+           (SELECT COUNT(*) FROM moments, json_each(moments.media_json)
+             WHERE moments.media_json IS NOT NULL
+               AND json_extract(json_each.value, '$.blob_sha256') = ?1) +
            (SELECT COUNT(*) FROM statements WHERE blob_sha256 = ?1)",
         [sha256],
         |r| r.get(0),

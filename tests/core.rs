@@ -5,7 +5,7 @@ use wx_db::{
     contacts::ContactIndex,
     db::{
         ArchiveDb, ArticleInput, AttachmentInput, BlobInput, ContactInput, IngestRecord,
-        MessageInput,
+        MessageInput, MomentInput, TransferInput,
     },
     objects,
     search::{self, ArticleSearchQuery, MessageSearchQuery},
@@ -30,6 +30,8 @@ fn monotonic_upserts_recall_backfill_and_quality_lattice() -> Result<()> {
             nickname: Some("陈晓明".into()),
             remark: Some("老陈".into()),
             avatar_sha256: None,
+            announcement: None,
+            labels_json: None,
             room_nicknames: vec![("room_1".into(), "群主陈".into())],
             raw_json: None,
         }),
@@ -196,6 +198,8 @@ fn monotonic_upserts_recall_backfill_and_quality_lattice() -> Result<()> {
         nickname: Some("陈新名".into()),
         remark: Some("陈总".into()),
         avatar_sha256: None,
+        announcement: None,
+        labels_json: None,
         room_nicknames: vec![],
         raw_json: None,
     })])?;
@@ -498,6 +502,8 @@ fn ingest_record_jsonl_roundtrip_has_no_tag_collision() -> Result<()> {
         nickname: Some("测试群".into()),
         remark: None,
         avatar_sha256: None,
+        announcement: Some("群规：禁止刷屏".into()),
+        labels_json: None,
         room_nicknames: vec![],
         raw_json: None,
     });
@@ -507,8 +513,143 @@ fn ingest_record_jsonl_roundtrip_has_no_tag_collision() -> Result<()> {
         IngestRecord::Contact(c) => {
             assert_eq!(c.handle, "wxid_demo");
             assert_eq!(c.kind, "group");
+            assert_eq!(c.announcement.as_deref(), Some("群规：禁止刷屏"));
         }
         _ => panic!("expected Contact"),
     }
+    Ok(())
+}
+
+#[test]
+fn moments_transfers_avatars_announcements_and_reparse_messages() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut db = ArchiveDb::init(tmp.path(), "owner")?;
+
+    let (avatar_sha, _) = objects::put_bytes(db.paths(), b"fake-jpeg-avatar-payload")?;
+    let (sns_img_sha, _) = objects::put_bytes(db.paths(), b"fake-sns-moment-photo")?;
+
+    let finder_xml = r#"<msg><appmsg><type>51</type><finderFeed><nickname>架构周刊</nickname><desc>Rust 单文件归档实战</desc></finderFeed></appmsg></msg>"#;
+    let raw_finder = serde_json::json!({"content": finder_xml}).to_string();
+
+    let records = vec![
+        IngestRecord::Contact(ContactInput {
+            handle: "wxid_bob".into(),
+            kind: "person".into(),
+            alias_id: None,
+            nickname: Some("老鲍".into()),
+            remark: Some("鲍同学".into()),
+            avatar_sha256: Some(avatar_sha.clone()),
+            announcement: None,
+            labels_json: None,
+            room_nicknames: vec![],
+            raw_json: None,
+        }),
+        IngestRecord::Contact(ContactInput {
+            handle: "room_ann@chatroom".into(),
+            kind: "group".into(),
+            alias_id: None,
+            nickname: Some("公告群".into()),
+            remark: None,
+            avatar_sha256: Some(avatar_sha.clone()),
+            announcement: Some("周五 18:00 聚餐".into()),
+            labels_json: None,
+            room_nicknames: vec![],
+            raw_json: None,
+        }),
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_ann@chatroom:10".into(),
+            source_key: None,
+            room_id: "room_ann@chatroom".into(),
+            sender: "wxid_bob".into(),
+            server_id: Some(10),
+            msg_type: 49,
+            sub_type: 51,
+            sent_ts: 1_700_010_000,
+            sort_seq: 10,
+            outgoing: false,
+            recalled: false,
+            text: finder_xml.into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: raw_finder,
+            attachments: vec![],
+        }),
+        IngestRecord::Moment(MomentInput {
+            tid: "145000000000000001".into(),
+            author: "wxid_bob".into(),
+            posted_ts: 1_700_020_000,
+            text: "周末在杭州西湖骑行真舒服".into(),
+            location: Some("杭州·西湖".into()),
+            link_title: Some("西湖骑行路线".into()),
+            link_url: Some("https://mp.weixin.qq.com/s/demo".into()),
+            media_json: Some(
+                serde_json::json!([{"kind":"image","blob_sha256":sns_img_sha}]).to_string(),
+            ),
+            likes_json: Some(
+                serde_json::json!([{"username":"wxid_bob","nickname":"老鲍"}]).to_string(),
+            ),
+            comments_json: Some(
+                serde_json::json!([{"username":"wxid_bob","nickname":"老鲍","content":"风景太赞了","ts":1700020100}])
+                    .to_string(),
+            ),
+            raw_xml: "<TimelineObject/>".into(),
+        }),
+        IngestRecord::Transfer(TransferInput {
+            transfer_id: "tr_1001".into(),
+            kind: "transfer".into(),
+            room_id: Some("room_ann@chatroom".into()),
+            payer: Some("wxid_bob".into()),
+            receiver: Some("owner".into()),
+            server_id: Some(11),
+            status_code: Some(3),
+            begin_ts: Some(1_700_015_000),
+            modified_ts: Some(1_700_015_060),
+            raw_json: None,
+        }),
+    ];
+
+    // Verify JSONL roundtrip for all new record variants too.
+    for r in &records {
+        let s = serde_json::to_string(r)?;
+        let _: IngestRecord = serde_json::from_str(&s)?;
+    }
+
+    let stats = db.ingest_batch(&records)?;
+    assert_eq!(stats.moments_upserted, 1);
+    assert_eq!(stats.transfers_upserted, 1);
+
+    // Reparse existing raw XML video-channel message into readable display text.
+    let reparsed = db.reparse_existing_messages()?;
+    assert_eq!(reparsed, 1);
+    let msg_text: String = db.conn().query_row(
+        "SELECT text FROM messages WHERE msg_key = 'srv:room_ann@chatroom:10'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(msg_text, "[视频号] 架构周刊: Rust 单文件归档实战");
+
+    // Verify rooms include avatar + announcement.
+    let rooms = db.list_rooms(20)?;
+    assert_eq!(rooms[0].avatar_sha256.as_deref(), Some(avatar_sha.as_str()));
+    assert_eq!(rooms[0].announcement.as_deref(), Some("周五 18:00 聚餐"));
+
+    // Verify Moments Tantivy indexing, search, and full rebuild.
+    search::sync_dirty(&db)?;
+    let ro = ArchiveDb::open_readonly(tmp.path())?;
+    let reader = search::SearchReader::open(ro.paths(), &ro.meta().archive_uid)?;
+    let hits = reader.search_moments(&ro, "西湖骑行", 10)?;
+    assert_eq!(hits.total, 1);
+    assert_eq!(hits.hits[0].author_name, "鲍同学");
+    assert_eq!(
+        hits.hits[0].author_avatar.as_deref(),
+        Some(avatar_sha.as_str())
+    );
+
+    let reb = search::rebuild(&db)?;
+    assert_eq!(reb.moments_indexed, 1);
+    assert_eq!(db.status_summary()?.moments, 1);
+    assert_eq!(db.list_transfers(10)?.len(), 1);
+
     Ok(())
 }

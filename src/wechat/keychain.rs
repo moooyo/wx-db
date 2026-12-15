@@ -1,5 +1,7 @@
 //! macOS Keychain & environment variable key storage (zero SIP disabling or injection).
-use std::{env, process::Command};
+use std::env;
+#[cfg(target_os = "macos")]
+use std::process::Command;
 
 use anyhow::{bail, ensure, Context, Result};
 

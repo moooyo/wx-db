@@ -1,11 +1,12 @@
 //! Stateless pure-Rust SQLCipher 4.x (macOS WeChat 4.1.7+ / 4.2.1) page decryption,
 //! two-phase WAL patching, and APFS Copy-on-Write (`cp -c`) snapshotting.
+#[cfg(target_os = "macos")]
+use std::process::Command;
 use std::{
     collections::HashMap,
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use aes::cipher::{block_padding::NoPadding, BlockDecryptMut, BlockEncryptMut, KeyIvInit};

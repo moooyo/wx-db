@@ -4,6 +4,8 @@ pub mod crypto;
 pub mod extract;
 pub mod keychain;
 pub mod media;
+pub mod rich;
+pub mod sns;
 
 use std::{
     collections::BTreeMap,

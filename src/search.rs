@@ -93,10 +93,17 @@ pub struct ArticleSearchResponse {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct MomentSearchResponse {
+    pub total: usize,
+    pub hits: Vec<crate::db::MomentRow>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct RebuildReport {
     pub target_dir: String,
     pub messages_indexed: u64,
     pub articles_indexed: u64,
+    pub moments_indexed: u64,
 }
 
 /// Resolve the active `views/tantivy` directory, initializing a fresh versioned target if absent.
@@ -104,6 +111,10 @@ pub fn ensure_index_dir(paths: &ArchivePaths, epoch: &str) -> Result<PathBuf> {
     let link = paths.tantivy_link();
     if let Ok(target) = resolve_active_dir(paths) {
         if target.join("messages").is_dir() && target.join("articles").is_dir() {
+            if !target.join("moments").is_dir() {
+                fs::create_dir_all(target.join("moments"))?;
+                let _ = Lexical::open(&target.join("moments"), epoch)?;
+            }
             return Ok(target);
         }
     }
@@ -112,8 +123,10 @@ pub fn ensure_index_dir(paths: &ArchivePaths, epoch: &str) -> Result<PathBuf> {
     let dir = paths.views_dir().join(&dir_name);
     fs::create_dir_all(dir.join("messages"))?;
     fs::create_dir_all(dir.join("articles"))?;
+    fs::create_dir_all(dir.join("moments"))?;
     let _ = Lexical::open(&dir.join("messages"), epoch)?;
     let _ = Lexical::open(&dir.join("articles"), epoch)?;
+    let _ = Lexical::open(&dir.join("moments"), epoch)?;
     atomic_swap_symlink(&link, Path::new(&dir_name))?;
     Ok(dir)
 }
@@ -152,6 +165,8 @@ pub fn sync_dirty(db: &ArchiveDb) -> Result<usize> {
     let mut msg_deletes = Vec::new();
     let mut art_upserts = Vec::new();
     let mut art_deletes = Vec::new();
+    let mut mom_upserts = Vec::new();
+    let mut mom_deletes = Vec::new();
 
     for (kind, id, op) in &dirty {
         match (kind.as_str(), op.as_str()) {
@@ -171,6 +186,14 @@ pub fn sync_dirty(db: &ArchiveDb) -> Result<usize> {
                     art_deletes.push(*id as u64);
                 }
             }
+            ("moment", "delete") => mom_deletes.push(*id as u64),
+            ("moment", _) => {
+                if let Some(doc) = load_moment_doc(db, *id)? {
+                    mom_upserts.push(doc);
+                } else {
+                    mom_deletes.push(*id as u64);
+                }
+            }
             _ => {}
         }
     }
@@ -184,6 +207,11 @@ pub fn sync_dirty(db: &ArchiveDb) -> Result<usize> {
         let mut idx = Lexical::open(&dir.join("articles"), epoch)?;
         let next_seq = idx.seq() + 1;
         idx.apply(&art_upserts, &art_deletes, next_seq)?;
+    }
+    if !mom_upserts.is_empty() || !mom_deletes.is_empty() {
+        let mut idx = Lexical::open(&dir.join("moments"), epoch)?;
+        let next_seq = idx.seq() + 1;
+        idx.apply(&mom_upserts, &mom_deletes, next_seq)?;
     }
 
     // Remove processed entries from index_dirty.
@@ -263,6 +291,28 @@ pub fn rebuild(db: &ArchiveDb) -> Result<RebuildReport> {
     );
     drop(art_idx);
 
+    // Build moments sub-index.
+    fs::create_dir_all(staging.join("moments"))?;
+    let mom_ids: Vec<i64> = {
+        let mut stmt = db.conn().prepare("SELECT id FROM moments ORDER BY id")?;
+        let rows = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows
+    };
+    let mut mom_docs = Vec::with_capacity(mom_ids.len());
+    for id in mom_ids {
+        if let Some(doc) = load_moment_doc(db, id)? {
+            mom_docs.push(doc);
+        }
+    }
+    let mut mom_idx = Lexical::open(&staging.join("moments"), epoch)?;
+    if !mom_docs.is_empty() {
+        mom_idx.apply(&mom_docs, &[], 1)?;
+    }
+    let moments_indexed = mom_idx.num_docs();
+    drop(mom_idx);
+
     // Atomically swap symlink `views/tantivy -> <stamp>`.
     atomic_swap_symlink(&db.paths().tantivy_link(), Path::new(&stamp))?;
     db.conn().execute("DELETE FROM index_dirty", [])?;
@@ -282,16 +332,18 @@ pub fn rebuild(db: &ArchiveDb) -> Result<RebuildReport> {
         target_dir: staging.display().to_string(),
         messages_indexed,
         articles_indexed,
+        moments_indexed,
     })
 }
 
-/// Read-only handle pair for `wx-db web` that watches symlink changes and supports 60s `reload()`.
+/// Read-only handle set for `wx-db web` that watches symlink changes and supports 60s `reload()`.
 pub struct SearchReader {
     paths: ArchivePaths,
     epoch: String,
     active_target: PathBuf,
     messages: LexicalReadOnly,
     articles: LexicalReadOnly,
+    moments: Option<LexicalReadOnly>,
 }
 
 impl SearchReader {
@@ -299,12 +351,14 @@ impl SearchReader {
         let active_target = resolve_active_dir(paths)?;
         let messages = LexicalReadOnly::open(&active_target.join("messages"), epoch)?;
         let articles = LexicalReadOnly::open(&active_target.join("articles"), epoch)?;
+        let moments = LexicalReadOnly::open(&active_target.join("moments"), epoch).ok();
         Ok(Self {
             paths: paths.clone(),
             epoch: epoch.to_string(),
             active_target,
             messages,
             articles,
+            moments,
         })
     }
 
@@ -314,10 +368,16 @@ impl SearchReader {
         if current != self.active_target {
             self.messages = LexicalReadOnly::open(&current.join("messages"), &self.epoch)?;
             self.articles = LexicalReadOnly::open(&current.join("articles"), &self.epoch)?;
+            self.moments = LexicalReadOnly::open(&current.join("moments"), &self.epoch).ok();
             self.active_target = current;
         } else {
             self.messages.reload()?;
             self.articles.reload()?;
+            if let Some(m) = self.moments.as_mut() {
+                let _ = m.reload();
+            } else {
+                self.moments = LexicalReadOnly::open(&current.join("moments"), &self.epoch).ok();
+            }
         }
         Ok(())
     }
@@ -336,6 +396,21 @@ impl SearchReader {
         q: &ArticleSearchQuery,
     ) -> Result<ArticleSearchResponse> {
         execute_article_search(db, &self.articles, q)
+    }
+
+    pub fn search_moments(
+        &self,
+        db: &ArchiveDb,
+        text: &str,
+        limit: usize,
+    ) -> Result<MomentSearchResponse> {
+        let Some(reader) = self.moments.as_ref() else {
+            return Ok(MomentSearchResponse {
+                total: 0,
+                hits: vec![],
+            });
+        };
+        execute_moment_search(db, reader, text, limit)
     }
 }
 
@@ -968,6 +1043,142 @@ fn hydrate_article_hit(db: &ArchiveDb, id: i64, query_text: &str) -> Result<Opti
         capture_state,
         snippets,
     }))
+}
+
+struct MomentDocRow {
+    author: String,
+    posted_ts: i64,
+    text: String,
+    location: Option<String>,
+    link_title: Option<String>,
+    comments_json: Option<String>,
+    note: Option<String>,
+    updated_ms: i64,
+}
+
+fn load_moment_doc(db: &ArchiveDb, id: i64) -> Result<Option<Document>> {
+    let row = db
+        .conn()
+        .query_row(
+            "SELECT author, posted_ts, text, location, link_title, comments_json, note, updated_ms
+             FROM moments WHERE id = ?1",
+            [id],
+            |r| {
+                Ok(MomentDocRow {
+                    author: r.get(0)?,
+                    posted_ts: r.get(1)?,
+                    text: r.get(2)?,
+                    location: r.get(3)?,
+                    link_title: r.get(4)?,
+                    comments_json: r.get(5)?,
+                    note: r.get(6)?,
+                    updated_ms: r.get(7)?,
+                })
+            },
+        )
+        .optional()?;
+    let Some(m) = row else {
+        return Ok(None);
+    };
+    let mut passages = Vec::new();
+    if !m.text.trim().is_empty() {
+        passages.push(Passage {
+            kind: "body".into(),
+            text: m.text,
+        });
+    }
+    for opt in [m.location, m.link_title, m.note] {
+        if let Some(t) = opt.filter(|s| !s.trim().is_empty()) {
+            passages.push(Passage {
+                kind: "body".into(),
+                text: t,
+            });
+        }
+    }
+    if let Some(cj) = m.comments_json {
+        if let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&cj) {
+            for it in items {
+                if let Some(c) = it
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    passages.push(Passage {
+                        kind: "forward".into(),
+                        text: c.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(Some(Document {
+        key: id as u64,
+        version: m.updated_ms.max(0) as u64,
+        room: stable_ord(&m.author),
+        sender: stable_ord(&m.author),
+        time: m.posted_ts,
+        order: id,
+        has_image: false,
+        passages,
+    }))
+}
+
+fn execute_moment_search(
+    db: &ArchiveDb,
+    reader: &LexicalReadOnly,
+    text: &str,
+    limit: usize,
+) -> Result<MomentSearchResponse> {
+    let lim = if limit == 0 { 30 } else { limit };
+    let lex_q = Query {
+        text: text.to_string(),
+        limit: lim,
+        ..Default::default()
+    };
+    let res = reader.search(&lex_q)?;
+    let mut hits = Vec::with_capacity(res.hits.len());
+    for h in res.hits {
+        let id = h.key as i64;
+        if let Some(row) = db
+            .conn()
+            .query_row(
+                "SELECT m.id, m.tid, m.author,
+                        COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author),
+                        c.avatar_sha256, m.posted_ts, m.text, m.location, m.link_title, m.link_url,
+                        m.media_json, m.likes_json, m.comments_json, m.note, m.tags_json
+                 FROM moments m
+                 LEFT JOIN contacts c ON c.handle = m.author
+                 WHERE m.id = ?1",
+                [id],
+                |r| {
+                    Ok(crate::db::MomentRow {
+                        id: r.get(0)?,
+                        tid: r.get(1)?,
+                        author: r.get(2)?,
+                        author_name: r.get(3)?,
+                        author_avatar: r.get(4)?,
+                        posted_ts: r.get(5)?,
+                        text: r.get(6)?,
+                        location: r.get(7)?,
+                        link_title: r.get(8)?,
+                        link_url: r.get(9)?,
+                        media_json: r.get(10)?,
+                        likes_json: r.get(11)?,
+                        comments_json: r.get(12)?,
+                        note: r.get(13)?,
+                        tags_json: r.get(14)?,
+                    })
+                },
+            )
+            .optional()?
+        {
+            hits.push(row);
+        }
+    }
+    Ok(MomentSearchResponse {
+        total: res.total,
+        hits,
+    })
 }
 
 fn extract_forwarded_texts(json_str: &str) -> Vec<String> {

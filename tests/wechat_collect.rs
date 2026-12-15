@@ -46,6 +46,10 @@ fn end_to_end_encrypted_wechat421_doctor_collect_upgrade_and_schema_guard() -> R
     let wx_dir = tmp.path().join("wechat_account");
     let db_storage = wx_dir.join("db_storage");
     fs::create_dir_all(db_storage.join("contact"))?;
+    fs::create_dir_all(db_storage.join("head_image"))?;
+    fs::create_dir_all(db_storage.join("emoticon"))?;
+    fs::create_dir_all(db_storage.join("general"))?;
+    fs::create_dir_all(db_storage.join("sns"))?;
     fs::create_dir_all(db_storage.join("message"))?;
     fs::create_dir_all(db_storage.join("hardlink"))?;
     let attach_dir = wx_dir.join("msg/attach/d1/d2");
@@ -58,16 +62,18 @@ fn end_to_end_encrypted_wechat421_doctor_collect_upgrade_and_schema_guard() -> R
     let biz_tbl = format!("Msg_{}", md5_hex(biz_room));
     let img_md5 = "0123456789abcdef0123456789abcdef";
 
-    // 1. Build contact.db (encrypted).
+    // 1. Build contact.db (encrypted, with group announcement).
     let plain_contact = tmp.path().join("p_contact.db");
     {
         let c = create_reserved_sqlite_db(&plain_contact)?;
         c.execute_batch(
             "PRAGMA page_size = 4096;
              CREATE TABLE contact(username TEXT, alias TEXT, remark TEXT, nick_name TEXT);
+             CREATE TABLE chat_room_info_detail(username_ TEXT, announcement_ TEXT);
              INSERT INTO contact VALUES ('chatroom_01@chatroom', NULL, '研发大群', '研发群');
              INSERT INTO contact VALUES ('wxid_bob', 'bob_id', '老鲍', '鲍勃');
-             INSERT INTO contact VALUES ('gh_signal_desk', NULL, NULL, 'Signal Desk');",
+             INSERT INTO contact VALUES ('gh_signal_desk', NULL, NULL, 'Signal Desk');
+             INSERT INTO chat_room_info_detail VALUES ('chatroom_01@chatroom', '每周三代码评审');",
         )?;
     }
     encrypt_sqlite_file(
@@ -75,6 +81,53 @@ fn end_to_end_encrypted_wechat421_doctor_collect_upgrade_and_schema_guard() -> R
         &db_storage.join("contact/contact.db"),
         &raw_key,
     )?;
+
+    // 1b. Build head_image.db with an avatar for wxid_bob.
+    let plain_head = tmp.path().join("p_head.db");
+    {
+        let c = create_reserved_sqlite_db(&plain_head)?;
+        c.execute_batch(
+            "PRAGMA page_size = 4096;
+             CREATE TABLE head_image(username TEXT, image_buffer BLOB);",
+        )?;
+        c.execute(
+            "INSERT INTO head_image VALUES ('wxid_bob', ?1)",
+            [b"\xFF\xD8\xFF\xE0\x00\x10JFIFavatar-bytes-123456\xFF\xD9".as_slice()],
+        )?;
+    }
+    encrypt_sqlite_file(
+        &plain_head,
+        &db_storage.join("head_image/head_image.db"),
+        &raw_key,
+    )?;
+
+    // 1c. Build general.db with a transfer record.
+    let plain_gen = tmp.path().join("p_gen.db");
+    {
+        let c = create_reserved_sqlite_db(&plain_gen)?;
+        c.execute_batch(
+            "PRAGMA page_size = 4096;
+             CREATE TABLE transferTable(transfer_id TEXT, session_name TEXT, pay_payer TEXT, pay_receiver TEXT, message_server_id INTEGER, pay_sub_type INTEGER, begin_transfer_time INTEGER, last_modified_time INTEGER);
+             INSERT INTO transferTable VALUES ('tr_01', 'chatroom_01@chatroom', 'wxid_bob', 'wxid_owner', 5010, 3, 1700000300, 1700000350);",
+        )?;
+    }
+    encrypt_sqlite_file(&plain_gen, &db_storage.join("general/general.db"), &raw_key)?;
+
+    // 1d. Build sns/sns.db with a Moments post referencing an article link.
+    let plain_sns = tmp.path().join("p_sns.db");
+    {
+        let c = create_reserved_sqlite_db(&plain_sns)?;
+        c.execute_batch(
+            "PRAGMA page_size = 4096;
+             CREATE TABLE SnsTimeLine(tid INTEGER, user_name TEXT, content TEXT);",
+        )?;
+        let sns_xml = r#"<TimelineObject><id>145001</id><username>wxid_bob</username><createTime>1700000400</createTime><contentDesc>朋友圈离线采集测试</contentDesc><location poiName="西湖" city="杭州"/><ContentObject><title>朋友圈分享文章</title><contentUrl>https://mp.weixin.qq.com/s?__biz=BIZ2&amp;mid=88&amp;idx=1&amp;sn=xyz</contentUrl></ContentObject></TimelineObject>"#;
+        c.execute(
+            "INSERT INTO SnsTimeLine VALUES (145001, 'wxid_bob', ?1)",
+            [sns_xml],
+        )?;
+    }
+    encrypt_sqlite_file(&plain_sns, &db_storage.join("sns/sns.db"), &raw_key)?;
 
     // 2. Build media_0.db with a SILK voice blob.
     let plain_media = tmp.path().join("p_media.db");
@@ -208,13 +261,29 @@ fn end_to_end_encrypted_wechat421_doctor_collect_upgrade_and_schema_guard() -> R
     assert_eq!(sres.total, 1);
     assert_eq!(sres.hits[0].sender, "wxid_bob");
 
-    // Verify 2 official-account articles queued as pending!
+    // Verify 3 official-account articles queued as pending (2 from biz push + 1 shared in Moments)!
     let pending_articles: i64 = db.conn().query_row(
         "SELECT COUNT(*) FROM articles WHERE capture_state = 'pending'",
         [],
         |r| r.get(0),
     )?;
-    assert_eq!(pending_articles, 2);
+    assert_eq!(pending_articles, 3);
+
+    // Verify avatar, announcement, transfer, and moment were collected!
+    let bob_avatar: Option<String> = db.conn().query_row(
+        "SELECT avatar_sha256 FROM contacts WHERE handle = 'wxid_bob'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(bob_avatar.is_some());
+    let ann: Option<String> = db.conn().query_row(
+        "SELECT announcement FROM contacts WHERE handle = 'chatroom_01@chatroom'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(ann.as_deref(), Some("每周三代码评审"));
+    assert_eq!(db.list_moments(None, 10)?.len(), 1);
+    assert_eq!(db.list_transfers(10)?.len(), 1);
 
     // Verify image message is currently quality = 'none'.
     let q_before: String = db.conn().query_row(

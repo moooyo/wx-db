@@ -4,6 +4,7 @@
 //! and watching symlink swaps). Owner mutations (notes/tags, purge, MHTML upload) briefly
 //! acquire `write.lock` via `ArchiveDb::open`.
 use std::{
+    collections::HashMap,
     net::SocketAddr,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -19,12 +20,12 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     articles::{import as article_import, render as article_render},
     contacts::ContactIndex,
-    db::{ArchiveDb, ArchivePaths},
+    db::{ArchiveDb, ArchivePaths, MessageRow, MomentRow},
     media::DerivativeCache,
     search::{self, ArticleSearchQuery, MessageSearchQuery, SearchReader},
 };
@@ -92,6 +93,9 @@ pub fn build_router(root: PathBuf) -> Result<Router> {
         .route("/api/articles/search", get(api_article_search))
         .route("/api/articles/{id}", get(api_article_read))
         .route("/api/articles/import-mhtml", post(api_article_import_mhtml))
+        .route("/api/moments", get(api_moments))
+        .route("/api/moments/search", get(api_moments_search))
+        .route("/api/transfers", get(api_transfers))
         .route("/api/messages/{id}/context", get(api_message_context))
         .route("/api/rooms/{room_id}/messages", get(api_room_messages))
         .route("/blob/{sha256}", get(api_blob))
@@ -205,7 +209,36 @@ async fn api_search(
             .into_response();
     };
     match reader.search_messages(&db, &q) {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            let cmap = db.contact_display_map().unwrap_or_default();
+            let hits: Vec<WebSearchHit> = v
+                .hits
+                .into_iter()
+                .map(|h| {
+                    let (sender_name, sender_avatar) = resolve_contact(&cmap, &h.sender);
+                    let (room_title, room_avatar) = resolve_contact(&cmap, &h.room_id);
+                    WebSearchHit {
+                        hit: h,
+                        sender_name,
+                        sender_avatar,
+                        room_title,
+                        room_avatar,
+                    }
+                })
+                .collect();
+            let facet_titles: HashMap<String, String> = v
+                .facets
+                .keys()
+                .map(|k| (k.clone(), resolve_contact(&cmap, k).0))
+                .collect();
+            Json(serde_json::json!({
+                "total": v.total,
+                "hits": hits,
+                "facets": v.facets,
+                "facet_titles": facet_titles,
+            }))
+            .into_response()
+        }
         Err(e) => err_resp(e),
     }
 }
@@ -309,9 +342,11 @@ async fn api_message_context(
     AxumPath(id): AxumPath<i64>,
     AxumQuery(p): AxumQuery<ContextParams>,
 ) -> Response {
-    match ArchiveDb::open_readonly(&st.root)
-        .and_then(|db| db.message_context(id, p.before.unwrap_or(20), p.after.unwrap_or(20)))
-    {
+    match ArchiveDb::open_readonly(&st.root).and_then(|db| {
+        let rows = db.message_context(id, p.before.unwrap_or(20), p.after.unwrap_or(20))?;
+        let cmap = db.contact_display_map()?;
+        Ok(enrich_messages(rows, &cmap))
+    }) {
         Ok(v) => Json(v).into_response(),
         Err(e) => (StatusCode::NOT_FOUND, e.to_string()).into_response(),
     }
@@ -334,8 +369,213 @@ async fn api_room_messages(
         (Some(ts), Some(seq), Some(id)) => Some((ts, seq, id)),
         _ => None,
     };
+    match ArchiveDb::open_readonly(&st.root).and_then(|db| {
+        let rows = db.room_messages(&room_id, cursor, p.limit.unwrap_or(50))?;
+        let cmap = db.contact_display_map()?;
+        Ok(enrich_messages(rows, &cmap))
+    }) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Serialize)]
+struct WebMessageRow {
+    #[serde(flatten)]
+    msg: MessageRow,
+    sender_name: String,
+    sender_avatar: Option<String>,
+}
+
+#[derive(Serialize)]
+struct WebSearchHit {
+    #[serde(flatten)]
+    hit: search::MessageHit,
+    sender_name: String,
+    sender_avatar: Option<String>,
+    room_title: String,
+    room_avatar: Option<String>,
+}
+
+#[derive(Serialize)]
+struct WebMomentRow {
+    #[serde(flatten)]
+    moment: MomentRow,
+    like_names: Vec<String>,
+    comments_resolved: Vec<serde_json::Value>,
+}
+
+fn resolve_contact(
+    cmap: &HashMap<String, (String, Option<String>)>,
+    handle: &str,
+) -> (String, Option<String>) {
+    if let Some((name, av)) = cmap.get(handle) {
+        (name.clone(), av.clone())
+    } else {
+        (handle.to_string(), None)
+    }
+}
+
+fn enrich_messages(
+    rows: Vec<MessageRow>,
+    cmap: &HashMap<String, (String, Option<String>)>,
+) -> Vec<WebMessageRow> {
+    rows.into_iter()
+        .map(|msg| {
+            let (sender_name, sender_avatar) = resolve_contact(cmap, &msg.sender);
+            WebMessageRow {
+                msg,
+                sender_name,
+                sender_avatar,
+            }
+        })
+        .collect()
+}
+
+fn enrich_moment(
+    moment: MomentRow,
+    cmap: &HashMap<String, (String, Option<String>)>,
+) -> WebMomentRow {
+    let raw_likes: Vec<serde_json::Value> = moment
+        .likes_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    let like_names = raw_likes
+        .iter()
+        .filter_map(|v| {
+            if let Some(u) = v.as_str() {
+                return Some(resolve_contact(cmap, u).0);
+            }
+            let user = v.get("username").and_then(|x| x.as_str()).unwrap_or("");
+            let nick = v.get("nickname").and_then(|x| x.as_str()).unwrap_or("");
+            if !user.is_empty() {
+                let resolved = resolve_contact(cmap, user).0;
+                if resolved != user {
+                    return Some(resolved);
+                }
+            }
+            if !nick.is_empty() {
+                Some(nick.to_string())
+            } else if !user.is_empty() {
+                Some(user.to_string())
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    let raw_comments: Vec<serde_json::Value> = moment
+        .comments_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    let comments_resolved = raw_comments
+        .into_iter()
+        .map(|c| {
+            let user = c
+                .get("username")
+                .or_else(|| c.get("user"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let fallback_nick = c.get("nickname").and_then(|v| v.as_str()).unwrap_or("");
+            let (mut name, avatar) = resolve_contact(cmap, user);
+            if name == user && !fallback_nick.is_empty() {
+                name = fallback_nick.to_string();
+            }
+            let reply_to = c
+                .get("reply_to")
+                .or_else(|| c.get("ref_username"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let reply_to_name = if reply_to.is_empty() {
+                None
+            } else {
+                Some(resolve_contact(cmap, reply_to).0)
+            };
+            serde_json::json!({
+                "user": user,
+                "name": name,
+                "avatar": avatar,
+                "content": c.get("content").and_then(|v| v.as_str()).unwrap_or(""),
+                "reply_to_name": reply_to_name,
+                "ts": c.get("ts").and_then(|v| v.as_i64()).unwrap_or(0),
+            })
+        })
+        .collect();
+    WebMomentRow {
+        moment,
+        like_names,
+        comments_resolved,
+    }
+}
+
+#[derive(Deserialize)]
+struct MomentParams {
+    before_ts: Option<i64>,
+    limit: Option<usize>,
+}
+
+async fn api_moments(
+    State(st): State<Arc<WebState>>,
+    AxumQuery(p): AxumQuery<MomentParams>,
+) -> Response {
+    match ArchiveDb::open_readonly(&st.root).and_then(|db| {
+        let rows = db.list_moments(p.before_ts, p.limit.unwrap_or(40))?;
+        let cmap = db.contact_display_map()?;
+        Ok(rows
+            .into_iter()
+            .map(|m| enrich_moment(m, &cmap))
+            .collect::<Vec<_>>())
+    }) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct MomentSearchParams {
+    q: String,
+    limit: Option<usize>,
+}
+
+async fn api_moments_search(
+    State(st): State<Arc<WebState>>,
+    AxumQuery(p): AxumQuery<MomentSearchParams>,
+) -> Response {
+    st.refresh_search();
+    let db = match ArchiveDb::open_readonly(&st.root) {
+        Ok(d) => d,
+        Err(e) => return err_resp(e),
+    };
+    let guard = st.search.lock().expect("search lock");
+    let Some(reader) = guard.as_ref() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "search index unavailable").into_response();
+    };
+    match reader.search_moments(&db, &p.q, p.limit.unwrap_or(30)) {
+        Ok(v) => {
+            let cmap = db.contact_display_map().unwrap_or_default();
+            let hits: Vec<WebMomentRow> = v
+                .hits
+                .into_iter()
+                .map(|m| enrich_moment(m, &cmap))
+                .collect();
+            Json(serde_json::json!({ "total": v.total, "hits": hits })).into_response()
+        }
+        Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct TransferParams {
+    limit: Option<usize>,
+}
+
+async fn api_transfers(
+    State(st): State<Arc<WebState>>,
+    AxumQuery(p): AxumQuery<TransferParams>,
+) -> Response {
     match ArchiveDb::open_readonly(&st.root)
-        .and_then(|db| db.room_messages(&room_id, cursor, p.limit.unwrap_or(50)))
+        .and_then(|db| db.list_transfers(p.limit.unwrap_or(100)))
     {
         Ok(v) => Json(v).into_response(),
         Err(e) => err_resp(e),

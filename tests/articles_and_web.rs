@@ -19,7 +19,10 @@ use wx_db::{
         fetch::{self, FetchPolicy},
         import, render,
     },
-    db::{ArchiveDb, ArticleInput, AttachmentInput, IngestRecord, MessageInput},
+    db::{
+        ArchiveDb, ArticleInput, AttachmentInput, ContactInput, IngestRecord, MessageInput,
+        MomentInput, TransferInput,
+    },
     enrich::{self, EnrichOptions},
     objects, search, web,
 };
@@ -111,6 +114,62 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
     let (img_sha, img_len) = objects::put_bytes(db.paths(), &png)?;
 
     db.ingest_batch(&[
+        IngestRecord::Contact(ContactInput {
+            handle: "wxid_u1".into(),
+            kind: "person".into(),
+            alias_id: None,
+            nickname: Some("小一".into()),
+            remark: Some("陈一".into()),
+            avatar_sha256: Some(img_sha.clone()),
+            announcement: None,
+            labels_json: None,
+            room_nicknames: vec![],
+            raw_json: None,
+        }),
+        IngestRecord::Contact(ContactInput {
+            handle: "room_a".into(),
+            kind: "group".into(),
+            alias_id: None,
+            nickname: Some("核心讨论群".into()),
+            remark: None,
+            avatar_sha256: Some(img_sha.clone()),
+            announcement: Some("欢迎新人".into()),
+            labels_json: None,
+            room_nicknames: vec![],
+            raw_json: None,
+        }),
+        IngestRecord::Moment(MomentInput {
+            tid: "99001".into(),
+            author: "wxid_u1".into(),
+            posted_ts: 1_700_000_900,
+            text: "今天发布新版离线归档".into(),
+            location: Some("上海".into()),
+            link_title: None,
+            link_url: None,
+            media_json: Some(
+                serde_json::json!([{"kind":"image","blob_sha256":img_sha}]).to_string(),
+            ),
+            likes_json: Some(
+                serde_json::json!([{"username":"wxid_u1","nickname":"小一"}]).to_string(),
+            ),
+            comments_json: Some(
+                serde_json::json!([{"username":"wxid_u1","nickname":"小一","content":"太稳了","ts":1700000910}])
+                    .to_string(),
+            ),
+            raw_xml: "<TimelineObject/>".into(),
+        }),
+        IngestRecord::Transfer(TransferInput {
+            transfer_id: "t_99".into(),
+            kind: "red_envelope".into(),
+            room_id: Some("room_a".into()),
+            payer: Some("wxid_u1".into()),
+            receiver: None,
+            server_id: Some(99),
+            status_code: Some(4),
+            begin_ts: Some(1_700_000_800),
+            modified_ts: None,
+            raw_json: None,
+        }),
         IngestRecord::Article(ArticleInput {
             canonical_key: "mp:test:1:1".into(),
             publisher_id: "gh_desk".into(),
@@ -311,6 +370,52 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
         .await?;
     assert_eq!(art_json["capture_state"], "complete");
     assert!(art_json["safe_html"].as_str().unwrap().contains("/blob/"));
+
+    // Verify new enriched endpoints: rooms (avatar + announcement), room messages, moments, moments search, transfers.
+    let rooms_json: serde_json::Value = client
+        .get(format!("http://{web_addr}/api/rooms"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(rooms_json[0]["announcement"], "欢迎新人");
+    assert_eq!(rooms_json[0]["avatar_sha256"], img_sha);
+
+    let msgs_json: serde_json::Value = client
+        .get(format!("http://{web_addr}/api/rooms/room_a/messages"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(msgs_json[0]["sender_name"], "陈一");
+    assert_eq!(msgs_json[0]["sender_avatar"], img_sha);
+
+    let moments_json: serde_json::Value = client
+        .get(format!("http://{web_addr}/api/moments"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(moments_json.as_array().unwrap().len(), 1);
+    assert_eq!(moments_json[0]["author_name"], "陈一");
+    assert_eq!(moments_json[0]["like_names"][0], "陈一");
+    assert_eq!(moments_json[0]["comments_resolved"][0]["content"], "太稳了");
+
+    let moments_search: serde_json::Value = client
+        .get(format!("http://{web_addr}/api/moments/search?q=离线归档"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(moments_search["total"], 1);
+
+    let transfers_json: serde_json::Value = client
+        .get(format!("http://{web_addr}/api/transfers"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(transfers_json.as_array().unwrap().len(), 1);
 
     Ok(())
 }
