@@ -81,7 +81,13 @@ pub async fn fetch_pending(
                     capture_state, html_sha256, assets_json
              FROM articles
              WHERE capture_state IN ('pending', 'partial', 'failed', 'blocked')
-             ORDER BY updated_ms ASC
+             ORDER BY CASE capture_state
+                        WHEN 'pending' THEN 0
+                        WHEN 'partial' THEN 1
+                        WHEN 'failed'  THEN 2
+                        ELSE 3
+                      END ASC,
+                      updated_ms ASC
              LIMIT ?1",
         )?;
         let collected = stmt
