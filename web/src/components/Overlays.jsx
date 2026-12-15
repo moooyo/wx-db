@@ -14,7 +14,6 @@ import {
   ChevronUp,
   MapPin,
   Tag,
-  Trash2,
   ExternalLink,
   Filter,
 } from 'lucide-preact';
@@ -525,7 +524,7 @@ export function ProfilePopover({
   );
 }
 
-// ---- Message Detail Popover (metadata + OCR/transcript + editable note/tags + purge blob) ----
+// ---- Message Detail Popover (metadata + OCR/transcript + editable note/tags) ----
 
 export function MessageDetailPopover({ message, anchorRect, onClose, onUpdated, showToast }) {
   const [note, setNote] = useState(message.note || '');
@@ -566,20 +565,6 @@ export function MessageDetailPopover({ message, anchorRect, onClose, onUpdated, 
     const clean = raw.trim();
     if (clean && !tags.includes(clean)) setTags([...tags, clean]);
     setTagInput('');
-  };
-
-  const purgeBlob = async (sha) => {
-    if (!window.confirm('确认永久清除该附件文件？消息文字将保留。')) return;
-    try {
-      await apiJson('/api/purge-blob', {
-        method: 'POST',
-        body: { sha256: sha, reason: 'owner purge', block_rescan: true },
-      });
-      showToast('已清除附件文件');
-      onClose();
-    } catch (e) {
-      showToast(`清除失败：${e.message}`);
-    }
   };
 
   const suggestions = allTags
@@ -652,14 +637,6 @@ export function MessageDetailPopover({ message, anchorRect, onClose, onUpdated, 
                     >
                       下载原文件
                     </a>
-                    <button
-                      type="button"
-                      class="btn btn-danger btn-sm press"
-                      onClick={() => purgeBlob(a.blob_sha256)}
-                    >
-                      <Trash2 size={12} aria-hidden="true" />
-                      清除文件
-                    </button>
                   </div>
                 )}
               </div>

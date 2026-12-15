@@ -7,12 +7,8 @@ import {
   PanelRight,
   ArrowLeft,
   Info,
-  MapPin,
-  Trash2,
   FileText,
   Play,
-  Gift,
-  Layers,
   BookOpen,
   MessageSquare,
 } from 'lucide-preact';
@@ -84,7 +80,6 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
   const [hasNewer, setHasNewer] = useState(false);
   const [senderFilter, setSenderFilter] = useState(null); // { handle, name }
   const [flashId, setFlashId] = useState(null);
-  const [confirmDeleteId, setConfirmDeleteId] = useState(null);
   const [ocrOpen, setOcrOpen] = useState({});
 
   const [infoOpen, setInfoOpen] = useState(true);
@@ -168,7 +163,6 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
     }
     let alive = true;
     setLoadingMsgs(true);
-    setConfirmDeleteId(null);
     const p = new URLSearchParams({ limit: '50' });
     if (senderFilter?.handle) p.set('sender', senderFilter.handle);
     if (aroundId) p.set('around', String(aroundId));
@@ -279,23 +273,21 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
     if (hasNewer && el.scrollHeight - el.scrollTop - el.clientHeight < 120) loadNewer();
   };
 
-  const handleDeleteMsg = async (id) => {
-    try {
-      await apiJson('/api/purge-record', {
-        method: 'POST',
-        body: { kind: 'message', id, block_rescan: true },
-      });
-      setMessages((prev) => prev.filter((m) => m.id !== id));
-      setConfirmDeleteId(null);
-      showToast('已删除消息');
-    } catch (e) {
-      showToast(`删除失败：${e.message}`);
-    }
-  };
-
   const openRoom = (rid, around = null) => {
     setSenderFilter(null);
     navigate(`/chat/${encodeURIComponent(rid)}${around ? `?around=${around}` : ''}`);
+  };
+
+  const jumpToMessage = (targetId) => {
+    if (!targetId) return;
+    const el = document.getElementById(`msg-${targetId}`);
+    if (el) {
+      el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      setFlashId(null);
+      requestAnimationFrame(() => setFlashId(targetId));
+    } else if (roomId) {
+      openRoom(roomId, targetId);
+    }
   };
 
   const renderInfoBody = () => {
@@ -769,6 +761,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
                                   onOpenForward={(title, items, rect) =>
                                     setForwardPop({ title, items, rect })
                                   }
+                                  onJumpToMessage={jumpToMessage}
                                 />
 
                                 {(m.note || tags.length > 0) && (
@@ -783,13 +776,13 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
                                 )}
                               </div>
 
-                              {/* Hover Toolbar */}
-                              <div class={`msg-tools ${confirmDeleteId === m.id ? 'confirming' : ''}`}>
+                              {/* Hover Toolbar (Detail only; no delete or redundant locate) */}
+                              <div class="msg-tools">
                                 <button
                                   type="button"
                                   class="icon-btn"
                                   aria-label="消息详情"
-                                  title="详情"
+                                  title="详情与备注"
                                   onClick={(e) =>
                                     setDetailPop({
                                       message: m,
@@ -799,46 +792,6 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
                                 >
                                   <Info size={15} aria-hidden="true" />
                                 </button>
-                                <button
-                                  type="button"
-                                  class="icon-btn"
-                                  aria-label="定位消息"
-                                  title="定位"
-                                  onClick={() => {
-                                    setFlashId(null);
-                                    requestAnimationFrame(() => setFlashId(m.id));
-                                  }}
-                                >
-                                  <MapPin size={15} aria-hidden="true" />
-                                </button>
-                                {confirmDeleteId === m.id ? (
-                                  <>
-                                    <button
-                                      type="button"
-                                      class="btn btn-danger btn-sm"
-                                      onClick={() => handleDeleteMsg(m.id)}
-                                    >
-                                      确认删除
-                                    </button>
-                                    <button
-                                      type="button"
-                                      class="btn btn-ghost btn-sm"
-                                      onClick={() => setConfirmDeleteId(null)}
-                                    >
-                                      取消
-                                    </button>
-                                  </>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    class="icon-btn"
-                                    aria-label="删除消息"
-                                    title="删除"
-                                    onClick={() => setConfirmDeleteId(m.id)}
-                                  >
-                                    <Trash2 size={15} aria-hidden="true" />
-                                  </button>
-                                )}
                               </div>
                             </div>
                           )}

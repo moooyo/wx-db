@@ -18,6 +18,7 @@ import {
   Package,
   ArrowUpRight,
   ScanText,
+  CornerUpLeft,
 } from 'lucide-preact';
 import { blobUrl, fmtBytes, navigate, parseJsonSafe } from '../lib/api';
 import { Avatar, SheenCard } from './Motion';
@@ -54,6 +55,7 @@ export function RichMessageBody({
   onToggleOcr,
   onOpenLightbox,
   onOpenForward,
+  onJumpToMessage,
 }) {
   const m = message;
   const fwd = parseJsonSafe(m.forwarded_json, null);
@@ -355,12 +357,24 @@ export function RichMessageBody({
 
   return (
     <>
-      {m.reply_preview && (
-        <div class="rm-quote">
-          <span class="rm-quote-who">{m.reply_preview.sender_name}</span>
-          <span class="truncate">{m.reply_preview.text}</span>
-        </div>
-      )}
+      {m.reply_preview &&
+        (m.reply_preview.msg_id && onJumpToMessage ? (
+          <button
+            type="button"
+            class="rm-quote rm-quote-link press"
+            title="跳转到原消息"
+            onClick={() => onJumpToMessage(m.reply_preview.msg_id)}
+          >
+            <span class="rm-quote-who">{m.reply_preview.sender_name}</span>
+            <span class="truncate">{m.reply_preview.text}</span>
+            <CornerUpLeft size={12} class="rm-quote-arrow" aria-hidden="true" />
+          </button>
+        ) : (
+          <div class="rm-quote">
+            <span class="rm-quote-who">{m.reply_preview.sender_name}</span>
+            <span class="truncate">{m.reply_preview.text}</span>
+          </div>
+        ))}
 
       {renderPrimary()}
 

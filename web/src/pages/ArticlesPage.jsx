@@ -4,7 +4,6 @@ import {
   ExternalLink,
   Upload,
   RefreshCw,
-  Trash2,
   ArrowLeft,
   Tag,
   MessageSquare,
@@ -122,18 +121,6 @@ export function ArticlesPage({ articleId, showToast }) {
     setDetail({ ...detail, note: note.trim() || null, tags_json: JSON.stringify(tags) });
     setEditOpen(false);
     showToast('已保存文章备注与标签');
-  };
-
-  const handleDelete = async () => {
-    if (!detail) return;
-    if (!window.confirm('确认永久删除该文章记录？')) return;
-    await apiJson('/api/purge-record', {
-      method: 'POST',
-      body: { kind: 'article', id: detail.id, block_rescan: true },
-    });
-    showToast('已删除文章');
-    navigate('/articles');
-    loadList(filter);
   };
 
   const totalCount = Object.values(stateCounts).reduce((a, b) => a + b, 0);
@@ -292,14 +279,6 @@ export function ArticlesPage({ articleId, showToast }) {
                 >
                   <Tag size={13} aria-hidden="true" />
                   备注与标签
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-danger btn-sm press"
-                  onClick={handleDelete}
-                >
-                  <Trash2 size={13} aria-hidden="true" />
-                  删除
                 </button>
               </div>
             </div>
