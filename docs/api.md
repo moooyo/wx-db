@@ -17,10 +17,39 @@ This document describes the HTTP JSON & media streaming API exposed by `wx-db we
 
 ### Authentication & Transport Security
 
-> **Important**: `wx-db web` currently serves **unauthenticated plaintext HTTP** (no TLS and no bearer token / API key).
->
-> - It was built for loopback (`127.0.0.1`) or a trusted private LAN.
-> - Because mutation endpoints (`POST /api/annotate`, `POST /api/purge-blob`, `POST /api/purge-record`, `POST /api/articles/import-mhtml`) are served on the same router, **never expose port `8787` to the public Internet or untrusted networks** without placing an authenticating TLS reverse proxy (Caddy, Nginx, Tailscale Serve, Cloudflare Access, etc.) in front of it or adding token authentication middleware.
+`wx-db web` supports optional constant-time API token authentication via `--token <TOKEN>` or the `WX_DB_API_TOKEN` environment variable.
+
+When a token is configured, **all `/api/*` and `/blob/*` routes** require one of:
+- `Authorization: Bearer <token>`
+- `X-API-Token: <token>`
+- `Cookie: wx_db_token=<token>` (set via `POST /api/auth/login`)
+
+Missing or invalid credentials return `401 Unauthorized` with `WWW-Authenticate: Bearer realm="wx-db"`.
+
+- **`POST /api/auth/login`** — Body: `{"token": "<token>"}`. Verifies the token and sets an `HttpOnly; SameSite=Strict` `wx_db_token` cookie (30 days).
+- **`POST /api/auth/logout`** — Clears the `wx_db_token` cookie.
+
+#### Integrating with Caddy + Tinyauth (Zero-Prompt Web UI + Bearer API)
+
+Place Caddy with TLS in front of `wx-db` so browsers authenticate seamlessly via your existing `tinyauth` `forward_auth` while external projects call the API directly with `Authorization: Bearer <token>`:
+
+```caddyfile
+@wxdb host wx.example.com
+handle @wxdb {
+    @has_token header Authorization Bearer*
+    handle @has_token {
+        reverse_proxy http://<archive-host>:8787
+    }
+    handle {
+        import tinyauth
+        reverse_proxy http://<archive-host>:8787 {
+            header_up Authorization "Bearer <WX_DB_API_TOKEN>"
+        }
+    }
+}
+```
+
+When `WX_DB_API_TOKEN` is **not** set, the server runs unauthenticated plaintext HTTP intended strictly for `127.0.0.1` loopback use.
 
 ---
 

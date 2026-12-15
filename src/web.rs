@@ -14,8 +14,9 @@ use std::{
 use anyhow::Result;
 use axum::{
     body::Bytes,
-    extract::{Path as AxumPath, Query as AxumQuery, State},
-    http::{HeaderMap, StatusCode},
+    extract::{Path as AxumPath, Query as AxumQuery, Request, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    middleware::{self, Next},
     response::{Html, IntoResponse, Json, Response},
     routing::{get, post},
     Router,
@@ -38,20 +39,25 @@ struct WebState {
     search: Mutex<Option<SearchReader>>,
     contacts: Mutex<ContactIndex>,
     derivatives: DerivativeCache,
+    api_token: Option<String>,
 }
 
 impl WebState {
-    fn open(root: PathBuf) -> Result<Arc<Self>> {
+    fn open(root: PathBuf, api_token: Option<String>) -> Result<Arc<Self>> {
         let paths = ArchivePaths::new(&root);
         let db = ArchiveDb::open_readonly(&root)?;
         let search = SearchReader::open(&paths, &db.meta().archive_uid).ok();
         let contacts = ContactIndex::load(db.conn())?;
+        let cleaned_token = api_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
         Ok(Arc::new(Self {
             root,
             paths,
             search: Mutex::new(search),
             contacts: Mutex::new(contacts),
             derivatives: DerivativeCache::default(),
+            api_token: cleaned_token,
         }))
     }
 
@@ -70,9 +76,14 @@ impl WebState {
     }
 }
 
-/// Build the Axum router (exposed publicly so integration tests can drive it directly).
+/// Build the Axum router without authentication (convenience helper for tests and local loopback).
 pub fn build_router(root: PathBuf) -> Result<Router> {
-    let state = WebState::open(root)?;
+    build_router_with_token(root, None)
+}
+
+/// Build the Axum router with optional bearer/cookie API token authentication.
+pub fn build_router_with_token(root: PathBuf, api_token: Option<String>) -> Result<Router> {
+    let state = WebState::open(root, api_token)?;
 
     // Periodic 60-second lightweight reload to release deleted Tantivy segments even while idle.
     let bg = Arc::clone(&state);
@@ -86,6 +97,8 @@ pub fn build_router(root: PathBuf) -> Result<Router> {
 
     Ok(Router::new()
         .route("/", get(|| async { Html(EMBEDDED_UI) }))
+        .route("/api/auth/login", post(api_auth_login))
+        .route("/api/auth/logout", post(api_auth_logout))
         .route("/api/status", get(api_status))
         .route("/api/rooms", get(api_rooms))
         .route("/api/rooms/{room_id}/members", get(api_room_members))
@@ -109,16 +122,129 @@ pub fn build_router(root: PathBuf) -> Result<Router> {
         .route("/api/annotate", post(api_annotate))
         .route("/api/purge-blob", post(api_purge_blob))
         .route("/api/purge-record", post(api_purge_record))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            auth_middleware,
+        ))
         .with_state(state))
 }
 
-/// Start `wx-db web` on a local loopback address (default `127.0.0.1:8787`).
-pub async fn serve(root: PathBuf, bind: SocketAddr) -> Result<()> {
-    let app = build_router(root)?;
+/// Start `wx-db web` on a local loopback or LAN address (default `127.0.0.1:8787`).
+pub async fn serve(root: PathBuf, bind: SocketAddr, api_token: Option<String>) -> Result<()> {
+    let auth_on = api_token.as_deref().is_some_and(|t| !t.trim().is_empty());
+    let app = build_router_with_token(root, api_token)?;
     let listener = tokio::net::TcpListener::bind(bind).await?;
-    eprintln!("wx-db web listening on http://{}", listener.local_addr()?);
+    eprintln!(
+        "wx-db web listening on http://{} (token auth: {})",
+        listener.local_addr()?,
+        if auth_on { "enabled" } else { "disabled" }
+    );
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn extract_request_token(headers: &HeaderMap) -> Option<&str> {
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        let trimmed = auth.trim();
+        if let Some(tok) = trimmed
+            .strip_prefix("Bearer ")
+            .or_else(|| trimmed.strip_prefix("bearer "))
+        {
+            let tok = tok.trim();
+            if !tok.is_empty() {
+                return Some(tok);
+            }
+        }
+    }
+    if let Some(tok) = headers.get("x-api-token").and_then(|v| v.to_str().ok()) {
+        let tok = tok.trim();
+        if !tok.is_empty() {
+            return Some(tok);
+        }
+    }
+    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
+        for part in cookie_hdr.split(';') {
+            if let Some((k, v)) = part.trim().split_once('=') {
+                if k.trim() == "wx_db_token" {
+                    let v = v.trim();
+                    if !v.is_empty() {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn auth_middleware(State(st): State<Arc<WebState>>, req: Request, next: Next) -> Response {
+    let Some(expected) = st.api_token.as_deref() else {
+        return next.run(req).await;
+    };
+    let path = req.uri().path();
+    if path == "/" || path == "/api/auth/login" || path == "/api/auth/logout" {
+        return next.run(req).await;
+    }
+    if let Some(provided) = extract_request_token(req.headers()) {
+        if constant_time_eq(expected.as_bytes(), provided.as_bytes()) {
+            return next.run(req).await;
+        }
+    }
+    (
+        StatusCode::UNAUTHORIZED,
+        [(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Bearer realm=\"wx-db\""),
+        )],
+        "unauthorized",
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct LoginBody {
+    token: String,
+}
+
+async fn api_auth_login(State(st): State<Arc<WebState>>, Json(body): Json<LoginBody>) -> Response {
+    let Some(expected) = st.api_token.as_deref() else {
+        return Json(serde_json::json!({ "ok": true, "auth_enabled": false })).into_response();
+    };
+    if !constant_time_eq(expected.as_bytes(), body.token.trim().as_bytes()) {
+        return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
+    }
+    let cookie = format!(
+        "wx_db_token={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000",
+        expected
+    );
+    let mut resp = Json(serde_json::json!({ "ok": true, "auth_enabled": true })).into_response();
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, val);
+    }
+    resp
+}
+
+async fn api_auth_logout() -> Response {
+    let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_static("wx_db_token=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"),
+    );
+    resp
 }
 
 fn err_resp(err: anyhow::Error) -> Response {

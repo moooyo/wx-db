@@ -505,5 +505,82 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
         .await?;
     assert_eq!(prof["shared_rooms"].as_array().unwrap().len(), 1);
 
+    // 5. Verify optional Bearer / X-API-Token / Cookie token authentication middleware.
+    let auth_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let auth_addr = auth_listener.local_addr()?;
+    let auth_router =
+        web::build_router_with_token(tmp.path().to_path_buf(), Some("secret-tok-123".into()))?;
+    tokio::spawn(async move {
+        let _ = axum::serve(auth_listener, auth_router).await;
+    });
+
+    assert_eq!(
+        client
+            .get(format!("http://{auth_addr}/api/status"))
+            .send()
+            .await?
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .get(format!("http://{auth_addr}/blob/{img_sha}"))
+            .send()
+            .await?
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .get(format!("http://{auth_addr}/api/status"))
+            .header("Authorization", "Bearer wrong")
+            .send()
+            .await?
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .get(format!("http://{auth_addr}/api/status"))
+            .header("Authorization", "Bearer secret-tok-123")
+            .send()
+            .await?
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(format!("http://{auth_addr}/api/status"))
+            .header("X-API-Token", "secret-tok-123")
+            .send()
+            .await?
+            .status(),
+        200
+    );
+    let login = client
+        .post(format!("http://{auth_addr}/api/auth/login"))
+        .json(&serde_json::json!({"token": "secret-tok-123"}))
+        .send()
+        .await?;
+    assert_eq!(login.status(), 200);
+    let set_cookie = login
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()?
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        client
+            .get(format!("http://{auth_addr}/api/status"))
+            .header("Cookie", set_cookie)
+            .send()
+            .await?
+            .status(),
+        200
+    );
+
     Ok(())
 }

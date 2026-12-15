@@ -154,7 +154,12 @@ function renderMarked(text, spans) {
 }
 
 async function init() {
-  const st = await (await fetch('/api/status')).json();
+  const resp = await fetch('/api/status');
+  if (resp.status === 401) {
+    renderTokenLogin();
+    return;
+  }
+  const st = await resp.json();
   document.getElementById('accountLabel').textContent = st.account || '';
   const dot = st.corrupt_blobs > 0 ? 'bad' : (st.articles_pending > 0 ? 'warn' : '');
   document.getElementById('healthBox').innerHTML =
@@ -163,6 +168,35 @@ async function init() {
     `<div>原件 ${st.blobs_present}</div>` +
     `<div>待抓文章 ${st.articles_pending}</div>`;
   await loadRooms();
+}
+
+function renderTokenLogin(errMsg='') {
+  document.getElementById('sidebarList').innerHTML = '';
+  document.getElementById('healthBox').textContent = '需要验证 Token';
+  document.getElementById('content').innerHTML =
+    `<div class="card" style="max-width:420px;margin:48px auto;padding:20px">
+      <h3 style="margin:0 0 8px">🔐 wx-db 访问验证</h3>
+      <p style="font-size:13px;color:var(--muted);margin:0 0 12px">当前服务已开启 API Token 鉴权。通过 Caddy Tinyauth 访问时会自动免密通过；直连请输入 Token：</p>
+      <input id="tokInput" type="password" placeholder="输入 WX_DB_API_TOKEN" style="width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:6px;margin-bottom:10px" onkeydown="if(event.key==='Enter')submitToken()">
+      ${errMsg ? `<div style="color:var(--danger);font-size:12px;margin-bottom:8px">${esc(errMsg)}</div>` : ''}
+      <button class="seg-btn" style="background:var(--accent);color:#fff;padding:8px 16px" onclick="submitToken()">登录</button>
+    </div>`;
+}
+
+async function submitToken() {
+  const token = (document.getElementById('tokInput')?.value || '').trim();
+  if (!token) return;
+  const r = await fetch('/api/auth/login', {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({ token }),
+  });
+  if (r.ok) {
+    document.getElementById('content').innerHTML = '';
+    init();
+  } else {
+    renderTokenLogin('Token 无效，请重试');
+  }
 }
 
 async function loadRooms() {
