@@ -125,14 +125,15 @@ pub async fn run_enrich(db: &mut ArchiveDb, opts: &EnrichOptions) -> Result<Enri
             continue;
         }
 
-        // For voice transcription, decode WeChat SILK blobs into a temporary 16 kHz mono WAV
-        // so standard Whisper CLI / HTTP engines can transcribe directly without SILK support.
-        let _wav_guard;
+        // Normalize WeChat-specific formats before handing to external AI engines:
+        // - `transcript`: SILK v3 -> temporary 16 kHz mono WAV
+        // - `ocr`: raw Annex-B HEVC (WXGF) / HEIC -> temporary PNG
+        let _tmp_guard;
         let effective_path: &Path = if opts.kind == "transcript" && is_silk_file(&path) {
             match decode_silk_to_wav16k(&path) {
                 Ok(tmp_wav) => {
-                    _wav_guard = Some(tmp_wav);
-                    _wav_guard.as_ref().unwrap().path()
+                    _tmp_guard = Some(tmp_wav);
+                    _tmp_guard.as_ref().unwrap().path()
                 }
                 Err(err) => {
                     state
@@ -142,8 +143,22 @@ pub async fn run_enrich(db: &mut ArchiveDb, opts: &EnrichOptions) -> Result<Enri
                     continue;
                 }
             }
+        } else if opts.kind == "ocr" && is_hevc_or_heic(&path) {
+            match decode_image_to_png(&path) {
+                Ok(tmp_png) => {
+                    _tmp_guard = Some(tmp_png);
+                    _tmp_guard.as_ref().unwrap().path()
+                }
+                Err(err) => {
+                    state
+                        .enrich_attempts
+                        .insert(attempt_key, format!("err:img-decode:{err}"));
+                    report.failed += 1;
+                    continue;
+                }
+            }
         } else {
-            _wav_guard = None;
+            _tmp_guard = None;
             &path
         };
 
@@ -323,4 +338,32 @@ fn decode_silk_to_wav16k(src: &Path) -> Result<tempfile::NamedTempFile> {
         .context("failed to invoke ffmpeg")?;
     ensure!(ff.success(), "ffmpeg WAV conversion exited with {ff}");
     Ok(wav_tmp)
+}
+
+fn is_hevc_or_heic(path: &Path) -> bool {
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 16];
+    let Ok(n) = std::io::Read::read(&mut f, &mut head) else {
+        return false;
+    };
+    let h = &head[..n];
+    h.starts_with(&[0x00, 0x00, 0x00, 0x01])
+        || (h.len() >= 12
+            && &h[4..8] == b"ftyp"
+            && matches!(&h[8..12], b"heic" | b"heix" | b"mif1"))
+}
+
+fn decode_image_to_png(src: &Path) -> Result<tempfile::NamedTempFile> {
+    let png_tmp = tempfile::Builder::new().suffix(".png").tempfile()?;
+    let ff = Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-i"])
+        .arg(src)
+        .args(["-frames:v", "1"])
+        .arg(png_tmp.path())
+        .status()
+        .context("failed to invoke ffmpeg")?;
+    ensure!(ff.success(), "ffmpeg PNG conversion exited with {ff}");
+    Ok(png_tmp)
 }

@@ -10,9 +10,12 @@ import subprocess
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFile
 from rapidocr_onnxruntime import RapidOCR
+
+ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 WHISPER_BIN = os.environ.get("WHISPER_BIN", "/usr/local/bin/whisper-cli")
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "/models/ggml-small-q5_1.bin")
@@ -31,8 +34,14 @@ def get_ocr():
 
 
 def run_ocr(raw_bytes: bytes) -> dict:
-    img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
-    result, _ = get_ocr()(np.array(img))
+    # OpenCV imdecode tolerates trailing padding bytes after PNG IEND / JPEG EOI.
+    arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+    bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if bgr is not None:
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    else:
+        rgb = np.array(Image.open(io.BytesIO(raw_bytes)).convert("RGB"))
+    result, _ = get_ocr()(rgb)
     if not result:
         return {"text": ""}
     lines = [str(item[1]).strip() for item in result if len(item) >= 2 and str(item[1]).strip()]
