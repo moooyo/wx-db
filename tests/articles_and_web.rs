@@ -20,11 +20,13 @@ use wx_db::{
         import, render,
     },
     db::{
-        ArchiveDb, ArticleInput, AttachmentInput, ContactInput, IngestRecord, MessageInput,
-        MomentInput, TransferInput,
+        ArchiveDb, ArticleInput, AttachmentInput, ContactInput, EmoticonInput,
+        EmoticonPackageInput, FriendRequestInput, IngestRecord, MessageInput, MomentInput,
+        MomentNotificationInput, RoomMembersInput, SolitaireInput, TransferInput,
     },
     enrich::{self, EnrichOptions},
     objects, search, web,
+    wechat::emoticons::{self as em_fetch, EmoticonFetchPolicy},
 };
 
 fn minimal_png() -> Vec<u8> {
@@ -117,26 +119,74 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
         IngestRecord::Contact(ContactInput {
             handle: "wxid_u1".into(),
             kind: "person".into(),
-            alias_id: None,
             nickname: Some("小一".into()),
             remark: Some("陈一".into()),
             avatar_sha256: Some(img_sha.clone()),
-            announcement: None,
-            labels_json: None,
-            room_nicknames: vec![],
-            raw_json: None,
+            ..Default::default()
         }),
         IngestRecord::Contact(ContactInput {
             handle: "room_a".into(),
             kind: "group".into(),
-            alias_id: None,
             nickname: Some("核心讨论群".into()),
-            remark: None,
             avatar_sha256: Some(img_sha.clone()),
             announcement: Some("欢迎新人".into()),
+            owner: Some("wxid_u1".into()),
+            ..Default::default()
+        }),
+        IngestRecord::RoomMembers(RoomMembersInput {
+            room_id: "room_a".into(),
+            members: vec![("wxid_u1".into(), Some("群主一".into()))],
+        }),
+        IngestRecord::EmoticonPackage(EmoticonPackageInput {
+            package_id: "pkg_demo".into(),
+            name: Some("测试套包".into()),
+            author: None,
+            introduction: None,
+            copyright: None,
+            icon_url: None,
+            panel_url: None,
+            install_ts: Some(1_700_000_000),
+        }),
+        IngestRecord::Emoticon(EmoticonInput {
+            md5: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            package_id: Some("pkg_demo".into()),
+            caption: Some("点赞".into()),
+            emoticon_type: Some(1),
+            blob_sha256: None,
+            cdn_url: Some(format!("{base}/img1.png")),
+            thumb_url: None,
+            encrypt_url: None,
+            aes_key: None,
+        }),
+        IngestRecord::Solitaire(SolitaireInput {
+            sid: "s_1".into(),
+            room_id: Some("room_a".into()),
+            title: Some("接龙测试".into()),
+            header: None,
+            footer: None,
+            content: "1. 陈一".into(),
+            active_ts: Some(1_700_000_850),
+        }),
+        IngestRecord::FriendRequest(FriendRequestInput {
+            username: "wxid_u1".into(),
+            req_type: Some(1),
+            ts: 1_700_000_100,
+            content: Some("请通过".into()),
+            is_sender: false,
+            scene: Some(3),
+            remark: None,
             labels_json: None,
-            room_nicknames: vec![],
-            raw_json: None,
+        }),
+        IngestRecord::MomentNotification(MomentNotificationInput {
+            local_id: 12,
+            feed_id: Some("99001".into()),
+            notif_type: Some(1),
+            ts: 1_700_000_920,
+            from_user: Some("wxid_u1".into()),
+            from_nick: Some("小一".into()),
+            to_user: None,
+            to_nick: None,
+            content: None,
         }),
         IngestRecord::Moment(MomentInput {
             tid: "99001".into(),
@@ -269,6 +319,20 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
     img_online.store(true, Ordering::SeqCst);
     let r2 = fetch::fetch_pending(&mut db, &policy, 10).await?;
     assert_eq!(r2.completed, 1);
+
+    // Fetch pending emoticon original from local mock CDN into `objects/`.
+    let em_rep = em_fetch::fetch_pending(
+        &mut db,
+        &EmoticonFetchPolicy {
+            allowed_hosts: vec!["127.0.0.1".into()],
+            delay_ms: 0,
+            ..Default::default()
+        },
+        10,
+    )
+    .await?;
+    assert_eq!(em_rep.downloaded, 1);
+    assert_eq!(em_rep.remaining, 0);
 
     // Render offline HTML: must reference `/blob/<sha256>` and contain ZERO external `http://` image URLs!
     let art1_id: i64 = db.conn().query_row(
@@ -416,6 +480,30 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
         .json()
         .await?;
     assert_eq!(transfers_json.as_array().unwrap().len(), 1);
+
+    for (path, expected_len) in [
+        ("/api/rooms/room_a/members", 1usize),
+        ("/api/emoticons/packages", 1),
+        ("/api/emoticons", 1),
+        ("/api/solitaires", 1),
+        ("/api/friend-requests", 1),
+        ("/api/moment-notifications", 1),
+    ] {
+        let arr: serde_json::Value = client
+            .get(format!("http://{web_addr}{path}"))
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert_eq!(arr.as_array().unwrap().len(), expected_len, "path {path}");
+    }
+    let prof: serde_json::Value = client
+        .get(format!("http://{web_addr}/api/contacts/wxid_u1/profile"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(prof["shared_rooms"].as_array().unwrap().len(), 1);
 
     Ok(())
 }

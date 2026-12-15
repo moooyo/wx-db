@@ -82,6 +82,16 @@ enum Cmd {
         #[arg(long, default_value_t = 5000)]
         max_delay_ms: u64,
     },
+    /// Download archived emoticon originals politely from allowlisted WeChat CDN hosts into `objects/`.
+    FetchEmoticons {
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[arg(long, default_value_t = 150)]
+        delay_ms: u64,
+        /// Also harvest `<emoji cdnurl=...>` from archived `msg_type=47` chat messages before fetching.
+        #[arg(long)]
+        seed_from_messages: bool,
+    },
     /// macOS WeChat 4.2.1 read-only collector, diagnostics, and SSH/rsync sync.
     Wechat {
         #[command(subcommand)]
@@ -373,6 +383,27 @@ async fn main() -> Result<()> {
             };
             let rep = article_fetch::fetch_pending(&mut db, &policy, limit).await?;
             print_json(&rep)
+        }
+        Cmd::FetchEmoticons {
+            limit,
+            delay_ms,
+            seed_from_messages,
+        } => {
+            let mut db = ArchiveDb::open(&cli.root)?;
+            let seeded = if seed_from_messages {
+                wechat::emoticons::seed_from_messages(&mut db)?
+            } else {
+                0
+            };
+            let policy = wechat::emoticons::EmoticonFetchPolicy {
+                delay_ms,
+                ..Default::default()
+            };
+            let rep = wechat::emoticons::fetch_pending(&mut db, &policy, limit).await?;
+            print_json(&serde_json::json!({
+                "seeded_from_messages": seeded,
+                "fetch": rep,
+            }))
         }
         Cmd::Wechat { sub } => match sub {
             WechatCmd::KeySet { account, hex } => {

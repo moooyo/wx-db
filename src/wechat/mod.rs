@@ -1,6 +1,7 @@
 //! macOS WeChat 4.2.1 collector: plain-file spool (`state.json` + transient `outbox/` + `staged/`),
 //! read-only `doctor`, standalone `collect`, and `rsync` + `ssh wx-db ingest` two-step `sync`.
 pub mod crypto;
+pub mod emoticons;
 pub mod extract;
 pub mod keychain;
 pub mod media;

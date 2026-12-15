@@ -45,18 +45,36 @@ CREATE TABLE blobs (
 ) STRICT;
 
 CREATE TABLE contacts (
-    handle        TEXT PRIMARY KEY,
-    kind          TEXT NOT NULL DEFAULT 'person'
-                  CHECK (kind IN ('person', 'group', 'biz', 'service')),
-    alias_id      TEXT,
-    nickname      TEXT,
-    remark        TEXT,
-    avatar_sha256 TEXT REFERENCES blobs(sha256),
-    announcement  TEXT,
-    labels_json   TEXT,
-    raw_json      TEXT,
-    updated_ms    INTEGER NOT NULL
+    handle              TEXT PRIMARY KEY,
+    kind                TEXT NOT NULL DEFAULT 'person'
+                        CHECK (kind IN ('person', 'group', 'biz', 'service')),
+    alias_id            TEXT,
+    nickname            TEXT,
+    remark              TEXT,
+    avatar_sha256       TEXT REFERENCES blobs(sha256),
+    announcement        TEXT,
+    announcement_editor TEXT,
+    announcement_ts     INTEGER,
+    owner               TEXT,
+    signature           TEXT,
+    region              TEXT,
+    labels_json         TEXT,
+    extra_json          TEXT,
+    pinned_ts           INTEGER,
+    is_hidden           INTEGER NOT NULL DEFAULT 0,
+    draft               TEXT,
+    raw_json            TEXT,
+    updated_ms          INTEGER NOT NULL
 ) STRICT;
+
+CREATE TABLE room_members (
+    room_id      TEXT NOT NULL,
+    member_id    TEXT NOT NULL,
+    display_name TEXT,
+    updated_ms   INTEGER NOT NULL,
+    PRIMARY KEY (room_id, member_id)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX idx_room_members_member ON room_members (member_id);
 
 CREATE TABLE contact_aliases (
     handle        TEXT NOT NULL,
@@ -179,6 +197,72 @@ CREATE TABLE transfers (
     raw_json      TEXT,
     updated_ms    INTEGER NOT NULL
 ) STRICT;
+CREATE INDEX idx_transfers_room_srv ON transfers (room_id, server_id) WHERE server_id IS NOT NULL;
+
+CREATE TABLE friend_requests (
+    id          INTEGER PRIMARY KEY,
+    username    TEXT NOT NULL,
+    req_type    INTEGER,
+    ts          INTEGER NOT NULL,
+    content     TEXT,
+    is_sender   INTEGER NOT NULL DEFAULT 0,
+    scene       INTEGER,
+    remark      TEXT,
+    labels_json TEXT,
+    updated_ms  INTEGER NOT NULL,
+    UNIQUE(username, ts)
+) STRICT;
+
+CREATE TABLE moment_notifications (
+    id          INTEGER PRIMARY KEY,
+    local_id    INTEGER NOT NULL UNIQUE,
+    feed_id     TEXT,
+    notif_type  INTEGER,
+    ts          INTEGER NOT NULL,
+    from_user   TEXT,
+    from_nick   TEXT,
+    to_user     TEXT,
+    to_nick     TEXT,
+    content     TEXT,
+    updated_ms  INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE solitaires (
+    sid         TEXT PRIMARY KEY,
+    room_id     TEXT,
+    title       TEXT,
+    header      TEXT,
+    footer      TEXT,
+    content     TEXT NOT NULL DEFAULT '',
+    active_ts   INTEGER,
+    updated_ms  INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE emoticon_packages (
+    package_id   TEXT PRIMARY KEY,
+    name         TEXT,
+    author       TEXT,
+    introduction TEXT,
+    copyright    TEXT,
+    icon_url     TEXT,
+    panel_url    TEXT,
+    install_ts   INTEGER,
+    updated_ms   INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE emoticons (
+    md5           TEXT PRIMARY KEY,
+    package_id    TEXT,
+    caption       TEXT,
+    emoticon_type INTEGER,
+    blob_sha256   TEXT REFERENCES blobs(sha256),
+    cdn_url       TEXT,
+    thumb_url     TEXT,
+    encrypt_url   TEXT,
+    aes_key       TEXT,
+    updated_ms    INTEGER NOT NULL
+) STRICT;
+CREATE INDEX idx_emoticons_pkg ON emoticons (package_id) WHERE package_id IS NOT NULL;
 
 CREATE TABLE purge_blocklist (
     entity_kind TEXT NOT NULL,
@@ -533,6 +617,34 @@ impl ArchiveDb {
                 IngestRecord::Transfer(t) => {
                     upsert_transfer_tx(&tx, t, now)?;
                     stats.transfers_upserted += 1;
+                }
+                IngestRecord::RoomMembers(rm) => {
+                    upsert_room_members_tx(&tx, rm, now)?;
+                    stats.room_members_upserted += rm.members.len();
+                }
+                IngestRecord::SessionMeta(sm) => {
+                    upsert_session_meta_tx(&tx, sm, now)?;
+                    stats.sessions_upserted += 1;
+                }
+                IngestRecord::FriendRequest(fr) => {
+                    upsert_friend_request_tx(&tx, fr, now)?;
+                    stats.friend_requests_upserted += 1;
+                }
+                IngestRecord::MomentNotification(mn) => {
+                    upsert_moment_notification_tx(&tx, mn, now)?;
+                    stats.moment_notifications_upserted += 1;
+                }
+                IngestRecord::Solitaire(sol) => {
+                    upsert_solitaire_tx(&tx, sol, now)?;
+                    stats.solitaires_upserted += 1;
+                }
+                IngestRecord::EmoticonPackage(ep) => {
+                    upsert_emoticon_package_tx(&tx, ep, now)?;
+                    stats.emoticon_packages_upserted += 1;
+                }
+                IngestRecord::Emoticon(em) => {
+                    upsert_emoticon_tx(&tx, em, &blocked_blobs, now)?;
+                    stats.emoticons_upserted += 1;
                 }
             }
         }
@@ -1024,12 +1136,24 @@ impl ArchiveDb {
                     COALESCE(c.kind, 'person') AS kind,
                     c.avatar_sha256,
                     c.announcement,
+                    c.announcement_editor,
+                    c.announcement_ts,
+                    c.owner,
+                    c.signature,
+                    c.region,
+                    c.labels_json,
+                    c.pinned_ts,
+                    COALESCE(c.is_hidden, 0) AS is_hidden,
+                    c.draft,
+                    (SELECT COUNT(*) FROM room_members rm WHERE rm.room_id = m.room_id) AS member_count,
                     COUNT(*) AS msg_count,
                     MAX(m.sent_ts) AS last_ts
              FROM messages m
              LEFT JOIN contacts c ON c.handle = m.room_id
              GROUP BY m.room_id
-             ORDER BY last_ts DESC
+             ORDER BY (CASE WHEN c.pinned_ts IS NOT NULL AND c.pinned_ts > 0 THEN 1 ELSE 0 END) DESC,
+                      COALESCE(c.pinned_ts, 0) DESC,
+                      last_ts DESC
              LIMIT ?1",
         )?;
         let mut rows = stmt.query([limit as i64])?;
@@ -1041,11 +1165,348 @@ impl ArchiveDb {
                 kind: r.get(2)?,
                 avatar_sha256: r.get(3)?,
                 announcement: r.get(4)?,
-                message_count: r.get(5)?,
-                last_ts: r.get(6)?,
+                announcement_editor: r.get(5)?,
+                announcement_ts: r.get(6)?,
+                owner: r.get(7)?,
+                signature: r.get(8)?,
+                region: r.get(9)?,
+                labels_json: r.get(10)?,
+                pinned_ts: r.get(11)?,
+                is_hidden: r.get::<_, i64>(12)? != 0,
+                draft: r.get(13)?,
+                member_count: r.get(14)?,
+                message_count: r.get(15)?,
+                last_ts: r.get(16)?,
             });
         }
         Ok(out)
+    }
+
+    pub fn list_room_members(&self, room_id: &str) -> Result<Vec<RoomMemberRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT rm.member_id,
+                    COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), rm.member_id) AS display_name,
+                    rm.display_name AS room_nick,
+                    c.avatar_sha256,
+                    CASE WHEN g.owner = rm.member_id THEN 1 ELSE 0 END AS is_owner
+             FROM room_members rm
+             LEFT JOIN contacts c ON c.handle = rm.member_id
+             LEFT JOIN contacts g ON g.handle = rm.room_id
+             WHERE rm.room_id = ?1
+             ORDER BY is_owner DESC, display_name ASC",
+        )?;
+        let mut rows = stmt.query([room_id])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(RoomMemberRow {
+                member_id: r.get(0)?,
+                display_name: r.get(1)?,
+                room_nickname: r.get(2)?,
+                avatar_sha256: r.get(3)?,
+                is_owner: r.get::<_, i64>(4)? != 0,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn contact_profile(&self, handle: &str) -> Result<Option<ContactProfile>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT handle, kind, alias_id, nickname, remark, avatar_sha256, signature, region, labels_json, extra_json
+                 FROM contacts WHERE handle = ?1",
+                [handle],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, Option<String>>(8)?,
+                        r.get::<_, Option<String>>(9)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            handle,
+            kind,
+            alias_id,
+            nickname,
+            remark,
+            avatar_sha256,
+            signature,
+            region,
+            labels_json,
+            extra_json,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT rm.room_id, COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), rm.room_id)
+             FROM room_members rm
+             LEFT JOIN contacts c ON c.handle = rm.room_id
+             WHERE rm.member_id = ?1
+             ORDER BY 2 ASC",
+        )?;
+        let shared_rooms: Vec<(String, String)> = stmt
+            .query_map([&handle], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(Some(ContactProfile {
+            handle,
+            kind,
+            alias_id,
+            nickname,
+            remark,
+            avatar_sha256,
+            signature,
+            region,
+            labels_json,
+            extra_json,
+            shared_rooms,
+        }))
+    }
+
+    pub fn transfer_status_map(&self) -> Result<HashMap<(String, i64), (String, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT room_id, server_id, kind, COALESCE(status_code, 0)
+             FROM transfers WHERE room_id IS NOT NULL AND server_id IS NOT NULL",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut map = HashMap::new();
+        while let Some(r) = rows.next()? {
+            map.insert((r.get(0)?, r.get(1)?), (r.get(2)?, r.get(3)?));
+        }
+        Ok(map)
+    }
+
+    pub fn emoticon_blob_map(&self) -> Result<HashMap<String, String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT md5, blob_sha256 FROM emoticons WHERE blob_sha256 IS NOT NULL")?;
+        let mut rows = stmt.query([])?;
+        let mut map = HashMap::new();
+        while let Some(r) = rows.next()? {
+            map.insert(r.get::<_, String>(0)?.to_ascii_lowercase(), r.get(1)?);
+        }
+        Ok(map)
+    }
+
+    /// Resolve `<emoji md5="...">` -> archived `emoticons.blob_sha256` for a batch of sticker messages.
+    pub fn message_sticker_blobs(&self, rows: &[MessageRow]) -> Result<HashMap<i64, String>> {
+        let sticker_ids: Vec<i64> = rows
+            .iter()
+            .filter(|m| m.msg_type == 47 || (m.msg_type == 49 && m.sub_type == 8))
+            .map(|m| m.id)
+            .collect();
+        if sticker_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let em_map = self.emoticon_blob_map()?;
+        if em_map.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut out = HashMap::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT raw_json FROM messages WHERE id = ?1")?;
+        for id in sticker_ids {
+            if let Ok(raw) = stmt.query_row([id], |r| r.get::<_, String>(0)) {
+                let body = serde_json::from_str::<serde_json::Value>(&raw)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("content")
+                            .and_then(|c| c.as_str())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or(raw);
+                if let Some(md5) = crate::wechat::emoticons::extract_xml_attr(&body, "md5") {
+                    if let Some(sha) = em_map.get(&md5.to_ascii_lowercase()) {
+                        out.insert(id, sha.clone());
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_emoticon_packages(&self) -> Result<Vec<EmoticonPackageRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.package_id, p.name, p.author, p.introduction, p.copyright, p.icon_url, p.install_ts,
+                    (SELECT COUNT(*) FROM emoticons e WHERE e.package_id = p.package_id) AS item_count
+             FROM emoticon_packages p
+             ORDER BY COALESCE(p.install_ts, 0) DESC, p.name ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(EmoticonPackageRow {
+                package_id: r.get(0)?,
+                name: r.get(1)?,
+                author: r.get(2)?,
+                introduction: r.get(3)?,
+                copyright: r.get(4)?,
+                icon_url: r.get(5)?,
+                install_ts: r.get(6)?,
+                item_count: r.get(7)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_emoticons(
+        &self,
+        package_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<EmoticonRow>> {
+        let mut out = Vec::new();
+        if let Some(pid) = package_id {
+            let mut stmt = self.conn.prepare(
+                "SELECT md5, package_id, caption, emoticon_type, blob_sha256, cdn_url, thumb_url
+                 FROM emoticons WHERE package_id = ?1 ORDER BY updated_ms DESC LIMIT ?2",
+            )?;
+            let mut rows = stmt.query(params![pid, limit as i64])?;
+            while let Some(r) = rows.next()? {
+                out.push(EmoticonRow {
+                    md5: r.get(0)?,
+                    package_id: r.get(1)?,
+                    caption: r.get(2)?,
+                    emoticon_type: r.get(3)?,
+                    blob_sha256: r.get(4)?,
+                    cdn_url: r.get(5)?,
+                    thumb_url: r.get(6)?,
+                });
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT md5, package_id, caption, emoticon_type, blob_sha256, cdn_url, thumb_url
+                 FROM emoticons ORDER BY (blob_sha256 IS NOT NULL) DESC, updated_ms DESC LIMIT ?1",
+            )?;
+            let mut rows = stmt.query([limit as i64])?;
+            while let Some(r) = rows.next()? {
+                out.push(EmoticonRow {
+                    md5: r.get(0)?,
+                    package_id: r.get(1)?,
+                    caption: r.get(2)?,
+                    emoticon_type: r.get(3)?,
+                    blob_sha256: r.get(4)?,
+                    cdn_url: r.get(5)?,
+                    thumb_url: r.get(6)?,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_solitaires(&self, limit: usize) -> Result<Vec<SolitaireRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.sid, s.room_id,
+                    COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), s.room_id) AS room_title,
+                    s.title, s.header, s.footer, s.content, s.active_ts
+             FROM solitaires s
+             LEFT JOIN contacts c ON c.handle = s.room_id
+             ORDER BY COALESCE(s.active_ts, 0) DESC LIMIT ?1",
+        )?;
+        let mut rows = stmt.query([limit as i64])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(SolitaireRow {
+                sid: r.get(0)?,
+                room_id: r.get(1)?,
+                room_title: r.get(2)?,
+                title: r.get(3)?,
+                header: r.get(4)?,
+                footer: r.get(5)?,
+                content: r.get(6)?,
+                active_ts: r.get(7)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_friend_requests(&self, limit: usize) -> Result<Vec<FriendRequestRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.id, f.username,
+                    COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), f.username) AS display_name,
+                    c.avatar_sha256, f.req_type, f.ts, f.content, f.is_sender, f.scene, f.remark, f.labels_json
+             FROM friend_requests f
+             LEFT JOIN contacts c ON c.handle = f.username
+             ORDER BY f.ts DESC LIMIT ?1",
+        )?;
+        let mut rows = stmt.query([limit as i64])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(FriendRequestRow {
+                id: r.get(0)?,
+                username: r.get(1)?,
+                display_name: r.get(2)?,
+                avatar_sha256: r.get(3)?,
+                req_type: r.get(4)?,
+                ts: r.get(5)?,
+                content: r.get(6)?,
+                is_sender: r.get::<_, i64>(7)? != 0,
+                scene: r.get(8)?,
+                remark: r.get(9)?,
+                labels_json: r.get(10)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_moment_notifications(&self, limit: usize) -> Result<Vec<MomentNotificationRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, local_id, feed_id, notif_type, ts, from_user, from_nick, to_user, to_nick, content
+             FROM moment_notifications ORDER BY ts DESC LIMIT ?1",
+        )?;
+        let mut rows = stmt.query([limit as i64])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(MomentNotificationRow {
+                id: r.get(0)?,
+                local_id: r.get(1)?,
+                feed_id: r.get(2)?,
+                notif_type: r.get(3)?,
+                ts: r.get(4)?,
+                from_user: r.get(5)?,
+                from_nick: r.get(6)?,
+                to_user: r.get(7)?,
+                to_nick: r.get(8)?,
+                content: r.get(9)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Record a freshly downloaded emoticon original blob in `blobs` + `emoticons.blob_sha256`.
+    pub fn set_emoticon_blob(
+        &mut self,
+        md5: &str,
+        sha256: &str,
+        bytes: u64,
+        mime: &str,
+    ) -> Result<()> {
+        let now = now_ms();
+        let tx = self.conn.transaction()?;
+        upsert_blob_tx(
+            &tx,
+            sha256,
+            bytes as i64,
+            Some(mime),
+            Some("image"),
+            "present",
+            now,
+        )?;
+        tx.execute(
+            "UPDATE emoticons SET blob_sha256 = ?2, updated_ms = ?3 WHERE md5 = ?1",
+            params![md5.to_ascii_lowercase(), sha256, now],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn contact_display_map(&self) -> Result<HashMap<String, (String, Option<String>)>> {
@@ -1287,6 +1748,13 @@ pub enum IngestRecord {
     Statement(StatementInput),
     Moment(MomentInput),
     Transfer(TransferInput),
+    RoomMembers(RoomMembersInput),
+    SessionMeta(SessionMetaInput),
+    FriendRequest(FriendRequestInput),
+    MomentNotification(MomentNotificationInput),
+    Solitaire(SolitaireInput),
+    EmoticonPackage(EmoticonPackageInput),
+    Emoticon(EmoticonInput),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1357,7 +1825,19 @@ impl IngestRecord {
                     }
                 }
             }
-            IngestRecord::Recall { .. } | IngestRecord::Transfer(_) => {}
+            IngestRecord::Emoticon(em) => {
+                if let Some(sha) = &em.blob_sha256 {
+                    add(sha, None, None, Some("image"));
+                }
+            }
+            IngestRecord::Recall { .. }
+            | IngestRecord::Transfer(_)
+            | IngestRecord::RoomMembers(_)
+            | IngestRecord::SessionMeta(_)
+            | IngestRecord::FriendRequest(_)
+            | IngestRecord::MomentNotification(_)
+            | IngestRecord::Solitaire(_)
+            | IngestRecord::EmoticonPackage(_) => {}
         }
     }
 }
@@ -1381,7 +1861,7 @@ pub struct BlobInput {
     pub enrich_model: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ContactInput {
     pub handle: String,
     #[serde(rename = "contact_kind", default = "default_person_kind")]
@@ -1397,7 +1877,19 @@ pub struct ContactInput {
     #[serde(default)]
     pub announcement: Option<String>,
     #[serde(default)]
+    pub announcement_editor: Option<String>,
+    #[serde(default)]
+    pub announcement_ts: Option<i64>,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub signature: Option<String>,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
     pub labels_json: Option<String>,
+    #[serde(default)]
+    pub extra_json: Option<String>,
     #[serde(default)]
     pub room_nicknames: Vec<(String, String)>,
     #[serde(default)]
@@ -1571,6 +2063,119 @@ fn default_transfer_kind() -> String {
     "transfer".to_string()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomMembersInput {
+    pub room_id: String,
+    /// `(member_handle, optional_room_display_name)`
+    pub members: Vec<(String, Option<String>)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionMetaInput {
+    pub room_id: String,
+    #[serde(default)]
+    pub pinned_ts: Option<i64>,
+    #[serde(default)]
+    pub is_hidden: bool,
+    #[serde(default)]
+    pub draft: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FriendRequestInput {
+    pub username: String,
+    #[serde(default)]
+    pub req_type: Option<i64>,
+    pub ts: i64,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub is_sender: bool,
+    #[serde(default)]
+    pub scene: Option<i64>,
+    #[serde(default)]
+    pub remark: Option<String>,
+    #[serde(default)]
+    pub labels_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MomentNotificationInput {
+    pub local_id: i64,
+    #[serde(default)]
+    pub feed_id: Option<String>,
+    #[serde(default)]
+    pub notif_type: Option<i64>,
+    pub ts: i64,
+    #[serde(default)]
+    pub from_user: Option<String>,
+    #[serde(default)]
+    pub from_nick: Option<String>,
+    #[serde(default)]
+    pub to_user: Option<String>,
+    #[serde(default)]
+    pub to_nick: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SolitaireInput {
+    pub sid: String,
+    #[serde(default)]
+    pub room_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub header: Option<String>,
+    #[serde(default)]
+    pub footer: Option<String>,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub active_ts: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmoticonPackageInput {
+    pub package_id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub introduction: Option<String>,
+    #[serde(default)]
+    pub copyright: Option<String>,
+    #[serde(default)]
+    pub icon_url: Option<String>,
+    #[serde(default)]
+    pub panel_url: Option<String>,
+    #[serde(default)]
+    pub install_ts: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmoticonInput {
+    pub md5: String,
+    #[serde(default)]
+    pub package_id: Option<String>,
+    #[serde(default)]
+    pub caption: Option<String>,
+    #[serde(default)]
+    pub emoticon_type: Option<i64>,
+    #[serde(default)]
+    pub blob_sha256: Option<String>,
+    #[serde(default)]
+    pub cdn_url: Option<String>,
+    #[serde(default)]
+    pub thumb_url: Option<String>,
+    #[serde(default)]
+    pub encrypt_url: Option<String>,
+    #[serde(default)]
+    pub aes_key: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct IngestStats {
     pub blobs_installed: usize,
@@ -1581,6 +2186,13 @@ pub struct IngestStats {
     pub statements_upserted: usize,
     pub moments_upserted: usize,
     pub transfers_upserted: usize,
+    pub room_members_upserted: usize,
+    pub sessions_upserted: usize,
+    pub friend_requests_upserted: usize,
+    pub moment_notifications_upserted: usize,
+    pub solitaires_upserted: usize,
+    pub emoticon_packages_upserted: usize,
+    pub emoticons_upserted: usize,
     pub skipped_blocklisted: usize,
 }
 
@@ -1657,8 +2269,106 @@ pub struct RoomSummary {
     pub kind: String,
     pub avatar_sha256: Option<String>,
     pub announcement: Option<String>,
+    pub announcement_editor: Option<String>,
+    pub announcement_ts: Option<i64>,
+    pub owner: Option<String>,
+    pub signature: Option<String>,
+    pub region: Option<String>,
+    pub labels_json: Option<String>,
+    pub pinned_ts: Option<i64>,
+    pub is_hidden: bool,
+    pub draft: Option<String>,
+    pub member_count: i64,
     pub message_count: i64,
     pub last_ts: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RoomMemberRow {
+    pub member_id: String,
+    pub display_name: String,
+    pub room_nickname: Option<String>,
+    pub avatar_sha256: Option<String>,
+    pub is_owner: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ContactProfile {
+    pub handle: String,
+    pub kind: String,
+    pub alias_id: Option<String>,
+    pub nickname: Option<String>,
+    pub remark: Option<String>,
+    pub avatar_sha256: Option<String>,
+    pub signature: Option<String>,
+    pub region: Option<String>,
+    pub labels_json: Option<String>,
+    pub extra_json: Option<String>,
+    pub shared_rooms: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EmoticonPackageRow {
+    pub package_id: String,
+    pub name: Option<String>,
+    pub author: Option<String>,
+    pub introduction: Option<String>,
+    pub copyright: Option<String>,
+    pub icon_url: Option<String>,
+    pub install_ts: Option<i64>,
+    pub item_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EmoticonRow {
+    pub md5: String,
+    pub package_id: Option<String>,
+    pub caption: Option<String>,
+    pub emoticon_type: Option<i64>,
+    pub blob_sha256: Option<String>,
+    pub cdn_url: Option<String>,
+    pub thumb_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SolitaireRow {
+    pub sid: String,
+    pub room_id: Option<String>,
+    pub room_title: Option<String>,
+    pub title: Option<String>,
+    pub header: Option<String>,
+    pub footer: Option<String>,
+    pub content: String,
+    pub active_ts: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FriendRequestRow {
+    pub id: i64,
+    pub username: String,
+    pub display_name: String,
+    pub avatar_sha256: Option<String>,
+    pub req_type: Option<i64>,
+    pub ts: i64,
+    pub content: Option<String>,
+    pub is_sender: bool,
+    pub scene: Option<i64>,
+    pub remark: Option<String>,
+    pub labels_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MomentNotificationRow {
+    pub id: i64,
+    pub local_id: i64,
+    pub feed_id: Option<String>,
+    pub notif_type: Option<i64>,
+    pub ts: i64,
+    pub from_user: Option<String>,
+    pub from_nick: Option<String>,
+    pub to_user: Option<String>,
+    pub to_nick: Option<String>,
+    pub content: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1868,8 +2578,15 @@ fn upsert_contact_tx(
         _ => "person",
     };
     tx.execute(
-        "INSERT INTO contacts (handle, kind, alias_id, nickname, remark, avatar_sha256, announcement, labels_json, raw_json, updated_ms)
-         VALUES (?1, ?2, NULLIF(?3, ''), NULLIF(?4, ''), NULLIF(?5, ''), ?6, NULLIF(?7, ''), ?8, ?9, ?10)
+        "INSERT INTO contacts (
+           handle, kind, alias_id, nickname, remark, avatar_sha256,
+           announcement, announcement_editor, announcement_ts, owner,
+           signature, region, labels_json, extra_json, raw_json, updated_ms
+         ) VALUES (
+           ?1, ?2, NULLIF(?3, ''), NULLIF(?4, ''), NULLIF(?5, ''), ?6,
+           NULLIF(?7, ''), NULLIF(?8, ''), ?9, NULLIF(?10, ''),
+           NULLIF(?11, ''), NULLIF(?12, ''), ?13, ?14, ?15, ?16
+         )
          ON CONFLICT(handle) DO UPDATE SET
            kind = excluded.kind,
            alias_id = COALESCE(excluded.alias_id, contacts.alias_id),
@@ -1877,7 +2594,13 @@ fn upsert_contact_tx(
            remark = COALESCE(excluded.remark, contacts.remark),
            avatar_sha256 = COALESCE(excluded.avatar_sha256, contacts.avatar_sha256),
            announcement = COALESCE(excluded.announcement, contacts.announcement),
+           announcement_editor = COALESCE(excluded.announcement_editor, contacts.announcement_editor),
+           announcement_ts = COALESCE(excluded.announcement_ts, contacts.announcement_ts),
+           owner = COALESCE(excluded.owner, contacts.owner),
+           signature = COALESCE(excluded.signature, contacts.signature),
+           region = COALESCE(excluded.region, contacts.region),
            labels_json = COALESCE(excluded.labels_json, contacts.labels_json),
+           extra_json = COALESCE(excluded.extra_json, contacts.extra_json),
            raw_json = COALESCE(excluded.raw_json, contacts.raw_json),
            updated_ms = excluded.updated_ms",
         params![
@@ -1888,7 +2611,13 @@ fn upsert_contact_tx(
             c.remark.as_deref().unwrap_or(""),
             avatar,
             c.announcement.as_deref().unwrap_or(""),
+            c.announcement_editor.as_deref().unwrap_or(""),
+            c.announcement_ts,
+            c.owner.as_deref().unwrap_or(""),
+            c.signature.as_deref().unwrap_or(""),
+            c.region.as_deref().unwrap_or(""),
             c.labels_json,
+            c.extra_json,
             c.raw_json,
             now
         ],
@@ -2385,17 +3114,122 @@ fn ensure_extensions(conn: &Connection) -> Result<()> {
             modified_ts   INTEGER,
             raw_json      TEXT,
             updated_ms    INTEGER NOT NULL
-         ) STRICT;",
+         ) STRICT;
+         CREATE INDEX IF NOT EXISTS idx_transfers_room_srv ON transfers (room_id, server_id) WHERE server_id IS NOT NULL;
+         CREATE TABLE IF NOT EXISTS room_members (
+            room_id      TEXT NOT NULL,
+            member_id    TEXT NOT NULL,
+            display_name TEXT,
+            updated_ms   INTEGER NOT NULL,
+            PRIMARY KEY (room_id, member_id)
+         ) STRICT, WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS idx_room_members_member ON room_members (member_id);
+         CREATE TABLE IF NOT EXISTS friend_requests (
+            id          INTEGER PRIMARY KEY,
+            username    TEXT NOT NULL,
+            req_type    INTEGER,
+            ts          INTEGER NOT NULL,
+            content     TEXT,
+            is_sender   INTEGER NOT NULL DEFAULT 0,
+            scene       INTEGER,
+            remark      TEXT,
+            labels_json TEXT,
+            updated_ms  INTEGER NOT NULL,
+            UNIQUE(username, ts)
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS moment_notifications (
+            id          INTEGER PRIMARY KEY,
+            local_id    INTEGER NOT NULL UNIQUE,
+            feed_id     TEXT,
+            notif_type  INTEGER,
+            ts          INTEGER NOT NULL,
+            from_user   TEXT,
+            from_nick   TEXT,
+            to_user     TEXT,
+            to_nick     TEXT,
+            content     TEXT,
+            updated_ms  INTEGER NOT NULL
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS solitaires (
+            sid         TEXT PRIMARY KEY,
+            room_id     TEXT,
+            title       TEXT,
+            header      TEXT,
+            footer      TEXT,
+            content     TEXT NOT NULL DEFAULT '',
+            active_ts   INTEGER,
+            updated_ms  INTEGER NOT NULL
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS emoticon_packages (
+            package_id   TEXT PRIMARY KEY,
+            name         TEXT,
+            author       TEXT,
+            introduction TEXT,
+            copyright    TEXT,
+            icon_url     TEXT,
+            panel_url    TEXT,
+            install_ts   INTEGER,
+            updated_ms   INTEGER NOT NULL
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS emoticons (
+            md5           TEXT PRIMARY KEY,
+            package_id    TEXT,
+            caption       TEXT,
+            emoticon_type INTEGER,
+            blob_sha256   TEXT REFERENCES blobs(sha256),
+            cdn_url       TEXT,
+            thumb_url     TEXT,
+            encrypt_url   TEXT,
+            aes_key       TEXT,
+            updated_ms    INTEGER NOT NULL
+         ) STRICT;
+         CREATE INDEX IF NOT EXISTS idx_emoticons_pkg ON emoticons (package_id) WHERE package_id IS NOT NULL;",
     )?;
     let mut stmt = conn.prepare("PRAGMA table_info(contacts)")?;
     let cols: Vec<String> = stmt
         .query_map([], |r| r.get::<_, String>(1))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    if !cols.iter().any(|c| c == "announcement") {
-        conn.execute("ALTER TABLE contacts ADD COLUMN announcement TEXT", [])?;
-    }
-    if !cols.iter().any(|c| c == "labels_json") {
-        conn.execute("ALTER TABLE contacts ADD COLUMN labels_json TEXT", [])?;
+    drop(stmt);
+    for (col, ddl) in [
+        (
+            "announcement",
+            "ALTER TABLE contacts ADD COLUMN announcement TEXT",
+        ),
+        (
+            "announcement_editor",
+            "ALTER TABLE contacts ADD COLUMN announcement_editor TEXT",
+        ),
+        (
+            "announcement_ts",
+            "ALTER TABLE contacts ADD COLUMN announcement_ts INTEGER",
+        ),
+        ("owner", "ALTER TABLE contacts ADD COLUMN owner TEXT"),
+        (
+            "signature",
+            "ALTER TABLE contacts ADD COLUMN signature TEXT",
+        ),
+        ("region", "ALTER TABLE contacts ADD COLUMN region TEXT"),
+        (
+            "labels_json",
+            "ALTER TABLE contacts ADD COLUMN labels_json TEXT",
+        ),
+        (
+            "extra_json",
+            "ALTER TABLE contacts ADD COLUMN extra_json TEXT",
+        ),
+        (
+            "pinned_ts",
+            "ALTER TABLE contacts ADD COLUMN pinned_ts INTEGER",
+        ),
+        (
+            "is_hidden",
+            "ALTER TABLE contacts ADD COLUMN is_hidden INTEGER NOT NULL DEFAULT 0",
+        ),
+        ("draft", "ALTER TABLE contacts ADD COLUMN draft TEXT"),
+    ] {
+        if !cols.iter().any(|c| c == col) {
+            conn.execute(ddl, [])?;
+        }
     }
     Ok(())
 }
@@ -2497,13 +3331,207 @@ fn upsert_transfer_tx(tx: &Transaction<'_>, t: &TransferInput, now: i64) -> Resu
     Ok(())
 }
 
-/// Count references to `sha256` across ALL reference sites in `archive.db` (including moments).
+fn upsert_room_members_tx(tx: &Transaction<'_>, rm: &RoomMembersInput, now: i64) -> Result<()> {
+    for (member_id, disp) in &rm.members {
+        if member_id.is_empty() {
+            continue;
+        }
+        tx.execute(
+            "INSERT INTO room_members (room_id, member_id, display_name, updated_ms)
+             VALUES (?1, ?2, NULLIF(?3, ''), ?4)
+             ON CONFLICT(room_id, member_id) DO UPDATE SET
+               display_name = COALESCE(excluded.display_name, room_members.display_name),
+               updated_ms = excluded.updated_ms",
+            params![rm.room_id, member_id, disp.as_deref().unwrap_or(""), now],
+        )?;
+    }
+    Ok(())
+}
+
+fn upsert_session_meta_tx(tx: &Transaction<'_>, sm: &SessionMetaInput, now: i64) -> Result<()> {
+    let kind = if sm.room_id.ends_with("@chatroom") {
+        "group"
+    } else if sm.room_id.starts_with("gh_") {
+        "biz"
+    } else {
+        "person"
+    };
+    tx.execute(
+        "INSERT INTO contacts (handle, kind, pinned_ts, is_hidden, draft, updated_ms)
+         VALUES (?1, ?2, ?3, ?4, NULLIF(?5, ''), ?6)
+         ON CONFLICT(handle) DO UPDATE SET
+           pinned_ts = ?3,
+           is_hidden = ?4,
+           draft = NULLIF(?5, ''),
+           updated_ms = excluded.updated_ms",
+        params![
+            sm.room_id,
+            kind,
+            sm.pinned_ts,
+            sm.is_hidden as i64,
+            sm.draft.as_deref().unwrap_or(""),
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+fn upsert_friend_request_tx(tx: &Transaction<'_>, fr: &FriendRequestInput, now: i64) -> Result<()> {
+    tx.execute(
+        "INSERT INTO friend_requests (username, req_type, ts, content, is_sender, scene, remark, labels_json, updated_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(username, ts) DO UPDATE SET
+           content = COALESCE(excluded.content, friend_requests.content),
+           remark = COALESCE(excluded.remark, friend_requests.remark),
+           labels_json = COALESCE(excluded.labels_json, friend_requests.labels_json),
+           updated_ms = excluded.updated_ms",
+        params![
+            fr.username,
+            fr.req_type,
+            fr.ts,
+            fr.content,
+            fr.is_sender as i64,
+            fr.scene,
+            fr.remark,
+            fr.labels_json,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+fn upsert_moment_notification_tx(
+    tx: &Transaction<'_>,
+    mn: &MomentNotificationInput,
+    now: i64,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO moment_notifications (local_id, feed_id, notif_type, ts, from_user, from_nick, to_user, to_nick, content, updated_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(local_id) DO UPDATE SET
+           content = COALESCE(excluded.content, moment_notifications.content),
+           updated_ms = excluded.updated_ms",
+        params![
+            mn.local_id,
+            mn.feed_id,
+            mn.notif_type,
+            mn.ts,
+            mn.from_user,
+            mn.from_nick,
+            mn.to_user,
+            mn.to_nick,
+            mn.content,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+fn upsert_solitaire_tx(tx: &Transaction<'_>, s: &SolitaireInput, now: i64) -> Result<()> {
+    tx.execute(
+        "INSERT INTO solitaires (sid, room_id, title, header, footer, content, active_ts, updated_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(sid) DO UPDATE SET
+           room_id = COALESCE(excluded.room_id, solitaires.room_id),
+           title = COALESCE(excluded.title, solitaires.title),
+           header = COALESCE(excluded.header, solitaires.header),
+           footer = COALESCE(excluded.footer, solitaires.footer),
+           content = CASE WHEN length(excluded.content) >= length(solitaires.content) THEN excluded.content ELSE solitaires.content END,
+           active_ts = MAX(COALESCE(solitaires.active_ts, 0), COALESCE(excluded.active_ts, 0)),
+           updated_ms = excluded.updated_ms",
+        params![
+            s.sid,
+            s.room_id,
+            s.title,
+            s.header,
+            s.footer,
+            s.content,
+            s.active_ts,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+fn upsert_emoticon_package_tx(
+    tx: &Transaction<'_>,
+    ep: &EmoticonPackageInput,
+    now: i64,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO emoticon_packages (package_id, name, author, introduction, copyright, icon_url, panel_url, install_ts, updated_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(package_id) DO UPDATE SET
+           name = COALESCE(excluded.name, emoticon_packages.name),
+           author = COALESCE(excluded.author, emoticon_packages.author),
+           introduction = COALESCE(excluded.introduction, emoticon_packages.introduction),
+           copyright = COALESCE(excluded.copyright, emoticon_packages.copyright),
+           icon_url = COALESCE(excluded.icon_url, emoticon_packages.icon_url),
+           panel_url = COALESCE(excluded.panel_url, emoticon_packages.panel_url),
+           install_ts = COALESCE(excluded.install_ts, emoticon_packages.install_ts),
+           updated_ms = excluded.updated_ms",
+        params![
+            ep.package_id,
+            ep.name,
+            ep.author,
+            ep.introduction,
+            ep.copyright,
+            ep.icon_url,
+            ep.panel_url,
+            ep.install_ts,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+fn upsert_emoticon_tx(
+    tx: &Transaction<'_>,
+    em: &EmoticonInput,
+    blocked_blobs: &BTreeSet<String>,
+    now: i64,
+) -> Result<()> {
+    let sha = em
+        .blob_sha256
+        .as_deref()
+        .filter(|s| !blocked_blobs.contains(*s));
+    tx.execute(
+        "INSERT INTO emoticons (md5, package_id, caption, emoticon_type, blob_sha256, cdn_url, thumb_url, encrypt_url, aes_key, updated_ms)
+         VALUES (?1, NULLIF(?2, ''), NULLIF(?3, ''), ?4, ?5, NULLIF(?6, ''), NULLIF(?7, ''), NULLIF(?8, ''), NULLIF(?9, ''), ?10)
+         ON CONFLICT(md5) DO UPDATE SET
+           package_id = COALESCE(excluded.package_id, emoticons.package_id),
+           caption = COALESCE(excluded.caption, emoticons.caption),
+           emoticon_type = COALESCE(excluded.emoticon_type, emoticons.emoticon_type),
+           blob_sha256 = COALESCE(emoticons.blob_sha256, excluded.blob_sha256),
+           cdn_url = COALESCE(excluded.cdn_url, emoticons.cdn_url),
+           thumb_url = COALESCE(excluded.thumb_url, emoticons.thumb_url),
+           encrypt_url = COALESCE(excluded.encrypt_url, emoticons.encrypt_url),
+           aes_key = COALESCE(excluded.aes_key, emoticons.aes_key),
+           updated_ms = excluded.updated_ms",
+        params![
+            em.md5.to_ascii_lowercase(),
+            em.package_id.as_deref().unwrap_or(""),
+            em.caption.as_deref().unwrap_or(""),
+            em.emoticon_type,
+            sha,
+            em.cdn_url.as_deref().unwrap_or(""),
+            em.thumb_url.as_deref().unwrap_or(""),
+            em.encrypt_url.as_deref().unwrap_or(""),
+            em.aes_key.as_deref().unwrap_or(""),
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+/// Count references to `sha256` across ALL reference sites in `archive.db` (including moments & emoticons).
 fn blob_ref_count_tx(tx: &Transaction<'_>, sha256: &str) -> Result<i64> {
     let count: i64 = tx.query_row(
         "SELECT
            (SELECT COUNT(*) FROM message_attachments WHERE blob_sha256 = ?1) +
            (SELECT COUNT(*) FROM message_attachments WHERE thumb_sha256 = ?1) +
            (SELECT COUNT(*) FROM contacts WHERE avatar_sha256 = ?1) +
+           (SELECT COUNT(*) FROM emoticons WHERE blob_sha256 = ?1) +
            (SELECT COUNT(*) FROM articles WHERE html_sha256 = ?1) +
            (SELECT COUNT(*) FROM articles, json_each(articles.assets_json)
              WHERE articles.assets_json IS NOT NULL AND json_each.value = ?1) +

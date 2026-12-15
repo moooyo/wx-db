@@ -16,7 +16,11 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use crate::{
     articles::push::extract_push_articles,
-    db::{ArticleInput, AttachmentInput, ContactInput, IngestRecord, MessageInput},
+    db::{
+        ArticleInput, AttachmentInput, ContactInput, EmoticonInput, EmoticonPackageInput,
+        FriendRequestInput, IngestRecord, MessageInput, MomentNotificationInput, RoomMembersInput,
+        SessionMetaInput, SolitaireInput,
+    },
     objects,
     wechat::{
         crypto::{decrypt_db_with_wal, DerivedKeyCache},
@@ -127,12 +131,42 @@ pub fn extract_incremental(
     let general_changed =
         since_ts.is_some() || general_stamp.as_ref() != state.shard_stamps.get("general.db");
 
+    let session_db = db_storage.join("session/session.db");
+    let session_stamp = if session_db.exists() {
+        Some(shard_stamp(&session_db)?)
+    } else {
+        None
+    };
+    let session_changed =
+        since_ts.is_some() || session_stamp.as_ref() != state.shard_stamps.get("session.db");
+
+    let emoticon_db = db_storage.join("emoticon/emoticon.db");
+    let emoticon_stamp = if emoticon_db.exists() {
+        Some(shard_stamp(&emoticon_db)?)
+    } else {
+        None
+    };
+    let emoticon_changed =
+        since_ts.is_some() || emoticon_stamp.as_ref() != state.shard_stamps.get("emoticon.db");
+
+    let solitaire_db = db_storage.join("solitaire/solitaire.db");
+    let solitaire_stamp = if solitaire_db.exists() {
+        Some(shard_stamp(&solitaire_db)?)
+    } else {
+        None
+    };
+    let solitaire_changed =
+        since_ts.is_some() || solitaire_stamp.as_ref() != state.shard_stamps.get("solitaire.db");
+
     // Fast path: nothing changed and no pending media upgrades -> zero decryption I/O!
     if changed_shards.is_empty()
         && !contact_changed
         && !head_img_changed
         && !sns_changed
         && !general_changed
+        && !session_changed
+        && !emoticon_changed
+        && !solitaire_changed
         && state.pending_upgrades.is_empty()
     {
         return Ok(out);
@@ -149,9 +183,13 @@ pub fn extract_incremental(
         }
     }
 
-    // 1. Contacts (with avatars, group announcements, labels) & md5(talker) reverse map.
+    // 1. Contacts (avatars, announcements, owner, full room_members, labels, extra_buffer, biz_info)
+    //    & md5(talker) reverse map.
     let mut md5_to_room: HashMap<String, String> = HashMap::new();
-    if contact_db.exists() && (contact_changed || head_img_changed || !changed_shards.is_empty()) {
+    let mut label_names: HashMap<String, String> = HashMap::new();
+    if contact_db.exists()
+        && (contact_changed || head_img_changed || solitaire_changed || !changed_shards.is_empty())
+    {
         let plain = decrypt_db_with_wal(&contact_db, raw_key, &mut key_cache, temp_dir.path())?;
         let conn = open_plain_ro(&plain)?;
         let mut sink = Vec::new();
@@ -160,39 +198,59 @@ pub fn extract_incremental(
             &conn,
             &avatars_by_user,
             &mut md5_to_room,
+            &mut label_names,
             if emit { &mut out.records } else { &mut sink },
         )?;
         if let Some(st) = contact_stamp {
             state.shard_stamps.insert("contact.db".into(), st);
         }
     }
-    let session_db = db_storage.join("session/session.db");
-    if session_db.exists() && !changed_shards.is_empty() {
+    if session_db.exists() && (session_changed || !changed_shards.is_empty()) {
         let plain = decrypt_db_with_wal(&session_db, raw_key, &mut key_cache, temp_dir.path())?;
         let conn = open_plain_ro(&plain)?;
-        populate_session_talkers(&conn, &mut md5_to_room)?;
+        let mut sink = Vec::new();
+        extract_sessions(
+            &conn,
+            &mut md5_to_room,
+            if session_changed {
+                &mut out.records
+            } else {
+                &mut sink
+            },
+        )?;
+        if let Some(st) = session_stamp {
+            state.shard_stamps.insert("session.db".into(), st);
+        }
     }
 
-    // 1b. Emoticon captions from emoticon.db (for readable [表情: caption] display).
+    // 1b. Emoticon captions, store packages, and custom sticker metadata from emoticon.db.
     let mut emoticon_captions: HashMap<String, String> = HashMap::new();
-    let emoticon_db = db_storage.join("emoticon/emoticon.db");
-    if emoticon_db.exists() && !changed_shards.is_empty() {
+    if emoticon_db.exists() && (emoticon_changed || !changed_shards.is_empty()) {
         if let Ok(plain) =
             decrypt_db_with_wal(&emoticon_db, raw_key, &mut key_cache, temp_dir.path())
         {
             if let Ok(conn) = open_plain_ro(&plain) {
                 let _ = load_emoticon_captions(&conn, &mut emoticon_captions);
+                if emoticon_changed {
+                    let _ = extract_emoticons(&conn, &emoticon_captions, &mut out.records);
+                }
+            }
+        }
+        if emoticon_changed {
+            if let Some(st) = emoticon_stamp {
+                state.shard_stamps.insert("emoticon.db".into(), st);
             }
         }
     }
 
-    // 1c. Transfers & red-envelope status from general.db.
+    // 1c. Transfers, red envelopes, and friend requests from general.db.
     if general_db.exists() && general_changed {
         if let Ok(plain) =
             decrypt_db_with_wal(&general_db, raw_key, &mut key_cache, temp_dir.path())
         {
             if let Ok(conn) = open_plain_ro(&plain) {
                 let _ = extract_transfers(&conn, &mut out.records);
+                let _ = extract_friend_requests(&conn, &label_names, &mut out.records);
             }
         }
         if let Some(st) = general_stamp {
@@ -200,7 +258,7 @@ pub fn extract_incremental(
         }
     }
 
-    // 1d. Moments from sns/sns.db + decoded cache/*/Sns media.
+    // 1d. Moments & Moment interaction notifications from sns/sns.db + decoded cache/*/Sns media.
     if sns_db.exists() && sns_changed {
         let plain = decrypt_db_with_wal(&sns_db, raw_key, &mut key_cache, temp_dir.path())?;
         let sns_cache = crate::wechat::sns::index_sns_cache_by_md5(wechat_dir, v2_key, xor_tail);
@@ -210,15 +268,38 @@ pub fn extract_incremental(
             &mut out.records,
             &mut out.staged_blobs,
         )?;
+        if let Ok(conn) = open_plain_ro(&plain) {
+            let _ = extract_moment_notifications(&conn, &mut out.records);
+        }
         if let Some(st) = sns_stamp {
             state.shard_stamps.insert("sns.db".into(), st);
         }
     }
 
-    // 2. Physical media lookup: direct scan of msg/attach + msg/video + hardlink.db + msg/file.
+    // 1e. Group Solitaires from solitaire/solitaire.db.
+    if solitaire_db.exists() && solitaire_changed {
+        if let Ok(plain) =
+            decrypt_db_with_wal(&solitaire_db, raw_key, &mut key_cache, temp_dir.path())
+        {
+            if let Ok(conn) = open_plain_ro(&plain) {
+                let _ = extract_solitaires(&conn, &md5_to_room, &mut out.records);
+            }
+        }
+        if let Some(st) = solitaire_stamp {
+            state.shard_stamps.insert("solitaire.db".into(), st);
+        }
+    }
+
+    // 2. Physical media lookup: msg/attach + msg/video + cache/*/Message/{Bubble,Thumb} + hardlink.db + msg/file.
     let mut hardlink_map: HashMap<String, Vec<PathBuf>> = HashMap::new();
     let mut files_by_name: HashMap<String, PathBuf> = HashMap::new();
-    index_msg_media_dirs(wechat_dir, &mut hardlink_map, &mut files_by_name);
+    let mut msg_thumbs: HashMap<(String, i64), PathBuf> = HashMap::new();
+    index_msg_media_dirs(
+        wechat_dir,
+        &mut hardlink_map,
+        &mut files_by_name,
+        &mut msg_thumbs,
+    );
     let hardlink_db = db_storage.join("hardlink/hardlink.db");
     if hardlink_db.exists() {
         let plain = decrypt_db_with_wal(&hardlink_db, raw_key, &mut key_cache, temp_dir.path())?;
@@ -271,6 +352,7 @@ pub fn extract_incremental(
                 &voice_by_svrid,
                 &hardlink_map,
                 &files_by_name,
+                &msg_thumbs,
                 &emoticon_captions,
                 v2_key,
                 xor_tail,
@@ -329,22 +411,61 @@ fn extract_contacts(
     conn: &Connection,
     avatars_by_user: &HashMap<String, String>,
     md5_to_room: &mut HashMap<String, String>,
+    label_names: &mut HashMap<String, String>,
     records: &mut Vec<IngestRecord>,
 ) -> Result<()> {
     if !table_exists(conn, "contact")? {
         return Ok(());
     }
-    let mut room_members: HashMap<String, Vec<(String, String)>> = HashMap::new();
+
+    // Load friend label dictionary (`contact_label`).
+    if table_exists(conn, "contact_label")? {
+        if let Ok(mut stmt) = conn.prepare("SELECT label_id_, label_name_ FROM contact_label") {
+            if let Ok(mut rows) = stmt.query([]) {
+                while let Ok(Some(r)) = rows.next() {
+                    let lid: String = match r.get_ref(0) {
+                        Ok(rusqlite::types::ValueRef::Integer(n)) => n.to_string(),
+                        Ok(rusqlite::types::ValueRef::Text(b)) => {
+                            String::from_utf8_lossy(b).into_owned()
+                        }
+                        _ => continue,
+                    };
+                    if let Ok(name) = r.get::<_, String>(1) {
+                        let clean = name.trim();
+                        if !clean.is_empty() {
+                            label_names.insert(lid, clean.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut room_member_nicks: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let mut room_nick_lookup: HashMap<(String, String), String> = HashMap::new();
+    let mut room_owners: HashMap<String, String> = HashMap::new();
     if table_exists(conn, "chat_room")? {
-        let mut stmt = conn.prepare("SELECT username, ext_buffer FROM chat_room")?;
+        let has_owner = column_exists(conn, "chat_room", "owner")?;
+        let sql = if has_owner {
+            "SELECT username, owner, ext_buffer FROM chat_room"
+        } else {
+            "SELECT username, NULL, ext_buffer FROM chat_room"
+        };
+        let mut stmt = conn.prepare(sql)?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let room: String = r.get(0)?;
             md5_to_room.insert(md5_hex(&room), room.clone());
-            if let Ok(Some(buf)) = r.get::<_, Option<Vec<u8>>>(1) {
+            if let Ok(Some(owner)) = r.get::<_, Option<String>>(1) {
+                if !owner.is_empty() {
+                    room_owners.insert(room.clone(), owner);
+                }
+            }
+            if let Ok(Some(buf)) = r.get::<_, Option<Vec<u8>>>(2) {
                 for (member, disp) in parse_room_data_proto(&buf) {
                     if !disp.is_empty() {
-                        room_members
+                        room_nick_lookup.insert((room.clone(), member.clone()), disp.clone());
+                        room_member_nicks
                             .entry(member)
                             .or_default()
                             .push((room.clone(), disp));
@@ -354,18 +475,59 @@ fn extract_contacts(
         }
     }
 
-    // Load group announcements from chat_room_info_detail.
-    let mut announcements: HashMap<String, String> = HashMap::new();
-    if table_exists(conn, "chat_room_info_detail")? {
+    // Load full group memberships (`chatroom_member` joined via `name2id` / `chat_room` / `contact`).
+    if table_exists(conn, "chatroom_member")? && table_exists(conn, "name2id")? {
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT username_, announcement_ FROM chat_room_info_detail WHERE announcement_ IS NOT NULL",
+            "SELECT nr.username, nm.username
+             FROM chatroom_member cm
+             JOIN name2id nr ON nr.rowid = cm.room_id
+             JOIN name2id nm ON nm.rowid = cm.member_id",
         ) {
+            let mut by_room: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
+            if let Ok(mut rows) = stmt.query([]) {
+                while let Ok(Some(r)) = rows.next() {
+                    if let (Ok(room), Ok(member)) = (r.get::<_, String>(0), r.get::<_, String>(1)) {
+                        let disp = room_nick_lookup
+                            .get(&(room.clone(), member.clone()))
+                            .cloned();
+                        by_room.entry(room).or_default().push((member, disp));
+                    }
+                }
+            }
+            for (room_id, members) in by_room {
+                if !members.is_empty() {
+                    records.push(IngestRecord::RoomMembers(RoomMembersInput {
+                        room_id,
+                        members,
+                    }));
+                }
+            }
+        }
+    }
+
+    // Load group announcements + editor + publish timestamp from chat_room_info_detail.
+    let mut announcements: HashMap<String, (String, Option<String>, Option<i64>)> = HashMap::new();
+    if table_exists(conn, "chat_room_info_detail")? {
+        let has_editor = column_exists(conn, "chat_room_info_detail", "announcement_editor_")?;
+        let has_ts = column_exists(conn, "chat_room_info_detail", "announcement_publish_time_")?;
+        let sql = format!(
+            "SELECT username_, announcement_, {}, {} FROM chat_room_info_detail WHERE announcement_ IS NOT NULL",
+            if has_editor { "announcement_editor_" } else { "NULL" },
+            if has_ts { "announcement_publish_time_" } else { "NULL" }
+        );
+        if let Ok(mut stmt) = conn.prepare(&sql) {
             if let Ok(mut rows) = stmt.query([]) {
                 while let Ok(Some(r)) = rows.next() {
                     if let (Ok(u), Ok(ann)) = (r.get::<_, String>(0), r.get::<_, String>(1)) {
                         let clean = ann.trim();
                         if !clean.is_empty() {
-                            announcements.insert(u, clean.to_string());
+                            let editor = r
+                                .get::<_, Option<String>>(2)
+                                .ok()
+                                .flatten()
+                                .filter(|s| !s.is_empty());
+                            let ts = r.get::<_, Option<i64>>(3).ok().flatten().filter(|&t| t > 0);
+                            announcements.insert(u, (clean.to_string(), editor, ts));
                         }
                     }
                 }
@@ -373,9 +535,53 @@ fn extract_contacts(
         }
     }
 
-    let mut stmt = conn.prepare(
-        "SELECT username, alias, remark, nick_name FROM contact WHERE username IS NOT NULL",
-    )?;
+    // Load official-account extra metadata from biz_info.
+    let mut biz_extra: HashMap<String, serde_json::Value> = HashMap::new();
+    if table_exists(conn, "biz_info")? {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT username, home_url, brand_info, external_info FROM biz_info WHERE username IS NOT NULL",
+        ) {
+            if let Ok(mut rows) = stmt.query([]) {
+                while let Ok(Some(r)) = rows.next() {
+                    if let Ok(u) = r.get::<_, String>(0) {
+                        let home = r
+                            .get::<_, Option<String>>(1)
+                            .ok()
+                            .flatten()
+                            .filter(|s| !s.is_empty());
+                        let brand = r
+                            .get::<_, Option<String>>(2)
+                            .ok()
+                            .flatten()
+                            .filter(|s| !s.is_empty());
+                        let ext = r
+                            .get::<_, Option<String>>(3)
+                            .ok()
+                            .flatten()
+                            .filter(|s| !s.is_empty());
+                        if home.is_some() || brand.is_some() || ext.is_some() {
+                            biz_extra.insert(
+                                u,
+                                serde_json::json!({
+                                    "home_url": home,
+                                    "brand_info": brand,
+                                    "external_info": ext,
+                                }),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let has_extra = column_exists(conn, "contact", "extra_buffer")?;
+    let sql = if has_extra {
+        "SELECT username, alias, remark, nick_name, extra_buffer FROM contact WHERE username IS NOT NULL"
+    } else {
+        "SELECT username, alias, remark, nick_name, NULL FROM contact WHERE username IS NOT NULL"
+    };
+    let mut stmt = conn.prepare(sql)?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         let username: String = r.get(0)?;
@@ -392,9 +598,48 @@ fn extract_contacts(
         } else {
             "person"
         };
-        let room_nicknames = room_members.remove(&username).unwrap_or_default();
+        let room_nicknames = room_member_nicks.remove(&username).unwrap_or_default();
         let avatar_sha256 = avatars_by_user.get(&username).cloned();
-        let announcement = announcements.remove(&username);
+        let (announcement, announcement_editor, announcement_ts) =
+            match announcements.remove(&username) {
+                Some((a, e, t)) => (Some(a), e, t),
+                None => (None, None, None),
+            };
+        let owner = room_owners.remove(&username);
+        let parsed_extra = r
+            .get::<_, Option<Vec<u8>>>(4)
+            .ok()
+            .flatten()
+            .map(|buf| parse_contact_extra_proto(&buf, label_names));
+
+        let signature = parsed_extra.as_ref().and_then(|e| e.signature.clone());
+        let region = parsed_extra.as_ref().and_then(|e| e.region.clone());
+        let labels_json = parsed_extra.as_ref().and_then(|e| {
+            (!e.labels.is_empty())
+                .then(|| serde_json::to_string(&e.labels).ok())
+                .flatten()
+        });
+        let extra_json = {
+            let mut obj = serde_json::Map::new();
+            if let Some(ex) = parsed_extra {
+                if let Some(desc) = ex.remark_desc {
+                    obj.insert("remark_desc".into(), serde_json::Value::String(desc));
+                }
+                if let Some(ph) = ex.phone {
+                    obj.insert("phone".into(), serde_json::Value::String(ph));
+                }
+                if let Some(bg) = ex.sns_bg_url {
+                    obj.insert("sns_bg_url".into(), serde_json::Value::String(bg));
+                }
+            }
+            if let Some(biz) = biz_extra.remove(&username) {
+                obj.insert("biz_info".into(), biz);
+            }
+            (!obj.is_empty())
+                .then(|| serde_json::to_string(&serde_json::Value::Object(obj)).ok())
+                .flatten()
+        };
+
         records.push(IngestRecord::Contact(ContactInput {
             handle: username,
             kind: kind.into(),
@@ -403,12 +648,90 @@ fn extract_contacts(
             nickname: r.get::<_, Option<String>>(3)?.filter(|s| !s.is_empty()),
             avatar_sha256,
             announcement,
-            labels_json: None,
+            announcement_editor,
+            announcement_ts,
+            owner,
+            signature,
+            region,
+            labels_json,
+            extra_json,
             room_nicknames,
             raw_json: None,
         }));
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct ContactExtraInfo {
+    signature: Option<String>,
+    region: Option<String>,
+    remark_desc: Option<String>,
+    sns_bg_url: Option<String>,
+    phone: Option<String>,
+    labels: Vec<String>,
+}
+
+fn parse_contact_extra_proto(
+    buf: &[u8],
+    label_names: &HashMap<String, String>,
+) -> ContactExtraInfo {
+    let mut info = ContactExtraInfo::default();
+    let mut country = String::new();
+    let mut province = String::new();
+    let mut city = String::new();
+
+    for (fnum, val) in proto_fields(buf) {
+        let ProtoVal::Bytes(slice) = val else {
+            continue;
+        };
+        let Ok(s) = std::str::from_utf8(slice) else {
+            continue;
+        };
+        let clean = s.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        match fnum {
+            4 => info.signature = Some(clean.to_string()),
+            5 => country = clean.to_string(),
+            6 => province = clean.to_string(),
+            7 => city = clean.to_string(),
+            9 if clean.starts_with("http") => info.sns_bg_url = Some(clean.to_string()),
+            14 => info.remark_desc = Some(clean.to_string()),
+            30 => {
+                for raw_id in clean.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+                    let name = label_names
+                        .get(raw_id)
+                        .cloned()
+                        .unwrap_or_else(|| raw_id.to_string());
+                    if !info.labels.contains(&name) {
+                        info.labels.push(name);
+                    }
+                }
+            }
+            33 | 43 if info.phone.is_none() => {
+                let printable: String = clean
+                    .chars()
+                    .filter(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | ' '))
+                    .collect();
+                let p = printable.trim();
+                if p.len() >= 7 {
+                    info.phone = Some(p.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let parts: Vec<&str> = [country.as_str(), province.as_str(), city.as_str()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !parts.is_empty() {
+        info.region = Some(parts.join(" "));
+    }
+    info
 }
 
 fn extract_head_images(
@@ -523,19 +846,323 @@ fn extract_transfers(conn: &Connection, records: &mut Vec<IngestRecord>) -> Resu
     Ok(())
 }
 
-fn populate_session_talkers(
+fn extract_emoticons(
+    conn: &Connection,
+    captions: &HashMap<String, String>,
+    records: &mut Vec<IngestRecord>,
+) -> Result<()> {
+    if table_exists(conn, "kStoreEmoticonPackageTable")? {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT package_id_, package_name_, author_, introduction_, copyright_, store_icon_url_, panel_url_, install_time_
+             FROM kStoreEmoticonPackageTable WHERE package_id_ IS NOT NULL",
+        ) {
+            if let Ok(mut rows) = stmt.query([]) {
+                while let Ok(Some(r)) = rows.next() {
+                    if let Ok(pid) = r.get::<_, String>(0) {
+                        if pid.is_empty() {
+                            continue;
+                        }
+                        records.push(IngestRecord::EmoticonPackage(EmoticonPackageInput {
+                            package_id: pid,
+                            name: r.get(1).ok().flatten().filter(|s: &String| !s.is_empty()),
+                            author: r.get(2).ok().flatten().filter(|s: &String| !s.is_empty()),
+                            introduction: r
+                                .get(3)
+                                .ok()
+                                .flatten()
+                                .filter(|s: &String| !s.is_empty()),
+                            copyright: r.get(4).ok().flatten().filter(|s: &String| !s.is_empty()),
+                            icon_url: r.get(5).ok().flatten().filter(|s: &String| !s.is_empty()),
+                            panel_url: r.get(6).ok().flatten().filter(|s: &String| !s.is_empty()),
+                            install_ts: r.get(7).ok().flatten().filter(|&t| t > 0),
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    if table_exists(conn, "kStoreEmoticonFilesTable")? {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT md5_, package_id_, type_ FROM kStoreEmoticonFilesTable WHERE md5_ IS NOT NULL",
+        ) {
+            if let Ok(mut rows) = stmt.query([]) {
+                while let Ok(Some(r)) = rows.next() {
+                    if let Ok(md5) = r.get::<_, String>(0) {
+                        let key = md5.to_ascii_lowercase();
+                        if key.len() != 32 {
+                            continue;
+                        }
+                        records.push(IngestRecord::Emoticon(EmoticonInput {
+                            caption: captions.get(&key).cloned(),
+                            md5: key,
+                            package_id: r.get(1).ok().flatten().filter(|s: &String| !s.is_empty()),
+                            emoticon_type: r.get(2).ok().flatten(),
+                            blob_sha256: None,
+                            cdn_url: None,
+                            thumb_url: None,
+                            encrypt_url: None,
+                            aes_key: None,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    if table_exists(conn, "kNonStoreEmoticonTable")? {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT md5, product_id, caption, type, cdn_url, thumb_url, encrypt_url, aes_key
+             FROM kNonStoreEmoticonTable WHERE md5 IS NOT NULL",
+        ) {
+            if let Ok(mut rows) = stmt.query([]) {
+                while let Ok(Some(r)) = rows.next() {
+                    if let Ok(md5) = r.get::<_, String>(0) {
+                        let key = md5.to_ascii_lowercase();
+                        if key.len() != 32 {
+                            continue;
+                        }
+                        let cap = r
+                            .get::<_, Option<String>>(2)
+                            .ok()
+                            .flatten()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| captions.get(&key).cloned());
+                        records.push(IngestRecord::Emoticon(EmoticonInput {
+                            md5: key,
+                            package_id: r.get(1).ok().flatten().filter(|s: &String| !s.is_empty()),
+                            caption: cap,
+                            emoticon_type: r.get(3).ok().flatten(),
+                            blob_sha256: None,
+                            cdn_url: r.get(4).ok().flatten().filter(|s: &String| !s.is_empty()),
+                            thumb_url: r.get(5).ok().flatten().filter(|s: &String| !s.is_empty()),
+                            encrypt_url: r.get(6).ok().flatten().filter(|s: &String| !s.is_empty()),
+                            aes_key: r.get(7).ok().flatten().filter(|s: &String| !s.is_empty()),
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_friend_requests(
+    conn: &Connection,
+    label_names: &HashMap<String, String>,
+    records: &mut Vec<IngestRecord>,
+) -> Result<()> {
+    if !table_exists(conn, "FMessageTable")? {
+        return Ok(());
+    }
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT user_name_, type_, timestamp_, content_, is_sender_, scene_, remark_, label_ids_
+         FROM FMessageTable WHERE user_name_ IS NOT NULL",
+    ) {
+        if let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                let Ok(username) = r.get::<_, String>(0) else {
+                    continue;
+                };
+                if username.is_empty() {
+                    continue;
+                }
+                let ts: i64 = r.get::<_, Option<i64>>(2).ok().flatten().unwrap_or(0);
+                let raw_labels: Option<String> = r.get(7).ok().flatten();
+                let labels_json = raw_labels.and_then(|s| {
+                    let mapped: Vec<String> = s
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|x| !x.is_empty())
+                        .map(|id| {
+                            label_names
+                                .get(id)
+                                .cloned()
+                                .unwrap_or_else(|| id.to_string())
+                        })
+                        .collect();
+                    (!mapped.is_empty())
+                        .then(|| serde_json::to_string(&mapped).ok())
+                        .flatten()
+                });
+                records.push(IngestRecord::FriendRequest(FriendRequestInput {
+                    username,
+                    req_type: r.get(1).ok().flatten(),
+                    ts,
+                    content: r.get(3).ok().flatten().filter(|s: &String| !s.is_empty()),
+                    is_sender: r.get::<_, Option<i64>>(4).ok().flatten().unwrap_or(0) != 0,
+                    scene: r.get(5).ok().flatten(),
+                    remark: r.get(6).ok().flatten().filter(|s: &String| !s.is_empty()),
+                    labels_json,
+                }));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_moment_notifications(conn: &Connection, records: &mut Vec<IngestRecord>) -> Result<()> {
+    // Match SnsMessage_* (e.g. SnsMessage_tmp3) dynamically.
+    let mut tbls = Vec::new();
+    if let Ok(mut stmt) = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'SnsMessage%'")
+    {
+        if let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                if let Ok(name) = r.get::<_, String>(0) {
+                    tbls.push(name);
+                }
+            }
+        }
+    }
+    for tbl in tbls {
+        if let Ok(mut stmt) = conn.prepare(&format!(
+            "SELECT local_id, feed_id, type, create_time, from_username, from_nickname, to_username, to_nickname, content FROM \"{tbl}\""
+        )) {
+            if let Ok(mut rows) = stmt.query([]) {
+                while let Ok(Some(r)) = rows.next() {
+                    let Ok(local_id) = r.get::<_, i64>(0) else {
+                        continue;
+                    };
+                    let feed_id = match r.get_ref(1) {
+                        Ok(rusqlite::types::ValueRef::Integer(n)) => Some(n.to_string()),
+                        Ok(rusqlite::types::ValueRef::Text(b)) => {
+                            Some(String::from_utf8_lossy(b).into_owned())
+                        }
+                        _ => None,
+                    };
+                    records.push(IngestRecord::MomentNotification(MomentNotificationInput {
+                        local_id,
+                        feed_id,
+                        notif_type: r.get(2).ok().flatten(),
+                        ts: r.get::<_, Option<i64>>(3).ok().flatten().unwrap_or(0),
+                        from_user: r.get(4).ok().flatten().filter(|s: &String| !s.is_empty()),
+                        from_nick: r.get(5).ok().flatten().filter(|s: &String| !s.is_empty()),
+                        to_user: r.get(6).ok().flatten().filter(|s: &String| !s.is_empty()),
+                        to_nick: r.get(7).ok().flatten().filter(|s: &String| !s.is_empty()),
+                        content: r.get(8).ok().flatten().filter(|s: &String| !s.is_empty()),
+                    }));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_solitaires(
+    conn: &Connection,
+    md5_to_room: &HashMap<String, String>,
+    records: &mut Vec<IngestRecord>,
+) -> Result<()> {
+    let mut tbls = Vec::new();
+    if let Ok(mut stmt) = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Solitaire_%'")
+    {
+        if let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                if let Ok(name) = r.get::<_, String>(0) {
+                    tbls.push(name);
+                }
+            }
+        }
+    }
+    for tbl in tbls {
+        let hash = tbl.strip_prefix("Solitaire_").unwrap_or("");
+        let room_id = md5_to_room.get(&hash.to_ascii_lowercase()).cloned();
+        if let Ok(mut stmt) = conn.prepare(&format!(
+            "SELECT sid, header, footer, content, solitaire_string, active_time FROM \"{tbl}\""
+        )) {
+            if let Ok(mut rows) = stmt.query([]) {
+                while let Ok(Some(r)) = rows.next() {
+                    let sid = match r.get_ref(0) {
+                        Ok(rusqlite::types::ValueRef::Text(b)) => {
+                            String::from_utf8_lossy(b).into_owned()
+                        }
+                        Ok(rusqlite::types::ValueRef::Integer(n)) => n.to_string(),
+                        _ => continue,
+                    };
+                    if sid.is_empty() {
+                        continue;
+                    }
+                    let header: Option<String> = r.get(1).ok().flatten();
+                    let footer: Option<String> = r.get(2).ok().flatten();
+                    let content_raw: String = r
+                        .get::<_, Option<String>>(3)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    let sol_str: String = r
+                        .get::<_, Option<String>>(4)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    let content = if !sol_str.trim().is_empty() {
+                        sol_str
+                    } else {
+                        content_raw
+                    };
+                    let title = header
+                        .as_deref()
+                        .and_then(|h| h.lines().next())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    records.push(IngestRecord::Solitaire(SolitaireInput {
+                        sid,
+                        room_id: room_id.clone(),
+                        title,
+                        header: header.filter(|s| !s.trim().is_empty()),
+                        footer: footer.filter(|s| !s.trim().is_empty()),
+                        content,
+                        active_ts: r.get(5).ok().flatten(),
+                    }));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_sessions(
     conn: &Connection,
     md5_to_room: &mut HashMap<String, String>,
+    records: &mut Vec<IngestRecord>,
 ) -> Result<()> {
     if !table_exists(conn, "SessionTable")? {
         return Ok(());
     }
-    let mut stmt = conn.prepare("SELECT username FROM SessionTable WHERE username IS NOT NULL")?;
+    let has_sort = column_exists(conn, "SessionTable", "sort_timestamp")?;
+    let has_last = column_exists(conn, "SessionTable", "last_timestamp")?;
+    let has_hidden = column_exists(conn, "SessionTable", "is_hidden")?;
+    let has_draft = column_exists(conn, "SessionTable", "draft")?;
+    let sql = format!(
+        "SELECT username, {}, {}, {}, {} FROM SessionTable WHERE username IS NOT NULL",
+        if has_sort { "sort_timestamp" } else { "0" },
+        if has_last { "last_timestamp" } else { "0" },
+        if has_hidden { "is_hidden" } else { "0" },
+        if has_draft { "draft" } else { "NULL" },
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         let u: String = r.get(0)?;
-        if !u.is_empty() {
-            md5_to_room.insert(md5_hex(&u), u);
+        if u.is_empty() {
+            continue;
+        }
+        md5_to_room.insert(md5_hex(&u), u.clone());
+        let sort_ts: i64 = r.get::<_, Option<i64>>(1).ok().flatten().unwrap_or(0);
+        let last_ts: i64 = r.get::<_, Option<i64>>(2).ok().flatten().unwrap_or(0);
+        let is_hidden = r.get::<_, Option<i64>>(3).ok().flatten().unwrap_or(0) != 0;
+        let draft = r
+            .get::<_, Option<String>>(4)
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+        let pinned_ts = (sort_ts > last_ts && sort_ts > 0).then_some(sort_ts);
+        if pinned_ts.is_some() || is_hidden || draft.is_some() {
+            records.push(IngestRecord::SessionMeta(SessionMetaInput {
+                room_id: u,
+                pinned_ts,
+                is_hidden,
+                draft,
+            }));
         }
     }
     Ok(())
@@ -625,16 +1252,56 @@ fn load_hardlinks(
     Ok(())
 }
 
-/// Fast direct filesystem index of `msg/attach/`, `msg/video/`, and `msg/file/`
-/// so every `.dat` image, `.mp4` video, and downloaded file is resolved by MD5 or filename.
+/// Fast direct filesystem index of `msg/attach/`, `msg/video/`, `msg/file/`,
+/// and `cache/*/Message/{Bubble,Thumb}/` so every `.dat` image, `.mp4` video,
+/// cached bubble/thumb preview, and downloaded file is resolved by MD5, filename, or `(room_md5, local_id)`.
 fn index_msg_media_dirs(
     wechat_dir: &Path,
     by_md5: &mut HashMap<String, Vec<PathBuf>>,
     files_by_name: &mut HashMap<String, PathBuf>,
+    msg_thumbs: &mut HashMap<(String, i64), PathBuf>,
 ) {
     walk_media_dir(&wechat_dir.join("msg/attach"), by_md5, 0);
     walk_media_dir(&wechat_dir.join("msg/video"), by_md5, 0);
     walk_file_dir(&wechat_dir.join("msg/file"), files_by_name, 0);
+    // Scan `cache/*/Message/<room_md5>/{Bubble,Thumb}/`.
+    if let Ok(months) = fs::read_dir(wechat_dir.join("cache")) {
+        for m in months.flatten() {
+            let msg_dir = m.path().join("Message");
+            if !msg_dir.is_dir() {
+                continue;
+            }
+            if let Ok(rooms) = fs::read_dir(&msg_dir) {
+                for r in rooms.flatten() {
+                    let rpath = r.path();
+                    if !rpath.is_dir() {
+                        continue;
+                    }
+                    let room_md5 = r.file_name().to_string_lossy().to_ascii_lowercase();
+                    let bubble = rpath.join("Bubble");
+                    if bubble.is_dir() {
+                        walk_media_dir(&bubble, by_md5, 0);
+                    }
+                    let thumb = rpath.join("Thumb");
+                    if let Ok(tfiles) = fs::read_dir(&thumb) {
+                        for tf in tfiles.flatten() {
+                            let tp = tf.path();
+                            if !tp.is_file() {
+                                continue;
+                            }
+                            if let Some(fname) = tp.file_name().and_then(|s| s.to_str()) {
+                                if let Some(lid_str) = fname.split('_').next() {
+                                    if let Ok(lid) = lid_str.parse::<i64>() {
+                                        msg_thumbs.entry((room_md5.clone(), lid)).or_insert(tp);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn walk_media_dir(dir: &Path, by_md5: &mut HashMap<String, Vec<PathBuf>>, depth: usize) {
@@ -651,6 +1318,7 @@ fn walk_media_dir(dir: &Path, by_md5: &mut HashMap<String, Vec<PathBuf>>, depth:
         } else if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
             let stem = fname
                 .strip_suffix("_t.dat")
+                .or_else(|| fname.strip_suffix("_b.dat"))
                 .or_else(|| fname.strip_suffix("_h.dat"))
                 .or_else(|| fname.strip_suffix(".dat"))
                 .or_else(|| fname.strip_suffix("_thumb.jpg"))
@@ -713,6 +1381,7 @@ fn extract_msg_table(
     voices: &HashMap<i64, Vec<u8>>,
     hardlinks: &HashMap<String, Vec<PathBuf>>,
     files_by_name: &HashMap<String, PathBuf>,
+    msg_thumbs: &HashMap<(String, i64), PathBuf>,
     emoticon_captions: &HashMap<String, String>,
     v2_key: Option<[u8; 16]>,
     xor_tail: Option<u8>,
@@ -826,7 +1495,8 @@ fn extract_msg_table(
             }
         }
 
-        // Image / video media via packed_info_data MD5 or XML md5="..." -> disk/hardlink lookup.
+        // Image / video media via packed_info_data MD5 or XML md5="..." -> disk/hardlink lookup,
+        // with fallback to `cache/*/Message/<room_md5>/Thumb/<local_id>_*_thumb.jpg`.
         if matches!(msg_type, 3 | 43) {
             clean_text.clear();
             let role = if msg_type == 3 { "image" } else { "video" };
@@ -834,6 +1504,7 @@ fn extract_msg_table(
                 .as_deref()
                 .and_then(|b| extract_media_md5_from_packed(b, msg_type))
                 .or_else(|| extract_xml_attr_md5(&body_raw));
+            let mut resolved_att: Option<AttachmentInput> = None;
             if let Some(md5) = media_md5 {
                 let (att, track_upgrade) = resolve_media_attachment(
                     &md5,
@@ -855,6 +1526,42 @@ fn extract_msg_table(
                         expires_ms: now_ms + UPGRADE_WINDOW_MS,
                     });
                 }
+                resolved_att = Some(att);
+            }
+            // Fallback to cache/*/Message/<room_md5>/Thumb/<local_id>_*_thumb.jpg if no blob yet.
+            let needs_thumb = resolved_att
+                .as_ref()
+                .map(|a| a.blob_sha256.is_none())
+                .unwrap_or(true);
+            if needs_thumb {
+                let room_md5 = table
+                    .strip_prefix("Msg_")
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_else(|| md5_hex(room_id));
+                if let Some(tp) = msg_thumbs.get(&(room_md5, local_id)) {
+                    if let Ok(bytes) = fs::read(tp) {
+                        if bytes.len() >= 16 {
+                            let sha = objects::sha256_bytes(&bytes);
+                            let len = bytes.len() as u64;
+                            out.staged_blobs.entry(sha.clone()).or_insert(bytes);
+                            resolved_att = Some(AttachmentInput {
+                                slot: "main".into(),
+                                role: "image".into(),
+                                quality: "thumb".into(),
+                                blob_sha256: Some(sha.clone()),
+                                thumb_sha256: Some(sha),
+                                bytes: Some(len),
+                                mime: Some("image/jpeg".into()),
+                                filename: None,
+                                duration_ms: None,
+                                width: None,
+                                height: None,
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(att) = resolved_att {
                 attachments.push(att);
             }
         }
@@ -995,7 +1702,7 @@ fn best_available_quality(md5: &str, hardlinks: &HashMap<String, Vec<PathBuf>>) 
             continue;
         }
         let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if fname.ends_with("_t.dat") || fname.ends_with("_thumb.jpg") {
+        if fname.ends_with("_t.dat") || fname.ends_with("_b.dat") || fname.ends_with("_thumb.jpg") {
             best = best.max(1);
         } else {
             return 2;
@@ -1079,7 +1786,10 @@ fn resolve_media_attachment(
                 continue;
             }
             let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if fname.ends_with("_t.dat") || fname.ends_with("_thumb.jpg") {
+            if fname.ends_with("_t.dat")
+                || fname.ends_with("_b.dat")
+                || fname.ends_with("_thumb.jpg")
+            {
                 best_thumb.get_or_insert_with(|| p.clone());
             } else if fname.ends_with("_h.dat") || best_orig.is_none() {
                 best_orig = Some(p.clone());
@@ -1089,7 +1799,9 @@ fn resolve_media_attachment(
 
     let load = |p: &Path, staged: &mut HashMap<String, Vec<u8>>| -> Option<(String, u64, String)> {
         let raw = fs::read(p).ok()?;
-        let (bytes, mime) = if role == "image" {
+        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let is_img_file = role == "image" || fname.ends_with(".dat") || fname.ends_with(".jpg");
+        let (bytes, mime) = if is_img_file {
             decode_dat(&raw, v2_key, xor_tail).ok()?
         } else {
             (raw, "video/mp4")

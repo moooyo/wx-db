@@ -4,8 +4,9 @@ use anyhow::Result;
 use wx_db::{
     contacts::ContactIndex,
     db::{
-        ArchiveDb, ArticleInput, AttachmentInput, BlobInput, ContactInput, IngestRecord,
-        MessageInput, MomentInput, TransferInput,
+        ArchiveDb, ArticleInput, AttachmentInput, BlobInput, ContactInput, EmoticonInput,
+        EmoticonPackageInput, FriendRequestInput, IngestRecord, MessageInput, MomentInput,
+        MomentNotificationInput, RoomMembersInput, SessionMetaInput, SolitaireInput, TransferInput,
     },
     objects,
     search::{self, ArticleSearchQuery, MessageSearchQuery},
@@ -30,10 +31,8 @@ fn monotonic_upserts_recall_backfill_and_quality_lattice() -> Result<()> {
             nickname: Some("陈晓明".into()),
             remark: Some("老陈".into()),
             avatar_sha256: None,
-            announcement: None,
-            labels_json: None,
             room_nicknames: vec![("room_1".into(), "群主陈".into())],
-            raw_json: None,
+            ..Default::default()
         }),
         IngestRecord::Message(MessageInput {
             msg_key: "loc:b1:room_1:42".into(),
@@ -197,11 +196,7 @@ fn monotonic_upserts_recall_backfill_and_quality_lattice() -> Result<()> {
         alias_id: None,
         nickname: Some("陈新名".into()),
         remark: Some("陈总".into()),
-        avatar_sha256: None,
-        announcement: None,
-        labels_json: None,
-        room_nicknames: vec![],
-        raw_json: None,
+        ..Default::default()
     })])?;
     let cidx = ContactIndex::load(db.conn())?;
     assert_eq!(cidx.search("chenxiaoming", None, 5)[0].handle, "wxid_alice");
@@ -500,12 +495,8 @@ fn ingest_record_jsonl_roundtrip_has_no_tag_collision() -> Result<()> {
         kind: "group".into(),
         alias_id: Some("demo".into()),
         nickname: Some("测试群".into()),
-        remark: None,
-        avatar_sha256: None,
         announcement: Some("群规：禁止刷屏".into()),
-        labels_json: None,
-        room_nicknames: vec![],
-        raw_json: None,
+        ..Default::default()
     });
     let json = serde_json::to_string(&contact)?;
     let decoded: IngestRecord = serde_json::from_str(&json)?;
@@ -535,26 +526,85 @@ fn moments_transfers_avatars_announcements_and_reparse_messages() -> Result<()> 
         IngestRecord::Contact(ContactInput {
             handle: "wxid_bob".into(),
             kind: "person".into(),
-            alias_id: None,
             nickname: Some("老鲍".into()),
             remark: Some("鲍同学".into()),
             avatar_sha256: Some(avatar_sha.clone()),
-            announcement: None,
-            labels_json: None,
-            room_nicknames: vec![],
-            raw_json: None,
+            signature: Some("保持好奇".into()),
+            region: Some("CN 浙江 杭州".into()),
+            labels_json: Some(serde_json::json!(["同事", "骑行"]).to_string()),
+            ..Default::default()
         }),
         IngestRecord::Contact(ContactInput {
             handle: "room_ann@chatroom".into(),
             kind: "group".into(),
-            alias_id: None,
             nickname: Some("公告群".into()),
-            remark: None,
             avatar_sha256: Some(avatar_sha.clone()),
             announcement: Some("周五 18:00 聚餐".into()),
-            labels_json: None,
-            room_nicknames: vec![],
-            raw_json: None,
+            announcement_editor: Some("wxid_bob".into()),
+            announcement_ts: Some(1_700_009_000),
+            owner: Some("wxid_bob".into()),
+            ..Default::default()
+        }),
+        IngestRecord::RoomMembers(RoomMembersInput {
+            room_id: "room_ann@chatroom".into(),
+            members: vec![("wxid_bob".into(), Some("群主老鲍".into()))],
+        }),
+        IngestRecord::SessionMeta(SessionMetaInput {
+            room_id: "room_ann@chatroom".into(),
+            pinned_ts: Some(1_700_099_999),
+            is_hidden: false,
+            draft: Some("待发草稿".into()),
+        }),
+        IngestRecord::FriendRequest(FriendRequestInput {
+            username: "wxid_bob".into(),
+            req_type: Some(1),
+            ts: 1_700_001_000,
+            content: Some("你好，我是老鲍".into()),
+            is_sender: false,
+            scene: Some(14),
+            remark: Some("鲍同学".into()),
+            labels_json: Some(serde_json::json!(["同事"]).to_string()),
+        }),
+        IngestRecord::MomentNotification(MomentNotificationInput {
+            local_id: 77,
+            feed_id: Some("145000000000000001".into()),
+            notif_type: Some(2),
+            ts: 1_700_020_200,
+            from_user: Some("wxid_bob".into()),
+            from_nick: Some("老鲍".into()),
+            to_user: None,
+            to_nick: None,
+            content: Some("赞！".into()),
+        }),
+        IngestRecord::Solitaire(SolitaireInput {
+            sid: "sol_01".into(),
+            room_id: Some("room_ann@chatroom".into()),
+            title: Some("周五聚餐接龙".into()),
+            header: Some("#接龙 周五聚餐".into()),
+            footer: None,
+            content: "1. 老鲍\n2. 主人".into(),
+            active_ts: Some(1_700_016_000),
+        }),
+        IngestRecord::EmoticonPackage(EmoticonPackageInput {
+            package_id: "com.tencent.pkg1".into(),
+            name: Some("经典小黄脸".into()),
+            author: Some("WeChat".into()),
+            introduction: Some("测试表情包".into()),
+            copyright: None,
+            icon_url: None,
+            panel_url: None,
+            install_ts: Some(1_700_000_100),
+        }),
+        IngestRecord::Emoticon(EmoticonInput {
+            md5: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            package_id: Some("com.tencent.pkg1".into()),
+            caption: Some("开心".into()),
+            emoticon_type: Some(1),
+            blob_sha256: Some(avatar_sha.clone()),
+            cdn_url: None,
+            thumb_url: None,
+            encrypt_url: None,
+            aes_key: None,
         }),
         IngestRecord::Message(MessageInput {
             msg_key: "srv:room_ann@chatroom:10".into(),
@@ -650,6 +700,18 @@ fn moments_transfers_avatars_announcements_and_reparse_messages() -> Result<()> 
     assert_eq!(reb.moments_indexed, 1);
     assert_eq!(db.status_summary()?.moments, 1);
     assert_eq!(db.list_transfers(10)?.len(), 1);
+    assert_eq!(db.list_room_members("room_ann@chatroom")?.len(), 1);
+    assert!(db.list_room_members("room_ann@chatroom")?[0].is_owner);
+    let prof = db.contact_profile("wxid_bob")?.expect("profile");
+    assert_eq!(prof.signature.as_deref(), Some("保持好奇"));
+    assert_eq!(prof.shared_rooms.len(), 1);
+    assert_eq!(db.list_emoticon_packages()?.len(), 1);
+    assert_eq!(db.list_emoticons(None, 10)?.len(), 1);
+    assert_eq!(db.list_solitaires(10)?.len(), 1);
+    assert_eq!(db.list_friend_requests(10)?.len(), 1);
+    assert_eq!(db.list_moment_notifications(10)?.len(), 1);
+    assert!(rooms[0].pinned_ts.is_some());
+    assert_eq!(rooms[0].member_count, 1);
 
     Ok(())
 }

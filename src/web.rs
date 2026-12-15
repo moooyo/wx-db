@@ -88,14 +88,21 @@ pub fn build_router(root: PathBuf) -> Result<Router> {
         .route("/", get(|| async { Html(EMBEDDED_UI) }))
         .route("/api/status", get(api_status))
         .route("/api/rooms", get(api_rooms))
+        .route("/api/rooms/{room_id}/members", get(api_room_members))
         .route("/api/contacts", get(api_contacts))
+        .route("/api/contacts/{handle}/profile", get(api_contact_profile))
         .route("/api/search", get(api_search))
         .route("/api/articles/search", get(api_article_search))
         .route("/api/articles/{id}", get(api_article_read))
         .route("/api/articles/import-mhtml", post(api_article_import_mhtml))
         .route("/api/moments", get(api_moments))
         .route("/api/moments/search", get(api_moments_search))
+        .route("/api/moment-notifications", get(api_moment_notifications))
         .route("/api/transfers", get(api_transfers))
+        .route("/api/emoticons/packages", get(api_emoticon_packages))
+        .route("/api/emoticons", get(api_emoticons))
+        .route("/api/solitaires", get(api_solitaires))
+        .route("/api/friend-requests", get(api_friend_requests))
         .route("/api/messages/{id}/context", get(api_message_context))
         .route("/api/rooms/{room_id}/messages", get(api_room_messages))
         .route("/blob/{sha256}", get(api_blob))
@@ -345,7 +352,9 @@ async fn api_message_context(
     match ArchiveDb::open_readonly(&st.root).and_then(|db| {
         let rows = db.message_context(id, p.before.unwrap_or(20), p.after.unwrap_or(20))?;
         let cmap = db.contact_display_map()?;
-        Ok(enrich_messages(rows, &cmap))
+        let tmap = db.transfer_status_map().unwrap_or_default();
+        let smap = db.message_sticker_blobs(&rows).unwrap_or_default();
+        Ok(enrich_messages(rows, &cmap, &tmap, &smap))
     }) {
         Ok(v) => Json(v).into_response(),
         Err(e) => (StatusCode::NOT_FOUND, e.to_string()).into_response(),
@@ -372,7 +381,9 @@ async fn api_room_messages(
     match ArchiveDb::open_readonly(&st.root).and_then(|db| {
         let rows = db.room_messages(&room_id, cursor, p.limit.unwrap_or(50))?;
         let cmap = db.contact_display_map()?;
-        Ok(enrich_messages(rows, &cmap))
+        let tmap = db.transfer_status_map().unwrap_or_default();
+        let smap = db.message_sticker_blobs(&rows).unwrap_or_default();
+        Ok(enrich_messages(rows, &cmap, &tmap, &smap))
     }) {
         Ok(v) => Json(v).into_response(),
         Err(e) => err_resp(e),
@@ -385,6 +396,10 @@ struct WebMessageRow {
     msg: MessageRow,
     sender_name: String,
     sender_avatar: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transfer_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sticker_sha256: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -416,20 +431,118 @@ fn resolve_contact(
     }
 }
 
+fn format_transfer_status(kind: &str, code: i64) -> String {
+    if kind == "red_envelope" {
+        match code {
+            1 => "待领取",
+            2 => "已领取",
+            3 => "已领完",
+            4 => "已过期/结束",
+            _ => "红包",
+        }
+        .to_string()
+    } else {
+        match code {
+            1 => "待收款",
+            3 => "已收款",
+            4 => "已退还",
+            5 => "已退还/过期",
+            _ => "已记录",
+        }
+        .to_string()
+    }
+}
+
 fn enrich_messages(
     rows: Vec<MessageRow>,
     cmap: &HashMap<String, (String, Option<String>)>,
+    tmap: &HashMap<(String, i64), (String, i64)>,
+    smap: &HashMap<i64, String>,
 ) -> Vec<WebMessageRow> {
     rows.into_iter()
         .map(|msg| {
             let (sender_name, sender_avatar) = resolve_contact(cmap, &msg.sender);
+            let transfer_status = msg
+                .server_id
+                .and_then(|sid| tmap.get(&(msg.room_id.clone(), sid)))
+                .map(|(k, code)| format_transfer_status(k, *code));
+            let sticker_sha256 = smap.get(&msg.id).cloned();
             WebMessageRow {
                 msg,
                 sender_name,
                 sender_avatar,
+                transfer_status,
+                sticker_sha256,
             }
         })
         .collect()
+}
+
+async fn api_room_members(
+    State(st): State<Arc<WebState>>,
+    AxumPath(room_id): AxumPath<String>,
+) -> Response {
+    match ArchiveDb::open_readonly(&st.root).and_then(|db| db.list_room_members(&room_id)) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err_resp(e),
+    }
+}
+
+async fn api_contact_profile(
+    State(st): State<Arc<WebState>>,
+    AxumPath(handle): AxumPath<String>,
+) -> Response {
+    match ArchiveDb::open_readonly(&st.root).and_then(|db| db.contact_profile(&handle)) {
+        Ok(Some(v)) => Json(v).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "contact not found").into_response(),
+        Err(e) => err_resp(e),
+    }
+}
+
+async fn api_emoticon_packages(State(st): State<Arc<WebState>>) -> Response {
+    match ArchiveDb::open_readonly(&st.root).and_then(|db| db.list_emoticon_packages()) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct EmoticonParams {
+    package_id: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn api_emoticons(
+    State(st): State<Arc<WebState>>,
+    AxumQuery(p): AxumQuery<EmoticonParams>,
+) -> Response {
+    match ArchiveDb::open_readonly(&st.root)
+        .and_then(|db| db.list_emoticons(p.package_id.as_deref(), p.limit.unwrap_or(200)))
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err_resp(e),
+    }
+}
+
+async fn api_solitaires(State(st): State<Arc<WebState>>) -> Response {
+    match ArchiveDb::open_readonly(&st.root).and_then(|db| db.list_solitaires(100)) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err_resp(e),
+    }
+}
+
+async fn api_friend_requests(State(st): State<Arc<WebState>>) -> Response {
+    match ArchiveDb::open_readonly(&st.root).and_then(|db| db.list_friend_requests(100)) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err_resp(e),
+    }
+}
+
+async fn api_moment_notifications(State(st): State<Arc<WebState>>) -> Response {
+    match ArchiveDb::open_readonly(&st.root).and_then(|db| db.list_moment_notifications(100)) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err_resp(e),
+    }
 }
 
 fn enrich_moment(

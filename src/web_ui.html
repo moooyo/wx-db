@@ -7,14 +7,17 @@
 <style>
   :root { --bg:#f7f7f5; --panel:#fff; --border:#e4e4e0; --ink:#1d1d1b; --muted:#6e6e68; --accent:#07c160; --warn:#d97706; --danger:#dc2626; }
   * { box-sizing:border-box; }
-  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--ink); display:grid; grid-template-columns:290px 1fr; height:100vh; overflow:hidden; }
+  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--ink); display:grid; grid-template-columns:295px 1fr; height:100vh; overflow:hidden; }
   aside { background:var(--panel); border-right:1px solid var(--border); display:flex; flex-direction:column; overflow:hidden; }
   header.brand { padding:14px 16px; border-bottom:1px solid var(--border); display:flex; align-items:center; justify-content:space-between; font-weight:600; }
   .tabs { display:flex; border-bottom:1px solid var(--border); }
-  .tabs button { flex:1; padding:10px 6px; border:0; background:none; cursor:pointer; font-weight:500; color:var(--muted); font-size:13px; }
+  .tabs button { flex:1; padding:10px 4px; border:0; background:none; cursor:pointer; font-weight:500; color:var(--muted); font-size:13px; }
   .tabs button.active { color:var(--accent); border-bottom:2px solid var(--accent); }
+  .sidebar-filter { padding:8px 10px; border-bottom:1px solid #f0f0ec; display:flex; gap:6px; }
+  .sidebar-filter select { width:100%; padding:5px 8px; border:1px solid var(--border); border-radius:6px; font-size:12px; background:#fff; }
   .sidebar-list { flex:1; overflow-y:auto; }
   .room-item { padding:9px 12px; border-bottom:1px solid #f0f0ec; cursor:pointer; display:flex; align-items:center; gap:9px; font-size:13px; }
+  .room-item.pinned { background:#fafdf9; }
   .room-item:hover, .room-item.active { background:#eef9f2; }
   .room-title { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:500; }
   .room-count { color:var(--muted); font-size:12px; flex-shrink:0; }
@@ -32,7 +35,11 @@
   .search-bar select, .search-bar button { padding:8px 12px; border:1px solid var(--border); border-radius:6px; background:var(--panel); cursor:pointer; font-size:13px; }
   .search-bar button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
   .content { flex:1; overflow-y:auto; padding:16px 22px; }
-  .announce { background:#fffbeb; border:1px solid #fde68a; color:#92400e; border-radius:8px; padding:10px 14px; margin-bottom:12px; font-size:13px; white-space:pre-wrap; }
+  .room-banner { background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:10px 14px; margin-bottom:10px; font-size:13px; }
+  .announce { background:#fffbeb; border:1px solid #fde68a; color:#92400e; border-radius:8px; padding:10px 14px; margin-bottom:10px; font-size:13px; white-space:pre-wrap; }
+  .member-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(170px, 1fr)); gap:8px; margin-top:10px; max-height:280px; overflow-y:auto; }
+  .member-chip { display:flex; align-items:center; gap:7px; padding:5px 8px; border:1px solid var(--border); border-radius:6px; background:#fafaf8; cursor:pointer; font-size:12px; }
+  .member-chip:hover { background:#eef9f2; }
   .card { background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:12px 14px; margin-bottom:10px; }
   .card.anchor { border-color:var(--accent); box-shadow:0 0 0 2px rgba(7,193,96,.18); }
   .card.sys { background:#fafaf8; color:var(--muted); font-size:13px; }
@@ -42,8 +49,11 @@
   .badge.complete { background:#dcfce7; color:#166534; }
   .badge.pending { background:#fee2e2; color:#991b1b; }
   .badge.rich { background:#eff6ff; color:#1d4ed8; }
+  .badge.pay { background:#fff7ed; color:#c2410c; border:1px solid #fed7aa; }
+  .badge.tag { background:#f0fdf4; color:#15803d; border:1px solid #bbf7d0; }
   mark { background:#fef08a; padding:0 1px; border-radius:2px; }
   .att img { max-width:320px; max-height:240px; border-radius:6px; margin-top:6px; cursor:pointer; display:block; }
+  .att img.sticker { max-width:140px; max-height:140px; }
   .att audio, .att video { max-width:360px; margin-top:6px; display:block; }
   .seg-btn { border:0; background:#f3f4f6; margin:2px; padding:3px 8px; border-radius:4px; font-size:12px; cursor:pointer; }
   .seg-btn:hover { background:#e5e7eb; }
@@ -68,6 +78,9 @@
   .moment-social { margin-top:8px; background:#f8f8f5; border-radius:6px; padding:8px 10px; font-size:12px; }
   .moment-likes { color:#2563eb; margin-bottom:4px; }
   .moment-cmt { margin-top:3px; line-height:1.5; }
+  .sticker-wall { display:grid; grid-template-columns:repeat(auto-fill, minmax(110px, 1fr)); gap:10px; margin-top:10px; }
+  .sticker-tile { background:#fff; border:1px solid var(--border); border-radius:8px; padding:8px; text-align:center; font-size:11px; color:var(--muted); }
+  .sticker-tile img { width:84px; height:84px; object-fit:contain; display:block; margin:0 auto 4px; }
   .load-more { display:block; width:100%; padding:10px; border:1px solid var(--border); background:var(--panel); border-radius:8px; cursor:pointer; font-size:13px; color:var(--muted); margin-bottom:10px; }
   .load-more:hover { background:#eef9f2; color:var(--ink); }
 </style>
@@ -79,6 +92,12 @@
     <button id="tabChat" class="active" onclick="switchTab('chat')">聊天</button>
     <button id="tabMoments" onclick="switchTab('moments')">朋友圈</button>
     <button id="tabArticles" onclick="switchTab('articles')">文章</button>
+    <button id="tabMore" onclick="switchTab('more')">更多</button>
+  </div>
+  <div class="sidebar-filter" id="labelFilterBox" style="display:none">
+    <select id="labelFilter" onchange="renderRoomSidebar()">
+      <option value="">全部会话</option>
+    </select>
   </div>
   <div class="sidebar-list" id="sidebarList"></div>
   <div class="health" id="healthBox">Loading status…</div>
@@ -115,6 +134,11 @@ function avatarHtml(sha, label, cls='') {
   return `<span class="avatar ${cls}">${ch}</span>`;
 }
 
+function parseJsonArr(s) {
+  if (!s) return [];
+  try { const a = JSON.parse(s); return Array.isArray(a) ? a : []; } catch { return []; }
+}
+
 function renderMarked(text, spans) {
   if (!spans || !spans.length) return esc(text);
   const bytes = new TextEncoder().encode(text);
@@ -144,16 +168,35 @@ async function init() {
 async function loadRooms() {
   cachedRooms = await (await fetch('/api/rooms')).json();
   roomMetaById = {};
-  for (const r of cachedRooms) roomMetaById[r.room_id] = r;
+  const labelSet = new Set();
+  for (const r of cachedRooms) {
+    roomMetaById[r.room_id] = r;
+    for (const l of parseJsonArr(r.labels_json)) labelSet.add(l);
+  }
+  const sel = document.getElementById('labelFilter');
+  const box = document.getElementById('labelFilterBox');
+  if (labelSet.size > 0) {
+    const cur = sel.value;
+    sel.innerHTML = '<option value="">全部会话</option><option value="__pinned__">仅置顶会话</option>' +
+      Array.from(labelSet).sort().map(l => `<option value="${esc(l)}">标签：${esc(l)}</option>`).join('');
+    sel.value = cur;
+    box.style.display = 'flex';
+  }
   renderRoomSidebar();
 }
 
 function renderRoomSidebar() {
   const el = document.getElementById('sidebarList');
-  el.innerHTML = cachedRooms.map(r =>
-    `<div class="room-item ${r.room_id===activeRoom?'active':''}" onclick="openRoom('${esc(r.room_id)}')">
+  const flt = document.getElementById('labelFilter').value;
+  const list = cachedRooms.filter(r => {
+    if (!flt) return true;
+    if (flt === '__pinned__') return !!r.pinned_ts;
+    return parseJsonArr(r.labels_json).includes(flt);
+  });
+  el.innerHTML = list.map(r =>
+    `<div class="room-item ${r.pinned_ts?'pinned':''} ${r.room_id===activeRoom?'active':''}" onclick="openRoom('${esc(r.room_id)}')">
       ${avatarHtml(r.avatar_sha256, r.title)}
-      <span class="room-title">${esc(r.title)}</span>
+      <span class="room-title">${r.pinned_ts?'📌 ':''}${esc(r.title)}</span>
       <span class="room-count">${r.message_count}</span>
     </div>`
   ).join('') || '<div style="padding:14px;color:var(--muted);font-size:13px">暂无会话</div>';
@@ -161,18 +204,13 @@ function renderRoomSidebar() {
 
 function switchTab(t) {
   activeTab = t;
-  document.getElementById('tabChat').classList.toggle('active', t==='chat');
-  document.getElementById('tabMoments').classList.toggle('active', t==='moments');
-  document.getElementById('tabArticles').classList.toggle('active', t==='articles');
-  if (t === 'articles') {
-    loadArticles('');
-  } else if (t === 'moments') {
-    currentMomentRows = [];
-    loadMoments(null);
-  } else {
-    renderRoomSidebar();
-    if (activeRoom) openRoom(activeRoom);
+  for (const [id, name] of [['tabChat','chat'],['tabMoments','moments'],['tabArticles','articles'],['tabMore','more']]) {
+    document.getElementById(id).classList.toggle('active', t === name);
   }
+  if (t === 'articles') loadArticles('');
+  else if (t === 'moments') { currentMomentRows = []; loadMoments(null); }
+  else if (t === 'more') loadMorePanel();
+  else { renderRoomSidebar(); if (activeRoom) openRoom(activeRoom); }
 }
 
 async function lookupContacts() {
@@ -232,9 +270,9 @@ async function runSearch() {
 
 async function openRoom(roomId) {
   activeTab = 'chat';
-  document.getElementById('tabChat').classList.add('active');
-  document.getElementById('tabMoments').classList.remove('active');
-  document.getElementById('tabArticles').classList.remove('active');
+  for (const [id, name] of [['tabChat','chat'],['tabMoments','moments'],['tabArticles','articles'],['tabMore','more']]) {
+    document.getElementById(id).classList.toggle('active', name === 'chat');
+  }
   activeRoom = roomId;
   renderRoomSidebar();
   const rows = await (await fetch('/api/rooms/' + encodeURIComponent(roomId) + '/messages?limit=60')).json();
@@ -252,6 +290,55 @@ async function loadOlderRoomMessages() {
   renderMessages(currentRoomRows, null, older.length >= 60);
 }
 
+async function toggleRoomMembers(roomId) {
+  const box = document.getElementById('roomMembersBox');
+  if (!box) return;
+  if (box.dataset.loaded === '1') {
+    box.style.display = box.style.display === 'none' ? 'grid' : 'none';
+    return;
+  }
+  const members = await (await fetch('/api/rooms/' + encodeURIComponent(roomId) + '/members')).json();
+  box.dataset.loaded = '1';
+  box.innerHTML = members.map(m =>
+    `<div class="member-chip" onclick="showContactProfile('${esc(m.member_id)}')">
+      ${avatarHtml(m.avatar_sha256, m.display_name, 'sm')}
+      <div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+        <strong>${esc(m.display_name)}</strong>${m.is_owner?' <span class="badge complete">群主</span>':''}
+        ${m.room_nickname && m.room_nickname !== m.display_name ? `<div style="color:var(--muted);font-size:11px">群昵称: ${esc(m.room_nickname)}</div>` : ''}
+      </div>
+    </div>`
+  ).join('') || '<div style="color:var(--muted)">暂无成员数据</div>';
+  box.style.display = 'grid';
+}
+
+async function showContactProfile(handle) {
+  const resp = await fetch('/api/contacts/' + encodeURIComponent(handle) + '/profile');
+  if (!resp.ok) return;
+  const p = await resp.json();
+  const labels = parseJsonArr(p.labels_json);
+  const rooms = (p.shared_rooms || []).map(([rid, title]) =>
+    `<button class="seg-btn" onclick="openRoom('${esc(rid)}')">${esc(title)}</button>`
+  ).join('');
+  const el = document.getElementById('profileDrawer');
+  if (el) {
+    el.innerHTML = `<div class="card" style="border-color:var(--accent)">
+      <div class="meta">
+        ${avatarHtml(p.avatar_sha256, p.remark || p.nickname || p.handle, 'lg')}
+        <div>
+          <strong>${esc(p.remark || p.nickname || p.handle)}</strong>
+          ${p.nickname && p.remark ? ` <span style="color:var(--muted)">(${esc(p.nickname)})</span>` : ''}
+          ${p.alias_id ? ` <span class="badge">${esc(p.alias_id)}</span>` : ''}
+          ${p.region ? ` <span class="badge">📍 ${esc(p.region)}</span>` : ''}
+          ${labels.map(l => `<span class="badge tag">${esc(l)}</span>`).join('')}
+          ${p.signature ? `<div style="margin-top:3px;color:var(--muted)">${esc(p.signature)}</div>` : ''}
+        </div>
+        <button class="seg-btn" style="margin-left:auto" onclick="document.getElementById('profileDrawer').innerHTML=''">关闭</button>
+      </div>
+      ${rooms ? `<div style="font-size:12px;color:var(--muted)">共同群 (${p.shared_rooms.length})：${rooms}</div>` : ''}
+    </div>`;
+  }
+}
+
 async function openContext(msgId) {
   const rows = await (await fetch('/api/messages/' + msgId + '/context?before=20&after=20')).json();
   currentRoomRows = rows;
@@ -262,21 +349,50 @@ async function openContext(msgId) {
 
 function renderMessageText(m) {
   const t = m.text || '';
+  const payBadge = m.transfer_status ? ` <span class="badge pay">${esc(m.transfer_status)}</span>` : '';
   if (/^\[(表情|视频号|视频号直播|小程序|转账|红包|位置|名片|通话|系统)/.test(t)) {
-    return `<div style="white-space:pre-wrap"><span class="badge rich">${esc(t.split(']')[0] + ']')}</span> ${esc(t.slice(t.indexOf(']') + 1).trim())}</div>`;
+    const idx = t.indexOf(']');
+    return `<div style="white-space:pre-wrap"><span class="badge rich">${esc(t.slice(0, idx + 1))}</span> ${esc(t.slice(idx + 1).trim())}${payBadge}</div>`;
   }
-  return `<div style="white-space:pre-wrap">${esc(t)}</div>`;
+  return `<div style="white-space:pre-wrap">${esc(t)}${payBadge}</div>`;
 }
 
 function renderMessages(rows, anchorId, showLoadOlder) {
   const roomMeta = activeRoom ? roomMetaById[activeRoom] : null;
-  const annHtml = roomMeta && roomMeta.announcement
-    ? `<div class="announce">📢 <strong>群公告</strong>\n${esc(roomMeta.announcement)}</div>`
-    : '';
+  let bannerHtml = '<div id="profileDrawer"></div>';
+  if (roomMeta) {
+    const labels = parseJsonArr(roomMeta.labels_json);
+    const metaBadges = [
+      roomMeta.pinned_ts ? '<span class="badge complete">📌 置顶</span>' : '',
+      roomMeta.region ? `<span class="badge">📍 ${esc(roomMeta.region)}</span>` : '',
+      ...labels.map(l => `<span class="badge tag">${esc(l)}</span>`),
+      roomMeta.draft ? `<span class="badge recalled">草稿: ${esc(roomMeta.draft)}</span>` : '',
+    ].filter(Boolean).join(' ');
+    const memberBtn = roomMeta.member_count > 0
+      ? `<button class="seg-btn" onclick="toggleRoomMembers('${esc(roomMeta.room_id)}')">👥 群成员 (${roomMeta.member_count})</button>`
+      : (roomMeta.kind === 'person' ? `<button class="seg-btn" onclick="showContactProfile('${esc(roomMeta.room_id)}')">查看资料与共同群</button>` : '');
+    bannerHtml += `<div class="room-banner">
+      <div class="meta" style="margin-bottom:0">
+        ${avatarHtml(roomMeta.avatar_sha256, roomMeta.title, 'sm')}
+        <strong>${esc(roomMeta.title)}</strong>
+        ${metaBadges}
+        ${memberBtn}
+      </div>
+      ${roomMeta.signature ? `<div style="margin-top:4px;font-size:12px;color:var(--muted)">${esc(roomMeta.signature)}</div>` : ''}
+      <div id="roomMembersBox" class="member-grid" style="display:none"></div>
+    </div>`;
+    if (roomMeta.announcement) {
+      const annMeta = [roomMeta.announcement_editor ? `编辑: ${roomMeta.announcement_editor}` : '', roomMeta.announcement_ts ? fmtTs(roomMeta.announcement_ts) : ''].filter(Boolean).join(' · ');
+      bannerHtml += `<div class="announce">📢 <strong>群公告</strong>${annMeta ? ` <span style="font-size:11px;opacity:.8">(${esc(annMeta)})</span>` : ''}\n${esc(roomMeta.announcement)}</div>`;
+    }
+  }
   const olderBtn = showLoadOlder && rows.length >= 60
     ? `<button class="load-more" onclick="loadOlderRoomMessages()">加载更早消息…</button>`
     : '';
-  document.getElementById('content').innerHTML = annHtml + olderBtn + (rows.map(m => {
+  document.getElementById('content').innerHTML = bannerHtml + olderBtn + (rows.map(m => {
+    const stickerHtml = m.sticker_sha256
+      ? `<div class="att"><a href="/blob/${esc(m.sticker_sha256)}" target="_blank"><img class="sticker" src="/blob/${esc(m.sticker_sha256)}" loading="lazy"></a></div>`
+      : '';
     const atts = (m.attachments || []).map(a => {
       if (a.blob_status === 'purged') return '<div class="badge">原件已由主人清理</div>';
       if (!a.blob_sha256) return '<div class="badge">附件未下载</div>';
@@ -302,12 +418,13 @@ function renderMessages(rows, anchorId, showLoadOlder) {
     return `<div id="msg-${m.id}" class="card ${isSys?'sys':''} ${m.id===anchorId?'anchor':''}">
       <div class="meta">
         ${avatarHtml(m.sender_avatar, dispName, 'sm')}
-        <strong>${esc(dispName)}</strong><span>${fmtTs(m.sent_ts)}</span>
+        <strong style="cursor:pointer" onclick="showContactProfile('${esc(m.sender)}')">${esc(dispName)}</strong>
+        <span>${fmtTs(m.sent_ts)}</span>
         ${m.recalled?'<span class="badge recalled">已撤回（已留存原文）</span>':''}
         ${m.note?`<span class="badge">备注: ${esc(m.note)}</span>`:''}
       </div>
       ${renderMessageText(m)}
-      ${atts}${fwd}
+      ${stickerHtml}${atts}${fwd}
       <div class="actions">
         <button onclick="annotateMsg(${m.id})">备注</button>
         <button class="danger" onclick="purgeRecord('message',${m.id})">彻底删除</button>
@@ -343,9 +460,12 @@ async function purgeRecord(kind, id) {
 async function loadMoments(beforeTs) {
   const params = new URLSearchParams({ limit: '40' });
   if (beforeTs) params.set('before_ts', String(beforeTs));
-  const rows = await (await fetch('/api/moments?' + params)).json();
+  const [rows, notifs] = await Promise.all([
+    fetch('/api/moments?' + params).then(r => r.json()),
+    beforeTs ? Promise.resolve(null) : fetch('/api/moment-notifications').then(r => r.json()),
+  ]);
   currentMomentRows = beforeTs ? currentMomentRows.concat(rows) : rows;
-  renderMoments(currentMomentRows, rows.length >= 40);
+  renderMoments(currentMomentRows, rows.length >= 40, notifs);
 }
 
 function renderMomentCards(rows) {
@@ -389,13 +509,19 @@ function renderMomentCards(rows) {
   }).join('');
 }
 
-function renderMoments(rows, hasMore) {
+function renderMoments(rows, hasMore, notifs) {
+  let notifHtml = '';
+  if (notifs && notifs.length) {
+    notifHtml = `<details class="card" style="background:#fafdf9"><summary style="cursor:pointer;font-size:13px;font-weight:600">🔔 朋友圈互动通知 (${notifs.length})</summary>` +
+      notifs.map(n => `<div style="font-size:12px;margin-top:6px"><strong>${esc(n.from_nick || n.from_user || '好友')}</strong> ${n.content ? `评论：${esc(n.content)}` : '赞了你的朋友圈'} <span style="color:var(--muted)">${fmtTs(n.ts)}</span></div>`).join('') +
+      `</details>`;
+  }
   const cards = renderMomentCards(rows);
   const lastTs = rows.length ? rows[rows.length - 1].posted_ts : null;
   const moreBtn = hasMore && lastTs
     ? `<button class="load-more" onclick="loadMoments(${lastTs})">加载更多朋友圈…</button>`
     : '';
-  document.getElementById('content').innerHTML = (cards || '<div class="card">暂无朋友圈记录</div>') + moreBtn;
+  document.getElementById('content').innerHTML = notifHtml + (cards || '<div class="card">暂无朋友圈记录</div>') + moreBtn;
 }
 
 async function searchMoments(q) {
@@ -439,6 +565,33 @@ async function handleMhtmlDrop(ev) {
   const resp = await fetch('/api/articles/import-mhtml', { method: 'POST', body: buf });
   if (resp.ok) { alert('MHTML 导入成功'); loadArticles(''); }
   else { alert('导入失败: ' + await resp.text()); }
+}
+
+async function loadMorePanel() {
+  const [pkgs, ems, sols, freqs] = await Promise.all([
+    fetch('/api/emoticons/packages').then(r => r.json()),
+    fetch('/api/emoticons?limit=120').then(r => r.json()),
+    fetch('/api/solitaires').then(r => r.json()),
+    fetch('/api/friend-requests').then(r => r.json()),
+  ]);
+  const offlineCount = ems.filter(e => e.blob_sha256).length;
+  const pkgHtml = pkgs.map(p =>
+    `<div class="card"><div class="meta"><strong>${esc(p.name || p.package_id)}</strong>${p.author?`<span>作者: ${esc(p.author)}</span>`:''}<span class="badge">${p.item_count} 个表情</span>${p.install_ts?`<span>安装: ${fmtTs(p.install_ts)}</span>`:''}</div>${p.introduction?`<div style="font-size:13px;color:var(--muted)">${esc(p.introduction)}</div>`:''}</div>`
+  ).join('') || '<div class="card">暂无商店表情包</div>';
+  const stickerHtml = `<div class="sticker-wall">${ems.filter(e => e.blob_sha256).map(e =>
+    `<div class="sticker-tile"><a href="/blob/${esc(e.blob_sha256)}" target="_blank"><img src="/blob/${esc(e.blob_sha256)}" loading="lazy"></a><div>${esc(e.caption || e.md5.slice(0,8))}</div></div>`
+  ).join('')}</div>`;
+  const solHtml = sols.map(s =>
+    `<div class="card"><div class="meta"><strong>${esc(s.room_title || s.room_id || '群聊')}</strong><span>${fmtTs(s.active_ts)}</span></div><div style="white-space:pre-wrap;font-size:13px">${esc(s.content || s.header || '')}</div></div>`
+  ).join('') || '<div class="card">暂无群接龙</div>';
+  const freqHtml = freqs.map(f =>
+    `<div class="card"><div class="meta">${avatarHtml(f.avatar_sha256, f.display_name, 'sm')}<strong>${esc(f.display_name)}</strong><span>${fmtTs(f.ts)}</span><span class="badge">${f.is_sender?'我发起':'对方申请'}</span>${f.remark?`<span class="badge">备注: ${esc(f.remark)}</span>`:''}</div><div style="font-size:13px">${esc(f.content || '')}</div></div>`
+  ).join('') || '<div class="card">暂无好友验证记录</div>';
+  document.getElementById('content').innerHTML =
+    `<h3 style="margin-top:0">😀 离线表情原图 (已归档 ${offlineCount} / 显示前 ${ems.length})</h3>${offlineCount ? stickerHtml : '<div class="card">暂未下载离线原图，可运行 <code>wx-db fetch-emoticons</code> 固化。</div>'}` +
+    `<h3>📦 商店表情包 (${pkgs.length})</h3>${pkgHtml}` +
+    `<h3>📋 群接龙 (${sols.length})</h3>${solHtml}` +
+    `<h3>🤝 好友验证记录 (${freqs.length})</h3>${freqHtml}`;
 }
 
 init();
