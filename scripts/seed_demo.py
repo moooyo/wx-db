@@ -26,6 +26,7 @@ import sqlite3
 import struct
 import subprocess
 import sys
+import tempfile
 import zlib
 
 
@@ -89,6 +90,139 @@ def make_wav(duration_sec: float = 6.0, base_freq: float = 260.0) -> bytes:
         data_size,
     )
     return header + bytes(samples)
+
+
+def make_live_photo_mp4(duration_sec: float = 2.2) -> bytes:
+    """Synthesize a real playable H.264 MP4 clip for Live Photo demo playback.
+
+    Uses ffmpeg if installed, otherwise AVFoundation via swift on macOS,
+    falling back to minimal MP4 header bytes on headless systems without encoders.
+    """
+    with tempfile.TemporaryDirectory() as td:
+        out_path = os.path.join(td, "live.mp4")
+        if shutil.which("ffmpeg"):
+            try:
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-y",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        f"gradients=s=360x240:r=24:d={duration_sec}:c0=0x0E5C44:c1=0xE8D8B8:speed=0.7",
+                        "-c:v",
+                        "libx264",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-movflags",
+                        "+faststart",
+                        out_path,
+                    ],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                with open(out_path, "rb") as f:
+                    return f.read()
+            except Exception:
+                pass
+
+        if sys.platform == "darwin" and shutil.which("swift"):
+            swift_src = r"""
+import Foundation
+import AVFoundation
+import CoreGraphics
+
+let outURL = URL(fileURLWithPath: CommandLine.arguments[1])
+let w = 360, h = 240, fps: Int32 = 24, totalFrames = 52
+let writer = try AVAssetWriter(outputURL: outURL, fileType: .mp4)
+let settings: [String: Any] = [
+    AVVideoCodecKey: AVVideoCodecType.h264,
+    AVVideoWidthKey: w,
+    AVVideoHeightKey: h,
+]
+let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+let attrs: [String: Any] = [
+    kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+    kCVPixelBufferWidthKey as String: w,
+    kCVPixelBufferHeightKey as String: h,
+]
+let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: attrs)
+writer.add(input)
+writer.startWriting()
+writer.startSession(atSourceTime: .zero)
+
+let cs = CGColorSpaceCreateDeviceRGB()
+for f in 0..<totalFrames {
+    while !input.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.002) }
+    var pb: CVPixelBuffer?
+    CVPixelBufferPoolCreatePixelBuffer(nil, adaptor.pixelBufferPool!, &pb)
+    guard let buf = pb else { continue }
+    CVPixelBufferLockBaseAddress(buf, [])
+    if let ctx = CGContext(
+        data: CVPixelBufferGetBaseAddress(buf),
+        width: w, height: h, bitsPerComponent: 8,
+        bytesPerRow: CVPixelBufferGetBytesPerRow(buf),
+        space: cs,
+        bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+    ) {
+        let t = CGFloat(f) / CGFloat(totalFrames)
+        let drift = sin(t * .pi * 2.0)
+        // Mountain sunrise gradient drifting gently like a real Live Photo
+        let colors = [
+            CGColor(red: 0.06 + 0.04 * drift, green: 0.38 + 0.08 * t, blue: 0.28 + 0.05 * drift, alpha: 1.0),
+            CGColor(red: 0.88, green: 0.82 + 0.06 * drift, blue: 0.68, alpha: 1.0),
+        ] as CFArray
+        if let grad = CGGradient(colorsSpace: cs, colors: colors, locations: [0.0, 1.0]) {
+            ctx.drawLinearGradient(
+                grad,
+                start: CGPoint(x: 0, y: 0),
+                end: CGPoint(x: CGFloat(w), y: CGFloat(h)),
+                options: []
+            )
+        }
+        // Moving morning mist wave
+        ctx.setFillColor(CGColor(red: 1.0, green: 0.99, blue: 0.96, alpha: 0.28))
+        let cx = CGFloat(w) * (0.25 + 0.50 * t)
+        let cy = CGFloat(h) * (0.58 + 0.06 * drift)
+        ctx.fillEllipse(in: CGRect(x: cx - 90, y: cy - 34, width: 180, height: 68))
+        ctx.setFillColor(CGColor(red: 0.05, green: 0.30, blue: 0.20, alpha: 0.45))
+        ctx.beginPath()
+        ctx.move(to: CGPoint(x: 0, y: 0))
+        ctx.addLine(to: CGPoint(x: 0, y: 90 + 10 * drift))
+        ctx.addLine(to: CGPoint(x: 130 + 18 * t, y: 145))
+        ctx.addLine(to: CGPoint(x: 260 - 14 * t, y: 112))
+        ctx.addLine(to: CGPoint(x: CGFloat(w), y: 138 - 8 * drift))
+        ctx.addLine(to: CGPoint(x: CGFloat(w), y: 0))
+        ctx.closePath()
+        ctx.fillPath()
+    }
+    CVPixelBufferUnlockBaseAddress(buf, [])
+    adaptor.append(buf, withPresentationTime: CMTime(value: CMTimeValue(f), timescale: fps))
+}
+input.markAsFinished()
+let sem = DispatchSemaphore(value: 0)
+writer.finishWriting { sem.signal() }
+sem.wait()
+"""
+            script_path = os.path.join(td, "gen_live.swift")
+            with open(script_path, "w", encoding="utf-8") as sf:
+                sf.write(swift_src)
+            try:
+                subprocess.run(
+                    ["swift", script_path, out_path],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=30,
+                )
+                if os.path.exists(out_path) and os.path.getsize(out_path) > 256:
+                    with open(out_path, "rb") as f:
+                        return f.read()
+            except Exception:
+                pass
+
+    return b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
 
 
 def put_obj(root: str, data: bytes) -> tuple[str, int]:
@@ -162,17 +296,25 @@ def seed(root: str, bin_path: str) -> None:
     pdf1 = put_obj(root, b"%PDF-1.4\n% BeiGaoFeng Trail & Gear Checklist\n")
     xlsx1 = put_obj(root, b"PK\x03\x04demo-aa-budget-2026.xlsx")
     zip1 = put_obj(root, b"PK\x03\x04demo-gpx-tracks-hangzhou.zip")
-    vid_dummy = put_obj(root, b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom")
+    live_mp4 = put_obj(root, make_live_photo_mp4(2.2))
+    vid_dummy = live_mp4
 
     art1_html = (
         '<!doctype html><html><body><div id="js_content">'
         '<h2>一、经典灵隐—北高峰环线</h2>'
-        '<p>从灵隐寺外围沿韬光古道拾级而上，沿途竹林幽深、石阶平缓，约 45 分钟可抵北高峰山顶观景台。</p>'
+        '<p>从灵隐寺外围沿韬光古道拾级而上，沿途竹林幽深、石阶平缓，约 45 分钟可抵北高峰山顶观景台。清晨六点半前后山谷常起轻雾，阳光穿过林梢落在石阶上，整段爬升约 260 米，对新手与进阶徒步者都非常友好。</p>'
         '<blockquote>建议早上七点前出发，既能看到西湖晨雾，也能避开节假日缆车人流。</blockquote>'
         '<img data-src="https://mmbiz.qpic.cn/trail-mist.png">'
-        '<h2>二、装备与补给建议</h2>'
-        '<p>冬季山脊风速较大，务必准备防风软壳、抓绒中间层、500ml 以上保温杯以及防滑徒步鞋。</p>'
+        '<h2>二、韬光古道与老和山脊线衔接</h2>'
+        '<p>从北高峰观景台向北下切约 800 米，即可接上老和山—将军山—美女山经典十里脊线。沿途视野开阔，南侧可俯瞰西湖全景与苏堤三潭，北侧则是西溪湿地与城西天际线。整条环线全程约 6.2 公里，累计爬升 380 米，正常配速 2.5 小时左右即可完成。</p>'
+        '<p>补给方面，仅韬光寺门口与北高峰山顶设有茶室和小卖部，老和山段全程无固定水源，建议每人至少携带 750ml 饮用水与两根能量棒。</p>'
+        '<h2>三、冬季装备与分层穿衣建议</h2>'
+        '<p>冬季山脊风速较大，务必准备防风软壳、抓绒中间层、500ml 以上保温杯以及防滑徒步鞋。清晨石阶表面常有露水或薄霜，下坡路段使用双杖可以显著减轻膝盖压力。</p>'
         '<img data-src="https://mmbiz.qpic.cn/trail-sunrise.png">'
+        '<h2>四、交通接驳与下山觅食</h2>'
+        '<p>起点推荐乘坐 7 路或 1314 路公交至灵隐站，终点由老和山登山口步行 10 分钟即达浙大玉泉校区北门，周边有多家老字号拌川馆与手冲咖啡店，适合下山后集体补餐与分享照片。</p>'
+        '<h2>五、离线轨迹与安全提示</h2>'
+        '<p>西湖群山岔路较多，建议出发前提前下载 GPX 离线轨迹并开启手机低电量模式；冬季天黑较早，下午四点半前务必完成主要山脊路段下撤。</p>'
         '</div></body></html>'
     ).encode("utf-8")
     sha_art1, len_art1 = put_obj(root, art1_html)
@@ -264,6 +406,15 @@ def seed(root: str, bin_path: str) -> None:
         msg("hike@chatroom", 126, "wxid_me", 49, 6, base_day3 + 820, 26, "", outgoing=True, atts=[
             {"slot": "0", "role": "file", "quality": "original", "blob_sha256": xlsx1[0], "filename": "2026-12-北高峰AA费用明细.xlsx"}
         ]),
+        # iOS Live Photo: main image + paired main_live_video (role = live_video)
+        msg("hike@chatroom", 127, "wxid_lzx", 3, 0, base_day3 + 940, 27, "", atts=[
+            {"slot": "main", "role": "image", "quality": "original", "blob_sha256": imgs[0][0], "thumb_sha256": imgs[0][0], "width": 360, "height": 240},
+            {"slot": "main_live_video", "role": "live_video", "quality": "original", "blob_sha256": live_mp4[0], "duration_ms": 2200, "width": 360, "height": 240},
+        ]),
+        # iOS historical red packet (status_code = NULL, ios_status in raw_json)
+        msg("hike@chatroom", 128, "wxid_cyz", 49, 2001, base_day3 + 1020, 28, "[微信红包] 周末顺利登顶，发个小红包", raw={
+            "content": "<msg><appmsg><type>2001</type><wcpayinfo><sendertitle>周末顺利登顶，发个小红包</sendertitle></wcpayinfo></appmsg></msg>"
+        }),
     ])
 
     records.extend([
@@ -283,6 +434,13 @@ def seed(root: str, bin_path: str) -> None:
         msg("wxid_lzx", 208, "wxid_lzx", 34, 0, base_day3 + 1320, 8, "", atts=[
             {"slot": "0", "role": "voice", "quality": "original", "blob_sha256": wav2[0], "duration_ms": 5000}
         ]),
+        msg("wxid_lzx", 209, "wxid_me", 3, 0, base_day3 + 1440, 9, "", outgoing=True, atts=[
+            {"slot": "main", "role": "image", "quality": "original", "blob_sha256": imgs[1][0], "thumb_sha256": imgs[1][0], "width": 320, "height": 240},
+            {"slot": "main_live_video", "role": "live_video", "quality": "original", "blob_sha256": live_mp4[0], "duration_ms": 2200, "width": 360, "height": 240},
+        ]),
+        msg("wxid_lzx", 210, "wxid_lzx", 49, 2000, base_day3 + 1500, 10, "[发起转账 ¥58.00] 早上咖啡先转你", raw={
+            "content": "<msg><appmsg><type>2000</type><wcpayinfo><feedesc>￥58.00</feedesc><pay_memo>早上咖啡先转你</pay_memo><paysubtype>1</paysubtype><transferid>tr_ios_demo_1</transferid></wcpayinfo></appmsg></msg>"
+        }),
         msg("design@chatroom", 301, "wxid_cyz", 1, 0, 1791000000, 1, "新版墨白档案的液态玻璃透镜和灵动岛动效已经对齐，大家过一下。"),
         msg("design@chatroom", 302, "wxid_me", 3, 0, 1795000000, 2, "", outgoing=True, atts=[
             {"slot": "0", "role": "image", "quality": "original", "blob_sha256": imgs[2][0], "thumb_sha256": imgs[2][0], "width": 280, "height": 280}
@@ -303,17 +461,21 @@ def seed(root: str, bin_path: str) -> None:
         msg("filehelper", 502, "wxid_me", 3, 0, 1796950000, 2, "", outgoing=True, atts=[
             {"slot": "0", "role": "image", "quality": "original", "blob_sha256": imgs[2][0], "thumb_sha256": imgs[2][0], "width": 280, "height": 280}
         ]),
-        msg("gh_trail", 601, "gh_trail", 49, 5, 1796500000, 1, "杭州西湖群山十条经典徒步线路"),
-        msg("gh_trail", 602, "gh_trail", 49, 5, 1796000000, 2, "冬季轻量化徒步分层穿衣指南"),
+        # iOS brandTimelineMsg subscription feed: welcome text notice + multi-article digest push
+        msg("gh_trail", 600, "gh_trail", 1, 0, 1795500000, 0, "感谢关注「山野笔记」，每周五晚推送江南精选离线徒步攻略与 GPX 轨迹。", raw={"source": "ios_brand_timeline"}),
+        msg("gh_trail", 601, "gh_trail", 49, 5, 1796500000, 1, "山野笔记 · 冬季西湖徒步特辑（3 篇）", raw={"source": "ios_brand_timeline"}),
+        msg("gh_trail", 602, "gh_trail", 49, 5, 1796000000, 2, "冬季轻量化徒步分层穿衣指南", raw={"source": "ios_brand_timeline"}),
     ])
 
     records.extend([
         {"kind": "transfer", "transfer_id": "tr_demo_1", "transfer_kind": "transfer", "room_id": "hike@chatroom", "payer": "wxid_lzx", "receiver": "wxid_me", "server_id": 120, "status_code": 3, "begin_ts": base_day3},
         {"kind": "transfer", "transfer_id": "tr_demo_2", "transfer_kind": "transfer", "room_id": "wxid_lzx", "payer": "wxid_me", "receiver": "wxid_lzx", "server_id": 205, "status_code": 3, "begin_ts": 1794200000},
         {"kind": "transfer", "transfer_id": "tr_demo_3", "transfer_kind": "transfer", "room_id": "design@chatroom", "payer": "wxid_cyz", "receiver": "wxid_me", "server_id": 303, "status_code": 4, "begin_ts": 1796100000},
+        {"kind": "transfer", "transfer_id": "tr_ios_demo_1", "transfer_kind": "transfer", "room_id": "wxid_lzx", "payer": "wxid_lzx", "receiver": "wxid_me", "server_id": 210, "status_code": 1, "begin_ts": base_day3 + 1500},
         {"kind": "transfer", "transfer_id": "rp_demo_1", "transfer_kind": "red_envelope", "room_id": "hike@chatroom", "payer": "wxid_me", "server_id": 121, "status_code": 3, "begin_ts": base_day3 + 180},
         {"kind": "transfer", "transfer_id": "rp_demo_2", "transfer_kind": "red_envelope", "room_id": "wxid_lzx", "payer": "wxid_lzx", "receiver": "wxid_me", "server_id": 206, "status_code": 2, "begin_ts": 1796600000},
         {"kind": "transfer", "transfer_id": "rp_demo_3", "transfer_kind": "red_envelope", "room_id": "design@chatroom", "payer": "wxid_cyz", "server_id": 304, "status_code": 4, "begin_ts": 1796200000},
+        {"kind": "transfer", "transfer_id": "hb:ios_demo_1", "transfer_kind": "red_envelope", "room_id": "hike@chatroom", "payer": "wxid_cyz", "receiver": "wxid_me", "server_id": 128, "status_code": None, "begin_ts": base_day3 + 1020, "raw_json": json.dumps({"ios_status": 1})},
     ])
 
     records.extend([
@@ -405,7 +567,11 @@ def seed(root: str, bin_path: str) -> None:
         {"kind": "emoticon", "md5": "demo_sticker_2", "package_id": "pkg_hike", "caption": "收到", "emoticon_type": 1, "blob_sha256": imgs[7][0]},
         {"kind": "emoticon", "md5": "demo_sticker_3", "package_id": "pkg_hike", "caption": "喝茶", "emoticon_type": 1, "blob_sha256": imgs[8][0]},
         {"kind": "friend_request", "username": "wxid_zy", "req_type": 1, "ts": base_day1 - 3600, "content": "你好，我是徒步群的周屿，想加你好友交流路线", "is_sender": False, "scene": 14},
-        {"kind": "friend_request", "username": "wxid_wk", "req_type": 1, "ts": 1785000000, "content": "我是王可，发你一份轻量化装备表", "is_sender": False, "scene": 14},
+        {"kind": "friend_request", "username": "wxid_wk", "req_type": 1, "ts": 1785000000, "content": "我是王可，发你一份轻量化装备表", "is_sender": False, "scene": 17},
+        {"kind": "friend_request", "username": "v3_8a91f0c2d3e4@stranger", "req_type": 1, "ts": 1793200000, "content": "你好，我在杭州摄影群看到你拍的北高峰云海，想请教一下机位", "is_sender": False, "scene": 14, "remark": "阿杰 · 摄影群"},
+        {"kind": "friend_request", "username": "v3_4b77e2a19011@stranger", "req_type": 1, "ts": 1791500000, "content": "你好，我是从知夏那拿到的微信号，咨询周末拼车", "is_sender": True, "scene": 3, "remark": "林默"},
+        {"kind": "friend_request", "username": "v3_99cc10ab4f22@stranger", "req_type": 1, "ts": 1788400000, "content": "您好，这里是户外装备维修站，帮您跟进冲锋衣压胶寄修", "is_sender": False, "scene": 65, "remark": "程安（户外装备）"},
+        {"kind": "friend_request", "username": "v3_51dd00fe7710@stranger", "req_type": 1, "ts": 1781000000, "content": "刚才店里扫一扫加的，下次来喝手冲提前喊我", "is_sender": False, "scene": 30, "remark": "咖啡师阿南"},
         {"kind": "solitaire", "sid": "sol_1", "room_id": "hike@chatroom", "title": "周日北高峰清晨看日出报名接龙", "content": "1. 林知夏（带急救包）\n2. 陈一舟（带热姜茶）\n3. 王可（带备用头灯）\n4. 周屿", "active_ts": base_day1 + 500},
         {"kind": "solitaire", "sid": "sol_2", "room_id": "design@chatroom", "title": "周四晚团建餐厅投票接龙", "content": "1. 杭帮菜馆（陈一舟、林知夏）\n2. 潮汕牛肉火锅（我）", "active_ts": 1796000000},
     ])
@@ -451,6 +617,21 @@ def seed(root: str, bin_path: str) -> None:
         "UPDATE articles SET note = '杭州最经典新手进阶线', tags_json = ? WHERE canonical_key = 'mp:demo:trail-1'",
         (json.dumps(["徒步", "攻略"], ensure_ascii=False),),
     )
+    # Link 3 articles to the gh_trail multi-article subscription digest push (srv:gh_trail:601)
+    gh_digest_row = conn.execute(
+        "SELECT id FROM messages WHERE msg_key = 'srv:gh_trail:601'"
+    ).fetchone()
+    if gh_digest_row:
+        gh_msg_id = gh_digest_row[0]
+        for idx, ckey in enumerate(["mp:demo:trail-1", "mp:demo:trail-2", "mp:demo:trail-3"]):
+            arow = conn.execute(
+                "SELECT id FROM articles WHERE canonical_key = ?", (ckey,)
+            ).fetchone()
+            if arow:
+                conn.execute(
+                    "INSERT OR IGNORE INTO article_refs(article_id, message_id, item_index) VALUES(?, ?, ?)",
+                    (arow[0], gh_msg_id, idx),
+                )
     now_ms = 1797370000000
     for name, q, flt, seen, offs in [
         ("报销发票凭证", "发票", {"kind": "ocr"}, 1794000000, 0),
