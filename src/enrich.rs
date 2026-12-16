@@ -973,15 +973,31 @@ mod tests {
                 Ok(sha)
             };
 
-            let sha_ok = add_att(1, "room_a", "image", "image/png", b"CASE:OK:1")?;
-            let sha_empty_png = add_att(2, "room_a", "image", "image/png", b"CASE:EMPTY:2")?;
+            let pad_10k = |prefix: &[u8]| -> Vec<u8> {
+                let mut v = prefix.to_vec();
+                v.resize(crate::db::DEFAULT_OCR_MIN_BYTES as usize, b'x');
+                v
+            };
+
+            let sha_ok = add_att(1, "room_a", "image", "image/png", &pad_10k(b"CASE:OK:1\n"))?;
+            let sha_empty_png = add_att(2, "room_a", "image", "image/png", &pad_10k(b"CASE:EMPTY:2\n"))?;
             // Simulate a WeChat WXGF image stored with `video/hevc` MIME (without Annex-B prefix so
             // our test script handles it directly without invoking ffmpeg).
-            let sha_empty_hevc = add_att(3, "room_a", "image", "video/hevc", b"CASE:EMPTY:3")?;
-            let sha_err_to_text = add_att(4, "room_a", "image", "image/png", b"CASE:FLAKY_TEXT:4")?;
-            let sha_err_to_empty = add_att(5, "room_b", "image", "image/png", b"CASE:FLAKY_EMPTY:5")?;
-            let sha_untouched = add_att(6, "room_a", "image", "image/png", b"CASE:UNTOUCHED:6")?;
-            let sha_voice_empty = add_att(7, "room_a", "voice", "audio/wav", b"CASE:EMPTY:7")?;
+            let sha_empty_hevc = add_att(3, "room_a", "image", "video/hevc", &pad_10k(b"CASE:EMPTY:3\n"))?;
+            let sha_err_to_text = add_att(4, "room_a", "image", "image/png", &pad_10k(b"CASE:FLAKY_TEXT:4\n"))?;
+            let sha_err_to_empty = add_att(5, "room_b", "image", "image/png", &pad_10k(b"CASE:FLAKY_EMPTY:5\n"))?;
+            let sha_untouched = add_att(6, "room_a", "image", "image/png", &pad_10k(b"CASE:UNTOUCHED:6\n"))?;
+            let sha_voice_empty = add_att(7, "room_a", "voice", "audio/wav", b"CASE:EMPTY:7\n")?;
+            // Also seed two noise blobs that must NOT inflate `ocr_total`:
+            // (a) a tiny <10 KiB untouched chat icon/thumbnail, and
+            // (b) a >=10 KiB non-chat image blob (e.g. avatar/emoticon not in message_attachments).
+            let _sha_tiny_icon = add_att(8, "room_a", "image", "image/png", b"CASE:TINY:8\n")?;
+            let (sha_non_chat, non_chat_len) = objects::put_bytes(db.paths(), &pad_10k(b"AVATAR"))?;
+            db.conn().execute(
+                "INSERT INTO blobs (sha256, bytes, mime, media_kind, status, first_seen_ms)
+                 VALUES (?1, ?2, 'image/png', 'image', 'present', 1700000000000)",
+                rusqlite::params![&sha_non_chat, non_chat_len as i64],
+            )?;
             (
                 sha_ok,
                 sha_empty_png,
@@ -1001,7 +1017,7 @@ mod tests {
             &script,
             format!(
                 "#!/bin/sh\n\
-                 CONTENT=$(cat \"$1\")\n\
+                 CONTENT=$(head -n 1 \"$1\")\n\
                  MODE=$(cat \"{}\")\n\
                  case \"$CONTENT\" in\n\
                    CASE:OK:*) echo '{{\"text\":\"正常文字\"}}' ;;\n\
@@ -1040,7 +1056,7 @@ mod tests {
         };
         assert!(run_enrich_lock_free(&root, &bad).await.is_err());
 
-        // Pass 1: run normal OCR across the initial 6 images.
+        // Pass 1: run normal OCR across the initial 6 eligible (>=10 KiB) chat images.
         let rep1 = run_enrich_lock_free(
             &root,
             &EnrichOptions {
@@ -1054,7 +1070,7 @@ mod tests {
                 force: false,
                 retry_errors: false,
                 retry_stale_empty: false,
-                min_bytes: 1,
+                min_bytes: crate::db::DEFAULT_OCR_MIN_BYTES as u64,
                 concurrency: 2,
                 no_index: true,
             },
@@ -1127,10 +1143,12 @@ mod tests {
             assert_eq!((st.ocr_done, st.ocr_total, st.voice_done, st.voice_total), (4, 6, 1, 1));
         }
 
-        // Ingest a brand-new untouched image BEFORE running `--retry-errors`.
+        // Ingest a brand-new untouched >=10 KiB chat image BEFORE running `--retry-errors`.
         let sha_new_untouched = {
             let mut db = ArchiveDb::open(&root)?;
-            let (sha, len) = objects::put_bytes(db.paths(), b"CASE:UNTOUCHED:99")?;
+            let mut untouched_buf = b"CASE:UNTOUCHED:99\n".to_vec();
+            untouched_buf.resize(crate::db::DEFAULT_OCR_MIN_BYTES as usize, b'x');
+            let (sha, len) = objects::put_bytes(db.paths(), &untouched_buf)?;
             db.ingest_batch(&[IngestRecord::Message(MessageInput {
                 msg_key: "srv:room_a:99".into(),
                 source_key: None,

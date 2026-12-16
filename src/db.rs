@@ -17,6 +17,9 @@ use uuid::Uuid;
 use crate::objects;
 
 pub const SCHEMA_VERSION: i64 = 1;
+
+/// Default minimum blob size (10 KiB) eligible for automatic chat-image OCR and coverage metrics.
+pub const DEFAULT_OCR_MIN_BYTES: i64 = 10_240;
 const STALE_INCOMING_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
 const SCHEMA: &str = r#"
@@ -44,6 +47,12 @@ CREATE TABLE blobs (
     purge_reason             TEXT
 ) STRICT;
 CREATE INDEX idx_blobs_status ON blobs (status);
+CREATE INDEX idx_blobs_present_ge10k ON blobs (sha256)
+    WHERE status = 'present' AND bytes >= 10240;
+CREATE INDEX idx_blobs_present_ocr_done ON blobs (sha256, bytes)
+    WHERE status = 'present' AND ocr_text IS NOT NULL;
+CREATE INDEX idx_blobs_present_audio ON blobs (sha256, transcript_text IS NOT NULL)
+    WHERE status = 'present' AND (mime LIKE 'audio/%' OR transcript_text IS NOT NULL);
 
 CREATE TABLE contacts (
     handle              TEXT PRIMARY KEY,
@@ -153,6 +162,7 @@ CREATE TABLE message_attachments (
     PRIMARY KEY (message_id, slot)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX idx_att_blob ON message_attachments (blob_sha256) WHERE blob_sha256 IS NOT NULL;
+CREATE INDEX idx_att_image_blob ON message_attachments (blob_sha256) WHERE role = 'image' AND blob_sha256 IS NOT NULL;
 CREATE INDEX idx_att_thumb ON message_attachments (thumb_sha256) WHERE thumb_sha256 IS NOT NULL;
 CREATE INDEX idx_att_msg_role ON message_attachments (message_id, role);
 
@@ -3871,27 +3881,58 @@ impl ArchiveDb {
     }
 
     /// Coverage counts for OCR and voice transcription enrichment (honest status metrics for B-7).
-    /// Counts both non-null recognized texts and completed `empty` outcomes in `enrich_attempts`.
+    ///
+    /// OCR coverage is aligned with `wx-db enrich --kind ocr`: eligible blobs are present chat
+    /// image attachments (`message_attachments.role = 'image'`) of at least `DEFAULT_OCR_MIN_BYTES`
+    /// (10 KiB), plus any smaller chat image that already has recognized text or an `empty`
+    /// attempt. Both non-null texts and completed `empty` outcomes count toward `done`.
     pub fn enrich_coverage(&self) -> Result<(i64, i64, i64, i64)> {
-        // Single linear pass over `blobs` (no multi-million-row attachment join / temp B-tree sort).
-        let (mut ocr_done, mut ocr_total, mut voice_done, mut voice_total): (i64, i64, i64, i64) =
-            self.conn.query_row(
-                "SELECT
-                   COALESCE(SUM(CASE WHEN ocr_text IS NOT NULL THEN 1 ELSE 0 END), 0),
-                   COALESCE(SUM(CASE WHEN mime LIKE 'image/%' OR ocr_text IS NOT NULL THEN 1 ELSE 0 END), 0),
-                   COALESCE(SUM(CASE WHEN transcript_text IS NOT NULL THEN 1 ELSE 0 END), 0),
-                   COALESCE(SUM(CASE WHEN mime LIKE 'audio/%' OR transcript_text IS NOT NULL THEN 1 ELSE 0 END), 0)
-                 FROM blobs
-                 WHERE status = 'present'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )?;
-        let (ocr_empty_done, ocr_empty_extra_total, voice_empty_done, voice_empty_extra_total) =
+        let ge10k_total: i64 = self.conn.query_row(
+            "SELECT COUNT(*)
+             FROM blobs b
+             WHERE b.status = 'present'
+               AND b.bytes >= 10240
+               AND EXISTS (
+                   SELECT 1 FROM message_attachments ma
+                   WHERE ma.blob_sha256 = b.sha256
+                     AND ma.role = 'image'
+                     AND ma.blob_sha256 IS NOT NULL
+               )",
+            [],
+            |r| r.get(0),
+        )?;
+        let (ocr_text_done, ocr_text_lt10k): (i64, i64) = self.conn.query_row(
+            "SELECT
+               COUNT(*),
+               COALESCE(SUM(CASE WHEN b.bytes < 10240 THEN 1 ELSE 0 END), 0)
+             FROM blobs b
+             WHERE b.status = 'present'
+               AND b.ocr_text IS NOT NULL
+               AND EXISTS (
+                   SELECT 1 FROM message_attachments ma
+                   WHERE ma.blob_sha256 = b.sha256
+                     AND ma.role = 'image'
+                     AND ma.blob_sha256 IS NOT NULL
+               )",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let (voice_total_base, voice_text_done): (i64, i64) = self.conn.query_row(
+            "SELECT
+               COUNT(*),
+               COALESCE(SUM(CASE WHEN transcript_text IS NOT NULL THEN 1 ELSE 0 END), 0)
+             FROM blobs
+             WHERE status = 'present'
+               AND (mime LIKE 'audio/%' OR transcript_text IS NOT NULL)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let (ocr_empty_done, ocr_empty_lt10k, voice_empty_done, voice_empty_extra_total) =
             empty_enrich_coverage_adjustments(&self.conn)?;
-        ocr_done += ocr_empty_done;
-        ocr_total += ocr_empty_extra_total;
-        voice_done += voice_empty_done;
-        voice_total += voice_empty_extra_total;
+        let ocr_done = ocr_text_done + ocr_empty_done;
+        let ocr_total = ge10k_total + ocr_text_lt10k + ocr_empty_lt10k;
+        let voice_done = voice_text_done + voice_empty_done;
+        let voice_total = voice_total_base + voice_empty_extra_total;
         Ok((ocr_done, ocr_total, voice_done, voice_total))
     }
 
@@ -4547,47 +4588,24 @@ impl ArchiveDb {
         let mut blobs_present = 0i64;
         let mut blobs_missing = 0i64;
         let mut blobs_purged = 0i64;
-        let mut ocr_done = 0i64;
-        let mut ocr_total = 0i64;
-        let mut voice_done = 0i64;
-        let mut voice_total = 0i64;
         {
-            // Fold blob status counts and OCR/voice coverage into a single pass over `blobs`.
-            let mut st = self.conn.prepare(
-                "SELECT
-                   status,
-                   COUNT(*),
-                   COALESCE(SUM(CASE WHEN ocr_text IS NOT NULL THEN 1 ELSE 0 END), 0),
-                   COALESCE(SUM(CASE WHEN mime LIKE 'image/%' OR ocr_text IS NOT NULL THEN 1 ELSE 0 END), 0),
-                   COALESCE(SUM(CASE WHEN transcript_text IS NOT NULL THEN 1 ELSE 0 END), 0),
-                   COALESCE(SUM(CASE WHEN mime LIKE 'audio/%' OR transcript_text IS NOT NULL THEN 1 ELSE 0 END), 0)
-                 FROM blobs
-                 GROUP BY status",
-            )?;
+            // Pure covering scan over `idx_blobs_status`.
+            let mut st = self
+                .conn
+                .prepare("SELECT status, COUNT(*) FROM blobs GROUP BY status")?;
             let mut rows = st.query([])?;
             while let Some(r) = rows.next()? {
                 let status: String = r.get(0)?;
                 let cnt: i64 = r.get(1)?;
                 match status.as_str() {
-                    "present" => {
-                        blobs_present = cnt;
-                        ocr_done = r.get(2)?;
-                        ocr_total = r.get(3)?;
-                        voice_done = r.get(4)?;
-                        voice_total = r.get(5)?;
-                    }
+                    "present" => blobs_present = cnt,
                     "missing" => blobs_missing = cnt,
                     "purged" => blobs_purged = cnt,
                     _ => {}
                 }
             }
         }
-        let (ocr_empty_done, ocr_empty_extra_total, voice_empty_done, voice_empty_extra_total) =
-            empty_enrich_coverage_adjustments(&self.conn)?;
-        ocr_done += ocr_empty_done;
-        ocr_total += ocr_empty_extra_total;
-        voice_done += voice_empty_done;
-        voice_total += voice_empty_extra_total;
+        let (ocr_done, ocr_total, voice_done, voice_total) = self.enrich_coverage()?;
         let articles_total: i64 =
             self.conn
                 .query_row("SELECT COUNT(*) FROM articles", [], |r| r.get(0))?;
@@ -5941,8 +5959,10 @@ fn update_blob_enrichment_tx(
 }
 
 /// Count completed `empty` outcomes in `enrich_attempts` for present blobs that still have NULL
-/// text columns, plus how many of those lack a matching `image/%` or `audio/%` MIME (e.g. raw
-/// Annex-B HEVC `video/hevc` WXGF images) so coverage totals stay consistent and `done <= total`.
+/// text columns:
+/// - OCR: chat image attachments (`role = 'image'`), plus how many of those are `< 10 KiB` (so
+///   `ocr_total` includes them if run with a lower `--min-bytes` and `ocr_done <= ocr_total`).
+/// - Voice: present audio blobs, plus how many lack an `audio/%` MIME.
 fn empty_enrich_coverage_adjustments(conn: &Connection) -> Result<(i64, i64, i64, i64)> {
     let has_table: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'enrich_attempts')",
@@ -5952,45 +5972,39 @@ fn empty_enrich_coverage_adjustments(conn: &Connection) -> Result<(i64, i64, i64
     if !has_table {
         return Ok((0, 0, 0, 0));
     }
-    let mut stmt = conn.prepare(
+    let (ocr_done, ocr_lt10k): (i64, i64) = conn.query_row(
         "SELECT
-           ea.kind,
            COUNT(*),
-           COALESCE(SUM(CASE
-             WHEN ea.kind = 'ocr' AND COALESCE(b.mime, '') NOT LIKE 'image/%' THEN 1
-             WHEN ea.kind = 'transcript' AND COALESCE(b.mime, '') NOT LIKE 'audio/%' THEN 1
-             ELSE 0
-           END), 0)
+           COALESCE(SUM(CASE WHEN b.bytes < 10240 THEN 1 ELSE 0 END), 0)
          FROM enrich_attempts ea
          CROSS JOIN blobs b ON b.sha256 = ea.blob_sha256
-         WHERE ea.outcome = 'empty'
+         WHERE ea.kind = 'ocr'
+           AND ea.outcome = 'empty'
            AND b.status = 'present'
-           AND ((ea.kind = 'ocr' AND b.ocr_text IS NULL)
-                OR (ea.kind = 'transcript' AND b.transcript_text IS NULL))
-         GROUP BY ea.kind",
+           AND b.ocr_text IS NULL
+           AND EXISTS (
+               SELECT 1 FROM message_attachments ma
+               WHERE ma.blob_sha256 = ea.blob_sha256
+                 AND ma.role = 'image'
+                 AND ma.blob_sha256 IS NOT NULL
+           )",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let mut rows = stmt.query([])?;
-    let mut ocr_done = 0i64;
-    let mut ocr_extra_total = 0i64;
-    let mut voice_done = 0i64;
-    let mut voice_extra_total = 0i64;
-    while let Some(r) = rows.next()? {
-        let kind: String = r.get(0)?;
-        let done: i64 = r.get(1)?;
-        let extra_total: i64 = r.get(2)?;
-        match kind.as_str() {
-            "ocr" => {
-                ocr_done = done;
-                ocr_extra_total = extra_total;
-            }
-            "transcript" => {
-                voice_done = done;
-                voice_extra_total = extra_total;
-            }
-            _ => {}
-        }
-    }
-    Ok((ocr_done, ocr_extra_total, voice_done, voice_extra_total))
+    let (voice_done, voice_extra_total): (i64, i64) = conn.query_row(
+        "SELECT
+           COUNT(*),
+           COALESCE(SUM(CASE WHEN COALESCE(b.mime, '') NOT LIKE 'audio/%' THEN 1 ELSE 0 END), 0)
+         FROM enrich_attempts ea
+         CROSS JOIN blobs b ON b.sha256 = ea.blob_sha256
+         WHERE ea.kind = 'transcript'
+           AND ea.outcome = 'empty'
+           AND b.status = 'present'
+           AND b.transcript_text IS NULL",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok((ocr_done, ocr_lt10k, voice_done, voice_extra_total))
 }
 
 fn upsert_contact_tx(
@@ -7063,6 +7077,14 @@ fn ensure_extensions(conn: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS idx_messages_room_link ON messages (room_id, sent_ts DESC, sort_seq DESC, id DESC, outgoing, sender)
              WHERE msg_type = 49 AND sub_type IN (3, 4, 5, 24, 44, 53, 68, 92, 135);
          CREATE INDEX IF NOT EXISTS idx_blobs_status ON blobs (status);
+         CREATE INDEX IF NOT EXISTS idx_blobs_present_ge10k ON blobs (sha256)
+             WHERE status = 'present' AND bytes >= 10240;
+         CREATE INDEX IF NOT EXISTS idx_blobs_present_ocr_done ON blobs (sha256, bytes)
+             WHERE status = 'present' AND ocr_text IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_blobs_present_audio ON blobs (sha256, transcript_text IS NOT NULL)
+             WHERE status = 'present' AND (mime LIKE 'audio/%' OR transcript_text IS NOT NULL);
+         CREATE INDEX IF NOT EXISTS idx_att_image_blob ON message_attachments (blob_sha256)
+             WHERE role = 'image' AND blob_sha256 IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_att_thumb ON message_attachments (thumb_sha256) WHERE thumb_sha256 IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_att_msg_role ON message_attachments (message_id, role);
          CREATE INDEX IF NOT EXISTS idx_article_refs_msg ON article_refs (message_id, item_index);

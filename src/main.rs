@@ -127,7 +127,7 @@ enum Cmd {
         /// Retry previously `empty` blobs recorded with a different (or NULL) model than `--model`.
         #[arg(long, conflicts_with = "force")]
         retry_stale_empty: bool,
-        #[arg(long, default_value_t = 10_240)]
+        #[arg(long, default_value_t = wx_db::db::DEFAULT_OCR_MIN_BYTES as u64)]
         min_bytes: u64,
         /// Number of concurrent decode + inference requests (1..=32).
         #[arg(short = 'j', long, default_value_t = 4)]
