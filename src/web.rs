@@ -57,6 +57,7 @@ const COMPRESS_MAX_BYTES: usize = 16 * 1024 * 1024;
 const FACET_TITLES_TOP_N: usize = 64;
 
 type ContactDisplayMap = HashMap<String, (String, Option<String>)>;
+type CachedTransfers = ((i64, i64), Arc<Vec<crate::db::TransferRow>>);
 
 struct WebState {
     root: PathBuf,
@@ -66,6 +67,7 @@ struct WebState {
     contacts: Mutex<ContactIndex>,
     contact_display_cache: RwLock<(i64, Arc<ContactDisplayMap>)>,
     ord_maps_cache: RwLock<(i64, Arc<search::OrdMaps>)>,
+    transfers_cache: RwLock<Option<CachedTransfers>>,
     status_cache: tokio::sync::Mutex<Option<(Instant, crate::db::StatusSummary)>>,
     #[cfg(feature = "ledger")]
     ledger_cache: Mutex<Option<CachedLedger>>,
@@ -99,6 +101,7 @@ impl WebState {
             contacts: Mutex::new(contacts),
             contact_display_cache: RwLock::new((contact_max_ms, cmap)),
             ord_maps_cache: RwLock::new((contact_max_ms, ord_maps)),
+            transfers_cache: RwLock::new(None),
             status_cache: tokio::sync::Mutex::new(None),
             #[cfg(feature = "ledger")]
             ledger_cache: Mutex::new(None),
@@ -219,6 +222,28 @@ impl WebState {
         *guard = (latest, Arc::new(full.clone()));
     }
 
+    fn cached_transfers(&self, db: &ArchiveDb) -> Result<Arc<Vec<crate::db::TransferRow>>> {
+        let fp = db.transfers_fingerprint()?;
+        {
+            let guard = self
+                .transfers_cache
+                .read()
+                .expect("transfers_cache read lock");
+            if let Some((cached_fp, rows)) = guard.as_ref() {
+                if *cached_fp == fp {
+                    return Ok(Arc::clone(rows));
+                }
+            }
+        }
+        let fresh = Arc::new(db.list_transfers(50_000)?);
+        let mut guard = self
+            .transfers_cache
+            .write()
+            .expect("transfers_cache write lock");
+        *guard = Some((fp, Arc::clone(&fresh)));
+        Ok(fresh)
+    }
+
     #[cfg(feature = "ledger")]
     fn cached_ledger_report(&self, db: &ArchiveDb) -> Result<Arc<wx_ledger::Report>> {
         let fp = db.statements_fingerprint()?;
@@ -249,11 +274,12 @@ pub fn build_router(root: PathBuf) -> Result<Router> {
 pub fn build_router_with_token(root: PathBuf, api_token: Option<String>) -> Result<Router> {
     let state = WebState::open(root, api_token)?;
 
-    // Warm complete sender/room ordinal lookup map once in the background so faceted searches
-    // never stall on a full `SELECT DISTINCT sender FROM messages` scan.
+    // Warm complete sender/room ordinal lookup map and transfers cache once in the background
+    // so faceted searches and transfer queries stay sub-second even on the first request.
     let warm_st = Arc::clone(&state);
     tokio::task::spawn_blocking(move || {
         if let Ok(db) = ArchiveDb::open_readonly(&warm_st.root) {
+            let _ = warm_st.cached_transfers(&db);
             if let Ok(full) = search::load_ord_maps_full(&db) {
                 warm_st.store_complete_ord_maps(&db, &full);
             }
@@ -1217,8 +1243,11 @@ async fn api_search_counts(
 
         // 4. Ledger count (transfers + cached ledger settlements matching q/time)
         let cmap = st.cached_contact_display_map(&db);
-        let mut ledger_cnt =
-            count_matching_transfers(&db, &cmap, trimmed, p.after, p.before).unwrap_or(0);
+        let cached_tr = st.cached_transfers(&db).ok();
+        let mut ledger_cnt = cached_tr
+            .as_deref()
+            .map(|rows| count_matching_transfers(rows, &cmap, trimmed, p.after, p.before))
+            .unwrap_or(0);
         #[cfg(feature = "ledger")]
         if let Ok(rep) = st.cached_ledger_report(&db) {
             let q_low = trimmed.to_lowercase();
@@ -1271,16 +1300,26 @@ async fn api_search_counts(
 }
 
 fn count_matching_transfers(
-    db: &ArchiveDb,
+    rows: &[crate::db::TransferRow],
     cmap: &ContactDisplayMap,
     q: &str,
     after: Option<i64>,
     before: Option<i64>,
-) -> Result<usize> {
-    let rows = db.list_transfers_filtered(None, after, before, 5_000)?;
+) -> usize {
     let q_low = q.to_lowercase();
     let mut cnt = 0usize;
     for t in rows {
+        let ts = t.begin_ts.unwrap_or(0);
+        if let Some(a) = after {
+            if ts < a {
+                continue;
+            }
+        }
+        if let Some(b) = before {
+            if ts >= b {
+                continue;
+            }
+        }
         if !q_low.is_empty() {
             let room_t = t
                 .room_id
@@ -1310,7 +1349,7 @@ fn count_matching_transfers(
         }
         cnt += 1;
     }
-    Ok(cnt)
+    cnt
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -2456,7 +2495,7 @@ async fn api_transfers(
             .unwrap_or_default();
 
         match ArchiveDb::open_readonly(&st.root).and_then(|db| {
-            let rows = db.list_transfers_filtered(kind_filter, p.after, p.before, 10_000)?;
+            let rows = st.cached_transfers(&db)?;
             let cmap = st.cached_contact_display_map(&db);
             let account = db.meta().account.clone();
             let mut filtered: Vec<WebTransferRow> = Vec::new();
@@ -2465,7 +2504,23 @@ async fn api_transfers(
             let mut out_count = 0usize;
             let mut out_sum_cents = 0i64;
 
-            for t in rows {
+            for t in rows.iter() {
+                if let Some(kf) = kind_filter {
+                    if t.kind != kf {
+                        continue;
+                    }
+                }
+                let ts = t.begin_ts.unwrap_or(0);
+                if let Some(a) = p.after {
+                    if ts < a {
+                        continue;
+                    }
+                }
+                if let Some(b) = p.before {
+                    if ts >= b {
+                        continue;
+                    }
+                }
                 let room_title = t.room_id.as_deref().map(|r| resolve_contact(&cmap, r).0);
                 let payer_name = t.payer.as_deref().map(|u| resolve_contact(&cmap, u).0);
                 let receiver_name = t.receiver.as_deref().map(|u| resolve_contact(&cmap, u).0);
@@ -2513,7 +2568,7 @@ async fn api_transfers(
                 }
 
                 filtered.push(WebTransferRow {
-                    transfer: t,
+                    transfer: t.clone(),
                     amount_cents,
                     currency,
                     room_title,

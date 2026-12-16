@@ -254,10 +254,12 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
           .then((r) => {
             if (!alive) return;
             setImgRes(r);
-            // Fetch ref counts lazily for visible image hits
+            // Fetch ref counts lazily for unique visible image hits
+            const seenShas = new Set();
             (r?.hits || []).slice(0, 12).forEach((h) => {
               const sha = h.attachment?.blob_sha256;
-              if (sha && blobRefCounts[sha] == null) {
+              if (sha && !seenShas.has(sha) && blobRefCounts[sha] == null) {
+                seenShas.add(sha);
                 apiJson(`/api/blobs/${sha}/refs`)
                   .then((refs) =>
                     setBlobRefCounts((prev) => ({ ...prev, [sha]: (refs || []).length }))

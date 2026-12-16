@@ -149,6 +149,7 @@ CREATE TABLE message_attachments (
     PRIMARY KEY (message_id, slot)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX idx_att_blob ON message_attachments (blob_sha256) WHERE blob_sha256 IS NOT NULL;
+CREATE INDEX idx_att_thumb ON message_attachments (thumb_sha256) WHERE thumb_sha256 IS NOT NULL;
 CREATE INDEX idx_att_msg_role ON message_attachments (message_id, role);
 
 CREATE TABLE articles (
@@ -1706,6 +1707,7 @@ impl ArchiveDb {
     /// Checks `sqlite_master` read-only first so already-indexed archives take zero write locks.
     pub fn ensure_web_read_indexes(root: &Path) {
         const REQUIRED: &[&str] = &[
+            "idx_att_thumb",
             "idx_att_msg_role",
             "idx_articles_updated",
             "idx_transfers_ts",
@@ -2711,17 +2713,22 @@ impl ArchiveDb {
         objects::validate_sha256(sha256)?;
         let mut out = Vec::new();
         {
+            // Split `blob_sha256` and `thumb_sha256` into a UNION so SQLite uses both
+            // `idx_att_blob` and `idx_att_thumb` instead of full-scanning `message_attachments`.
             let mut stmt = self.conn.prepare(
-                "SELECT m.id, m.room_id,
+                "WITH matched(message_id) AS (
+                     SELECT message_id FROM message_attachments WHERE blob_sha256 = ?1
+                     UNION
+                     SELECT message_id FROM message_attachments WHERE thumb_sha256 = ?1
+                 )
+                 SELECT m.id, m.room_id,
                         COALESCE(NULLIF(rc.remark,''), NULLIF(rc.nickname,''), m.room_id) AS room_title,
                         COALESCE(NULLIF(sc.remark,''), NULLIF(sc.nickname,''), m.sender) AS sender_name,
                         m.sent_ts
-                 FROM message_attachments ma
-                 JOIN messages m ON m.id = ma.message_id
+                 FROM matched
+                 JOIN messages m ON m.id = matched.message_id
                  LEFT JOIN contacts rc ON rc.handle = m.room_id
                  LEFT JOIN contacts sc ON sc.handle = m.sender
-                 WHERE ma.blob_sha256 = ?1 OR ma.thumb_sha256 = ?1
-                 GROUP BY m.id
                  ORDER BY m.sent_ts ASC, m.id ASC
                  LIMIT 200",
             )?;
@@ -3060,6 +3067,14 @@ impl ArchiveDb {
             });
         }
         Ok(out)
+    }
+
+    pub fn transfers_fingerprint(&self) -> Result<(i64, i64)> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(updated_ms), 0) FROM transfers",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
     }
 
     pub fn list_transfers(&self, limit: usize) -> Result<Vec<TransferRow>> {
@@ -5421,6 +5436,7 @@ fn ensure_extensions(conn: &Connection) -> Result<()> {
     }
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_blobs_status ON blobs (status);
+         CREATE INDEX IF NOT EXISTS idx_att_thumb ON message_attachments (thumb_sha256) WHERE thumb_sha256 IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_att_msg_role ON message_attachments (message_id, role);
          DROP INDEX IF EXISTS idx_att_role_msg;
          CREATE INDEX IF NOT EXISTS idx_articles_updated ON articles (updated_ms DESC, id DESC);
