@@ -3602,6 +3602,9 @@ impl ArchiveDb {
                     link_source: None,
                     article_id: None,
                     capture_state: None,
+                    quality: None,
+                    mime: None,
+                    blob_status: None,
                 });
             }
 
@@ -3697,7 +3700,8 @@ impl ArchiveDb {
             "SELECT rm.message_id, rm.sent_ts, rm.sort_seq, rm.slot, rm.sender, rm.outgoing,
                     COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), NULLIF(gm.display_name,''), rm.sender),
                     ma.blob_sha256, ma.thumb_sha256, ma.filename, b.bytes,
-                    ma.duration_ms, ma.width, ma.height
+                    ma.duration_ms, ma.width, ma.height,
+                    ma.quality, b.mime, b.status
              FROM room_media rm
              JOIN message_attachments ma ON ma.message_id = rm.message_id AND ma.slot = rm.slot
              LEFT JOIN blobs b ON b.sha256 = ma.blob_sha256
@@ -3768,6 +3772,9 @@ impl ArchiveDb {
                 link_source: None,
                 article_id: None,
                 capture_state: None,
+                quality: r.get(14)?,
+                mime: r.get(15)?,
+                blob_status: r.get(16)?,
             });
         }
         let total = if cursor.is_some() {
@@ -5777,6 +5784,12 @@ pub struct RoomMediaItem {
     pub article_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capture_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quality: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blob_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -9204,6 +9217,93 @@ mod sysmsg_tests {
             db.list_room_media_senders("200@chatroom", "video")?.total,
             0
         );
+        Ok(())
+    }
+
+    #[test]
+    fn room_media_exposes_video_quality_and_mime_for_thumb_vs_original() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(dir.path(), "wxid_me")?;
+        let thumb_bytes = b"\xFF\xD8\xFF\xE0thumb-jpeg-bytes".to_vec();
+        let mp4_bytes = b"\x00\x00\x00\x18ftypisomvideo-bytes".to_vec();
+        let thumb_sha = objects::put_bytes(db.paths(), &thumb_bytes)?.0;
+        let mp4_sha = objects::put_bytes(db.paths(), &mp4_bytes)?.0;
+
+        let batch = vec![
+            IngestRecord::Message(MessageInput {
+                msg_key: "v_thumb".into(),
+                source_key: None,
+                room_id: "300@chatroom".into(),
+                sender: "wxid_alice".into(),
+                server_id: None,
+                msg_type: 43,
+                sub_type: 0,
+                sent_ts: 1000,
+                sort_seq: 1,
+                outgoing: false,
+                recalled: false,
+                text: String::new(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![AttachmentInput {
+                    slot: "main".into(),
+                    role: "video".into(),
+                    quality: "thumb".into(),
+                    blob_sha256: Some(thumb_sha.clone()),
+                    thumb_sha256: Some(thumb_sha.clone()),
+                    bytes: Some(thumb_bytes.len() as u64),
+                    mime: Some("image/jpeg".into()),
+                    filename: None,
+                    duration_ms: None,
+                    width: None,
+                    height: None,
+                }],
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "v_orig".into(),
+                source_key: None,
+                room_id: "300@chatroom".into(),
+                sender: "wxid_alice".into(),
+                server_id: None,
+                msg_type: 43,
+                sub_type: 0,
+                sent_ts: 2000,
+                sort_seq: 2,
+                outgoing: false,
+                recalled: false,
+                text: String::new(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![AttachmentInput {
+                    slot: "main".into(),
+                    role: "video".into(),
+                    quality: "original".into(),
+                    blob_sha256: Some(mp4_sha.clone()),
+                    thumb_sha256: Some(thumb_sha.clone()),
+                    bytes: Some(mp4_bytes.len() as u64),
+                    mime: Some("video/mp4".into()),
+                    filename: None,
+                    duration_ms: Some(12_000),
+                    width: None,
+                    height: None,
+                }],
+            }),
+        ];
+        db.ingest_batch(&batch)?;
+
+        let page = db.list_room_media("300@chatroom", "video", None, 10, None, false)?;
+        assert_eq!(page.items.len(), 2);
+        // Ordered newest first: original MP4, then thumb-only JPEG cover.
+        assert_eq!(page.items[0].quality.as_deref(), Some("original"));
+        assert_eq!(page.items[0].mime.as_deref(), Some("video/mp4"));
+        assert_eq!(page.items[0].blob_status.as_deref(), Some("present"));
+        assert_eq!(page.items[1].quality.as_deref(), Some("thumb"));
+        assert_eq!(page.items[1].mime.as_deref(), Some("image/jpeg"));
+        assert_eq!(page.items[1].blob_status.as_deref(), Some("present"));
         Ok(())
     }
 

@@ -470,6 +470,12 @@ export function Lightbox({ media, onClose, onLocate }) {
 
       {/* Floating light-mode Apple Liquid Glass zoom & action pill */}
       <div class="lb-pill pop-in" role="toolbar" aria-label="媒体工具条">
+        {media.notice && (
+          <>
+            <span class="lb-notice">{media.notice}</span>
+            <span class="lb-sep" aria-hidden="true" />
+          </>
+        )}
         {hasLive && (
           <>
             <button

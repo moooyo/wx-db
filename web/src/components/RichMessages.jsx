@@ -21,8 +21,17 @@ import {
   ScanText,
   CornerUpLeft,
   CircleDot,
+  Film,
 } from 'lucide-preact';
-import { blobUrl, extractUrlHost, fmtBytes, navigate, parseJsonSafe, stripLinkCardPrefix } from '../lib/api';
+import {
+  blobUrl,
+  extractUrlHost,
+  fmtBytes,
+  isPlayableVideo,
+  navigate,
+  parseJsonSafe,
+  stripLinkCardPrefix,
+} from '../lib/api';
 import { Avatar, SheenCard } from './Motion';
 import { VoicePlayer } from './Overlays';
 
@@ -735,20 +744,42 @@ export function RichMessageBody({
         }
 
         if (a.role === 'video') {
-          const poster = a.thumb_sha256;
+          const playable = isPlayableVideo(a);
+          const poster = a.thumb_sha256 || (!playable ? a.blob_sha256 : null);
+          const canOpen = playable || Boolean(poster);
           return (
             <SheenCard
               key={a.slot}
+              as={canOpen ? 'button' : 'div'}
               className="rm-finder"
-              style={{ padding: 0, overflow: 'hidden', width: 'min(280px, 100%)' }}
-              onClick={() =>
-                a.blob_sha256 &&
-                onOpenLightbox({
-                  sha256: a.blob_sha256,
-                  kind: 'video',
-                  roomId,
-                  messageId: m.id,
-                })
+              style={{
+                padding: 0,
+                overflow: 'hidden',
+                width: 'min(280px, 100%)',
+                cursor: canOpen ? 'pointer' : 'default',
+              }}
+              title={playable ? '播放视频' : poster ? '仅封面，原视频未下载（点击查看封面）' : '视频未离线'}
+              onClick={
+                canOpen
+                  ? () =>
+                      onOpenLightbox(
+                        playable
+                          ? {
+                              sha256: a.blob_sha256,
+                              kind: 'video',
+                              roomId,
+                              messageId: m.id,
+                            }
+                          : {
+                              sha256: poster,
+                              kind: 'image',
+                              alt: '视频封面（原视频未下载）',
+                              notice: '仅封面 · 原视频未下载',
+                              roomId,
+                              messageId: m.id,
+                            }
+                      )
+                  : undefined
               }
             >
               <div style={{ position: 'relative', height: '160px', background: '#171716' }}>
@@ -756,29 +787,42 @@ export function RichMessageBody({
                   <img
                     src={blobUrl(poster, { thumb: 480 })}
                     alt="视频封面"
-                    style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block', opacity: .88 }}
+                    style={{
+                      width: '100%',
+                      height: '100%',
+                      objectFit: 'cover',
+                      display: 'block',
+                      opacity: playable ? .88 : .76,
+                    }}
                   />
                 )}
-                <span
-                  style={{
-                    position: 'absolute',
-                    left: '50%',
-                    top: '50%',
-                    transform: 'translate(-50%, -50%)',
-                    width: '44px',
-                    height: '44px',
-                    borderRadius: '50%',
-                    background: 'rgba(255, 255, 255, .24)',
-                    backdropFilter: 'blur(12px)',
-                    boxShadow: 'inset 0 1px 0 rgba(255,255,255,.55)',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    color: '#fff',
-                  }}
-                >
-                  <Play size={18} fill="currentColor" aria-hidden="true" />
-                </span>
+                {playable ? (
+                  <span
+                    style={{
+                      position: 'absolute',
+                      left: '50%',
+                      top: '50%',
+                      transform: 'translate(-50%, -50%)',
+                      width: '44px',
+                      height: '44px',
+                      borderRadius: '50%',
+                      background: 'rgba(255, 255, 255, .24)',
+                      backdropFilter: 'blur(12px)',
+                      boxShadow: 'inset 0 1px 0 rgba(255,255,255,.55)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      color: '#fff',
+                    }}
+                  >
+                    <Play size={18} fill="currentColor" aria-hidden="true" />
+                  </span>
+                ) : (
+                  <span class={`rm-video-badge ${poster ? 'corner' : 'center'}`}>
+                    <Film size={12} aria-hidden="true" />
+                    <span>{poster ? '仅封面 · 未下载' : '视频未离线'}</span>
+                  </span>
+                )}
                 {a.duration_ms && (
                   <span
                     class="mono"

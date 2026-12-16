@@ -26,6 +26,7 @@ import {
   fmtMonthKey,
   fmtShortDate,
   fmtTime,
+  isPlayableVideo,
   navigate,
   parseJsonSafe,
   stripLinkCardPrefix,
@@ -1236,20 +1237,38 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
               <div class="media-grid">
                 {g.list.map((it, idx) => {
                   const sha = it.thumb_sha256 || it.blob_sha256;
+                  const isVideoTab = infoTab === 'video';
+                  const playable = isVideoTab && isPlayableVideo(it);
+                  const openSha = isVideoTab ? (playable ? it.blob_sha256 : sha) : it.blob_sha256 || sha;
                   const senderLabel = it.outgoing ? '我' : it.sender_name;
+                  const titleText =
+                    isVideoTab && !playable
+                      ? `${senderLabel} · ${fmtShortDate(it.sent_ts)} · 仅封面（原视频未下载）`
+                      : `${senderLabel} · ${fmtShortDate(it.sent_ts)}`;
                   return (
                     <SheenCard
                       key={`${it.message_id}-${sha || idx}`}
                       className="media-thumb"
-                      title={`${senderLabel} · ${fmtShortDate(it.sent_ts)}`}
+                      title={titleText}
                       onClick={() =>
-                        it.blob_sha256 &&
-                        onOpenLightbox({
-                          sha256: it.blob_sha256,
-                          kind: infoTab === 'video' ? 'video' : 'image',
-                          roomId,
-                          messageId: it.message_id,
-                        })
+                        openSha &&
+                        onOpenLightbox(
+                          playable
+                            ? {
+                                sha256: openSha,
+                                kind: 'video',
+                                roomId,
+                                messageId: it.message_id,
+                              }
+                            : {
+                                sha256: openSha,
+                                kind: 'image',
+                                alt: isVideoTab ? '视频封面（原视频未下载）' : undefined,
+                                notice: isVideoTab ? '仅封面 · 原视频未下载' : undefined,
+                                roomId,
+                                messageId: it.message_id,
+                              }
+                        )
                       }
                     >
                       {sha ? (
@@ -1259,25 +1278,28 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
                           缺失
                         </div>
                       )}
-                      {infoTab === 'video' && (
-                        <span
-                          style={{
-                            position: 'absolute',
-                            right: '6px',
-                            bottom: '6px',
-                            width: '22px',
-                            height: '22px',
-                            borderRadius: '50%',
-                            background: 'rgba(17,17,16,.7)',
-                            color: '#fff',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                          }}
-                        >
-                          <Play size={11} aria-hidden="true" />
-                        </span>
-                      )}
+                      {isVideoTab &&
+                        (playable ? (
+                          <span
+                            style={{
+                              position: 'absolute',
+                              right: '6px',
+                              bottom: '6px',
+                              width: '22px',
+                              height: '22px',
+                              borderRadius: '50%',
+                              background: 'rgba(17,17,16,.7)',
+                              color: '#fff',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                            }}
+                          >
+                            <Play size={11} aria-hidden="true" />
+                          </span>
+                        ) : (
+                          <span class="media-thumb-badge">仅封面</span>
+                        ))}
                     </SheenCard>
                   );
                 })}

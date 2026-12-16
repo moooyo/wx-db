@@ -371,6 +371,31 @@ a.rm-vinyl:hover { color: inherit; }
   box-shadow: 0 0 8px #3EE09A;
   display: inline-block;
 }
+.rm-video-badge {
+  position: absolute;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(14, 14, 13, .68);
+  backdrop-filter: blur(10px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .18);
+  color: rgba(255, 255, 255, .92);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.rm-video-badge.corner {
+  left: 10px;
+  bottom: 8px;
+}
+.rm-video-badge.center {
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+}
 
 /* ---- Mini-Program Bento Card (49, 33/36) ---- */
 .rm-miniapp {

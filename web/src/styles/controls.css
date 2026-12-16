@@ -549,6 +549,16 @@
 .lb-pct.zoomed {
   color: var(--jade);
 }
+.lb-notice {
+  display: inline-flex;
+  align-items: center;
+  height: 36px;
+  padding: 0 10px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--muted);
+  white-space: nowrap;
+}
 .lb-sep {
   width: 1px;
   height: 18px;

@@ -328,3 +328,15 @@ export function blobUrl(sha, { thumb = null, raw = false } = {}) {
   const q = p.toString();
   return `/blob/${sha}${q ? `?${q}` : ''}`;
 }
+
+/**
+ * Returns true when a video attachment carries an actual playable video blob
+ * rather than only a cover thumbnail (`quality === 'thumb'` / `image/*`).
+ */
+export function isPlayableVideo(att) {
+  if (!att || !att.blob_sha256) return false;
+  if (att.blob_status && att.blob_status !== 'present') return false;
+  if (att.quality && att.quality !== 'original') return false;
+  if (att.mime && att.mime.startsWith('image/')) return false;
+  return true;
+}
