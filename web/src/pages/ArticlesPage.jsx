@@ -7,7 +7,7 @@ import {
   Tag,
   MessageSquare,
 } from 'lucide-preact';
-import { apiFetch, apiJson, fmtFullDateTime, fmtShortDate, navigate, parseJsonSafe } from '../lib/api';
+import { apiFetch, apiJson, fmtFullDate, fmtFullDateTime, navigate, parseJsonSafe } from '../lib/api';
 import { EmptyState, LoadingState, SegmentedControl } from '../components/Motion';
 import { LiquidDropzone, ReadingTimeBar, TagAutocomplete } from '../components/Controls';
 
@@ -157,7 +157,7 @@ export function ArticlesPage({ articleId, showToast }) {
           <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between' }}>
             <h1 class="pane-title">文章</h1>
             <span class="mono subtle" style={{ fontSize: 'var(--fs-meta)' }}>
-              {totalCount}
+              {totalCount.toLocaleString('en-US')}
             </span>
           </div>
           <SegmentedControl
@@ -208,7 +208,7 @@ export function ArticlesPage({ articleId, showToast }) {
                       <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
                         <span class={`chip ${st.cls}`}>{st.label}</span>
                         <span class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
-                          {fmtShortDate(a.published_ts)}
+                          {fmtFullDate(a.published_ts)}
                         </span>
                       </div>
                     </div>

@@ -1869,7 +1869,13 @@ impl ArchiveDb {
                      FROM room_stats rs
                      LEFT JOIN contacts c ON c.handle = rs.room_id
                      WHERE rs.msg_count > 0
-                       AND (?1 IS NULL OR COALESCE(c.kind, 'person') = ?1)
+                       AND (?1 IS NULL OR COALESCE(c.kind,
+                            CASE
+                              WHEN rs.room_id LIKE '%@chatroom' OR rs.room_id LIKE '%@im.chatroom' THEN 'group'
+                              WHEN rs.room_id LIKE 'gh_%' THEN 'biz'
+                              WHEN rs.room_id IN ('brandservicebox@hardcode', 'brandprivatemsg@hardcode', 'notifymessage', 'weixin', 'fmessage') THEN 'service'
+                              ELSE 'person'
+                            END) = ?1)
                        AND (?2 = 0 OR (c.pinned_ts IS NOT NULL AND c.pinned_ts > 0))",
                     params![kind_filter, pinned_flag],
                     |r| r.get::<_, i64>(0),
@@ -1878,7 +1884,15 @@ impl ArchiveDb {
 
             let sql = "WITH page AS (
                 SELECT rs.room_id, rs.msg_count, rs.last_ts,
-                       c.remark, c.nickname, c.kind, c.avatar_sha256,
+                       c.remark, c.nickname,
+                       COALESCE(c.kind,
+                         CASE
+                           WHEN rs.room_id LIKE '%@chatroom' OR rs.room_id LIKE '%@im.chatroom' THEN 'group'
+                           WHEN rs.room_id LIKE 'gh_%' THEN 'biz'
+                           WHEN rs.room_id IN ('brandservicebox@hardcode', 'brandprivatemsg@hardcode', 'notifymessage', 'weixin', 'fmessage') THEN 'service'
+                           ELSE 'person'
+                         END) AS kind,
+                       c.avatar_sha256,
                        c.announcement, c.announcement_editor, c.announcement_ts,
                        c.owner, c.signature, c.region, c.labels_json,
                        c.pinned_ts, COALESCE(c.is_hidden, 0) AS is_hidden, c.draft,
@@ -1889,7 +1903,13 @@ impl ArchiveDb {
                 FROM room_stats rs
                 LEFT JOIN contacts c ON c.handle = rs.room_id
                 WHERE rs.msg_count > 0
-                  AND (?1 IS NULL OR COALESCE(c.kind, 'person') = ?1)
+                  AND (?1 IS NULL OR COALESCE(c.kind,
+                       CASE
+                         WHEN rs.room_id LIKE '%@chatroom' OR rs.room_id LIKE '%@im.chatroom' THEN 'group'
+                         WHEN rs.room_id LIKE 'gh_%' THEN 'biz'
+                         WHEN rs.room_id IN ('brandservicebox@hardcode', 'brandprivatemsg@hardcode', 'notifymessage', 'weixin', 'fmessage') THEN 'service'
+                         ELSE 'person'
+                       END) = ?1)
                   AND (?2 = 0 OR (c.pinned_ts IS NOT NULL AND c.pinned_ts > 0))
                 ORDER BY (CASE WHEN c.pinned_ts IS NOT NULL AND c.pinned_ts > 0 THEN 1 ELSE 0 END) DESC,
                          rs.last_ts DESC,
@@ -1898,7 +1918,7 @@ impl ArchiveDb {
             )
             SELECT p.room_id,
                    COALESCE(NULLIF(p.remark,''), NULLIF(p.nickname,''), p.room_id) AS title,
-                   COALESCE(p.kind, 'person') AS kind,
+                   p.kind,
                    p.avatar_sha256,
                    p.announcement,
                    p.announcement_editor,
@@ -1946,13 +1966,21 @@ impl ArchiveDb {
                 limit as i64,
                 offset as i64
             ])?;
-            return Ok((total, collect_room_summaries(&mut rows)?));
+            let mut items = collect_room_summaries(&mut rows)?;
+            self.enrich_room_display_titles(&mut items);
+            return Ok((total, items));
         }
 
         // Legacy fallback when `room_stats` table does not exist.
         let sql = "SELECT m.room_id,
                 COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.room_id) AS title,
-                COALESCE(c.kind, 'person') AS kind,
+                COALESCE(c.kind,
+                  CASE
+                    WHEN m.room_id LIKE '%@chatroom' OR m.room_id LIKE '%@im.chatroom' THEN 'group'
+                    WHEN m.room_id LIKE 'gh_%' THEN 'biz'
+                    WHEN m.room_id IN ('brandservicebox@hardcode', 'brandprivatemsg@hardcode', 'notifymessage', 'weixin', 'fmessage') THEN 'service'
+                    ELSE 'person'
+                  END) AS kind,
                 c.avatar_sha256,
                 c.announcement,
                 c.announcement_editor,
@@ -2008,7 +2036,8 @@ impl ArchiveDb {
         let mut rows = stmt.query(params![kind_filter, pinned_flag])?;
         let all = collect_room_summaries(&mut rows)?;
         let total = all.len();
-        let page: Vec<_> = all.into_iter().skip(offset).take(limit).collect();
+        let mut page: Vec<_> = all.into_iter().skip(offset).take(limit).collect();
+        self.enrich_room_display_titles(&mut page);
         Ok((total, page))
     }
 
@@ -3252,9 +3281,91 @@ impl ArchiveDb {
         let mut rows = stmt.query([])?;
         let mut map = HashMap::new();
         while let Some(r) = rows.next()? {
-            map.insert(r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?));
+            let handle: String = r.get(0)?;
+            let mut name: String = r.get(1)?;
+            let avatar: Option<String> = r.get(2)?;
+            if name == handle {
+                if let Some((sys_name, _)) = known_system_contact(&handle) {
+                    name = sys_name.to_string();
+                }
+            }
+            map.insert(handle, (name, avatar));
+        }
+        // Register well-known WeChat hardcoded system boxes even when absent from `contacts`.
+        for (handle, sys_name) in [
+            ("brandservicebox@hardcode", "服务号"),
+            ("brandprivatemsg@hardcode", "服务号私信"),
+            ("notifymessage", "服务通知"),
+            ("weixin", "微信团队"),
+            ("fmessage", "朋友推荐消息"),
+        ] {
+            map.entry(handle.to_string())
+                .or_insert_with(|| (sys_name.to_string(), None));
+        }
+        // Synthesize readable display names for unnamed `@chatroom` groups from their member names.
+        let unnamed_rooms: Vec<String> = map
+            .iter()
+            .filter(|(h, (name, _))| {
+                (h.ends_with("@chatroom") || h.ends_with("@im.chatroom")) && name == *h
+            })
+            .map(|(h, _)| h.clone())
+            .collect();
+        for room_id in unnamed_rooms {
+            if let Some(synth) = self.synthesize_group_title(&room_id) {
+                if let Some(entry) = map.get_mut(&room_id) {
+                    entry.0 = synth;
+                }
+            }
         }
         Ok(map)
+    }
+
+    fn synthesize_group_title(&self, room_id: &str) -> Option<String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), NULLIF(rm.display_name,''), rm.member_id)
+                 FROM room_members rm
+                 LEFT JOIN contacts c ON c.handle = rm.member_id
+                 WHERE rm.room_id = ?1
+                 ORDER BY rm.member_id ASC
+                 LIMIT 5",
+            )
+            .ok()?;
+        let names: Vec<String> = stmt
+            .query_map([room_id], |r| r.get::<_, String>(0))
+            .ok()?
+            .filter_map(|r| r.ok())
+            .filter(|s| !s.trim().is_empty() && !s.ends_with("@chatroom"))
+            .collect();
+        if names.is_empty() {
+            return Some("未命名群聊".to_string());
+        }
+        let has_more = names.len() > 4;
+        let shown = &names[..names.len().min(4)];
+        let joined = shown.join("、");
+        if has_more {
+            Some(format!("{joined} 等"))
+        } else {
+            Some(joined)
+        }
+    }
+
+    fn enrich_room_display_titles(&self, rooms: &mut [RoomSummary]) {
+        for r in rooms.iter_mut() {
+            if r.title == r.room_id {
+                if let Some((sys_name, sys_kind)) = known_system_contact(&r.room_id) {
+                    r.title = sys_name.to_string();
+                    if r.kind == "person" {
+                        r.kind = sys_kind.to_string();
+                    }
+                } else if r.room_id.ends_with("@chatroom") || r.room_id.ends_with("@im.chatroom") {
+                    if let Some(synth) = self.synthesize_group_title(&r.room_id) {
+                        r.title = synth;
+                    }
+                }
+            }
+        }
     }
 
     pub fn list_moments(&self, before_ts: Option<i64>, limit: usize) -> Result<Vec<MomentRow>> {
@@ -3385,6 +3496,10 @@ impl ArchiveDb {
             let receiver = db_receiver.or(extracted.receiver);
             let status_code =
                 refine_transfer_status_code(&kind, db_status_code, extracted.xml_status_code);
+            let is_group_split = kind == "red_envelope"
+                && msg_raw_json
+                    .as_deref()
+                    .is_some_and(crate::wechat::rich::is_group_split_xml);
             out.push(TransferRow {
                 transfer_id: r.get(0)?,
                 kind,
@@ -3399,6 +3514,7 @@ impl ArchiveDb {
                 outgoing,
                 amount: extracted.amount,
                 memo: extracted.memo,
+                is_group_split,
             });
         }
         Ok(out)
@@ -3474,10 +3590,19 @@ impl ArchiveDb {
                  ORDER BY id ASC
                  LIMIT ?2"
             }
+            ReparseScope::OnlyMalformed => {
+                "SELECT id, room_id, sender, msg_type, sub_type, text, reply_to_key, forwarded_json, raw_json
+                 FROM messages
+                 WHERE id > ?1
+                   AND msg_type IN (3, 42, 43, 47, 48, 49, 50, 62, 66, 67, 10000, 10002)
+                   AND (text LIKE '%<%' OR text LIKE '%$wxid_%' OR (msg_type = 49 AND sub_type = 2001 AND raw_json LIKE '%newaa_3x%'))
+                 ORDER BY id ASC
+                 LIMIT ?2"
+            }
             ReparseScope::All => {
                 "SELECT id, room_id, sender, msg_type, sub_type, text, reply_to_key, forwarded_json, raw_json
                  FROM messages
-                 WHERE id > ?1 AND msg_type IN (42, 43, 47, 48, 49, 50, 66, 10000, 10002)
+                 WHERE id > ?1 AND msg_type IN (3, 42, 43, 47, 48, 49, 50, 62, 66, 67, 10000, 10002)
                  ORDER BY id ASC
                  LIMIT ?2"
             }
@@ -3809,6 +3934,10 @@ impl ArchiveDb {
             .conn
             .query_row("SELECT COUNT(*) FROM moments", [], |r| r.get(0))
             .unwrap_or(0);
+        let emoticons: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM emoticons", [], |r| r.get(0))
+            .unwrap_or(0);
         let local = self.load_local_state()?;
 
         Ok(StatusSummary {
@@ -3822,6 +3951,7 @@ impl ArchiveDb {
             articles_total,
             articles_pending,
             moments,
+            emoticons,
             statements,
             index_dirty,
             last_message_ts,
@@ -3994,6 +4124,7 @@ pub enum ReparseScope {
     All,
     OnlyForwards,
     OnlySystem,
+    OnlyMalformed,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -4674,6 +4805,8 @@ pub struct TransferRow {
     pub amount: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memo: Option<String>,
+    #[serde(default)]
+    pub is_group_split: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -4700,6 +4833,7 @@ pub struct StatusSummary {
     pub articles_total: i64,
     pub articles_pending: i64,
     pub moments: i64,
+    pub emoticons: i64,
     pub statements: i64,
     pub index_dirty: i64,
     pub last_message_ts: Option<i64>,
@@ -4745,6 +4879,18 @@ fn parse_sql_msg_cursor(raw: &str) -> Option<(i64, i64, i64)> {
 // ============================================================================
 // Internal SQLite & Monotonic Upsert Helpers
 // ============================================================================
+
+/// Map well-known WeChat internal hardcoded box handles to human-readable `(title, kind)`.
+pub fn known_system_contact(handle: &str) -> Option<(&'static str, &'static str)> {
+    match handle {
+        "brandservicebox@hardcode" => Some(("服务号", "service")),
+        "brandprivatemsg@hardcode" => Some(("服务号私信", "service")),
+        "notifymessage" => Some(("服务通知", "service")),
+        "weixin" => Some(("微信团队", "service")),
+        "fmessage" => Some(("朋友推荐消息", "service")),
+        _ => None,
+    }
+}
 
 /// Extract transfer amount + memo (or red-envelope greeting) from the linked message's XML or text.
 fn collect_room_summaries(rows: &mut rusqlite::Rows<'_>) -> Result<Vec<RoomSummary>> {
@@ -6995,6 +7141,101 @@ mod sysmsg_tests {
             refs, 1,
             "deferred article_refs must link article to message in same batch"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn synthesizes_unnamed_group_and_system_box_titles_and_repairs_malformed() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+
+        db.ingest_batch(&[
+            IngestRecord::Contact(ContactInput {
+                handle: "wxid_a".into(),
+                kind: "person".into(),
+                nickname: Some("Alice".into()),
+                ..Default::default()
+            }),
+            IngestRecord::Contact(ContactInput {
+                handle: "wxid_b".into(),
+                kind: "person".into(),
+                nickname: Some("Bob".into()),
+                ..Default::default()
+            }),
+            IngestRecord::RoomMembers(RoomMembersInput {
+                room_id: "555@chatroom".into(),
+                members: vec![
+                    ("wxid_a".into(), Some("Alice".into())),
+                    ("wxid_b".into(), Some("Bob".into())),
+                ],
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "m_grp".into(),
+                source_key: None,
+                room_id: "555@chatroom".into(),
+                sender: "wxid_a".into(),
+                server_id: Some(1),
+                msg_type: 1,
+                sub_type: 0,
+                sent_ts: 1000,
+                sort_seq: 1,
+                outgoing: false,
+                recalled: false,
+                text: "hi".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![],
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "m_box".into(),
+                source_key: None,
+                room_id: "brandservicebox@hardcode".into(),
+                sender: "brandservicebox@hardcode".into(),
+                server_id: Some(2),
+                msg_type: 1,
+                sub_type: 0,
+                sent_ts: 1001,
+                sort_seq: 2,
+                outgoing: false,
+                recalled: false,
+                text: "notice".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![],
+            }),
+        ])?;
+
+        let (_, rooms) = db.list_rooms_page(None, false, 0, 20)?;
+        let grp = rooms.iter().find(|r| r.room_id == "555@chatroom").unwrap();
+        assert_eq!(grp.title, "Alice、Bob");
+        assert_eq!(grp.kind, "group");
+        let box_room = rooms
+            .iter()
+            .find(|r| r.room_id == "brandservicebox@hardcode")
+            .unwrap();
+        assert_eq!(box_room.title, "服务号");
+        assert_eq!(box_room.kind, "service");
+
+        // Malformed HTML link message repaired by ReparseScope::OnlyMalformed
+        let raw_link = serde_json::json!({
+            "content": r#"<msg><appmsg><title>通知</title><des><![CDATA[<a href="https://example.com">查看详情</a>]]></des><type>5</type></appmsg></msg>"#
+        })
+        .to_string();
+        db.conn().execute(
+            "INSERT INTO messages (msg_key, room_id, sender, msg_type, sub_type, sent_ts, sort_seq, outgoing, recalled, text, raw_json, updated_ms)
+             VALUES ('m_mal', '555@chatroom', 'wxid_a', 49, 5, 1002, 3, 0, 0, '[链接] 通知 — <a href=\"https://example.com\">查看详情</a>', ?1, 1002)",
+            [&raw_link],
+        )?;
+        let reparsed = db.reparse_existing_messages_scoped(ReparseScope::OnlyMalformed)?;
+        assert_eq!(reparsed, 1);
+        let cleaned: String = db
+            .conn()
+            .query_row("SELECT text FROM messages WHERE msg_key = 'm_mal'", [], |r| r.get(0))?;
+        assert_eq!(cleaned, "[链接] 通知 — 查看详情");
         Ok(())
     }
 }

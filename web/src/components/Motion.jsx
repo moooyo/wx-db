@@ -379,7 +379,9 @@ export function SegmentedControl({
             {ItemIcon && <ItemIcon size={14} strokeWidth={2} aria-hidden="true" />}
             <span>{it.label}</span>
             {it.count !== undefined && it.count !== null && (
-              <span class="seg-count">{it.count}</span>
+              <span class="seg-count">
+                {typeof it.count === 'number' ? it.count.toLocaleString('en-US') : it.count}
+              </span>
             )}
           </button>
         );

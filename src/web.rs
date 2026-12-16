@@ -326,6 +326,7 @@ pub fn build_router_with_token(root: PathBuf, api_token: Option<String>) -> Resu
     Ok(Router::new()
         .route("/", get(serve_index))
         .route("/ui/{*path}", get(serve_ui_asset))
+        .route("/api/auth/status", get(api_auth_status))
         .route("/api/auth/login", post(api_auth_login))
         .route("/api/auth/logout", post(api_auth_logout))
         .route("/api/status", get(api_status))
@@ -664,7 +665,11 @@ async fn auth_middleware(State(st): State<Arc<WebState>>, req: Request, next: Ne
     };
     let path = req.uri().path();
     let is_protected = path.starts_with("/api/") || path.starts_with("/blob/");
-    if !is_protected || path == "/api/auth/login" || path == "/api/auth/logout" {
+    if !is_protected
+        || path == "/api/auth/status"
+        || path == "/api/auth/login"
+        || path == "/api/auth/logout"
+    {
         return next.run(req).await;
     }
     if let Some(provided) = extract_request_token(req.headers()) {
@@ -681,6 +686,20 @@ async fn auth_middleware(State(st): State<Arc<WebState>>, req: Request, next: Ne
         "unauthorized",
     )
         .into_response()
+}
+
+async fn api_auth_status(State(st): State<Arc<WebState>>, headers: HeaderMap) -> Response {
+    let Some(expected) = st.api_token.as_deref() else {
+        return Json(serde_json::json!({ "authenticated": true, "auth_enabled": false }))
+            .into_response();
+    };
+    let authenticated = extract_request_token(&headers)
+        .is_some_and(|provided| constant_time_eq(expected.as_bytes(), provided.as_bytes()));
+    Json(serde_json::json!({
+        "authenticated": authenticated,
+        "auth_enabled": true,
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -1122,8 +1141,12 @@ async fn api_search(
         };
 
         match result {
-            Ok(v) => {
+            Ok(mut v) => {
                 let cmap = st.cached_contact_display_map(&db);
+                // Exclude group chat handles from the sender facet (system messages store room_id as sender).
+                v.facets
+                    .sender
+                    .retain(|k, _| !k.ends_with("@chatroom") && !k.ends_with("@im.chatroom"));
                 let hits: Vec<WebSearchHit> = v
                     .hits
                     .into_iter()
@@ -1712,19 +1735,28 @@ async fn api_article_search(
                 let mut hits = Vec::new();
                 let mut has_more = false;
                 let mut last_pair: Option<(i64, i64)> = None;
+                let cmap = st.cached_contact_display_map(&db);
                 while let Some(r) = rows.next()? {
                     if hits.len() >= lim as usize {
                         has_more = true;
                         break;
                     }
                     let id: i64 = r.get(0)?;
+                    let publisher_id: String = r.get(2)?;
+                    let raw_pub_name: Option<String> = r.get(3)?;
+                    let publisher_name = raw_pub_name
+                        .filter(|s| !s.trim().is_empty() && s != &publisher_id)
+                        .or_else(|| {
+                            let resolved = resolve_contact(&cmap, &publisher_id).0;
+                            (resolved != publisher_id).then_some(resolved)
+                        });
                     let upd: i64 = r.get(7)?;
                     last_pair = Some((upd, id));
                     hits.push(search::ArticleHit {
                         id,
                         canonical_key: r.get(1)?,
-                        publisher_id: r.get(2)?,
-                        publisher_name: r.get(3)?,
+                        publisher_id,
+                        publisher_name,
                         title: r.get(4)?,
                         published_ts: r.get(5)?,
                         capture_state: r.get(6)?,
@@ -1765,7 +1797,22 @@ async fn api_article_search(
             relevance: p.relevance.unwrap_or(false),
         };
         match reader.search_articles(&db, &q) {
-            Ok(v) => Json(v).into_response(),
+            Ok(mut v) => {
+                let cmap = st.cached_contact_display_map(&db);
+                for h in &mut v.hits {
+                    let missing = h
+                        .publisher_name
+                        .as_deref()
+                        .is_none_or(|s| s.trim().is_empty() || s == h.publisher_id);
+                    if missing {
+                        let resolved = resolve_contact(&cmap, &h.publisher_id).0;
+                        if resolved != h.publisher_id {
+                            h.publisher_name = Some(resolved);
+                        }
+                    }
+                }
+                Json(v).into_response()
+            }
             Err(e) => err_resp(e),
         }
     })
@@ -1777,8 +1824,21 @@ async fn api_article_read(
     AxumPath(id): AxumPath<i64>,
 ) -> Response {
     run_blocking(move || {
-        match ArchiveDb::open_readonly(&st.root).and_then(|db| article_render::render_offline(&db, id))
-        {
+        match ArchiveDb::open_readonly(&st.root).and_then(|db| {
+            let mut doc = article_render::render_offline(&db, id)?;
+            let missing = doc
+                .publisher_name
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty() || s == doc.publisher_id);
+            if missing {
+                let cmap = st.cached_contact_display_map(&db);
+                let resolved = resolve_contact(&cmap, &doc.publisher_id).0;
+                if resolved != doc.publisher_id {
+                    doc.publisher_name = Some(resolved);
+                }
+            }
+            Ok(doc)
+        }) {
             Ok(v) => Json(v).into_response(),
             Err(e) => not_found_resp(e),
         }
@@ -2268,9 +2328,27 @@ async fn api_solitaires(
     AxumQuery(p): AxumQuery<SolitaireParams>,
 ) -> Response {
     run_blocking(move || {
-        match ArchiveDb::open_readonly(&st.root)
-            .and_then(|db| db.list_solitaires_filtered(p.room.as_deref(), p.limit.unwrap_or(100)))
-        {
+        match ArchiveDb::open_readonly(&st.root).and_then(|db| {
+            let mut list = db.list_solitaires_filtered(p.room.as_deref(), p.limit.unwrap_or(100))?;
+            let cmap = st.cached_contact_display_map(&db);
+            for s in &mut list {
+                if let Some(ref rid) = s.room_id {
+                    let missing = s
+                        .room_title
+                        .as_deref()
+                        .is_none_or(|t| t.trim().is_empty() || t == rid);
+                    if missing {
+                        s.room_title = Some(resolve_contact(&cmap, rid).0);
+                    }
+                }
+                if s.content.contains("<solitaire") {
+                    s.content = crate::wechat::rich::parse_solitaire_content(&s.content, |u| {
+                        cmap.get(u).map(|(name, _)| name.clone())
+                    });
+                }
+            }
+            Ok(list)
+        }) {
             Ok(v) => Json(v).into_response(),
             Err(e) => err_resp(e),
         }
@@ -2735,7 +2813,11 @@ async fn api_transfers(
                 let room_title = t.room_id.as_deref().map(|r| resolve_contact(&cmap, r).0);
                 let payer_name = t.payer.as_deref().map(|u| resolve_contact(&cmap, u).0);
                 let receiver_name = t.receiver.as_deref().map(|u| resolve_contact(&cmap, u).0);
-                let status_text = format_transfer_status(&t.kind, t.status_code);
+                let status_text = if t.is_group_split {
+                    "群收款".to_string()
+                } else {
+                    format_transfer_status(&t.kind, t.status_code)
+                };
                 let counterpart_name = if is_mine {
                     receiver_name.clone().or_else(|| room_title.clone())
                 } else {

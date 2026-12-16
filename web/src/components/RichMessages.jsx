@@ -510,25 +510,50 @@ export function RichMessageBody({
       const single = arts[0];
       const st = single
         ? ARTICLE_STATE_CHIP[single.capture_state] || { label: single.capture_state, cls: '' }
-        : { label: '链接', cls: '' };
+        : null;
+      const rawCardText = (m.text || '').replace(/^\[链接\]\s*/, '');
+      const isServiceNotice =
+        !single &&
+        (m.sender === 'notifymessage' ||
+          m.sender === 'gh_3dfda90e39d6' ||
+          m.sender?.endsWith('@hardcode') ||
+          rawCardText.includes('交易提醒') ||
+          rawCardText.includes('支付') ||
+          rawCardText.includes('通知'));
+      let cardTitle = single?.title || rawCardText || '链接';
+      let cardDigest = single?.digest || '';
+      if (!single && rawCardText.includes(' — ')) {
+        const sepIdx = rawCardText.indexOf(' — ');
+        cardTitle = rawCardText.slice(0, sepIdx).trim();
+        cardDigest = rawCardText.slice(sepIdx + 3).trim();
+      }
+      const cardSource = single?.publisher_name || (isServiceNotice ? '服务通知' : '链接卡片');
       return (
         <SheenCard
           className="rm-article"
-          onClick={() => navigate(single ? `/articles/${single.article_id}` : '/articles')}
+          onClick={() => single && navigate(`/articles/${single.article_id}`)}
+          style={{ cursor: single ? 'pointer' : 'default' }}
         >
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: 'var(--fs-micro)', color: 'var(--subtle)' }}>
               <BookOpen size={13} aria-hidden="true" />
-              {single?.publisher_name || '公众号文章'}
+              {cardSource}
             </span>
-            <span class={`chip ${st.cls}`}>{st.label}</span>
+            {st && <span class={`chip ${st.cls}`}>{st.label}</span>}
           </div>
           <div class="serif" style={{ fontSize: 'var(--fs-article)', fontWeight: 600, color: 'var(--ink)', lineHeight: 1.4 }}>
-            {single?.title || m.text || '文章链接'}
+            {cardTitle}
           </div>
-          {single?.digest && (
-            <div class="subtle" style={{ fontSize: 'var(--fs-meta)', lineHeight: 1.5 }}>
-              {single.digest}
+          {cardDigest && (
+            <div
+              class="subtle"
+              style={{
+                fontSize: 'var(--fs-meta)',
+                lineHeight: 1.55,
+                whiteSpace: 'pre-line',
+              }}
+            >
+              {cardDigest}
             </div>
           )}
         </SheenCard>

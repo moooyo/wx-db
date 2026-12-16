@@ -242,11 +242,14 @@ enum Cmd {
     /// Re-parse existing archived rich XML messages (stickers, video channels, mini-programs, etc.) into readable text.
     ReparseMessages {
         /// Restrict reparsing strictly to `(49, 19)` merged-forward records (skips other types and MIME/URL repairs).
-        #[arg(long, conflicts_with = "only_system")]
+        #[arg(long, conflicts_with_all = ["only_system", "only_malformed"])]
         only_forwards: bool,
         /// Restrict reparsing strictly to `10000` / `10002` system messages (skips other types and MIME/URL repairs).
-        #[arg(long, conflicts_with = "only_forwards")]
+        #[arg(long, conflicts_with_all = ["only_forwards", "only_malformed"])]
         only_system: bool,
+        /// Restrict reparsing strictly to rows whose text still contains raw XML/HTML tags or placeholders.
+        #[arg(long, conflicts_with_all = ["only_forwards", "only_system"])]
+        only_malformed: bool,
     },
     /// Print archive health and counts as JSON.
     Status,
@@ -1116,17 +1119,20 @@ async fn main() -> Result<()> {
         Cmd::ReparseMessages {
             only_forwards,
             only_system,
+            only_malformed,
         } => {
             let mut db = ArchiveDb::open(&cli.root)?;
             let scope = if only_forwards {
                 wx_db::db::ReparseScope::OnlyForwards
             } else if only_system {
                 wx_db::db::ReparseScope::OnlySystem
+            } else if only_malformed {
+                wx_db::db::ReparseScope::OnlyMalformed
             } else {
                 wx_db::db::ReparseScope::All
             };
             let updated = db.reparse_existing_messages_scoped(scope)?;
-            let skip_extra = only_forwards || only_system;
+            let skip_extra = only_forwards || only_system || only_malformed;
             let video_repaired = if skip_extra {
                 0
             } else {
@@ -1141,6 +1147,7 @@ async fn main() -> Result<()> {
             print_json(&serde_json::json!({
                 "only_forwards": only_forwards,
                 "only_system": only_system,
+                "only_malformed": only_malformed,
                 "messages_reparsed": updated,
                 "video_mimes_repaired": video_repaired,
                 "article_urls_repaired": urls_repaired,

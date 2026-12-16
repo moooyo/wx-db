@@ -116,6 +116,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
   const pinBottomRef = useRef(false);
   const pendingAroundRef = useRef(null);
   const lastBottomScrollRef = useRef(0);
+  const lastInfoFetchKeyRef = useRef('');
 
   const matchedRoom = rooms.find((r) => r.room_id === roomId) || null;
   const activeRoom =
@@ -312,20 +313,33 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
     if (!roomId || (!infoOpen && !infoDrawerOpen)) return;
     if (loadingRooms && !activeRoom) return;
     if (!infoTabs.some((t) => t.value === infoTab)) return;
+    const fetchKey = `${roomId}:${infoTab}`;
+    if (lastInfoFetchKeyRef.current === fetchKey) return;
+    lastInfoFetchKeyRef.current = fetchKey;
     let alive = true;
     if (infoTab === 'members') {
       apiJson(`/api/rooms/${encodeURIComponent(roomId)}/members`)
         .then((m) => alive && setMembers(m || []))
-        .catch(() => alive && setMembers([]));
+        .catch(() => {
+          if (alive) {
+            lastInfoFetchKeyRef.current = '';
+            setMembers([]);
+          }
+        });
     } else {
       apiJson(`/api/rooms/${encodeURIComponent(roomId)}/media?kind=${infoTab}&limit=24`)
         .then((mp) => alive && setMediaPage(mp || { total: 0, items: [], next_cursor: null }))
-        .catch(() => alive && setMediaPage({ total: 0, items: [], next_cursor: null }));
+        .catch(() => {
+          if (alive) {
+            lastInfoFetchKeyRef.current = '';
+            setMediaPage({ total: 0, items: [], next_cursor: null });
+          }
+        });
     }
     return () => {
       alive = false;
     };
-  }, [roomId, infoTab, infoOpen, infoDrawerOpen, loadingRooms]);
+  }, [roomId, infoTab, infoOpen, infoDrawerOpen, Boolean(activeRoom)]);
 
   const loadOlder = async () => {
     if (loadingOlder || !hasOlder || !roomId || messages.length === 0) return;
@@ -598,7 +612,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
                     )}
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div class="truncate" style={{ fontSize: 'var(--fs-small)', fontWeight: 500 }}>
-                        {it.filename || it.link_title || '链接'}
+                        {it.filename || (it.link_title || '').replace(/^\[链接\]\s*/, '') || '链接'}
                       </div>
                       <div class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
                         {it.size_bytes != null ? `${fmtBytes(it.size_bytes)} · ` : ''}
@@ -792,6 +806,8 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
           <div class="chat-dock-row">
             <div
               class={`chat-dock-tabs ${searchOpen ? 'hidden-for-search' : ''}`}
+              aria-hidden={searchOpen ? 'true' : undefined}
+              inert={searchOpen || undefined}
               style={{ marginRight: '62px' }}
             >
               <SegmentedControl
@@ -861,7 +877,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
               <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
                 <button
                   type="button"
-                  class="icon-btn"
+                  class="icon-btn chat-header-back"
                   aria-label="返回会话列表"
                   onClick={() => navigate('/chat')}
                 >
@@ -982,7 +998,10 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
                       const dayKey = fmtDateKey(m.sent_ts);
                       const showDivider = dayKey !== prevDay;
                       prevDay = dayKey;
-                      const isSystem = m.msg_type === 10000 || m.msg_type === 10002;
+                      const isSystem =
+                        m.msg_type === 10000 ||
+                        m.msg_type === 10002 ||
+                        (m.msg_type === 49 && m.sub_type === 62);
                       const tags = parseJsonSafe(m.tags_json, []);
                       const tailIdx = messages.length - 1 - idx;
                       const riseDelay = tailIdx < 10 ? (9 - Math.min(9, tailIdx)) * 50 : null;

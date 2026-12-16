@@ -212,7 +212,9 @@ export function ArchivePage({ onOpenLightbox }) {
               </span>
               <span class="subtle">文件健康</span>
               <span class="mono">
-                损坏 {status.corrupt_blobs} · 缺失 {status.blobs_missing} · 已清除 {status.blobs_purged}
+                损坏 {(status.corrupt_blobs || 0).toLocaleString('en-US')} · 缺失{' '}
+                {(status.blobs_missing || 0).toLocaleString('en-US')} · 已清除{' '}
+                {(status.blobs_purged || 0).toLocaleString('en-US')}
               </span>
               <span class="subtle">检索索引</span>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
@@ -223,7 +225,7 @@ export function ArchivePage({ onOpenLightbox }) {
                 >
                   {idx.state === 'ready' ? '就绪' : idx.state === 'dirty' ? '待同步' : '未就绪'}
                 </span>
-                <span class="mono subtle">待同步 {idx.dirty_count}</span>
+                <span class="mono subtle">待同步 {(idx.dirty_count || 0).toLocaleString('en-US')}</span>
               </span>
             </div>
           </section>
@@ -236,12 +238,12 @@ export function ArchivePage({ onOpenLightbox }) {
             <div style={{ display: 'grid', gridTemplateColumns: '110px 1fr', gap: '10px', fontSize: 'var(--fs-small)' }}>
               <span class="subtle">图片文字 OCR</span>
               <span class="mono">
-                {enr.ocr_done ?? 0} / {enr.ocr_total ?? 0}{' '}
+                {(enr.ocr_done ?? 0).toLocaleString('en-US')} / {(enr.ocr_total ?? 0).toLocaleString('en-US')}{' '}
                 <span class="chip">{pct(enr.ocr_done || 0, enr.ocr_total || 0)}</span>
               </span>
               <span class="subtle">语音转写</span>
               <span class="mono">
-                {enr.voice_done ?? 0} / {enr.voice_total ?? 0}{' '}
+                {(enr.voice_done ?? 0).toLocaleString('en-US')} / {(enr.voice_total ?? 0).toLocaleString('en-US')}{' '}
                 <span class="chip">{pct(enr.voice_done || 0, enr.voice_total || 0)}</span>
               </span>
               <span class="subtle">离线转码</span>
@@ -254,7 +256,7 @@ export function ArchivePage({ onOpenLightbox }) {
                 </span>
               </span>
               <span class="subtle">文章待处理</span>
-              <span class="mono">{status.articles_pending} 篇</span>
+              <span class="mono">{(status.articles_pending || 0).toLocaleString('en-US')} 篇</span>
             </div>
           </section>
         </div>
@@ -266,7 +268,7 @@ export function ArchivePage({ onOpenLightbox }) {
             value={tab}
             onChange={setTab}
             items={[
-              { value: 'emoticons', label: '表情', count: emoticons.length },
+              { value: 'emoticons', label: '表情', count: status.emoticons ?? emoticons.length },
               {
                 value: 'requests',
                 label: '好友验证',
@@ -316,13 +318,14 @@ export function ArchivePage({ onOpenLightbox }) {
                     <button
                       key={e.md5}
                       type="button"
-                      title={e.caption || e.md5}
+                      title={e.caption || '表情'}
+                      aria-label={e.caption || '表情'}
                       onClick={() =>
                         e.blob_sha256 &&
                         onOpenLightbox?.({
                           kind: 'image',
                           sha256: e.blob_sha256,
-                          filename: e.caption || e.md5,
+                          filename: e.caption || '表情',
                         })
                       }
                       style={{
@@ -484,17 +487,34 @@ export function ArchivePage({ onOpenLightbox }) {
                 {solitaires.map((s) => (
                   <div
                     key={s.sid}
-                    style={{ padding: '12px 14px', borderRadius: '12px', background: 'var(--paper)' }}
+                    style={{ padding: '14px 16px', borderRadius: '12px', background: 'var(--paper)' }}
                   >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px' }}>
-                      <strong>{s.title || s.room_title || '群接龙'}</strong>
-                      <span class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', marginBottom: '6px' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                        <strong class="truncate">{s.title || '群接龙'}</strong>
+                        {s.room_title && (
+                          <span class="chip truncate" style={{ maxWidth: '220px' }}>
+                            {s.room_title}
+                          </span>
+                        )}
+                      </div>
+                      <span class="mono subtle" style={{ fontSize: 'var(--fs-micro)', whiteSpace: 'nowrap' }}>
                         {fmtShortDate(s.active_ts)}
                       </span>
                     </div>
-                    <div class="msg-text" style={{ fontSize: 'var(--fs-small)' }}>
+                    {s.header && s.header !== s.title && (
+                      <div class="muted" style={{ fontSize: 'var(--fs-small)', marginBottom: '6px', whiteSpace: 'pre-line' }}>
+                        {s.header}
+                      </div>
+                    )}
+                    <div class="msg-text" style={{ fontSize: 'var(--fs-small)', whiteSpace: 'pre-line' }}>
                       {s.content}
                     </div>
+                    {s.footer && (
+                      <div class="subtle" style={{ fontSize: 'var(--fs-meta)', marginTop: '6px' }}>
+                        {s.footer}
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>

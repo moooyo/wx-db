@@ -39,6 +39,7 @@ export function App() {
   const loc = useLocation();
   const route = parseRoute(loc.pathname);
   const returnToRef = useRef('/chat');
+  const [authReady, setAuthReady] = useState(route.page === 'login');
   const [lightbox, setLightbox] = useState(null);
   const [logoutRect, setLogoutRect] = useState(null);
   const [toasts, setToasts] = useState([]);
@@ -76,9 +77,38 @@ export function App() {
     setUnauthorizedHandler(() => {
       const cur = window.location.pathname + window.location.search;
       if (cur !== '/login') returnToRef.current = cur || '/chat';
+      setAuthReady(true);
       navigate('/login', { replace: true });
     });
   }, []);
+
+  useEffect(() => {
+    if (route.page === 'login') {
+      setAuthReady(true);
+      return;
+    }
+    if (authReady) return;
+    let alive = true;
+    fetch('/api/auth/status', { credentials: 'same-origin' })
+      .then((r) => (r.ok ? r.json() : { authenticated: true }))
+      .then((st) => {
+        if (!alive) return;
+        if (st && st.auth_enabled && !st.authenticated) {
+          const cur = window.location.pathname + window.location.search;
+          if (cur !== '/login') returnToRef.current = cur || '/chat';
+          setAuthReady(true);
+          navigate('/login', { replace: true });
+        } else {
+          setAuthReady(true);
+        }
+      })
+      .catch(() => {
+        if (alive) setAuthReady(true);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [route.page, authReady]);
 
   // Global Cmd/Ctrl+K shortcut to jump to Search from any page
   useEffect(() => {
@@ -104,11 +134,16 @@ export function App() {
     return (
       <LoginPage
         onSuccess={() => {
+          setAuthReady(true);
           const dest = returnToRef.current && returnToRef.current !== '/login' ? returnToRef.current : '/chat';
           navigate(dest, { replace: true });
         }}
       />
     );
+  }
+
+  if (!authReady) {
+    return <div class="shell" />;
   }
 
   return (

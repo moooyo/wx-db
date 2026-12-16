@@ -653,26 +653,42 @@ export function LedgerPage({ subroute = 'entries', showToast }) {
                           borderRadius: '18px 18px 0 0',
                           display: 'flex',
                           flexDirection: 'column',
+                          justifyContent: 'space-between',
                           gap: '8px',
+                          flex: 1,
                         }}
                       >
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                           <Gift size={18} aria-hidden="true" />
-                          {rp.is_mine && (
-                            <span
-                              style={{
-                                fontSize: '11px',
-                                padding: '2px 8px',
-                                borderRadius: '6px',
-                                background: 'rgba(255,255,255,.18)',
-                              }}
-                            >
-                              我发出
-                            </span>
-                          )}
+                          <div style={{ display: 'inline-flex', gap: '6px', alignItems: 'center' }}>
+                            {rp.is_group_split && (
+                              <span
+                                style={{
+                                  fontSize: '11px',
+                                  padding: '2px 8px',
+                                  borderRadius: '6px',
+                                  background: 'rgba(255,255,255,.22)',
+                                }}
+                              >
+                                群收款
+                              </span>
+                            )}
+                            {rp.is_mine && (
+                              <span
+                                style={{
+                                  fontSize: '11px',
+                                  padding: '2px 8px',
+                                  borderRadius: '6px',
+                                  background: 'rgba(255,255,255,.18)',
+                                }}
+                              >
+                                我发出
+                              </span>
+                            )}
+                          </div>
                         </div>
                         <div style={{ fontSize: 'var(--fs-h2)', fontWeight: 600 }}>
-                          {rp.memo || '恭喜发财，大吉大利'}
+                          {rp.memo || (rp.is_group_split ? '群收款' : '恭喜发财，大吉大利')}
                         </div>
                       </div>
                       <div
@@ -693,7 +709,9 @@ export function LedgerPage({ subroute = 'entries', showToast }) {
                             {fmtShortDate(rp.begin_ts)}
                           </div>
                         </div>
-                        <span class="chip vermilion">{rp.status_text || '红包'}</span>
+                        <span class={`chip ${rp.is_group_split ? 'warn' : 'vermilion'}`}>
+                          {rp.status_text || (rp.is_group_split ? '群收款' : '红包')}
+                        </span>
                       </div>
                     </SheenCard>
                   ))}
