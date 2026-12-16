@@ -837,7 +837,6 @@ async fn main() -> Result<()> {
             min_bytes,
             concurrency,
         } => {
-            let mut db = ArchiveDb::open(&cli.root)?;
             let opts = EnrichOptions {
                 kind,
                 cmd,
@@ -850,7 +849,7 @@ async fn main() -> Result<()> {
                 min_bytes,
                 concurrency,
             };
-            let rep = enrich::run_enrich(&mut db, &opts).await?;
+            let rep = enrich::run_enrich_lock_free(&cli.root, &opts).await?;
             print_json(&rep)
         }
         Cmd::Web {

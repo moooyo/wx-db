@@ -64,7 +64,90 @@ struct WhisperOffsets {
     to: i64,
 }
 
+const COMMIT_BATCH_SIZE: usize = 16;
+
+enum WorkerResult {
+    MissingFile,
+    DecodeErr(String),
+    EngineOk(String, Option<String>),
+    EngineErr(String),
+}
+
+type CompletedWork = (String, String, WorkerResult);
+
+/// Run enrichment without holding `write.lock` during candidate scan or AI inference.
+///
+/// 1. Scans candidates via `ArchiveDb::open_readonly` (zero write lock).
+/// 2. Decodes SILK/HEVC and invokes Whisper/OCR HTTP or CLI concurrently (zero write lock).
+/// 3. Briefly acquires `ArchiveDb::open` only to commit completed batches (merging fresh
+///    `local_state` so concurrent OCR & voice workers never clobber each other), then releases
+///    `write.lock` immediately so live `ingest` / `ingest-stream` is never blocked by inference.
+pub async fn run_enrich_lock_free(root: &Path, opts: &EnrichOptions) -> Result<EnrichReport> {
+    validate_options(opts)?;
+    let candidates = {
+        let ro = ArchiveDb::open_readonly(root)?;
+        select_candidates(&ro, opts)?
+    };
+
+    let mut report = EnrichReport {
+        scanned: candidates.len(),
+        ..Default::default()
+    };
+    if candidates.is_empty() {
+        return Ok(report);
+    }
+
+    let mut join_set = spawn_enrich_workers(candidates, opts)?;
+    let mut pending_commit: Vec<CompletedWork> = Vec::with_capacity(COMMIT_BATCH_SIZE);
+
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(item) => {
+                pending_commit.push(item);
+                if pending_commit.len() >= COMMIT_BATCH_SIZE {
+                    let batch = std::mem::take(&mut pending_commit);
+                    let mut db = ArchiveDb::open(root)?;
+                    commit_enrich_batch(&mut db, opts, batch, &mut report)?;
+                }
+            }
+            Err(_) => {
+                report.failed += 1;
+            }
+        }
+    }
+
+    if !pending_commit.is_empty() {
+        let mut db = ArchiveDb::open(root)?;
+        commit_enrich_batch(&mut db, opts, pending_commit, &mut report)?;
+    }
+
+    Ok(report)
+}
+
 pub async fn run_enrich(db: &mut ArchiveDb, opts: &EnrichOptions) -> Result<EnrichReport> {
+    validate_options(opts)?;
+    let candidates = select_candidates(db, opts)?;
+    let mut report = EnrichReport {
+        scanned: candidates.len(),
+        ..Default::default()
+    };
+    if candidates.is_empty() {
+        return Ok(report);
+    }
+
+    let mut join_set = spawn_enrich_workers(candidates, opts)?;
+    let mut completed: Vec<CompletedWork> = Vec::with_capacity(report.scanned);
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(item) => completed.push(item),
+            Err(_) => report.failed += 1,
+        }
+    }
+    commit_enrich_batch(db, opts, completed, &mut report)?;
+    Ok(report)
+}
+
+fn validate_options(opts: &EnrichOptions) -> Result<()> {
     ensure!(
         matches!(opts.kind.as_str(), "ocr" | "transcript"),
         "--kind must be 'ocr' or 'transcript'"
@@ -73,7 +156,10 @@ pub async fn run_enrich(db: &mut ArchiveDb, opts: &EnrichOptions) -> Result<Enri
         opts.cmd.is_some() || opts.endpoint.is_some(),
         "specify either --cmd <command-template-with-{{file}}> or --endpoint <http-url>"
     );
+    Ok(())
+}
 
+fn select_candidates(db: &ArchiveDb, opts: &EnrichOptions) -> Result<Vec<(String, PathBuf)>> {
     let role_filter = if opts.kind == "ocr" { "image" } else { "voice" };
     let null_col = if opts.kind == "ocr" {
         "b.ocr_text"
@@ -81,8 +167,8 @@ pub async fn run_enrich(db: &mut ArchiveDb, opts: &EnrichOptions) -> Result<Enri
         "b.transcript_text"
     };
 
-    let mut state = db.load_local_state()?;
-    let candidates: Vec<String> = if opts.since.is_none() && opts.room.is_none() {
+    let state = db.load_local_state()?;
+    let shas: Vec<String> = if opts.since.is_none() && opts.room.is_none() {
         // Fast path: scan `message_attachments` in reverse PK (`message_id DESC`) order and probe
         // `blobs` by PK without touching the multi-million-row `messages` table or sorting all
         // un-enriched blobs.
@@ -156,28 +242,29 @@ pub async fn run_enrich(db: &mut ArchiveDb, opts: &EnrichOptions) -> Result<Enri
         out
     };
 
+    let mut resolved = Vec::with_capacity(shas.len());
+    for sha in shas {
+        let path = objects::object_path(db.paths(), &sha)?;
+        resolved.push((sha, path));
+    }
+    Ok(resolved)
+}
+
+fn spawn_enrich_workers(
+    candidates: Vec<(String, PathBuf)>,
+    opts: &EnrichOptions,
+) -> Result<JoinSet<CompletedWork>> {
     let concurrency = opts.concurrency.clamp(1, 32);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(180))
         .pool_max_idle_per_host(concurrency.max(8))
         .build()?;
-    let mut report = EnrichReport::default();
-
-    enum WorkerResult {
-        MissingFile,
-        DecodeErr(String),
-        EngineOk(String, Option<String>),
-        EngineErr(String),
-    }
 
     let sem = Arc::new(Semaphore::new(concurrency));
-    let mut join_set: JoinSet<(String, String, WorkerResult)> = JoinSet::new();
+    let mut join_set: JoinSet<CompletedWork> = JoinSet::new();
 
-    for sha in candidates {
+    for (sha, path) in candidates {
         let attempt_key = format!("{}:{sha}", opts.kind);
-        let path = objects::object_path(db.paths(), &sha)?;
-        report.scanned += 1;
-
         let sem_clone = Arc::clone(&sem);
         let client_clone = client.clone();
         let kind = opts.kind.clone();
@@ -257,14 +344,19 @@ pub async fn run_enrich(db: &mut ArchiveDb, opts: &EnrichOptions) -> Result<Enri
         });
     }
 
-    while let Some(joined) = join_set.join_next().await {
-        let (sha, attempt_key, outcome) = match joined {
-            Ok(v) => v,
-            Err(_) => {
-                report.failed += 1;
-                continue;
-            }
-        };
+    Ok(join_set)
+}
+
+fn commit_enrich_batch(
+    db: &mut ArchiveDb,
+    opts: &EnrichOptions,
+    batch: Vec<CompletedWork>,
+    report: &mut EnrichReport,
+) -> Result<()> {
+    let mut state = db.load_local_state()?;
+    let mut dirty = false;
+
+    for (sha, attempt_key, outcome) in batch {
         match outcome {
             WorkerResult::MissingFile => {
                 report.failed += 1;
@@ -294,13 +386,16 @@ pub async fn run_enrich(db: &mut ArchiveDb, opts: &EnrichOptions) -> Result<Enri
                 state.enrich_attempts.insert(attempt_key, "ok".into());
                 report.enriched += 1;
                 report.messages_reindexed += affected;
+                dirty = true;
             }
         }
     }
 
     db.save_local_state(&state)?;
-    let _ = search::sync_dirty(db)?;
-    Ok(report)
+    if dirty {
+        let _ = search::sync_dirty(db)?;
+    }
+    Ok(())
 }
 
 fn invoke_cli(template: &str, file_path: &Path) -> Result<(String, Option<String>)> {
@@ -475,4 +570,124 @@ fn decode_image_to_png(src: &Path) -> Result<tempfile::NamedTempFile> {
         .context("failed to invoke ffmpeg")?;
     ensure!(ff.success(), "ffmpeg PNG conversion exited with {ff}");
     Ok(png_tmp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{AttachmentInput, IngestRecord, MessageInput};
+
+    #[tokio::test]
+    async fn lock_free_enrich_does_not_hold_write_lock_during_inference() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().to_path_buf();
+        let sha = {
+            let mut db = ArchiveDb::init(&root, "personal")?;
+            let (sha, len) = objects::put_bytes(db.paths(), b"fake-png-bytes-for-lock-test")?;
+            db.ingest_batch(&[IngestRecord::Message(MessageInput {
+                msg_key: "srv:room_l:1".into(),
+                source_key: None,
+                room_id: "room_l".into(),
+                sender: "wxid_a".into(),
+                server_id: Some(1),
+                msg_type: 3,
+                sub_type: 0,
+                sent_ts: 1_700_000_000,
+                sort_seq: 1,
+                outgoing: false,
+                recalled: false,
+                text: String::new(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![AttachmentInput {
+                    slot: "main".into(),
+                    role: "image".into(),
+                    quality: "original".into(),
+                    blob_sha256: Some(sha.clone()),
+                    thumb_sha256: None,
+                    bytes: Some(len),
+                    mime: Some("image/png".into()),
+                    filename: None,
+                    duration_ms: None,
+                    width: None,
+                    height: None,
+                }],
+            })])?;
+            sha
+        };
+
+        // Create a tiny helper script that sleeps 500ms (simulating slow Whisper/OCR inference)
+        // and prints JSON text.
+        let script = root.join("slow_ocr.sh");
+        fs::write(&script, "#!/bin/sh\nsleep 0.5\necho '{\"text\":\"锁外识别结果\"}'\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+        }
+
+        let opts = EnrichOptions {
+            kind: "ocr".into(),
+            cmd: Some(format!("{} {{file}}", script.display())),
+            endpoint: None,
+            model: "test-ocr".into(),
+            since: None,
+            room: None,
+            limit: 10,
+            force: false,
+            min_bytes: 1,
+            concurrency: 2,
+        };
+
+        let root_enrich = root.clone();
+        let enrich_handle =
+            tokio::spawn(async move { run_enrich_lock_free(&root_enrich, &opts).await });
+
+        // Give enrich 120ms to finish its readonly candidate scan and enter inference.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // Acquire write.lock and ingest a live message WHILE inference is still running!
+        let start = std::time::Instant::now();
+        {
+            let mut writer = ArchiveDb::open(&root)?;
+            writer.ingest_batch(&[IngestRecord::Message(MessageInput {
+                msg_key: "srv:room_l:2".into(),
+                source_key: None,
+                room_id: "room_l".into(),
+                sender: "wxid_a".into(),
+                server_id: Some(2),
+                msg_type: 1,
+                sub_type: 0,
+                sent_ts: 1_700_000_005,
+                sort_seq: 2,
+                outgoing: false,
+                recalled: false,
+                text: "推理期间实时入库不阻塞".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![],
+            })])?;
+        }
+        let ingest_elapsed = start.elapsed();
+        assert!(
+            ingest_elapsed < Duration::from_millis(300),
+            "concurrent ingest must not wait for 500ms inference (took {ingest_elapsed:?})"
+        );
+
+        let rep = enrich_handle.await??;
+        assert_eq!(rep.enriched, 1);
+
+        let ro = ArchiveDb::open_readonly(&root)?;
+        let ocr_text: Option<String> = ro.conn().query_row(
+            "SELECT ocr_text FROM blobs WHERE sha256 = ?1",
+            [&sha],
+            |r| r.get(0),
+        )?;
+        assert_eq!(ocr_text.as_deref(), Some("锁外识别结果"));
+        Ok(())
+    }
 }
