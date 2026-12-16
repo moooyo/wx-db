@@ -2735,38 +2735,19 @@ impl ArchiveDb {
 
     /// Coverage counts for OCR and voice transcription enrichment (honest status metrics for B-7).
     pub fn enrich_coverage(&self) -> Result<(i64, i64, i64, i64)> {
-        let ocr_total: i64 = self.conn.query_row(
-            "SELECT COUNT(DISTINCT ma.blob_sha256)
-             FROM message_attachments ma
-             JOIN blobs b ON b.sha256 = ma.blob_sha256
-             WHERE ma.role = 'image' AND b.status = 'present'",
-            [],
-            |r| r.get(0),
-        )?;
-        let ocr_done: i64 = self.conn.query_row(
-            "SELECT COUNT(DISTINCT ma.blob_sha256)
-             FROM message_attachments ma
-             JOIN blobs b ON b.sha256 = ma.blob_sha256
-             WHERE ma.role = 'image' AND b.status = 'present' AND b.ocr_text IS NOT NULL",
-            [],
-            |r| r.get(0),
-        )?;
-        let voice_total: i64 = self.conn.query_row(
-            "SELECT COUNT(DISTINCT ma.blob_sha256)
-             FROM message_attachments ma
-             JOIN blobs b ON b.sha256 = ma.blob_sha256
-             WHERE ma.role = 'voice' AND b.status = 'present'",
-            [],
-            |r| r.get(0),
-        )?;
-        let voice_done: i64 = self.conn.query_row(
-            "SELECT COUNT(DISTINCT ma.blob_sha256)
-             FROM message_attachments ma
-             JOIN blobs b ON b.sha256 = ma.blob_sha256
-             WHERE ma.role = 'voice' AND b.status = 'present' AND b.transcript_text IS NOT NULL",
-            [],
-            |r| r.get(0),
-        )?;
+        // Single linear pass over `blobs` (no multi-million-row attachment join / temp B-tree sort).
+        let (ocr_done, ocr_total, voice_done, voice_total): (i64, i64, i64, i64) =
+            self.conn.query_row(
+                "SELECT
+                   COALESCE(SUM(CASE WHEN ocr_text IS NOT NULL THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN mime LIKE 'image/%' OR ocr_text IS NOT NULL THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN transcript_text IS NOT NULL THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN mime LIKE 'audio/%' OR transcript_text IS NOT NULL THEN 1 ELSE 0 END), 0)
+                 FROM blobs
+                 WHERE status = 'present'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
         Ok((ocr_done, ocr_total, voice_done, voice_total))
     }
 
@@ -3232,16 +3213,35 @@ impl ArchiveDb {
         let mut blobs_present = 0i64;
         let mut blobs_missing = 0i64;
         let mut blobs_purged = 0i64;
+        let mut ocr_done = 0i64;
+        let mut ocr_total = 0i64;
+        let mut voice_done = 0i64;
+        let mut voice_total = 0i64;
         {
-            let mut st = self
-                .conn
-                .prepare("SELECT status, COUNT(*) FROM blobs GROUP BY status")?;
+            // Fold blob status counts and OCR/voice coverage into a single pass over `blobs`.
+            let mut st = self.conn.prepare(
+                "SELECT
+                   status,
+                   COUNT(*),
+                   COALESCE(SUM(CASE WHEN ocr_text IS NOT NULL THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN mime LIKE 'image/%' OR ocr_text IS NOT NULL THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN transcript_text IS NOT NULL THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN mime LIKE 'audio/%' OR transcript_text IS NOT NULL THEN 1 ELSE 0 END), 0)
+                 FROM blobs
+                 GROUP BY status",
+            )?;
             let mut rows = st.query([])?;
             while let Some(r) = rows.next()? {
                 let status: String = r.get(0)?;
                 let cnt: i64 = r.get(1)?;
                 match status.as_str() {
-                    "present" => blobs_present = cnt,
+                    "present" => {
+                        blobs_present = cnt;
+                        ocr_done = r.get(2)?;
+                        ocr_total = r.get(3)?;
+                        voice_done = r.get(4)?;
+                        voice_total = r.get(5)?;
+                    }
                     "missing" => blobs_missing = cnt,
                     "purged" => blobs_purged = cnt,
                     _ => {}
@@ -3267,8 +3267,6 @@ impl ArchiveDb {
             .query_row("SELECT COUNT(*) FROM moments", [], |r| r.get(0))
             .unwrap_or(0);
         let local = self.load_local_state()?;
-        let (ocr_done, ocr_total, voice_done, voice_total) =
-            self.enrich_coverage().unwrap_or((0, 0, 0, 0));
 
         Ok(StatusSummary {
             archive_uid: self.meta.archive_uid.clone(),

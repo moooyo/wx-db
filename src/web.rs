@@ -49,11 +49,14 @@ struct CachedLedger {
     report: Arc<wx_ledger::Report>,
 }
 
+const STATUS_CACHE_TTL: Duration = Duration::from_secs(10);
+
 struct WebState {
     root: PathBuf,
     paths: ArchivePaths,
     search: Mutex<Option<SearchReader>>,
     contacts: Mutex<ContactIndex>,
+    status_cache: tokio::sync::Mutex<Option<(Instant, crate::db::StatusSummary)>>,
     #[cfg(feature = "ledger")]
     ledger_cache: Mutex<Option<CachedLedger>>,
     derivatives: DerivativeCache,
@@ -79,6 +82,7 @@ impl WebState {
             paths,
             search: Mutex::new(search),
             contacts: Mutex::new(contacts),
+            status_cache: tokio::sync::Mutex::new(None),
             #[cfg(feature = "ledger")]
             ledger_cache: Mutex::new(None),
             derivatives: DerivativeCache::default(),
@@ -483,8 +487,45 @@ fn not_found_resp(err: anyhow::Error) -> Response {
 // ============================================================================
 
 async fn api_status(State(st): State<Arc<WebState>>) -> Response {
-    st.refresh_search();
-    match ArchiveDb::open_readonly(&st.root).and_then(|db| db.status_summary()) {
+    let mut cache_guard = st.status_cache.lock().await;
+    let summary_res = if let Some((ts, cached)) = cache_guard.as_ref() {
+        if ts.elapsed() < STATUS_CACHE_TTL {
+            Ok(cached.clone())
+        } else {
+            let st_bg = Arc::clone(&st);
+            match tokio::task::spawn_blocking(move || {
+                st_bg.refresh_search();
+                ArchiveDb::open_readonly(&st_bg.root).and_then(|db| db.status_summary())
+            })
+            .await
+            {
+                Ok(Ok(v)) => {
+                    *cache_guard = Some((Instant::now(), v.clone()));
+                    Ok(v)
+                }
+                Ok(Err(e)) => Err(e),
+                Err(e) => Err(anyhow::anyhow!("status task failed: {e}")),
+            }
+        }
+    } else {
+        let st_bg = Arc::clone(&st);
+        match tokio::task::spawn_blocking(move || {
+            st_bg.refresh_search();
+            ArchiveDb::open_readonly(&st_bg.root).and_then(|db| db.status_summary())
+        })
+        .await
+        {
+            Ok(Ok(v)) => {
+                *cache_guard = Some((Instant::now(), v.clone()));
+                Ok(v)
+            }
+            Ok(Err(e)) => Err(e),
+            Err(e) => Err(anyhow::anyhow!("status task failed: {e}")),
+        }
+    };
+    drop(cache_guard);
+
+    match summary_res {
         Ok(v) => {
             let search_available = st.search.lock().expect("search lock").is_some();
             let index_state = if !search_available {
