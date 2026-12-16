@@ -38,18 +38,30 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 RUN pip install --no-cache-dir \
+    onnxruntime \
     pillow \
-    rapidocr-onnxruntime
+    rapidocr \
+    && python3 -c "\
+import cv2, numpy as np; \
+from rapidocr import ModelType, OCRVersion, RapidOCR; \
+img = np.full((120, 420, 3), 255, dtype=np.uint8); \
+cv2.putText(img, 'Hello OCR 123', (20, 80), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 0, 0), 3); \
+eng = RapidOCR(params={'Det.ocr_version': OCRVersion.PPOCRV5, 'Det.model_type': ModelType.MOBILE, 'Rec.ocr_version': OCRVersion.PPOCRV5, 'Rec.model_type': ModelType.MOBILE, 'EngineConfig.onnxruntime.intra_op_num_threads': 2, 'EngineConfig.onnxruntime.inter_op_num_threads': 1}); \
+res = eng(img); \
+assert res.txts, f'PP-OCRv5 warmup failed: {res}'"
 
 COPY --from=whisper-builder /usr/local/bin/whisper-cli /usr/local/bin/whisper-cli
 COPY --from=whisper-builder /usr/local/bin/whisper-server /usr/local/bin/whisper-server
 COPY server.py /app/server.py
 RUN useradd --system --create-home --uid 1000 --shell /usr/sbin/nologin wxdb \
-    && chown -R wxdb:wxdb /app
+    && chown -R wxdb:wxdb /app /usr/local/lib/python*/site-packages/rapidocr/models
 
-ENV WHISPER_MODEL=/models/ggml-small-q5_1.bin \
+ENV WHISPER_MODEL=/models/ggml-large-v3-turbo-q5_0.bin \
     WHISPER_LANG=zh \
     WHISPER_THREADS=6 \
+    OCR_VERSION=PP-OCRv5 \
+    OCR_WORKERS=4 \
+    OCR_INTRA_THREADS=2 \
     PORT=8788
 
 USER wxdb

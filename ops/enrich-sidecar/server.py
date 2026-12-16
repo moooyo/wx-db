@@ -4,8 +4,9 @@ for `wx-db enrich --endpoint`.
 
 Features:
 - Persistent `whisper-server` child process (keeps model resident in GPU/RAM with zero cold-start
-  reload per request), with automatic restart and fallback to `whisper-cli`.
-- Thread-safe pool of RapidOCR workers so concurrent `/ocr` requests scale cleanly across cores.
+  reload per request), with Simplified Chinese punctuation prompt support and fallback to `whisper-cli`.
+- Thread-safe pool of RapidOCR v3 workers (PP-OCRv5 by default, configurable via `OCR_VERSION`)
+  with explicit ONNX Runtime intra/inter op thread limits.
 """
 
 import atexit
@@ -25,10 +26,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cv2
 import numpy as np
-import onnxruntime as ort
-import rapidocr_onnxruntime.utils as rapid_utils
 from PIL import Image, ImageFile
-from rapidocr_onnxruntime import RapidOCR
+from rapidocr import ModelType, OCRVersion, RapidOCR
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
@@ -36,11 +35,17 @@ WHISPER_BIN = os.environ.get("WHISPER_BIN", "/usr/local/bin/whisper-cli")
 WHISPER_SERVER_BIN = os.environ.get("WHISPER_SERVER_BIN", "/usr/local/bin/whisper-server")
 WHISPER_USE_SERVER = os.environ.get("WHISPER_USE_SERVER", "1") != "0"
 WHISPER_SERVER_PORT = int(os.environ.get("WHISPER_SERVER_PORT", "8789"))
-WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "/models/ggml-small-q5_1.bin")
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "/models/ggml-large-v3-turbo-q5_0.bin")
 WHISPER_LANG = os.environ.get("WHISPER_LANG", "zh")
-WHISPER_THREADS = os.environ.get("WHISPER_THREADS", "6")
+WHISPER_THREADS = os.environ.get("WHISPER_THREADS", "4")
 WHISPER_NO_GPU = os.environ.get("WHISPER_NO_GPU", "0") == "1"
+_DEFAULT_ZH_PROMPT = "以下是普通话的句子，使用简体中文和规范标点符号。"
+WHISPER_PROMPT = os.environ.get(
+    "WHISPER_PROMPT",
+    _DEFAULT_ZH_PROMPT if WHISPER_LANG.lower().startswith("zh") else "",
+)
 
+OCR_VERSION_STR = os.environ.get("OCR_VERSION", "PP-OCRv5").strip()
 OCR_WORKERS = max(1, int(os.environ.get("OCR_WORKERS", "4")))
 OCR_INTRA_THREADS = max(1, int(os.environ.get("OCR_INTRA_THREADS", "2")))
 OCR_MAX_SIDE = max(0, int(os.environ.get("OCR_MAX_SIDE", "0")))
@@ -55,22 +60,28 @@ _whisper_lock = threading.Lock()
 _whisper_proc = None
 
 
-_ORIG_SESSION_OPTIONS = ort.SessionOptions
-
-
-def _patched_session_options():
-    opts = _ORIG_SESSION_OPTIONS()
-    opts.intra_op_num_threads = OCR_INTRA_THREADS
-    opts.inter_op_num_threads = 1
-    return opts
+def _resolve_ocr_version():
+    key = OCR_VERSION_STR.upper().replace("-", "").replace("_", "")
+    if key == "PPOCRV6":
+        return OCRVersion.PPOCRV6, ModelType.SMALL
+    if key == "PPOCRV4":
+        return OCRVersion.PPOCRV4, ModelType.MOBILE
+    return OCRVersion.PPOCRV5, ModelType.MOBILE
 
 
 def _build_ocr_engine():
-    # rapidocr-onnxruntime does not expose SessionOptions thread counts in its YAML config,
-    # causing ONNX Runtime to spawn 1 thread per host CPU per model with invalid affinity masks
-    # inside containers. Set explicit intra/inter op thread counts on every session it builds.
-    rapid_utils.SessionOptions = _patched_session_options
-    return RapidOCR()
+    ver, mtype = _resolve_ocr_version()
+    return RapidOCR(
+        params={
+            "Global.log_level": "warning",
+            "Det.ocr_version": ver,
+            "Det.model_type": mtype,
+            "Rec.ocr_version": ver,
+            "Rec.model_type": mtype,
+            "EngineConfig.onnxruntime.intra_op_num_threads": OCR_INTRA_THREADS,
+            "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+        }
+    )
 
 
 def _get_ocr_pool():
@@ -108,13 +119,14 @@ def run_ocr(raw_bytes: bytes) -> dict:
     pool = _get_ocr_pool()
     engine = pool.get()
     try:
-        result, _ = engine(rgb)
+        res = engine(rgb)
     finally:
         pool.put(engine)
 
-    if not result:
+    txts = getattr(res, "txts", None)
+    if not txts:
         return {"text": ""}
-    lines = [str(item[1]).strip() for item in result if len(item) >= 2 and str(item[1]).strip()]
+    lines = [str(t).strip() for t in txts if str(t).strip()]
     return {"text": "\n".join(lines)}
 
 
@@ -155,6 +167,8 @@ def _ensure_whisper_server() -> bool:
             "--port",
             str(WHISPER_SERVER_PORT),
         ]
+        if WHISPER_PROMPT:
+            cmd.extend(["--prompt", WHISPER_PROMPT, "--carry-initial-prompt"])
         if WHISPER_NO_GPU:
             cmd.append("--no-gpu")
         print(f"starting whisper-server: {' '.join(cmd)}", flush=True)
@@ -277,6 +291,8 @@ def _run_transcribe_cli(raw_bytes: bytes) -> dict:
             out_prefix,
             "-np",
         ]
+        if WHISPER_PROMPT:
+            cmd.extend(["--prompt", WHISPER_PROMPT])
         if WHISPER_NO_GPU:
             cmd.append("--no-gpu")
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
@@ -316,7 +332,9 @@ class Handler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "whisper_model_ready": os.path.isfile(WHISPER_MODEL),
+                    "whisper_model": os.path.basename(WHISPER_MODEL),
                     "whisper_backend": "server" if server_ready else "cli",
+                    "ocr_version": OCR_VERSION_STR,
                     "ocr_workers": OCR_WORKERS,
                 },
             )
@@ -350,7 +368,7 @@ if __name__ == "__main__":
         _ensure_whisper_server()
     print(
         f"wx-db-enrich listening on {BIND_ADDR}:{PORT} "
-        f"(ocr_workers={OCR_WORKERS}, ocr_intra_threads={OCR_INTRA_THREADS})",
+        f"(ocr={OCR_VERSION_STR}, ocr_workers={OCR_WORKERS}, ocr_intra_threads={OCR_INTRA_THREADS})",
         flush=True,
     )
     ThreadingHTTPServer((BIND_ADDR, PORT), Handler).serve_forever()
