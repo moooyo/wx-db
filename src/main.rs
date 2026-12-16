@@ -52,6 +52,12 @@ enum Cmd {
         #[arg(long)]
         no_index: bool,
     },
+    /// Atomically ingest a single-pipe framed stream of blobs and IngestRecords from stdin.
+    IngestStream {
+        /// Skip incremental Tantivy indexing after SQLite commit.
+        #[arg(long)]
+        no_index: bool,
+    },
     /// Archive an original billing CSV into `objects/` and `statements`.
     ImportCsv {
         input: PathBuf,
@@ -300,7 +306,7 @@ enum WechatCmd {
         #[arg(long)]
         since: Option<i64>,
     },
-    /// Zero-temp-file real-time WAL + media watcher streaming JSONL events to stdout.
+    /// Zero-temp-file real-time WAL + media watcher (streams JSONL, or delivers via memory-first spool when `--ssh-host` is set).
     Watch {
         #[arg(long)]
         wechat_dir: PathBuf,
@@ -308,10 +314,31 @@ enum WechatCmd {
         account: String,
         #[arg(long)]
         wxid: String,
+        /// Optional local spool dir used for reading `source_batch` and disk spillover on outage/budget.
+        #[arg(long)]
+        spool: Option<PathBuf>,
+        /// Optional SSH host alias to enable direct memory-spool streaming delivery (`ingest-stream`).
+        #[arg(long)]
+        ssh_host: Option<String>,
+        /// Remote archive root (used with `--ssh-host`).
+        #[arg(long, default_value = "/data/wx-db")]
+        remote_root: String,
+        /// Remote `wx-db` binary path (used with `--ssh-host`).
+        #[arg(long, default_value = "/usr/local/bin/wx-db")]
+        remote_bin: String,
+        /// Maximum in-memory spool budget in MiB before spilling to disk (default 64 MiB).
+        #[arg(long, default_value_t = 64)]
+        max_mem_mb: usize,
+        /// Continuous remote outage duration in seconds before spilling RAM to disk (default 60s).
+        #[arg(long, default_value_t = 60)]
+        spill_after_secs: u64,
+        /// Normal RAM batching interval in seconds before pushing to remote (default 5s).
+        #[arg(long, default_value_t = 5)]
+        flush_secs: u64,
         /// WAL & pending-media poll interval in milliseconds (minimum 50ms).
         #[arg(long, default_value_t = 250)]
         poll_ms: u64,
-        /// Stop cleanly after emitting this many events (omit to run until Ctrl-C).
+        /// Stop cleanly after emitting this many events (omit to run until Ctrl-C / SIGTERM).
         #[arg(long)]
         max_events: Option<usize>,
     },
@@ -439,6 +466,11 @@ async fn main() -> Result<()> {
                 "stats": stats,
                 "indexed_dirty": indexed,
             }))
+        }
+        Cmd::IngestStream { no_index } => {
+            let mut db = ArchiveDb::open(&cli.root)?;
+            let rep = wechat::spool::ingest_stream_from_reader(io::stdin(), &mut db, no_index)?;
+            print_json(&rep)
         }
         Cmd::ImportCsv {
             input,
@@ -572,28 +604,133 @@ async fn main() -> Result<()> {
                 wechat_dir,
                 account,
                 wxid,
+                spool,
+                ssh_host,
+                remote_root,
+                remote_bin,
+                max_mem_mb,
+                spill_after_secs,
+                flush_secs,
                 poll_ms,
                 max_events,
             } => {
                 let raw_key = wechat::keychain::load_key(&account)?;
+                let source_batch = spool
+                    .as_deref()
+                    .and_then(wechat::realtime::RealtimeCollector::load_source_batch_readonly);
                 let mut collector = wechat::realtime::RealtimeCollector::open(
                     wechat::realtime::RealtimeOptions {
                         wechat_dir,
                         wxid,
-                        source_batch: None,
+                        source_batch,
                         replay_since_ts: None,
                     },
                     raw_key,
                 )?;
+                let interval = std::time::Duration::from_millis(poll_ms.max(50));
+                let stdout = io::stdout();
+
+                #[cfg(unix)]
+                let mut sigterm = tokio::signal::unix::signal(
+                    tokio::signal::unix::SignalKind::terminate(),
+                )?;
+
+                if let Some(host) = ssh_host {
+                    let spool_dir = spool.unwrap_or_else(|| std::env::temp_dir().join("wx-db-spool"));
+                    let mut cfg = wechat::spool::MemorySpoolConfig::new(spool_dir);
+                    cfg.max_mem_bytes = max_mem_mb.max(4) * 1024 * 1024;
+                    cfg.spill_after_ms = (spill_after_secs.max(5) as i64) * 1000;
+                    cfg.flush_interval_ms = (flush_secs.max(1) as i64) * 1000;
+                    let mut mem_spool = wechat::spool::MemorySpool::new(cfg);
+                    let mut transport = wechat::spool::SshStreamTransport::new(
+                        &host,
+                        &remote_root,
+                        &remote_bin,
+                    )?;
+
+                    let emit_status = |kind: &str,
+                                       spool: &wechat::spool::MemorySpool,
+                                       col: &wechat::realtime::RealtimeCollector,
+                                       flush: Option<&wechat::spool::FlushOutcome>|
+                     -> Result<()> {
+                        let line = serde_json::json!({
+                            "type": kind,
+                            "ts_ms": wx_db::db::now_ms(),
+                            "message_shards": col.message_shard_count(),
+                            "media_shards": col.media_shard_count(),
+                            "pending_media": col.pending_media_count(),
+                            "pending_voices": col.pending_voice_count(),
+                            "spool": spool.stats(),
+                            "flush": flush,
+                        });
+                        let mut out = stdout.lock();
+                        serde_json::to_writer(&mut out, &line)?;
+                        writeln!(out)?;
+                        out.flush()?;
+                        Ok(())
+                    };
+
+                    emit_status("ready", &mem_spool, &collector, None)?;
+                    let mut last_heartbeat_ms = wx_db::db::now_ms();
+                    let mut captured = 0usize;
+
+                    loop {
+                        let events = collector.poll_once()?;
+                        let now = wx_db::db::now_ms();
+                        let mut spilled_in_push = false;
+                        let captured_this_tick = events.len();
+                        for ev in events {
+                            if mem_spool.push_event(ev, now)? {
+                                spilled_in_push = true;
+                            }
+                            captured += 1;
+                        }
+
+                        if mem_spool.should_flush(now) {
+                            let outcome = mem_spool.flush(&mut transport, now, false)?;
+                            emit_status("flush", &mem_spool, &collector, Some(&outcome))?;
+                            last_heartbeat_ms = now;
+                        } else if spilled_in_push || captured_this_tick > 0 {
+                            emit_status("capture", &mem_spool, &collector, None)?;
+                            last_heartbeat_ms = now;
+                        } else if now - last_heartbeat_ms >= 15_000 {
+                            emit_status("heartbeat", &mem_spool, &collector, None)?;
+                            last_heartbeat_ms = now;
+                        }
+
+                        if max_events.is_some_and(|lim| captured >= lim) {
+                            let outcome = mem_spool.shutdown(&mut transport, wx_db::db::now_ms())?;
+                            emit_status("shutdown", &mem_spool, &collector, Some(&outcome))?;
+                            return Ok(());
+                        }
+
+                        #[cfg(unix)]
+                        let stop = tokio::select! {
+                            _ = tokio::signal::ctrl_c() => true,
+                            _ = sigterm.recv() => true,
+                            _ = tokio::time::sleep(interval) => false,
+                        };
+                        #[cfg(not(unix))]
+                        let stop = tokio::select! {
+                            _ = tokio::signal::ctrl_c() => true,
+                            _ = tokio::time::sleep(interval) => false,
+                        };
+                        if stop {
+                            let outcome = mem_spool.shutdown(&mut transport, wx_db::db::now_ms())?;
+                            let _ = emit_status("shutdown", &mem_spool, &collector, Some(&outcome));
+                            break;
+                        }
+                    }
+                    return Ok(());
+                }
+
                 eprintln!(
                     "wx-db watch ready: {} message shard(s), {} media shard(s), poll={}ms",
                     collector.message_shard_count(),
                     collector.media_shard_count(),
                     poll_ms.max(50),
                 );
-                let interval = std::time::Duration::from_millis(poll_ms.max(50));
                 let mut emitted = 0usize;
-                let stdout = io::stdout();
                 loop {
                     let events = collector.poll_once()?;
                     if !events.is_empty() {
@@ -609,12 +746,20 @@ async fn main() -> Result<()> {
                         }
                         out.flush()?;
                     }
-                    tokio::select! {
-                        _ = tokio::signal::ctrl_c() => {
-                            eprintln!("wx-db watch stopped after {emitted} event(s)");
-                            break;
-                        }
-                        _ = tokio::time::sleep(interval) => {}
+                    #[cfg(unix)]
+                    let stop = tokio::select! {
+                        _ = tokio::signal::ctrl_c() => true,
+                        _ = sigterm.recv() => true,
+                        _ = tokio::time::sleep(interval) => false,
+                    };
+                    #[cfg(not(unix))]
+                    let stop = tokio::select! {
+                        _ = tokio::signal::ctrl_c() => true,
+                        _ = tokio::time::sleep(interval) => false,
+                    };
+                    if stop {
+                        eprintln!("wx-db watch stopped after {emitted} event(s)");
+                        break;
                     }
                 }
                 Ok(())

@@ -27,7 +27,19 @@ final class SyncManager {
     var liveLog: String = ""
     var history: [SyncHistoryEntry] = []
 
+    // Real-time WAL + memory-first spool watcher state
+    var realtimeRunning: Bool = false
+    var realtimeMessageShards: Int = 0
+    var realtimeMediaShards: Int = 0
+    var realtimePendingMedia: Int = 0
+    var realtimePendingVoices: Int = 0
+    var realtimeSpool: MemorySpoolStatus?
+    var realtimeError: String?
+
     private var tickerTask: Task<Void, Never>?
+    private var watchProcess: Process?
+    private var watchRestartTask: Task<Void, Never>?
+    private var isTerminating: Bool = false
 
     init() {
         let cfg = AppConfig.load()
@@ -40,8 +52,25 @@ final class SyncManager {
         refreshQueue()
         startTicker()
 
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.isTerminating = true
+                self?.stopRealtimeWatcher(waitForExit: true)
+            }
+        }
+
         Task {
             await refreshRemoteStatus()
+            if self.config.realtimeEnabled && self.hasFullDiskAccess {
+                // Run one catch-up sync on startup so offline/sleep gaps are closed,
+                // then keep real-time WAL watcher running continuously.
+                self.startRealtimeWatcher()
+                await self.performSync()
+            }
         }
     }
 
@@ -68,6 +97,178 @@ final class SyncManager {
         refreshPermissions()
         refreshQueue()
         appendLog("已保存配置并更新钥匙串 Token")
+        if config.realtimeEnabled {
+            restartRealtimeWatcher()
+        } else {
+            stopRealtimeWatcher(waitForExit: false)
+        }
+    }
+
+    func toggleRealtime(_ enabled: Bool) {
+        config.realtimeEnabled = enabled
+        config.save()
+        if enabled {
+            startRealtimeWatcher()
+        } else {
+            stopRealtimeWatcher(waitForExit: false)
+        }
+    }
+
+    func restartRealtimeWatcher() {
+        stopRealtimeWatcher(waitForExit: false)
+        startRealtimeWatcher()
+    }
+
+    func startRealtimeWatcher() {
+        watchRestartTask?.cancel()
+        watchRestartTask = nil
+        guard !isTerminating, config.realtimeEnabled else { return }
+        if let existing = watchProcess, existing.isRunning {
+            return
+        }
+        refreshPermissions()
+        guard hasFullDiskAccess else {
+            realtimeError = "缺少完全磁盘访问权限，实时监听未启动"
+            return
+        }
+        let sshHost = config.sshHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let wechatDir = config.wechatDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        let wxid = config.wxid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sshHost.isEmpty, !wechatDir.isEmpty, !wxid.isEmpty else {
+            realtimeError = "配置不完整，实时监听未启动"
+            return
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: wxDbBinaryPath)
+        proc.arguments = [
+            "wechat", "watch",
+            "--wechat-dir", wechatDir,
+            "--account", config.account,
+            "--wxid", wxid,
+            "--spool", config.spoolDir,
+            "--ssh-host", sshHost,
+            "--remote-root", config.remoteRoot,
+            "--remote-bin", config.remoteBin,
+            "--max-mem-mb", String(max(4, config.maxMemorySpoolMiB)),
+            "--spill-after-secs", String(max(5, config.spillAfterSeconds)),
+            "--flush-secs", String(max(1, config.flushIntervalSeconds)),
+        ]
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        proc.environment = env
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        do {
+            try proc.run()
+        } catch {
+            realtimeError = "启动实时监听失败：\(error.localizedDescription)"
+            appendLog(realtimeError ?? "")
+            return
+        }
+
+        watchProcess = proc
+        realtimeRunning = true
+        realtimeError = nil
+        appendLog("已启动实时 WAL + 内存 Spool 监听（上限 \(config.maxMemorySpoolMiB) MiB，断网 \(config.spillAfterSeconds)s 落盘）")
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let handle = outPipe.fileHandleForReading
+            var buffer = Data()
+            let dec = JSONDecoder()
+            while true {
+                let chunk = handle.availableData
+                if chunk.isEmpty { break }
+                buffer.append(chunk)
+                while let nl = buffer.firstIndex(of: 0x0A) {
+                    let lineData = buffer.subdata(in: 0 ..< nl)
+                    buffer.removeSubrange(0 ... nl)
+                    if lineData.isEmpty { continue }
+                    if let status = try? dec.decode(WatchStatusLine.self, from: lineData) {
+                        Task { @MainActor [weak self] in
+                            self?.handleWatchStatus(status)
+                        }
+                    }
+                }
+            }
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            let errStr = String(data: errData, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            proc.waitUntilExit()
+            let code = proc.terminationStatus
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.watchProcess === proc {
+                    self.watchProcess = nil
+                }
+                self.realtimeRunning = false
+                if !errStr.isEmpty {
+                    self.appendLog("[watch stderr] \(errStr)")
+                }
+                if !self.isTerminating && self.config.realtimeEnabled {
+                    self.realtimeError = errStr.isEmpty ? "实时监听退出（码 \(code)），5 秒后自动重启" : errStr
+                    self.appendLog("实时监听意外退出（码 \(code)），5 秒后重试")
+                    self.watchRestartTask = Task { [weak self] in
+                        try? await Task.sleep(for: .seconds(5))
+                        guard let self, !Task.isCancelled else { return }
+                        self.startRealtimeWatcher()
+                    }
+                }
+            }
+        }
+    }
+
+    func stopRealtimeWatcher(waitForExit: Bool) {
+        watchRestartTask?.cancel()
+        watchRestartTask = nil
+        guard let proc = watchProcess else {
+            realtimeRunning = false
+            return
+        }
+        watchProcess = nil
+        realtimeRunning = false
+        if proc.isRunning {
+            proc.terminate() // Sends SIGTERM so MemorySpool::shutdown flushes/spills safely.
+            if waitForExit {
+                let deadline = Date().addingTimeInterval(2.5)
+                while proc.isRunning && Date() < deadline {
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+            }
+        }
+        appendLog("已停止实时 WAL 监听")
+    }
+
+    private func handleWatchStatus(_ st: WatchStatusLine) {
+        realtimeMessageShards = st.message_shards
+        realtimeMediaShards = st.media_shards
+        realtimePendingMedia = st.pending_media
+        realtimePendingVoices = st.pending_voices
+        realtimeSpool = st.spool
+        realtimeError = st.spool.last_error
+
+        if st.type == "flush", let fl = st.flush {
+            if let err = fl.error {
+                let spillNote = fl.spilled_to_disk ? "（已自动溢写本地 Spool 保底）" : ""
+                appendLog("[实时] 推送失败：\(err)\(spillNote)")
+                if fl.spilled_to_disk {
+                    refreshQueue()
+                }
+            } else if fl.mem_records_delivered > 0 || fl.disk_batches_delivered > 0 {
+                lastSyncDate = Date()
+                let summary = "实时直推：\(fl.mem_records_delivered) 条记录，\(fl.mem_blobs_delivered) 个媒体"
+                    + (fl.disk_batches_delivered > 0 ? "，补传硬盘 \(fl.disk_batches_delivered) 批" : "")
+                appendLog("[实时] \(summary)")
+                refreshQueue()
+                Task { await refreshRemoteStatus() }
+            }
+        } else if st.type == "ready" {
+            appendLog("[实时] 就绪：监听 \(st.message_shards) 个消息分片、\(st.media_shards) 个语音分片")
+        }
     }
 
     func refreshPermissions() {

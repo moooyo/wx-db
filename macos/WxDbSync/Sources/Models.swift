@@ -13,6 +13,67 @@ struct AppConfig: Codable, Equatable, Sendable {
     var spoolDir: String
     var syncIntervalSeconds: Int
     var autoSyncEnabled: Bool
+    var realtimeEnabled: Bool
+    var maxMemorySpoolMiB: Int
+    var spillAfterSeconds: Int
+    var flushIntervalSeconds: Int
+
+    enum CodingKeys: String, CodingKey {
+        case apiBaseURL, sshHost, remoteRoot, remoteBin, wechatDir, wxid, account, spoolDir
+        case syncIntervalSeconds, autoSyncEnabled
+        case realtimeEnabled, maxMemorySpoolMiB, spillAfterSeconds, flushIntervalSeconds
+    }
+
+    init(
+        apiBaseURL: String,
+        sshHost: String,
+        remoteRoot: String,
+        remoteBin: String,
+        wechatDir: String,
+        wxid: String,
+        account: String,
+        spoolDir: String,
+        syncIntervalSeconds: Int,
+        autoSyncEnabled: Bool,
+        realtimeEnabled: Bool = true,
+        maxMemorySpoolMiB: Int = 64,
+        spillAfterSeconds: Int = 60,
+        flushIntervalSeconds: Int = 5
+    ) {
+        self.apiBaseURL = apiBaseURL
+        self.sshHost = sshHost
+        self.remoteRoot = remoteRoot
+        self.remoteBin = remoteBin
+        self.wechatDir = wechatDir
+        self.wxid = wxid
+        self.account = account
+        self.spoolDir = spoolDir
+        self.syncIntervalSeconds = syncIntervalSeconds
+        self.autoSyncEnabled = autoSyncEnabled
+        self.realtimeEnabled = realtimeEnabled
+        self.maxMemorySpoolMiB = maxMemorySpoolMiB
+        self.spillAfterSeconds = spillAfterSeconds
+        self.flushIntervalSeconds = flushIntervalSeconds
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = AppConfig.defaultConfig()
+        apiBaseURL = try c.decodeIfPresent(String.self, forKey: .apiBaseURL) ?? d.apiBaseURL
+        sshHost = try c.decodeIfPresent(String.self, forKey: .sshHost) ?? d.sshHost
+        remoteRoot = try c.decodeIfPresent(String.self, forKey: .remoteRoot) ?? d.remoteRoot
+        remoteBin = try c.decodeIfPresent(String.self, forKey: .remoteBin) ?? d.remoteBin
+        wechatDir = try c.decodeIfPresent(String.self, forKey: .wechatDir) ?? d.wechatDir
+        wxid = try c.decodeIfPresent(String.self, forKey: .wxid) ?? d.wxid
+        account = try c.decodeIfPresent(String.self, forKey: .account) ?? d.account
+        spoolDir = try c.decodeIfPresent(String.self, forKey: .spoolDir) ?? d.spoolDir
+        syncIntervalSeconds = try c.decodeIfPresent(Int.self, forKey: .syncIntervalSeconds) ?? d.syncIntervalSeconds
+        autoSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoSyncEnabled) ?? d.autoSyncEnabled
+        realtimeEnabled = try c.decodeIfPresent(Bool.self, forKey: .realtimeEnabled) ?? true
+        maxMemorySpoolMiB = try c.decodeIfPresent(Int.self, forKey: .maxMemorySpoolMiB) ?? 64
+        spillAfterSeconds = try c.decodeIfPresent(Int.self, forKey: .spillAfterSeconds) ?? 60
+        flushIntervalSeconds = try c.decodeIfPresent(Int.self, forKey: .flushIntervalSeconds) ?? 5
+    }
 
     static func defaultConfig() -> AppConfig {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -27,8 +88,12 @@ struct AppConfig: Codable, Equatable, Sendable {
             wxid: env["WX_DB_WXID"] ?? detected.wxid,
             account: env["WX_DB_ACCOUNT"] ?? "personal",
             spoolDir: env["WX_DB_SPOOL_DIR"] ?? "\(home)/Library/Application Support/wx-db",
-            syncIntervalSeconds: 180,
-            autoSyncEnabled: true
+            syncIntervalSeconds: 1800,
+            autoSyncEnabled: true,
+            realtimeEnabled: true,
+            maxMemorySpoolMiB: 64,
+            spillAfterSeconds: 60,
+            flushIntervalSeconds: 5
         )
     }
 
@@ -156,6 +221,38 @@ struct CollectReport: Decodable, Sendable {
 struct SyncReport: Decodable, Sendable {
     let collected: CollectReport
     let batches_delivered: Int
+}
+
+struct MemorySpoolStatus: Decodable, Equatable, Sendable {
+    let mem_bytes: Int64
+    let max_mem_bytes: Int64
+    let pending_records: Int
+    let pending_blobs: Int
+    let has_disk_spillover: Bool
+    let delivered_records_total: Int
+    let delivered_blobs_total: Int
+    let spills_total: Int
+    let recalls_captured_total: Int
+    let last_error: String?
+}
+
+struct WatchFlushOutcome: Decodable, Equatable, Sendable {
+    let disk_batches_delivered: Int
+    let mem_records_delivered: Int
+    let mem_blobs_delivered: Int
+    let spilled_to_disk: Bool
+    let error: String?
+}
+
+struct WatchStatusLine: Decodable, Equatable, Sendable {
+    let type: String
+    let ts_ms: Int64
+    let message_shards: Int
+    let media_shards: Int
+    let pending_media: Int
+    let pending_voices: Int
+    let spool: MemorySpoolStatus
+    let flush: WatchFlushOutcome?
 }
 
 struct PendingUpgradeItem: Decodable, Identifiable, Equatable, Sendable {

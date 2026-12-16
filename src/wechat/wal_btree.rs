@@ -301,7 +301,42 @@ impl WalDbReader {
         let cur_db = file_stamp(&self.db_path);
         let cur_wal = file_stamp(&self.wal_path);
         if cur_wal == self.wal_stamp && cur_db == self.db_stamp {
-            return Ok(Vec::new());
+            // Guard against SQLite same-size WAL reuse (PASSIVE/RESTART checkpoint) occurring
+            // within the same filesystem mtime tick: peek 32B WAL header + 24B next frame header
+            // directly from OS page cache (< 2 microseconds, zero disk write).
+            let mut reuse_detected = false;
+            if let Some(ws) = cur_wal {
+                if ws.size >= WAL_HEADER_SIZE as u64 {
+                    if let Ok(mut wf) = File::open(&self.wal_path) {
+                        let mut hdr = [0u8; WAL_HEADER_SIZE];
+                        if wf.read_exact(&mut hdr).is_ok() {
+                            let s1: [u8; 4] = hdr[16..20].try_into().unwrap();
+                            let s2: [u8; 4] = hdr[20..24].try_into().unwrap();
+                            if self.wal_salt != Some((s1, s2)) {
+                                reuse_detected = true;
+                            } else {
+                                let next_pos = (WAL_HEADER_SIZE
+                                    + self.last_committed_frame * WAL_FRAME_SIZE)
+                                    as u64;
+                                if next_pos + WAL_FRAME_HEADER_SIZE as u64 <= ws.size
+                                    && wf.seek(SeekFrom::Start(next_pos)).is_ok()
+                                {
+                                    let mut fh = [0u8; WAL_FRAME_HEADER_SIZE];
+                                    if wf.read_exact(&mut fh).is_ok()
+                                        && fh[8..12] == s1
+                                        && fh[12..16] == s2
+                                    {
+                                        reuse_detected = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !reuse_detected {
+                return Ok(Vec::new());
+            }
         }
 
         let db_changed = cur_db != self.db_stamp;
@@ -552,6 +587,53 @@ impl WalDbReader {
         Ok(Vec::new())
     }
 
+    /// Key-pruned B-tree range scan returning all rows in `table` with `rowid > min_rowid_exclusive`,
+    /// reading ONLY the leaf pages that can contain newer rows (even if a burst split multiple leaves
+    /// right before a WAL checkpoint).
+    pub fn read_rows_after_rowid(
+        &mut self,
+        table: &str,
+        min_rowid_exclusive: i64,
+    ) -> Result<Vec<TableRow>> {
+        let Some(schema) = self.schemas.get(table).cloned() else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        let mut stack = vec![(schema.rootpage, 0usize)];
+        while let Some((pgno, depth)) = stack.pop() {
+            if depth >= MAX_BTREE_DEPTH || pgno == 0 {
+                continue;
+            }
+            let page = self.read_page(pgno)?;
+            let hdr_off = if pgno == 1 { 100 } else { 0 };
+            match page[hdr_off] {
+                0x0d => {
+                    for row in self.read_leaf_page_rows(pgno, &schema)? {
+                        if row.rowid > min_rowid_exclusive {
+                            out.push(row);
+                        }
+                    }
+                }
+                0x05 => {
+                    let (entries, right_most) =
+                        parse_interior_entries(&page, hdr_off, self.usable_size);
+                    // Push rightmost first so smaller rowids are popped first (ascending order).
+                    if right_most > 0 {
+                        stack.push((right_most, depth + 1));
+                    }
+                    for (left_child, sep_key) in entries.into_iter().rev() {
+                        // Left child holds rowid <= sep_key; only descend if sep_key > min_rowid_exclusive.
+                        if sep_key > min_rowid_exclusive && left_child > 0 {
+                            stack.push((left_child, depth + 1));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
     /// Full table scan using pure-Rust B-tree traversal (intended for small metadata tables like
     /// `sqlite_master`, `Name2Id`, `dir2id`, `contact`, `SessionTable`).
     pub fn read_table_rows(&mut self, table: &str) -> Result<Vec<TableRow>> {
@@ -713,17 +795,22 @@ impl WalDbReader {
                 let hdr_off = if pgno == 1 { 100 } else { 0 };
                 if page[hdr_off] == 0x05 {
                     let children = parse_interior_children(&page, hdr_off);
+                    // In SQLite B-trees all leaves lie at the exact same depth: probing ONLY the
+                    // first child tells us whether this entire level holds interior pages (0x05)
+                    // or leaf pages (0x0d), avoiding reading leaf pages on startup.
+                    let children_are_interior = children
+                        .first()
+                        .and_then(|&first| {
+                            self.read_page(first).ok().map(|cp| {
+                                let ch_off = if first == 1 { 100 } else { 0 };
+                                cp[ch_off] == 0x05
+                            })
+                        })
+                        .unwrap_or(false);
                     for child in children {
                         self.page_to_table.insert(child, name.clone());
-                        // Only descend if child might itself be an interior page; we check lazily
-                        // when depth is small (WeChat B-trees are height <= 4).
-                        if depth + 1 < 4 {
-                            if let Ok(cp) = self.read_page(child) {
-                                let ch_off = if child == 1 { 100 } else { 0 };
-                                if cp[ch_off] == 0x05 {
-                                    stack.push((child, depth + 1));
-                                }
-                            }
+                        if children_are_interior {
+                            stack.push((child, depth + 1));
                         }
                     }
                 }
@@ -838,6 +925,35 @@ fn parse_interior_children(page: &[u8; PAGE_SIZE], hdr_off: usize) -> Vec<u32> {
         children.push(right_most);
     }
     children
+}
+
+fn parse_interior_entries(
+    page: &[u8; PAGE_SIZE],
+    hdr_off: usize,
+    usable_size: usize,
+) -> (Vec<(u32, i64)>, u32) {
+    if page[hdr_off] != 0x05 {
+        return (Vec::new(), 0);
+    }
+    let cell_count = u16::from_be_bytes([page[hdr_off + 3], page[hdr_off + 4]]) as usize;
+    let right_most = u32::from_be_bytes(page[hdr_off + 8..hdr_off + 12].try_into().unwrap());
+    let ptr_base = hdr_off + 12;
+    let mut entries = Vec::with_capacity(cell_count);
+    for i in 0..cell_count {
+        let p_off = ptr_base + i * 2;
+        if p_off + 2 > usable_size {
+            break;
+        }
+        let cell_off = u16::from_be_bytes([page[p_off], page[p_off + 1]]) as usize;
+        if cell_off + 4 >= usable_size {
+            continue;
+        }
+        let left_child = u32::from_be_bytes(page[cell_off..cell_off + 4].try_into().unwrap());
+        if let Ok((key_u64, _)) = read_varint(&page[cell_off + 4..usable_size]) {
+            entries.push((left_child, key_u64 as i64));
+        }
+    }
+    (entries, right_most)
 }
 
 fn read_varint(buf: &[u8]) -> Result<(u64, usize)> {

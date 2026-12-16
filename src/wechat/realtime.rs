@@ -203,8 +203,20 @@ impl RealtimeCollector {
         };
 
         collector.init_aux_readers()?;
-        collector.discover_shards(opts.replay_since_ts)?;
+        let mut _ignored = Vec::new();
+        collector.discover_shards(true, opts.replay_since_ts, now_ms(), &mut _ignored)?;
         Ok(collector)
+    }
+
+    /// Read `source_batch` from an existing `spool_dir/state.json` without ever writing to disk,
+    /// so `watch` and `sync` share identical `source_key`s across restarts and `loc:` -> `srv:` upgrades.
+    pub fn load_source_batch_readonly(spool_dir: &Path) -> Option<String> {
+        let raw = fs::read_to_string(spool_dir.join("state.json")).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        v.get("source_batch")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
     }
 
     pub fn message_shard_count(&self) -> usize {
@@ -230,7 +242,7 @@ impl RealtimeCollector {
 
         if now - self.last_shard_discovery_ms >= SHARD_DISCOVERY_INTERVAL_MS {
             self.last_shard_discovery_ms = now;
-            let _ = self.discover_shards(None);
+            let _ = self.discover_shards(false, None, now, &mut events);
         }
 
         // 1. Refresh contacts/sessions if their WAL changed (lightweight md5 -> room_id map).
@@ -313,7 +325,13 @@ impl RealtimeCollector {
         Ok(())
     }
 
-    fn discover_shards(&mut self, replay_since_ts: Option<i64>) -> Result<()> {
+    fn discover_shards(
+        &mut self,
+        initial: bool,
+        replay_since_ts: Option<i64>,
+        now: i64,
+        events: &mut Vec<RealtimeEvent>,
+    ) -> Result<()> {
         let msg_dir = self.wechat_dir.join("db_storage/message");
         if !msg_dir.is_dir() {
             return Ok(());
@@ -358,34 +376,49 @@ impl RealtimeCollector {
                 .collect();
 
             let mut tables = HashMap::new();
+            let mut live_rollover_rows: Vec<(String, ParsedMsgRow)> = Vec::new();
             for tbl in msg_tables {
                 let mut track = TableTrackState::default();
                 if let Some(schema) = reader.schema(&tbl).cloned() {
-                    if let Ok(rows) = reader.read_rightmost_leaf_rows(&tbl) {
-                        for row in rows {
-                            let Some(parsed) = parse_msg_row(&row, &schema) else {
-                                continue;
-                            };
-                            if let Some(since) = replay_since_ts {
-                                if parsed.create_time >= since {
-                                    // Leave above high-water if caller requested replay;
-                                    // initial replay is skipped for live-only startup unless needed.
+                    if initial {
+                        if let Ok(rows) = reader.read_rightmost_leaf_rows(&tbl) {
+                            for row in rows {
+                                let Some(parsed) = parse_msg_row(&row, &schema) else {
                                     continue;
+                                };
+                                if let Some(since) = replay_since_ts {
+                                    if parsed.create_time >= since {
+                                        continue;
+                                    }
                                 }
+                                track.high_water_local_id =
+                                    track.high_water_local_id.max(parsed.local_id);
+                                track
+                                    .fingerprints
+                                    .insert(parsed.local_id, parsed.fingerprint());
                             }
-                            track.high_water_local_id =
-                                track.high_water_local_id.max(parsed.local_id);
-                            track
-                                .fingerprints
-                                .insert(parsed.local_id, parsed.fingerprint());
+                        }
+                    } else if let Ok(rows) = reader.read_rows_after_rowid(&tbl, 0) {
+                        // Brand-new shard rolled over while watching: emit every message in it
+                        // rather than silently advancing cursors past the first seconds of writes.
+                        for row in rows {
+                            if let Some(parsed) = parse_msg_row(&row, &schema) {
+                                track.high_water_local_id =
+                                    track.high_water_local_id.max(parsed.local_id);
+                                track
+                                    .fingerprints
+                                    .insert(parsed.local_id, parsed.fingerprint());
+                                live_rollover_rows.push((tbl.clone(), parsed));
+                            }
                         }
                     }
                 }
                 tables.insert(tbl, track);
             }
 
+            let id_to_name_snap = id_to_name.clone();
             self.msg_shards.insert(
-                name,
+                name.clone(),
                 MessageShardState {
                     is_biz,
                     reader,
@@ -393,6 +426,20 @@ impl RealtimeCollector {
                     tables,
                 },
             );
+
+            live_rollover_rows.sort_by_key(|(_, p)| (p.sort_seq, p.local_id));
+            for (tbl, parsed) in live_rollover_rows {
+                self.emit_parsed_row(
+                    &name,
+                    &tbl,
+                    is_biz,
+                    &id_to_name_snap,
+                    parsed,
+                    RealtimeEventKind::Message,
+                    now,
+                    events,
+                )?;
+            }
         }
 
         Ok(())
@@ -675,17 +722,34 @@ impl RealtimeCollector {
                 }
 
                 if commit.checkpoint_reset {
-                    // After a WAL checkpoint, inspect the rightmost leaf of every Msg_* table
-                    // (1-3 pages per table, zero full-DB decrypt) so no message is missed.
-                    let table_names: Vec<String> = st.tables.keys().cloned().collect();
-                    for tbl in table_names {
+                    // After a WAL checkpoint, scan all rows > high_water_local_id (key-pruned
+                    // B-tree range scan covering multi-page bursts) PLUS the rightmost leaf tail
+                    // to catch any in-place recalls that landed right before checkpoint.
+                    let table_entries: Vec<(String, i64)> = st
+                        .tables
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.high_water_local_id))
+                        .collect();
+                    for (tbl, hw) in table_entries {
                         let Some(schema) = st.reader.schema(&tbl).cloned() else {
                             continue;
                         };
+                        let mut seen_ids = HashSet::new();
+                        if let Ok(rows) = st.reader.read_rows_after_rowid(&tbl, hw) {
+                            for row in rows {
+                                if seen_ids.insert(row.rowid) {
+                                    if let Some(parsed) = parse_msg_row(&row, &schema) {
+                                        batch_rows.push((tbl.clone(), parsed));
+                                    }
+                                }
+                            }
+                        }
                         if let Ok(rows) = st.reader.read_rightmost_leaf_rows(&tbl) {
                             for row in rows {
-                                if let Some(parsed) = parse_msg_row(&row, &schema) {
-                                    batch_rows.push((tbl.clone(), parsed));
+                                if seen_ids.insert(row.rowid) {
+                                    if let Some(parsed) = parse_msg_row(&row, &schema) {
+                                        batch_rows.push((tbl.clone(), parsed));
+                                    }
                                 }
                             }
                         }

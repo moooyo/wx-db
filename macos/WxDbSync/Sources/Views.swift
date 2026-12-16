@@ -101,10 +101,15 @@ struct MainContentView: View {
                 .frame(width: 9, height: 9)
                 .shadow(color: statusColor.opacity(0.6), radius: 4)
             VStack(alignment: .leading, spacing: 2) {
-                Text(manager.phase.label)
+                Text(manager.realtimeRunning ? "实时 WAL 监听中" : manager.phase.label)
                     .font(.caption.weight(.semibold))
-                if manager.config.autoSyncEnabled && !manager.isSyncing {
-                    Text("\(manager.secondsUntilNextSync)s 后自动检查")
+                if manager.realtimeRunning, let sp = manager.realtimeSpool {
+                    Text("内存 \(formatBytes(sp.mem_bytes)) · 已推 \(sp.delivered_records_total)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                } else if manager.config.autoSyncEnabled && !manager.isSyncing {
+                    Text("\(manager.secondsUntilNextSync)s 后兜底同步")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
@@ -197,18 +202,22 @@ struct OverviewScreen: View {
                         tint: .indigo
                     )
                     MetricGlassCard(
-                        title: "本机待传队列",
-                        value: "\(manager.queue.outboxBatches.count) 批",
-                        subtitle: "\(manager.queue.stagedFileCount) 个媒体 · \(formatBytes(manager.queue.stagedTotalBytes))",
-                        icon: "tray.and.arrow.up.fill",
-                        tint: manager.queue.totalPendingWork > 0 ? .orange : .green
+                        title: "内存 Spool / 硬盘兜底",
+                        value: manager.realtimeSpool.map { formatBytes($0.mem_bytes) } ?? "0 B",
+                        subtitle: manager.realtimeSpool.map {
+                            "上限 \(manager.config.maxMemorySpoolMiB) MiB · 溢写 \($0.spills_total) 次 · 硬盘 \(manager.queue.outboxBatches.count) 批"
+                        } ?? "\(manager.queue.outboxBatches.count) 批硬盘待传",
+                        icon: "memorychip.fill",
+                        tint: (manager.queue.totalPendingWork > 0 || (manager.realtimeSpool?.has_disk_spillover ?? false)) ? .orange : .green
                     )
                     MetricGlassCard(
-                        title: "30 天待升阶媒体",
-                        value: "\(manager.queue.pendingUpgrades.count)",
-                        subtitle: "点开原图自动升级",
-                        icon: "sparkles",
-                        tint: .purple
+                        title: "实时直推 / 防撤回",
+                        value: manager.realtimeSpool.map { formatInt($0.delivered_records_total) } ?? "0",
+                        subtitle: manager.realtimeSpool.map {
+                            "防撤回 \($0.recalls_captured_total) · 待升阶 \(manager.queue.pendingUpgrades.count)"
+                        } ?? "实时监听未启动",
+                        icon: "bolt.shield.fill",
+                        tint: manager.realtimeRunning ? .purple : .secondary
                     )
                 }
             }
@@ -423,7 +432,7 @@ struct QueueScreen: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("本地同步任务队列")
                         .font(.title2.weight(.bold))
-                    Text("离线或网络中断时，所有新增记录和媒体文件会先安全落盘到本机 Spool，恢复连接后自动续传。")
+                    Text("默认使用纯内存 Spool 直推远端（本机 0 写盘）；仅当断网超时、内存达上限、离线遇撤回或程序退出时自动溢写硬盘兜底。")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
@@ -437,25 +446,27 @@ struct QueueScreen: View {
             GlassEffectContainer(spacing: 14) {
                 HStack(spacing: 14) {
                     MetricGlassCard(
-                        title: "待传 JSONL 批次",
-                        value: "\(manager.queue.outboxBatches.count)",
-                        subtitle: "outbox/*.jsonl",
-                        icon: "doc.text.fill",
-                        tint: .orange
+                        title: "内存队列（热层）",
+                        value: manager.realtimeSpool.map { formatBytes($0.mem_bytes) } ?? "0 B",
+                        subtitle: manager.realtimeSpool.map {
+                            "待发 \($0.pending_records) 条 · \($0.pending_blobs) 媒体 / 上限 \(manager.config.maxMemorySpoolMiB) MiB"
+                        } ?? "实时监听未运行",
+                        icon: "memorychip.fill",
+                        tint: .green
                     )
                     MetricGlassCard(
-                        title: "待传媒体文件",
-                        value: "\(manager.queue.stagedFileCount)",
-                        subtitle: formatBytes(manager.queue.stagedTotalBytes),
-                        icon: "photo.on.rectangle.angled",
-                        tint: .blue
+                        title: "硬盘溢写批次",
+                        value: "\(manager.queue.outboxBatches.count)",
+                        subtitle: "\(manager.queue.stagedFileCount) 媒体 · \(formatBytes(manager.queue.stagedTotalBytes))",
+                        icon: "doc.text.fill",
+                        tint: manager.queue.totalPendingWork > 0 ? .orange : .blue
                     )
                     MetricGlassCard(
                         title: "已追踪表游标",
                         value: "\(manager.queue.cursorCount)",
-                        subtitle: "分片指纹 \(manager.queue.shardStampCount) 个",
+                        subtitle: "实时分片 \(manager.realtimeMessageShards) + 语音 \(manager.realtimeMediaShards)",
                         icon: "bookmark.fill",
-                        tint: .green
+                        tint: .teal
                     )
                 }
             }
@@ -704,14 +715,43 @@ struct SettingsScreen: View {
                     TextField("/usr/local/bin/wx-db", text: $manager.config.remoteBin)
                         .textFieldStyle(.roundedBorder)
                 }
-                LabeledField("自动同步间隔") {
+                LabeledField("定期兜底同步间隔") {
                     Picker("", selection: $manager.config.syncIntervalSeconds) {
-                        Text("1 分钟").tag(60)
-                        Text("3 分钟（推荐）").tag(180)
-                        Text("5 分钟").tag(300)
+                        Text("3 分钟").tag(180)
                         Text("10 分钟").tag(600)
+                        Text("30 分钟（推荐）").tag(1800)
+                        Text("60 分钟").tag(3600)
                     }
                     .pickerStyle(.segmented)
+                }
+                Divider()
+                Toggle("启用纯内存实时 WAL + 媒体采集（默认 0 写盘）", isOn: $manager.config.realtimeEnabled)
+                if manager.config.realtimeEnabled {
+                    LabeledField("内存 Spool 上限") {
+                        Picker("", selection: $manager.config.maxMemorySpoolMiB) {
+                            Text("32 MiB").tag(32)
+                            Text("64 MiB（默认）").tag(64)
+                            Text("128 MiB").tag(128)
+                            Text("256 MiB").tag(256)
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                    LabeledField("断网溢写落盘阈值") {
+                        Picker("", selection: $manager.config.spillAfterSeconds) {
+                            Text("30 秒").tag(30)
+                            Text("60 秒（默认）").tag(60)
+                            Text("5 分钟").tag(300)
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                    LabeledField("正常攒批推送间隔") {
+                        Picker("", selection: $manager.config.flushIntervalSeconds) {
+                            Text("2 秒").tag(2)
+                            Text("5 秒（默认）").tag(5)
+                            Text("10 秒").tag(10)
+                        }
+                        .pickerStyle(.segmented)
+                    }
                 }
                 Toggle("开机登录自动启动 WxDbSync", isOn: Binding(
                     get: { manager.loginItemEnabled },

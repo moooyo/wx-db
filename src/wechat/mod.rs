@@ -9,6 +9,7 @@ pub mod media;
 pub mod realtime;
 pub mod rich;
 pub mod sns;
+pub mod spool;
 pub mod wal_btree;
 
 use std::{
