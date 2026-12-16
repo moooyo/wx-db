@@ -14,7 +14,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::Arc,
-    time::UNIX_EPOCH,
+    time::{Instant, UNIX_EPOCH},
 };
 
 use anyhow::{bail, ensure, Context, Result};
@@ -25,7 +25,8 @@ const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
 const WAL_HEADER_SIZE: usize = 32;
 const WAL_FRAME_HEADER_SIZE: usize = 24;
 const WAL_FRAME_SIZE: usize = WAL_FRAME_HEADER_SIZE + PAGE_SIZE;
-const BASE_CACHE_CAPACITY: usize = 256;
+const PAGE_CACHE_CAPACITY: usize = 256;
+const IDLE_REUSE_PEEK_MS: u128 = 2_000;
 const MAX_OVERFLOW_HOPS: usize = 4096;
 const MAX_BTREE_DEPTH: usize = 32;
 
@@ -100,14 +101,15 @@ pub struct WalCommit {
     pub changed_pages: BTreeSet<u32>,
     /// True if a WAL salt reset / checkpoint occurred immediately before or during this poll.
     pub checkpoint_reset: bool,
-    /// Decrypted page overlays valid at the end of this commit.
-    pages: HashMap<u32, Arc<[u8; PAGE_SIZE]>>,
+    /// Decrypted `(frame_idx, page)` overlays valid at the end of this commit.
+    pages: HashMap<u32, (usize, Arc<[u8; PAGE_SIZE]>)>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct FileStamp {
     mtime_ns: u128,
     size: u64,
+    ino: u64,
 }
 
 fn file_stamp(path: &Path) -> Option<FileStamp> {
@@ -118,9 +120,17 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        md.ino()
+    };
+    #[cfg(not(unix))]
+    let ino = 0u64;
     Some(FileStamp {
         mtime_ns,
         size: md.len(),
+        ino,
     })
 }
 
@@ -137,23 +147,31 @@ enum DbCrypto {
 pub struct WalDbReader {
     db_path: PathBuf,
     wal_path: PathBuf,
+    db_file: File,
+    db_ino: u64,
+    wal_file: Option<(u64, File)>,
     crypto: DbCrypto,
     usable_size: usize,
     db_stamp: Option<FileStamp>,
     wal_stamp: Option<FileStamp>,
+    last_idle_peek: Instant,
     wal_salt: Option<([u8; 4], [u8; 4])>,
     wal_big_endian_cksum: bool,
     last_frame_cksum: (u32, u32),
     last_committed_frame: usize,
-    /// Latest committed WAL page overlay (1-based pgno -> decrypted 4096-byte page).
-    wal_overlay: HashMap<u32, Arc<[u8; PAGE_SIZE]>>,
-    /// Bounded FIFO/LRU cache for decrypted base `.db` pages.
-    base_cache: HashMap<u32, Arc<[u8; PAGE_SIZE]>>,
-    base_cache_order: VecDeque<u32>,
+    /// Compact index of latest committed WAL frames (`1-based pgno -> 0-based frame_idx`).
+    /// Keeps memory tiny (8B/page) instead of caching every 4 KiB WAL page in RAM.
+    wal_frame_index: HashMap<u32, usize>,
+    /// Unified bounded cache for decrypted pages (covering both WAL & base `.db`, <= 1 MiB).
+    page_cache: HashMap<u32, Arc<[u8; PAGE_SIZE]>>,
+    page_cache_order: VecDeque<u32>,
     /// Cached `sqlite_master` table schemas keyed by table name.
     schemas: HashMap<String, TableSchema>,
-    /// Ownership map from 1-based page number -> table name for tracked tables.
-    page_to_table: HashMap<u32, String>,
+    /// Interned table names so `page_to_table` stores compact `u32` IDs instead of heap `String`s.
+    table_names: Vec<String>,
+    table_ids: HashMap<String, u32>,
+    /// Ownership map from 1-based page number -> interned table ID.
+    page_to_table: HashMap<u32, u32>,
     tracked_prefixes: Vec<String>,
 }
 
@@ -204,27 +222,38 @@ impl WalDbReader {
         );
         let usable_size = PAGE_SIZE - reserved;
 
+        let init_db_stamp = file_stamp(&db_path);
         let mut reader = Self {
-            db_stamp: file_stamp(&db_path),
+            db_ino: init_db_stamp.map(|s| s.ino).unwrap_or(0),
+            db_stamp: init_db_stamp,
             wal_stamp: None,
+            last_idle_peek: Instant::now(),
             db_path,
             wal_path,
+            db_file: f,
+            wal_file: None,
             crypto,
             usable_size,
             wal_salt: None,
             wal_big_endian_cksum: false,
             last_frame_cksum: (0, 0),
             last_committed_frame: 0,
-            wal_overlay: HashMap::new(),
-            base_cache: HashMap::new(),
-            base_cache_order: VecDeque::new(),
+            wal_frame_index: HashMap::new(),
+            page_cache: HashMap::new(),
+            page_cache_order: VecDeque::new(),
             schemas: HashMap::new(),
+            table_names: Vec::new(),
+            table_ids: HashMap::new(),
             page_to_table: HashMap::new(),
             tracked_prefixes: tracked_prefixes.iter().map(|s| (*s).to_string()).collect(),
         };
-        reader.insert_base_cache(1, Arc::new(plain0));
-        // Catch up WAL overlay to the current tip without replaying history as live events.
+        reader.insert_page_cache(1, Arc::new(plain0));
+        // Index existing WAL frames without decrypting historical pages (lazy on-demand decrypt).
         reader.catch_up_initial_wal()?;
+        // If page 1 has a committed WAL frame, drop the base page 1 from cache so WAL wins.
+        if reader.wal_frame_index.contains_key(&1) {
+            reader.page_cache.remove(&1);
+        }
         reader.reload_schemas()?;
         reader.rebuild_tracked_page_map()?;
         Ok(reader)
@@ -243,19 +272,32 @@ impl WalDbReader {
     }
 
     pub fn table_for_page(&self, pgno: u32) -> Option<&str> {
-        self.page_to_table.get(&pgno).map(String::as_str)
+        self.page_to_table
+            .get(&pgno)
+            .and_then(|&id| self.table_names.get(id as usize).map(String::as_str))
     }
 
-    /// Apply a `WalCommit`'s page snapshot onto the active overlay and update table/page ownership
-    /// maps for any modified `sqlite_master` or interior B-tree pages.
+    fn intern_table(&mut self, name: &str) -> u32 {
+        if let Some(&id) = self.table_ids.get(name) {
+            return id;
+        }
+        let id = self.table_names.len() as u32;
+        self.table_names.push(name.to_string());
+        self.table_ids.insert(name.to_string(), id);
+        id
+    }
+
+    /// Apply a `WalCommit`'s page snapshot onto the active WAL index & bounded cache and update
+    /// table/page ownership maps for any modified `sqlite_master` or interior B-tree pages.
     pub fn apply_commit(&mut self, commit: &WalCommit) -> Result<()> {
         if commit.checkpoint_reset {
-            self.wal_overlay.clear();
-            self.base_cache.clear();
-            self.base_cache_order.clear();
+            self.wal_frame_index.clear();
+            self.page_cache.clear();
+            self.page_cache_order.clear();
         }
-        for (&pgno, page) in &commit.pages {
-            self.wal_overlay.insert(pgno, Arc::clone(page));
+        for (&pgno, (frame_idx, page)) in &commit.pages {
+            self.wal_frame_index.insert(pgno, *frame_idx);
+            self.insert_page_cache(pgno, Arc::clone(page));
         }
         if commit.checkpoint_reset || commit.changed_pages.contains(&1) {
             self.reload_schemas()?;
@@ -275,14 +317,14 @@ impl WalDbReader {
             if !visited.insert(pgno) {
                 continue;
             }
-            let Some(table) = self.page_to_table.get(&pgno).cloned() else {
+            let Some(&table_id) = self.page_to_table.get(&pgno) else {
                 continue;
             };
             if let Ok(page) = self.read_page(pgno) {
                 let hdr_off = if pgno == 1 { 100 } else { 0 };
                 if page[hdr_off] == 0x05 {
                     for child in parse_interior_children(&page, hdr_off) {
-                        self.page_to_table.insert(child, table.clone());
+                        self.page_to_table.insert(child, table_id);
                         if commit.changed_pages.contains(&child) {
                             queue.push_back(child);
                         }
@@ -294,7 +336,7 @@ impl WalDbReader {
     }
 
     /// Check `-wal` (and `.db` checkpoint) for newly committed transactions since the last poll.
-    /// Returns commits in exact transaction order WITHOUT mutating `wal_overlay` yet — call
+    /// Returns commits in exact transaction order WITHOUT mutating `wal_frame_index` yet — call
     /// `apply_commit(&commit)` in order so each transaction can be inspected before the next
     /// commit overwrites the same page.
     pub fn poll_commits(&mut self) -> Result<Vec<WalCommit>> {
@@ -303,22 +345,26 @@ impl WalDbReader {
         if cur_wal == self.wal_stamp && cur_db == self.db_stamp {
             // Guard against SQLite same-size WAL reuse (PASSIVE/RESTART checkpoint) occurring
             // within the same filesystem mtime tick: peek 32B WAL header + 24B next frame header
-            // directly from OS page cache (< 2 microseconds, zero disk write).
+            // via the kept-open WAL handle at most once every 2s while idle.
             let mut reuse_detected = false;
-            if let Some(ws) = cur_wal {
-                if ws.size >= WAL_HEADER_SIZE as u64 {
-                    if let Ok(mut wf) = File::open(&self.wal_path) {
-                        let mut hdr = [0u8; WAL_HEADER_SIZE];
-                        if wf.read_exact(&mut hdr).is_ok() {
-                            let s1: [u8; 4] = hdr[16..20].try_into().unwrap();
-                            let s2: [u8; 4] = hdr[20..24].try_into().unwrap();
-                            if self.wal_salt != Some((s1, s2)) {
-                                reuse_detected = true;
-                            } else {
-                                let next_pos = (WAL_HEADER_SIZE
-                                    + self.last_committed_frame * WAL_FRAME_SIZE)
-                                    as u64;
-                                if next_pos + WAL_FRAME_HEADER_SIZE as u64 <= ws.size
+            if self.last_idle_peek.elapsed().as_millis() >= IDLE_REUSE_PEEK_MS {
+                self.last_idle_peek = Instant::now();
+                if let Some(ws) = cur_wal {
+                    if ws.size >= WAL_HEADER_SIZE as u64 {
+                        let expected_salt = self.wal_salt;
+                        let next_pos = (WAL_HEADER_SIZE
+                            + self.last_committed_frame * WAL_FRAME_SIZE)
+                            as u64;
+                        if let Some(wf) = self.ensure_wal_file(ws.ino) {
+                            let mut hdr = [0u8; WAL_HEADER_SIZE];
+                            if wf.seek(SeekFrom::Start(0)).is_ok()
+                                && wf.read_exact(&mut hdr).is_ok()
+                            {
+                                let s1: [u8; 4] = hdr[16..20].try_into().unwrap();
+                                let s2: [u8; 4] = hdr[20..24].try_into().unwrap();
+                                if expected_salt != Some((s1, s2)) {
+                                    reuse_detected = true;
+                                } else if next_pos + WAL_FRAME_HEADER_SIZE as u64 <= ws.size
                                     && wf.seek(SeekFrom::Start(next_pos)).is_ok()
                                 {
                                     let mut fh = [0u8; WAL_FRAME_HEADER_SIZE];
@@ -340,12 +386,22 @@ impl WalDbReader {
         }
 
         let db_changed = cur_db != self.db_stamp;
+        if let Some(ds) = cur_db {
+            if ds.ino != self.db_ino {
+                if let Ok(nf) = File::open(&self.db_path) {
+                    self.db_file = nf;
+                    self.db_ino = ds.ino;
+                }
+            }
+        }
         self.db_stamp = cur_db;
         self.wal_stamp = cur_wal;
+        self.last_idle_peek = Instant::now();
 
         let Some(ws) = cur_wal else {
             // WAL removed after checkpoint.
             let was_active = self.wal_salt.is_some() || self.last_committed_frame > 0;
+            self.wal_file = None;
             self.reset_wal_cursor();
             if was_active || db_changed {
                 return Ok(vec![WalCommit {
@@ -370,13 +426,14 @@ impl WalDbReader {
             return Ok(Vec::new());
         }
 
-        let mut wf = match File::open(&self.wal_path) {
-            Ok(f) => f,
-            Err(_) => return Ok(Vec::new()),
-        };
         let mut hdr = [0u8; WAL_HEADER_SIZE];
-        if wf.read_exact(&mut hdr).is_err() {
-            return Ok(Vec::new());
+        {
+            let Some(wf) = self.ensure_wal_file(ws.ino) else {
+                return Ok(Vec::new());
+            };
+            if wf.seek(SeekFrom::Start(0)).is_err() || wf.read_exact(&mut hdr).is_err() {
+                return Ok(Vec::new());
+            }
         }
         let magic = u32::from_be_bytes(hdr[0..4].try_into().unwrap());
         let big_endian_cksum = match magic {
@@ -422,79 +479,83 @@ impl WalDbReader {
 
         let start_frame = self.last_committed_frame;
         let seek_pos = (WAL_HEADER_SIZE + start_frame * WAL_FRAME_SIZE) as u64;
-        if wf.seek(SeekFrom::Start(seek_pos)).is_err() {
-            return Ok(Vec::new());
-        }
+        let crypto = self.crypto;
 
         let mut commits: Vec<WalCommit> = Vec::new();
-        let mut pending_pages: HashMap<u32, Arc<[u8; PAGE_SIZE]>> = HashMap::new();
+        let mut pending_pages: HashMap<u32, (usize, Arc<[u8; PAGE_SIZE]>)> = HashMap::new();
         let mut pending_changed: BTreeSet<u32> = BTreeSet::new();
         let mut running_cksum = self.last_frame_cksum;
         let mut committed_frame = start_frame;
         let mut committed_cksum = running_cksum;
         let mut first_commit_carries_reset = checkpoint_reset;
+        let mut clear_stamp_for_retry = false;
 
         let mut frame_buf = vec![0u8; WAL_FRAME_SIZE];
-        for frame_idx in start_frame..total_frames {
-            if wf.read_exact(&mut frame_buf).is_err() {
-                // Concurrent truncation or short read; keep committed progress so far.
-                self.wal_stamp = None;
-                break;
+        if let Some(wf) = self.ensure_wal_file(ws.ino) {
+            if wf.seek(SeekFrom::Start(seek_pos)).is_err() {
+                return Ok(Vec::new());
             }
-            let frame_salt1 = &frame_buf[8..12];
-            let frame_salt2 = &frame_buf[12..16];
-            if frame_salt1 != salt1 || frame_salt2 != salt2 {
-                // End of valid frames in this WAL generation.
-                break;
-            }
-
-            let pgno = u32::from_be_bytes(frame_buf[0..4].try_into().unwrap());
-            let commit_size = u32::from_be_bytes(frame_buf[4..8].try_into().unwrap());
-            let stored_s0 = u32::from_be_bytes(frame_buf[16..20].try_into().unwrap());
-            let stored_s1 = u32::from_be_bytes(frame_buf[20..24].try_into().unwrap());
-
-            let cksum_after_hdr = wal_checksum(&frame_buf[0..8], running_cksum, big_endian_cksum);
-            let cksum_after_page = wal_checksum(
-                &frame_buf[WAL_FRAME_HEADER_SIZE..WAL_FRAME_SIZE],
-                cksum_after_hdr,
-                big_endian_cksum,
-            );
-            if cksum_after_page != (stored_s0, stored_s1) {
-                // Writer is mid-frame or trailing garbage from an old WAL cycle.
-                self.wal_stamp = None;
-                break;
-            }
-            running_cksum = cksum_after_page;
-
-            if pgno == 0 {
-                continue;
-            }
-            let raw_page: &[u8; PAGE_SIZE] = frame_buf[WAL_FRAME_HEADER_SIZE..WAL_FRAME_SIZE]
-                .try_into()
-                .unwrap();
-            let plain = match self.decrypt_raw_page(pgno - 1, raw_page) {
-                Ok(p) => Arc::new(p),
-                Err(_) => {
-                    // Concurrent write or mismatch; stop cleanly at last committed boundary.
-                    self.wal_stamp = None;
+            for frame_idx in start_frame..total_frames {
+                if wf.read_exact(&mut frame_buf).is_err() {
+                    clear_stamp_for_retry = true;
                     break;
                 }
-            };
-            pending_pages.insert(pgno, plain);
-            pending_changed.insert(pgno);
+                let frame_salt1 = &frame_buf[8..12];
+                let frame_salt2 = &frame_buf[12..16];
+                if frame_salt1 != salt1 || frame_salt2 != salt2 {
+                    break;
+                }
 
-            if commit_size > 0 {
-                committed_frame = frame_idx + 1;
-                committed_cksum = running_cksum;
-                commits.push(WalCommit {
-                    changed_pages: std::mem::take(&mut pending_changed),
-                    checkpoint_reset: first_commit_carries_reset,
-                    pages: std::mem::take(&mut pending_pages),
-                });
-                first_commit_carries_reset = false;
+                let pgno = u32::from_be_bytes(frame_buf[0..4].try_into().unwrap());
+                let commit_size = u32::from_be_bytes(frame_buf[4..8].try_into().unwrap());
+                let stored_s0 = u32::from_be_bytes(frame_buf[16..20].try_into().unwrap());
+                let stored_s1 = u32::from_be_bytes(frame_buf[20..24].try_into().unwrap());
+
+                let cksum_after_hdr =
+                    wal_checksum(&frame_buf[0..8], running_cksum, big_endian_cksum);
+                let cksum_after_page = wal_checksum(
+                    &frame_buf[WAL_FRAME_HEADER_SIZE..WAL_FRAME_SIZE],
+                    cksum_after_hdr,
+                    big_endian_cksum,
+                );
+                if cksum_after_page != (stored_s0, stored_s1) {
+                    clear_stamp_for_retry = true;
+                    break;
+                }
+                running_cksum = cksum_after_page;
+
+                if pgno == 0 {
+                    continue;
+                }
+                let raw_page: &[u8; PAGE_SIZE] = frame_buf[WAL_FRAME_HEADER_SIZE..WAL_FRAME_SIZE]
+                    .try_into()
+                    .unwrap();
+                let plain = match decrypt_with_crypto(crypto, pgno - 1, raw_page) {
+                    Ok(p) => Arc::new(p),
+                    Err(_) => {
+                        clear_stamp_for_retry = true;
+                        break;
+                    }
+                };
+                pending_pages.insert(pgno, (frame_idx, plain));
+                pending_changed.insert(pgno);
+
+                if commit_size > 0 {
+                    committed_frame = frame_idx + 1;
+                    committed_cksum = running_cksum;
+                    commits.push(WalCommit {
+                        changed_pages: std::mem::take(&mut pending_changed),
+                        checkpoint_reset: first_commit_carries_reset,
+                        pages: std::mem::take(&mut pending_pages),
+                    });
+                    first_commit_carries_reset = false;
+                }
             }
         }
 
+        if clear_stamp_for_retry {
+            self.wal_stamp = None;
+        }
         self.last_committed_frame = committed_frame;
         self.last_frame_cksum = committed_cksum;
 
@@ -509,24 +570,39 @@ impl WalDbReader {
         Ok(commits)
     }
 
-    /// Read a single 1-based page from the active WAL overlay or on-demand from `.db`.
+    /// Read a single 1-based page from the bounded cache, on-demand from the latest committed WAL
+    /// frame, or on-demand from the kept-open base `.db` file.
     pub fn read_page(&mut self, pgno: u32) -> Result<Arc<[u8; PAGE_SIZE]>> {
         ensure!(pgno >= 1, "SQLite page numbers are 1-based");
-        if let Some(p) = self.wal_overlay.get(&pgno) {
+        if let Some(p) = self.page_cache.get(&pgno) {
             return Ok(Arc::clone(p));
         }
-        if let Some(p) = self.base_cache.get(&pgno) {
-            return Ok(Arc::clone(p));
+
+        let crypto = self.crypto;
+        if let Some(&frame_idx) = self.wal_frame_index.get(&pgno) {
+            let offset = (WAL_HEADER_SIZE + frame_idx * WAL_FRAME_SIZE + WAL_FRAME_HEADER_SIZE)
+                as u64;
+            let ino = self.wal_stamp.map(|s| s.ino).unwrap_or(0);
+            if let Some(wf) = self.ensure_wal_file(ino) {
+                let mut raw = [0u8; PAGE_SIZE];
+                if wf.seek(SeekFrom::Start(offset)).is_ok() && wf.read_exact(&mut raw).is_ok() {
+                    if let Ok(dec) = decrypt_with_crypto(crypto, pgno - 1, &raw) {
+                        let plain = Arc::new(dec);
+                        self.insert_page_cache(pgno, Arc::clone(&plain));
+                        return Ok(plain);
+                    }
+                }
+            }
         }
-        let mut f = File::open(&self.db_path)
-            .with_context(|| format!("failed to open {}", self.db_path.display()))?;
+
         let offset = (pgno as u64 - 1) * (PAGE_SIZE as u64);
-        f.seek(SeekFrom::Start(offset))?;
+        self.db_file.seek(SeekFrom::Start(offset))?;
         let mut raw = [0u8; PAGE_SIZE];
-        f.read_exact(&mut raw)
+        self.db_file
+            .read_exact(&mut raw)
             .with_context(|| format!("failed to read page {pgno} of {}", self.db_path.display()))?;
-        let plain = Arc::new(self.decrypt_raw_page(pgno - 1, &raw)?);
-        self.insert_base_cache(pgno, Arc::clone(&plain));
+        let plain = Arc::new(decrypt_with_crypto(crypto, pgno - 1, &raw)?);
+        self.insert_page_cache(pgno, Arc::clone(&plain));
         Ok(plain)
     }
 
@@ -664,13 +740,100 @@ impl WalDbReader {
         Ok(out)
     }
 
+    fn ensure_wal_file(&mut self, expected_ino: u64) -> Option<&mut File> {
+        let needs_reopen = match &self.wal_file {
+            Some((ino, _)) => expected_ino != 0 && *ino != expected_ino,
+            None => true,
+        };
+        if needs_reopen {
+            let f = File::open(&self.wal_path).ok()?;
+            self.wal_file = Some((expected_ino, f));
+        }
+        self.wal_file.as_mut().map(|(_, f)| f)
+    }
+
+    /// Index existing committed WAL frames on startup WITHOUT decrypting historical 4 KiB pages;
+    /// pages are decrypted lazily on demand via `read_page()` into the bounded 1 MiB page cache.
     fn catch_up_initial_wal(&mut self) -> Result<()> {
-        let commits = self.poll_commits()?;
-        for commit in commits {
-            for (pgno, page) in commit.pages {
-                self.wal_overlay.insert(pgno, page);
+        let cur_wal = file_stamp(&self.wal_path);
+        self.wal_stamp = cur_wal;
+        let Some(ws) = cur_wal else {
+            return Ok(());
+        };
+        if ws.size < WAL_HEADER_SIZE as u64 {
+            return Ok(());
+        }
+        let mut hdr = [0u8; WAL_HEADER_SIZE];
+        let Some(wf) = self.ensure_wal_file(ws.ino) else {
+            return Ok(());
+        };
+        if wf.seek(SeekFrom::Start(0)).is_err() || wf.read_exact(&mut hdr).is_err() {
+            return Ok(());
+        }
+        let magic = u32::from_be_bytes(hdr[0..4].try_into().unwrap());
+        let big_endian_cksum = match magic {
+            0x377f_0682 => false,
+            0x377f_0683 => true,
+            _ => return Ok(()),
+        };
+        let hdr_cksum = wal_checksum(&hdr[..24], (0, 0), big_endian_cksum);
+        let stored_hdr_cksum = (
+            u32::from_be_bytes(hdr[24..28].try_into().unwrap()),
+            u32::from_be_bytes(hdr[28..32].try_into().unwrap()),
+        );
+        if hdr_cksum != stored_hdr_cksum {
+            self.wal_stamp = None;
+            return Ok(());
+        }
+        let salt1: [u8; 4] = hdr[16..20].try_into().unwrap();
+        let salt2: [u8; 4] = hdr[20..24].try_into().unwrap();
+        let total_frames = ((ws.size as usize) - WAL_HEADER_SIZE) / WAL_FRAME_SIZE;
+
+        let mut running_cksum = hdr_cksum;
+        let mut committed_frame = 0usize;
+        let mut committed_cksum = hdr_cksum;
+        let mut pending: Vec<(u32, usize)> = Vec::new();
+        let mut committed_index: HashMap<u32, usize> = HashMap::new();
+        let mut frame_buf = vec![0u8; WAL_FRAME_SIZE];
+
+        for frame_idx in 0..total_frames {
+            if wf.read_exact(&mut frame_buf).is_err() {
+                break;
+            }
+            if frame_buf[8..12] != salt1 || frame_buf[12..16] != salt2 {
+                break;
+            }
+            let pgno = u32::from_be_bytes(frame_buf[0..4].try_into().unwrap());
+            let commit_size = u32::from_be_bytes(frame_buf[4..8].try_into().unwrap());
+            let stored_s0 = u32::from_be_bytes(frame_buf[16..20].try_into().unwrap());
+            let stored_s1 = u32::from_be_bytes(frame_buf[20..24].try_into().unwrap());
+            let c1 = wal_checksum(&frame_buf[0..8], running_cksum, big_endian_cksum);
+            let c2 = wal_checksum(
+                &frame_buf[WAL_FRAME_HEADER_SIZE..WAL_FRAME_SIZE],
+                c1,
+                big_endian_cksum,
+            );
+            if c2 != (stored_s0, stored_s1) {
+                break;
+            }
+            running_cksum = c2;
+            if pgno > 0 {
+                pending.push((pgno, frame_idx));
+            }
+            if commit_size > 0 {
+                committed_frame = frame_idx + 1;
+                committed_cksum = running_cksum;
+                for (p, idx) in pending.drain(..) {
+                    committed_index.insert(p, idx);
+                }
             }
         }
+
+        self.wal_salt = Some((salt1, salt2));
+        self.wal_big_endian_cksum = big_endian_cksum;
+        self.last_committed_frame = committed_frame;
+        self.last_frame_cksum = committed_cksum;
+        self.wal_frame_index = committed_index;
         Ok(())
     }
 
@@ -680,27 +843,18 @@ impl WalDbReader {
         self.last_frame_cksum = (0, 0);
     }
 
-    fn decrypt_raw_page(&self, page_num_0: u32, raw: &[u8; PAGE_SIZE]) -> Result<[u8; PAGE_SIZE]> {
-        match self.crypto {
-            DbCrypto::Plaintext => Ok(*raw),
-            DbCrypto::SqlCipher4 { enc_key, mac_key } => {
-                decrypt_page(&enc_key, &mac_key, page_num_0, raw)
-            }
-        }
-    }
-
-    fn insert_base_cache(&mut self, pgno: u32, page: Arc<[u8; PAGE_SIZE]>) {
-        if let std::collections::hash_map::Entry::Occupied(mut e) = self.base_cache.entry(pgno) {
+    fn insert_page_cache(&mut self, pgno: u32, page: Arc<[u8; PAGE_SIZE]>) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.page_cache.entry(pgno) {
             e.insert(page);
             return;
         }
-        if self.base_cache_order.len() >= BASE_CACHE_CAPACITY {
-            if let Some(evict) = self.base_cache_order.pop_front() {
-                self.base_cache.remove(&evict);
+        if self.page_cache_order.len() >= PAGE_CACHE_CAPACITY {
+            if let Some(evict) = self.page_cache_order.pop_front() {
+                self.page_cache.remove(&evict);
             }
         }
-        self.base_cache.insert(pgno, page);
-        self.base_cache_order.push_back(pgno);
+        self.page_cache.insert(pgno, page);
+        self.page_cache_order.push_back(pgno);
     }
 
     fn reload_schemas(&mut self) -> Result<()> {
@@ -766,9 +920,11 @@ impl WalDbReader {
     }
 
     /// Map every interior & leaf page of tracked tables (e.g. `Msg_`, `VoiceInfo`, `Name2Id`,
-    /// `*_hardlink_info_*`) to its owning table by traversing ONLY interior pages (`0x05`).
+    /// `*_hardlink_info_*`) to its interned table ID by traversing ONLY interior pages (`0x05`).
     fn rebuild_tracked_page_map(&mut self) -> Result<()> {
         self.page_to_table.clear();
+        self.table_names.clear();
+        self.table_ids.clear();
         let tracked: Vec<(String, u32)> = self
             .schemas
             .values()
@@ -783,7 +939,8 @@ impl WalDbReader {
             .collect();
 
         for (name, root) in tracked {
-            self.page_to_table.insert(root, name.clone());
+            let table_id = self.intern_table(&name);
+            self.page_to_table.insert(root, table_id);
             let mut stack = vec![(root, 0usize)];
             while let Some((pgno, depth)) = stack.pop() {
                 if depth >= MAX_BTREE_DEPTH || pgno == 0 {
@@ -808,7 +965,7 @@ impl WalDbReader {
                         })
                         .unwrap_or(false);
                     for child in children {
-                        self.page_to_table.insert(child, name.clone());
+                        self.page_to_table.insert(child, table_id);
                         if children_are_interior {
                             stack.push((child, depth + 1));
                         }
@@ -897,6 +1054,19 @@ impl WalDbReader {
             }
         }
         Ok(TableRow { rowid, values })
+    }
+}
+
+fn decrypt_with_crypto(
+    crypto: DbCrypto,
+    page_num_0: u32,
+    raw: &[u8; PAGE_SIZE],
+) -> Result<[u8; PAGE_SIZE]> {
+    match crypto {
+        DbCrypto::Plaintext => Ok(*raw),
+        DbCrypto::SqlCipher4 { enc_key, mac_key } => {
+            decrypt_page(&enc_key, &mac_key, page_num_0, raw)
+        }
     }
 }
 

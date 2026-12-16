@@ -40,6 +40,18 @@ final class SyncManager {
     private var watchProcess: Process?
     private var watchRestartTask: Task<Void, Never>?
     private var isTerminating: Bool = false
+    private var lastStatusRefreshDate: Date = .distantPast
+    private var cachedStateMtime: Date?
+    private var cachedStateSize: Int64 = -1
+    private var cachedShardStampCount: Int = 0
+    private var cachedCursorCount: Int = 0
+    private var cachedPendingUpgrades: [PendingUpgradeItem] = []
+
+    private static let logDateFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "HH:mm:ss"
+        return fmt
+    }()
 
     init() {
         let cfg = AppConfig.load()
@@ -263,8 +275,14 @@ final class SyncManager {
                 let summary = "实时直推：\(fl.mem_records_delivered) 条记录，\(fl.mem_blobs_delivered) 个媒体"
                     + (fl.disk_batches_delivered > 0 ? "，补传硬盘 \(fl.disk_batches_delivered) 批" : "")
                 appendLog("[实时] \(summary)")
-                refreshQueue()
-                Task { await refreshRemoteStatus() }
+                // Pure-memory flushes do not touch disk; only rescan disk queue when disk spillover drained.
+                if fl.disk_batches_delivered > 0 || fl.spilled_to_disk {
+                    refreshQueue()
+                }
+                if Date().timeIntervalSince(lastStatusRefreshDate) >= 15 {
+                    lastStatusRefreshDate = Date()
+                    Task { await refreshRemoteStatus() }
+                }
             }
         } else if st.type == "ready" {
             appendLog("[实时] 就绪：监听 \(st.message_shards) 个消息分片、\(st.media_shards) 个语音分片")
@@ -386,52 +404,93 @@ final class SyncManager {
     }
 
     func refreshQueue() {
-        let spool = URL(fileURLWithPath: config.spoolDir, isDirectory: true)
-        var snap = SpoolQueueSnapshot()
+        let spoolPath = config.spoolDir
+        let prevMtime = cachedStateMtime
+        let prevSize = cachedStateSize
+        let prevShards = cachedShardStampCount
+        let prevCursors = cachedCursorCount
+        let prevUpgrades = cachedPendingUpgrades
 
-        let outboxDir = spool.appendingPathComponent("outbox", isDirectory: true)
-        if let files = try? FileManager.default.contentsOfDirectory(
-            at: outboxDir,
-            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]
-        ) {
-            snap.outboxBatches = files
-                .filter { $0.pathExtension == "jsonl" }
-                .sorted { $0.lastPathComponent < $1.lastPathComponent }
-                .map { url in
-                    let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-                    return OutboxBatchFile(
-                        id: url.lastPathComponent,
-                        name: url.lastPathComponent,
-                        bytes: Int64(vals?.fileSize ?? 0),
-                        modified: vals?.contentModificationDate ?? .distantPast
-                    )
-                }
-        }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let spool = URL(fileURLWithPath: spoolPath, isDirectory: true)
+            var snap = SpoolQueueSnapshot()
 
-        let stagedDir = spool.appendingPathComponent("staged", isDirectory: true)
-        if let enumerator = FileManager.default.enumerator(
-            at: stagedDir,
-            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]
-        ) {
-            for case let fileURL as URL in enumerator {
-                let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-                if vals?.isRegularFile == true {
-                    snap.stagedFileCount += 1
-                    snap.stagedTotalBytes += Int64(vals?.fileSize ?? 0)
+            let outboxDir = spool.appendingPathComponent("outbox", isDirectory: true)
+            if let files = try? FileManager.default.contentsOfDirectory(
+                at: outboxDir,
+                includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]
+            ) {
+                snap.outboxBatches = files
+                    .filter { $0.pathExtension == "jsonl" }
+                    .sorted { $0.lastPathComponent < $1.lastPathComponent }
+                    .map { url in
+                        let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                        return OutboxBatchFile(
+                            id: url.lastPathComponent,
+                            name: url.lastPathComponent,
+                            bytes: Int64(vals?.fileSize ?? 0),
+                            modified: vals?.contentModificationDate ?? .distantPast
+                        )
+                    }
+            }
+
+            let stagedDir = spool.appendingPathComponent("staged", isDirectory: true)
+            if let enumerator = FileManager.default.enumerator(
+                at: stagedDir,
+                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]
+            ) {
+                for case let fileURL as URL in enumerator {
+                    let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+                    if vals?.isRegularFile == true {
+                        snap.stagedFileCount += 1
+                        snap.stagedTotalBytes += Int64(vals?.fileSize ?? 0)
+                    }
                 }
             }
-        }
 
-        let stateURL = spool.appendingPathComponent("state.json")
-        if let data = try? Data(contentsOf: stateURL),
-           let state = try? JSONDecoder().decode(CollectorStateFile.self, from: data)
-        {
-            snap.shardStampCount = state.shard_stamps?.count ?? 0
-            snap.cursorCount = state.cursors?.count ?? 0
-            snap.pendingUpgrades = state.pending_upgrades ?? []
-        }
+            var nextMtime = prevMtime
+            var nextSize = prevSize
+            var nextShards = prevShards
+            var nextCursors = prevCursors
+            var nextUpgrades = prevUpgrades
 
-        queue = snap
+            let stateURL = spool.appendingPathComponent("state.json")
+            if let vals = try? stateURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]) {
+                let mtime = vals.contentModificationDate
+                let size = Int64(vals.fileSize ?? 0)
+                if mtime != prevMtime || size != prevSize {
+                    if let data = try? Data(contentsOf: stateURL),
+                       let state = try? JSONDecoder().decode(CollectorStateFile.self, from: data)
+                    {
+                        nextMtime = mtime
+                        nextSize = size
+                        nextShards = state.shard_stamps?.count ?? 0
+                        nextCursors = state.cursors?.count ?? 0
+                        nextUpgrades = state.pending_upgrades ?? []
+                    }
+                }
+            }
+
+            snap.shardStampCount = nextShards
+            snap.cursorCount = nextCursors
+            snap.pendingUpgrades = nextUpgrades
+
+            let finalSnap = snap
+            let finalMtime = nextMtime
+            let finalSize = nextSize
+            let finalShards = nextShards
+            let finalCursors = nextCursors
+            let finalUpgrades = nextUpgrades
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.cachedStateMtime = finalMtime
+                self.cachedStateSize = finalSize
+                self.cachedShardStampCount = finalShards
+                self.cachedCursorCount = finalCursors
+                self.cachedPendingUpgrades = finalUpgrades
+                self.queue = finalSnap
+            }
+        }
     }
 
     func triggerSyncNow() {
@@ -590,9 +649,7 @@ final class SyncManager {
     }
 
     private func appendLog(_ message: String) {
-        let fmt = DateFormatter()
-        fmt.dateFormat = "HH:mm:ss"
-        let line = "[\(fmt.string(from: Date()))] \(message)\n"
+        let line = "[\(Self.logDateFormatter.string(from: Date()))] \(message)\n"
         liveLog.append(line)
         if liveLog.count > 32_000 {
             liveLog = String(liveLog.suffix(24_000))

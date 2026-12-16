@@ -103,11 +103,12 @@ pub struct FlushOutcome {
 
 /// Delivery transport used by [`MemorySpool`].
 pub trait SpoolTransport {
-    /// Atomically deliver an in-memory batch of `(blobs, records)` without touching local disk.
-    fn deliver_memory_batch(
+    /// Atomically deliver an in-memory batch of `(blobs, pre-serialized JSON records)` without
+    /// touching local disk.
+    fn deliver_memory_batch_raw(
         &mut self,
         blobs: &HashMap<String, Vec<u8>>,
-        records: &[IngestRecord],
+        records_json: &[Vec<u8>],
     ) -> Result<()>;
 
     /// Drain any previously spilled `outbox/*.jsonl` + `staged/` files in chronological order.
@@ -115,10 +116,63 @@ pub trait SpoolTransport {
     fn deliver_disk_spool(&mut self, spool_dir: &Path) -> Result<usize>;
 }
 
+/// Detached delivery unit executed asynchronously (e.g. inside `tokio::task::spawn_blocking`)
+/// so slow SSH/rsync pushes never pause real-time 250ms WAL polling or `SIGTERM` handling.
+pub struct PendingDelivery {
+    pub drain_disk: bool,
+    pub spool_dir: PathBuf,
+    pub blobs: HashMap<String, Vec<u8>>,
+    pub records_json: Vec<Vec<u8>>,
+    pub mem_bytes: usize,
+    pub had_urgent_recall: bool,
+}
+
+/// Outcome returned by [`execute_delivery`] and fed back into [`MemorySpool::complete_delivery`].
+pub struct DeliveryResult {
+    pub disk_batches_delivered: usize,
+    pub disk_error: Option<String>,
+    pub mem_delivered: bool,
+    pub mem_error: Option<String>,
+}
+
+/// Execute a detached [`PendingDelivery`] on any blocking worker thread.
+pub fn execute_delivery<T: SpoolTransport>(
+    transport: &mut T,
+    delivery: &PendingDelivery,
+) -> DeliveryResult {
+    let mut res = DeliveryResult {
+        disk_batches_delivered: 0,
+        disk_error: None,
+        mem_delivered: false,
+        mem_error: None,
+    };
+
+    if delivery.drain_disk {
+        match transport.deliver_disk_spool(&delivery.spool_dir) {
+            Ok(n) => res.disk_batches_delivered = n,
+            Err(e) => {
+                res.disk_error = Some(e.to_string());
+                return res;
+            }
+        }
+    }
+
+    if !delivery.records_json.is_empty() || !delivery.blobs.is_empty() {
+        match transport.deliver_memory_batch_raw(&delivery.blobs, &delivery.records_json) {
+            Ok(()) => res.mem_delivered = true,
+            Err(e) => res.mem_error = Some(e.to_string()),
+        }
+    }
+
+    res
+}
+
 /// Tiered memory-first spool with automatic disk spillover.
 pub struct MemorySpool {
     cfg: MemorySpoolConfig,
-    records: Vec<IngestRecord>,
+    /// Pre-serialized `IngestRecord` JSON lines (serialized once in `push_event`, reused verbatim
+    /// by both `ingest-stream` and `spill_to_disk`).
+    records: Vec<Vec<u8>>,
     blobs: HashMap<String, Vec<u8>>,
     mem_bytes: usize,
     oldest_pending_ms: Option<i64>,
@@ -185,11 +239,9 @@ impl MemorySpool {
             self.oldest_pending_ms = Some(now_ms);
         }
 
-        let rec_est = serde_json::to_vec(&ev.record)
-            .map(|v| v.len())
-            .unwrap_or(512);
-        self.records.push(ev.record);
-        self.mem_bytes = self.mem_bytes.saturating_add(rec_est);
+        let rec_json = serde_json::to_vec(&ev.record)?;
+        self.mem_bytes = self.mem_bytes.saturating_add(rec_json.len());
+        self.records.push(rec_json);
 
         for blob in ev.blobs {
             if !self.blobs.contains_key(&blob.sha256) {
@@ -229,76 +281,138 @@ impl MemorySpool {
             .is_some_and(|t| now_ms.saturating_sub(t) >= self.cfg.flush_interval_ms)
     }
 
-    /// Flush disk spillover (first, for ordering) and then in-memory items to `transport`.
-    /// On delivery failure, retains items in RAM and spills to disk once outage duration,
-    /// memory budget, or offline recall rescue criteria are met.
-    pub fn flush(
-        &mut self,
-        transport: &mut dyn SpoolTransport,
-        now_ms: i64,
-        force: bool,
-    ) -> Result<FlushOutcome> {
-        let mut out = FlushOutcome::default();
+    /// Detach the current delivery batch so it can be sent asynchronously while new WAL events
+    /// keep accumulating in RAM without blocking.
+    pub fn take_delivery(&mut self, now_ms: i64, force: bool) -> Option<PendingDelivery> {
         if !force && !self.should_flush(now_ms) {
-            return Ok(out);
+            return None;
         }
-
-        // Step 1: Drain any previously spilled disk batches first to preserve order.
-        if self.has_disk_spillover {
-            match transport.deliver_disk_spool(&self.cfg.spool_dir) {
-                Ok(n) => {
-                    out.disk_batches_delivered = n;
-                    self.has_disk_spillover = disk_outbox_has_batches(&self.cfg.spool_dir);
-                    if !self.has_disk_spillover {
-                        self.clear_error_state();
-                    }
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    self.record_error(now_ms, msg.clone());
-                    out.error = Some(msg);
-                    if !self.records.is_empty() && self.should_spill_on_error(now_ms) {
-                        self.spill_to_disk(now_ms)?;
-                        out.spilled_to_disk = true;
-                    }
-                    return Ok(out);
-                }
-            }
+        if !self.has_disk_spillover && self.records.is_empty() && self.blobs.is_empty() {
+            return None;
         }
+        let delivery = PendingDelivery {
+            drain_disk: self.has_disk_spillover,
+            spool_dir: self.cfg.spool_dir.clone(),
+            blobs: std::mem::take(&mut self.blobs),
+            records_json: std::mem::take(&mut self.records),
+            mem_bytes: self.mem_bytes,
+            had_urgent_recall: self.has_urgent_recall,
+        };
+        self.mem_bytes = 0;
+        self.oldest_pending_ms = None;
+        self.has_urgent_recall = false;
+        Some(delivery)
+    }
 
-        // Step 2: Deliver in-memory batch directly over the wire (zero local disk writes).
-        if self.records.is_empty() && self.blobs.is_empty() {
-            return Ok(out);
-        }
+    /// Reconcile a finished [`PendingDelivery`]: advance totals on success, or prepend undelivered
+    /// items back in front of newer RAM items and spill to disk when outage/budget/recall rules fire.
+    pub fn complete_delivery(
+        &mut self,
+        delivery: PendingDelivery,
+        res: DeliveryResult,
+        now_ms: i64,
+    ) -> Result<FlushOutcome> {
+        let mut out = FlushOutcome {
+            disk_batches_delivered: res.disk_batches_delivered,
+            ..Default::default()
+        };
 
-        match transport.deliver_memory_batch(&self.blobs, &self.records) {
-            Ok(()) => {
-                out.mem_records_delivered = self.records.len();
-                out.mem_blobs_delivered = self.blobs.len();
-                self.delivered_records_total += out.mem_records_delivered;
-                self.delivered_blobs_total += out.mem_blobs_delivered;
-                self.clear_ram();
-                self.clear_error_state();
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                self.record_error(now_ms, msg.clone());
-                out.error = Some(msg);
-                if self.should_spill_on_error(now_ms) {
+        if delivery.drain_disk {
+            if let Some(err) = res.disk_error {
+                self.requeue_front(delivery, now_ms);
+                self.record_error(now_ms, err.clone());
+                out.error = Some(err);
+                if !self.records.is_empty() && self.should_spill_on_error(now_ms) {
                     self.spill_to_disk(now_ms)?;
                     out.spilled_to_disk = true;
                 }
+                return Ok(out);
+            }
+            self.has_disk_spillover = disk_outbox_has_batches(&self.cfg.spool_dir);
+            if !self.has_disk_spillover && res.mem_error.is_none() {
+                self.clear_error_state();
+            }
+        }
+
+        if res.mem_delivered {
+            out.mem_records_delivered = delivery.records_json.len();
+            out.mem_blobs_delivered = delivery.blobs.len();
+            self.delivered_records_total += out.mem_records_delivered;
+            self.delivered_blobs_total += out.mem_blobs_delivered;
+            self.clear_error_state();
+        } else if let Some(err) = res.mem_error {
+            self.requeue_front(delivery, now_ms);
+            self.record_error(now_ms, err.clone());
+            out.error = Some(err);
+            if self.should_spill_on_error(now_ms) {
+                self.spill_to_disk(now_ms)?;
+                out.spilled_to_disk = true;
             }
         }
 
         Ok(out)
     }
 
+    fn requeue_front(&mut self, mut delivery: PendingDelivery, now_ms: i64) {
+        if delivery.records_json.is_empty() && delivery.blobs.is_empty() {
+            return;
+        }
+        // Keep chronological order: failed older batch stays strictly ahead of newer RAM arrivals.
+        delivery.records_json.append(&mut self.records);
+        self.records = delivery.records_json;
+        for (sha, bytes) in delivery.blobs {
+            if !self.blobs.contains_key(&sha) {
+                self.mem_bytes = self.mem_bytes.saturating_add(bytes.len());
+                self.blobs.insert(sha, bytes);
+            }
+        }
+        let rec_sum: usize = self.records.iter().map(Vec::len).sum();
+        let blob_sum: usize = self.blobs.values().map(Vec::len).sum();
+        self.mem_bytes = rec_sum.saturating_add(blob_sum);
+        self.oldest_pending_ms = Some(self.oldest_pending_ms.unwrap_or(now_ms));
+        self.has_urgent_recall |= delivery.had_urgent_recall;
+    }
+
+    /// Synchronous convenience flush (calls [`take_delivery`] + [`execute_delivery`] +
+    /// [`complete_delivery`]).
+    pub fn flush<T: SpoolTransport + ?Sized>(
+        &mut self,
+        transport: &mut T,
+        now_ms: i64,
+        force: bool,
+    ) -> Result<FlushOutcome> {
+        let Some(delivery) = self.take_delivery(now_ms, force) else {
+            return Ok(FlushOutcome::default());
+        };
+        let mut res = DeliveryResult {
+            disk_batches_delivered: 0,
+            disk_error: None,
+            mem_delivered: false,
+            mem_error: None,
+        };
+        if delivery.drain_disk {
+            match transport.deliver_disk_spool(&delivery.spool_dir) {
+                Ok(n) => res.disk_batches_delivered = n,
+                Err(e) => {
+                    res.disk_error = Some(e.to_string());
+                    return self.complete_delivery(delivery, res, now_ms);
+                }
+            }
+        }
+        if !delivery.records_json.is_empty() || !delivery.blobs.is_empty() {
+            match transport.deliver_memory_batch_raw(&delivery.blobs, &delivery.records_json) {
+                Ok(()) => res.mem_delivered = true,
+                Err(e) => res.mem_error = Some(e.to_string()),
+            }
+        }
+        self.complete_delivery(delivery, res, now_ms)
+    }
+
     /// Graceful shutdown: attempt one final direct RAM flush, spilling any remaining items to
     /// disk if remote delivery fails so zero captured messages or recalls are lost.
-    pub fn shutdown(
+    pub fn shutdown<T: SpoolTransport + ?Sized>(
         &mut self,
-        transport: &mut dyn SpoolTransport,
+        transport: &mut T,
         now_ms: i64,
     ) -> Result<FlushOutcome> {
         let mut out = self.flush(transport, now_ms, true)?;
@@ -345,9 +459,9 @@ impl MemorySpool {
                 self.spills_total
             ));
             let mut tmp = tempfile::NamedTempFile::new_in(&outbox_dir)?;
-            for rec in &self.records {
-                serde_json::to_writer(&mut tmp, rec)?;
-                writeln!(tmp)?;
+            for rec_json in &self.records {
+                tmp.write_all(rec_json)?;
+                tmp.write_all(b"\n")?;
             }
             tmp.as_file().sync_all()?;
             tmp.persist(&batch_path)?;
@@ -399,29 +513,41 @@ impl MemorySpool {
     }
 }
 
-/// Encode `(blobs, records)` into the framed `wx-db ingest-stream` wire format:
+/// Encode `(blobs, pre-serialized JSON records)` into the framed `wx-db ingest-stream` wire format:
 /// - `B <sha256> <len>\n<raw bytes>\n`
 /// - `R <len>\n<json bytes>\n`
 /// - `E\n` (mandatory atomic commit marker)
-pub fn write_ingest_stream<W: Write>(
+pub fn write_ingest_stream_raw<W: Write>(
     mut w: W,
     blobs: &HashMap<String, Vec<u8>>,
-    records: &[IngestRecord],
+    records_json: &[Vec<u8>],
 ) -> Result<()> {
     for (sha, bytes) in blobs {
         writeln!(w, "B {sha} {}", bytes.len())?;
         w.write_all(bytes)?;
         w.write_all(b"\n")?;
     }
-    for rec in records {
-        let json = serde_json::to_vec(rec)?;
+    for json in records_json {
         writeln!(w, "R {}", json.len())?;
-        w.write_all(&json)?;
+        w.write_all(json)?;
         w.write_all(b"\n")?;
     }
     w.write_all(b"E\n")?;
     w.flush()?;
     Ok(())
+}
+
+/// Convenience encoder for typed [`IngestRecord`] slices.
+pub fn write_ingest_stream<W: Write>(
+    w: W,
+    blobs: &HashMap<String, Vec<u8>>,
+    records: &[IngestRecord],
+) -> Result<()> {
+    let encoded: Vec<Vec<u8>> = records
+        .iter()
+        .map(serde_json::to_vec)
+        .collect::<std::result::Result<_, _>>()?;
+    write_ingest_stream_raw(w, blobs, &encoded)
 }
 
 /// Read an `ingest-stream` framed payload, verify SHA-256 of every blob, stage into `objects/`,
@@ -531,6 +657,7 @@ fn consume_trailing_newline<R: BufRead>(r: &mut R) -> Result<()> {
 
 /// SSH transport using ControlMaster session reuse + `wx-db ingest-stream` for zero-write RAM
 /// batches, falling back to `rsync` + `ssh wx-db ingest` when draining spilled disk batches.
+#[derive(Debug, Clone)]
 pub struct SshStreamTransport {
     ssh_host: String,
     remote_root: String,
@@ -561,6 +688,10 @@ impl SshStreamTransport {
             "-o".into(),
             "ConnectTimeout=10".into(),
             "-o".into(),
+            "ServerAliveInterval=15".into(),
+            "-o".into(),
+            "ServerAliveCountMax=2".into(),
+            "-o".into(),
             "ControlMaster=auto".into(),
             "-o".into(),
             "ControlPersist=300".into(),
@@ -571,10 +702,10 @@ impl SshStreamTransport {
 }
 
 impl SpoolTransport for SshStreamTransport {
-    fn deliver_memory_batch(
+    fn deliver_memory_batch_raw(
         &mut self,
         blobs: &HashMap<String, Vec<u8>>,
-        records: &[IngestRecord],
+        records_json: &[Vec<u8>],
     ) -> Result<()> {
         let remote_cmd = format!(
             "{} --root {} ingest-stream",
@@ -598,7 +729,7 @@ impl SpoolTransport for SshStreamTransport {
 
         let write_res = {
             let mut writer = BufWriter::new(&mut stdin);
-            write_ingest_stream(&mut writer, blobs, records)
+            write_ingest_stream_raw(&mut writer, blobs, records_json)
         };
         drop(stdin);
 
@@ -782,19 +913,19 @@ mod tests {
     }
 
     impl SpoolTransport for LocalDbTransport {
-        fn deliver_memory_batch(
+        fn deliver_memory_batch_raw(
             &mut self,
             blobs: &HashMap<String, Vec<u8>>,
-            records: &[IngestRecord],
+            records_json: &[Vec<u8>],
         ) -> Result<()> {
             if self.offline {
                 bail!("simulated network outage");
             }
             let mut wire = Vec::new();
-            write_ingest_stream(&mut wire, blobs, records)?;
+            write_ingest_stream_raw(&mut wire, blobs, records_json)?;
             let rep = ingest_stream_from_reader(&wire[..], &mut self.db, true)?;
-            assert_eq!(rep.records_received, records.len());
-            self.log.push(format!("mem:{}", records.len()));
+            assert_eq!(rep.records_received, records_json.len());
+            self.log.push(format!("mem:{}", records_json.len()));
             Ok(())
         }
 

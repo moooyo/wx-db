@@ -448,33 +448,52 @@ impl RealtimeCollector {
     fn poll_contact_and_session(&mut self) {
         if let Some(r) = self.contact_reader.as_mut() {
             if let Ok(commits) = r.poll_commits() {
-                let mut touched = false;
                 for c in commits {
-                    if r.apply_commit(&c).is_ok() {
-                        touched = true;
+                    if r.apply_commit(&c).is_err() {
+                        continue;
                     }
-                }
-                if touched {
-                    load_md5_names_from_reader(r, "contact", "username", &mut self.md5_to_room);
-                    load_md5_names_from_reader(r, "chat_room", "username", &mut self.md5_to_room);
+                    if c.checkpoint_reset {
+                        load_md5_names_from_reader(r, "contact", "username", &mut self.md5_to_room);
+                        load_md5_names_from_reader(
+                            r,
+                            "chat_room",
+                            "username",
+                            &mut self.md5_to_room,
+                        );
+                    } else {
+                        load_md5_names_from_changed_pages(
+                            r,
+                            &c.changed_pages,
+                            &["contact", "chat_room"],
+                            "username",
+                            &mut self.md5_to_room,
+                        );
+                    }
                 }
             }
         }
         if let Some(r) = self.session_reader.as_mut() {
             if let Ok(commits) = r.poll_commits() {
-                let mut touched = false;
                 for c in commits {
-                    if r.apply_commit(&c).is_ok() {
-                        touched = true;
+                    if r.apply_commit(&c).is_err() {
+                        continue;
                     }
-                }
-                if touched {
-                    load_md5_names_from_reader(
-                        r,
-                        "SessionTable",
-                        "username",
-                        &mut self.md5_to_room,
-                    );
+                    if c.checkpoint_reset {
+                        load_md5_names_from_reader(
+                            r,
+                            "SessionTable",
+                            "username",
+                            &mut self.md5_to_room,
+                        );
+                    } else {
+                        load_md5_names_from_changed_pages(
+                            r,
+                            &c.changed_pages,
+                            &["SessionTable"],
+                            "username",
+                            &mut self.md5_to_room,
+                        );
+                    }
                 }
             }
         }
@@ -1672,6 +1691,39 @@ fn load_md5_names_from_reader(
             if let Some(u) = r.get(col).and_then(SqlValue::as_str) {
                 if !u.is_empty() {
                     md5_to_room.insert(md5_hex(u), u.to_string());
+                }
+            }
+        }
+    }
+}
+
+fn load_md5_names_from_changed_pages(
+    reader: &mut WalDbReader,
+    changed_pages: &std::collections::BTreeSet<u32>,
+    allowed_tables: &[&str],
+    col_name: &str,
+    md5_to_room: &mut HashMap<String, String>,
+) {
+    for &pgno in changed_pages {
+        let Some(tbl) = reader.table_for_page(pgno).map(str::to_string) else {
+            continue;
+        };
+        if !allowed_tables
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(&tbl))
+        {
+            continue;
+        }
+        let Some(schema) = reader.schema(&tbl).cloned() else {
+            continue;
+        };
+        let col = schema.col_index(col_name);
+        if let Ok(rows) = reader.read_leaf_page_rows(pgno, &schema) {
+            for r in rows {
+                if let Some(u) = r.get(col).and_then(SqlValue::as_str) {
+                    if !u.is_empty() {
+                        md5_to_room.insert(md5_hex(u), u.to_string());
+                    }
                 }
             }
         }

@@ -673,8 +673,28 @@ async fn main() -> Result<()> {
                     emit_status("ready", &mem_spool, &collector, None)?;
                     let mut last_heartbeat_ms = wx_db::db::now_ms();
                     let mut captured = 0usize;
+                    let mut inflight: Option<
+                        tokio::task::JoinHandle<(
+                            wechat::spool::PendingDelivery,
+                            wechat::spool::DeliveryResult,
+                        )>,
+                    > = None;
 
                     loop {
+                        let now = wx_db::db::now_ms();
+                        let mut flushed_this_tick = false;
+                        if inflight.as_ref().is_some_and(|h| h.is_finished()) {
+                            if let Some(handle) = inflight.take() {
+                                if let Ok((delivery, res)) = handle.await {
+                                    let outcome =
+                                        mem_spool.complete_delivery(delivery, res, now)?;
+                                    emit_status("flush", &mem_spool, &collector, Some(&outcome))?;
+                                    last_heartbeat_ms = now;
+                                    flushed_this_tick = true;
+                                }
+                            }
+                        }
+
                         let events = collector.poll_once()?;
                         let now = wx_db::db::now_ms();
                         let mut spilled_in_push = false;
@@ -686,37 +706,64 @@ async fn main() -> Result<()> {
                             captured += 1;
                         }
 
-                        if mem_spool.should_flush(now) {
-                            let outcome = mem_spool.flush(&mut transport, now, false)?;
-                            emit_status("flush", &mem_spool, &collector, Some(&outcome))?;
-                            last_heartbeat_ms = now;
-                        } else if spilled_in_push || captured_this_tick > 0 {
-                            emit_status("capture", &mem_spool, &collector, None)?;
-                            last_heartbeat_ms = now;
-                        } else if now - last_heartbeat_ms >= 15_000 {
-                            emit_status("heartbeat", &mem_spool, &collector, None)?;
-                            last_heartbeat_ms = now;
+                        if inflight.is_none() {
+                            if let Some(delivery) = mem_spool.take_delivery(now, false) {
+                                let mut tx = transport.clone();
+                                inflight = Some(tokio::task::spawn_blocking(move || {
+                                    let res = wechat::spool::execute_delivery(&mut tx, &delivery);
+                                    (delivery, res)
+                                }));
+                            }
                         }
 
-                        if max_events.is_some_and(|lim| captured >= lim) {
-                            let outcome = mem_spool.shutdown(&mut transport, wx_db::db::now_ms())?;
-                            emit_status("shutdown", &mem_spool, &collector, Some(&outcome))?;
-                            return Ok(());
+                        if !flushed_this_tick {
+                            if spilled_in_push || captured_this_tick > 0 {
+                                emit_status("capture", &mem_spool, &collector, None)?;
+                                last_heartbeat_ms = now;
+                            } else if now - last_heartbeat_ms >= 15_000 {
+                                emit_status("heartbeat", &mem_spool, &collector, None)?;
+                                last_heartbeat_ms = now;
+                            }
                         }
 
-                        #[cfg(unix)]
-                        let stop = tokio::select! {
-                            _ = tokio::signal::ctrl_c() => true,
-                            _ = sigterm.recv() => true,
-                            _ = tokio::time::sleep(interval) => false,
+                        let hit_max = max_events.is_some_and(|lim| captured >= lim);
+                        let stop = if hit_max {
+                            true
+                        } else {
+                            #[cfg(unix)]
+                            {
+                                tokio::select! {
+                                    _ = tokio::signal::ctrl_c() => true,
+                                    _ = sigterm.recv() => true,
+                                    _ = tokio::time::sleep(interval) => false,
+                                }
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                tokio::select! {
+                                    _ = tokio::signal::ctrl_c() => true,
+                                    _ = tokio::time::sleep(interval) => false,
+                                }
+                            }
                         };
-                        #[cfg(not(unix))]
-                        let stop = tokio::select! {
-                            _ = tokio::signal::ctrl_c() => true,
-                            _ = tokio::time::sleep(interval) => false,
-                        };
+
                         if stop {
-                            let outcome = mem_spool.shutdown(&mut transport, wx_db::db::now_ms())?;
+                            if let Some(handle) = inflight.take() {
+                                if let Ok(Ok((delivery, res))) = tokio::time::timeout(
+                                    std::time::Duration::from_secs(2),
+                                    handle,
+                                )
+                                .await
+                                {
+                                    let _ = mem_spool.complete_delivery(
+                                        delivery,
+                                        res,
+                                        wx_db::db::now_ms(),
+                                    );
+                                }
+                            }
+                            let outcome =
+                                mem_spool.shutdown(&mut transport, wx_db::db::now_ms())?;
                             let _ = emit_status("shutdown", &mem_spool, &collector, Some(&outcome));
                             break;
                         }

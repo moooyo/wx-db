@@ -354,7 +354,7 @@ fn commit_enrich_batch(
     report: &mut EnrichReport,
 ) -> Result<()> {
     let mut state = db.load_local_state()?;
-    let mut dirty = false;
+    let mut db_updates: Vec<crate::db::BlobEnrichBatchItem> = Vec::with_capacity(batch.len());
 
     for (sha, attempt_key, outcome) in batch {
         match outcome {
@@ -372,27 +372,34 @@ fn commit_enrich_batch(
                     report.skipped_empty += 1;
                     continue;
                 }
-                let affected = if opts.kind == "ocr" {
-                    db.update_blob_enrichment(&sha, Some(clean), None, None, Some(&opts.model))?
+                if opts.kind == "ocr" {
+                    db_updates.push(crate::db::BlobEnrichBatchItem {
+                        sha256: sha,
+                        ocr_text: Some(clean.to_string()),
+                        transcript_text: None,
+                        transcript_segments_json: None,
+                    });
                 } else {
-                    db.update_blob_enrichment(
-                        &sha,
-                        None,
-                        Some(clean),
-                        segments_json.as_deref(),
-                        Some(&opts.model),
-                    )?
-                };
+                    db_updates.push(crate::db::BlobEnrichBatchItem {
+                        sha256: sha,
+                        ocr_text: None,
+                        transcript_text: Some(clean.to_string()),
+                        transcript_segments_json: segments_json,
+                    });
+                }
                 state.enrich_attempts.insert(attempt_key, "ok".into());
                 report.enriched += 1;
-                report.messages_reindexed += affected;
-                dirty = true;
             }
         }
     }
 
+    if !db_updates.is_empty() {
+        let affected = db.update_blob_enrichments_batch(&db_updates, Some(&opts.model))?;
+        report.messages_reindexed += affected;
+    }
+
     db.save_local_state(&state)?;
-    if dirty {
+    if !db_updates.is_empty() {
         let _ = search::sync_dirty(db)?;
     }
     Ok(())

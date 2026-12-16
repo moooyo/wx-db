@@ -1053,6 +1053,31 @@ impl ArchiveDb {
         Ok(affected)
     }
 
+    /// Apply multiple blob enrichments in a single SQLite transaction (1 fsync per batch instead of N).
+    pub fn update_blob_enrichments_batch(
+        &mut self,
+        items: &[BlobEnrichBatchItem],
+        enrich_model: Option<&str>,
+    ) -> Result<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let mut total_affected = 0usize;
+        for item in items {
+            total_affected += update_blob_enrichment_tx(
+                &tx,
+                &item.sha256,
+                item.ocr_text.as_deref(),
+                item.transcript_text.as_deref(),
+                item.transcript_segments_json.as_deref(),
+                enrich_model,
+            )?;
+        }
+        tx.commit()?;
+        Ok(total_affected)
+    }
+
     pub fn is_blocklisted(&self, entity_kind: &str, key: &str) -> Result<bool> {
         is_blocklisted_tx(&self.conn, entity_kind, key)
     }
@@ -3488,6 +3513,14 @@ pub struct AttachmentInput {
 
 fn default_none_quality() -> String {
     "none".to_string()
+}
+
+#[derive(Debug, Clone)]
+pub struct BlobEnrichBatchItem {
+    pub sha256: String,
+    pub ocr_text: Option<String>,
+    pub transcript_text: Option<String>,
+    pub transcript_segments_json: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
