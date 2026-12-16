@@ -1296,7 +1296,8 @@ mod tests {
             let db = ArchiveDb::init(&root, "personal")?;
             // Recreate `enrich_attempts` without the `model` column to simulate an existing archive.
             db.conn().execute_batch(
-                "DROP TABLE enrich_attempts;
+                "PRAGMA user_version = 0;
+                 DROP TABLE enrich_attempts;
                  CREATE TABLE enrich_attempts (
                      kind         TEXT NOT NULL,
                      blob_sha256  TEXT NOT NULL,

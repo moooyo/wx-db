@@ -1116,13 +1116,23 @@ async fn main() -> Result<()> {
             dest,
             corrupt_exclude,
         } => {
-            let db = ArchiveDb::open(&cli.root)?;
-            let rep = db.snapshot(&dest, corrupt_exclude.as_deref())?;
-            print_json(&rep)
+            if dest == std::path::Path::new("-") {
+                let mut stdout = io::stdout().lock();
+                let rep = ArchiveDb::snapshot_to_writer(
+                    &cli.root,
+                    &mut stdout,
+                    corrupt_exclude.as_deref(),
+                )?;
+                writeln!(io::stderr(), "{}", serde_json::to_string(&rep)?)?;
+                Ok(())
+            } else {
+                let db = ArchiveDb::open(&cli.root)?;
+                let rep = db.snapshot(&dest, corrupt_exclude.as_deref())?;
+                print_json(&rep)
+            }
         }
         Cmd::Verify => {
-            let db = ArchiveDb::open(&cli.root)?;
-            let rep = objects::verify_all(&db)?;
+            let rep = objects::verify_all_lock_free(&cli.root)?;
             print_json(&rep)?;
             if !rep.missing.is_empty() || !rep.corrupt.is_empty() {
                 anyhow::bail!(

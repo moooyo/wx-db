@@ -1,9 +1,10 @@
 //! Content-addressed immutable original files under `objects/<xx>/<sha256>`.
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicI64, Ordering},
     time::{Duration, SystemTime},
 };
 
@@ -12,6 +13,15 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::db::{now_ms, ArchiveDb, ArchivePaths};
+
+/// Threshold at which Linux switches from per-file `fsync` + per-shard `sync_dir` to a single
+/// `syncfs(2)` barrier on `objects/` to avoid journal write amplification on small-blob batches.
+#[cfg(target_os = "linux")]
+const BATCH_SYNCFS_MIN_FILES: usize = 4;
+
+/// Minimum interval between automatic `incoming/` orphan sweeps across batches.
+const INCOMING_SWEEP_COOLDOWN_MS: i64 = 3600 * 1000;
+static LAST_INCOMING_SWEEP_MS: AtomicI64 = AtomicI64::new(0);
 
 /// Validate a 64-character lowercase hexadecimal SHA-256 digest.
 pub fn validate_sha256(hash: &str) -> Result<()> {
@@ -74,9 +84,19 @@ pub fn put_bytes_deferred_dir_sync(
     bytes: &[u8],
 ) -> Result<(String, u64, Option<String>)> {
     let hash = sha256_bytes(bytes);
-    let dst = object_path(paths, &hash)?;
+    let (len, touched) = put_bytes_with_verified_sha_deferred_dir_sync(paths, &hash, bytes)?;
+    Ok((hash, len, touched))
+}
+
+/// Same as [`put_bytes_deferred_dir_sync`] when the caller has already verified `sha256`.
+pub fn put_bytes_with_verified_sha_deferred_dir_sync(
+    paths: &ArchivePaths,
+    sha256: &str,
+    bytes: &[u8],
+) -> Result<(u64, Option<String>)> {
+    let dst = object_path(paths, sha256)?;
     if dst.exists() {
-        return Ok((hash, bytes.len() as u64, None));
+        return Ok((bytes.len() as u64, None));
     }
     let parent = dst.parent().expect("shard dir");
     fs::create_dir_all(parent)?;
@@ -84,16 +104,151 @@ pub fn put_bytes_deferred_dir_sync(
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
     match tmp.persist_noclobber(&dst) {
-        Ok(_) => Ok((hash.clone(), bytes.len() as u64, Some(hash[..2].to_string()))),
-        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
-            Ok((hash, bytes.len() as u64, None))
-        }
+        Ok(_) => Ok((bytes.len() as u64, Some(sha256[..2].to_string()))),
+        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok((bytes.len() as u64, None)),
         Err(e) => Err(e.error.into()),
     }
 }
 
+/// Tracks newly installed object files and touched shard directories across a batch so callers
+/// issue one durability barrier at batch end (a single `syncfs(2)` on Linux for multi-file
+/// batches, or parallel per-file `sync_all` + per-shard `sync_dir` elsewhere) instead of
+/// `2 * N` serial `fsync` barriers.
+#[derive(Default)]
+pub struct BatchSyncTracker {
+    files: Vec<PathBuf>,
+    shards: HashSet<String>,
+}
+
+impl BatchSyncTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.shards.is_empty()
+    }
+
+    /// Stage an immutable blob into `objects/<xx>/<sha256>` without per-file `fsync`.
+    /// Call [`BatchSyncTracker::flush`] before committing references into SQLite.
+    pub fn put_bytes_staged(
+        &mut self,
+        paths: &ArchivePaths,
+        bytes: &[u8],
+    ) -> Result<(String, u64)> {
+        let hash = sha256_bytes(bytes);
+        let len = self.put_bytes_with_verified_sha_staged(paths, &hash, bytes)?;
+        Ok((hash, len))
+    }
+
+    /// Stage a blob whose `sha256` digest was already verified by the caller.
+    pub fn put_bytes_with_verified_sha_staged(
+        &mut self,
+        paths: &ArchivePaths,
+        sha256: &str,
+        bytes: &[u8],
+    ) -> Result<u64> {
+        let dst = object_path(paths, sha256)?;
+        if dst.exists() {
+            return Ok(bytes.len() as u64);
+        }
+        let parent = dst.parent().expect("shard dir");
+        fs::create_dir_all(parent)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(bytes)?;
+        match tmp.persist_noclobber(&dst) {
+            Ok(_) => {
+                self.files.push(dst);
+                self.shards.insert(sha256[..2].to_string());
+                Ok(bytes.len() as u64)
+            }
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(bytes.len() as u64),
+            Err(e) => Err(e.error.into()),
+        }
+    }
+
+    /// Persist all staged files and shard directory entries with a single durability barrier
+    /// (`syncfs` on Linux when batch size justifies it; parallel file+dir sync otherwise).
+    pub fn flush(&mut self, paths: &ArchivePaths) -> Result<()> {
+        if self.files.is_empty() && self.shards.is_empty() {
+            return Ok(());
+        }
+        let files = std::mem::take(&mut self.files);
+        let shards = std::mem::take(&mut self.shards);
+        flush_installed_objects(paths, &files, &shards)
+    }
+}
+
+/// Persist a set of newly installed object files and touched shard directories.
+fn flush_installed_objects(
+    paths: &ArchivePaths,
+    files: &[PathBuf],
+    shards: &HashSet<String>,
+) -> Result<()> {
+    if files.is_empty() && shards.is_empty() {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if files.len() >= BATCH_SYNCFS_MIN_FILES || shards.len() >= 2 {
+            if let Ok(dir_fd) = File::open(paths.objects_dir()) {
+                if rustix::fs::syncfs(&dir_fd).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    if files.len() <= 4 {
+        for p in files {
+            if let Ok(f) = File::open(p) {
+                f.sync_all()?;
+            }
+        }
+    } else {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(files.len());
+        let chunk_size = files.len().div_ceil(workers);
+        std::thread::scope(|scope| -> Result<()> {
+            let mut handles = Vec::with_capacity(workers);
+            for chunk in files.chunks(chunk_size) {
+                handles.push(scope.spawn(move || -> Result<()> {
+                    for p in chunk {
+                        if let Ok(f) = File::open(p) {
+                            f.sync_all()?;
+                        }
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                h.join()
+                    .map_err(|_| anyhow::anyhow!("object file sync worker panicked"))??;
+            }
+            Ok(())
+        })?;
+    }
+    sync_shard_dirs(paths, shards)
+}
+
 /// Sync each unique touched object shard directory once after a batch of [`put_bytes_deferred_dir_sync`].
-pub fn sync_shard_dirs(paths: &ArchivePaths, shards: &std::collections::HashSet<String>) -> Result<()> {
+pub fn sync_shard_dirs(paths: &ArchivePaths, shards: &HashSet<String>) -> Result<()> {
+    if shards.is_empty() {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if shards.len() >= 4 {
+            if let Ok(dir_fd) = File::open(paths.objects_dir()) {
+                if rustix::fs::syncfs(&dir_fd).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+    }
     for shard in shards {
         sync_dir(&paths.objects_dir().join(shard))?;
     }
@@ -163,112 +318,139 @@ pub fn install_from_incoming(paths: &ArchivePaths, sha256: &str) -> Result<Optio
     Ok(Some(len))
 }
 
-/// Parallel batch version of `install_from_incoming`: verifies SHA-256 and atomically renames
-/// files from `incoming/` into `objects/` across CPU cores, then calls `sync_dir` once per
-/// touched 256-way shard directory instead of issuing two serial `fsync` barriers per blob.
+/// Outcome of [`install_batch_from_incoming`], separating objects already present in `objects/`
+/// from objects newly moved out of `incoming/`.
+#[derive(Debug, Default)]
+pub struct InstallBatchResult {
+    pub present: HashMap<String, u64>,
+    pub newly_installed: usize,
+}
+
+/// Parallel batch version of `install_from_incoming`: checks already-present objects without
+/// spawning threads for small batches, verifies and moves any newly arrived files from
+/// `incoming/` into `objects/`, and issues a single batched durability flush.
 pub fn install_batch_from_incoming(
     paths: &ArchivePaths,
     shas: &[String],
-) -> Result<HashMap<String, u64>> {
+) -> Result<InstallBatchResult> {
     if shas.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(InstallBatchResult::default());
     }
-    let mut shards_needed: BTreeSet<&str> = BTreeSet::new();
     for s in shas {
         validate_sha256(s)?;
-        shards_needed.insert(&s[..2]);
     }
-    for shard in &shards_needed {
-        fs::create_dir_all(paths.objects_dir().join(shard))?;
-    }
+    let has_incoming_root = paths.incoming_dir().is_dir();
 
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(1, 12)
-        .min(shas.len());
-    let chunk_size = shas.len().div_ceil(workers);
+    type WorkerOut = Result<(Vec<(String, u64)>, Vec<PathBuf>, HashSet<String>)>;
 
-    let mut installed = HashMap::with_capacity(shas.len());
-    let mut touched_shards: BTreeSet<String> = BTreeSet::new();
-
-    type WorkerBatchResult = Result<(Vec<(String, u64)>, BTreeSet<String>)>;
-
-    std::thread::scope(|scope| -> Result<()> {
-        let mut handles = Vec::with_capacity(workers);
-        for chunk in shas.chunks(chunk_size) {
-            handles.push(scope.spawn(move || -> WorkerBatchResult {
-                let mut local_installed = Vec::with_capacity(chunk.len());
-                let mut local_shards = BTreeSet::new();
-                for sha in chunk {
-                    let dst = object_path(paths, sha)?;
+    let process_chunk = |chunk: &[String]| -> WorkerOut {
+        let mut local_present = Vec::with_capacity(chunk.len());
+        let mut local_new_files = Vec::new();
+        let mut local_shards = HashSet::new();
+        for sha in chunk {
+            let dst = object_path(paths, sha)?;
+            if let Ok(meta) = fs::metadata(&dst) {
+                if has_incoming_root {
                     let src = incoming_path(paths, sha)?;
-                    if dst.exists() {
-                        let meta = fs::metadata(&dst)?;
+                    if src.exists() {
                         let _ = fs::remove_file(&src);
-                        local_installed.push((sha.clone(), meta.len()));
-                        continue;
                     }
-                    if !src.exists() {
-                        continue;
-                    }
-                    let (actual, len) = sha256_file(&src)?;
-                    if actual != *sha {
-                        // Remove corrupt landing file so `rsync --size-only` re-uploads on retry
-                        // instead of deadlocking forever on a same-size corrupted file.
-                        let _ = fs::remove_file(&src);
-                        bail!(
-                            "incoming blob {} failed SHA-256 check (got {})",
-                            sha,
-                            actual
-                        );
-                    }
-                    File::open(&src)?.sync_all()?;
-                    fs::rename(&src, &dst)
-                        .with_context(|| format!("failed to install {} into objects/", sha))?;
-                    local_shards.insert(sha[..2].to_string());
-                    local_installed.push((sha.clone(), len));
                 }
-                Ok((local_installed, local_shards))
-            }));
-        }
-
-        for h in handles {
-            let (local_inst, local_sh) = h
-                .join()
-                .map_err(|_| anyhow::anyhow!("blob install worker thread panicked"))??;
-            for (k, v) in local_inst {
-                installed.insert(k, v);
+                local_present.push((sha.clone(), meta.len()));
+                continue;
             }
-            touched_shards.extend(local_sh);
+            if !has_incoming_root {
+                continue;
+            }
+            let src = incoming_path(paths, sha)?;
+            if !src.exists() {
+                continue;
+            }
+            let (actual, len) = sha256_file(&src)?;
+            if actual != *sha {
+                // Remove corrupt landing file so `rsync --size-only` re-uploads on retry
+                // instead of deadlocking forever on a same-size corrupted file.
+                let _ = fs::remove_file(&src);
+                bail!(
+                    "incoming blob {} failed SHA-256 check (got {})",
+                    sha,
+                    actual
+                );
+            }
+            let parent = dst.parent().expect("shard dir");
+            fs::create_dir_all(parent)?;
+            fs::rename(&src, &dst)
+                .with_context(|| format!("failed to install {} into objects/", sha))?;
+            local_shards.insert(sha[..2].to_string());
+            local_new_files.push(dst);
+            local_present.push((sha.clone(), len));
         }
-        Ok(())
-    })?;
+        Ok((local_present, local_new_files, local_shards))
+    };
 
-    // Sync each touched shard directory once (<= 256 dirs total) in parallel.
-    let shard_list: Vec<String> = touched_shards.into_iter().collect();
-    if !shard_list.is_empty() {
-        let sw = workers.min(shard_list.len());
-        let sc = shard_list.len().div_ceil(sw);
+    let mut present = HashMap::with_capacity(shas.len());
+    let mut new_files: Vec<PathBuf> = Vec::new();
+    let mut touched_shards: HashSet<String> = HashSet::new();
+
+    if shas.len() <= 4 {
+        let (local_pres, local_files, local_sh) = process_chunk(shas)?;
+        for (k, v) in local_pres {
+            present.insert(k, v);
+        }
+        new_files = local_files;
+        touched_shards = local_sh;
+    } else {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 12)
+            .min(shas.len());
+        let chunk_size = shas.len().div_ceil(workers);
         std::thread::scope(|scope| -> Result<()> {
-            let mut handles = Vec::with_capacity(sw);
-            for chunk in shard_list.chunks(sc) {
-                handles.push(scope.spawn(move || -> Result<()> {
-                    for sh in chunk {
-                        sync_dir(&paths.objects_dir().join(sh))?;
-                    }
-                    Ok(())
-                }));
+            let mut handles = Vec::with_capacity(workers);
+            for chunk in shas.chunks(chunk_size) {
+                handles.push(scope.spawn(move || process_chunk(chunk)));
             }
             for h in handles {
-                h.join()
-                    .map_err(|_| anyhow::anyhow!("shard sync worker panicked"))??;
+                let (local_pres, local_files, local_sh) = h
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("blob install worker thread panicked"))??;
+                for (k, v) in local_pres {
+                    present.insert(k, v);
+                }
+                new_files.extend(local_files);
+                touched_shards.extend(local_sh);
             }
             Ok(())
         })?;
     }
 
-    Ok(installed)
+    let newly_installed = new_files.len();
+    if newly_installed > 0 {
+        flush_installed_objects(paths, &new_files, &touched_shards)?;
+    }
+
+    Ok(InstallBatchResult {
+        present,
+        newly_installed,
+    })
+}
+
+/// Rate-limited wrapper around [`sweep_stale_incoming`] so steady-state syncs do not repeatedly
+/// walk all 256 `incoming/` shard directories.
+pub fn maybe_sweep_stale_incoming(paths: &ArchivePaths, max_age: Duration) -> Result<usize> {
+    let now = now_ms();
+    let prev = LAST_INCOMING_SWEEP_MS.load(Ordering::Relaxed);
+    if prev != 0 && now.saturating_sub(prev) < INCOMING_SWEEP_COOLDOWN_MS {
+        return Ok(0);
+    }
+    if LAST_INCOMING_SWEEP_MS
+        .compare_exchange(prev, now, Ordering::SeqCst, Ordering::Relaxed)
+        .is_err()
+    {
+        return Ok(0);
+    }
+    sweep_stale_incoming(paths, max_age)
 }
 
 /// Delete a file from `incoming/` if present (e.g. for blocklisted/purged hashes).
@@ -340,37 +522,72 @@ pub struct VerifyReport {
     pub corrupt: Vec<String>,
 }
 
-/// Walk all `present` blobs in `archive.db`, verify SHA-256 on disk, and persist corrupt/missing
-/// hashes into `local_state.json`.
-pub fn verify_all(db: &ArchiveDb) -> Result<VerifyReport> {
-    let blobs = db.list_present_blobs()?;
-    let mut ok = 0usize;
-    let mut missing = Vec::new();
-    let mut corrupt = Vec::new();
-    let mut bad_set = BTreeSet::new();
-
-    for (sha256, expected_len) in &blobs {
-        let p = object_path(db.paths(), sha256)?;
-        if !p.exists() {
-            missing.push(sha256.clone());
-            bad_set.insert(sha256.clone());
-            continue;
-        }
-        match sha256_file(&p) {
-            Ok((actual, len)) if actual == *sha256 && len == *expected_len => {
-                ok += 1;
-            }
-            _ => {
-                corrupt.push(sha256.clone());
-                bad_set.insert(sha256.clone());
-            }
-        }
+/// Lock-free parallel SHA-256 verification of a pre-fetched list of `(sha256, expected_len)` blobs.
+/// Does not hold `write.lock` so realtime sync and Web mutations never stall during integrity checks.
+pub fn verify_blobs_parallel(
+    paths: &ArchivePaths,
+    blobs: &[(String, u64)],
+) -> Result<VerifyReport> {
+    if blobs.is_empty() {
+        return Ok(VerifyReport {
+            checked: 0,
+            ok: 0,
+            missing: Vec::new(),
+            corrupt: Vec::new(),
+        });
     }
 
-    let mut state = db.load_local_state()?;
-    state.last_verify_ms = Some(now_ms());
-    state.corrupt_blobs = bad_set;
-    db.save_local_state(&state)?;
+    let check_chunk = |chunk: &[(String, u64)]| -> Result<(usize, Vec<String>, Vec<String>)> {
+        let mut ok = 0usize;
+        let mut missing = Vec::new();
+        let mut corrupt = Vec::new();
+        for (sha256, expected_len) in chunk {
+            let p = object_path(paths, sha256)?;
+            if !p.exists() {
+                missing.push(sha256.clone());
+                continue;
+            }
+            match sha256_file(&p) {
+                Ok((actual, len)) if actual == *sha256 && len == *expected_len => {
+                    ok += 1;
+                }
+                _ => {
+                    corrupt.push(sha256.clone());
+                }
+            }
+        }
+        Ok((ok, missing, corrupt))
+    };
+
+    let (ok, missing, corrupt) = if blobs.len() <= 8 {
+        check_chunk(blobs)?
+    } else {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(blobs.len());
+        let chunk_size = blobs.len().div_ceil(workers);
+        let mut total_ok = 0usize;
+        let mut all_missing = Vec::new();
+        let mut all_corrupt = Vec::new();
+        std::thread::scope(|scope| -> Result<()> {
+            let mut handles = Vec::with_capacity(workers);
+            for chunk in blobs.chunks(chunk_size) {
+                handles.push(scope.spawn(move || check_chunk(chunk)));
+            }
+            for h in handles {
+                let (lok, lmis, lcor) = h
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("verify worker thread panicked"))??;
+                total_ok += lok;
+                all_missing.extend(lmis);
+                all_corrupt.extend(lcor);
+            }
+            Ok(())
+        })?;
+        (total_ok, all_missing, all_corrupt)
+    };
 
     Ok(VerifyReport {
         checked: blobs.len(),
@@ -378,6 +595,56 @@ pub fn verify_all(db: &ArchiveDb) -> Result<VerifyReport> {
         missing,
         corrupt,
     })
+}
+
+/// Lock-free three-phase archive integrity verification:
+/// 1. Read-only snapshot of `present` blobs (zero `write.lock`).
+/// 2. Parallel SHA-256 verification across CPU cores (zero `write.lock`).
+/// 3. Brief `write.lock` acquisition to persist `last_verify_ms` and `corrupt_blobs`.
+pub fn verify_all_lock_free(root: &Path) -> Result<VerifyReport> {
+    let ro = ArchiveDb::open_readonly(root)?;
+    let paths = ro.paths().clone();
+    let blobs = ro.list_present_blobs()?;
+    drop(ro);
+
+    let rep = verify_blobs_parallel(&paths, &blobs)?;
+
+    let mut bad_set = BTreeSet::new();
+    for s in &rep.missing {
+        bad_set.insert(s.clone());
+    }
+    for s in &rep.corrupt {
+        bad_set.insert(s.clone());
+    }
+
+    let db = ArchiveDb::open(root)?;
+    let mut state = db.load_local_state()?;
+    state.last_verify_ms = Some(now_ms());
+    state.corrupt_blobs = bad_set;
+    db.save_local_state(&state)?;
+
+    Ok(rep)
+}
+
+/// Walk all `present` blobs in `archive.db`, verify SHA-256 on disk, and persist corrupt/missing
+/// hashes into `local_state.json`.
+pub fn verify_all(db: &ArchiveDb) -> Result<VerifyReport> {
+    let blobs = db.list_present_blobs()?;
+    let rep = verify_blobs_parallel(db.paths(), &blobs)?;
+    let mut bad_set = BTreeSet::new();
+    for s in &rep.missing {
+        bad_set.insert(s.clone());
+    }
+    for s in &rep.corrupt {
+        bad_set.insert(s.clone());
+    }
+
+    let mut state = db.load_local_state()?;
+    state.last_verify_ms = Some(now_ms());
+    state.corrupt_blobs = bad_set;
+    db.save_local_state(&state)?;
+
+    Ok(rep)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -473,6 +740,35 @@ mod tests {
             !bad_path.exists(),
             "corrupt incoming file must be removed so rsync --size-only re-uploads on retry"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn install_batch_separates_already_present_from_newly_installed() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = ArchivePaths::new(tmp.path());
+        fs::create_dir_all(paths.objects_dir())?;
+
+        let mut tracker = BatchSyncTracker::new();
+        let (sha1, _) = tracker.put_bytes_staged(&paths, b"already-in-objects")?;
+        tracker.flush(&paths)?;
+
+        let res = install_batch_from_incoming(&paths, &[sha1.clone()])?;
+        assert_eq!(res.present.get(&sha1), Some(&18));
+        assert_eq!(
+            res.newly_installed, 0,
+            "already-present objects must not count as newly installed from incoming/"
+        );
+
+        let sha2 = sha256_bytes(b"from-incoming");
+        let inc = incoming_path(&paths, &sha2)?;
+        fs::create_dir_all(inc.parent().unwrap())?;
+        fs::write(&inc, b"from-incoming")?;
+
+        let res2 = install_batch_from_incoming(&paths, &[sha1.clone(), sha2.clone()])?;
+        assert_eq!(res2.present.len(), 2);
+        assert_eq!(res2.newly_installed, 1);
+        assert!(!inc.exists());
         Ok(())
     }
 }

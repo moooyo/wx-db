@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -20,6 +20,8 @@ pub const SCHEMA_VERSION: i64 = 1;
 
 /// Default minimum blob size (10 KiB) eligible for automatic chat-image OCR and coverage metrics.
 pub const DEFAULT_OCR_MIN_BYTES: i64 = 10_240;
+const EXTENSIONS_VERSION: i64 = 3;
+const LOCAL_STATE_INGEST_THROTTLE_MS: i64 = 60_000;
 const STALE_INCOMING_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
 const SCHEMA: &str = r#"
@@ -46,7 +48,7 @@ CREATE TABLE blobs (
     purged_ms                INTEGER,
     purge_reason             TEXT
 ) STRICT;
-CREATE INDEX idx_blobs_status ON blobs (status);
+CREATE INDEX idx_blobs_non_present ON blobs (status) WHERE status != 'present';
 CREATE INDEX idx_blobs_present_ge10k ON blobs (sha256)
     WHERE status = 'present' AND bytes >= 10240;
 CREATE INDEX idx_blobs_present_ocr_done ON blobs (sha256, bytes)
@@ -76,6 +78,7 @@ CREATE TABLE contacts (
     raw_json            TEXT,
     updated_ms          INTEGER NOT NULL
 ) STRICT;
+CREATE INDEX idx_contacts_updated_ms ON contacts (updated_ms);
 
 CREATE TABLE room_members (
     room_id      TEXT NOT NULL,
@@ -118,10 +121,10 @@ CREATE TABLE messages (
 ) STRICT;
 CREATE INDEX idx_messages_timeline ON messages (room_id, sent_ts, sort_seq, id);
 CREATE INDEX idx_messages_sender_ts ON messages (sender, sent_ts);
-CREATE INDEX idx_messages_server   ON messages (room_id, server_id) WHERE server_id IS NOT NULL;
 CREATE UNIQUE INDEX idx_messages_source ON messages (source_key) WHERE source_key IS NOT NULL;
 CREATE INDEX idx_messages_room_link ON messages (room_id, sent_ts DESC, sort_seq DESC, id DESC, outgoing, sender)
     WHERE msg_type = 49 AND sub_type IN (3, 4, 5, 24, 44, 53, 68, 92, 135);
+CREATE INDEX idx_messages_tags ON messages (tags_json) WHERE tags_json IS NOT NULL AND tags_json != '';
 
 CREATE TABLE room_stats (
     room_id    TEXT PRIMARY KEY,
@@ -164,7 +167,6 @@ CREATE TABLE message_attachments (
 CREATE INDEX idx_att_blob ON message_attachments (blob_sha256) WHERE blob_sha256 IS NOT NULL;
 CREATE INDEX idx_att_image_blob ON message_attachments (blob_sha256) WHERE role = 'image' AND blob_sha256 IS NOT NULL;
 CREATE INDEX idx_att_thumb ON message_attachments (thumb_sha256) WHERE thumb_sha256 IS NOT NULL;
-CREATE INDEX idx_att_msg_role ON message_attachments (message_id, role);
 
 CREATE TABLE room_media (
     room_id    TEXT NOT NULL,
@@ -178,7 +180,6 @@ CREATE TABLE room_media (
     PRIMARY KEY (room_id, role, sent_ts DESC, sort_seq DESC, message_id DESC, slot DESC)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX idx_room_media_msg ON room_media (message_id, slot);
-CREATE INDEX idx_room_media_sender ON room_media (room_id, role, outgoing, sender, sent_ts DESC, sort_seq DESC, message_id DESC, slot DESC);
 CREATE TRIGGER trg_att_ai_room_media AFTER INSERT ON message_attachments
 WHEN NEW.role IN ('image', 'video', 'file') BEGIN
     INSERT OR REPLACE INTO room_media (room_id, role, sent_ts, sort_seq, message_id, slot, sender, outgoing)
@@ -186,7 +187,8 @@ WHEN NEW.role IN ('image', 'video', 'file') BEGIN
            CASE WHEN m.outgoing != 0 THEN 1 ELSE 0 END
     FROM messages m WHERE m.id = NEW.message_id;
 END;
-CREATE TRIGGER trg_att_au_room_media AFTER UPDATE OF role ON message_attachments BEGIN
+CREATE TRIGGER trg_att_au_room_media AFTER UPDATE OF role ON message_attachments
+WHEN NEW.role IS NOT OLD.role BEGIN
     DELETE FROM room_media WHERE message_id = OLD.message_id AND slot = OLD.slot;
     INSERT OR REPLACE INTO room_media (room_id, role, sent_ts, sort_seq, message_id, slot, sender, outgoing)
     SELECT m.room_id, NEW.role, m.sent_ts, m.sort_seq, NEW.message_id, NEW.slot, m.sender,
@@ -196,7 +198,12 @@ END;
 CREATE TRIGGER trg_att_ad_room_media AFTER DELETE ON message_attachments BEGIN
     DELETE FROM room_media WHERE message_id = OLD.message_id AND slot = OLD.slot;
 END;
-CREATE TRIGGER trg_msg_au_room_media AFTER UPDATE OF room_id, sent_ts, sort_seq, sender, outgoing ON messages BEGIN
+CREATE TRIGGER trg_msg_au_room_media AFTER UPDATE OF room_id, sent_ts, sort_seq, sender, outgoing ON messages
+WHEN NEW.room_id IS NOT OLD.room_id
+  OR NEW.sent_ts IS NOT OLD.sent_ts
+  OR NEW.sort_seq IS NOT OLD.sort_seq
+  OR NEW.sender IS NOT OLD.sender
+  OR (NEW.outgoing != 0) != (OLD.outgoing != 0) BEGIN
     DELETE FROM room_media WHERE message_id = OLD.id;
     INSERT OR REPLACE INTO room_media (room_id, role, sent_ts, sort_seq, message_id, slot, sender, outgoing)
     SELECT NEW.room_id, ma.role, NEW.sent_ts, NEW.sort_seq, NEW.id, ma.slot, NEW.sender,
@@ -349,7 +356,7 @@ CREATE TABLE emoticons (
 ) STRICT;
 CREATE INDEX idx_emoticons_pkg ON emoticons (package_id) WHERE package_id IS NOT NULL;
 CREATE INDEX idx_emoticons_blob_upd ON emoticons (updated_ms DESC) WHERE blob_sha256 IS NOT NULL;
-CREATE INDEX idx_emoticons_updated ON emoticons (updated_ms DESC);
+CREATE INDEX idx_emoticons_null_blob_upd ON emoticons (updated_ms DESC) WHERE blob_sha256 IS NULL;
 
 CREATE TABLE purge_blocklist (
     entity_kind TEXT NOT NULL,
@@ -494,6 +501,7 @@ impl ArchiveDb {
         let conn = Connection::open(paths.db_path())?;
         configure_conn(&conn, false)?;
         conn.execute_batch(SCHEMA)?;
+        conn.pragma_update(None, "user_version", EXTENSIONS_VERSION)?;
 
         let meta = ArchiveMeta {
             archive_uid: Uuid::new_v4().to_string(),
@@ -627,13 +635,19 @@ impl ArchiveDb {
     }
 
     pub fn save_local_state(&self, state: &LocalState) -> Result<()> {
+        self.save_local_state_opts(state, true)
+    }
+
+    pub fn save_local_state_opts(&self, state: &LocalState, durable: bool) -> Result<()> {
         let p = self.paths.local_state_path();
         let parent = p.parent().expect("root dir");
         fs::create_dir_all(parent)?;
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
         let body = serde_json::to_vec_pretty(state)?;
         tmp.write_all(&body)?;
-        tmp.as_file().sync_all()?;
+        if durable {
+            tmp.as_file().sync_all()?;
+        }
         tmp.persist(&p)?;
         Ok(())
     }
@@ -688,7 +702,9 @@ impl ArchiveDb {
             candidate_shas.push(sha.clone());
         }
 
-        let installed_blobs = objects::install_batch_from_incoming(&self.paths, &candidate_shas)?;
+        let install_res = objects::install_batch_from_incoming(&self.paths, &candidate_shas)?;
+        let installed_blobs = install_res.present;
+        let newly_installed_from_incoming = install_res.newly_installed;
         stats.blobs_installed = installed_blobs.len();
 
         let now = now_ms();
@@ -841,15 +857,20 @@ impl ArchiveDb {
 
         if db_mutated {
             if let Ok(mut local) = self.load_local_state() {
-                local.last_ingest_ms = Some(now);
-                let _ = self.save_local_state(&local);
+                let should_persist = local
+                    .last_ingest_ms
+                    .is_none_or(|prev| now.saturating_sub(prev) >= LOCAL_STATE_INGEST_THROTTLE_MS);
+                if should_persist {
+                    local.last_ingest_ms = Some(now);
+                    let _ = self.save_local_state_opts(&local, false);
+                }
             }
         }
 
         // Best-effort cleanup of stale unreferenced incoming/ orphans (> 7 days) only when
-        // this batch actually installed files from `incoming/`.
-        if stats.blobs_installed > 0 {
-            let _ = objects::sweep_stale_incoming(&self.paths, STALE_INCOMING_AGE);
+        // this batch actually moved newly uploaded files out of `incoming/` (rate-limited).
+        if newly_installed_from_incoming > 0 {
+            let _ = objects::maybe_sweep_stale_incoming(&self.paths, STALE_INCOMING_AGE);
         }
 
         Ok(stats)
@@ -967,8 +988,13 @@ impl ArchiveDb {
         let tmp_path = parent.join(tmp_name);
         let backup_res = (|| -> Result<()> {
             let mut dst_conn = Connection::open(&tmp_path)?;
+            dst_conn.execute_batch(
+                "PRAGMA journal_mode = OFF;
+                 PRAGMA synchronous = OFF;
+                 PRAGMA temp_store = MEMORY;",
+            )?;
             let backup = rusqlite::backup::Backup::new(&self.conn, &mut dst_conn)?;
-            backup.run_to_completion(1000, Duration::from_millis(5), None)?;
+            backup.run_to_completion(4096, Duration::ZERO, None)?;
             Ok(())
         })();
         if let Err(err) = backup_res {
@@ -982,16 +1008,7 @@ impl ArchiveDb {
         let state = self.load_local_state()?;
         let corrupt_count = state.corrupt_blobs.len();
 
-        if let Some(excl_path) = corrupt_exclude {
-            if let Some(ep) = excl_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                fs::create_dir_all(ep)?;
-            }
-            let mut out = String::new();
-            for sha in &state.corrupt_blobs {
-                out.push_str(&format!("objects/{}/{}\n", &sha[..2], sha));
-            }
-            fs::write(excl_path, out)?;
-        }
+        write_corrupt_exclude_file(&state, corrupt_exclude)?;
 
         let mut updated = state;
         updated.last_backup_ms = Some(now_ms());
@@ -999,6 +1016,135 @@ impl ArchiveDb {
 
         Ok(SnapshotReport {
             dest: dest.display().to_string(),
+            bytes,
+            corrupt_excluded: corrupt_count,
+        })
+    }
+
+    /// Stream a consistent SQLite snapshot directly into `writer` (e.g. `stdout` piped to
+    /// `restic backup --stdin --stdin-filename archive.db`) with zero temporary DB disk writes.
+    ///
+    /// Briefly acquires `write.lock` to run `PRAGMA wal_checkpoint(TRUNCATE)`, opens a read-only
+    /// transaction pinning WAL `READ_LOCK(0)` so concurrent writers append to `-wal` without
+    /// modifying `archive.db`, releases `write.lock`, and streams `archive.db` lock-free.
+    /// Falls back to an online backup into an ephemeral temp file only if active readers prevent
+    /// WAL truncation.
+    pub fn snapshot_to_writer<W: Write>(
+        root: &Path,
+        writer: &mut W,
+        corrupt_exclude: Option<&Path>,
+    ) -> Result<SnapshotReport> {
+        let db = Self::open(root)?;
+        let paths = db.paths().clone();
+        let state = db.load_local_state()?;
+        let corrupt_count = state.corrupt_blobs.len();
+        write_corrupt_exclude_file(&state, corrupt_exclude)?;
+
+        // Attempt up to ~1s to truncate WAL so the main `archive.db` file is a complete snapshot.
+        let mut wal_truncated = false;
+        for attempt in 0..10 {
+            let (busy, log_frames, _ckpt): (i64, i64, i64) = db.conn.query_row(
+                "PRAGMA wal_checkpoint(TRUNCATE)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            if busy == 0 && log_frames == 0 {
+                wal_truncated = true;
+                break;
+            }
+            if attempt + 1 < 10 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+
+        let mut updated = state;
+        updated.last_backup_ms = Some(now_ms());
+        let _ = db.save_local_state(&updated);
+
+        let bytes = if wal_truncated {
+            // Pin WAL READ_LOCK(0) before releasing `write.lock` so concurrent writers only
+            // append to `-wal` and cannot checkpoint over `archive.db` while we stream it.
+            let pin_conn = Connection::open_with_flags(
+                paths.db_path(),
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            pin_conn.execute_batch("PRAGMA query_only = ON; BEGIN DEFERRED;")?;
+            let _: i64 = pin_conn.query_row(
+                "SELECT singleton FROM meta WHERE singleton = 1",
+                [],
+                |r| r.get(0),
+            )?;
+            // Release `write.lock` immediately; streaming now runs completely lock-free.
+            drop(db);
+
+            let mut src = File::open(paths.db_path())?;
+            let mut buf = vec![0u8; 256 * 1024];
+            let mut total = 0u64;
+            loop {
+                let n = src.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                writer.write_all(&buf[..n])?;
+                total += n as u64;
+            }
+            writer.flush()?;
+            let _ = pin_conn.execute_batch("COMMIT;");
+            drop(pin_conn);
+            total
+        } else {
+            // Fallback when a long-lived external reader blocks WAL truncation: run a fast
+            // no-journal online backup to a temp file (preferring `/dev/shm` on Linux), drop
+            // `write.lock`, stream it out, and immediately delete the temp file.
+            let fallback_dir = {
+                #[cfg(target_os = "linux")]
+                {
+                    let shm = Path::new("/dev/shm");
+                    if shm.is_dir() {
+                        shm.to_path_buf()
+                    } else {
+                        std::env::temp_dir()
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    std::env::temp_dir()
+                }
+            };
+            let tmp_path = fallback_dir.join(format!(
+                ".wx-db-stream-snap-{}-{}.db",
+                std::process::id(),
+                Uuid::new_v4()
+            ));
+            let backup_res = (|| -> Result<()> {
+                let mut dst_conn = Connection::open(&tmp_path)?;
+                dst_conn.execute_batch(
+                    "PRAGMA journal_mode = OFF;
+                     PRAGMA synchronous = OFF;
+                     PRAGMA temp_store = MEMORY;",
+                )?;
+                let backup = rusqlite::backup::Backup::new(&db.conn, &mut dst_conn)?;
+                backup.run_to_completion(4096, Duration::ZERO, None)?;
+                Ok(())
+            })();
+            drop(db);
+            if let Err(err) = backup_res {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+            let stream_res = (|| -> Result<u64> {
+                let mut src = File::open(&tmp_path)?;
+                let mut total = io::copy(&mut src, writer)?;
+                writer.flush()?;
+                let _ = &mut total;
+                Ok(total)
+            })();
+            let _ = fs::remove_file(&tmp_path);
+            stream_res?
+        };
+
+        Ok(SnapshotReport {
+            dest: "-".to_string(),
             bytes,
             corrupt_excluded: corrupt_count,
         })
@@ -1870,45 +2016,19 @@ impl ArchiveDb {
             .unwrap_or(false)
     }
 
-    /// Best-effort creation of read-performance indexes on startup when the archive is writable.
-    /// Checks `sqlite_master` read-only first so already-indexed archives take zero write locks.
+    /// Best-effort creation/cleanup of read-performance indexes on startup when the archive is
+    /// writable. Checks `PRAGMA user_version` read-only first so up-to-date archives take zero
+    /// write locks.
     pub fn ensure_web_read_indexes(root: &Path) {
-        const REQUIRED: &[&str] = &[
-            "idx_att_thumb",
-            "idx_att_msg_role",
-            "idx_room_media_msg",
-            "idx_room_media_sender",
-            "idx_article_refs_msg",
-            "idx_article_refs_room_msg",
-            "idx_messages_room_link",
-            "idx_articles_updated",
-            "idx_transfers_ts",
-            "idx_transfers_kind_ts",
-            "idx_emoticons_blob_upd",
-            "idx_emoticons_updated",
-        ];
         let Ok(ro) = Self::open_readonly(root) else {
             return;
         };
-        let missing = REQUIRED.iter().any(|name| {
-            !ro.conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
-                    [name],
-                    |r| r.get::<_, bool>(0),
-                )
-                .unwrap_or(false)
-        });
-        let has_obsolete = ro
+        let ver: i64 = ro
             .conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_att_role_msg')",
-                [],
-                |r| r.get::<_, bool>(0),
-            )
-            .unwrap_or(false);
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap_or(0);
         drop(ro);
-        if missing || has_obsolete {
+        if ver < EXTENSIONS_VERSION {
             let _ = Self::open(root);
         }
     }
@@ -4173,8 +4293,7 @@ impl ArchiveDb {
              LEFT JOIN messages m
                ON t.room_id IS NOT NULL
               AND t.server_id IS NOT NULL
-              AND m.room_id = t.room_id
-              AND m.server_id = t.server_id
+              AND m.msg_key = 'srv:' || t.room_id || ':' || t.server_id
              WHERE {where_sql}
              ORDER BY t.begin_ts DESC
              LIMIT ?{}",
@@ -5815,6 +5934,20 @@ fn acquire_write_lock(paths: &ArchivePaths) -> Result<File> {
     Ok(file)
 }
 
+fn write_corrupt_exclude_file(state: &LocalState, corrupt_exclude: Option<&Path>) -> Result<()> {
+    if let Some(excl_path) = corrupt_exclude {
+        if let Some(ep) = excl_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(ep)?;
+        }
+        let mut out = String::new();
+        for sha in &state.corrupt_blobs {
+            out.push_str(&format!("objects/{}/{}\n", &sha[..2], sha));
+        }
+        fs::write(excl_path, out)?;
+    }
+    Ok(())
+}
+
 fn configure_conn(conn: &Connection, readonly: bool) -> Result<()> {
     conn.busy_timeout(Duration::from_secs(5))?;
     if !readonly {
@@ -5824,13 +5957,16 @@ fn configure_conn(conn: &Connection, readonly: bool) -> Result<()> {
              PRAGMA synchronous = NORMAL;
              PRAGMA temp_store = MEMORY;
              PRAGMA cache_size = -32000;
-             PRAGMA wal_autocheckpoint = 4000;",
+             PRAGMA wal_autocheckpoint = 4000;
+             PRAGMA journal_size_limit = 67108864;
+             PRAGMA mmap_size = 268435456;",
         )?;
     } else {
         conn.execute_batch(
             "PRAGMA query_only = ON;
              PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -16000;",
+             PRAGMA cache_size = -16000;
+             PRAGMA mmap_size = 268435456;",
         )?;
     }
     Ok(())
@@ -6435,10 +6571,11 @@ fn mark_recalled_by_server_id_tx(
     server_id: i64,
     now: i64,
 ) -> Result<bool> {
+    let msg_key = format!("srv:{room_id}:{server_id}");
     let target: Option<i64> = tx
         .query_row(
-            "SELECT id FROM messages WHERE room_id = ?1 AND server_id = ?2",
-            params![room_id, server_id],
+            "SELECT id FROM messages WHERE msg_key = ?1",
+            params![msg_key],
             |r| r.get(0),
         )
         .optional()?;
@@ -6709,13 +6846,14 @@ fn upsert_article_tx(
                 old_body.as_str()
             };
             let new_assets = assets_str.as_deref().or(old_assets_json.as_deref());
-            let changed = new_pub != old_pub.as_deref()
+            let searchable_changed = new_pub != old_pub.as_deref()
                 || new_title != old_title.as_deref()
                 || new_author != old_author.as_deref()
                 || new_pub_ts != old_pub_ts
+                || new_body != old_body;
+            let changed = searchable_changed
                 || a.capture_state != old_state
                 || new_html != old_html_sha.as_deref()
-                || new_body != old_body
                 || new_assets != old_assets_json.as_deref();
             if changed {
                 let captured_ms = if a.capture_state == "complete" || a.capture_state == "partial" {
@@ -6751,7 +6889,7 @@ fn upsert_article_tx(
                     ],
                 )?;
             }
-            (id, changed)
+            (id, searchable_changed)
         } else {
             // Keep complete body/HTML protected; still backfill missing metadata if helpful.
             let new_pub = old_pub.as_deref().or(a.publisher_name.as_deref());
@@ -6865,6 +7003,10 @@ fn upsert_statement_tx(tx: &Transaction<'_>, s: &StatementInput, now: i64) -> Re
 }
 
 fn ensure_extensions(conn: &Connection) -> Result<()> {
+    let cur_ver: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if cur_ver >= EXTENSIONS_VERSION {
+        return Ok(());
+    }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS moments (
             id            INTEGER PRIMARY KEY,
@@ -7076,7 +7218,10 @@ fn ensure_extensions(conn: &Connection) -> Result<()> {
         "CREATE INDEX IF NOT EXISTS idx_messages_sender_ts ON messages (sender, sent_ts);
          CREATE INDEX IF NOT EXISTS idx_messages_room_link ON messages (room_id, sent_ts DESC, sort_seq DESC, id DESC, outgoing, sender)
              WHERE msg_type = 49 AND sub_type IN (3, 4, 5, 24, 44, 53, 68, 92, 135);
-         CREATE INDEX IF NOT EXISTS idx_blobs_status ON blobs (status);
+         CREATE INDEX IF NOT EXISTS idx_messages_tags ON messages (tags_json) WHERE tags_json IS NOT NULL AND tags_json != '';
+         CREATE INDEX IF NOT EXISTS idx_contacts_updated_ms ON contacts (updated_ms);
+         DROP INDEX IF EXISTS idx_blobs_status;
+         CREATE INDEX IF NOT EXISTS idx_blobs_non_present ON blobs (status) WHERE status != 'present';
          CREATE INDEX IF NOT EXISTS idx_blobs_present_ge10k ON blobs (sha256)
              WHERE status = 'present' AND bytes >= 10240;
          CREATE INDEX IF NOT EXISTS idx_blobs_present_ocr_done ON blobs (sha256, bytes)
@@ -7086,15 +7231,17 @@ fn ensure_extensions(conn: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS idx_att_image_blob ON message_attachments (blob_sha256)
              WHERE role = 'image' AND blob_sha256 IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_att_thumb ON message_attachments (thumb_sha256) WHERE thumb_sha256 IS NOT NULL;
-         CREATE INDEX IF NOT EXISTS idx_att_msg_role ON message_attachments (message_id, role);
+         DROP INDEX IF EXISTS idx_att_role_msg;
+         DROP INDEX IF EXISTS idx_att_msg_role;
+         DROP INDEX IF EXISTS idx_messages_server;
          CREATE INDEX IF NOT EXISTS idx_article_refs_msg ON article_refs (message_id, item_index);
          CREATE INDEX IF NOT EXISTS idx_article_refs_room_msg ON article_refs (room_id, message_id);
-         DROP INDEX IF EXISTS idx_att_role_msg;
          CREATE INDEX IF NOT EXISTS idx_articles_updated ON articles (updated_ms DESC, id DESC);
          CREATE INDEX IF NOT EXISTS idx_transfers_ts ON transfers (begin_ts DESC);
          CREATE INDEX IF NOT EXISTS idx_transfers_kind_ts ON transfers (kind, begin_ts DESC);
          CREATE INDEX IF NOT EXISTS idx_emoticons_blob_upd ON emoticons (updated_ms DESC) WHERE blob_sha256 IS NOT NULL;
-         CREATE INDEX IF NOT EXISTS idx_emoticons_updated ON emoticons (updated_ms DESC);
+         DROP INDEX IF EXISTS idx_emoticons_updated;
+         CREATE INDEX IF NOT EXISTS idx_emoticons_null_blob_upd ON emoticons (updated_ms DESC) WHERE blob_sha256 IS NULL;
          CREATE TABLE IF NOT EXISTS room_stats (
              room_id    TEXT PRIMARY KEY,
              msg_count  INTEGER NOT NULL DEFAULT 0,
@@ -7130,7 +7277,7 @@ fn ensure_extensions(conn: &Connection) -> Result<()> {
              PRIMARY KEY (room_id, role, sent_ts DESC, sort_seq DESC, message_id DESC, slot DESC)
          ) STRICT, WITHOUT ROWID;
          CREATE INDEX IF NOT EXISTS idx_room_media_msg ON room_media (message_id, slot);
-         CREATE INDEX IF NOT EXISTS idx_room_media_sender ON room_media (room_id, role, outgoing, sender, sent_ts DESC, sort_seq DESC, message_id DESC, slot DESC);
+         DROP INDEX IF EXISTS idx_room_media_sender;
          CREATE TRIGGER IF NOT EXISTS trg_att_ai_room_media AFTER INSERT ON message_attachments
          WHEN NEW.role IN ('image', 'video', 'file') BEGIN
              INSERT OR REPLACE INTO room_media (room_id, role, sent_ts, sort_seq, message_id, slot, sender, outgoing)
@@ -7138,7 +7285,9 @@ fn ensure_extensions(conn: &Connection) -> Result<()> {
                     CASE WHEN m.outgoing != 0 THEN 1 ELSE 0 END
              FROM messages m WHERE m.id = NEW.message_id;
          END;
-         CREATE TRIGGER IF NOT EXISTS trg_att_au_room_media AFTER UPDATE OF role ON message_attachments BEGIN
+         DROP TRIGGER IF EXISTS trg_att_au_room_media;
+         CREATE TRIGGER trg_att_au_room_media AFTER UPDATE OF role ON message_attachments
+         WHEN NEW.role IS NOT OLD.role BEGIN
              DELETE FROM room_media WHERE message_id = OLD.message_id AND slot = OLD.slot;
              INSERT OR REPLACE INTO room_media (room_id, role, sent_ts, sort_seq, message_id, slot, sender, outgoing)
              SELECT m.room_id, NEW.role, m.sent_ts, m.sort_seq, NEW.message_id, NEW.slot, m.sender,
@@ -7148,7 +7297,13 @@ fn ensure_extensions(conn: &Connection) -> Result<()> {
          CREATE TRIGGER IF NOT EXISTS trg_att_ad_room_media AFTER DELETE ON message_attachments BEGIN
              DELETE FROM room_media WHERE message_id = OLD.message_id AND slot = OLD.slot;
          END;
-         CREATE TRIGGER IF NOT EXISTS trg_msg_au_room_media AFTER UPDATE OF room_id, sent_ts, sort_seq, sender, outgoing ON messages BEGIN
+         DROP TRIGGER IF EXISTS trg_msg_au_room_media;
+         CREATE TRIGGER trg_msg_au_room_media AFTER UPDATE OF room_id, sent_ts, sort_seq, sender, outgoing ON messages
+         WHEN NEW.room_id IS NOT OLD.room_id
+           OR NEW.sent_ts IS NOT OLD.sent_ts
+           OR NEW.sort_seq IS NOT OLD.sort_seq
+           OR NEW.sender IS NOT OLD.sender
+           OR (NEW.outgoing != 0) != (OLD.outgoing != 0) BEGIN
              DELETE FROM room_media WHERE message_id = OLD.id;
              INSERT OR REPLACE INTO room_media (room_id, role, sent_ts, sort_seq, message_id, slot, sender, outgoing)
              SELECT NEW.room_id, ma.role, NEW.sent_ts, NEW.sort_seq, NEW.id, ma.slot, NEW.sender,
@@ -7200,6 +7355,7 @@ fn ensure_extensions(conn: &Connection) -> Result<()> {
             )?;
         }
     }
+    conn.pragma_update(None, "user_version", EXTENSIONS_VERSION)?;
     Ok(())
 }
 
@@ -8609,7 +8765,7 @@ mod sysmsg_tests {
             "expected idx_messages_room_link, got: {link_plan}"
         );
 
-        // Verify room_media covering index avoids temp B-tree for GROUP BY and avoids messages scan
+        // Verify room_media PK scan avoids touching messages table
         let mut senders_plan_lines = Vec::new();
         {
             let mut st = db.conn().prepare(
@@ -8626,12 +8782,20 @@ mod sysmsg_tests {
         }
         let senders_plan = senders_plan_lines.join(" | ");
         assert!(
-            senders_plan.contains("idx_room_media_sender"),
-            "expected idx_room_media_sender covering scan, got: {senders_plan}"
+            senders_plan.contains("USING PRIMARY KEY") && !senders_plan.contains("messages"),
+            "expected room_media PK scan without touching messages, got: {senders_plan}"
         );
-        assert!(
-            !senders_plan.contains("TEMP B-TREE"),
-            "expected zero temp B-tree for room_media senders GROUP BY, got: {senders_plan}"
+
+        // Verify WHEN guard prevents unnecessary room_media delete+reinsert when unrelated columns change
+        let changes_before_noop = db.conn().total_changes();
+        db.conn().execute(
+            "UPDATE messages SET recalled = 1, sender = sender, sent_ts = sent_ts, sort_seq = sort_seq, outgoing = outgoing WHERE id = ?1",
+            [bob_page.items[0].message_id],
+        )?;
+        assert_eq!(
+            db.conn().total_changes() - changes_before_noop,
+            1,
+            "WHEN guard must prevent trg_msg_au_room_media from rewriting room_media when key fields are unchanged"
         );
 
         // Verify triggers keep room_media consistent on message UPDATE, attachment role UPDATE, and DELETE
@@ -8824,6 +8988,104 @@ mod sysmsg_tests {
             .unwrap();
         assert!(m_stub.article_id.is_none());
         assert!(m_stub.link_url.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_to_writer_streams_consistent_db_while_allowing_concurrent_writes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(dir.path(), "wxid_owner")?;
+        db.ingest_batch(&[IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_snap:1".into(),
+            source_key: None,
+            room_id: "room_snap".into(),
+            sender: "wxid_alice".into(),
+            server_id: Some(1),
+            msg_type: 1,
+            sub_type: 0,
+            sent_ts: 1000,
+            sort_seq: 1,
+            outgoing: false,
+            recalled: false,
+            text: "before snapshot".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![],
+        })])?;
+        drop(db);
+
+        // Writer that triggers a concurrent write on the first write() call to verify `write.lock`
+        // has already been released and WAL READ_LOCK(0) keeps the streamed DB snapshot pristine.
+        struct ConcurrentWriter {
+            root: PathBuf,
+            triggered: bool,
+            buf: Vec<u8>,
+        }
+        impl Write for ConcurrentWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                if !self.triggered {
+                    self.triggered = true;
+                    let mut live = ArchiveDb::open(&self.root)
+                        .map_err(|e| io::Error::other(format!("{e:#}")))?;
+                    live.ingest_batch(&[IngestRecord::Message(MessageInput {
+                        msg_key: "srv:room_snap:2".into(),
+                        source_key: None,
+                        room_id: "room_snap".into(),
+                        sender: "wxid_bob".into(),
+                        server_id: Some(2),
+                        msg_type: 1,
+                        sub_type: 0,
+                        sent_ts: 2000,
+                        sort_seq: 1,
+                        outgoing: false,
+                        recalled: false,
+                        text: "during snapshot".into(),
+                        reply_to_key: None,
+                        forwarded_json: None,
+                        recall_target_server_id: None,
+                        raw_json: "{}".into(),
+                        attachments: vec![],
+                    })])
+                    .map_err(|e| io::Error::other(format!("{e:#}")))?;
+                }
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut cw = ConcurrentWriter {
+            root: dir.path().to_path_buf(),
+            triggered: false,
+            buf: Vec::new(),
+        };
+        let excl = dir.path().join("corrupt.exclude");
+        let rep = ArchiveDb::snapshot_to_writer(dir.path(), &mut cw, Some(&excl))?;
+        assert!(cw.triggered);
+        assert_eq!(rep.bytes as usize, cw.buf.len());
+        assert!(excl.exists());
+
+        // Write streamed bytes to a standalone SQLite file and verify integrity + point-in-time isolation.
+        let restored = dir.path().join("restored.db");
+        fs::write(&restored, &cw.buf)?;
+        let rconn = Connection::open(&restored)?;
+        let check: String = rconn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        assert_eq!(check, "ok");
+        let snap_count: i64 =
+            rconn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+        assert_eq!(snap_count, 1, "snapshot must isolate concurrent post-pin writes");
+
+        // Live archive must have both messages intact.
+        let live_ro = ArchiveDb::open_readonly(dir.path())?;
+        let live_count: i64 =
+            live_ro
+                .conn()
+                .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+        assert_eq!(live_count, 2);
         Ok(())
     }
 }
