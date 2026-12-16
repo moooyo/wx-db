@@ -422,6 +422,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
   const [infoDrawerOpen, setInfoDrawerOpen] = useState(false);
   const [infoTab, setInfoTab] = useState('members');
   const [members, setMembers] = useState([]);
+  const [memberQ, setMemberQ] = useState('');
   const [mediaPage, setMediaPage] = useState({ total: 0, items: [], next_cursor: null });
   const [mediaSender, setMediaSender] = useState({
     mode: 'all',
@@ -649,8 +650,9 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
     };
   }, [roomId, aroundId, senderFilter?.handle, loadingMsgs]);
 
-  // Reset media sender filter when switching rooms
+  // Reset media sender filter and member search when switching rooms
   useEffect(() => {
+    setMemberQ('');
     setMediaSender({ mode: 'all', handle: null, name: null, avatar: null });
     setMediaSenders([]);
     setMediaPage({ total: 0, items: [], next_cursor: null });
@@ -842,6 +844,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
   const openRoom = (rid, around = null) => {
     setSenderFilter(null);
     if (rid !== roomId) {
+      setMemberQ('');
       setMediaSender({ mode: 'all', handle: null, name: null, avatar: null });
       setMediaSenders([]);
       setMediaPage({ total: 0, items: [], next_cursor: null });
@@ -940,12 +943,82 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
     }
   };
 
+  const filteredMembers = useMemo(() => {
+    const q = memberQ.trim().toLowerCase();
+    if (!q) return members;
+    return members.filter(
+      (m) =>
+        String(m.display_name || '').toLowerCase().includes(q) ||
+        String(m.room_nickname || '').toLowerCase().includes(q) ||
+        String(m.member_id || '').toLowerCase().includes(q)
+    );
+  }, [members, memberQ]);
+
+  const renderMemberSearchBar = () => (
+    <div class="media-filter-bar">
+      <div class="member-search-field">
+        <Search size={13} class="subtle" style={{ flexShrink: 0 }} aria-hidden="true" />
+        <input
+          type="text"
+          value={memberQ}
+          placeholder="搜索群成员、群昵称…"
+          aria-label="搜索群成员或群昵称"
+          onInput={(e) => setMemberQ(e.currentTarget.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && memberQ) {
+              e.stopPropagation();
+              setMemberQ('');
+            }
+          }}
+        />
+        {memberQ ? (
+          <button
+            type="button"
+            class="pc-clear"
+            aria-label="清空成员搜索"
+            onClick={() => setMemberQ('')}
+          >
+            <X size={12} aria-hidden="true" />
+          </button>
+        ) : (
+          members.length > 0 && (
+            <span class="member-search-cnt mono">{members.length.toLocaleString('en-US')}</span>
+          )
+        )}
+      </div>
+    </div>
+  );
+
   const renderInfoBody = () => {
     if (infoTab === 'members') {
       if (members.length === 0) return <EmptyState text="暂无成员信息" />;
+      if (filteredMembers.length === 0) {
+        return (
+          <div class="media-empty-filtered">
+            <EmptyState text="无匹配成员" />
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm press"
+              onClick={() => setMemberQ('')}
+            >
+              清空搜索
+            </button>
+          </div>
+        );
+      }
+      const qTrim = memberQ.trim();
       return (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-          {members.map((m) => (
+          {qTrim && (
+            <div class="media-month-title" style={{ marginTop: '2px' }}>
+              <span>匹配结果</span>
+              <span class="media-total-count">
+                {filteredMembers.length.toLocaleString('en-US')} /{' '}
+                {members.length.toLocaleString('en-US')} 位
+              </span>
+            </div>
+          )}
+          {filteredMembers.map((m) => (
             <button
               key={m.member_id}
               type="button"
@@ -958,11 +1031,12 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
               <Avatar id={m.member_id} name={m.display_name} sha256={m.avatar_sha256} size={32} />
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div class="truncate" style={{ fontWeight: 500, fontSize: 'var(--fs-small)' }}>
-                  {m.display_name}
+                  <HighlightText text={m.display_name} query={qTrim} />
                 </div>
                 {m.room_nickname && m.room_nickname !== m.display_name && (
                   <div class="subtle truncate" style={{ fontSize: 'var(--fs-micro)' }}>
-                    群昵称：{m.room_nickname}
+                    群昵称：
+                    <HighlightText text={m.room_nickname} query={qTrim} />
                   </div>
                 )}
               </div>
@@ -1625,7 +1699,9 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
               onChange={setInfoTab}
               items={infoTabs}
             />
-            {infoTab !== 'members' && (
+            {infoTab === 'members' ? (
+              renderMemberSearchBar()
+            ) : (
               <MediaSenderFilter
                 roomKind={activeKind}
                 roomTitle={activeRoom?.title}
@@ -1652,7 +1728,9 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
               onChange={setInfoTab}
               items={infoTabs}
             />
-            {infoTab !== 'members' && (
+            {infoTab === 'members' ? (
+              renderMemberSearchBar()
+            ) : (
               <MediaSenderFilter
                 roomKind={activeKind}
                 roomTitle={activeRoom?.title}
