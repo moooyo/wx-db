@@ -715,3 +715,234 @@ fn moments_transfers_avatars_announcements_and_reparse_messages() -> Result<()> 
 
     Ok(())
 }
+
+#[test]
+fn in_place_recall_overwrite_preserves_original_content_and_metadata() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+
+    let (img_sha, img_len) = objects::put_bytes(db.paths(), b"original-image-bytes")?;
+
+    // 1. Archive original messages before recall: a text message, an outgoing text message,
+    //    and an image message with empty text.
+    db.ingest_batch(&[
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_r:1001".into(),
+            source_key: Some("b1:room_r:1".into()),
+            room_id: "room_r".into(),
+            sender: "wxid_alice".into(),
+            server_id: Some(1001),
+            msg_type: 1,
+            sub_type: 0,
+            sent_ts: 1_700_000_001,
+            sort_seq: 10,
+            outgoing: false,
+            recalled: false,
+            text: "机密报价 8800 元".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: r#"{"msg_type":1,"content":"机密报价 8800 元"}"#.into(),
+            attachments: vec![],
+        }),
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_r:1002".into(),
+            source_key: Some("b1:room_r:2".into()),
+            room_id: "room_r".into(),
+            sender: "wxid_me".into(),
+            server_id: Some(1002),
+            msg_type: 1,
+            sub_type: 0,
+            sent_ts: 1_700_000_002,
+            sort_seq: 11,
+            outgoing: true,
+            recalled: false,
+            text: "我发的待撤回消息".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: r#"{"msg_type":1,"content":"我发的待撤回消息"}"#.into(),
+            attachments: vec![],
+        }),
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_r:1003".into(),
+            source_key: Some("b1:room_r:3".into()),
+            room_id: "room_r".into(),
+            sender: "wxid_alice".into(),
+            server_id: Some(1003),
+            msg_type: 3,
+            sub_type: 0,
+            sent_ts: 1_700_000_003,
+            sort_seq: 12,
+            outgoing: false,
+            recalled: false,
+            text: String::new(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: r#"{"msg_type":3,"content":"<msg><img/></msg>"}"#.into(),
+            attachments: vec![AttachmentInput {
+                slot: "main".into(),
+                role: "image".into(),
+                quality: "original".into(),
+                blob_sha256: Some(img_sha.clone()),
+                thumb_sha256: None,
+                bytes: Some(img_len),
+                mime: Some("image/jpeg".into()),
+                filename: None,
+                duration_ms: None,
+                width: None,
+                height: None,
+            }],
+        }),
+    ])?;
+
+    // 2. Simulate WeChat 4.2.1 in-place recall overwrites (even if an older collector sends recalled=false):
+    //    - 1001: overwritten to msg_type=10002 with <revokemsg> XML and same server_id
+    //    - 1002: overwritten to msg_type=10000 plain text with server_id cleared to 0 (matched via source_key)
+    //    - 1003: image row overwritten to msg_type=10002 recall notice text
+    //    - 1004: independent recall notice targeting 1001, re-ingested twice
+    let independent_notice = IngestRecord::Message(MessageInput {
+        msg_key: "srv:room_r:1004".into(),
+        source_key: Some("b1:room_r:4".into()),
+        room_id: "room_r".into(),
+        sender: String::new(),
+        server_id: Some(1004),
+        msg_type: 10002,
+        sub_type: 0,
+        sent_ts: 1_700_000_020,
+        sort_seq: 13,
+        outgoing: false,
+        recalled: false,
+        text: "\"Alice\" 撤回了一条消息".into(),
+        reply_to_key: None,
+        forwarded_json: None,
+        recall_target_server_id: Some(1001),
+        raw_json: r#"{"msg_type":10002,"content":"<sysmsg type=\"revokemsg\"><revokemsg><newmsgid>1001</newmsgid></revokemsg></sysmsg>"}"#.into(),
+        attachments: vec![],
+    });
+    db.ingest_batch(&[
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_r:1001".into(),
+            source_key: Some("b1:room_r:1".into()),
+            room_id: "room_r".into(),
+            sender: "system".into(),
+            server_id: Some(1001),
+            msg_type: 10002,
+            sub_type: 0,
+            sent_ts: 1_700_000_001,
+            sort_seq: 10,
+            outgoing: false,
+            recalled: false,
+            text: "\"Alice\" 撤回了一条消息".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: r#"{"msg_type":10002,"content":"<sysmsg type=\"revokemsg\"><revokemsg><newmsgid>1001</newmsgid></revokemsg></sysmsg>"}"#.into(),
+            attachments: vec![],
+        }),
+        IngestRecord::Message(MessageInput {
+            msg_key: "loc:b1:room_r:2".into(),
+            source_key: Some("b1:room_r:2".into()),
+            room_id: "room_r".into(),
+            sender: "system".into(),
+            server_id: None,
+            msg_type: 10000,
+            sub_type: 0,
+            sent_ts: 1_700_000_002,
+            sort_seq: 11,
+            outgoing: false,
+            recalled: false,
+            text: "你撤回了一条消息".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: r#"{"msg_type":10000,"content":"你撤回了一条消息"}"#.into(),
+            attachments: vec![],
+        }),
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_r:1003".into(),
+            source_key: Some("b1:room_r:3".into()),
+            room_id: "room_r".into(),
+            sender: String::new(),
+            server_id: Some(1003),
+            msg_type: 10002,
+            sub_type: 0,
+            sent_ts: 1_700_000_003,
+            sort_seq: 12,
+            outgoing: false,
+            recalled: true,
+            text: "\"Alice\" 撤回了一条消息".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: Some(1003),
+            raw_json: r#"{"msg_type":10002,"content":"<revokemsg/>"}"#.into(),
+            attachments: vec![],
+        }),
+        independent_notice.clone(),
+        independent_notice,
+    ])?;
+
+    let (m1_text, m1_recalled, m1_sender, m1_raw): (String, i64, String, String) = db
+        .conn()
+        .query_row(
+        "SELECT text, recalled, sender, raw_json FROM messages WHERE msg_key = 'srv:room_r:1001'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    assert_eq!(m1_text, "机密报价 8800 元");
+    assert_eq!(m1_recalled, 1);
+    assert_eq!(m1_sender, "wxid_alice");
+    assert!(m1_raw.contains("机密报价 8800 元"));
+
+    let (m2_key, m2_text, m2_recalled, m2_sender, m2_outgoing, m2_raw): (
+        String,
+        String,
+        i64,
+        String,
+        i64,
+        String,
+    ) = db.conn().query_row(
+        "SELECT msg_key, text, recalled, sender, outgoing, raw_json FROM messages WHERE source_key = 'b1:room_r:2'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+    )?;
+    assert_eq!(
+        m2_key, "srv:room_r:1002",
+        "must never downgrade srv: key to loc:"
+    );
+    assert_eq!(m2_text, "我发的待撤回消息");
+    assert_eq!(m2_recalled, 1);
+    assert_eq!(m2_sender, "wxid_me");
+    assert_eq!(m2_outgoing, 1);
+    assert!(m2_raw.contains("我发的待撤回消息"));
+
+    let (m3_id, m3_text, m3_recalled): (i64, String, i64) = db.conn().query_row(
+        "SELECT id, text, recalled FROM messages WHERE msg_key = 'srv:room_r:1003'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    assert_eq!(
+        m3_text, "",
+        "media row must not be polluted with recall notice text"
+    );
+    assert_eq!(m3_recalled, 1);
+    let ctx = db.message_context(m3_id, 0, 0)?;
+    assert_eq!(ctx[0].attachments.len(), 1);
+    assert_eq!(
+        ctx[0].attachments[0].blob_sha256.as_deref(),
+        Some(img_sha.as_str())
+    );
+
+    let m4_recalled: i64 = db.conn().query_row(
+        "SELECT recalled FROM messages WHERE msg_key = 'srv:room_r:1004'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(
+        m4_recalled, 0,
+        "independent recall notice itself must stay recalled=0"
+    );
+
+    Ok(())
+}

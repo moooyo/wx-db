@@ -1541,6 +1541,13 @@ fn extract_msg_table(
         let mut reply_to_key = None;
         let mut forwarded_json = None;
         let mut clean_text = body_raw.clone();
+        let recall_target_server_id = if matches!(msg_type, 10000 | 10002) {
+            extract_recall_newmsgid(&body_raw)
+        } else {
+            None
+        };
+        let recalled = matches!(msg_type, 10000 | 10002)
+            && recall_target_server_id.is_some_and(|target| server_id <= 0 || target == server_id);
 
         // Voice attachment from media_*.db.
         if msg_type == 34 {
@@ -1749,11 +1756,11 @@ fn extract_msg_table(
             sent_ts: create_time,
             sort_seq,
             outgoing,
-            recalled: false,
+            recalled,
             text: clean_text,
             reply_to_key,
             forwarded_json,
-            recall_target_server_id: None,
+            recall_target_server_id,
             raw_json,
             attachments,
         }));
@@ -1765,6 +1772,48 @@ fn extract_msg_table(
     }
 
     Ok(next_cur)
+}
+
+fn extract_recall_newmsgid(xml: &str) -> Option<i64> {
+    if !xml.contains("revokemsg") && !xml.contains("newmsgid") {
+        return None;
+    }
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut in_tag = false;
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) if e.name().as_ref().eq_ignore_ascii_case(b"newmsgid") => {
+                in_tag = true;
+            }
+            Ok(Event::Text(t)) if in_tag => {
+                if let Ok(v) = t.unescape() {
+                    if let Ok(id) = v.trim().parse::<i64>() {
+                        if id > 0 {
+                            return Some(id);
+                        }
+                    }
+                }
+            }
+            Ok(Event::CData(c)) if in_tag => {
+                if let Ok(v) = std::str::from_utf8(c.as_ref()) {
+                    if let Ok(id) = v.trim().parse::<i64>() {
+                        if id > 0 {
+                            return Some(id);
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(e)) if e.name().as_ref().eq_ignore_ascii_case(b"newmsgid") => {
+                in_tag = false;
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    None
 }
 
 fn media_quality_rank(q: &str) -> u8 {
@@ -2691,6 +2740,87 @@ mod tests {
         assert_eq!(atts[2].role, "image");
         assert_eq!(atts[2].filename.as_deref(), Some("rec_inner_img"));
         assert!(staged.len() >= 3);
+        Ok(())
+    }
+
+    #[test]
+    fn extract_distinguishes_in_place_and_independent_recalls() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);
+             INSERT INTO Name2Id(rowid, user_name, is_session) VALUES (1, 'wxid_me', 0);
+             INSERT INTO Name2Id(rowid, user_name, is_session) VALUES (2, 'friend_a', 1);
+             CREATE TABLE Msg_dm(
+               local_id INTEGER PRIMARY KEY, sort_seq INTEGER, server_id INTEGER,
+               local_type INTEGER, create_time INTEGER, message_content TEXT,
+               packed_info_data BLOB, status INTEGER, WCDB_CT_message_content INTEGER,
+               real_sender_id INTEGER
+             );
+             INSERT INTO Msg_dm VALUES (
+               1, 10, 5001, 10002, 1700000001,
+               '<sysmsg type=\"revokemsg\"><revokemsg><newmsgid>5001</newmsgid><replacemsg><![CDATA[\"张三\" 撤回了一条消息]]></replacemsg></revokemsg></sysmsg>',
+               NULL, 3, 0, 2
+             );
+             INSERT INTO Msg_dm VALUES (
+               2, 11, 5002, 10002, 1700000002,
+               '<sysmsg type=\"revokemsg\"><revokemsg><newmsgid>5000</newmsgid><replacemsg><![CDATA[\"张三\" 撤回了一条消息]]></replacemsg></revokemsg></sysmsg>',
+               NULL, 3, 0, 2
+             );",
+        )?;
+
+        let mut md5_to_room = HashMap::new();
+        let id_to_name = populate_name2id(&conn, &mut md5_to_room);
+        let empty_voices = HashMap::new();
+        let empty_hl = HashMap::new();
+        let empty_files = HashMap::new();
+        let empty_thumbs = HashMap::new();
+        let empty_emos = HashMap::new();
+        let mut pending = Vec::new();
+        let mut out = ExtractOutput {
+            records: Vec::new(),
+            staged_blobs: HashMap::new(),
+            shards_scanned: 0,
+            shards_skipped: 0,
+        };
+
+        extract_msg_table(
+            &conn,
+            "Msg_dm",
+            "friend_a",
+            "wxid_me",
+            &id_to_name,
+            false,
+            "b1",
+            &TableCursor::default(),
+            Some(0),
+            1_800_000_000,
+            1_800_000_000_000,
+            &empty_voices,
+            &empty_hl,
+            &empty_files,
+            &empty_thumbs,
+            &empty_emos,
+            None,
+            None,
+            &mut pending,
+            &mut out,
+        )?;
+
+        let msgs: Vec<&MessageInput> = out
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                IngestRecord::Message(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(msgs.len(), 2);
+        // Row 1: in-place recall (newmsgid == server_id) -> recalled = true
+        assert!(msgs[0].recalled);
+        assert_eq!(msgs[0].recall_target_server_id, Some(5001));
+        // Row 2: independent recall notice (newmsgid != server_id) -> notice itself not recalled
+        assert!(!msgs[1].recalled);
+        assert_eq!(msgs[1].recall_target_server_id, Some(5000));
         Ok(())
     }
 }

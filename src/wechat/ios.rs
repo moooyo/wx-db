@@ -2566,11 +2566,15 @@ fn extract_ios_chat_table(
         let mut reply_to_key = None;
         let mut forwarded_json = None;
         let mut recall_target_server_id = None;
+        let mut recalled = false;
         let mut clean_text = body_raw.clone();
 
         if matches!(msg_type, 10000 | 10002) {
             if let Some(target) = extract_recall_newmsgid(&body_raw) {
                 recall_target_server_id = Some(target);
+                if server_id <= 0 || target == server_id {
+                    recalled = true;
+                }
                 out.push(IngestRecord::Recall {
                     room_id: room_id.to_string(),
                     target_server_id: target,
@@ -2723,7 +2727,7 @@ fn extract_ios_chat_table(
             sent_ts: create_time,
             sort_seq,
             outgoing,
-            recalled: false,
+            recalled,
             text: clean_text,
             reply_to_key,
             forwarded_json,
@@ -3676,6 +3680,15 @@ fn extract_recall_newmsgid(xml: &str) -> Option<i64> {
             }
             Ok(Event::Text(t)) if in_tag => {
                 if let Ok(v) = t.unescape() {
+                    if let Ok(id) = v.trim().parse::<i64>() {
+                        if id > 0 {
+                            return Some(id);
+                        }
+                    }
+                }
+            }
+            Ok(Event::CData(c)) if in_tag => {
+                if let Ok(v) = std::str::from_utf8(c.as_ref()) {
                     if let Ok(id) = v.trim().parse::<i64>() {
                         if id > 0 {
                             return Some(id);

@@ -4436,11 +4436,20 @@ fn upsert_message_tx(
     now: i64,
 ) -> Result<i64> {
     // 1. Resolve existing message by msg_key, or fallback to source_key for late server_id backfill.
-    let existing: Option<(i64, String, i64, String, Option<String>)> = tx
+    let existing: Option<(i64, String, i64, i64, String, Option<String>)> = tx
         .query_row(
-            "SELECT id, msg_key, recalled, text, forwarded_json FROM messages WHERE msg_key = ?1",
+            "SELECT id, msg_key, msg_type, recalled, text, forwarded_json FROM messages WHERE msg_key = ?1",
             [&m.msg_key],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .optional()?;
 
@@ -4449,44 +4458,79 @@ fn upsert_message_tx(
         None => match m.source_key.as_deref() {
             Some(sk) => tx
                 .query_row(
-                    "SELECT id, msg_key, recalled, text, forwarded_json FROM messages WHERE source_key = ?1",
+                    "SELECT id, msg_key, msg_type, recalled, text, forwarded_json FROM messages WHERE source_key = ?1",
                     [sk],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
                 )
                 .optional()?,
             None => None,
         },
     };
 
-    let msg_id = if let Some((id, _old_key, old_recalled, old_text, old_fwd)) = existing {
-        let merged_recalled = (old_recalled != 0 || m.recalled) as i64;
-        // Never overwrite non-empty archived text with a recall notice or empty string.
-        let merged_text = if !old_text.is_empty() && (m.recalled || m.text.is_empty()) {
-            old_text
+    let recall_target = m
+        .recall_target_server_id
+        .or_else(|| extract_recall_newmsgid(m.msg_type, &m.raw_json, &m.text));
+
+    let msg_id = if let Some((id, old_key, old_msg_type, old_recalled, old_text, old_fwd)) =
+        existing
+    {
+        let incoming_is_recall = m.recalled
+            || (!matches!(old_msg_type, 10000 | 10002) && matches!(m.msg_type, 10000 | 10002))
+            || recall_target.is_some_and(|target| {
+                m.server_id == Some(target) || old_key == format!("srv:{}:{target}", m.room_id)
+            });
+        let merged_msg_key = if old_key.starts_with("srv:") && !m.msg_key.starts_with("srv:") {
+            old_key
+        } else {
+            m.msg_key.clone()
+        };
+        let merged_recalled = (old_recalled != 0 || incoming_is_recall) as i64;
+        // Never overwrite archived message content (including empty text on media rows)
+        // with an in-place recall notice or empty string.
+        let merged_text = if incoming_is_recall {
+            if matches!(old_msg_type, 10000 | 10002) && old_text.is_empty() && !m.text.is_empty() {
+                m.text.clone()
+            } else {
+                old_text
+            }
         } else if !m.text.is_empty() {
             m.text.clone()
         } else {
             old_text
         };
-        let merged_fwd = m.forwarded_json.as_deref().or(old_fwd.as_deref());
+        let merged_fwd = if incoming_is_recall {
+            old_fwd.as_deref()
+        } else {
+            m.forwarded_json.as_deref().or(old_fwd.as_deref())
+        };
+        let preserve_raw = incoming_is_recall || m.raw_json.len() <= 2;
 
         tx.execute(
             "UPDATE messages SET
                msg_key = ?2,
                source_key = COALESCE(?3, source_key),
                server_id = COALESCE(?4, server_id),
-               sender = CASE WHEN length(?5) > 0 THEN ?5 ELSE sender END,
-               outgoing = CASE WHEN length(?5) > 0 THEN ?6 ELSE outgoing END,
+               sender = CASE WHEN (?11 = 0 OR length(sender) = 0) AND length(?5) > 0 THEN ?5 ELSE sender END,
+               outgoing = CASE WHEN (?11 = 0 OR length(sender) = 0) AND length(?5) > 0 THEN ?6 ELSE outgoing END,
                recalled = ?7,
                text = ?8,
                reply_to_key = COALESCE(?9, reply_to_key),
                forwarded_json = ?10,
-               raw_json = CASE WHEN ?11 = 1 AND length(raw_json) > 2 THEN raw_json ELSE ?12 END,
-               updated_ms = ?13
+               raw_json = CASE WHEN ?12 = 1 AND length(raw_json) > 2 THEN raw_json ELSE ?13 END,
+               updated_ms = ?14
              WHERE id = ?1",
             params![
                 id,
-                m.msg_key,
+                merged_msg_key,
                 m.source_key,
                 m.server_id,
                 m.sender,
@@ -4495,7 +4539,8 @@ fn upsert_message_tx(
                 merged_text,
                 m.reply_to_key,
                 merged_fwd,
-                m.recalled as i64,
+                incoming_is_recall as i64,
+                preserve_raw as i64,
                 m.raw_json,
                 now
             ],
@@ -4536,10 +4581,7 @@ fn upsert_message_tx(
     enqueue_dirty_tx(tx, "message", msg_id, "upsert")?;
 
     // Handle independent recall notice (msg_type = 10002 with <revokemsg><newmsgid>).
-    if let Some(target_srv) = m
-        .recall_target_server_id
-        .or_else(|| extract_recall_newmsgid(m.msg_type, &m.raw_json, &m.text))
-    {
+    if let Some(target_srv) = recall_target {
         let _ = mark_recalled_by_server_id_tx(tx, &m.room_id, target_srv, now)?;
     }
 
@@ -4578,7 +4620,13 @@ fn extract_recall_newmsgid(msg_type: i64, raw_json: &str, text: &str) -> Option<
         if let Some(start) = haystack.find("<newmsgid>") {
             let rest = &haystack[start + "<newmsgid>".len()..];
             if let Some(end) = rest.find("</newmsgid>") {
-                if let Ok(v) = rest[..end].trim().parse::<i64>() {
+                let inner = rest[..end].trim();
+                let inner = inner
+                    .strip_prefix("<![CDATA[")
+                    .and_then(|s| s.strip_suffix("]]>"))
+                    .unwrap_or(inner)
+                    .trim();
+                if let Ok(v) = inner.parse::<i64>() {
                     if v > 0 {
                         return Some(v);
                     }
