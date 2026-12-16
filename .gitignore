@@ -25,6 +25,8 @@ outbox/
 staged/
 collect.lock
 *.app/
+.build/
+.swiftpm/
 
 # Secrets, private exports, media, models, and logs
 *.key

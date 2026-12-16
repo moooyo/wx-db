@@ -510,9 +510,7 @@ final class SyncManager {
 
         // Concurrently drain stderr so pipe buffer saturation (16–64 KiB) can never deadlock watch.
         let errGroup = DispatchGroup()
-        let errLock = NSLock()
-        var errTail = Data()
-        let maxErrTailBytes = 32 * 1024
+        let errTailBox = LockedDataBuffer(maxBytes: 32 * 1024)
         errGroup.enter()
         DispatchQueue.global(qos: .utility).async { [weak self] in
             defer { errGroup.leave() }
@@ -521,12 +519,7 @@ final class SyncManager {
             while true {
                 let chunk = errHandle.availableData
                 if chunk.isEmpty { break }
-                errLock.lock()
-                errTail.append(chunk)
-                if errTail.count > maxErrTailBytes {
-                    errTail.removeFirst(errTail.count - maxErrTailBytes)
-                }
-                errLock.unlock()
+                errTailBox.append(chunk)
 
                 lineBuf.append(chunk)
                 while let nl = lineBuf.firstIndex(of: 0x0A) {
@@ -573,9 +566,7 @@ final class SyncManager {
                 }
             }
             errGroup.wait()
-            errLock.lock()
-            let errData = errTail
-            errLock.unlock()
+            let errData = errTailBox.snapshot()
             let errStr = String(data: errData, encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             proc.waitUntilExit()
@@ -1443,10 +1434,10 @@ final class SyncManager {
 
                 // Concurrently drain stdout and stderr so large output on either pipe never deadlocks.
                 let group = DispatchGroup()
-                var errData = Data()
+                let errBox = LockedDataBuffer()
                 group.enter()
                 DispatchQueue.global(qos: .utility).async {
-                    errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    errBox.set(errPipe.fileHandleForReading.readDataToEndOfFile())
                     group.leave()
                 }
                 let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
@@ -1457,10 +1448,41 @@ final class SyncManager {
                     returning: SubprocessResult(
                         exitCode: proc.terminationStatus,
                         stdout: String(data: outData, encoding: .utf8) ?? "",
-                        stderr: String(data: errData, encoding: .utf8) ?? ""
+                        stderr: String(data: errBox.snapshot(), encoding: .utf8) ?? ""
                     )
                 )
             }
         }
+    }
+}
+
+private final class LockedDataBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private let maxBytes: Int?
+    private var storage = Data()
+
+    init(maxBytes: Int? = nil) {
+        self.maxBytes = maxBytes
+    }
+
+    func append(_ chunk: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        storage.append(chunk)
+        if let maxBytes, storage.count > maxBytes {
+            storage.removeFirst(storage.count - maxBytes)
+        }
+    }
+
+    func set(_ data: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        storage = data
+    }
+
+    func snapshot() -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
     }
 }
