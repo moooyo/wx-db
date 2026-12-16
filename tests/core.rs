@@ -551,7 +551,6 @@ fn moments_transfers_avatars_announcements_and_reparse_messages() -> Result<()> 
         }),
         IngestRecord::SessionMeta(SessionMetaInput {
             room_id: "room_ann@chatroom".into(),
-            pinned_ts: Some(1_700_099_999),
             is_hidden: false,
             draft: Some("待发草稿".into()),
         }),
@@ -710,7 +709,11 @@ fn moments_transfers_avatars_announcements_and_reparse_messages() -> Result<()> 
     assert_eq!(db.list_solitaires(10)?.len(), 1);
     assert_eq!(db.list_friend_requests(10)?.len(), 1);
     assert_eq!(db.list_moment_notifications(10)?.len(), 1);
-    assert!(rooms[0].pinned_ts.is_some());
+    assert!(
+        rooms[0].pinned_ts.is_none(),
+        "SessionMeta ingest must not auto-pin conversations"
+    );
+    assert_eq!(rooms[0].draft.as_deref(), Some("待发草稿"));
     assert_eq!(rooms[0].member_count, 1);
 
     Ok(())
@@ -975,21 +978,26 @@ fn list_rooms_orders_by_latest_message_desc() -> Result<()> {
     };
 
     db.ingest_batch(&[
-        IngestRecord::SessionMeta(SessionMetaInput {
-            room_id: "room_pinned_old".into(),
-            pinned_ts: Some(1_900_000_000),
-            is_hidden: false,
-            draft: None,
-        }),
-        IngestRecord::SessionMeta(SessionMetaInput {
-            room_id: "room_pinned_mid".into(),
-            pinned_ts: Some(1_800_000_000),
-            is_hidden: false,
-            draft: None,
-        }),
         mk_msg("room_pinned_old", 1, 1_700_000_100),
         mk_msg("room_pinned_mid", 2, 1_700_000_500),
         mk_msg("room_unpinned_newest", 3, 1_700_000_900),
+    ])?;
+    db.set_room_pinned("room_pinned_old", true)?;
+    db.set_room_pinned("room_pinned_mid", true)?;
+
+    // SessionMeta updates (e.g. draft or hidden flag synced from WeChat) must neither add pins
+    // nor overwrite manual Web UI pins.
+    db.ingest_batch(&[
+        IngestRecord::SessionMeta(SessionMetaInput {
+            room_id: "room_pinned_old".into(),
+            is_hidden: false,
+            draft: Some("draft must not clear pin".into()),
+        }),
+        IngestRecord::SessionMeta(SessionMetaInput {
+            room_id: "room_unpinned_newest".into(),
+            is_hidden: false,
+            draft: Some("draft must not pin".into()),
+        }),
     ])?;
 
     let rooms = db.list_rooms(10)?;

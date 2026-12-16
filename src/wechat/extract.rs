@@ -1647,14 +1647,10 @@ fn extract_sessions(
     if !table_exists(conn, "SessionTable")? {
         return Ok(());
     }
-    let has_sort = column_exists(conn, "SessionTable", "sort_timestamp")?;
-    let has_last = column_exists(conn, "SessionTable", "last_timestamp")?;
     let has_hidden = column_exists(conn, "SessionTable", "is_hidden")?;
     let has_draft = column_exists(conn, "SessionTable", "draft")?;
     let sql = format!(
-        "SELECT username, {}, {}, {}, {} FROM SessionTable WHERE username IS NOT NULL",
-        if has_sort { "sort_timestamp" } else { "0" },
-        if has_last { "last_timestamp" } else { "0" },
+        "SELECT username, {}, {} FROM SessionTable WHERE username IS NOT NULL",
         if has_hidden { "is_hidden" } else { "0" },
         if has_draft { "draft" } else { "NULL" },
     );
@@ -1666,19 +1662,15 @@ fn extract_sessions(
             continue;
         }
         md5_to_room.insert(md5_hex(&u), u.clone());
-        let sort_ts: i64 = r.get::<_, Option<i64>>(1).ok().flatten().unwrap_or(0);
-        let last_ts: i64 = r.get::<_, Option<i64>>(2).ok().flatten().unwrap_or(0);
-        let is_hidden = r.get::<_, Option<i64>>(3).ok().flatten().unwrap_or(0) != 0;
+        let is_hidden = r.get::<_, Option<i64>>(1).ok().flatten().unwrap_or(0) != 0;
         let draft = r
-            .get::<_, Option<String>>(4)
+            .get::<_, Option<String>>(2)
             .ok()
             .flatten()
             .filter(|s| !s.trim().is_empty());
-        let pinned_ts = (sort_ts > last_ts && sort_ts > 0).then_some(sort_ts);
-        if pinned_ts.is_some() || is_hidden || draft.is_some() {
+        if is_hidden || draft.is_some() {
             records.push(IngestRecord::SessionMeta(SessionMetaInput {
                 room_id: u,
-                pinned_ts,
                 is_hidden,
                 draft,
             }));
@@ -3794,5 +3786,40 @@ mod tests {
         no_moov.extend_from_slice(&12u32.to_be_bytes());
         no_moov.extend_from_slice(b"mdat1234");
         assert!(!is_complete_mp4(&no_moov));
+    }
+
+    #[test]
+    fn extract_sessions_ignores_sort_timestamp_and_emits_only_hidden_or_draft() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE SessionTable (
+                username TEXT,
+                sort_timestamp INTEGER,
+                last_timestamp INTEGER,
+                is_hidden INTEGER,
+                draft TEXT
+            );
+            INSERT INTO SessionTable VALUES ('wxid_sort_gt_last', 1797435222, 1797434727, 0, '');
+            INSERT INTO SessionTable VALUES ('wxid_draft', 1797435000, 1797435000, 0, 'unsent');
+            INSERT INTO SessionTable VALUES ('wxid_hidden', 1797434000, 1797434000, 1, NULL);",
+        )?;
+        let mut md5_to_room = HashMap::new();
+        let mut records = Vec::new();
+        extract_sessions(&conn, &mut md5_to_room, &mut records)?;
+
+        assert_eq!(
+            md5_to_room.get(&md5_hex("wxid_sort_gt_last")).map(String::as_str),
+            Some("wxid_sort_gt_last")
+        );
+        assert_eq!(records.len(), 2);
+        let rooms: Vec<&str> = records
+            .iter()
+            .filter_map(|r| match r {
+                IngestRecord::SessionMeta(sm) => Some(sm.room_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rooms, vec!["wxid_draft", "wxid_hidden"]);
+        Ok(())
     }
 }

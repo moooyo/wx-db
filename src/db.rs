@@ -4609,8 +4609,6 @@ pub struct RoomMembersInput {
 pub struct SessionMetaInput {
     pub room_id: String,
     #[serde(default)]
-    pub pinned_ts: Option<i64>,
-    #[serde(default)]
     pub is_hidden: bool,
     #[serde(default)]
     pub draft: Option<String>,
@@ -6859,6 +6857,9 @@ fn upsert_room_members_tx(tx: &Transaction<'_>, rm: &RoomMembersInput, now: i64)
     Ok(())
 }
 
+/// Upsert session metadata (`is_hidden`, `draft`) from WeChat `session.db`.
+/// `contacts.pinned_ts` is intentionally untouched here because conversation pinning is
+/// managed exclusively from the Web UI via `set_room_pinned`.
 fn upsert_session_meta_tx(tx: &Transaction<'_>, sm: &SessionMetaInput, now: i64) -> Result<()> {
     let kind = if sm.room_id.ends_with("@chatroom") {
         "group"
@@ -6868,21 +6869,18 @@ fn upsert_session_meta_tx(tx: &Transaction<'_>, sm: &SessionMetaInput, now: i64)
         "person"
     };
     tx.execute(
-        "INSERT INTO contacts (handle, kind, pinned_ts, is_hidden, draft, updated_ms)
-         VALUES (?1, ?2, ?3, ?4, NULLIF(?5, ''), ?6)
+        "INSERT INTO contacts (handle, kind, is_hidden, draft, updated_ms)
+         VALUES (?1, ?2, ?3, NULLIF(?4, ''), ?5)
          ON CONFLICT(handle) DO UPDATE SET
-           pinned_ts = ?3,
-           is_hidden = ?4,
-           draft = NULLIF(?5, ''),
+           is_hidden = ?3,
+           draft = NULLIF(?4, ''),
            updated_ms = excluded.updated_ms
          WHERE
-           contacts.pinned_ts IS NOT ?3
-           OR contacts.is_hidden IS NOT ?4
-           OR contacts.draft IS NOT NULLIF(?5, '')",
+           contacts.is_hidden IS NOT ?3
+           OR contacts.draft IS NOT NULLIF(?4, '')",
         params![
             sm.room_id,
             kind,
-            sm.pinned_ts,
             sm.is_hidden as i64,
             sm.draft.as_deref().unwrap_or(""),
             now

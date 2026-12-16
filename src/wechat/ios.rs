@@ -8,7 +8,7 @@
 //! (`message_*.sqlite` with WCDB Zstd dictionary decompression), media (`Img/`, `ImgV2/`
 //! including Live Photo companion `.mp4`, `Audio/`, `Video/`, `OpenData/` including
 //! forwarded `.record_*` nested media), Moments (`wc/wc005_008.db`), emoticon packs/items
-//! (`Emoticon.sqlite`), pinned sessions (`session.db`), transfer/red-envelope status rows
+//! (`Emoticon.sqlite`), transfer/red-envelope status rows
 //! (`MM.sqlite` `Message*BizExtTable*`), and friend requests (`Hello_*`).
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -34,7 +34,7 @@ use crate::{
     db::{
         now_ms, ArchiveDb, ArticleInput, AttachmentInput, ContactInput, EmoticonInput,
         EmoticonPackageInput, FriendRequestInput, IngestRecord, MessageInput, MomentInput,
-        RoomMembersInput, SessionMetaInput, TransferInput,
+        RoomMembersInput, TransferInput,
     },
     objects, search,
     wechat::{
@@ -329,7 +329,6 @@ pub struct IosImportReport {
     pub contacts_extracted: usize,
     pub moments_extracted: usize,
     pub emoticons_extracted: usize,
-    pub sessions_extracted: usize,
     pub brand_timeline_extracted: usize,
     pub transfers_extracted: usize,
     pub friend_requests_extracted: usize,
@@ -431,7 +430,6 @@ pub fn ios_collect_standalone(
         contacts_extracted: 0,
         moments_extracted: 0,
         emoticons_extracted: 0,
-        sessions_extracted: 0,
         brand_timeline_extracted: 0,
         transfers_extracted: 0,
         friend_requests_extracted: 0,
@@ -458,11 +456,9 @@ pub fn ios_collect_standalone(
     }
 
     if !state.extras_done || force {
-        let (extra_records, moments_cnt, emoticons_cnt, sessions_cnt) =
-            load_ios_extras(&idx, tmp.path())?;
+        let (extra_records, moments_cnt, emoticons_cnt) = load_ios_extras(&idx, tmp.path())?;
         report.moments_extracted = moments_cnt;
         report.emoticons_extracted = emoticons_cnt;
-        report.sessions_extracted = sessions_cnt;
         if !extra_records.is_empty() {
             db.ingest_batch(&extra_records)?;
             report.batches_delivered += 1;
@@ -641,7 +637,6 @@ pub fn ios_sync_to_remote(
         contacts_extracted: 0,
         moments_extracted: 0,
         emoticons_extracted: 0,
-        sessions_extracted: 0,
         brand_timeline_extracted: 0,
         transfers_extracted: 0,
         friend_requests_extracted: 0,
@@ -701,11 +696,9 @@ pub fn ios_sync_to_remote(
     }
 
     if !state.extras_done || force {
-        let (extra_records, moments_cnt, emoticons_cnt, sessions_cnt) =
-            load_ios_extras(&idx, tmp.path())?;
+        let (extra_records, moments_cnt, emoticons_cnt) = load_ios_extras(&idx, tmp.path())?;
         report.moments_extracted = moments_cnt;
         report.emoticons_extracted = emoticons_cnt;
-        report.sessions_extracted = sessions_cnt;
         if !extra_records.is_empty() {
             write_outbox_batch(&outbox_dir, &extra_records)?;
             report.batches_delivered += deliver_spool_batches(
@@ -717,8 +710,8 @@ pub fn ios_sync_to_remote(
                 no_index,
             )?;
             eprintln!(
-                "[ios-sync] synced extras: {} moments, {} emoticons, {} sessions",
-                moments_cnt, emoticons_cnt, sessions_cnt
+                "[ios-sync] synced extras: {} moments, {} emoticons",
+                moments_cnt, emoticons_cnt
             );
         }
         state.extras_done = true;
@@ -1847,18 +1840,17 @@ fn load_ios_contacts(
 }
 
 // ---------------------------------------------------------------------------
-// Extras: Moments (`wc005_008.db`), Emoticons (`Emoticon.sqlite`), Sessions (`session.db`)
+// Extras: Moments (`wc005_008.db`), Emoticons (`Emoticon.sqlite`)
 // ---------------------------------------------------------------------------
 
 fn load_ios_extras(
     idx: &IosBackupIndex,
     tmp_dir: &Path,
-) -> Result<(Vec<IngestRecord>, usize, usize, usize)> {
+) -> Result<(Vec<IngestRecord>, usize, usize)> {
     let mut records = Vec::new();
     let moments_cnt = load_ios_moments(idx, tmp_dir, &mut records)?;
     let emoticons_cnt = load_ios_emoticons(idx, tmp_dir, &mut records)?;
-    let sessions_cnt = load_ios_sessions(idx, tmp_dir, &mut records)?;
-    Ok((records, moments_cnt, emoticons_cnt, sessions_cnt))
+    Ok((records, moments_cnt, emoticons_cnt))
 }
 
 fn load_ios_moments(
@@ -2272,51 +2264,6 @@ fn load_ios_emoticons(
         }
     }
 
-    Ok(count)
-}
-
-fn load_ios_sessions(
-    idx: &IosBackupIndex,
-    tmp_dir: &Path,
-    out: &mut Vec<IngestRecord>,
-) -> Result<usize> {
-    let Some(sdb) = &idx.session_db else {
-        return Ok(0);
-    };
-    let conn = open_ios_sqlite(sdb, tmp_dir)?;
-    if !table_exists(&conn, "SessionAbstract")? {
-        return Ok(0);
-    }
-    let mut st = conn.prepare(
-        "SELECT UsrName, CreateTime, ConIntRes1 FROM SessionAbstract WHERE UsrName IS NOT NULL",
-    )?;
-    let mut rows = st.query([])?;
-    let mut count = 0usize;
-    while let Some(r) = rows.next()? {
-        let room_id: String = r.get::<_, Option<String>>(0)?.unwrap_or_default();
-        if room_id.is_empty() {
-            continue;
-        }
-        let create_time: i64 = r.get::<_, Option<i64>>(1)?.unwrap_or(0);
-        let flag1: i64 = r.get::<_, Option<i64>>(2)?.unwrap_or(0);
-        // On iOS WeChat, pinned sessions have a future-shifted CreateTime or ConIntRes1 flag.
-        let pinned_ts = if flag1 > 1 {
-            Some(flag1)
-        } else if create_time > 1_900_000_000 {
-            Some(create_time)
-        } else {
-            None
-        };
-        if pinned_ts.is_some() {
-            out.push(IngestRecord::SessionMeta(SessionMetaInput {
-                room_id,
-                pinned_ts,
-                is_hidden: false,
-                draft: None,
-            }));
-            count += 1;
-        }
-    }
     Ok(count)
 }
 

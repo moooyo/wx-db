@@ -92,7 +92,7 @@ Each item includes `room_id`, `title`, `kind`, `avatar_sha256`, `announcement`, 
 
 ### `POST /api/rooms/{room_id}/pin`
 
-Pins or unpins a conversation by updating `contacts.pinned_ts`. Body: `{ "pinned": true | false }`. Response: `{ "ok": true, "room_id": "...", "pinned_ts": <int | null> }`.
+Pins or unpins a conversation in the Web UI by updating `contacts.pinned_ts` (Web-managed only; WeChat sync does not modify pinned state). Body: `{ "pinned": true | false }`. Response: `{ "ok": true, "room_id": "...", "pinned_ts": <int | null> }`.
 
 ### `GET /api/directory`
 
