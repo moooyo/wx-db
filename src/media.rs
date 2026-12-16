@@ -474,15 +474,62 @@ fn transcode_silk_to_opus(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn transcode_image_to_webp(src: &Path, dst: &Path) -> Result<()> {
-    let mut head = [0u8; 4];
-    let is_raw_hevc = File::open(src)
-        .and_then(|mut f| f.read(&mut head))
-        .map(|n| {
-            (n >= 4 && head == [0x00, 0x00, 0x00, 0x01])
-                || (n >= 3 && head[..3] == [0x00, 0x00, 0x01])
+/// Locate the start of the real Annex-B HEVC bitstream (VPS `0x40` or SPS `0x42` NAL unit).
+///
+/// Some legacy WeChat WXGF blobs carry a leading ICC color profile containing a spurious
+/// `00 00 00 01` byte sequence before the real HEVC VPS/SPS header. When `data` already starts
+/// with a VPS/SPS/PPS/AUD NAL unit, returns `Some(0)`; otherwise scans the first 16 KiB for the
+/// real VPS/SPS start code.
+pub fn raw_hevc_nal_offset(data: &[u8]) -> Option<usize> {
+    if data.len() >= 5
+        && data[..4] == [0x00, 0x00, 0x00, 0x01]
+        && matches!(data[4], 0x40 | 0x42 | 0x44 | 0x46)
+    {
+        return Some(0);
+    }
+    let scan_end = data.len().min(16_384);
+    let head = &data[..scan_end];
+    head.windows(5)
+        .position(|w| w == [0x00, 0x00, 0x00, 0x01, 0x40])
+        .or_else(|| {
+            head.windows(5)
+                .position(|w| w == [0x00, 0x00, 0x00, 0x01, 0x42])
         })
-        .unwrap_or(false);
+}
+
+fn transcode_image_to_webp(src: &Path, dst: &Path) -> Result<()> {
+    use std::io::Write as _;
+    let mut head = [0u8; 5];
+    let head_len = File::open(src)
+        .and_then(|mut f| f.read(&mut head))
+        .unwrap_or(0);
+    let is_raw_hevc = (head_len >= 4 && head[..4] == [0x00, 0x00, 0x00, 0x01])
+        || (head_len >= 3 && head[..3] == [0x00, 0x00, 0x01]);
+    if is_raw_hevc
+        && !(head_len >= 5
+            && head[..4] == [0x00, 0x00, 0x00, 0x01]
+            && matches!(head[4], 0x40 | 0x42 | 0x44 | 0x46))
+    {
+        let raw = fs::read(src)?;
+        if let Some(pos) = raw_hevc_nal_offset(&raw).filter(|&p| p > 0) {
+            let mut child = Command::new("ffmpeg")
+                .args(["-y", "-loglevel", "error", "-f", "hevc", "-i", "pipe:0"])
+                .args(["-frames:v", "1", "-update", "1"])
+                .arg(dst)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(&raw[pos..]);
+            }
+            let ff = child.wait()?;
+            if !ff.success() {
+                anyhow::bail!("ffmpeg webp encode failed");
+            }
+            return Ok(());
+        }
+    }
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-y", "-loglevel", "error"]);
     if is_raw_hevc {
@@ -686,5 +733,18 @@ mod tests {
         let granule = u64::from_le_bytes(ogg[last_pos + 6..last_pos + 14].try_into().unwrap());
         assert_eq!(granule, 1920);
         Ok(())
+    }
+
+    #[test]
+    fn raw_hevc_nal_offset_skips_leading_icc_profile_prefix() {
+        // Normal HEVC VPS at byte 0.
+        let direct = [0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01];
+        assert_eq!(raw_hevc_nal_offset(&direct), Some(0));
+
+        // Legacy WXGF blob starting with spurious `00 00 00 01 16 CC XYZ ` ICC profile before VPS.
+        let mut icc_prefixed = vec![0x00, 0x00, 0x00, 0x01, 0x16, 0xCC, b'X', b'Y', b'Z', b' '];
+        icc_prefixed.resize(2375, 0x00);
+        icc_prefixed.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01]);
+        assert_eq!(raw_hevc_nal_offset(&icc_prefixed), Some(2375));
     }
 }

@@ -392,6 +392,7 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
             limit: 10,
             force: false,
             retry_errors: false,
+            retry_stale_empty: false,
             min_bytes: 1,
             concurrency: 4,
             no_index: false,

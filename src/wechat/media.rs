@@ -233,23 +233,35 @@ fn maybe_unwrap_wxgf(bytes: Vec<u8>, mime: &'static str) -> Result<(Vec<u8>, &'s
     if mime != "application/x-wxgf" {
         return Ok((bytes, mime));
     }
-    // Check first 4 KiB for embedded JPG or PNG.
-    let scan_end = bytes.len().min(4096);
-    if let Some(pos) = find_subslice(&bytes[..scan_end], &[0xFF, 0xD8, 0xFF]) {
+    // Check first 16 KiB (wide enough to skip embedded Display P3 / ICC profiles) for JPG/PNG/HEVC.
+    let scan_end = bytes.len().min(16_384);
+    let header = &bytes[..scan_end];
+    if let Some(pos) = find_jpeg_start(header) {
         return Ok((bytes[pos..].to_vec(), "image/jpeg"));
     }
-    if let Some(pos) = find_subslice(&bytes[..scan_end], &[0x89, 0x50, 0x4E, 0x47]) {
+    if let Some(pos) = find_subslice(header, &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
         return Ok((bytes[pos..].to_vec(), "image/png"));
     }
-    // Extract raw HEVC bitstream (prefer real VPS/SPS NAL start code over earlier header bytes).
-    if let Some(pos) = find_subslice(&bytes[..scan_end], &[0x00, 0x00, 0x00, 0x01, 0x40])
-        .or_else(|| find_subslice(&bytes[..scan_end], &[0x00, 0x00, 0x00, 0x01, 0x42]))
-        .or_else(|| find_subslice(&bytes[..scan_end], &[0x00, 0x00, 0x00, 0x01]))
-        .or_else(|| find_subslice(&bytes[..scan_end], &[0x00, 0x00, 0x01]))
+    // Extract raw HEVC bitstream (prefer real VPS/SPS NAL start code over earlier header/ICC bytes).
+    if let Some(pos) = find_subslice(header, &[0x00, 0x00, 0x00, 0x01, 0x40])
+        .or_else(|| find_subslice(header, &[0x00, 0x00, 0x00, 0x01, 0x42]))
+        .or_else(|| find_subslice(header, &[0x00, 0x00, 0x00, 0x01]))
+        .or_else(|| find_subslice(header, &[0x00, 0x00, 0x01]))
     {
         return Ok((bytes[pos..].to_vec(), "video/hevc"));
     }
     Ok((bytes, "application/x-wxgf"))
+}
+
+/// Match `FF D8 FF <marker>` where `<marker>` is a real JPEG segment marker (APP0..APP15, DQT,
+/// COM, SOF0, SOF2) so random `FF D8 FF` bytes inside HEVC/ICC payloads are not mis-sliced as JPEG.
+fn find_jpeg_start(haystack: &[u8]) -> Option<usize> {
+    haystack.windows(4).position(|w| {
+        w[0] == 0xFF
+            && w[1] == 0xD8
+            && w[2] == 0xFF
+            && matches!(w[3], 0xE0..=0xEF | 0xDB | 0xFE | 0xC0 | 0xC2)
+    })
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -508,6 +520,18 @@ mod tests {
         let (dec_png, mime_png) = decode_dat(&v2_png, Some(v2_key), Some(0x42))?;
         assert_eq!(mime_png, "image/png");
         assert_eq!(&dec_png[8..12], &[0xAE, 0x42, 0x60, 0x82]);
+
+        // 6. WXGF with >4 KiB ICC profile containing spurious `00 00 00 01` and `FF D8 FF 2C`
+        //    bytes must skip both and slice cleanly at the real HEVC VPS (`00 00 00 01 40 01`).
+        let mut wxgf_icc = b"wxgf\x00\x01\x02\x03".to_vec();
+        wxgf_icc.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x16, 0xCC, b'X', b'Y', b'Z', b' ']);
+        wxgf_icc.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0x2C, 0x64, 0xA0]); // random non-JPEG marker
+        wxgf_icc.resize(5000, 0xAA);
+        let hevc_payload = [0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, 0xFF];
+        wxgf_icc.extend_from_slice(&hevc_payload);
+        let (dec_hevc, mime_hevc) = decode_dat(&wxgf_icc, None, None)?;
+        assert_eq!(mime_hevc, "video/hevc");
+        assert_eq!(dec_hevc, hevc_payload);
         Ok(())
     }
 }

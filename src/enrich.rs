@@ -30,6 +30,8 @@ pub struct EnrichOptions {
     pub force: bool,
     /// Retry only previously failed (`err:...`) blobs recorded in `enrich_attempts`.
     pub retry_errors: bool,
+    /// Retry previously `empty` blobs recorded with a different (or NULL) `model` than `opts.model`.
+    pub retry_stale_empty: bool,
     pub min_bytes: u64,
     pub concurrency: usize,
     /// Skip enqueuing `index_dirty` and running Tantivy `sync_dirty` during bulk backfill
@@ -162,8 +164,8 @@ fn validate_options(opts: &EnrichOptions) -> Result<()> {
         "specify either --cmd <command-template-with-{{file}}> or --endpoint <http-url>"
     );
     ensure!(
-        !(opts.force && opts.retry_errors),
-        "--force and --retry-errors cannot be used together"
+        !(opts.force && (opts.retry_errors || opts.retry_stale_empty)),
+        "--force cannot be combined with --retry-errors or --retry-stale-empty"
     );
     Ok(())
 }
@@ -181,69 +183,107 @@ fn select_candidates(db: &ArchiveDb, opts: &EnrichOptions) -> Result<Vec<(String
         |r| r.get(0),
     )?;
 
-    let shas: Vec<String> = if opts.retry_errors {
+    let shas: Vec<String> = if opts.retry_errors || opts.retry_stale_empty {
         if !has_attempts_table {
             return Ok(Vec::new());
         }
+        let attempt_filter = match (opts.retry_errors, opts.retry_stale_empty) {
+            (true, true) => format!(
+                "(ea.outcome LIKE 'err:%' OR (ea.outcome = 'empty' AND ea.model IS NOT :model AND {null_col} IS NULL))"
+            ),
+            (true, false) => "ea.outcome LIKE 'err:%'".to_string(),
+            (false, true) => {
+                format!("ea.outcome = 'empty' AND ea.model IS NOT :model AND {null_col} IS NULL")
+            }
+            (false, false) => unreachable!(),
+        };
         if opts.since.is_none() && opts.room.is_none() {
-            let mut stmt = db.conn().prepare(
+            let sql = format!(
                 "SELECT ea.blob_sha256
                  FROM enrich_attempts ea
                  CROSS JOIN blobs b ON b.sha256 = ea.blob_sha256
-                 WHERE ea.kind = ?3
-                   AND ea.outcome LIKE 'err:%'
+                 WHERE ea.kind = :kind
+                   AND {attempt_filter}
                    AND b.status = 'present'
-                   AND b.bytes >= ?1
+                   AND b.bytes >= :min_bytes
                    AND EXISTS (
                        SELECT 1 FROM message_attachments ma
                        WHERE ma.blob_sha256 = ea.blob_sha256
                          AND ma.blob_sha256 IS NOT NULL
-                         AND ma.role = ?2
+                         AND ma.role = :role
                    )
                  ORDER BY ea.attempted_ms ASC, ea.blob_sha256 ASC
-                 LIMIT ?4",
-            )?;
-            let rows = stmt.query_map(
-                rusqlite::params![
-                    opts.min_bytes as i64,
-                    role_filter,
-                    opts.kind,
-                    opts.limit as i64,
-                ],
-                |r| r.get::<_, String>(0),
-            )?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()?
+                 LIMIT :limit"
+            );
+            let mut stmt = db.conn().prepare(&sql)?;
+            let mut rows = if opts.retry_stale_empty {
+                stmt.query(rusqlite::named_params! {
+                    ":kind": &opts.kind,
+                    ":model": &opts.model,
+                    ":min_bytes": opts.min_bytes as i64,
+                    ":role": role_filter,
+                    ":limit": opts.limit as i64,
+                })?
+            } else {
+                stmt.query(rusqlite::named_params! {
+                    ":kind": &opts.kind,
+                    ":min_bytes": opts.min_bytes as i64,
+                    ":role": role_filter,
+                    ":limit": opts.limit as i64,
+                })?
+            };
+            let mut out = Vec::with_capacity(opts.limit.min(1024));
+            while let Some(r) = rows.next()? {
+                out.push(r.get::<_, String>(0)?);
+            }
+            out
         } else {
-            let mut stmt = db.conn().prepare(
+            let sql = format!(
                 "SELECT ea.blob_sha256
                  FROM enrich_attempts ea
                  CROSS JOIN blobs b ON b.sha256 = ea.blob_sha256
                  JOIN message_attachments ma ON ma.blob_sha256 = ea.blob_sha256
                  JOIN messages m ON m.id = ma.message_id
-                 WHERE ea.kind = ?5
-                   AND ea.outcome LIKE 'err:%'
+                 WHERE ea.kind = :kind
+                   AND {attempt_filter}
                    AND ma.blob_sha256 IS NOT NULL
                    AND b.status = 'present'
-                   AND b.bytes >= ?1
-                   AND ma.role = ?2
-                   AND (?3 = 0 OR m.sent_ts >= ?3)
-                   AND (?4 = '' OR m.room_id = ?4)
+                   AND b.bytes >= :min_bytes
+                   AND ma.role = :role
+                   AND (:since = 0 OR m.sent_ts >= :since)
+                   AND (:room = '' OR m.room_id = :room)
                  GROUP BY ea.blob_sha256
                  ORDER BY ea.attempted_ms ASC, ea.blob_sha256 ASC
-                 LIMIT ?6",
-            )?;
-            let rows = stmt.query_map(
-                rusqlite::params![
-                    opts.min_bytes as i64,
-                    role_filter,
-                    opts.since.unwrap_or(0),
-                    opts.room.as_deref().unwrap_or(""),
-                    opts.kind,
-                    opts.limit as i64,
-                ],
-                |r| r.get::<_, String>(0),
-            )?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()?
+                 LIMIT :limit"
+            );
+            let mut stmt = db.conn().prepare(&sql)?;
+            let since_val = opts.since.unwrap_or(0);
+            let room_val = opts.room.as_deref().unwrap_or("");
+            let mut rows = if opts.retry_stale_empty {
+                stmt.query(rusqlite::named_params! {
+                    ":kind": &opts.kind,
+                    ":model": &opts.model,
+                    ":min_bytes": opts.min_bytes as i64,
+                    ":role": role_filter,
+                    ":since": since_val,
+                    ":room": room_val,
+                    ":limit": opts.limit as i64,
+                })?
+            } else {
+                stmt.query(rusqlite::named_params! {
+                    ":kind": &opts.kind,
+                    ":min_bytes": opts.min_bytes as i64,
+                    ":role": role_filter,
+                    ":since": since_val,
+                    ":room": room_val,
+                    ":limit": opts.limit as i64,
+                })?
+            };
+            let mut out = Vec::with_capacity(opts.limit.min(1024));
+            while let Some(r) = rows.next()? {
+                out.push(r.get::<_, String>(0)?);
+            }
+            out
         }
     } else if opts.since.is_none() && opts.room.is_none() {
         // Fast path: scan `message_attachments` in reverse PK (`message_id DESC`) order and probe
@@ -713,15 +753,38 @@ fn is_hevc_or_heic(path: &Path) -> bool {
 }
 
 fn decode_image_to_png(src: &Path) -> Result<tempfile::NamedTempFile> {
-    let mut head = [0u8; 4];
-    let is_raw_hevc = fs::File::open(src)
+    use std::io::Write as _;
+    let mut head = [0u8; 5];
+    let head_len = fs::File::open(src)
         .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
-        .map(|n| {
-            (n >= 4 && head == [0x00, 0x00, 0x00, 0x01])
-                || (n >= 3 && head[..3] == [0x00, 0x00, 0x01])
-        })
-        .unwrap_or(false);
+        .unwrap_or(0);
+    let is_raw_hevc = (head_len >= 4 && head[..4] == [0x00, 0x00, 0x00, 0x01])
+        || (head_len >= 3 && head[..3] == [0x00, 0x00, 0x01]);
     let png_tmp = tempfile::Builder::new().suffix(".png").tempfile()?;
+    if is_raw_hevc
+        && !(head_len >= 5
+            && head[..4] == [0x00, 0x00, 0x00, 0x01]
+            && matches!(head[4], 0x40 | 0x42 | 0x44 | 0x46))
+    {
+        let raw = fs::read(src)?;
+        if let Some(pos) = crate::media::raw_hevc_nal_offset(&raw).filter(|&p| p > 0) {
+            let mut child = Command::new("ffmpeg")
+                .args(["-y", "-loglevel", "error", "-f", "hevc", "-i", "pipe:0"])
+                .args(["-frames:v", "1", "-update", "1"])
+                .arg(png_tmp.path())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .context("failed to invoke ffmpeg")?;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(&raw[pos..]);
+            }
+            let ff = child.wait().context("failed to wait for ffmpeg")?;
+            ensure!(ff.success(), "ffmpeg PNG conversion exited with {ff}");
+            return Ok(png_tmp);
+        }
+    }
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-y", "-loglevel", "error"]);
     if is_raw_hevc {
@@ -804,6 +867,7 @@ mod tests {
             limit: 10,
             force: false,
             retry_errors: false,
+            retry_stale_empty: false,
             min_bytes: 1,
             concurrency: 2,
             no_index: false,
@@ -969,6 +1033,7 @@ mod tests {
             limit: 10,
             force: true,
             retry_errors: true,
+            retry_stale_empty: false,
             min_bytes: 1,
             concurrency: 1,
             no_index: true,
@@ -988,6 +1053,7 @@ mod tests {
                 limit: 10,
                 force: false,
                 retry_errors: false,
+                retry_stale_empty: false,
                 min_bytes: 1,
                 concurrency: 2,
                 no_index: true,
@@ -1014,6 +1080,7 @@ mod tests {
                 limit: 10,
                 force: false,
                 retry_errors: false,
+                retry_stale_empty: false,
                 min_bytes: 1,
                 concurrency: 1,
                 no_index: true,
@@ -1112,6 +1179,7 @@ mod tests {
                 limit: 10,
                 force: false,
                 retry_errors: true,
+                retry_stale_empty: false,
                 min_bytes: 1,
                 concurrency: 2,
                 no_index: true,
@@ -1136,6 +1204,7 @@ mod tests {
                 limit: 10,
                 force: false,
                 retry_errors: true,
+                retry_stale_empty: false,
                 min_bytes: 1,
                 concurrency: 2,
                 no_index: true,
@@ -1158,6 +1227,7 @@ mod tests {
                 limit: 10,
                 force: false,
                 retry_errors: true,
+                retry_stale_empty: false,
                 min_bytes: 1,
                 concurrency: 2,
                 no_index: true,
@@ -1234,6 +1304,214 @@ mod tests {
         )?;
         assert_eq!(outcome, "empty");
         assert!(model.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retry_stale_empty_reprocesses_only_older_or_null_model_empty_attempts() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().to_path_buf();
+
+        let (sha_null_model_recovers, sha_old_model_stays_empty, sha_same_model_empty, sha_err, sha_untouched) = {
+            let mut db = ArchiveDb::init(&root, "personal")?;
+            let mut add_img = |idx: i64, payload: &[u8]| -> Result<String> {
+                let (sha, len) = objects::put_bytes(db.paths(), payload)?;
+                db.ingest_batch(&[IngestRecord::Message(MessageInput {
+                    msg_key: format!("srv:room_m:{idx}"),
+                    source_key: None,
+                    room_id: "room_m".into(),
+                    sender: "wxid_a".into(),
+                    server_id: Some(idx),
+                    msg_type: 3,
+                    sub_type: 0,
+                    sent_ts: 1_700_000_000 + idx,
+                    sort_seq: idx,
+                    outgoing: false,
+                    recalled: false,
+                    text: String::new(),
+                    reply_to_key: None,
+                    forwarded_json: None,
+                    recall_target_server_id: None,
+                    raw_json: "{}".into(),
+                    attachments: vec![AttachmentInput {
+                        slot: "main".into(),
+                        role: "image".into(),
+                        quality: "original".into(),
+                        blob_sha256: Some(sha.clone()),
+                        thumb_sha256: None,
+                        bytes: Some(len),
+                        mime: Some("image/png".into()),
+                        filename: None,
+                        duration_ms: None,
+                        width: None,
+                        height: None,
+                    }],
+                })])?;
+                Ok(sha)
+            };
+
+            let s1 = add_img(1, b"STALE:RECOVER")?;
+            let s2 = add_img(2, b"STALE:STILL_EMPTY")?;
+            let s3 = add_img(3, b"SAME:SHOULD_NOT_RUN")?;
+            let s4 = add_img(4, b"ERR:RECOVER")?;
+            let s5 = add_img(5, b"UNTOUCHED:SHOULD_NOT_RUN")?;
+
+            // Seed enrich_attempts directly with NULL model, older model, current model, and err.
+            db.conn().execute(
+                "INSERT INTO enrich_attempts (kind, blob_sha256, outcome, model, attempted_ms)
+                 VALUES ('ocr', ?1, 'empty', NULL, 100),
+                        ('ocr', ?2, 'empty', 'pp-ocrv5', 200),
+                        ('ocr', ?3, 'empty', 'pp-ocrv6', 300),
+                        ('ocr', ?4, 'err:timeout', 'pp-ocrv5', 400)",
+                rusqlite::params![&s1, &s2, &s3, &s4],
+            )?;
+            (s1, s2, s3, s4, s5)
+        };
+
+        let script = root.join("model_v6.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\n\
+             CONTENT=$(cat \"$1\")\n\
+             case \"$CONTENT\" in\n\
+               STALE:RECOVER) echo '{\"text\":\"新模型识别出的文字\"}' ;;\n\
+               STALE:STILL_EMPTY) echo '{\"text\":\"\"}' ;;\n\
+               ERR:RECOVER) echo '{\"text\":\"报错恢复文字\"}' ;;\n\
+               *) echo 'unexpected invocation' >&2; exit 2 ;;\n\
+             esac\n",
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+        }
+
+        // Reject `--force` + `--retry-stale-empty`.
+        assert!(run_enrich_lock_free(
+            &root,
+            &EnrichOptions {
+                kind: "ocr".into(),
+                cmd: Some(format!("{} {{file}}", script.display())),
+                endpoint: None,
+                model: "pp-ocrv6".into(),
+                since: None,
+                room: None,
+                limit: 10,
+                force: true,
+                retry_errors: false,
+                retry_stale_empty: true,
+                min_bytes: 1,
+                concurrency: 1,
+                no_index: true,
+            }
+        )
+        .await
+        .is_err());
+
+        // Pass 1: `--retry-stale-empty --model pp-ocrv6` must select ONLY s1 (NULL model) and s2 (pp-ocrv5).
+        // s3 (already pp-ocrv6), s4 (err), and s5 (untouched) must NOT be touched.
+        let rep1 = run_enrich_lock_free(
+            &root,
+            &EnrichOptions {
+                kind: "ocr".into(),
+                cmd: Some(format!("{} {{file}}", script.display())),
+                endpoint: None,
+                model: "pp-ocrv6".into(),
+                since: None,
+                room: None,
+                limit: 10,
+                force: false,
+                retry_errors: false,
+                retry_stale_empty: true,
+                min_bytes: 1,
+                concurrency: 2,
+                no_index: true,
+            },
+        )
+        .await?;
+        assert_eq!(rep1.scanned, 2);
+        assert_eq!(rep1.enriched, 1);
+        assert_eq!(rep1.skipped_empty, 1);
+        assert_eq!(rep1.failed, 0);
+
+        // Pass 2: running `--retry-stale-empty --model pp-ocrv6` again scans 0 because s1 is now
+        // enriched and s2's `empty` row was stamped with `model = 'pp-ocrv6'`.
+        let rep2 = run_enrich_lock_free(
+            &root,
+            &EnrichOptions {
+                kind: "ocr".into(),
+                cmd: Some(format!("{} {{file}}", script.display())),
+                endpoint: None,
+                model: "pp-ocrv6".into(),
+                since: None,
+                room: None,
+                limit: 10,
+                force: false,
+                retry_errors: false,
+                retry_stale_empty: true,
+                min_bytes: 1,
+                concurrency: 2,
+                no_index: true,
+            },
+        )
+        .await?;
+        assert_eq!(rep2.scanned, 0);
+
+        // Pass 3: combining `--retry-errors --retry-stale-empty --model pp-ocrv7` picks up
+        // BOTH `s4` (err) AND `s2` (empty under pp-ocrv6 != pp-ocrv7) — wait, s3 would also match
+        // pp-ocrv7 so test combined with `--model pp-ocrv6` first to confirm only `s4` runs!
+        let rep3 = run_enrich_lock_free(
+            &root,
+            &EnrichOptions {
+                kind: "ocr".into(),
+                cmd: Some(format!("{} {{file}}", script.display())),
+                endpoint: None,
+                model: "pp-ocrv6".into(),
+                since: None,
+                room: None,
+                limit: 10,
+                force: false,
+                retry_errors: true,
+                retry_stale_empty: true,
+                min_bytes: 1,
+                concurrency: 2,
+                no_index: true,
+            },
+        )
+        .await?;
+        assert_eq!(rep3.scanned, 1);
+        assert_eq!(rep3.enriched, 1);
+
+        let ro = ArchiveDb::open_readonly(&root)?;
+        let t1: Option<String> = ro.conn().query_row(
+            "SELECT ocr_text FROM blobs WHERE sha256 = ?1",
+            [&sha_null_model_recovers],
+            |r| r.get(0),
+        )?;
+        assert_eq!(t1.as_deref(), Some("新模型识别出的文字"));
+
+        let (o2, m2): (String, Option<String>) = ro.conn().query_row(
+            "SELECT outcome, model FROM enrich_attempts WHERE kind = 'ocr' AND blob_sha256 = ?1",
+            [&sha_old_model_stays_empty],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(o2, "empty");
+        assert_eq!(m2.as_deref(), Some("pp-ocrv6"));
+
+        let t4: Option<String> = ro.conn().query_row(
+            "SELECT ocr_text FROM blobs WHERE sha256 = ?1",
+            [&sha_err],
+            |r| r.get(0),
+        )?;
+        assert_eq!(t4.as_deref(), Some("报错恢复文字"));
+
+        let t5: Option<String> = ro.conn().query_row(
+            "SELECT ocr_text FROM blobs WHERE sha256 = ?1",
+            [&sha_untouched],
+            |r| r.get(0),
+        )?;
+        assert!(t5.is_none());
+        let _ = sha_same_model_empty;
         Ok(())
     }
 }
