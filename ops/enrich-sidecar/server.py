@@ -45,7 +45,7 @@ WHISPER_PROMPT = os.environ.get(
     _DEFAULT_ZH_PROMPT if WHISPER_LANG.lower().startswith("zh") else "",
 )
 
-OCR_VERSION_STR = os.environ.get("OCR_VERSION", "PP-OCRv5").strip()
+OCR_VERSION_STR = os.environ.get("OCR_VERSION", "PP-OCRv6").strip()
 OCR_ENGINE_STR = os.environ.get("OCR_ENGINE", "onnxruntime").strip().lower()
 OCR_WORKERS = max(1, int(os.environ.get("OCR_WORKERS", "8")))
 OCR_INTRA_THREADS = max(1, int(os.environ.get("OCR_INTRA_THREADS", "1")))
