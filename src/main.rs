@@ -296,6 +296,21 @@ enum WechatCmd {
         #[arg(long)]
         since: Option<i64>,
     },
+    /// Zero-temp-file real-time WAL + media watcher streaming JSONL events to stdout.
+    Watch {
+        #[arg(long)]
+        wechat_dir: PathBuf,
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        wxid: String,
+        /// WAL & pending-media poll interval in milliseconds (minimum 50ms).
+        #[arg(long, default_value_t = 250)]
+        poll_ms: u64,
+        /// Stop cleanly after emitting this many events (omit to run until Ctrl-C).
+        #[arg(long)]
+        max_events: Option<usize>,
+    },
     /// Read-only diagnostic inspecting an unencrypted iOS Finder backup for WeChat data.
     IosDoctor {
         /// Path to the iOS UDID backup folder containing `Manifest.db`.
@@ -548,6 +563,57 @@ async fn main() -> Result<()> {
                     since,
                 )?;
                 print_json(&rep)
+            }
+            WechatCmd::Watch {
+                wechat_dir,
+                account,
+                wxid,
+                poll_ms,
+                max_events,
+            } => {
+                let raw_key = wechat::keychain::load_key(&account)?;
+                let mut collector = wechat::realtime::RealtimeCollector::open(
+                    wechat::realtime::RealtimeOptions {
+                        wechat_dir,
+                        wxid,
+                        source_batch: None,
+                        replay_since_ts: None,
+                    },
+                    raw_key,
+                )?;
+                eprintln!(
+                    "wx-db watch ready: {} message shard(s), {} media shard(s), poll={}ms",
+                    collector.message_shard_count(),
+                    collector.media_shard_count(),
+                    poll_ms.max(50),
+                );
+                let interval = std::time::Duration::from_millis(poll_ms.max(50));
+                let mut emitted = 0usize;
+                let stdout = io::stdout();
+                loop {
+                    let events = collector.poll_once()?;
+                    if !events.is_empty() {
+                        let mut out = stdout.lock();
+                        for ev in events {
+                            serde_json::to_writer(&mut out, &ev)?;
+                            writeln!(out)?;
+                            emitted += 1;
+                            if max_events.is_some_and(|lim| emitted >= lim) {
+                                out.flush()?;
+                                return Ok(());
+                            }
+                        }
+                        out.flush()?;
+                    }
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {
+                            eprintln!("wx-db watch stopped after {emitted} event(s)");
+                            break;
+                        }
+                        _ = tokio::time::sleep(interval) => {}
+                    }
+                }
+                Ok(())
             }
             WechatCmd::IosDoctor {
                 backup_dir,

@@ -1,0 +1,1351 @@
+//! Pure-Rust, zero-temp-file, on-demand SQLCipher 4.x / plaintext SQLite page reader,
+//! commit-ordered WAL tailer, and SQLite3 table B-tree parser.
+//!
+//! Designed for sub-second real-time WeChat capture:
+//! - Never copies `.db`/`.db-wal` to disk and never writes plaintext database files.
+//! - Derives each shard's PBKDF2-HMAC-SHA512 key once per 16-byte salt.
+//! - Reads only newly appended WAL frames on each poll, yielding commits in exact transaction order
+//!   so even a sub-second send-then-recall burst exposes the original message before the recall.
+//! - Parses SQLite table B-tree interior/leaf/overflow pages strictly in memory.
+
+use std::{
+    collections::{BTreeSet, HashMap, VecDeque},
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::UNIX_EPOCH,
+};
+
+use anyhow::{bail, ensure, Context, Result};
+
+use crate::wechat::crypto::{decrypt_page, DerivedKeyCache, PAGE_SIZE, SALT_SIZE};
+
+const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
+const WAL_HEADER_SIZE: usize = 32;
+const WAL_FRAME_HEADER_SIZE: usize = 24;
+const WAL_FRAME_SIZE: usize = WAL_FRAME_HEADER_SIZE + PAGE_SIZE;
+const BASE_CACHE_CAPACITY: usize = 256;
+const MAX_OVERFLOW_HOPS: usize = 4096;
+const MAX_BTREE_DEPTH: usize = 32;
+
+/// Decoded SQLite column value from a table B-tree leaf cell.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SqlValue {
+    Null,
+    Int(i64),
+    Float(f64),
+    Blob(Vec<u8>),
+    Text(String),
+}
+
+impl SqlValue {
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            SqlValue::Int(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            SqlValue::Text(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            SqlValue::Blob(b) => Some(b.as_slice()),
+            SqlValue::Text(s) => Some(s.as_bytes()),
+            _ => None,
+        }
+    }
+}
+
+/// One decoded row from a SQLite table B-tree leaf page.
+#[derive(Debug, Clone)]
+pub struct TableRow {
+    pub rowid: i64,
+    pub values: Vec<SqlValue>,
+}
+
+impl TableRow {
+    pub fn get(&self, col_idx: Option<usize>) -> Option<&SqlValue> {
+        col_idx.and_then(|i| self.values.get(i))
+    }
+}
+
+/// Parsed schema entry from `sqlite_master`.
+#[derive(Debug, Clone)]
+pub struct TableSchema {
+    pub name: String,
+    pub rootpage: u32,
+    pub columns: Vec<String>,
+    pub rowid_alias_col: Option<usize>,
+}
+
+impl TableSchema {
+    pub fn col_index(&self, name: &str) -> Option<usize> {
+        self.columns
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(name))
+    }
+}
+
+/// One committed transaction slice observed in `-wal`, in commit order.
+#[derive(Debug, Clone)]
+pub struct WalCommit {
+    /// 1-based page numbers modified in this committed transaction.
+    pub changed_pages: BTreeSet<u32>,
+    /// True if a WAL salt reset / checkpoint occurred immediately before or during this poll.
+    pub checkpoint_reset: bool,
+    /// Decrypted page overlays valid at the end of this commit.
+    pages: HashMap<u32, Arc<[u8; PAGE_SIZE]>>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct FileStamp {
+    mtime_ns: u128,
+    size: u64,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let md = std::fs::metadata(path).ok()?;
+    let mtime_ns = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some(FileStamp {
+        mtime_ns,
+        size: md.len(),
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DbCrypto {
+    Plaintext,
+    SqlCipher4 {
+        enc_key: [u8; 32],
+        mac_key: [u8; 32],
+    },
+}
+
+/// On-demand, zero-disk-write reader for a single SQLCipher 4.x (or plaintext) `.db` + `-wal` pair.
+pub struct WalDbReader {
+    db_path: PathBuf,
+    wal_path: PathBuf,
+    crypto: DbCrypto,
+    usable_size: usize,
+    db_stamp: Option<FileStamp>,
+    wal_stamp: Option<FileStamp>,
+    wal_salt: Option<([u8; 4], [u8; 4])>,
+    wal_big_endian_cksum: bool,
+    last_frame_cksum: (u32, u32),
+    last_committed_frame: usize,
+    /// Latest committed WAL page overlay (1-based pgno -> decrypted 4096-byte page).
+    wal_overlay: HashMap<u32, Arc<[u8; PAGE_SIZE]>>,
+    /// Bounded FIFO/LRU cache for decrypted base `.db` pages.
+    base_cache: HashMap<u32, Arc<[u8; PAGE_SIZE]>>,
+    base_cache_order: VecDeque<u32>,
+    /// Cached `sqlite_master` table schemas keyed by table name.
+    schemas: HashMap<String, TableSchema>,
+    /// Ownership map from 1-based page number -> table name for tracked tables.
+    page_to_table: HashMap<u32, String>,
+    tracked_prefixes: Vec<String>,
+}
+
+impl WalDbReader {
+    /// Open `db_path` for read-only on-demand page decryption, loading `sqlite_master`
+    /// and any currently committed WAL frames strictly in memory.
+    pub fn open(
+        db_path: impl Into<PathBuf>,
+        raw_key: &[u8; 32],
+        key_cache: &mut DerivedKeyCache,
+        tracked_prefixes: &[&str],
+    ) -> Result<Self> {
+        let db_path = db_path.into();
+        let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+        let mut f = File::open(&db_path)
+            .with_context(|| format!("failed to open {}", db_path.display()))?;
+        let mut page0 = [0u8; PAGE_SIZE];
+        f.read_exact(&mut page0)
+            .with_context(|| format!("failed to read page 0 of {}", db_path.display()))?;
+
+        let (crypto, plain0) = if &page0[..16] == SQLITE_HEADER {
+            (DbCrypto::Plaintext, page0)
+        } else {
+            let salt: [u8; SALT_SIZE] = page0[..SALT_SIZE].try_into().expect("16B salt");
+            let (enc_key, mac_key) = key_cache.get_or_derive(raw_key, &salt);
+            let dec0 = decrypt_page(&enc_key, &mac_key, 0, &page0)
+                .with_context(|| format!("failed to decrypt page 0 of {}", db_path.display()))?;
+            ensure!(
+                &dec0[..16] == SQLITE_HEADER,
+                "decrypted page 0 of {} is not a valid SQLite header",
+                db_path.display()
+            );
+            (DbCrypto::SqlCipher4 { enc_key, mac_key }, dec0)
+        };
+
+        let raw_ps = u16::from_be_bytes([plain0[16], plain0[17]]);
+        let page_size = if raw_ps == 1 { 65536 } else { raw_ps as usize };
+        ensure!(
+            page_size == PAGE_SIZE,
+            "unsupported SQLite page_size={page_size} in {} (expected {PAGE_SIZE})",
+            db_path.display()
+        );
+        let reserved = plain0[20] as usize;
+        ensure!(
+            reserved < PAGE_SIZE - 100,
+            "invalid SQLite reserved space {reserved} in {}",
+            db_path.display()
+        );
+        let usable_size = PAGE_SIZE - reserved;
+
+        let mut reader = Self {
+            db_stamp: file_stamp(&db_path),
+            wal_stamp: None,
+            db_path,
+            wal_path,
+            crypto,
+            usable_size,
+            wal_salt: None,
+            wal_big_endian_cksum: false,
+            last_frame_cksum: (0, 0),
+            last_committed_frame: 0,
+            wal_overlay: HashMap::new(),
+            base_cache: HashMap::new(),
+            base_cache_order: VecDeque::new(),
+            schemas: HashMap::new(),
+            page_to_table: HashMap::new(),
+            tracked_prefixes: tracked_prefixes.iter().map(|s| (*s).to_string()).collect(),
+        };
+        reader.insert_base_cache(1, Arc::new(plain0));
+        // Catch up WAL overlay to the current tip without replaying history as live events.
+        reader.catch_up_initial_wal()?;
+        reader.reload_schemas()?;
+        reader.rebuild_tracked_page_map()?;
+        Ok(reader)
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    pub fn schemas(&self) -> &HashMap<String, TableSchema> {
+        &self.schemas
+    }
+
+    pub fn schema(&self, name: &str) -> Option<&TableSchema> {
+        self.schemas.get(name)
+    }
+
+    pub fn table_for_page(&self, pgno: u32) -> Option<&str> {
+        self.page_to_table.get(&pgno).map(String::as_str)
+    }
+
+    /// Apply a `WalCommit`'s page snapshot onto the active overlay and update table/page ownership
+    /// maps for any modified `sqlite_master` or interior B-tree pages.
+    pub fn apply_commit(&mut self, commit: &WalCommit) -> Result<()> {
+        if commit.checkpoint_reset {
+            self.wal_overlay.clear();
+            self.base_cache.clear();
+            self.base_cache_order.clear();
+        }
+        for (&pgno, page) in &commit.pages {
+            self.wal_overlay.insert(pgno, Arc::clone(page));
+        }
+        if commit.checkpoint_reset || commit.changed_pages.contains(&1) {
+            self.reload_schemas()?;
+            self.rebuild_tracked_page_map()?;
+            return Ok(());
+        }
+        // Propagate page_to_table across all modified interior B-tree pages (handling freelist
+        // page numbers and multi-level splits within a single commit via a worklist).
+        let mut queue: VecDeque<u32> = commit
+            .changed_pages
+            .iter()
+            .copied()
+            .filter(|p| self.page_to_table.contains_key(p))
+            .collect();
+        let mut visited: BTreeSet<u32> = BTreeSet::new();
+        while let Some(pgno) = queue.pop_front() {
+            if !visited.insert(pgno) {
+                continue;
+            }
+            let Some(table) = self.page_to_table.get(&pgno).cloned() else {
+                continue;
+            };
+            if let Ok(page) = self.read_page(pgno) {
+                let hdr_off = if pgno == 1 { 100 } else { 0 };
+                if page[hdr_off] == 0x05 {
+                    for child in parse_interior_children(&page, hdr_off) {
+                        self.page_to_table.insert(child, table.clone());
+                        if commit.changed_pages.contains(&child) {
+                            queue.push_back(child);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Check `-wal` (and `.db` checkpoint) for newly committed transactions since the last poll.
+    /// Returns commits in exact transaction order WITHOUT mutating `wal_overlay` yet — call
+    /// `apply_commit(&commit)` in order so each transaction can be inspected before the next
+    /// commit overwrites the same page.
+    pub fn poll_commits(&mut self) -> Result<Vec<WalCommit>> {
+        let cur_db = file_stamp(&self.db_path);
+        let cur_wal = file_stamp(&self.wal_path);
+        if cur_wal == self.wal_stamp && cur_db == self.db_stamp {
+            return Ok(Vec::new());
+        }
+
+        let db_changed = cur_db != self.db_stamp;
+        self.db_stamp = cur_db;
+        self.wal_stamp = cur_wal;
+
+        let Some(ws) = cur_wal else {
+            // WAL removed after checkpoint.
+            let was_active = self.wal_salt.is_some() || self.last_committed_frame > 0;
+            self.reset_wal_cursor();
+            if was_active || db_changed {
+                return Ok(vec![WalCommit {
+                    changed_pages: BTreeSet::new(),
+                    checkpoint_reset: true,
+                    pages: HashMap::new(),
+                }]);
+            }
+            return Ok(Vec::new());
+        };
+
+        if ws.size < WAL_HEADER_SIZE as u64 {
+            let was_active = self.wal_salt.is_some() || self.last_committed_frame > 0;
+            self.reset_wal_cursor();
+            if was_active || db_changed {
+                return Ok(vec![WalCommit {
+                    changed_pages: BTreeSet::new(),
+                    checkpoint_reset: true,
+                    pages: HashMap::new(),
+                }]);
+            }
+            return Ok(Vec::new());
+        }
+
+        let mut wf = match File::open(&self.wal_path) {
+            Ok(f) => f,
+            Err(_) => return Ok(Vec::new()),
+        };
+        let mut hdr = [0u8; WAL_HEADER_SIZE];
+        if wf.read_exact(&mut hdr).is_err() {
+            return Ok(Vec::new());
+        }
+        let magic = u32::from_be_bytes(hdr[0..4].try_into().unwrap());
+        let big_endian_cksum = match magic {
+            0x377f_0682 => false,
+            0x377f_0683 => true,
+            _ => return Ok(Vec::new()),
+        };
+        let hdr_cksum = wal_checksum(&hdr[..24], (0, 0), big_endian_cksum);
+        let stored_hdr_cksum = (
+            u32::from_be_bytes(hdr[24..28].try_into().unwrap()),
+            u32::from_be_bytes(hdr[28..32].try_into().unwrap()),
+        );
+        if hdr_cksum != stored_hdr_cksum {
+            // WAL header is mid-reset by writer; retry next tick.
+            self.wal_stamp = None;
+            return Ok(Vec::new());
+        }
+
+        let salt1: [u8; 4] = hdr[16..20].try_into().unwrap();
+        let salt2: [u8; 4] = hdr[20..24].try_into().unwrap();
+        let new_salt = (salt1, salt2);
+
+        let mut checkpoint_reset = false;
+        let total_frames = ((ws.size as usize) - WAL_HEADER_SIZE) / WAL_FRAME_SIZE;
+        if self.wal_salt != Some(new_salt) || total_frames < self.last_committed_frame {
+            checkpoint_reset = self.wal_salt.is_some() || db_changed;
+            self.wal_salt = Some(new_salt);
+            self.wal_big_endian_cksum = big_endian_cksum;
+            self.last_frame_cksum = hdr_cksum;
+            self.last_committed_frame = 0;
+        }
+
+        if total_frames <= self.last_committed_frame {
+            if checkpoint_reset {
+                return Ok(vec![WalCommit {
+                    changed_pages: BTreeSet::new(),
+                    checkpoint_reset: true,
+                    pages: HashMap::new(),
+                }]);
+            }
+            return Ok(Vec::new());
+        }
+
+        let start_frame = self.last_committed_frame;
+        let seek_pos = (WAL_HEADER_SIZE + start_frame * WAL_FRAME_SIZE) as u64;
+        if wf.seek(SeekFrom::Start(seek_pos)).is_err() {
+            return Ok(Vec::new());
+        }
+
+        let mut commits: Vec<WalCommit> = Vec::new();
+        let mut pending_pages: HashMap<u32, Arc<[u8; PAGE_SIZE]>> = HashMap::new();
+        let mut pending_changed: BTreeSet<u32> = BTreeSet::new();
+        let mut running_cksum = self.last_frame_cksum;
+        let mut committed_frame = start_frame;
+        let mut committed_cksum = running_cksum;
+        let mut first_commit_carries_reset = checkpoint_reset;
+
+        let mut frame_buf = vec![0u8; WAL_FRAME_SIZE];
+        for frame_idx in start_frame..total_frames {
+            if wf.read_exact(&mut frame_buf).is_err() {
+                // Concurrent truncation or short read; keep committed progress so far.
+                self.wal_stamp = None;
+                break;
+            }
+            let frame_salt1 = &frame_buf[8..12];
+            let frame_salt2 = &frame_buf[12..16];
+            if frame_salt1 != salt1 || frame_salt2 != salt2 {
+                // End of valid frames in this WAL generation.
+                break;
+            }
+
+            let pgno = u32::from_be_bytes(frame_buf[0..4].try_into().unwrap());
+            let commit_size = u32::from_be_bytes(frame_buf[4..8].try_into().unwrap());
+            let stored_s0 = u32::from_be_bytes(frame_buf[16..20].try_into().unwrap());
+            let stored_s1 = u32::from_be_bytes(frame_buf[20..24].try_into().unwrap());
+
+            let cksum_after_hdr = wal_checksum(&frame_buf[0..8], running_cksum, big_endian_cksum);
+            let cksum_after_page = wal_checksum(
+                &frame_buf[WAL_FRAME_HEADER_SIZE..WAL_FRAME_SIZE],
+                cksum_after_hdr,
+                big_endian_cksum,
+            );
+            if cksum_after_page != (stored_s0, stored_s1) {
+                // Writer is mid-frame or trailing garbage from an old WAL cycle.
+                self.wal_stamp = None;
+                break;
+            }
+            running_cksum = cksum_after_page;
+
+            if pgno == 0 {
+                continue;
+            }
+            let raw_page: &[u8; PAGE_SIZE] = frame_buf[WAL_FRAME_HEADER_SIZE..WAL_FRAME_SIZE]
+                .try_into()
+                .unwrap();
+            let plain = match self.decrypt_raw_page(pgno - 1, raw_page) {
+                Ok(p) => Arc::new(p),
+                Err(_) => {
+                    // Concurrent write or mismatch; stop cleanly at last committed boundary.
+                    self.wal_stamp = None;
+                    break;
+                }
+            };
+            pending_pages.insert(pgno, plain);
+            pending_changed.insert(pgno);
+
+            if commit_size > 0 {
+                committed_frame = frame_idx + 1;
+                committed_cksum = running_cksum;
+                commits.push(WalCommit {
+                    changed_pages: std::mem::take(&mut pending_changed),
+                    checkpoint_reset: first_commit_carries_reset,
+                    pages: std::mem::take(&mut pending_pages),
+                });
+                first_commit_carries_reset = false;
+            }
+        }
+
+        self.last_committed_frame = committed_frame;
+        self.last_frame_cksum = committed_cksum;
+
+        if commits.is_empty() && checkpoint_reset {
+            commits.push(WalCommit {
+                changed_pages: BTreeSet::new(),
+                checkpoint_reset: true,
+                pages: HashMap::new(),
+            });
+        }
+
+        Ok(commits)
+    }
+
+    /// Read a single 1-based page from the active WAL overlay or on-demand from `.db`.
+    pub fn read_page(&mut self, pgno: u32) -> Result<Arc<[u8; PAGE_SIZE]>> {
+        ensure!(pgno >= 1, "SQLite page numbers are 1-based");
+        if let Some(p) = self.wal_overlay.get(&pgno) {
+            return Ok(Arc::clone(p));
+        }
+        if let Some(p) = self.base_cache.get(&pgno) {
+            return Ok(Arc::clone(p));
+        }
+        let mut f = File::open(&self.db_path)
+            .with_context(|| format!("failed to open {}", self.db_path.display()))?;
+        let offset = (pgno as u64 - 1) * (PAGE_SIZE as u64);
+        f.seek(SeekFrom::Start(offset))?;
+        let mut raw = [0u8; PAGE_SIZE];
+        f.read_exact(&mut raw)
+            .with_context(|| format!("failed to read page {pgno} of {}", self.db_path.display()))?;
+        let plain = Arc::new(self.decrypt_raw_page(pgno - 1, &raw)?);
+        self.insert_base_cache(pgno, Arc::clone(&plain));
+        Ok(plain)
+    }
+
+    /// Parse all rows stored on a single table B-tree leaf page (`0x0d`).
+    /// Returns an empty vec if `pgno` is not a table leaf page (e.g. interior/index/overflow page).
+    pub fn read_leaf_page_rows(
+        &mut self,
+        pgno: u32,
+        schema: &TableSchema,
+    ) -> Result<Vec<TableRow>> {
+        let page = self.read_page(pgno)?;
+        let hdr_off = if pgno == 1 { 100 } else { 0 };
+        if page[hdr_off] != 0x0d {
+            return Ok(Vec::new());
+        }
+        let cell_count = u16::from_be_bytes([page[hdr_off + 3], page[hdr_off + 4]]) as usize;
+        let ptr_base = hdr_off + 8;
+        let mut rows = Vec::with_capacity(cell_count);
+        for i in 0..cell_count {
+            let p_off = ptr_base + i * 2;
+            if p_off + 2 > self.usable_size {
+                break;
+            }
+            let cell_off = u16::from_be_bytes([page[p_off], page[p_off + 1]]) as usize;
+            if cell_off >= self.usable_size {
+                continue;
+            }
+            if let Ok(row) = self.decode_leaf_cell(&page, cell_off, schema.rowid_alias_col) {
+                rows.push(row);
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Traverse only the rightmost path of `table`'s B-tree and return rows from its rightmost
+    /// leaf page (O(tree height) = 1–3 page reads regardless of table size).
+    pub fn read_rightmost_leaf_rows(&mut self, table: &str) -> Result<Vec<TableRow>> {
+        let Some(schema) = self.schemas.get(table).cloned() else {
+            return Ok(Vec::new());
+        };
+        let mut pgno = schema.rootpage;
+        for _ in 0..MAX_BTREE_DEPTH {
+            let page = self.read_page(pgno)?;
+            let hdr_off = if pgno == 1 { 100 } else { 0 };
+            match page[hdr_off] {
+                0x0d => return self.read_leaf_page_rows(pgno, &schema),
+                0x05 => {
+                    let right =
+                        u32::from_be_bytes(page[hdr_off + 8..hdr_off + 12].try_into().unwrap());
+                    if right == 0 || right == pgno {
+                        break;
+                    }
+                    pgno = right;
+                }
+                _ => break,
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// Full table scan using pure-Rust B-tree traversal (intended for small metadata tables like
+    /// `sqlite_master`, `Name2Id`, `dir2id`, `contact`, `SessionTable`).
+    pub fn read_table_rows(&mut self, table: &str) -> Result<Vec<TableRow>> {
+        let Some(schema) = self.schemas.get(table).cloned() else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        let mut stack = vec![(schema.rootpage, 0usize)];
+        while let Some((pgno, depth)) = stack.pop() {
+            if depth >= MAX_BTREE_DEPTH || pgno == 0 {
+                continue;
+            }
+            let page = self.read_page(pgno)?;
+            let hdr_off = if pgno == 1 { 100 } else { 0 };
+            match page[hdr_off] {
+                0x0d => {
+                    out.extend(self.read_leaf_page_rows(pgno, &schema)?);
+                }
+                0x05 => {
+                    let children = parse_interior_children(&page, hdr_off);
+                    for child in children.into_iter().rev() {
+                        stack.push((child, depth + 1));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    fn catch_up_initial_wal(&mut self) -> Result<()> {
+        let commits = self.poll_commits()?;
+        for commit in commits {
+            for (pgno, page) in commit.pages {
+                self.wal_overlay.insert(pgno, page);
+            }
+        }
+        Ok(())
+    }
+
+    fn reset_wal_cursor(&mut self) {
+        self.wal_salt = None;
+        self.last_committed_frame = 0;
+        self.last_frame_cksum = (0, 0);
+    }
+
+    fn decrypt_raw_page(&self, page_num_0: u32, raw: &[u8; PAGE_SIZE]) -> Result<[u8; PAGE_SIZE]> {
+        match self.crypto {
+            DbCrypto::Plaintext => Ok(*raw),
+            DbCrypto::SqlCipher4 { enc_key, mac_key } => {
+                decrypt_page(&enc_key, &mac_key, page_num_0, raw)
+            }
+        }
+    }
+
+    fn insert_base_cache(&mut self, pgno: u32, page: Arc<[u8; PAGE_SIZE]>) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.base_cache.entry(pgno) {
+            e.insert(page);
+            return;
+        }
+        if self.base_cache_order.len() >= BASE_CACHE_CAPACITY {
+            if let Some(evict) = self.base_cache_order.pop_front() {
+                self.base_cache.remove(&evict);
+            }
+        }
+        self.base_cache.insert(pgno, page);
+        self.base_cache_order.push_back(pgno);
+    }
+
+    fn reload_schemas(&mut self) -> Result<()> {
+        let master_schema = TableSchema {
+            name: "sqlite_master".into(),
+            rootpage: 1,
+            columns: vec![
+                "type".into(),
+                "name".into(),
+                "tbl_name".into(),
+                "rootpage".into(),
+                "sql".into(),
+            ],
+            rowid_alias_col: None,
+        };
+        let mut rows = Vec::new();
+        let mut stack = vec![(1u32, 0usize)];
+        while let Some((pgno, depth)) = stack.pop() {
+            if depth >= MAX_BTREE_DEPTH || pgno == 0 {
+                continue;
+            }
+            let page = self.read_page(pgno)?;
+            let hdr_off = if pgno == 1 { 100 } else { 0 };
+            match page[hdr_off] {
+                0x0d => rows.extend(self.read_leaf_page_rows(pgno, &master_schema)?),
+                0x05 => {
+                    for child in parse_interior_children(&page, hdr_off).into_iter().rev() {
+                        stack.push((child, depth + 1));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut schemas = HashMap::new();
+        for row in rows {
+            if row.values.first().and_then(SqlValue::as_str) != Some("table") {
+                continue;
+            }
+            let Some(name) = row.values.get(1).and_then(SqlValue::as_str) else {
+                continue;
+            };
+            let Some(rootpage) = row.values.get(3).and_then(SqlValue::as_i64) else {
+                continue;
+            };
+            if rootpage <= 0 {
+                continue;
+            }
+            let sql = row.values.get(4).and_then(SqlValue::as_str).unwrap_or("");
+            let (columns, rowid_alias_col) = parse_create_table_columns(sql);
+            schemas.insert(
+                name.to_string(),
+                TableSchema {
+                    name: name.to_string(),
+                    rootpage: rootpage as u32,
+                    columns,
+                    rowid_alias_col,
+                },
+            );
+        }
+        self.schemas = schemas;
+        Ok(())
+    }
+
+    /// Map every interior & leaf page of tracked tables (e.g. `Msg_`, `VoiceInfo`, `Name2Id`,
+    /// `*_hardlink_info_*`) to its owning table by traversing ONLY interior pages (`0x05`).
+    fn rebuild_tracked_page_map(&mut self) -> Result<()> {
+        self.page_to_table.clear();
+        let tracked: Vec<(String, u32)> = self
+            .schemas
+            .values()
+            .filter(|s| {
+                self.tracked_prefixes.is_empty()
+                    || self
+                        .tracked_prefixes
+                        .iter()
+                        .any(|p| s.name.starts_with(p) || s.name.eq_ignore_ascii_case(p))
+            })
+            .map(|s| (s.name.clone(), s.rootpage))
+            .collect();
+
+        for (name, root) in tracked {
+            self.page_to_table.insert(root, name.clone());
+            let mut stack = vec![(root, 0usize)];
+            while let Some((pgno, depth)) = stack.pop() {
+                if depth >= MAX_BTREE_DEPTH || pgno == 0 {
+                    continue;
+                }
+                let Ok(page) = self.read_page(pgno) else {
+                    continue;
+                };
+                let hdr_off = if pgno == 1 { 100 } else { 0 };
+                if page[hdr_off] == 0x05 {
+                    let children = parse_interior_children(&page, hdr_off);
+                    for child in children {
+                        self.page_to_table.insert(child, name.clone());
+                        // Only descend if child might itself be an interior page; we check lazily
+                        // when depth is small (WeChat B-trees are height <= 4).
+                        if depth + 1 < 4 {
+                            if let Ok(cp) = self.read_page(child) {
+                                let ch_off = if child == 1 { 100 } else { 0 };
+                                if cp[ch_off] == 0x05 {
+                                    stack.push((child, depth + 1));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_leaf_cell(
+        &mut self,
+        page: &[u8; PAGE_SIZE],
+        cell_off: usize,
+        rowid_alias_col: Option<usize>,
+    ) -> Result<TableRow> {
+        let mut pos = cell_off;
+        let (payload_len_u64, n1) = read_varint(&page[pos..self.usable_size])?;
+        pos += n1;
+        let (rowid_u64, n2) = read_varint(&page[pos..self.usable_size])?;
+        pos += n2;
+        let payload_len = payload_len_u64 as usize;
+        let rowid = rowid_u64 as i64;
+
+        let u = self.usable_size;
+        let x = u - 35;
+        let m = ((u - 12) * 32 / 255) - 23;
+        let local_len = if payload_len <= x {
+            payload_len
+        } else {
+            let k = m + ((payload_len - m) % (u - 4));
+            if k <= x {
+                k
+            } else {
+                m
+            }
+        };
+
+        ensure!(
+            pos + local_len <= self.usable_size,
+            "leaf cell local payload out of bounds"
+        );
+
+        let payload_owned;
+        let payload: &[u8] = if local_len == payload_len {
+            &page[pos..pos + local_len]
+        } else {
+            ensure!(
+                pos + local_len + 4 <= self.usable_size,
+                "leaf cell overflow pointer out of bounds"
+            );
+            let mut buf = Vec::with_capacity(payload_len);
+            buf.extend_from_slice(&page[pos..pos + local_len]);
+            let mut next_pgno = u32::from_be_bytes(
+                page[pos + local_len..pos + local_len + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            let chunk_cap = u - 4;
+            let mut hops = 0usize;
+            while buf.len() < payload_len && next_pgno != 0 {
+                hops += 1;
+                ensure!(
+                    hops <= MAX_OVERFLOW_HOPS,
+                    "overflow chain exceeded hop limit"
+                );
+                let ov_page = self.read_page(next_pgno)?;
+                next_pgno = u32::from_be_bytes(ov_page[0..4].try_into().unwrap());
+                let take = (payload_len - buf.len()).min(chunk_cap);
+                buf.extend_from_slice(&ov_page[4..4 + take]);
+            }
+            ensure!(
+                buf.len() == payload_len,
+                "truncated overflow payload ({} < {})",
+                buf.len(),
+                payload_len
+            );
+            payload_owned = buf;
+            &payload_owned
+        };
+
+        let mut values = decode_record(payload)?;
+        if let Some(alias_idx) = rowid_alias_col {
+            if matches!(values.get(alias_idx), Some(SqlValue::Null)) {
+                values[alias_idx] = SqlValue::Int(rowid);
+            }
+        }
+        Ok(TableRow { rowid, values })
+    }
+}
+
+fn parse_interior_children(page: &[u8; PAGE_SIZE], hdr_off: usize) -> Vec<u32> {
+    if page[hdr_off] != 0x05 {
+        return Vec::new();
+    }
+    let cell_count = u16::from_be_bytes([page[hdr_off + 3], page[hdr_off + 4]]) as usize;
+    let right_most = u32::from_be_bytes(page[hdr_off + 8..hdr_off + 12].try_into().unwrap());
+    let ptr_base = hdr_off + 12;
+    let mut children = Vec::with_capacity(cell_count + 1);
+    for i in 0..cell_count {
+        let p_off = ptr_base + i * 2;
+        if p_off + 2 > PAGE_SIZE {
+            break;
+        }
+        let cell_off = u16::from_be_bytes([page[p_off], page[p_off + 1]]) as usize;
+        if cell_off + 4 <= PAGE_SIZE {
+            let left_child = u32::from_be_bytes(page[cell_off..cell_off + 4].try_into().unwrap());
+            if left_child > 0 {
+                children.push(left_child);
+            }
+        }
+    }
+    if right_most > 0 {
+        children.push(right_most);
+    }
+    children
+}
+
+fn read_varint(buf: &[u8]) -> Result<(u64, usize)> {
+    let mut val = 0u64;
+    for (i, &b) in buf.iter().take(9).enumerate() {
+        if i == 8 {
+            val = (val << 8) | (b as u64);
+            return Ok((val, 9));
+        }
+        val = (val << 7) | ((b & 0x7f) as u64);
+        if (b & 0x80) == 0 {
+            return Ok((val, i + 1));
+        }
+    }
+    bail!("truncated SQLite varint");
+}
+
+fn decode_record(payload: &[u8]) -> Result<Vec<SqlValue>> {
+    let (hdr_len_u64, mut hdr_pos) = read_varint(payload)?;
+    let hdr_len = hdr_len_u64 as usize;
+    ensure!(
+        hdr_len <= payload.len() && hdr_pos <= hdr_len,
+        "invalid SQLite record header length"
+    );
+
+    let mut serial_types = Vec::new();
+    while hdr_pos < hdr_len {
+        let (st, n) = read_varint(&payload[hdr_pos..hdr_len])?;
+        hdr_pos += n;
+        serial_types.push(st);
+    }
+
+    let mut data_pos = hdr_len;
+    let mut values = Vec::with_capacity(serial_types.len());
+    for st in serial_types {
+        let val = match st {
+            0 => SqlValue::Null,
+            1 => {
+                ensure!(data_pos < payload.len(), "truncated i8");
+                let v = payload[data_pos] as i8 as i64;
+                data_pos += 1;
+                SqlValue::Int(v)
+            }
+            2 => {
+                ensure!(data_pos + 2 <= payload.len(), "truncated i16");
+                let v =
+                    i16::from_be_bytes(payload[data_pos..data_pos + 2].try_into().unwrap()) as i64;
+                data_pos += 2;
+                SqlValue::Int(v)
+            }
+            3 => {
+                ensure!(data_pos + 3 <= payload.len(), "truncated i24");
+                let b = &payload[data_pos..data_pos + 3];
+                let sign = if b[0] & 0x80 != 0 { 0xffu8 } else { 0x00u8 };
+                let v = i32::from_be_bytes([sign, b[0], b[1], b[2]]) as i64;
+                data_pos += 3;
+                SqlValue::Int(v)
+            }
+            4 => {
+                ensure!(data_pos + 4 <= payload.len(), "truncated i32");
+                let v =
+                    i32::from_be_bytes(payload[data_pos..data_pos + 4].try_into().unwrap()) as i64;
+                data_pos += 4;
+                SqlValue::Int(v)
+            }
+            5 => {
+                ensure!(data_pos + 6 <= payload.len(), "truncated i48");
+                let b = &payload[data_pos..data_pos + 6];
+                let sign = if b[0] & 0x80 != 0 { 0xffu8 } else { 0x00u8 };
+                let v = i64::from_be_bytes([sign, sign, b[0], b[1], b[2], b[3], b[4], b[5]]);
+                data_pos += 6;
+                SqlValue::Int(v)
+            }
+            6 => {
+                ensure!(data_pos + 8 <= payload.len(), "truncated i64");
+                let v = i64::from_be_bytes(payload[data_pos..data_pos + 8].try_into().unwrap());
+                data_pos += 8;
+                SqlValue::Int(v)
+            }
+            7 => {
+                ensure!(data_pos + 8 <= payload.len(), "truncated f64");
+                let v = f64::from_be_bytes(payload[data_pos..data_pos + 8].try_into().unwrap());
+                data_pos += 8;
+                SqlValue::Float(v)
+            }
+            8 => SqlValue::Int(0),
+            9 => SqlValue::Int(1),
+            10 | 11 => SqlValue::Null,
+            n if n >= 12 && n % 2 == 0 => {
+                let len = ((n - 12) / 2) as usize;
+                ensure!(data_pos + len <= payload.len(), "truncated blob");
+                let v = payload[data_pos..data_pos + len].to_vec();
+                data_pos += len;
+                SqlValue::Blob(v)
+            }
+            n => {
+                let len = ((n - 13) / 2) as usize;
+                ensure!(data_pos + len <= payload.len(), "truncated text");
+                let s = String::from_utf8_lossy(&payload[data_pos..data_pos + len]).into_owned();
+                data_pos += len;
+                SqlValue::Text(s)
+            }
+        };
+        values.push(val);
+    }
+    Ok(values)
+}
+
+/// SQLite WAL cumulative checksum over 8-byte aligned slices.
+pub(crate) fn wal_checksum(data: &[u8], init: (u32, u32), big_endian: bool) -> (u32, u32) {
+    let (mut s0, mut s1) = init;
+    for chunk in data.as_chunks::<8>().0 {
+        let (x0, x1) = if big_endian {
+            (
+                u32::from_be_bytes(chunk[0..4].try_into().unwrap()),
+                u32::from_be_bytes(chunk[4..8].try_into().unwrap()),
+            )
+        } else {
+            (
+                u32::from_le_bytes(chunk[0..4].try_into().unwrap()),
+                u32::from_le_bytes(chunk[4..8].try_into().unwrap()),
+            )
+        };
+        s0 = s0.wrapping_add(x0).wrapping_add(s1);
+        s1 = s1.wrapping_add(x1).wrapping_add(s0);
+    }
+    (s0, s1)
+}
+
+/// Parse column names (in declaration order) and optional `INTEGER PRIMARY KEY` rowid-alias column
+/// index from a SQLite `CREATE TABLE` statement stored in `sqlite_master.sql`.
+fn parse_create_table_columns(sql: &str) -> (Vec<String>, Option<usize>) {
+    let Some(open) = sql.find('(') else {
+        return (Vec::new(), None);
+    };
+    let Some(close) = sql.rfind(')') else {
+        return (Vec::new(), None);
+    };
+    if close <= open {
+        return (Vec::new(), None);
+    }
+    let body = &sql[open + 1..close];
+    let mut defs = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    for ch in body.chars() {
+        match quote {
+            Some(q) => {
+                cur.push(ch);
+                if ch == q {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '\'' | '"' | '`' => {
+                    quote = Some(ch);
+                    cur.push(ch);
+                }
+                '(' => {
+                    depth += 1;
+                    cur.push(ch);
+                }
+                ')' => {
+                    depth -= 1;
+                    cur.push(ch);
+                }
+                ',' if depth == 0 => {
+                    defs.push(std::mem::take(&mut cur));
+                }
+                _ => cur.push(ch),
+            },
+        }
+    }
+    if !cur.trim().is_empty() {
+        defs.push(cur);
+    }
+
+    let mut cols = Vec::new();
+    let mut rowid_alias = None;
+    for def in defs {
+        let trimmed = def.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.starts_with("PRIMARY KEY")
+            || upper.starts_with("UNIQUE")
+            || upper.starts_with("CHECK")
+            || upper.starts_with("FOREIGN KEY")
+            || upper.starts_with("CONSTRAINT")
+        {
+            continue;
+        }
+        let (col_name, rest) = split_first_ident(trimmed);
+        if col_name.is_empty() {
+            continue;
+        }
+        let idx = cols.len();
+        cols.push(col_name);
+        let rest_tokens: Vec<&str> = rest.split_whitespace().collect();
+        if rest_tokens.len() >= 3
+            && rest_tokens[0].eq_ignore_ascii_case("INTEGER")
+            && rest_tokens
+                .windows(2)
+                .any(|w| w[0].eq_ignore_ascii_case("PRIMARY") && w[1].eq_ignore_ascii_case("KEY"))
+        {
+            rowid_alias = Some(idx);
+        }
+    }
+    (cols, rowid_alias)
+}
+
+fn split_first_ident(s: &str) -> (String, &str) {
+    let s = s.trim_start();
+    if let Some(first) = s.chars().next() {
+        let close = match first {
+            '"' => Some('"'),
+            '`' => Some('`'),
+            '[' => Some(']'),
+            _ => None,
+        };
+        if let Some(end_ch) = close {
+            if let Some(pos) = s[1..].find(end_ch) {
+                let ident = s[1..1 + pos].to_string();
+                return (ident, &s[2 + pos..]);
+            }
+        }
+    }
+    let end = s
+        .find(|c: char| c.is_whitespace() || c == '(' || c == ',')
+        .unwrap_or(s.len());
+    (s[..end].to_string(), &s[end..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wechat::crypto::{create_reserved_sqlite_db, encrypt_page};
+    use rusqlite::Connection;
+
+    #[test]
+    fn tails_plaintext_sqlite_wal_commits_in_order_including_overflow_and_recall() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db_path = tmp.path().join("message_0.db");
+        let conn = Connection::open(&db_path)?;
+        conn.execute_batch(
+            "PRAGMA page_size = 4096;
+             PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);
+             INSERT INTO Name2Id(rowid, user_name, is_session) VALUES (1, 'wxid_alice', 1);
+             CREATE TABLE Msg_abc(
+               local_id INTEGER PRIMARY KEY,
+               sort_seq INTEGER,
+               server_id INTEGER,
+               local_type INTEGER,
+               create_time INTEGER,
+               message_content TEXT,
+               real_sender_id INTEGER
+             );
+             INSERT INTO Msg_abc VALUES (1, 10, 1001, 1, 1700000001, 'initial row', 1);",
+        )?;
+
+        let mut cache = DerivedKeyCache::default();
+        let mut reader = WalDbReader::open(&db_path, &[0u8; 32], &mut cache, &["Msg_", "Name2Id"])?;
+        let init_rows = reader.read_rightmost_leaf_rows("Msg_abc")?;
+        assert_eq!(init_rows.len(), 1);
+        assert_eq!(init_rows[0].rowid, 1);
+        assert_eq!(init_rows[0].values[0], SqlValue::Int(1));
+        assert_eq!(
+            init_rows[0].values[5],
+            SqlValue::Text("initial row".to_string())
+        );
+
+        // Commit 1: insert a large (> 6 KB overflow) text message.
+        let long_msg = "秘密文本-".repeat(1200);
+        conn.execute(
+            "INSERT INTO Msg_abc VALUES (2, 20, 1002, 1, 1700000002, ?1, 1)",
+            [&long_msg],
+        )?;
+        // Commit 2 (before our next poll!): in-place recall overwrite of row 2!
+        conn.execute(
+            "UPDATE Msg_abc SET local_type = 10002, message_content = '<sysmsg type=\"revokemsg\"><revokemsg><newmsgid>1002</newmsgid></revokemsg></sysmsg>' WHERE local_id = 2",
+            [],
+        )?;
+
+        let commits = reader.poll_commits()?;
+        assert_eq!(
+            commits.len(),
+            2,
+            "must observe commit 1 (insert) and commit 2 (in-place recall) separately"
+        );
+
+        let schema = reader.schema("Msg_abc").unwrap().clone();
+        // Inspect Commit 1 -> original long overflow text is captured intact!
+        reader.apply_commit(&commits[0])?;
+        let mut saw_original = false;
+        for &pgno in &commits[0].changed_pages {
+            if reader.table_for_page(pgno) == Some("Msg_abc") {
+                for r in reader.read_leaf_page_rows(pgno, &schema)? {
+                    if r.rowid == 2 {
+                        assert_eq!(r.values[3], SqlValue::Int(1));
+                        assert_eq!(r.values[5], SqlValue::Text(long_msg.clone()));
+                        saw_original = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_original,
+            "must capture pre-recall overflow message from commit 1"
+        );
+
+        // Inspect Commit 2 -> recall overwrite is observed second!
+        reader.apply_commit(&commits[1])?;
+        let mut saw_recall = false;
+        for &pgno in &commits[1].changed_pages {
+            if reader.table_for_page(pgno) == Some("Msg_abc") {
+                for r in reader.read_leaf_page_rows(pgno, &schema)? {
+                    if r.rowid == 2 {
+                        assert_eq!(r.values[3], SqlValue::Int(10002));
+                        saw_recall = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_recall, "must observe in-place recall in commit 2");
+        Ok(())
+    }
+
+    #[test]
+    fn tails_sqlcipher4_encrypted_db_and_wal_in_memory() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let plain_base = tmp.path().join("plain_base.db");
+        {
+            let c = create_reserved_sqlite_db(&plain_base)?;
+            c.execute_batch(
+                "CREATE TABLE Msg_enc(
+                   local_id INTEGER PRIMARY KEY,
+                   sort_seq INTEGER,
+                   server_id INTEGER,
+                   local_type INTEGER,
+                   create_time INTEGER,
+                   message_content TEXT
+                 );
+                 INSERT INTO Msg_enc VALUES (1, 10, 501, 1, 1700000010, 'hello encrypted base');",
+            )?;
+        }
+        let plain_after = tmp.path().join("plain_after.db");
+        std::fs::copy(&plain_base, &plain_after)?;
+        {
+            let c = Connection::open(&plain_after)?;
+            c.execute(
+                "INSERT INTO Msg_enc VALUES (2, 20, 502, 1, 1700000020, 'realtime wal msg')",
+                [],
+            )?;
+        }
+
+        let raw_key = [0x33u8; 32];
+        let salt = [0x77u8; 16];
+        let iv = [0x55u8; 16];
+        let mut cache = DerivedKeyCache::default();
+        let (enc_key, mac_key) = cache.get_or_derive(&raw_key, &salt);
+
+        let base_bytes = std::fs::read(&plain_base)?;
+        let after_bytes = std::fs::read(&plain_after)?;
+        let enc_db_path = tmp.path().join("enc.db");
+        let mut enc_out = Vec::with_capacity(base_bytes.len());
+        for (pno, page) in base_bytes.as_chunks::<PAGE_SIZE>().0.iter().enumerate() {
+            enc_out.extend_from_slice(&encrypt_page(
+                &enc_key, &mac_key, &salt, &iv, pno as u32, page,
+            )?);
+        }
+        std::fs::write(&enc_db_path, &enc_out)?;
+
+        // Open encrypted DB directly in memory (zero temp files).
+        let mut reader = WalDbReader::open(&enc_db_path, &raw_key, &mut cache, &["Msg_"])?;
+        let base_rows = reader.read_rightmost_leaf_rows("Msg_enc")?;
+        assert_eq!(base_rows.len(), 1);
+        assert_eq!(
+            base_rows[0].values[5],
+            SqlValue::Text("hello encrypted base".into())
+        );
+
+        // Now synthesize an encrypted WAL commit with valid cumulative SQLite WAL checksums.
+        let mut wal = vec![0u8; WAL_HEADER_SIZE];
+        wal[0..4].copy_from_slice(&0x377f_0682u32.to_be_bytes());
+        wal[8..12].copy_from_slice(&(PAGE_SIZE as u32).to_be_bytes());
+        wal[16..20].copy_from_slice(&[1, 2, 3, 4]);
+        wal[20..24].copy_from_slice(&[5, 6, 7, 8]);
+        let (h0, h1) = wal_checksum(&wal[..24], (0, 0), false);
+        wal[24..28].copy_from_slice(&h0.to_be_bytes());
+        wal[28..32].copy_from_slice(&h1.to_be_bytes());
+
+        let changed: Vec<(usize, &[u8; PAGE_SIZE])> = after_bytes
+            .as_chunks::<PAGE_SIZE>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| {
+                let start = i * PAGE_SIZE;
+                start + PAGE_SIZE > base_bytes.len() || &base_bytes[start..start + PAGE_SIZE] != *p
+            })
+            .collect();
+        let total_pages = (after_bytes.len() / PAGE_SIZE) as u32;
+        let mut running = (h0, h1);
+        for (idx, (pno, plain_page)) in changed.iter().enumerate() {
+            let enc_page = encrypt_page(&enc_key, &mac_key, &salt, &iv, *pno as u32, plain_page)?;
+            let mut fh = [0u8; WAL_FRAME_HEADER_SIZE];
+            fh[0..4].copy_from_slice(&((*pno as u32) + 1).to_be_bytes());
+            let commit_sz = if idx + 1 == changed.len() {
+                total_pages
+            } else {
+                0
+            };
+            fh[4..8].copy_from_slice(&commit_sz.to_be_bytes());
+            fh[8..12].copy_from_slice(&[1, 2, 3, 4]);
+            fh[12..16].copy_from_slice(&[5, 6, 7, 8]);
+            running = wal_checksum(&fh[0..8], running, false);
+            running = wal_checksum(&enc_page, running, false);
+            fh[16..20].copy_from_slice(&running.0.to_be_bytes());
+            fh[20..24].copy_from_slice(&running.1.to_be_bytes());
+            wal.extend_from_slice(&fh);
+            wal.extend_from_slice(&enc_page);
+        }
+        std::fs::write(format!("{}-wal", enc_db_path.display()), &wal)?;
+
+        let commits = reader.poll_commits()?;
+        assert_eq!(commits.len(), 1);
+        reader.apply_commit(&commits[0])?;
+        let rows = reader.read_rightmost_leaf_rows("Msg_enc")?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].rowid, 2);
+        assert_eq!(rows[1].values[5], SqlValue::Text("realtime wal msg".into()));
+        Ok(())
+    }
+
+    #[test]
+    fn handles_btree_page_splits_and_wal_checkpoint_truncate() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db_path = tmp.path().join("split_ckpt.db");
+        let conn = Connection::open(&db_path)?;
+        conn.execute_batch(
+            "PRAGMA page_size = 4096;
+             PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE Msg_split(
+               local_id INTEGER PRIMARY KEY,
+               sort_seq INTEGER,
+               server_id INTEGER,
+               local_type INTEGER,
+               create_time INTEGER,
+               message_content TEXT
+             );
+             INSERT INTO Msg_split VALUES (1, 1, 101, 1, 1700000001, 'seed');",
+        )?;
+
+        let mut cache = DerivedKeyCache::default();
+        let mut reader = WalDbReader::open(&db_path, &[0u8; 32], &mut cache, &["Msg_"])?;
+
+        // Force multiple leaf splits inside a single transaction.
+        let tx = conn.unchecked_transaction()?;
+        for i in 2..=120i64 {
+            let body = format!("msg-{i}-{}", "x".repeat(180));
+            tx.execute(
+                "INSERT INTO Msg_split VALUES (?1, ?1, ?2, 1, 1700000002, ?3)",
+                rusqlite::params![i, 100 + i, body],
+            )?;
+        }
+        tx.commit()?;
+
+        let commits = reader.poll_commits()?;
+        assert_eq!(commits.len(), 1);
+        reader.apply_commit(&commits[0])?;
+        let schema = reader.schema("Msg_split").unwrap().clone();
+        let mut seen_ids = BTreeSet::new();
+        for &pgno in &commits[0].changed_pages {
+            if reader.table_for_page(pgno) == Some("Msg_split") {
+                for r in reader.read_leaf_page_rows(pgno, &schema)? {
+                    seen_ids.insert(r.rowid);
+                }
+            }
+        }
+        assert!(seen_ids.contains(&120), "must track newly split leaf pages");
+        assert!(seen_ids.len() >= 119);
+
+        // Now insert row 121, checkpoint+truncate WAL, then insert row 122 into the fresh WAL.
+        conn.execute(
+            "INSERT INTO Msg_split VALUES (121, 121, 221, 1, 1700000003, 'pre-checkpoint')",
+            [],
+        )?;
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        conn.execute(
+            "INSERT INTO Msg_split VALUES (122, 122, 222, 1, 1700000004, 'post-checkpoint')",
+            [],
+        )?;
+
+        let ckpt_commits = reader.poll_commits()?;
+        assert!(!ckpt_commits.is_empty());
+        assert!(ckpt_commits[0].checkpoint_reset);
+        for c in &ckpt_commits {
+            reader.apply_commit(c)?;
+        }
+        let tail = reader.read_rightmost_leaf_rows("Msg_split")?;
+        let tail_ids: Vec<i64> = tail.iter().map(|r| r.rowid).collect();
+        assert!(tail_ids.contains(&121));
+        assert!(tail_ids.contains(&122));
+        Ok(())
+    }
+}

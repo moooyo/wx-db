@@ -6,8 +6,10 @@ pub mod extract;
 pub mod ios;
 pub mod keychain;
 pub mod media;
+pub mod realtime;
 pub mod rich;
 pub mod sns;
+pub mod wal_btree;
 
 use std::{
     collections::BTreeMap,

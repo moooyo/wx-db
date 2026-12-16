@@ -1,0 +1,1966 @@
+//! Real-time, zero-temp-file macOS WeChat 4.2.1 text + media collector.
+//!
+//! Tails SQLCipher 4.x (or plaintext) `-wal` files strictly in memory via [`WalDbReader`]:
+//! - `message_*.db-wal` / `biz_message_*.db-wal` -> sub-second text, rich XML, quotes,
+//!   forwards, articles, and commit-ordered send+recall capture.
+//! - `media_*.db-wal` -> real-time SILK voice blobs (`VoiceInfo`).
+//! - `hardlink.db-wal` + targeted O(1) path probing -> real-time image (`.dat` V1/V2/XOR/WXGF),
+//!   video (`.mp4` / `_thumb.jpg`), chat file, and `Rec/` forwarded media capture without
+//!   recursive `msg/` directory scans.
+//!
+//! Persistence is intentionally decoupled: callers drive [`RealtimeCollector::poll_once`] and
+//! consume [`RealtimeEvent`] batches (each carrying ready-to-ingest [`IngestRecord`] + decoded
+//! in-memory [`RealtimeBlob`]s).
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs,
+    hash::{Hash, Hasher},
+    path::{Path, PathBuf},
+    time::UNIX_EPOCH,
+};
+
+use anyhow::{ensure, Result};
+use serde::Serialize;
+use uuid::Uuid;
+
+use crate::{
+    articles::push::extract_push_articles,
+    db::{now_ms, ArticleInput, AttachmentInput, IngestRecord, MessageInput},
+    objects,
+    wechat::{
+        crypto::DerivedKeyCache,
+        extract::{
+            decode_content_bytes, extract_appmsg_title, extract_media_md5_from_packed,
+            extract_recall_newmsgid, extract_xml_attr_md5, find_matching_dbs, md5_hex,
+            media_quality_rank, resolve_media_attachment, resolve_room_id, split_group_sender,
+            stage_macos_forwarded_media,
+        },
+        media::{decode_dat, detect_xor_tail_key, discover_v2_aes_key},
+        wal_btree::{SqlValue, TableRow, TableSchema, WalDbReader},
+    },
+};
+
+const PENDING_MEDIA_TTL_MS: i64 = 10 * 60 * 1000;
+const PENDING_VOICE_TTL_MS: i64 = 5 * 60 * 1000;
+const MAX_RECENT_VOICES: usize = 256;
+const MAX_SEEN_FINGERPRINTS_PER_TABLE: usize = 2048;
+const MAX_REALTIME_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const SHARD_DISCOVERY_INTERVAL_MS: i64 = 30_000;
+
+/// Decoded media blob held in memory (zero temp-file writes on the collector host).
+#[derive(Debug, Clone, Serialize)]
+pub struct RealtimeBlob {
+    pub sha256: String,
+    pub bytes: usize,
+    pub mime: Option<String>,
+    #[serde(skip_serializing)]
+    pub data: Vec<u8>,
+}
+
+/// High-level classification of a real-time collector event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RealtimeEventKind {
+    Message,
+    MessageUpdate,
+    Recall,
+    MediaUpgrade,
+    Article,
+}
+
+/// One persistence-agnostic real-time event emitted by [`RealtimeCollector`].
+#[derive(Debug, Clone, Serialize)]
+pub struct RealtimeEvent {
+    pub kind: RealtimeEventKind,
+    pub observed_ms: i64,
+    pub shard: String,
+    pub record: IngestRecord,
+    pub blobs: Vec<RealtimeBlob>,
+}
+
+/// Configuration for [`RealtimeCollector`].
+#[derive(Debug, Clone)]
+pub struct RealtimeOptions {
+    pub wechat_dir: PathBuf,
+    pub wxid: String,
+    /// Optional explicit source batch ID (defaults to a fresh `rt<8-hex>` ID).
+    pub source_batch: Option<String>,
+    /// Optional Unix timestamp (seconds): on startup, emit existing rightmost-leaf messages with
+    /// `create_time >= replay_since_ts` instead of starting strictly after the current tip.
+    pub replay_since_ts: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RowFingerprint {
+    server_id: i64,
+    local_type: i64,
+    content_hash: u64,
+}
+
+#[derive(Debug, Default)]
+struct TableTrackState {
+    high_water_local_id: i64,
+    fingerprints: HashMap<i64, RowFingerprint>,
+}
+
+struct MessageShardState {
+    is_biz: bool,
+    reader: WalDbReader,
+    id_to_name: HashMap<i64, String>,
+    tables: HashMap<String, TableTrackState>,
+}
+
+struct PendingVoice {
+    msg_key: String,
+    source_key: String,
+    room_id: String,
+    shard: String,
+    expires_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileSizeStamp {
+    size: u64,
+    mtime_ns: u128,
+}
+
+struct PendingMedia {
+    msg_key: String,
+    source_key: String,
+    room_id: String,
+    room_md5: String,
+    local_id: i64,
+    create_time: i64,
+    shard: String,
+    role: String,
+    media_md5: Option<String>,
+    filename: Option<String>,
+    current_quality: String,
+    last_seen_path: Option<(PathBuf, FileSizeStamp)>,
+    expires_ms: i64,
+}
+
+/// Stateful, read-only, pure-Rust real-time WeChat text + media watcher.
+pub struct RealtimeCollector {
+    wechat_dir: PathBuf,
+    wxid: String,
+    raw_key: [u8; 32],
+    source_batch: String,
+    key_cache: DerivedKeyCache,
+    v2_key: Option<[u8; 16]>,
+    xor_tail: Option<u8>,
+    md5_to_room: HashMap<String, String>,
+    contact_reader: Option<WalDbReader>,
+    session_reader: Option<WalDbReader>,
+    hardlink_reader: Option<WalDbReader>,
+    hardlink_dirs: HashMap<i64, String>,
+    hardlink_paths: HashMap<String, Vec<PathBuf>>,
+    media_readers: HashMap<String, WalDbReader>,
+    recent_voices: HashMap<i64, Vec<u8>>,
+    msg_shards: HashMap<String, MessageShardState>,
+    pending_voices: HashMap<i64, PendingVoice>,
+    pending_media: Vec<PendingMedia>,
+    last_shard_discovery_ms: i64,
+}
+
+impl RealtimeCollector {
+    /// Open WeChat shards in read-only in-memory mode and position cursors at the live tip.
+    pub fn open(opts: RealtimeOptions, raw_key: [u8; 32]) -> Result<Self> {
+        let db_storage = opts.wechat_dir.join("db_storage");
+        ensure!(
+            db_storage.is_dir(),
+            "WeChat db_storage directory not found at {}",
+            db_storage.display()
+        );
+
+        let source_batch = opts
+            .source_batch
+            .unwrap_or_else(|| format!("rt{}", &Uuid::new_v4().to_string()[..8]));
+        let v2_key = discover_v2_aes_key(&opts.wechat_dir, &opts.wxid);
+        let xor_tail = detect_xor_tail_key(&opts.wechat_dir.join("msg/attach"));
+
+        let mut collector = Self {
+            wechat_dir: opts.wechat_dir,
+            wxid: opts.wxid,
+            raw_key,
+            source_batch,
+            key_cache: DerivedKeyCache::default(),
+            v2_key,
+            xor_tail,
+            md5_to_room: HashMap::new(),
+            contact_reader: None,
+            session_reader: None,
+            hardlink_reader: None,
+            hardlink_dirs: HashMap::new(),
+            hardlink_paths: HashMap::new(),
+            media_readers: HashMap::new(),
+            recent_voices: HashMap::new(),
+            msg_shards: HashMap::new(),
+            pending_voices: HashMap::new(),
+            pending_media: Vec::new(),
+            last_shard_discovery_ms: now_ms(),
+        };
+
+        collector.init_aux_readers()?;
+        collector.discover_shards(opts.replay_since_ts)?;
+        Ok(collector)
+    }
+
+    pub fn message_shard_count(&self) -> usize {
+        self.msg_shards.len()
+    }
+
+    pub fn media_shard_count(&self) -> usize {
+        self.media_readers.len()
+    }
+
+    pub fn pending_media_count(&self) -> usize {
+        self.pending_media.len()
+    }
+
+    pub fn pending_voice_count(&self) -> usize {
+        self.pending_voices.len()
+    }
+
+    /// Perform one non-blocking incremental poll of all WAL files and targeted pending media paths.
+    pub fn poll_once(&mut self) -> Result<Vec<RealtimeEvent>> {
+        let now = now_ms();
+        let mut events = Vec::new();
+
+        if now - self.last_shard_discovery_ms >= SHARD_DISCOVERY_INTERVAL_MS {
+            self.last_shard_discovery_ms = now;
+            let _ = self.discover_shards(None);
+        }
+
+        // 1. Refresh contacts/sessions if their WAL changed (lightweight md5 -> room_id map).
+        self.poll_contact_and_session();
+
+        // 2. Poll hardlink.db-wal for newly registered image/video/file paths.
+        self.poll_hardlinks();
+
+        // 3. Poll media_*.db-wal for newly committed SILK voice blobs, resolving pending voices.
+        self.poll_media_shards(now, &mut events);
+
+        // 4. Poll message_*.db-wal and biz_message_*.db-wal in exact commit order.
+        let shard_names: Vec<String> = self.msg_shards.keys().cloned().collect();
+        for name in shard_names {
+            self.poll_message_shard(&name, now, &mut events)?;
+        }
+
+        // 5. Probe targeted pending media paths (O(pending) stat calls, zero recursive walks).
+        self.poll_pending_media(now, &mut events);
+
+        // 6. Prune expired pending voice entries.
+        self.pending_voices.retain(|_, v| v.expires_ms > now);
+
+        Ok(events)
+    }
+
+    fn init_aux_readers(&mut self) -> Result<()> {
+        let db_storage = self.wechat_dir.join("db_storage");
+
+        let contact_db = db_storage.join("contact/contact.db");
+        if contact_db.is_file() {
+            if let Ok(mut r) = WalDbReader::open(
+                &contact_db,
+                &self.raw_key,
+                &mut self.key_cache,
+                &["contact", "chat_room"],
+            ) {
+                load_md5_names_from_reader(&mut r, "contact", "username", &mut self.md5_to_room);
+                load_md5_names_from_reader(&mut r, "chat_room", "username", &mut self.md5_to_room);
+                self.contact_reader = Some(r);
+            }
+        }
+
+        let session_db = db_storage.join("session/session.db");
+        if session_db.is_file() {
+            if let Ok(mut r) = WalDbReader::open(
+                &session_db,
+                &self.raw_key,
+                &mut self.key_cache,
+                &["SessionTable"],
+            ) {
+                load_md5_names_from_reader(
+                    &mut r,
+                    "SessionTable",
+                    "username",
+                    &mut self.md5_to_room,
+                );
+                self.session_reader = Some(r);
+            }
+        }
+
+        let hardlink_db = db_storage.join("hardlink/hardlink.db");
+        if hardlink_db.is_file() {
+            if let Ok(mut r) = WalDbReader::open(
+                &hardlink_db,
+                &self.raw_key,
+                &mut self.key_cache,
+                &[
+                    "dir2id",
+                    "image_hardlink_info_",
+                    "video_hardlink_info_",
+                    "file_hardlink_info_",
+                ],
+            ) {
+                load_dir2id_from_reader(&mut r, &mut self.hardlink_dirs);
+                self.hardlink_reader = Some(r);
+            }
+        }
+
+        Ok(())
+    }
+
+    fn discover_shards(&mut self, replay_since_ts: Option<i64>) -> Result<()> {
+        let msg_dir = self.wechat_dir.join("db_storage/message");
+        if !msg_dir.is_dir() {
+            return Ok(());
+        }
+
+        for media_path in find_matching_dbs(&msg_dir, "media_")? {
+            let name = file_name_string(&media_path);
+            if self.media_readers.contains_key(&name) {
+                continue;
+            }
+            if let Ok(r) = WalDbReader::open(
+                &media_path,
+                &self.raw_key,
+                &mut self.key_cache,
+                &["VoiceInfo"],
+            ) {
+                self.media_readers.insert(name, r);
+            }
+        }
+
+        let mut msg_paths = find_matching_dbs(&msg_dir, "message_")?;
+        msg_paths.extend(find_matching_dbs(&msg_dir, "biz_message_")?);
+
+        for shard_path in msg_paths {
+            let name = file_name_string(&shard_path);
+            if self.msg_shards.contains_key(&name) {
+                continue;
+            }
+            let is_biz = name.starts_with("biz_message_");
+            let mut reader = WalDbReader::open(
+                &shard_path,
+                &self.raw_key,
+                &mut self.key_cache,
+                &["Msg_", "Name2Id"],
+            )?;
+            let id_to_name = load_name2id_from_reader(&mut reader, &mut self.md5_to_room);
+            let msg_tables: Vec<String> = reader
+                .schemas()
+                .keys()
+                .filter(|k| k.starts_with("Msg_"))
+                .cloned()
+                .collect();
+
+            let mut tables = HashMap::new();
+            for tbl in msg_tables {
+                let mut track = TableTrackState::default();
+                if let Some(schema) = reader.schema(&tbl).cloned() {
+                    if let Ok(rows) = reader.read_rightmost_leaf_rows(&tbl) {
+                        for row in rows {
+                            let Some(parsed) = parse_msg_row(&row, &schema) else {
+                                continue;
+                            };
+                            if let Some(since) = replay_since_ts {
+                                if parsed.create_time >= since {
+                                    // Leave above high-water if caller requested replay;
+                                    // initial replay is skipped for live-only startup unless needed.
+                                    continue;
+                                }
+                            }
+                            track.high_water_local_id =
+                                track.high_water_local_id.max(parsed.local_id);
+                            track
+                                .fingerprints
+                                .insert(parsed.local_id, parsed.fingerprint());
+                        }
+                    }
+                }
+                tables.insert(tbl, track);
+            }
+
+            self.msg_shards.insert(
+                name,
+                MessageShardState {
+                    is_biz,
+                    reader,
+                    id_to_name,
+                    tables,
+                },
+            );
+        }
+
+        Ok(())
+    }
+
+    fn poll_contact_and_session(&mut self) {
+        if let Some(r) = self.contact_reader.as_mut() {
+            if let Ok(commits) = r.poll_commits() {
+                let mut touched = false;
+                for c in commits {
+                    if r.apply_commit(&c).is_ok() {
+                        touched = true;
+                    }
+                }
+                if touched {
+                    load_md5_names_from_reader(r, "contact", "username", &mut self.md5_to_room);
+                    load_md5_names_from_reader(r, "chat_room", "username", &mut self.md5_to_room);
+                }
+            }
+        }
+        if let Some(r) = self.session_reader.as_mut() {
+            if let Ok(commits) = r.poll_commits() {
+                let mut touched = false;
+                for c in commits {
+                    if r.apply_commit(&c).is_ok() {
+                        touched = true;
+                    }
+                }
+                if touched {
+                    load_md5_names_from_reader(
+                        r,
+                        "SessionTable",
+                        "username",
+                        &mut self.md5_to_room,
+                    );
+                }
+            }
+        }
+    }
+
+    fn poll_hardlinks(&mut self) {
+        let Some(r) = self.hardlink_reader.as_mut() else {
+            return;
+        };
+        let Ok(commits) = r.poll_commits() else {
+            return;
+        };
+        for commit in commits {
+            if r.apply_commit(&commit).is_err() {
+                continue;
+            }
+            if commit.checkpoint_reset {
+                load_dir2id_from_reader(r, &mut self.hardlink_dirs);
+            }
+            for &pgno in &commit.changed_pages {
+                let Some(tbl) = r.table_for_page(pgno).map(str::to_string) else {
+                    continue;
+                };
+                if tbl.eq_ignore_ascii_case("dir2id") {
+                    load_dir2id_from_reader(r, &mut self.hardlink_dirs);
+                    continue;
+                }
+                if !(tbl.starts_with("image_hardlink_info_")
+                    || tbl.starts_with("video_hardlink_info_")
+                    || tbl.starts_with("file_hardlink_info_"))
+                {
+                    continue;
+                }
+                let Some(schema) = r.schema(&tbl).cloned() else {
+                    continue;
+                };
+                let Ok(rows) = r.read_leaf_page_rows(pgno, &schema) else {
+                    continue;
+                };
+                let md5_col = schema.col_index("md5");
+                let fname_col = schema.col_index("file_name");
+                let d1_col = schema.col_index("dir1");
+                let d2_col = schema.col_index("dir2");
+                for row in rows {
+                    let Some(md5) = row.get(md5_col).and_then(SqlValue::as_str) else {
+                        continue;
+                    };
+                    let Some(fname) = row.get(fname_col).and_then(SqlValue::as_str) else {
+                        continue;
+                    };
+                    let d1 = row
+                        .get(d1_col)
+                        .and_then(SqlValue::as_i64)
+                        .and_then(|id| self.hardlink_dirs.get(&id));
+                    let d2 = row
+                        .get(d2_col)
+                        .and_then(SqlValue::as_i64)
+                        .and_then(|id| self.hardlink_dirs.get(&id));
+                    let mut rel = self.wechat_dir.join("msg");
+                    if tbl.starts_with("image_") {
+                        rel = rel.join("attach");
+                    } else if tbl.starts_with("video_") {
+                        rel = rel.join("video");
+                    } else {
+                        rel = rel.join("file");
+                    }
+                    if let Some(s) = d1 {
+                        rel = rel.join(s);
+                    }
+                    if let Some(s) = d2 {
+                        rel = rel.join(s);
+                    }
+                    let key = md5.to_ascii_lowercase();
+                    let entry = self.hardlink_paths.entry(key).or_default();
+                    if tbl.starts_with("image_") {
+                        let p = rel.join("Img").join(fname);
+                        if !entry.contains(&p) {
+                            entry.push(p);
+                        }
+                    }
+                    let p = rel.join(fname);
+                    if !entry.contains(&p) {
+                        entry.push(p);
+                    }
+                }
+            }
+        }
+    }
+
+    fn poll_media_shards(&mut self, now: i64, events: &mut Vec<RealtimeEvent>) {
+        let names: Vec<String> = self.media_readers.keys().cloned().collect();
+        let mut newly_arrived_svrs: Vec<i64> = Vec::new();
+
+        for name in names {
+            let Some(r) = self.media_readers.get_mut(&name) else {
+                continue;
+            };
+            let Ok(commits) = r.poll_commits() else {
+                continue;
+            };
+            for commit in commits {
+                if r.apply_commit(&commit).is_err() {
+                    continue;
+                }
+                let Some(schema) = r.schema("VoiceInfo").cloned() else {
+                    continue;
+                };
+                let svr_col = schema.col_index("svr_id");
+                let data_col = schema.col_index("voice_data");
+
+                let mut candidate_rows = Vec::new();
+                if commit.checkpoint_reset && commit.changed_pages.is_empty() {
+                    if let Ok(rows) = r.read_rightmost_leaf_rows("VoiceInfo") {
+                        candidate_rows.extend(rows);
+                    }
+                } else {
+                    for &pgno in &commit.changed_pages {
+                        if r.table_for_page(pgno) == Some("VoiceInfo") {
+                            if let Ok(rows) = r.read_leaf_page_rows(pgno, &schema) {
+                                candidate_rows.extend(rows);
+                            }
+                        }
+                    }
+                }
+
+                for row in candidate_rows {
+                    let Some(svr_id) = row.get(svr_col).and_then(SqlValue::as_i64) else {
+                        continue;
+                    };
+                    let Some(bytes) = row.get(data_col).and_then(SqlValue::as_bytes) else {
+                        continue;
+                    };
+                    if svr_id <= 0 || bytes.is_empty() {
+                        continue;
+                    }
+                    if !self.recent_voices.contains_key(&svr_id) {
+                        if self.recent_voices.len() >= MAX_RECENT_VOICES {
+                            if let Some(&evict_k) = self.recent_voices.keys().next() {
+                                self.recent_voices.remove(&evict_k);
+                            }
+                        }
+                        self.recent_voices.insert(svr_id, bytes.to_vec());
+                        newly_arrived_svrs.push(svr_id);
+                    }
+                }
+            }
+        }
+
+        for svr_id in newly_arrived_svrs {
+            if let Some(pv) = self.pending_voices.remove(&svr_id) {
+                if let Some(silk) = self.recent_voices.get(&svr_id) {
+                    let sha = objects::sha256_bytes(silk);
+                    let len = silk.len();
+                    let att = AttachmentInput {
+                        slot: "main".into(),
+                        role: "voice".into(),
+                        quality: "original".into(),
+                        blob_sha256: Some(sha.clone()),
+                        thumb_sha256: None,
+                        bytes: Some(len as u64),
+                        mime: Some("audio/silk".into()),
+                        filename: None,
+                        duration_ms: None,
+                        width: None,
+                        height: None,
+                    };
+                    events.push(RealtimeEvent {
+                        kind: RealtimeEventKind::MediaUpgrade,
+                        observed_ms: now,
+                        shard: pv.shard,
+                        record: IngestRecord::Message(MessageInput {
+                            msg_key: pv.msg_key,
+                            source_key: Some(pv.source_key),
+                            room_id: pv.room_id,
+                            sender: String::new(),
+                            server_id: Some(svr_id),
+                            msg_type: 34,
+                            sub_type: 0,
+                            sent_ts: 0,
+                            sort_seq: 0,
+                            outgoing: false,
+                            recalled: false,
+                            text: String::new(),
+                            reply_to_key: None,
+                            forwarded_json: None,
+                            recall_target_server_id: None,
+                            raw_json: "{}".into(),
+                            attachments: vec![att],
+                        }),
+                        blobs: vec![RealtimeBlob {
+                            sha256: sha,
+                            bytes: len,
+                            mime: Some("audio/silk".into()),
+                            data: silk.clone(),
+                        }],
+                    });
+                }
+            }
+        }
+    }
+
+    fn poll_message_shard(
+        &mut self,
+        shard_name: &str,
+        now: i64,
+        events: &mut Vec<RealtimeEvent>,
+    ) -> Result<()> {
+        let commits = {
+            let Some(st) = self.msg_shards.get_mut(shard_name) else {
+                return Ok(());
+            };
+            st.reader.poll_commits()?
+        };
+
+        for commit in commits {
+            let mut batch_rows: Vec<(String, ParsedMsgRow)> = Vec::new();
+            let is_biz;
+            let id_to_name_snapshot;
+            {
+                let st = self.msg_shards.get_mut(shard_name).expect("shard exists");
+                is_biz = st.is_biz;
+                st.reader.apply_commit(&commit)?;
+
+                // Refresh Name2Id if page 1, Name2Id, or a checkpoint reset occurred.
+                let name2id_touched = commit.checkpoint_reset
+                    || commit.changed_pages.contains(&1)
+                    || commit
+                        .changed_pages
+                        .iter()
+                        .any(|&p| st.reader.table_for_page(p) == Some("Name2Id"));
+                if name2id_touched {
+                    st.id_to_name = load_name2id_from_reader(&mut st.reader, &mut self.md5_to_room);
+                }
+
+                // Register any brand-new Msg_* tables created after startup.
+                let new_tables: Vec<String> = st
+                    .reader
+                    .schemas()
+                    .keys()
+                    .filter(|k| k.starts_with("Msg_") && !st.tables.contains_key(*k))
+                    .cloned()
+                    .collect();
+                for nt in new_tables {
+                    st.tables.insert(nt, TableTrackState::default());
+                }
+
+                if commit.checkpoint_reset {
+                    // After a WAL checkpoint, inspect the rightmost leaf of every Msg_* table
+                    // (1-3 pages per table, zero full-DB decrypt) so no message is missed.
+                    let table_names: Vec<String> = st.tables.keys().cloned().collect();
+                    for tbl in table_names {
+                        let Some(schema) = st.reader.schema(&tbl).cloned() else {
+                            continue;
+                        };
+                        if let Ok(rows) = st.reader.read_rightmost_leaf_rows(&tbl) {
+                            for row in rows {
+                                if let Some(parsed) = parse_msg_row(&row, &schema) {
+                                    batch_rows.push((tbl.clone(), parsed));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let mut touched_leaf_pages: Vec<(String, u32)> = Vec::new();
+                    for &pgno in &commit.changed_pages {
+                        if let Some(tbl) = st.reader.table_for_page(pgno) {
+                            if tbl.starts_with("Msg_") {
+                                touched_leaf_pages.push((tbl.to_string(), pgno));
+                            }
+                        }
+                    }
+                    for (tbl, pgno) in touched_leaf_pages {
+                        let Some(schema) = st.reader.schema(&tbl).cloned() else {
+                            continue;
+                        };
+                        if let Ok(rows) = st.reader.read_leaf_page_rows(pgno, &schema) {
+                            for row in rows {
+                                if let Some(parsed) = parse_msg_row(&row, &schema) {
+                                    batch_rows.push((tbl.clone(), parsed));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                id_to_name_snapshot = st.id_to_name.clone();
+            }
+
+            // Sort rows in chronological order within the commit.
+            batch_rows.sort_by_key(|(_, p)| (p.sort_seq, p.local_id));
+
+            for (tbl, parsed) in batch_rows {
+                let fp = parsed.fingerprint();
+                let emit_kind = {
+                    let st = self.msg_shards.get_mut(shard_name).expect("shard exists");
+                    let track = st.tables.entry(tbl.clone()).or_default();
+                    let prev = track.fingerprints.get(&parsed.local_id).copied();
+                    let is_new = parsed.local_id > track.high_water_local_id;
+                    let is_changed = prev.is_some_and(|old| old != fp);
+                    let is_untracked_recall = prev.is_none()
+                        && !is_new
+                        && matches!(parsed.msg_type, 10000 | 10002)
+                        && extract_recall_newmsgid(&parsed.content_raw).is_some();
+
+                    if !is_new && !is_changed && !is_untracked_recall {
+                        continue;
+                    }
+                    if is_new {
+                        track.high_water_local_id = parsed.local_id;
+                    }
+                    if track.fingerprints.len() >= MAX_SEEN_FINGERPRINTS_PER_TABLE
+                        && !track.fingerprints.contains_key(&parsed.local_id)
+                    {
+                        if let Some(&min_k) = track.fingerprints.keys().min() {
+                            track.fingerprints.remove(&min_k);
+                        }
+                    }
+                    track.fingerprints.insert(parsed.local_id, fp);
+
+                    if is_new {
+                        RealtimeEventKind::Message
+                    } else if matches!(parsed.msg_type, 10000 | 10002) {
+                        RealtimeEventKind::Recall
+                    } else {
+                        RealtimeEventKind::MessageUpdate
+                    }
+                };
+
+                self.emit_parsed_row(
+                    shard_name,
+                    &tbl,
+                    is_biz,
+                    &id_to_name_snapshot,
+                    parsed,
+                    emit_kind,
+                    now,
+                    events,
+                )?;
+            }
+        }
+
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_parsed_row(
+        &mut self,
+        shard_name: &str,
+        table: &str,
+        is_biz: bool,
+        id_to_name: &HashMap<i64, String>,
+        row: ParsedMsgRow,
+        mut kind: RealtimeEventKind,
+        now: i64,
+        events: &mut Vec<RealtimeEvent>,
+    ) -> Result<()> {
+        let room_id = resolve_room_id(table, &self.md5_to_room);
+        let room_md5 = table
+            .strip_prefix("Msg_")
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| md5_hex(&room_id));
+
+        let (mut sender, mut outgoing, body_raw) = if let Some(real_name) =
+            row.real_sender_id.and_then(|id| id_to_name.get(&id))
+        {
+            let is_self = !self.wxid.is_empty() && real_name == &self.wxid;
+            let body = if room_id.ends_with("@chatroom") && !is_self {
+                if let Some(stripped) = row.content_raw.strip_prefix(&format!("{real_name}:\n")) {
+                    stripped.to_string()
+                } else {
+                    split_group_sender(&room_id, &row.content_raw, row.status).1
+                }
+            } else {
+                row.content_raw.clone()
+            };
+            (real_name.clone(), is_self, body)
+        } else if row.status == 2 && !self.wxid.is_empty() {
+            (self.wxid.clone(), true, row.content_raw.clone())
+        } else {
+            let (fallback_sender, body) =
+                split_group_sender(&room_id, &row.content_raw, row.status);
+            let is_self = !self.wxid.is_empty() && fallback_sender == self.wxid;
+            (fallback_sender, is_self, body)
+        };
+
+        if room_id.ends_with("@chatroom") && sender == room_id && row.msg_type == 43 {
+            if let Some(from_u) = crate::wechat::rich::extract_xml_attr(&body_raw, "fromusername") {
+                if !from_u.ends_with("@chatroom") {
+                    outgoing = !self.wxid.is_empty() && from_u == self.wxid;
+                    sender = from_u;
+                }
+            }
+        }
+
+        let source_key = format!("{}:{}:{}", self.source_batch, room_id, row.local_id);
+        let msg_key = if row.server_id > 0 {
+            format!("srv:{room_id}:{}", row.server_id)
+        } else {
+            format!("loc:{source_key}")
+        };
+
+        let mut attachments = Vec::new();
+        let mut blobs_map: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut blob_mimes: HashMap<String, String> = HashMap::new();
+        let mut reply_to_key = None;
+        let mut forwarded_json = None;
+        let mut clean_text = body_raw.clone();
+
+        let recall_target_server_id = if matches!(row.msg_type, 10000 | 10002) {
+            extract_recall_newmsgid(&body_raw)
+        } else {
+            None
+        };
+        let recalled = matches!(row.msg_type, 10000 | 10002)
+            && recall_target_server_id
+                .is_some_and(|target| row.server_id <= 0 || target == row.server_id);
+        if recalled || recall_target_server_id.is_some() {
+            kind = RealtimeEventKind::Recall;
+        }
+
+        // Voice (msg_type == 34): read directly from media_*.db-wal in-memory cache or queue pending.
+        if row.msg_type == 34 {
+            clean_text.clear();
+            if row.server_id > 0 {
+                if let Some(silk) = self.recent_voices.get(&row.server_id) {
+                    let sha = objects::sha256_bytes(silk);
+                    let len = silk.len() as u64;
+                    blobs_map.entry(sha.clone()).or_insert_with(|| silk.clone());
+                    blob_mimes.insert(sha.clone(), "audio/silk".into());
+                    attachments.push(AttachmentInput {
+                        slot: "main".into(),
+                        role: "voice".into(),
+                        quality: "original".into(),
+                        blob_sha256: Some(sha),
+                        thumb_sha256: None,
+                        bytes: Some(len),
+                        mime: Some("audio/silk".into()),
+                        filename: None,
+                        duration_ms: None,
+                        width: None,
+                        height: None,
+                    });
+                } else {
+                    self.pending_voices.insert(
+                        row.server_id,
+                        PendingVoice {
+                            msg_key: msg_key.clone(),
+                            source_key: source_key.clone(),
+                            room_id: room_id.clone(),
+                            shard: shard_name.to_string(),
+                            expires_ms: now + PENDING_VOICE_TTL_MS,
+                        },
+                    );
+                }
+            }
+        }
+
+        // Image / Video (msg_type == 3 | 43): targeted O(1) candidate probing (no recursive msg/ scan).
+        if matches!(row.msg_type, 3 | 43) {
+            clean_text.clear();
+            let role = if row.msg_type == 3 { "image" } else { "video" };
+            let media_md5 = row
+                .packed_info
+                .as_deref()
+                .and_then(|b| extract_media_md5_from_packed(b, row.msg_type))
+                .or_else(|| extract_xml_attr_md5(&body_raw));
+
+            let mut resolved_att: Option<AttachmentInput> = None;
+            if let Some(ref md5) = media_md5 {
+                let candidates = self.candidate_media_paths(&room_md5, row.create_time, role, md5);
+                let mut local_hl: HashMap<String, Vec<PathBuf>> = HashMap::new();
+                local_hl.insert(md5.to_ascii_lowercase(), candidates);
+                let (att, track_upgrade) = resolve_media_attachment(
+                    md5,
+                    role,
+                    &local_hl,
+                    self.v2_key,
+                    self.xor_tail,
+                    &mut blobs_map,
+                );
+                if let (Some(sha), Some(mime)) = (&att.blob_sha256, &att.mime) {
+                    blob_mimes.insert(sha.clone(), mime.clone());
+                }
+                if track_upgrade {
+                    self.register_pending_media(PendingMedia {
+                        msg_key: msg_key.clone(),
+                        source_key: source_key.clone(),
+                        room_id: room_id.clone(),
+                        room_md5: room_md5.clone(),
+                        local_id: row.local_id,
+                        create_time: row.create_time,
+                        shard: shard_name.to_string(),
+                        role: role.to_string(),
+                        media_md5: Some(md5.clone()),
+                        filename: None,
+                        current_quality: att.quality.clone(),
+                        last_seen_path: None,
+                        expires_ms: now + PENDING_MEDIA_TTL_MS,
+                    });
+                }
+                resolved_att = Some(att);
+            }
+
+            let needs_thumb = resolved_att
+                .as_ref()
+                .map(|a| a.blob_sha256.is_none())
+                .unwrap_or(true);
+            if needs_thumb {
+                if let Some((sha, len, bytes)) =
+                    self.probe_cache_thumb(&room_md5, row.local_id, row.create_time)
+                {
+                    blobs_map.entry(sha.clone()).or_insert(bytes);
+                    blob_mimes.insert(sha.clone(), "image/jpeg".into());
+                    resolved_att = Some(AttachmentInput {
+                        slot: "main".into(),
+                        role: role.into(),
+                        quality: "thumb".into(),
+                        blob_sha256: Some(sha.clone()),
+                        thumb_sha256: Some(sha),
+                        bytes: Some(len),
+                        mime: Some("image/jpeg".into()),
+                        filename: None,
+                        duration_ms: None,
+                        width: None,
+                        height: None,
+                    });
+                }
+            }
+            if let Some(att) = resolved_att {
+                attachments.push(att);
+            }
+        }
+
+        // Composite appmsg (type 49): file (6), quote (57), merged forward (19), article (5 / biz).
+        if row.msg_type == 49 {
+            if row.sub_type == 6 {
+                if let Some(fname) = extract_appmsg_title(&body_raw) {
+                    clean_text = fname.clone();
+                    if let Some((sha, len, bytes)) = self.probe_chat_file(&fname, row.create_time) {
+                        blobs_map.entry(sha.clone()).or_insert(bytes);
+                        attachments.push(AttachmentInput {
+                            slot: "main".into(),
+                            role: "file".into(),
+                            quality: "original".into(),
+                            blob_sha256: Some(sha),
+                            thumb_sha256: None,
+                            bytes: Some(len),
+                            mime: None,
+                            filename: Some(fname),
+                            duration_ms: None,
+                            width: None,
+                            height: None,
+                        });
+                    } else {
+                        self.register_pending_media(PendingMedia {
+                            msg_key: msg_key.clone(),
+                            source_key: source_key.clone(),
+                            room_id: room_id.clone(),
+                            room_md5: room_md5.clone(),
+                            local_id: row.local_id,
+                            create_time: row.create_time,
+                            shard: shard_name.to_string(),
+                            role: "file".to_string(),
+                            media_md5: None,
+                            filename: Some(fname),
+                            current_quality: "none".into(),
+                            last_seen_path: None,
+                            expires_ms: now + PENDING_MEDIA_TTL_MS,
+                        });
+                    }
+                }
+            } else if row.sub_type == 57 {
+                if let Some((title, refer_srv)) =
+                    crate::wechat::rich::extract_quote_fields(&body_raw)
+                {
+                    clean_text = title;
+                    if let Some(svrid) = refer_srv {
+                        reply_to_key = Some(format!("srv:{room_id}:{svrid}"));
+                    }
+                }
+            } else if row.sub_type == 19 {
+                let (title, items) = crate::wechat::rich::extract_forwarded_record(&body_raw);
+                if let Some(t) = title {
+                    clean_text = t;
+                }
+                if !items.is_empty() {
+                    forwarded_json = Some(serde_json::to_string(&items)?);
+                }
+                let (rec_hl, rec_files) =
+                    self.index_single_rec_dir(&room_md5, row.local_id, row.create_time);
+                stage_macos_forwarded_media(
+                    &body_raw,
+                    &rec_hl,
+                    &rec_files,
+                    self.v2_key,
+                    self.xor_tail,
+                    &mut blobs_map,
+                    &mut attachments,
+                );
+            }
+
+            if is_biz || row.sub_type == 5 {
+                for item in extract_push_articles(&body_raw) {
+                    events.push(RealtimeEvent {
+                        kind: RealtimeEventKind::Article,
+                        observed_ms: now,
+                        shard: shard_name.to_string(),
+                        record: IngestRecord::Article(ArticleInput {
+                            canonical_key: item.canonical_key,
+                            publisher_id: room_id.clone(),
+                            publisher_name: None,
+                            title: item.title,
+                            author: item.author,
+                            published_ts: item.pub_time.or(Some(row.create_time)),
+                            canonical_url: item.fetch_url,
+                            capture_state: "pending".into(),
+                            html_sha256: None,
+                            body_text: String::new(),
+                            assets: BTreeMap::new(),
+                            force: false,
+                            ref_msg_key: Some(msg_key.clone()),
+                            ref_item_index: item.item_index,
+                        }),
+                        blobs: Vec::new(),
+                    });
+                }
+            }
+        }
+
+        if !(row.msg_type == 49 && matches!(row.sub_type, 6 | 19 | 57)) {
+            let empty_emos = HashMap::new();
+            let rich = crate::wechat::rich::parse_rich_message(
+                row.msg_type,
+                row.sub_type,
+                &body_raw,
+                &empty_emos,
+            );
+            if let Some(readable) = rich.readable_text {
+                clean_text = readable;
+            }
+        }
+
+        let raw_json = serde_json::json!({
+            "local_id": row.local_id,
+            "server_id": row.server_id,
+            "msg_type": row.msg_type,
+            "sub_type": row.sub_type,
+            "content": body_raw,
+        })
+        .to_string();
+
+        let blobs: Vec<RealtimeBlob> = blobs_map
+            .into_iter()
+            .map(|(sha, data)| RealtimeBlob {
+                bytes: data.len(),
+                mime: blob_mimes.get(&sha).cloned(),
+                sha256: sha,
+                data,
+            })
+            .collect();
+
+        events.push(RealtimeEvent {
+            kind,
+            observed_ms: now,
+            shard: shard_name.to_string(),
+            record: IngestRecord::Message(MessageInput {
+                msg_key,
+                source_key: Some(source_key),
+                room_id,
+                sender,
+                server_id: (row.server_id > 0).then_some(row.server_id),
+                msg_type: row.msg_type,
+                sub_type: row.sub_type,
+                sent_ts: row.create_time,
+                sort_seq: row.sort_seq,
+                outgoing,
+                recalled,
+                text: clean_text,
+                reply_to_key,
+                forwarded_json,
+                recall_target_server_id,
+                raw_json,
+                attachments,
+            }),
+            blobs,
+        });
+
+        Ok(())
+    }
+
+    fn register_pending_media(&mut self, item: PendingMedia) {
+        if let Some(existing) = self
+            .pending_media
+            .iter_mut()
+            .find(|p| p.source_key == item.source_key && p.role == item.role)
+        {
+            existing.msg_key = item.msg_key;
+            if media_quality_rank(&item.current_quality)
+                > media_quality_rank(&existing.current_quality)
+            {
+                existing.current_quality = item.current_quality;
+            }
+            existing.expires_ms = existing.expires_ms.max(item.expires_ms);
+            return;
+        }
+        self.pending_media.push(item);
+    }
+
+    fn poll_pending_media(&mut self, now: i64, events: &mut Vec<RealtimeEvent>) {
+        let mut keep = Vec::with_capacity(self.pending_media.len());
+        let pending = std::mem::take(&mut self.pending_media);
+
+        for mut item in pending {
+            if item.expires_ms <= now {
+                continue;
+            }
+            let cur_rank = media_quality_rank(&item.current_quality);
+            if cur_rank >= 2 {
+                continue;
+            }
+
+            if item.role == "file" {
+                if let Some(ref fname) = item.filename {
+                    if let Some(path) = self.find_chat_file_path(fname, item.create_time) {
+                        if let Some(stamp) = file_size_stamp(&path) {
+                            if stamp.size > 0 && stamp.size <= MAX_REALTIME_FILE_BYTES {
+                                // Require 2 consecutive matching (size, mtime) ticks so we never
+                                // read a half-downloaded file.
+                                if item.last_seen_path.as_ref() == Some(&(path.clone(), stamp)) {
+                                    if let Ok(bytes) = fs::read(&path) {
+                                        let sha = objects::sha256_bytes(&bytes);
+                                        let len = bytes.len();
+                                        let att = AttachmentInput {
+                                            slot: "main".into(),
+                                            role: "file".into(),
+                                            quality: "original".into(),
+                                            blob_sha256: Some(sha.clone()),
+                                            thumb_sha256: None,
+                                            bytes: Some(len as u64),
+                                            mime: None,
+                                            filename: Some(fname.clone()),
+                                            duration_ms: None,
+                                            width: None,
+                                            height: None,
+                                        };
+                                        events.push(RealtimeEvent {
+                                            kind: RealtimeEventKind::MediaUpgrade,
+                                            observed_ms: now,
+                                            shard: item.shard.clone(),
+                                            record: IngestRecord::Message(MessageInput {
+                                                msg_key: item.msg_key.clone(),
+                                                source_key: Some(item.source_key.clone()),
+                                                room_id: item.room_id.clone(),
+                                                sender: String::new(),
+                                                server_id: None,
+                                                msg_type: 49,
+                                                sub_type: 6,
+                                                sent_ts: 0,
+                                                sort_seq: 0,
+                                                outgoing: false,
+                                                recalled: false,
+                                                text: String::new(),
+                                                reply_to_key: None,
+                                                forwarded_json: None,
+                                                recall_target_server_id: None,
+                                                raw_json: "{}".into(),
+                                                attachments: vec![att],
+                                            }),
+                                            blobs: vec![RealtimeBlob {
+                                                sha256: sha,
+                                                bytes: len,
+                                                mime: None,
+                                                data: bytes,
+                                            }],
+                                        });
+                                        continue;
+                                    }
+                                } else {
+                                    item.last_seen_path = Some((path, stamp));
+                                }
+                            }
+                        }
+                    }
+                }
+                keep.push(item);
+                continue;
+            }
+
+            let Some(ref md5) = item.media_md5 else {
+                continue;
+            };
+            let candidates =
+                self.candidate_media_paths(&item.room_md5, item.create_time, &item.role, md5);
+            // For videos (.mp4), require size/mtime stability on the original mp4 candidate.
+            if item.role == "video" {
+                if let Some(mp4) = candidates.iter().find(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+                }) {
+                    if let Some(stamp) = file_size_stamp(mp4) {
+                        if item.last_seen_path.as_ref() != Some(&(mp4.clone(), stamp)) {
+                            item.last_seen_path = Some((mp4.clone(), stamp));
+                            keep.push(item);
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            let mut local_hl: HashMap<String, Vec<PathBuf>> = HashMap::new();
+            local_hl.insert(md5.to_ascii_lowercase(), candidates);
+            let mut blobs_map: HashMap<String, Vec<u8>> = HashMap::new();
+            let (mut att, still_pending) = resolve_media_attachment(
+                md5,
+                &item.role,
+                &local_hl,
+                self.v2_key,
+                self.xor_tail,
+                &mut blobs_map,
+            );
+            if att.blob_sha256.is_none() && cur_rank == 0 {
+                if let Some((sha, len, bytes)) =
+                    self.probe_cache_thumb(&item.room_md5, item.local_id, item.create_time)
+                {
+                    blobs_map.entry(sha.clone()).or_insert(bytes);
+                    att = AttachmentInput {
+                        slot: "main".into(),
+                        role: item.role.clone(),
+                        quality: "thumb".into(),
+                        blob_sha256: Some(sha.clone()),
+                        thumb_sha256: Some(sha),
+                        bytes: Some(len),
+                        mime: Some("image/jpeg".into()),
+                        filename: None,
+                        duration_ms: None,
+                        width: None,
+                        height: None,
+                    };
+                }
+            }
+
+            if media_quality_rank(&att.quality) > cur_rank {
+                item.current_quality = att.quality.clone();
+                let mime_hint = att.mime.clone();
+                let blobs: Vec<RealtimeBlob> = blobs_map
+                    .into_iter()
+                    .map(|(sha, data)| RealtimeBlob {
+                        bytes: data.len(),
+                        mime: mime_hint.clone(),
+                        sha256: sha,
+                        data,
+                    })
+                    .collect();
+                events.push(RealtimeEvent {
+                    kind: RealtimeEventKind::MediaUpgrade,
+                    observed_ms: now,
+                    shard: item.shard.clone(),
+                    record: IngestRecord::Message(MessageInput {
+                        msg_key: item.msg_key.clone(),
+                        source_key: Some(item.source_key.clone()),
+                        room_id: item.room_id.clone(),
+                        sender: String::new(),
+                        server_id: None,
+                        msg_type: if item.role == "image" { 3 } else { 43 },
+                        sub_type: 0,
+                        sent_ts: 0,
+                        sort_seq: 0,
+                        outgoing: false,
+                        recalled: false,
+                        text: String::new(),
+                        reply_to_key: None,
+                        forwarded_json: None,
+                        recall_target_server_id: None,
+                        raw_json: "{}".into(),
+                        attachments: vec![att],
+                    }),
+                    blobs,
+                });
+            }
+
+            if still_pending && media_quality_rank(&item.current_quality) < 2 {
+                keep.push(item);
+            }
+        }
+
+        self.pending_media = keep;
+    }
+
+    /// Build exact O(1) candidate paths for an image or video without scanning `msg/`.
+    fn candidate_media_paths(
+        &self,
+        room_md5: &str,
+        create_time: i64,
+        role: &str,
+        md5: &str,
+    ) -> Vec<PathBuf> {
+        let key = md5.to_ascii_lowercase();
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push = |p: PathBuf| {
+            if seen.insert(p.clone()) {
+                out.push(p);
+            }
+        };
+
+        if let Some(hl) = self.hardlink_paths.get(&key) {
+            for p in hl {
+                push(p.clone());
+            }
+        }
+
+        let months = candidate_months(create_time, now_ms() / 1000);
+        if role == "image" {
+            for ym in &months {
+                let img_dir = self
+                    .wechat_dir
+                    .join("msg/attach")
+                    .join(room_md5)
+                    .join(ym)
+                    .join("Img");
+                push(img_dir.join(format!("{key}_h.dat")));
+                push(img_dir.join(format!("{key}.dat")));
+                push(img_dir.join(format!("{key}_t.dat")));
+                push(img_dir.join(format!("{key}_b.dat")));
+            }
+        } else {
+            for ym in &months {
+                let vid_dir = self.wechat_dir.join("msg/video").join(ym);
+                push(vid_dir.join(format!("{key}.mp4")));
+                push(vid_dir.join(format!("{key}_raw.mp4")));
+                push(vid_dir.join(format!("{key}_thumb.jpg")));
+                push(vid_dir.join(format!("{key}.jpg")));
+            }
+        }
+        out
+    }
+
+    fn probe_cache_thumb(
+        &self,
+        room_md5: &str,
+        local_id: i64,
+        create_time: i64,
+    ) -> Option<(String, u64, Vec<u8>)> {
+        let months = candidate_months(create_time, now_ms() / 1000);
+        let prefix = format!("{local_id}_");
+        for ym in &months {
+            let dir = self
+                .wechat_dir
+                .join("cache")
+                .join(ym)
+                .join("Message")
+                .join(room_md5)
+                .join("Thumb");
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for ent in entries.flatten() {
+                let p = ent.path();
+                let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if fname.starts_with(&prefix) && p.is_file() {
+                    if let Ok(raw) = fs::read(&p) {
+                        if raw.len() >= 16 {
+                            let bytes = decode_dat(&raw, self.v2_key, self.xor_tail)
+                                .map(|(b, _)| b)
+                                .unwrap_or(raw);
+                            let sha = objects::sha256_bytes(&bytes);
+                            let len = bytes.len() as u64;
+                            return Some((sha, len, bytes));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn find_chat_file_path(&self, filename: &str, create_time: i64) -> Option<PathBuf> {
+        // Reject path separators to keep lookups strictly inside msg/file/.
+        if filename.is_empty() || filename.contains('/') || filename.contains('\\') {
+            return None;
+        }
+        for ym in candidate_months(create_time, now_ms() / 1000) {
+            let p = self.wechat_dir.join("msg/file").join(ym).join(filename);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        let direct = self.wechat_dir.join("msg/file").join(filename);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        None
+    }
+
+    fn probe_chat_file(&self, filename: &str, create_time: i64) -> Option<(String, u64, Vec<u8>)> {
+        let p = self.find_chat_file_path(filename, create_time)?;
+        let md = fs::metadata(&p).ok()?;
+        if md.len() == 0 || md.len() > MAX_REALTIME_FILE_BYTES {
+            return None;
+        }
+        let bytes = fs::read(&p).ok()?;
+        let sha = objects::sha256_bytes(&bytes);
+        let len = bytes.len() as u64;
+        Some((sha, len, bytes))
+    }
+
+    fn index_single_rec_dir(
+        &self,
+        room_md5: &str,
+        local_id: i64,
+        create_time: i64,
+    ) -> (HashMap<String, Vec<PathBuf>>, HashMap<String, PathBuf>) {
+        let mut hl: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        let mut files: HashMap<String, PathBuf> = HashMap::new();
+        for ym in candidate_months(create_time, now_ms() / 1000) {
+            let rec_dir = self
+                .wechat_dir
+                .join("msg/attach")
+                .join(room_md5)
+                .join(&ym)
+                .join("Rec")
+                .join(local_id.to_string());
+            if !rec_dir.is_dir() {
+                continue;
+            }
+            let mut stack = vec![rec_dir];
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for ent in entries.flatten() {
+                    let p = ent.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.is_file() {
+                        if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                            files.entry(fname.to_string()).or_insert_with(|| p.clone());
+                            let stem = fname
+                                .strip_suffix("_h.dat")
+                                .or_else(|| fname.strip_suffix("_t.dat"))
+                                .or_else(|| fname.strip_suffix("_b.dat"))
+                                .or_else(|| fname.strip_suffix(".dat"))
+                                .unwrap_or(fname)
+                                .to_ascii_lowercase();
+                            if !stem.is_empty() {
+                                hl.entry(stem).or_default().push(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (hl, files)
+    }
+}
+
+struct ParsedMsgRow {
+    local_id: i64,
+    sort_seq: i64,
+    server_id: i64,
+    local_type: i64,
+    msg_type: i64,
+    sub_type: i64,
+    create_time: i64,
+    content_raw: String,
+    packed_info: Option<Vec<u8>>,
+    status: i64,
+    real_sender_id: Option<i64>,
+}
+
+impl ParsedMsgRow {
+    fn fingerprint(&self) -> RowFingerprint {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.content_raw.hash(&mut hasher);
+        RowFingerprint {
+            server_id: self.server_id,
+            local_type: self.local_type,
+            content_hash: hasher.finish(),
+        }
+    }
+}
+
+fn parse_msg_row(row: &TableRow, schema: &TableSchema) -> Option<ParsedMsgRow> {
+    let local_id = row
+        .get(schema.col_index("local_id"))
+        .and_then(SqlValue::as_i64)
+        .unwrap_or(row.rowid);
+    let sort_seq = row
+        .get(schema.col_index("sort_seq"))
+        .and_then(SqlValue::as_i64)
+        .unwrap_or(local_id);
+    let server_id = row
+        .get(schema.col_index("server_id"))
+        .and_then(SqlValue::as_i64)
+        .unwrap_or(0);
+    let local_type = row
+        .get(schema.col_index("local_type"))
+        .and_then(SqlValue::as_i64)?;
+    let create_time = row
+        .get(schema.col_index("create_time"))
+        .and_then(SqlValue::as_i64)
+        .unwrap_or(0);
+    let wcdb_ct = row
+        .get(schema.col_index("WCDB_CT_message_content"))
+        .and_then(SqlValue::as_i64)
+        .unwrap_or(0);
+    let content_raw = match row.get(schema.col_index("message_content")) {
+        Some(SqlValue::Text(s)) => s.clone(),
+        Some(SqlValue::Blob(b)) => decode_content_bytes(b, wcdb_ct == 4).unwrap_or_default(),
+        _ => String::new(),
+    };
+    let packed_info = match row.get(schema.col_index("packed_info_data")) {
+        Some(SqlValue::Blob(b)) => Some(b.clone()),
+        _ => None,
+    };
+    let status = row
+        .get(schema.col_index("status"))
+        .and_then(SqlValue::as_i64)
+        .unwrap_or(0);
+    let real_sender_id = row
+        .get(schema.col_index("real_sender_id"))
+        .and_then(SqlValue::as_i64);
+
+    let msg_type = local_type & 0xFFFF_FFFF;
+    let sub_type = (local_type >> 32) & 0xFFFF_FFFF;
+
+    Some(ParsedMsgRow {
+        local_id,
+        sort_seq,
+        server_id,
+        local_type,
+        msg_type,
+        sub_type,
+        create_time,
+        content_raw,
+        packed_info,
+        status,
+        real_sender_id,
+    })
+}
+
+fn load_name2id_from_reader(
+    reader: &mut WalDbReader,
+    md5_to_room: &mut HashMap<String, String>,
+) -> HashMap<i64, String> {
+    let mut id_to_name = HashMap::new();
+    let Some(schema) = reader.schema("Name2Id").cloned() else {
+        return id_to_name;
+    };
+    let user_col = schema.col_index("user_name");
+    if let Ok(rows) = reader.read_table_rows("Name2Id") {
+        for r in rows {
+            if let Some(u) = r.get(user_col).and_then(SqlValue::as_str) {
+                if !u.is_empty() {
+                    md5_to_room.insert(md5_hex(u), u.to_string());
+                    id_to_name.insert(r.rowid, u.to_string());
+                }
+            }
+        }
+    }
+    id_to_name
+}
+
+fn load_md5_names_from_reader(
+    reader: &mut WalDbReader,
+    table: &str,
+    col_name: &str,
+    md5_to_room: &mut HashMap<String, String>,
+) {
+    let Some(schema) = reader.schema(table).cloned() else {
+        return;
+    };
+    let col = schema.col_index(col_name);
+    if let Ok(rows) = reader.read_table_rows(table) {
+        for r in rows {
+            if let Some(u) = r.get(col).and_then(SqlValue::as_str) {
+                if !u.is_empty() {
+                    md5_to_room.insert(md5_hex(u), u.to_string());
+                }
+            }
+        }
+    }
+}
+
+fn load_dir2id_from_reader(reader: &mut WalDbReader, dirs: &mut HashMap<i64, String>) {
+    let Some(schema) = reader.schema("dir2id").cloned() else {
+        return;
+    };
+    let col = schema.col_index("username");
+    if let Ok(rows) = reader.read_table_rows("dir2id") {
+        for r in rows {
+            if let Some(u) = r.get(col).and_then(SqlValue::as_str) {
+                dirs.insert(r.rowid, u.to_string());
+            }
+        }
+    }
+}
+
+fn file_name_string(p: &Path) -> String {
+    p.file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn file_size_stamp(p: &Path) -> Option<FileSizeStamp> {
+    let md = fs::metadata(p).ok()?;
+    let mtime_ns = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some(FileSizeStamp {
+        size: md.len(),
+        mtime_ns,
+    })
+}
+
+/// Format UTC + local-ish `YYYY-MM` candidates (including adjacent month near boundary) without
+/// adding a chrono dependency.
+fn candidate_months(create_ts: i64, now_ts: i64) -> Vec<String> {
+    let mut out = Vec::new();
+    for ts in [create_ts, create_ts + 8 * 3600, now_ts, now_ts + 8 * 3600] {
+        if ts <= 0 {
+            continue;
+        }
+        let ym = unix_ts_to_yyyy_mm(ts);
+        if !out.contains(&ym) {
+            out.push(ym);
+        }
+    }
+    out
+}
+
+/// Howard Hinnant civil-from-days conversion (`YYYY-MM`).
+fn unix_ts_to_yyyy_mm(ts: i64) -> String {
+    let z = ts.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::ArchiveDb;
+    use rusqlite::Connection;
+
+    #[test]
+    fn realtime_collector_captures_text_recall_voice_and_image_upgrade() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let wx_dir = tmp.path().join("wx");
+        let msg_dir = wx_dir.join("db_storage/message");
+        let contact_dir = wx_dir.join("db_storage/contact");
+        fs::create_dir_all(&msg_dir)?;
+        fs::create_dir_all(&contact_dir)?;
+
+        let room = "wxid_friend_rt";
+        let room_md5 = md5_hex(room);
+        let msg_tbl = format!("Msg_{room_md5}");
+
+        let contact_conn = Connection::open(contact_dir.join("contact.db"))?;
+        contact_conn.execute_batch(
+            "PRAGMA page_size = 4096; PRAGMA journal_mode = WAL;
+             CREATE TABLE contact(username TEXT PRIMARY KEY, nick_name TEXT);
+             INSERT INTO contact VALUES ('wxid_friend_rt', '小王');",
+        )?;
+
+        let msg_conn = Connection::open(msg_dir.join("message_0.db"))?;
+        msg_conn.execute_batch(&format!(
+            "PRAGMA page_size = 4096;
+             PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);
+             INSERT INTO Name2Id(rowid, user_name, is_session) VALUES (1, 'wxid_me', 0);
+             INSERT INTO Name2Id(rowid, user_name, is_session) VALUES (2, '{room}', 1);
+             CREATE TABLE \"{msg_tbl}\"(
+               local_id INTEGER PRIMARY KEY,
+               sort_seq INTEGER,
+               server_id INTEGER,
+               local_type INTEGER,
+               create_time INTEGER,
+               message_content TEXT,
+               packed_info_data BLOB,
+               status INTEGER,
+               WCDB_CT_message_content INTEGER,
+               real_sender_id INTEGER
+             );
+             INSERT INTO \"{msg_tbl}\" VALUES (1, 10, 1000, 1, 1700000000, 'old baseline', NULL, 3, 0, 2);"
+        ))?;
+
+        let media_conn = Connection::open(msg_dir.join("media_0.db"))?;
+        media_conn.execute_batch(
+            "PRAGMA page_size = 4096;
+             PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE VoiceInfo(chat_name_id INTEGER, svr_id INTEGER, voice_data BLOB);",
+        )?;
+
+        let mut rt = RealtimeCollector::open(
+            RealtimeOptions {
+                wechat_dir: wx_dir.clone(),
+                wxid: "wxid_me".into(),
+                source_batch: Some("rt1".into()),
+                replay_since_ts: None,
+            },
+            [0u8; 32],
+        )?;
+        assert_eq!(rt.message_shard_count(), 1);
+        assert_eq!(rt.media_shard_count(), 1);
+        assert!(rt.poll_once()?.is_empty(), "baseline should emit nothing");
+
+        // 1. Insert text message AND recall it in-place BEFORE the next poll!
+        let ts = 1_765_000_000i64; // 2025-12
+        msg_conn.execute(
+            &format!("INSERT INTO \"{msg_tbl}\" VALUES (2, 20, 2001, 1, ?1, '秒撤的秘密消息', NULL, 3, 0, 2)"),
+            [ts],
+        )?;
+        msg_conn.execute(
+            &format!(
+                "UPDATE \"{msg_tbl}\" SET local_type = 10002, message_content = '<sysmsg type=\"revokemsg\"><revokemsg><newmsgid>2001</newmsgid><replacemsg><![CDATA[\"小王\" 撤回了一条消息]]></replacemsg></revokemsg></sysmsg>' WHERE local_id = 2"
+            ),
+            [],
+        )?;
+
+        // 2. Insert a voice message (SILK arrives slightly later in media_0.db-wal) + an image message
+        //    (thumbnail first, HD original later).
+        let img_md5 = "0123456789abcdef0123456789abcdef";
+        msg_conn.execute(
+            &format!("INSERT INTO \"{msg_tbl}\" VALUES (3, 30, 2002, 34, ?1, '<msg><voicemsg/></msg>', NULL, 3, 0, 2)"),
+            [ts + 1],
+        )?;
+        msg_conn.execute(
+            &format!(
+                "INSERT INTO \"{msg_tbl}\" VALUES (4, 40, 2003, 3, ?1, '<msg><img md5=\"{img_md5}\"/></msg>', NULL, 3, 0, 2)"
+            ),
+            [ts + 2],
+        )?;
+
+        let evs1 = rt.poll_once()?;
+        // Expect: (1) original text for 2001, (2) in-place recall for 2001, (3) voice msg 2002, (4) image msg 2003
+        assert_eq!(evs1.len(), 4);
+        assert_eq!(evs1[0].kind, RealtimeEventKind::Message);
+        assert_eq!(evs1[1].kind, RealtimeEventKind::Recall);
+        assert_eq!(rt.pending_voice_count(), 1);
+        assert_eq!(rt.pending_media_count(), 1);
+
+        // Verify ingesting evs1 into ArchiveDb preserves original pre-recall text!
+        let archive_tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(archive_tmp.path(), "personal")?;
+        for ev in &evs1 {
+            for b in &ev.blobs {
+                let _ = objects::put_bytes(db.paths(), &b.data)?;
+            }
+            db.ingest_batch(std::slice::from_ref(&ev.record))?;
+        }
+        let (saved_text, saved_recalled): (String, i64) = db.conn().query_row(
+            "SELECT text, recalled FROM messages WHERE msg_key = 'srv:wxid_friend_rt:2001'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(saved_text, "秒撤的秘密消息");
+        assert_eq!(saved_recalled, 1);
+
+        // 3. Voice SILK lands in media_0.db-wal AND image _t.dat thumbnail lands on disk.
+        let silk_bytes = b"\x02#!SILK_V3_realtime_audio_payload".to_vec();
+        media_conn.execute("INSERT INTO VoiceInfo VALUES (2, 2002, ?1)", [&silk_bytes])?;
+
+        let ym = unix_ts_to_yyyy_mm(ts + 2);
+        let img_dir = wx_dir
+            .join("msg/attach")
+            .join(&room_md5)
+            .join(&ym)
+            .join("Img");
+        fs::create_dir_all(&img_dir)?;
+        let mut thumb_png = Vec::new();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([20, 40, 60, 255])).write_to(
+            &mut std::io::Cursor::new(&mut thumb_png),
+            image::ImageFormat::Png,
+        )?;
+        // Plain XOR-encoded .dat thumbnail (key = 0x5A)
+        let xor_thumb: Vec<u8> = thumb_png.iter().map(|b| b ^ 0x5A).collect();
+        fs::write(img_dir.join(format!("{img_md5}_t.dat")), &xor_thumb)?;
+
+        let evs2 = rt.poll_once()?;
+        assert_eq!(
+            evs2.len(),
+            2,
+            "must emit voice upgrade + image thumb upgrade"
+        );
+        assert!(evs2
+            .iter()
+            .all(|e| e.kind == RealtimeEventKind::MediaUpgrade));
+        assert_eq!(rt.pending_voice_count(), 0);
+        assert_eq!(rt.pending_media_count(), 1, "still waiting for HD original");
+
+        // 4. HD original _h.dat lands on disk -> upgrades thumb -> original and clears pending queue!
+        let mut hd_png = Vec::new();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 100, 50, 255])).write_to(
+            &mut std::io::Cursor::new(&mut hd_png),
+            image::ImageFormat::Png,
+        )?;
+        let xor_hd: Vec<u8> = hd_png.iter().map(|b| b ^ 0x5A).collect();
+        fs::write(img_dir.join(format!("{img_md5}_h.dat")), &xor_hd)?;
+
+        let evs3 = rt.poll_once()?;
+        assert_eq!(evs3.len(), 1);
+        assert_eq!(evs3[0].kind, RealtimeEventKind::MediaUpgrade);
+        assert_eq!(evs3[0].blobs.len(), 2, "original + thumb blobs");
+        assert_eq!(rt.pending_media_count(), 0);
+
+        for ev in evs2.iter().chain(evs3.iter()) {
+            for b in &ev.blobs {
+                let _ = objects::put_bytes(db.paths(), &b.data)?;
+            }
+            db.ingest_batch(std::slice::from_ref(&ev.record))?;
+        }
+        let voice_q: String = db.conn().query_row(
+            "SELECT a.quality FROM message_attachments a JOIN messages m ON m.id = a.message_id WHERE m.msg_key = 'srv:wxid_friend_rt:2002'",
+            [],
+            |r| r.get(0),
+        )?;
+        let img_q: String = db.conn().query_row(
+            "SELECT a.quality FROM message_attachments a JOIN messages m ON m.id = a.message_id WHERE m.msg_key = 'srv:wxid_friend_rt:2003'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(voice_q, "original");
+        assert_eq!(img_q, "original");
+        Ok(())
+    }
+
+    #[test]
+    fn realtime_collector_captures_hardlink_wal_image_and_delayed_chat_file() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let wx_dir = tmp.path().join("wx");
+        let msg_dir = wx_dir.join("db_storage/message");
+        let hl_dir = wx_dir.join("db_storage/hardlink");
+        fs::create_dir_all(&msg_dir)?;
+        fs::create_dir_all(&hl_dir)?;
+
+        let room = "wxid_hl_peer";
+        let room_md5 = md5_hex(room);
+        let msg_tbl = format!("Msg_{room_md5}");
+
+        let msg_conn = Connection::open(msg_dir.join("message_0.db"))?;
+        msg_conn.execute_batch(&format!(
+            "PRAGMA page_size = 4096; PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);
+             INSERT INTO Name2Id(rowid, user_name, is_session) VALUES (1, '{room}', 1);
+             CREATE TABLE \"{msg_tbl}\"(
+               local_id INTEGER PRIMARY KEY, sort_seq INTEGER, server_id INTEGER,
+               local_type INTEGER, create_time INTEGER, message_content TEXT,
+               packed_info_data BLOB, status INTEGER, WCDB_CT_message_content INTEGER,
+               real_sender_id INTEGER
+             );"
+        ))?;
+
+        let hl_conn = Connection::open(hl_dir.join("hardlink.db"))?;
+        hl_conn.execute_batch(
+            "PRAGMA page_size = 4096; PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE dir2id(username TEXT);
+             INSERT INTO dir2id(rowid, username) VALUES (1, 'legacy_room_dir');
+             INSERT INTO dir2id(rowid, username) VALUES (2, '2024-01');
+             CREATE TABLE image_hardlink_info_v4(md5 TEXT, file_name TEXT, dir1 INTEGER, dir2 INTEGER);",
+        )?;
+
+        let mut rt = RealtimeCollector::open(
+            RealtimeOptions {
+                wechat_dir: wx_dir.clone(),
+                wxid: "wxid_me".into(),
+                source_batch: Some("rt2".into()),
+                replay_since_ts: None,
+            },
+            [0u8; 32],
+        )?;
+
+        // Image lives in an older deduplicated hardlink directory (not current YYYY-MM)!
+        let dedup_md5 = "fedcba9876543210fedcba9876543210";
+        let legacy_img_dir = wx_dir.join("msg/attach/legacy_room_dir/2024-01/Img");
+        fs::create_dir_all(&legacy_img_dir)?;
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([9, 88, 177, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
+        fs::write(legacy_img_dir.join(format!("{dedup_md5}.dat")), &png)?;
+        hl_conn.execute(
+            "INSERT INTO image_hardlink_info_v4 VALUES (?1, ?2, 1, 2)",
+            rusqlite::params![dedup_md5, format!("{dedup_md5}.dat")],
+        )?;
+
+        let ts = 1_765_000_100i64;
+        let file_local_type: i64 = (6i64 << 32) | 49i64;
+        msg_conn.execute(
+            &format!("INSERT INTO \"{msg_tbl}\" VALUES (1, 10, 3001, 3, ?1, '<msg><img md5=\"{dedup_md5}\"/></msg>', NULL, 3, 0, 1)"),
+            [ts],
+        )?;
+        msg_conn.execute(
+            &format!("INSERT INTO \"{msg_tbl}\" VALUES (2, 20, 3002, ?1, ?2, '<msg><appmsg><title>合同.pdf</title></appmsg></msg>', NULL, 3, 0, 1)"),
+            rusqlite::params![file_local_type, ts + 1],
+        )?;
+
+        let evs1 = rt.poll_once()?;
+        assert_eq!(evs1.len(), 2);
+        // Deduplicated hardlink image resolved immediately on first poll via hardlink.db-wal!
+        assert_eq!(evs1[0].blobs.len(), 1);
+        // Chat file not yet downloaded -> queued as pending.
+        assert_eq!(evs1[1].blobs.len(), 0);
+        assert_eq!(rt.pending_media_count(), 1);
+
+        // Chat file lands on disk -> requires 2 stable ticks to avoid reading partial download.
+        let ym = unix_ts_to_yyyy_mm(ts + 1);
+        let file_dir = wx_dir.join("msg/file").join(&ym);
+        fs::create_dir_all(&file_dir)?;
+        fs::write(file_dir.join("合同.pdf"), b"%PDF-1.7\nrealtime contract\n")?;
+
+        assert!(
+            rt.poll_once()?.is_empty(),
+            "first observation records size/mtime"
+        );
+        let evs2 = rt.poll_once()?;
+        assert_eq!(evs2.len(), 1);
+        assert_eq!(evs2[0].kind, RealtimeEventKind::MediaUpgrade);
+        assert_eq!(evs2[0].blobs.len(), 1);
+        assert_eq!(evs2[0].blobs[0].data, b"%PDF-1.7\nrealtime contract\n");
+        assert_eq!(rt.pending_media_count(), 0);
+        Ok(())
+    }
+}

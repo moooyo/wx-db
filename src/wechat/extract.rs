@@ -1774,7 +1774,7 @@ fn extract_msg_table(
     Ok(next_cur)
 }
 
-fn extract_recall_newmsgid(xml: &str) -> Option<i64> {
+pub(crate) fn extract_recall_newmsgid(xml: &str) -> Option<i64> {
     if !xml.contains("revokemsg") && !xml.contains("newmsgid") {
         return None;
     }
@@ -1816,7 +1816,7 @@ fn extract_recall_newmsgid(xml: &str) -> Option<i64> {
     None
 }
 
-fn media_quality_rank(q: &str) -> u8 {
+pub(crate) fn media_quality_rank(q: &str) -> u8 {
     match q {
         "original" => 2,
         "thumb" => 1,
@@ -1902,7 +1902,7 @@ fn check_pending_upgrades(
 
 /// Resolve and stage embedded media/file attachments referenced by a `(49, 19)` merged-forward XML
 /// from macOS `msg/attach/.../Rec/`, `msg/record/`, `hardlink.db`, and `msg/file/`.
-fn stage_macos_forwarded_media(
+pub(crate) fn stage_macos_forwarded_media(
     xml: &str,
     hardlinks: &HashMap<String, Vec<PathBuf>>,
     files_by_name: &HashMap<String, PathBuf>,
@@ -2095,7 +2095,7 @@ fn guess_forwarded_mime(fl: &str) -> Option<String> {
     }
 }
 
-fn resolve_media_attachment(
+pub(crate) fn resolve_media_attachment(
     md5: &str,
     role: &str,
     hardlinks: &HashMap<String, Vec<PathBuf>>,
@@ -2241,23 +2241,25 @@ fn resolve_media_attachment(
     )
 }
 
+pub(crate) fn decode_content_bytes(b: &[u8], is_zstd: bool) -> Result<String> {
+    if is_zstd || b.starts_with(&ZSTD_MAGIC) {
+        let dec = zstd::stream::decode_all(b)?;
+        Ok(String::from_utf8_lossy(&dec).into_owned())
+    } else {
+        Ok(String::from_utf8_lossy(b).into_owned())
+    }
+}
+
 fn read_content_string(val: rusqlite::types::ValueRef<'_>, is_zstd: bool) -> Result<String> {
     match val {
         rusqlite::types::ValueRef::Null => Ok(String::new()),
         rusqlite::types::ValueRef::Text(b) => Ok(String::from_utf8_lossy(b).into_owned()),
-        rusqlite::types::ValueRef::Blob(b) => {
-            if is_zstd || b.starts_with(&ZSTD_MAGIC) {
-                let dec = zstd::stream::decode_all(b)?;
-                Ok(String::from_utf8_lossy(&dec).into_owned())
-            } else {
-                Ok(String::from_utf8_lossy(b).into_owned())
-            }
-        }
+        rusqlite::types::ValueRef::Blob(b) => decode_content_bytes(b, is_zstd),
         _ => Ok(String::new()),
     }
 }
 
-fn split_group_sender(room_id: &str, content: &str, status: i64) -> (String, String) {
+pub(crate) fn split_group_sender(room_id: &str, content: &str, status: i64) -> (String, String) {
     if room_id.ends_with("@chatroom") && status != 2 {
         if let Some(idx) = content.find(":\n") {
             let candidate = &content[..idx];
@@ -2297,7 +2299,7 @@ fn parse_room_data_proto(buf: &[u8]) -> Vec<(String, String)> {
 
 /// Extract 32-char lowercase media MD5 from `packed_info_data` protobuf (`image`: 3->4, `video`: 4->8)
 /// or embedded `\x12\x22\x0a\x20` + 32-hex ASCII marker.
-fn extract_media_md5_from_packed(buf: &[u8], msg_type: i64) -> Option<String> {
+pub(crate) fn extract_media_md5_from_packed(buf: &[u8], msg_type: i64) -> Option<String> {
     let (outer_tag, inner_tag) = if msg_type == 3 { (3, 4) } else { (4, 8) };
     for (f, w) in proto_fields(buf) {
         if f == outer_tag {
@@ -2329,7 +2331,7 @@ fn extract_media_md5_from_packed(buf: &[u8], msg_type: i64) -> Option<String> {
 
 /// Extract `md5="..."` or `newmd5="..."` 32-hex attribute from WeChat image/video XML
 /// (tolerating optional whitespace around `=`, as in `<videomsg md5 = "..." />`).
-fn extract_xml_attr_md5(xml: &str) -> Option<String> {
+pub(crate) fn extract_xml_attr_md5(xml: &str) -> Option<String> {
     for attr in ["md5", "newmd5", "rawmd5"] {
         if let Some(val) = crate::wechat::rich::extract_xml_attr(xml, attr) {
             if val.len() == 32 && val.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -2341,7 +2343,7 @@ fn extract_xml_attr_md5(xml: &str) -> Option<String> {
 }
 
 /// Extract `<appmsg><title>...</title>` for file attachments (`sub_type = 6`).
-fn extract_appmsg_title(xml: &str) -> Option<String> {
+pub(crate) fn extract_appmsg_title(xml: &str) -> Option<String> {
     let mut reader = Reader::from_str(xml);
     let mut stack = Vec::new();
     let mut buf = Vec::new();
@@ -2473,7 +2475,7 @@ fn list_msg_tables(conn: &Connection) -> Result<Vec<String>> {
     Ok(rows)
 }
 
-fn resolve_room_id(table_name: &str, map: &HashMap<String, String>) -> String {
+pub(crate) fn resolve_room_id(table_name: &str, map: &HashMap<String, String>) -> String {
     let md5 = table_name
         .strip_prefix("Msg_")
         .unwrap_or(table_name)
