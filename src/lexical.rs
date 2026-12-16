@@ -19,12 +19,13 @@ use std::sync::Mutex;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use tantivy::directory::MmapDirectory;
+use tantivy::merge_policy::NoMergePolicy;
 use tantivy::query::{
     BooleanQuery, ConstScoreQuery, DisjunctionMaxQuery, Occur, PhraseQuery, Query as TantivyQuery,
     RangeQuery, TermQuery,
 };
 use tantivy::schema::{IndexRecordOption, Term};
-use tantivy::{Index, IndexReader, IndexSettings, IndexWriter, ReloadPolicy, Searcher};
+use tantivy::{Index, IndexReader, IndexSettings, IndexWriter, ReloadPolicy, Searcher, SegmentId};
 
 use self::analyzer::{encode_pair, encode_unit, match_spans, parse_query_clauses, Unit};
 use self::collector::{
@@ -38,6 +39,15 @@ use self::schema::{
 /// Default IndexWriter heap budget (64 MiB across 2 indexing threads).
 const DEFAULT_WRITER_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_WRITER_THREADS: usize = 2;
+
+/// Bounded synchronous compaction tiers for short-lived CLI writers running with `NoMergePolicy`.
+///
+/// Only small/medium incremental segments are ever merged synchronously; large base segments
+/// (e.g. from `wx-db rebuild`) are never rewritten on incremental commits.
+const SMALL_SEGMENT_MAX_DOCS: u32 = 20_000;
+const MEDIUM_SEGMENT_MAX_DOCS: u32 = 200_000;
+const COMPACT_SEGMENT_THRESHOLD: usize = 32;
+const COMPACT_MAX_SEGMENTS_PER_MERGE: usize = 64;
 
 /// One logical root message document to index.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -206,6 +216,11 @@ impl Lexical {
             meta.validate(epoch)?;
 
             let writer: IndexWriter = index.writer_with_num_threads(threads, budget)?;
+            // Disable automatic background merging: short-lived CLI invocations exit right after
+            // commit, which previously aborted LogMergePolicy merges mid-flight and caused severe
+            // segment explosion & SSD write amplification. Bounded compaction runs explicitly via
+            // `compact_small_segments()`.
+            writer.set_merge_policy(Box::new(NoMergePolicy));
             let published = PublishedSnapshot {
                 searcher,
                 seq: meta.seq,
@@ -216,6 +231,7 @@ impl Lexical {
             let index = Index::create(directory, schema, IndexSettings::default())
                 .with_context(|| format!("failed to create Tantivy index in {}", dir.display()))?;
             let mut writer: IndexWriter = index.writer_with_num_threads(threads, budget)?;
+            writer.set_merge_policy(Box::new(NoMergePolicy));
 
             let init_meta = CommitMeta::new(epoch.to_string(), 0);
             let payload = serde_json::to_string(&init_meta)?;
@@ -384,6 +400,46 @@ impl Lexical {
             seq,
         };
         Ok(())
+    }
+
+    /// Synchronously compacts accumulated small/medium incremental segments without touching
+    /// large base segments (from `wx-db rebuild`), waiting for merge completion and file GC
+    /// before returning so short-lived CLI processes never leave aborted `.tmp*` merge files.
+    ///
+    /// Returns the number of segments merged (0 when below threshold).
+    pub fn compact_small_segments(&mut self) -> Result<usize> {
+        let mut total_merged = 0usize;
+        for max_docs in [SMALL_SEGMENT_MAX_DOCS, MEDIUM_SEGMENT_MAX_DOCS] {
+            let mut candidates: Vec<(u32, SegmentId)> = self
+                .index
+                .searchable_segment_metas()?
+                .into_iter()
+                .filter(|m| m.num_docs() < max_docs)
+                .map(|m| (m.num_docs(), m.id()))
+                .collect();
+            if candidates.len() < COMPACT_SEGMENT_THRESHOLD {
+                continue;
+            }
+            candidates.sort_by_key(|(docs, _)| *docs);
+            let ids: Vec<SegmentId> = candidates
+                .into_iter()
+                .take(COMPACT_MAX_SEGMENTS_PER_MERGE)
+                .map(|(_, id)| id)
+                .collect();
+            let count = ids.len();
+            let writer = self
+                .writer
+                .get_mut()
+                .map_err(|_| anyhow!("lexical index writer mutex poisoned"))?;
+            let _ = writer.merge(&ids).wait()?;
+            let _ = writer.garbage_collect_files().wait()?;
+            total_merged += count;
+        }
+        if total_merged > 0 {
+            self.reader.reload()?;
+            self.published.searcher = self.reader.searcher();
+        }
+        Ok(total_merged)
     }
 
     /// Waits for any background segment merges to finish and reloads the published reader.
@@ -1819,5 +1875,53 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(lex_a.search(&q).unwrap(), lex_b.search(&q).unwrap());
+    }
+
+    #[test]
+    fn no_merge_policy_and_small_segment_compaction() {
+        let dir = TempDir::new().unwrap();
+        let mut lex = Lexical::open(dir.path(), "compact-epoch").unwrap();
+        let n = (COMPACT_SEGMENT_THRESHOLD + 3) as u64;
+        for i in 1..=n {
+            let doc = Document {
+                key: i,
+                version: 1,
+                room: 1,
+                sender: 1,
+                time: 1_700_000_000 + i as i64,
+                order: i as i64,
+                has_image: false,
+                passages: vec![Passage {
+                    kind: "body".into(),
+                    text: format!("测试紧凑段合并文档 {i}"),
+                }],
+            };
+            lex.apply(&[doc], &[], i).unwrap();
+        }
+        // NoMergePolicy ensures small commits never spawn uncontrolled background merges.
+        assert_eq!(lex.num_segments(), n as usize);
+        assert_eq!(lex.num_docs(), n);
+
+        // Explicit synchronous compaction collapses all small segments cleanly into one.
+        let merged = lex.compact_small_segments().unwrap();
+        assert_eq!(merged, n as usize);
+        assert_eq!(lex.num_segments(), 1);
+        assert_eq!(lex.num_docs(), n);
+        assert_eq!(lex.seq(), n);
+
+        // Reopen verifies authoritative CommitMeta payload survived compaction intact.
+        drop(lex);
+        let reopened = Lexical::open(dir.path(), "compact-epoch").unwrap();
+        assert_eq!(reopened.num_segments(), 1);
+        assert_eq!(reopened.num_docs(), n);
+        assert_eq!(reopened.seq(), n);
+        let hits = reopened
+            .search(&Query {
+                text: "紧凑段合并".into(),
+                limit: 50,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits.total, n as usize);
     }
 }

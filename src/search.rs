@@ -258,16 +258,19 @@ pub fn sync_dirty(db: &ArchiveDb) -> Result<usize> {
             let mut idx = Lexical::open(&dir.join("messages"), epoch)?;
             let next_seq = idx.seq() + 1;
             idx.apply(&msg_upserts, &msg_deletes, next_seq)?;
+            let _ = idx.compact_small_segments()?;
         }
         if !art_upserts.is_empty() || !art_deletes.is_empty() {
             let mut idx = Lexical::open(&dir.join("articles"), epoch)?;
             let next_seq = idx.seq() + 1;
             idx.apply(&art_upserts, &art_deletes, next_seq)?;
+            let _ = idx.compact_small_segments()?;
         }
         if !mom_upserts.is_empty() || !mom_deletes.is_empty() {
             let mut idx = Lexical::open(&dir.join("moments"), epoch)?;
             let next_seq = idx.seq() + 1;
             idx.apply(&mom_upserts, &mom_deletes, next_seq)?;
+            let _ = idx.compact_small_segments()?;
         }
 
         // Remove processed chunk inside a single transaction.
