@@ -2279,8 +2279,18 @@ async fn api_message_get(
             let smap = db.message_sticker_blobs(&rows).unwrap_or_default();
             let rmap = db.message_reply_previews(&rows).unwrap_or_default();
             let amap = db.message_article_refs(&rows).unwrap_or_default();
+            let lmap = db.message_link_meta(&rows, &amap).unwrap_or_default();
             Ok(
-                enrich_messages(rows, &cmap, self_wxid.as_deref(), &tmap, &smap, &rmap, &amap)
+                enrich_messages(
+                    rows,
+                    &cmap,
+                    self_wxid.as_deref(),
+                    &tmap,
+                    &smap,
+                    &rmap,
+                    &amap,
+                    &lmap,
+                )
                     .into_iter()
                     .next()
                     .expect("one message"),
@@ -2307,6 +2317,7 @@ async fn api_message_context(
             let smap = db.message_sticker_blobs(&rows).unwrap_or_default();
             let rmap = db.message_reply_previews(&rows).unwrap_or_default();
             let amap = db.message_article_refs(&rows).unwrap_or_default();
+            let lmap = db.message_link_meta(&rows, &amap).unwrap_or_default();
             Ok(enrich_messages(
                 rows,
                 &cmap,
@@ -2315,6 +2326,7 @@ async fn api_message_context(
                 &smap,
                 &rmap,
                 &amap,
+                &lmap,
             ))
         }) {
             Ok(v) => Json(v).into_response(),
@@ -2377,6 +2389,7 @@ async fn api_room_messages(
             let smap = db.message_sticker_blobs(&rows).unwrap_or_default();
             let rmap = db.message_reply_previews(&rows).unwrap_or_default();
             let amap = db.message_article_refs(&rows).unwrap_or_default();
+            let lmap = db.message_link_meta(&rows, &amap).unwrap_or_default();
             Ok(enrich_messages(
                 rows,
                 &cmap,
@@ -2385,6 +2398,7 @@ async fn api_room_messages(
                 &smap,
                 &rmap,
                 &amap,
+                &lmap,
             ))
         }) {
             Ok(v) => Json(v).into_response(),
@@ -2503,6 +2517,10 @@ struct WebMessageRow {
     reply_preview: Option<crate::db::ReplyPreview>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     articles: Vec<crate::db::MessageArticleRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    link_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    link_source: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -2600,6 +2618,7 @@ fn enrich_messages(
     smap: &HashMap<i64, String>,
     rmap: &HashMap<i64, crate::db::ReplyPreview>,
     amap: &HashMap<i64, Vec<crate::db::MessageArticleRef>>,
+    lmap: &HashMap<i64, crate::wechat::rich::LinkCardMeta>,
 ) -> Vec<WebMessageRow> {
     rows.into_iter()
         .map(|mut msg| {
@@ -2659,6 +2678,9 @@ fn enrich_messages(
             let sticker_sha256 = smap.get(&msg.id).cloned();
             let reply_preview = rmap.get(&msg.id).cloned();
             let articles = amap.get(&msg.id).cloned().unwrap_or_default();
+            let link_meta = lmap.get(&msg.id);
+            let link_url = link_meta.and_then(|m| m.url.clone());
+            let link_source = link_meta.and_then(|m| m.source.clone());
             WebMessageRow {
                 msg,
                 sender_name,
@@ -2668,6 +2690,8 @@ fn enrich_messages(
                 sticker_sha256,
                 reply_preview,
                 articles,
+                link_url,
+                link_source,
             }
         })
         .collect()

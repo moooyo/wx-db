@@ -2734,6 +2734,49 @@ impl ArchiveDb {
         Ok(out)
     }
 
+    fn load_link_card_meta_by_ids(
+        &self,
+        ids: &[i64],
+    ) -> Result<HashMap<i64, crate::wechat::rich::LinkCardMeta>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT id, raw_json FROM messages WHERE id IN ({placeholders})");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut qrows = stmt.query(rusqlite::params_from_iter(ids.iter()))?;
+        let mut out = HashMap::new();
+        while let Some(r) = qrows.next()? {
+            let msg_id: i64 = r.get(0)?;
+            let raw_json: String = r.get(1)?;
+            let body = extract_raw_json_content(&raw_json).unwrap_or(raw_json);
+            let meta = crate::wechat::rich::extract_link_card_meta(&body);
+            if meta.url.is_some() || meta.source.is_some() {
+                out.insert(msg_id, meta);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Batch-extract external link URLs and source app names from `raw_json` for non-article
+    /// `msg_type = 49` link/music cards on the current page.
+    pub fn message_link_meta(
+        &self,
+        rows: &[MessageRow],
+        amap: &HashMap<i64, Vec<MessageArticleRef>>,
+    ) -> Result<HashMap<i64, crate::wechat::rich::LinkCardMeta>> {
+        let ids: Vec<i64> = rows
+            .iter()
+            .filter(|m| {
+                m.msg_type == 49
+                    && crate::wechat::rich::is_link_card_sub_type(m.sub_type)
+                    && !amap.contains_key(&m.id)
+            })
+            .map(|m| m.id)
+            .collect();
+        self.load_link_card_meta_by_ids(&ids)
+    }
+
     pub fn message_reply_previews(
         &self,
         rows: &[MessageRow],
@@ -3248,6 +3291,7 @@ impl ArchiveDb {
                         (!t.is_empty()).then(|| t.to_string())
                     },
                     link_url: None,
+                    link_source: None,
                     article_id: None,
                     capture_state: None,
                 });
@@ -3290,6 +3334,21 @@ impl ArchiveDb {
                         }
                         it.link_url = url;
                         it.capture_state = state;
+                    }
+                }
+                let external_ids: Vec<i64> = items
+                    .iter()
+                    .filter(|it| it.article_id.is_none() && it.link_url.is_none())
+                    .map(|it| it.message_id)
+                    .collect();
+                if !external_ids.is_empty() {
+                    if let Ok(mut lmap) = self.load_link_card_meta_by_ids(&external_ids) {
+                        for it in &mut items {
+                            if let Some(meta) = lmap.remove(&it.message_id) {
+                                it.link_url = meta.url;
+                                it.link_source = meta.source;
+                            }
+                        }
                     }
                 }
             }
@@ -3398,6 +3457,7 @@ impl ArchiveDb {
                 height: r.get(13)?,
                 link_title: None,
                 link_url: None,
+                link_source: None,
                 article_id: None,
                 capture_state: None,
             });
@@ -5222,6 +5282,8 @@ pub struct RoomMediaItem {
     pub height: Option<i64>,
     pub link_title: Option<String>,
     pub link_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_source: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub article_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -8502,6 +8564,164 @@ mod sysmsg_tests {
             db.list_room_media_senders("200@chatroom", "video")?.total,
             0
         );
+        Ok(())
+    }
+
+    #[test]
+    fn external_link_card_meta_hydrates_messages_and_room_media_links() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(dir.path(), "wxid_me")?;
+
+        let xhs_raw = serde_json::json!({
+            "msg_type": 49,
+            "sub_type": 4,
+            "content": "<msg><appmsg><title>Hotel Review</title><des>Great view</des><type>4</type><url>https://www.example.com/item/42?a=1&amp;b=2</url></appmsg><appinfo><appname>ExampleApp</appname></appinfo></msg>"
+        })
+        .to_string();
+        let stub_raw = serde_json::json!({
+            "msg_type": 49,
+            "sub_type": 24,
+            "content": "<msg><appmsg><title>Note</title><type>24</type><url>https://support.weixin.qq.com/update/</url></appmsg></msg>"
+        })
+        .to_string();
+        let article_raw = serde_json::json!({
+            "msg_type": 49,
+            "sub_type": 5,
+            "content": "<msg><appmsg><title>MP Post</title><type>5</type><url>https://mp.weixin.qq.com/s/demo123</url></appmsg></msg>"
+        })
+        .to_string();
+
+        let batch = vec![
+            IngestRecord::Message(MessageInput {
+                msg_key: "m_video_link".into(),
+                source_key: None,
+                room_id: "300@chatroom".into(),
+                sender: "wxid_alice".into(),
+                server_id: None,
+                msg_type: 49,
+                sub_type: 4,
+                sent_ts: 1000,
+                sort_seq: 1,
+                outgoing: false,
+                recalled: false,
+                text: "[视频链接] Hotel Review — Great view".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: xhs_raw,
+                attachments: vec![],
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "m_note_stub".into(),
+                source_key: None,
+                room_id: "300@chatroom".into(),
+                sender: "wxid_alice".into(),
+                server_id: None,
+                msg_type: 49,
+                sub_type: 24,
+                sent_ts: 1100,
+                sort_seq: 1,
+                outgoing: false,
+                recalled: false,
+                text: "[笔记] Note".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: stub_raw,
+                attachments: vec![],
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "m_article".into(),
+                source_key: None,
+                room_id: "300@chatroom".into(),
+                sender: "wxid_alice".into(),
+                server_id: None,
+                msg_type: 49,
+                sub_type: 5,
+                sent_ts: 1200,
+                sort_seq: 1,
+                outgoing: false,
+                recalled: false,
+                text: "[链接] MP Post".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: article_raw,
+                attachments: vec![],
+            }),
+            IngestRecord::Article(ArticleInput {
+                canonical_key: "mp:s:demo123".into(),
+                publisher_id: "gh_demo".into(),
+                publisher_name: Some("DemoPub".into()),
+                title: Some("MP Post".into()),
+                author: None,
+                published_ts: Some(1200),
+                canonical_url: "https://mp.weixin.qq.com/s/demo123".into(),
+                capture_state: "complete".into(),
+                html_sha256: None,
+                body_text: String::new(),
+                assets: BTreeMap::new(),
+                force: false,
+                ref_msg_key: Some("m_article".into()),
+                ref_item_index: 0,
+            }),
+        ];
+        db.ingest_batch(&batch)?;
+
+        // Timeline hydration: external video link gets url + source; stub gets none; archived article stays in amap
+        let rows = db.room_messages_filtered("300@chatroom", None, None, 10)?;
+        let amap = db.message_article_refs(&rows)?;
+        let lmap = db.message_link_meta(&rows, &amap)?;
+
+        let video_row = rows.iter().find(|r| r.msg_key == "m_video_link").unwrap();
+        let stub_row = rows.iter().find(|r| r.msg_key == "m_note_stub").unwrap();
+        let art_row = rows.iter().find(|r| r.msg_key == "m_article").unwrap();
+
+        assert_eq!(
+            lmap.get(&video_row.id).and_then(|m| m.url.as_deref()),
+            Some("https://www.example.com/item/42?a=1&b=2")
+        );
+        assert_eq!(
+            lmap.get(&video_row.id).and_then(|m| m.source.as_deref()),
+            Some("ExampleApp")
+        );
+        assert!(lmap.get(&stub_row.id).is_none());
+        assert!(lmap.get(&art_row.id).is_none());
+        assert!(amap.contains_key(&art_row.id));
+
+        // InfoPane "link" tab hydration
+        let media = db.list_room_media("300@chatroom", "link", None, 10, None, true)?;
+        assert_eq!(media.items.len(), 3);
+        let m_art = media
+            .items
+            .iter()
+            .find(|it| it.message_id == art_row.id)
+            .unwrap();
+        assert!(m_art.article_id.is_some());
+        assert_eq!(
+            m_art.link_url.as_deref(),
+            Some("https://mp.weixin.qq.com/s/demo123")
+        );
+
+        let m_vid = media
+            .items
+            .iter()
+            .find(|it| it.message_id == video_row.id)
+            .unwrap();
+        assert!(m_vid.article_id.is_none());
+        assert_eq!(
+            m_vid.link_url.as_deref(),
+            Some("https://www.example.com/item/42?a=1&b=2")
+        );
+        assert_eq!(m_vid.link_source.as_deref(), Some("ExampleApp"));
+
+        let m_stub = media
+            .items
+            .iter()
+            .find(|it| it.message_id == stub_row.id)
+            .unwrap();
+        assert!(m_stub.article_id.is_none());
+        assert!(m_stub.link_url.is_none());
         Ok(())
     }
 }

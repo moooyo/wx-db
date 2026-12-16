@@ -297,6 +297,19 @@ export function parseJsonSafe(raw, fallback) {
   }
 }
 
+export function stripLinkCardPrefix(text) {
+  return String(text || '').replace(/^\[(?:链接|视频链接|音乐|笔记|卡片)\]\s*/, '');
+}
+
+export function extractUrlHost(raw) {
+  if (!raw) return '';
+  try {
+    return new URL(raw).hostname.replace(/^www\./i, '');
+  } catch {
+    return '';
+  }
+}
+
 export function blobUrl(sha, { thumb = null, raw = false } = {}) {
   if (!sha) return '';
   const p = new URLSearchParams();

@@ -438,6 +438,134 @@ pub fn strip_inline_html_tags(input: &str) -> String {
         .to_string()
 }
 
+/// Composite `msg_type = 49` sub-types rendered as link / music / article cards.
+pub const LINK_CARD_SUB_TYPES: &[i64] = &[3, 4, 5, 24, 44, 53, 68, 92, 135];
+
+pub fn is_link_card_sub_type(sub_type: i64) -> bool {
+    LINK_CARD_SUB_TYPES.contains(&sub_type)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinkCardMeta {
+    pub url: Option<String>,
+    pub source: Option<String>,
+}
+
+/// Validate a link card URL as an openable `http(s)` URL, rejecting WeChat upgrade / error stubs
+/// and relative mini-program paths.
+pub fn is_usable_external_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("support.weixin.qq.com/update")
+        || lower.contains("common_page__upgrade")
+        || lower.contains("mp.weixin.qq.com/mp/waerrpage")
+        || lower.contains("support.weixin.qq.com/cgi-bin/mmsupportacctnodeweb-bin/pages/notsupport")
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn sanitize_link_source(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.contains('<') || s.chars().count() > 64 {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+/// Extract the external target URL and source app/publisher display name from a WeChat
+/// `<msg><appmsg>...</appmsg></msg>` link-card XML payload.
+pub fn extract_link_card_meta(xml: &str) -> LinkCardMeta {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().check_end_names = false;
+
+    let mut stack: Vec<String> = Vec::new();
+    let mut cur_buf = String::new();
+    let mut capturing = false;
+
+    let mut appmsg_url: Option<String> = None;
+    let mut appmsg_lowurl: Option<String> = None;
+    let mut fallback_url: Option<String> = None;
+    let mut appname: Option<String> = None;
+    let mut sourcedisplayname: Option<String> = None;
+
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                let parent = stack.last().map(String::as_str);
+                capturing = matches!(
+                    (parent, tag.as_str()),
+                    (_, "url")
+                        | (Some("appmsg"), "lowurl" | "sourcedisplayname" | "appname")
+                        | (Some("appinfo"), "appname")
+                );
+                cur_buf.clear();
+                stack.push(tag);
+            }
+            Ok(Event::End(_)) => {
+                let leaf = stack.pop();
+                let parent = stack.last().map(String::as_str);
+                if capturing {
+                    let val = cur_buf.trim();
+                    if !val.is_empty() {
+                        match (parent, leaf.as_deref()) {
+                            (Some("appmsg"), Some("url")) if appmsg_url.is_none() => {
+                                appmsg_url = is_usable_external_url(val);
+                            }
+                            (Some("appmsg"), Some("lowurl")) if appmsg_lowurl.is_none() => {
+                                appmsg_lowurl = is_usable_external_url(val);
+                            }
+                            (_, Some("url")) if fallback_url.is_none() => {
+                                fallback_url = is_usable_external_url(val);
+                            }
+                            (Some("appinfo" | "appmsg"), Some("appname")) if appname.is_none() => {
+                                appname = sanitize_link_source(val);
+                            }
+                            (Some("appmsg"), Some("sourcedisplayname"))
+                                if sourcedisplayname.is_none() =>
+                            {
+                                sourcedisplayname = sanitize_link_source(val);
+                            }
+                            _ => {}
+                        }
+                    }
+                    cur_buf.clear();
+                    capturing = false;
+                }
+            }
+            Ok(Event::Text(e)) if capturing => {
+                if let Ok(t) = e.unescape() {
+                    cur_buf.push_str(&t);
+                }
+            }
+            Ok(Event::CData(e)) if capturing => {
+                cur_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    LinkCardMeta {
+        url: appmsg_url.or(appmsg_lowurl).or(fallback_url),
+        source: appname.or(sourcedisplayname),
+    }
+}
+
 fn parse_link_card(xml: &str, sub_type: i64) -> RichMessageInfo {
     let title = extract_tag_text(xml, "title")
         .map(|s| strip_inline_html_tags(&s))
@@ -457,11 +585,9 @@ fn parse_link_card(xml: &str, sub_type: i64) -> RichMessageInfo {
         (false, _) => format!("{label} {title}"),
         (true, false) => format!("{label} {des}"),
         (true, true) => {
-            if let Some(url) = extract_tag_text(xml, "url").filter(|u| {
-                !u.is_empty()
-                    && !u.contains("support.weixin.qq.com/update")
-                    && !u.contains("common_page__upgrade")
-            }) {
+            if let Some(url) = extract_tag_text(xml, "url")
+                .and_then(|u| is_usable_external_url(&u))
+            {
                 format!("{label} {url}")
             } else {
                 label.to_string()
@@ -2164,6 +2290,71 @@ mod tests {
                 .readable_text
                 .as_deref(),
             Some("[群收款] 活动收款")
+        );
+    }
+
+    #[test]
+    fn extract_link_card_meta_handles_video_cdata_lowurl_and_filters_stubs() {
+        // Video link card (sub_type=4) with XML-escaped query params and <appinfo><appname>
+        let video_xml = r#"<?xml version="1.0"?>
+        <msg>
+            <appmsg>
+                <title>Example Hotel Review</title>
+                <type>4</type>
+                <url>https://www.example.com/item/123?a=1&amp;b=2</url>
+                <lowurl>https://m.example.com/item/123</lowurl>
+            </appmsg>
+            <appinfo><version>1</version><appname>ExampleApp</appname></appinfo>
+        </msg>"#;
+        assert_eq!(
+            extract_link_card_meta(video_xml),
+            LinkCardMeta {
+                url: Some("https://www.example.com/item/123?a=1&b=2".into()),
+                source: Some("ExampleApp".into()),
+            }
+        );
+
+        // CDATA URL and CDATA appname
+        let cdata_xml = r#"<msg><appmsg><type>5</type><url><![CDATA[https://news.example.org/post?x=1&y=2]]></url><sourcedisplayname><![CDATA[News]]></sourcedisplayname></appmsg><appinfo><appname><![CDATA[Reader]]></appname></appinfo></msg>"#;
+        assert_eq!(
+            extract_link_card_meta(cdata_xml),
+            LinkCardMeta {
+                url: Some("https://news.example.org/post?x=1&y=2".into()),
+                source: Some("Reader".into()),
+            }
+        );
+
+        // Upgrade stub in <url> falls back to valid <lowurl>
+        let fallback_xml = r#"<msg><appmsg><type>92</type><url>https://support.weixin.qq.com/update/?type=1</url><lowurl>https://music.example.com/track/7</lowurl><sourcedisplayname>MusicBox</sourcedisplayname></appmsg></msg>"#;
+        assert_eq!(
+            extract_link_card_meta(fallback_xml),
+            LinkCardMeta {
+                url: Some("https://music.example.com/track/7".into()),
+                source: Some("MusicBox".into()),
+            }
+        );
+
+        // Mini-program relative path, javascript scheme, and WeChat upgrade/waerrpage/notsupport stubs are rejected
+        for bad in [
+            "pages/wxLogin/authIndex?foo=1",
+            "javascript:alert(1)",
+            "https://support.weixin.qq.com/update/",
+            "https://support.weixin.qq.com/cgi-bin/mmsupport-bin/readtemplate?t=page/common_page__upgrade",
+            "https://mp.weixin.qq.com/mp/waerrpage?appid=wx123&type=upgrade#wechat_redirect",
+            "https://support.weixin.qq.com/cgi-bin/mmsupportacctnodeweb-bin/pages/notsupport",
+        ] {
+            let xml = format!("<msg><appmsg><type>5</type><url><![CDATA[{bad}]]></url></appmsg></msg>");
+            assert_eq!(extract_link_card_meta(&xml).url, None, "should reject {bad}");
+        }
+
+        // Malformed closing tag in sub_type=44 still extracts sourcedisplayname and rejects waerrpage
+        let malformed_xml = r#"<msg><appmsg><type>44</type><url>https://mp.weixin.qq.com/mp/waerrpage?type=upgrade</url><sourcedisplayname>Reviews</sourcedisplayname></appmsg><appinfo><appname><![CDATA[]]></appnamemultilanguagekey></appinfo></msg>"#;
+        assert_eq!(
+            extract_link_card_meta(malformed_xml),
+            LinkCardMeta {
+                url: None,
+                source: Some("Reviews".into()),
+            }
         );
     }
 }

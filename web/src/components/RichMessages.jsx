@@ -22,7 +22,7 @@ import {
   CornerUpLeft,
   CircleDot,
 } from 'lucide-preact';
-import { blobUrl, fmtBytes, navigate, parseJsonSafe } from '../lib/api';
+import { blobUrl, extractUrlHost, fmtBytes, navigate, parseJsonSafe, stripLinkCardPrefix } from '../lib/api';
 import { Avatar, SheenCard } from './Motion';
 import { VoicePlayer } from './Overlays';
 
@@ -416,16 +416,33 @@ export function RichMessageBody({
     // 10. Music Card (49, 3) -> Tactile Vinyl Deck
     if (m.msg_type === 49 && m.sub_type === 3) {
       const { title, artist } = parseMusicDisplay(m.text);
+      const musicUrl = m.link_url || null;
+      const musicCardProps = musicUrl
+        ? {
+            as: 'a',
+            href: musicUrl,
+            target: '_blank',
+            rel: 'noopener noreferrer',
+            title: musicUrl,
+            className: 'rm-vinyl',
+          }
+        : {
+            as: 'div',
+            className: 'rm-vinyl',
+            style: { cursor: 'default' },
+          };
       return (
-        <SheenCard as="div" className="rm-vinyl">
+        <SheenCard {...musicCardProps}>
           <span class="rm-vinyl-disc" aria-hidden="true" />
           <div style={{ flex: 1, minWidth: 0 }}>
             <div class="truncate" style={{ fontWeight: 600, color: 'var(--ink)' }}>{title}</div>
             <div class="subtle truncate" style={{ fontSize: 'var(--fs-meta)', display: 'flex', alignItems: 'center', gap: '4px' }}>
               <Music2 size={12} aria-hidden="true" />
               {artist}
+              {m.link_source && artist !== m.link_source ? ` · ${m.link_source}` : ''}
             </div>
           </div>
+          {musicUrl && <ArrowUpRight size={14} class="subtle" style={{ flex: '0 0 auto' }} aria-hidden="true" />}
         </SheenCard>
       );
     }
@@ -511,7 +528,8 @@ export function RichMessageBody({
       const st = single
         ? ARTICLE_STATE_CHIP[single.capture_state] || { label: single.capture_state, cls: '' }
         : null;
-      const rawCardText = (m.text || '').replace(/^\[链接\]\s*/, '');
+      const externalUrl = !single ? m.link_url || null : null;
+      const rawCardText = stripLinkCardPrefix(m.text);
       const isServiceNotice =
         !single &&
         (m.sender === 'notifymessage' ||
@@ -527,19 +545,69 @@ export function RichMessageBody({
         cardTitle = rawCardText.slice(0, sepIdx).trim();
         cardDigest = rawCardText.slice(sepIdx + 3).trim();
       }
-      const cardSource = single?.publisher_name || (isServiceNotice ? '服务通知' : '链接卡片');
+      const fallbackSource =
+        m.sub_type === 4
+          ? '视频链接'
+          : m.sub_type === 92
+            ? '音乐'
+            : m.sub_type === 24
+              ? '笔记'
+              : isServiceNotice
+                ? '服务通知'
+                : '链接卡片';
+      const cardSource = single?.publisher_name || m.link_source || fallbackSource;
+      const externalHost = externalUrl ? extractUrlHost(externalUrl) : '';
+      const cardProps = single
+        ? {
+            as: 'button',
+            className: 'rm-article',
+            onClick: () => navigate(`/articles/${single.article_id}`),
+          }
+        : externalUrl
+          ? {
+              as: 'a',
+              href: externalUrl,
+              target: '_blank',
+              rel: 'noopener noreferrer',
+              title: externalUrl,
+              className: 'rm-article',
+            }
+          : {
+              as: 'div',
+              className: 'rm-article',
+              style: { cursor: 'default' },
+            };
       return (
-        <SheenCard
-          className="rm-article"
-          onClick={() => single && navigate(`/articles/${single.article_id}`)}
-          style={{ cursor: single ? 'pointer' : 'default' }}
-        >
+        <SheenCard {...cardProps}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: 'var(--fs-micro)', color: 'var(--subtle)' }}>
-              <BookOpen size={13} aria-hidden="true" />
-              {cardSource}
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: 'var(--fs-micro)', color: 'var(--subtle)', minWidth: 0 }}>
+              {m.sub_type === 4 && !single ? (
+                <Play size={12} style={{ flex: '0 0 auto' }} aria-hidden="true" />
+              ) : m.sub_type === 92 && !single ? (
+                <Music2 size={13} style={{ flex: '0 0 auto' }} aria-hidden="true" />
+              ) : (
+                <BookOpen size={13} style={{ flex: '0 0 auto' }} aria-hidden="true" />
+              )}
+              <span class="truncate">{cardSource}</span>
             </span>
-            {st && <span class={`chip ${st.cls}`}>{st.label}</span>}
+            {st ? (
+              <span class={`chip ${st.cls}`}>{st.label}</span>
+            ) : externalUrl ? (
+              <span
+                class="mono subtle"
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '3px',
+                  fontSize: 'var(--fs-micro)',
+                  flex: '0 0 auto',
+                  maxWidth: '55%',
+                }}
+              >
+                {externalHost && <span class="truncate">{externalHost}</span>}
+                <ArrowUpRight size={13} style={{ flex: '0 0 auto' }} aria-hidden="true" />
+              </span>
+            ) : null}
           </div>
           <div class="serif" style={{ fontSize: 'var(--fs-article)', fontWeight: 600, color: 'var(--ink)', lineHeight: 1.4 }}>
             {cardTitle}

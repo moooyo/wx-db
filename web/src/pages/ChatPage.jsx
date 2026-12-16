@@ -9,6 +9,7 @@ import {
   Check,
   PanelRight,
   ArrowLeft,
+  ArrowUpRight,
   Info,
   FileText,
   Play,
@@ -18,6 +19,7 @@ import {
 import {
   apiJson,
   blobUrl,
+  extractUrlHost,
   fmtBytes,
   fmtDateDivider,
   fmtDateKey,
@@ -26,6 +28,7 @@ import {
   fmtTime,
   navigate,
   parseJsonSafe,
+  stripLinkCardPrefix,
 } from '../lib/api';
 import {
   Avatar,
@@ -1281,33 +1284,69 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
               </div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                {g.list.map((it, idx) => (
-                  <button
-                    key={`${it.message_id}-${it.filename || it.link_title || idx}`}
-                    type="button"
-                    class="room-item"
-                    style={{ padding: '8px 10px', background: 'var(--card)', boxShadow: 'var(--ring-soft)' }}
-                    onClick={() => {
-                      if (it.article_id) navigate(`/articles/${it.article_id}`);
-                      else openRoom(roomId, it.message_id);
-                    }}
-                  >
-                    {infoTab === 'link' ? (
-                      <BookOpen size={16} aria-hidden="true" />
-                    ) : (
-                      <FileText size={16} aria-hidden="true" />
-                    )}
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div class="truncate" style={{ fontSize: 'var(--fs-small)', fontWeight: 500 }}>
-                        {it.filename || (it.link_title || '').replace(/^\[链接\]\s*/, '') || '链接'}
+                {g.list.map((it, idx) => {
+                  const key = `${it.message_id}-${it.filename || it.link_title || idx}`;
+                  const isExternalLink = infoTab === 'link' && !it.article_id && Boolean(it.link_url);
+                  const rawTitle = it.filename || stripLinkCardPrefix(it.link_title) || '链接';
+                  const displayTitle =
+                    infoTab === 'link' && !it.filename && rawTitle.includes(' — ')
+                      ? rawTitle.slice(0, rawTitle.indexOf(' — ')).trim() || rawTitle
+                      : rawTitle;
+                  const linkHint = isExternalLink
+                    ? it.link_source || extractUrlHost(it.link_url)
+                    : '';
+                  const inner = (
+                    <>
+                      {infoTab === 'link' ? (
+                        <BookOpen size={16} style={{ flex: '0 0 auto' }} aria-hidden="true" />
+                      ) : (
+                        <FileText size={16} style={{ flex: '0 0 auto' }} aria-hidden="true" />
+                      )}
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div class="truncate" style={{ fontSize: 'var(--fs-small)', fontWeight: 500, color: 'var(--ink)' }}>
+                          {displayTitle}
+                        </div>
+                        <div class="mono subtle truncate" style={{ fontSize: 'var(--fs-micro)' }}>
+                          {it.size_bytes != null ? `${fmtBytes(it.size_bytes)} · ` : ''}
+                          {linkHint ? `${linkHint} · ` : ''}
+                          {it.outgoing ? '我' : it.sender_name}
+                        </div>
                       </div>
-                      <div class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
-                        {it.size_bytes != null ? `${fmtBytes(it.size_bytes)} · ` : ''}
-                        {it.outgoing ? '我' : it.sender_name}
-                      </div>
-                    </div>
-                  </button>
-                ))}
+                      {isExternalLink && (
+                        <ArrowUpRight size={14} class="subtle" style={{ flex: '0 0 auto' }} aria-hidden="true" />
+                      )}
+                    </>
+                  );
+                  if (isExternalLink) {
+                    return (
+                      <a
+                        key={key}
+                        href={it.link_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title={it.link_url}
+                        class="room-item"
+                        style={{ padding: '8px 10px', background: 'var(--card)', boxShadow: 'var(--ring-soft)' }}
+                      >
+                        {inner}
+                      </a>
+                    );
+                  }
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      class="room-item"
+                      style={{ padding: '8px 10px', background: 'var(--card)', boxShadow: 'var(--ring-soft)' }}
+                      onClick={() => {
+                        if (it.article_id) navigate(`/articles/${it.article_id}`);
+                        else openRoom(roomId, it.message_id);
+                      }}
+                    >
+                      {inner}
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>

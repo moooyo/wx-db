@@ -329,7 +329,10 @@
   gap: 14px;
   text-align: left;
   cursor: pointer;
+  color: inherit;
+  text-decoration: none;
 }
+a.rm-vinyl:hover { color: inherit; }
 .rm-vinyl-disc {
   width: 44px;
   height: 44px;
@@ -491,7 +494,10 @@
   gap: 8px;
   text-align: left;
   cursor: pointer;
+  color: inherit;
+  text-decoration: none;
 }
+a.rm-article:hover { color: inherit; }
 .rm-digest {
   margin-top: 6px;
   width: min(410px, 100%);
