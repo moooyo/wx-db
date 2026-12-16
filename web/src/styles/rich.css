@@ -58,8 +58,8 @@
   padding: 15px 17px;
   border: 0;
   border-radius: var(--r-card);
-  background: linear-gradient(155deg, #FFFFFF 0%, #F7FAF8 100%);
-  box-shadow: inset 0 1px 0 #FFFFFF, var(--ring);
+  background: var(--card);
+  box-shadow: inset 0 1px 0 var(--specular-top), var(--ring);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -218,7 +218,7 @@
   width: 40px;
   height: 44px;
   border-radius: 10px;
-  background: linear-gradient(180deg, #FFFFFF 0%, #F4F5F7 100%);
+  background: var(--sunken);
   box-shadow: var(--ring);
   display: flex;
   flex-direction: column;
@@ -313,7 +313,7 @@
   padding: 13px 16px;
   border: 0;
   border-radius: var(--r-card);
-  background: linear-gradient(160deg, #FFFFFF 0%, #F5F5F2 100%);
+  background: var(--card);
   box-shadow: var(--ring);
   display: flex;
   align-items: center;
@@ -382,7 +382,7 @@
   width: min(310px, 100%);
   border: 0;
   border-radius: var(--r-card);
-  background: linear-gradient(160deg, #FFFFFF 0%, #F7F7F4 100%);
+  background: var(--card);
   box-shadow: var(--ring);
   overflow: hidden;
   text-align: left;
@@ -412,8 +412,8 @@
   gap: 10px;
   padding: 9px 15px;
   border-radius: 999px;
-  background: #FFFFFF;
-  box-shadow: inset 0 1px 0 #fff, var(--ring);
+  background: var(--card);
+  box-shadow: inset 0 1px 0 var(--specular-top), var(--ring);
   font-size: var(--fs-small);
   color: var(--ink);
 }
@@ -497,7 +497,7 @@
   width: 100%;
   padding: 15px 17px 14px;
   border: 0;
-  background: linear-gradient(180deg, #FFFFFF 0%, #FAFAFC 100%);
+  background: var(--card);
   text-align: left;
   cursor: pointer;
   display: flex;
@@ -537,7 +537,7 @@
   padding: 11px 17px;
   border: 0;
   border-bottom: 1px solid var(--line-inner);
-  background: #FFFFFF;
+  background: var(--card);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -833,9 +833,9 @@
   width: min(404px, 100%);
   padding: 14px 16px 16px;
   border-radius: 24px;
-  background: #FFFFFF;
+  background: var(--card);
   box-shadow:
-    inset 0 1px 0 #FFFFFF,
+    inset 0 1px 0 var(--specular-top),
     inset 0 0 0 1px var(--line),
     0 14px 32px -22px rgba(15, 23, 42, .16);
   display: flex;
@@ -1005,9 +1005,9 @@
   z-index: 8;
   background: linear-gradient(
     to top,
-    rgba(255, 255, 255, .90) 0%,
-    rgba(255, 255, 255, .48) 46%,
-    rgba(255, 255, 255, 0) 100%
+    var(--list-fade-top) 0%,
+    var(--list-fade-mid) 46%,
+    var(--list-fade-end) 100%
   );
 }
 .chat-list-scroll.with-dock {
@@ -1029,7 +1029,7 @@
   align-items: center;
   gap: 10px;
   position: relative;
-  min-height: 56px;
+  min-height: 52px;
 }
 .chat-dock-tabs {
   flex: 1;
@@ -1047,61 +1047,49 @@
   filter: blur(5px);
   pointer-events: none;
 }
-/* Plump Apple Liquid Glass semicircular Tab Bar (height: 56px, vivid active capsule) */
+/* Apple WWDC Liquid Glass Floating Tab Bar (52px frosted capsule, translucent glass lens + tinted active label) */
 .chat-dock-tabs .seg-track {
-  height: 56px;
+  height: 52px;
   padding: 4px;
   border-radius: 9999px;
-  background: var(--glass-bg-elevated);
+  background: var(--glass-bg);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
   box-shadow: var(--glass-rim), var(--glass-shadow);
 }
 .chat-dock-tabs .seg-btn {
-  padding: 0 8px;
+  padding: 0 7px;
   gap: 4px;
   font-size: 13.5px;
   font-weight: 500;
-  min-height: 48px;
+  min-height: 44px;
   border-radius: 9999px;
   color: var(--muted);
 }
 .chat-dock-tabs .seg-btn[aria-selected="true"] {
-  color: #FFFFFF;
+  color: var(--jade);
   font-weight: 600;
 }
 .chat-dock-tabs .lens {
   border-radius: 9999px;
-  background: linear-gradient(180deg, #1686FF 0%, var(--jade) 100%);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, .34),
-    0 6px 16px -6px rgba(var(--accent-rgb), .56);
+  background: var(--dock-lens-bg);
+  box-shadow: var(--dock-lens-shadow);
 }
-.chat-dock-tabs .lens::before {
-  background: radial-gradient(
-    110px circle at var(--lens-px, 50%) var(--lens-py, 16%),
-    rgba(255, 255, 255, .36) 0%,
-    transparent 68%
-  );
-}
+.chat-dock-tabs .lens::before,
 .chat-dock-tabs .lens::after {
-  background: linear-gradient(
-    180deg,
-    rgba(255, 255, 255, .28) 0%,
-    rgba(255, 255, 255, 0) 100%
-  );
+  opacity: .55;
 }
 
-/* Detached 56x56 perfect-circle Liquid Glass Search button -> horizontal morph bar */
+/* Detached 52x52 perfect-circle Liquid Glass Search button -> horizontal morph bar */
 .morph-search {
   pointer-events: auto;
   position: absolute;
   right: 0;
   bottom: 0;
-  height: 56px;
-  width: 56px;
+  height: 52px;
+  width: 52px;
   border-radius: 9999px;
-  background: var(--glass-bg-elevated);
+  background: var(--glass-bg);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
   box-shadow: var(--glass-rim), var(--glass-shadow);
@@ -1115,34 +1103,27 @@
     background-color 260ms ease;
 }
 .morph-search:hover:not(.expanded) {
-  background: #FFFFFF;
+  background: var(--glass-bg-elevated);
 }
 .morph-search.expanded {
   width: 100%;
-  padding: 0 12px 0 18px;
+  padding: 0 10px 0 18px;
   justify-content: flex-start;
   gap: 10px;
   background: var(--glass-bg-elevated);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
-  box-shadow:
-    inset 0 1.5px 0 rgba(255, 255, 255, 1),
-    inset 0 -0.5px 0 rgba(255, 255, 255, .6),
-    0 0 0 0.5px rgba(15, 23, 42, .085),
-    0 16px 38px -12px rgba(15, 23, 42, .16),
-    0 2px 10px -2px rgba(15, 23, 42, .06);
+  box-shadow: var(--glass-rim), var(--glass-shadow);
 }
 .morph-search.expanded:focus-within {
   box-shadow:
-    inset 0 1.5px 0 rgba(255, 255, 255, 1),
-    0 0 0 0.5px rgba(var(--accent-rgb), .24),
-    0 0 0 4px rgba(var(--accent-rgb), .08),
-    0 16px 38px -12px rgba(15, 23, 42, .15),
-    0 2px 10px -2px rgba(15, 23, 42, .05);
+    var(--glass-rim),
+    0 0 0 3px rgba(var(--accent-rgb), .18),
+    var(--glass-shadow);
 }
 .morph-search-trigger {
-  width: 56px;
-  height: 56px;
+  width: 52px;
+  height: 52px;
   border: 0;
   border-radius: 50%;
   background: transparent;
@@ -1171,7 +1152,7 @@
   height: 32px;
   border: 0;
   border-radius: 50%;
-  background: rgba(15, 23, 42, .055);
+  background: var(--chip);
   color: var(--muted);
   display: inline-flex;
   align-items: center;
@@ -1181,7 +1162,7 @@
   transition: background-color 180ms ease, color 180ms ease;
 }
 .morph-search-close:hover {
-  background: rgba(15, 23, 42, .10);
+  background: var(--hover);
   color: var(--ink);
 }
 
@@ -1203,32 +1184,34 @@
   }
 }
 .morph-quick-bar .seg-track {
-  height: 44px;
+  height: 42px;
   padding: 3px;
   border-radius: 9999px;
-  background: var(--glass-bg-elevated);
+  background: var(--glass-bg);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
   box-shadow: var(--glass-rim), var(--glass-shadow);
 }
 .morph-quick-bar .seg-btn {
-  min-height: 38px;
-  padding: 0 8px;
+  min-height: 36px;
+  padding: 0 7px;
   gap: 4px;
   font-size: 13px;
   border-radius: 9999px;
   color: var(--muted);
 }
 .morph-quick-bar .seg-btn[aria-selected="true"] {
-  color: #FFFFFF;
+  color: var(--jade);
   font-weight: 600;
 }
 .morph-quick-bar .lens {
   border-radius: 9999px;
-  background: linear-gradient(180deg, #1686FF 0%, var(--jade) 100%);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, .34),
-    0 5px 14px -6px rgba(var(--accent-rgb), .52);
+  background: var(--dock-lens-bg);
+  box-shadow: var(--dock-lens-shadow);
+}
+.morph-quick-bar .lens::before,
+.morph-quick-bar .lens::after {
+  opacity: .55;
 }
 
 /* ============================================================================
@@ -1276,7 +1259,7 @@
   width: 304px;
   padding: 16px;
   border-radius: 22px;
-  background: rgba(255, 255, 255, .96);
+  background: var(--popover-bg);
   backdrop-filter: blur(18px) saturate(1.3);
   box-shadow: var(--float);
 }

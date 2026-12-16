@@ -917,6 +917,11 @@ async fn api_rooms(
         }
         ranked.sort_by(|a, b| {
             a.0.cmp(&b.0)
+                .then_with(|| {
+                    let pa = a.1.pinned_ts.unwrap_or(0) > 0;
+                    let pb = b.1.pinned_ts.unwrap_or(0) > 0;
+                    pb.cmp(&pa)
+                })
                 .then_with(|| b.1.last_ts.cmp(&a.1.last_ts))
                 .then_with(|| a.1.room_id.cmp(&b.1.room_id))
         });

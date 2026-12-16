@@ -996,7 +996,7 @@ fn list_rooms_orders_by_latest_message_desc() -> Result<()> {
     let ids: Vec<&str> = rooms.iter().map(|r| r.room_id.as_str()).collect();
     assert_eq!(
         ids,
-        vec!["room_unpinned_newest", "room_pinned_mid", "room_pinned_old"]
+        vec!["room_pinned_mid", "room_pinned_old", "room_unpinned_newest"]
     );
 
     let (pinned_total, pinned_rooms) = db.list_rooms_page(None, true, 0, 10)?;

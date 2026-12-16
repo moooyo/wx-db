@@ -76,7 +76,7 @@ Returns archive counts, integrity/backup/ingest timestamps, honest search index 
 
 ### `GET /api/rooms`
 
-Lists active conversations ordered by most recent message (`last_ts DESC`). When `q` is given, direct title/remark/pinyin hits rank ahead of label/signature and group-member hits, with ties broken by `last_ts DESC`.
+Lists active conversations with pinned sessions first, ordered by most recent message (`last_ts DESC`) within both pinned and unpinned groups. When `q` is given, direct title/remark/pinyin hits rank ahead of label/signature and group-member hits, with ties broken by pinned status then `last_ts DESC`.
 
 | Query Param | Type | Required | Description |
 | --- | --- | --- | --- |

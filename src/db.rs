@@ -1791,7 +1791,9 @@ impl ArchiveDb {
                 WHERE rs.msg_count > 0
                   AND (?1 IS NULL OR COALESCE(c.kind, 'person') = ?1)
                   AND (?2 = 0 OR (c.pinned_ts IS NOT NULL AND c.pinned_ts > 0))
-                ORDER BY rs.last_ts DESC, rs.room_id ASC
+                ORDER BY (CASE WHEN c.pinned_ts IS NOT NULL AND c.pinned_ts > 0 THEN 1 ELSE 0 END) DESC,
+                         rs.last_ts DESC,
+                         rs.room_id ASC
                 LIMIT ?3 OFFSET ?4
             )
             SELECT p.room_id,
@@ -1834,7 +1836,9 @@ impl ArchiveDb {
             FROM page p
             LEFT JOIN messages lm ON lm.id = p.last_msg_id
             LEFT JOIN contacts sc ON sc.handle = lm.sender
-            ORDER BY p.last_ts DESC, p.room_id ASC";
+            ORDER BY (CASE WHEN p.pinned_ts IS NOT NULL AND p.pinned_ts > 0 THEN 1 ELSE 0 END) DESC,
+                     p.last_ts DESC,
+                     p.room_id ASC";
             let mut stmt = self.conn.prepare(sql)?;
             let mut rows = stmt.query(params![
                 kind_filter,
@@ -1897,7 +1901,9 @@ impl ArchiveDb {
          WHERE (?1 IS NULL OR COALESCE(c.kind, 'person') = ?1)
            AND (?2 = 0 OR (c.pinned_ts IS NOT NULL AND c.pinned_ts > 0))
          GROUP BY m.room_id
-         ORDER BY last_ts DESC, m.room_id ASC";
+         ORDER BY (CASE WHEN c.pinned_ts IS NOT NULL AND c.pinned_ts > 0 THEN 1 ELSE 0 END) DESC,
+                  last_ts DESC,
+                  m.room_id ASC";
         let mut stmt = self.conn.prepare(sql)?;
         let mut rows = stmt.query(params![kind_filter, pinned_flag])?;
         let all = collect_room_summaries(&mut rows)?;

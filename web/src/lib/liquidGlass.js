@@ -191,9 +191,10 @@ void main() {
                 + vec3(0.0, 0.48, 1.0) * (0.03 * u_swell * rimBand);
   glassCol = clamp(glassCol, vec3(0.92), vec3(1.0));
 
-  // Keep center optically clear; brighten edge specular smoothly on hover, press, and glide
-  float motionBoost = 0.22 * abs(u_vel) + 0.16 * u_swell;
-  float alpha = mask * clamp(0.04 + rimSheen * (0.34 + motionBoost) + 0.22 * topArc, 0.0, 0.58);
+  // Keep resting pill optically crisp (subtle bezel rim only); intensify refraction while gliding/pressing
+  float motionBoost = 0.24 * abs(u_vel) + 0.18 * u_swell;
+  float restingRim = rimBand * (0.12 + 0.14 * topArc + 0.12 * fresnel * prism.g);
+  float alpha = mask * clamp(restingRim + rimSheen * motionBoost + 0.06 * topArc * (0.4 + u_swell), 0.0, 0.34);
   outColor = vec4(glassCol, alpha);
 }`;
 
