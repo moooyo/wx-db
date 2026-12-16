@@ -2904,8 +2904,16 @@ impl ArchiveDb {
         Ok(rows)
     }
 
-    /// Re-extract clean readable `text` for already-archived rich XML messages from `raw_json`.
+    /// Re-extract clean readable `text` / `forwarded_json` for already-archived rich XML messages
+    /// from `raw_json` in bounded memory chunks.
     pub fn reparse_existing_messages(&mut self) -> Result<usize> {
+        self.reparse_existing_messages_filtered(false)
+    }
+
+    /// Streaming, chunked variant of [`Self::reparse_existing_messages`]. When `only_forwards` is
+    /// true, only `(49, 19)` merged-forward records are scanned and updated.
+    pub fn reparse_existing_messages_filtered(&mut self, only_forwards: bool) -> Result<usize> {
+        const CHUNK: i64 = 2_000;
         struct ReparseRow {
             id: i64,
             room_id: String,
@@ -2918,126 +2926,146 @@ impl ArchiveDb {
             raw_json: String,
         }
         let empty_caps = HashMap::new();
-        let candidates: Vec<ReparseRow> = {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, room_id, sender, msg_type, sub_type, text, reply_to_key, forwarded_json, raw_json
-                 FROM messages
-                 WHERE msg_type IN (42, 43, 47, 48, 49, 50, 66, 10000, 10002)",
-            )?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok(ReparseRow {
-                        id: r.get(0)?,
-                        room_id: r.get(1)?,
-                        sender: r.get(2)?,
-                        msg_type: r.get(3)?,
-                        sub_type: r.get(4)?,
-                        text: r.get(5)?,
-                        reply_to_key: r.get(6)?,
-                        forwarded_json: r.get(7)?,
-                        raw_json: r.get(8)?,
-                    })
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            rows
+        let select_sql = if only_forwards {
+            "SELECT id, room_id, sender, msg_type, sub_type, text, reply_to_key, forwarded_json, raw_json
+             FROM messages
+             WHERE id > ?1 AND msg_type = 49 AND sub_type = 19
+             ORDER BY id ASC
+             LIMIT ?2"
+        } else {
+            "SELECT id, room_id, sender, msg_type, sub_type, text, reply_to_key, forwarded_json, raw_json
+             FROM messages
+             WHERE id > ?1 AND msg_type IN (42, 43, 47, 48, 49, 50, 66, 10000, 10002)
+             ORDER BY id ASC
+             LIMIT ?2"
         };
 
-        let now = now_ms();
-        let tx = self.conn.transaction()?;
+        let mut after_id: i64 = 0;
         let mut updated = 0usize;
-        for ReparseRow {
-            id,
-            room_id,
-            sender: old_sender,
-            msg_type,
-            sub_type,
-            text: old_text,
-            reply_to_key: old_reply,
-            forwarded_json: old_fwd,
-            raw_json,
-        } in candidates
-        {
-            let body = serde_json::from_str::<serde_json::Value>(&raw_json)
-                .ok()
-                .and_then(|v| {
-                    v.get("content")
-                        .and_then(|c| c.as_str())
-                        .map(str::to_string)
-                })
-                .unwrap_or_else(|| old_text.clone());
 
-            if msg_type == 43 {
-                if room_id.ends_with("@chatroom") && old_sender == room_id {
-                    if let Some(from_u) =
-                        crate::wechat::rich::extract_xml_attr(&body, "fromusername")
+        loop {
+            let candidates: Vec<ReparseRow> = {
+                let mut stmt = self.conn.prepare(select_sql)?;
+                let rows = stmt
+                    .query_map(params![after_id, CHUNK], |r| {
+                        Ok(ReparseRow {
+                            id: r.get(0)?,
+                            room_id: r.get(1)?,
+                            sender: r.get(2)?,
+                            msg_type: r.get(3)?,
+                            sub_type: r.get(4)?,
+                            text: r.get(5)?,
+                            reply_to_key: r.get(6)?,
+                            forwarded_json: r.get(7)?,
+                            raw_json: r.get(8)?,
+                        })
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                rows
+            };
+            if candidates.is_empty() {
+                break;
+            }
+            after_id = candidates.last().expect("non-empty chunk").id;
+
+            let now = now_ms();
+            let tx = self.conn.transaction()?;
+            for ReparseRow {
+                id,
+                room_id,
+                sender: old_sender,
+                msg_type,
+                sub_type,
+                text: old_text,
+                reply_to_key: old_reply,
+                forwarded_json: old_fwd,
+                raw_json,
+            } in candidates
+            {
+                let body = serde_json::from_str::<serde_json::Value>(&raw_json)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("content")
+                            .and_then(|c| c.as_str())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| old_text.clone());
+
+                if msg_type == 43 {
+                    if room_id.ends_with("@chatroom") && old_sender == room_id {
+                        if let Some(from_u) =
+                            crate::wechat::rich::extract_xml_attr(&body, "fromusername")
+                        {
+                            if !from_u.ends_with("@chatroom") && from_u != old_sender {
+                                tx.execute(
+                                    "UPDATE messages SET sender = ?1, updated_ms = ?2 WHERE id = ?3",
+                                    params![from_u, now, id],
+                                )?;
+                                enqueue_dirty_tx(&tx, "message", id, "upsert")?;
+                                updated += 1;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                if msg_type == 49 && sub_type == 6 {
+                    continue;
+                }
+
+                if msg_type == 49 && sub_type == 19 {
+                    let (title, items) = crate::wechat::rich::extract_forwarded_record(&body);
+                    let new_text = title.unwrap_or_else(|| old_text.clone());
+                    let new_fwd = if !items.is_empty() {
+                        Some(serde_json::to_string(&items)?)
+                    } else {
+                        old_fwd.clone()
+                    };
+                    if new_text != old_text || new_fwd != old_fwd {
+                        tx.execute(
+                            "UPDATE messages SET text = ?1, forwarded_json = ?2, updated_ms = ?3 WHERE id = ?4",
+                            params![new_text, new_fwd, now, id],
+                        )?;
+                        enqueue_dirty_tx(&tx, "message", id, "upsert")?;
+                        updated += 1;
+                    }
+                    continue;
+                }
+
+                if msg_type == 49 && sub_type == 57 {
+                    if let Some((title, refer_srv)) =
+                        crate::wechat::rich::extract_quote_fields(&body)
                     {
-                        if !from_u.ends_with("@chatroom") && from_u != old_sender {
+                        let new_reply = refer_srv
+                            .map(|svrid| format!("srv:{room_id}:{svrid}"))
+                            .or_else(|| old_reply.clone());
+                        if title != old_text || new_reply != old_reply {
                             tx.execute(
-                                "UPDATE messages SET sender = ?1, updated_ms = ?2 WHERE id = ?3",
-                                params![from_u, now, id],
+                                "UPDATE messages SET text = ?1, reply_to_key = ?2, updated_ms = ?3 WHERE id = ?4",
+                                params![title, new_reply, now, id],
                             )?;
                             enqueue_dirty_tx(&tx, "message", id, "upsert")?;
                             updated += 1;
                         }
                     }
+                    continue;
                 }
-                continue;
-            }
 
-            if msg_type == 49 && sub_type == 6 {
-                continue;
-            }
-
-            if msg_type == 49 && sub_type == 19 {
-                let (title, items) = crate::wechat::rich::extract_forwarded_record(&body);
-                let new_text = title.unwrap_or_else(|| old_text.clone());
-                let new_fwd = if !items.is_empty() {
-                    Some(serde_json::to_string(&items)?)
-                } else {
-                    old_fwd.clone()
-                };
-                if new_text != old_text || new_fwd != old_fwd {
-                    tx.execute(
-                        "UPDATE messages SET text = ?1, forwarded_json = ?2, updated_ms = ?3 WHERE id = ?4",
-                        params![new_text, new_fwd, now, id],
-                    )?;
-                    enqueue_dirty_tx(&tx, "message", id, "upsert")?;
-                    updated += 1;
-                }
-                continue;
-            }
-
-            if msg_type == 49 && sub_type == 57 {
-                if let Some((title, refer_srv)) = crate::wechat::rich::extract_quote_fields(&body) {
-                    let new_reply = refer_srv
-                        .map(|svrid| format!("srv:{room_id}:{svrid}"))
-                        .or_else(|| old_reply.clone());
-                    if title != old_text || new_reply != old_reply {
+                let parsed =
+                    crate::wechat::rich::parse_rich_message(msg_type, sub_type, &body, &empty_caps);
+                if let Some(new_text) = parsed.readable_text {
+                    if new_text != old_text {
                         tx.execute(
-                            "UPDATE messages SET text = ?1, reply_to_key = ?2, updated_ms = ?3 WHERE id = ?4",
-                            params![title, new_reply, now, id],
+                            "UPDATE messages SET text = ?1, updated_ms = ?2 WHERE id = ?3",
+                            params![new_text, now, id],
                         )?;
                         enqueue_dirty_tx(&tx, "message", id, "upsert")?;
                         updated += 1;
                     }
                 }
-                continue;
             }
-
-            let parsed =
-                crate::wechat::rich::parse_rich_message(msg_type, sub_type, &body, &empty_caps);
-            if let Some(new_text) = parsed.readable_text {
-                if new_text != old_text {
-                    tx.execute(
-                        "UPDATE messages SET text = ?1, updated_ms = ?2 WHERE id = ?3",
-                        params![new_text, now, id],
-                    )?;
-                    enqueue_dirty_tx(&tx, "message", id, "upsert")?;
-                    updated += 1;
-                }
-            }
+            tx.commit()?;
         }
-        tx.commit()?;
         Ok(updated)
     }
 

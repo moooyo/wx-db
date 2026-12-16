@@ -231,7 +231,11 @@ enum Cmd {
     /// Rebuild `views/tantivy` offline and atomically swap the active symlink.
     Rebuild,
     /// Re-parse existing archived rich XML messages (stickers, video channels, mini-programs, etc.) into readable text.
-    ReparseMessages,
+    ReparseMessages {
+        /// Restrict reparsing strictly to `(49, 19)` merged-forward records (skips other types and MIME/URL repairs).
+        #[arg(long)]
+        only_forwards: bool,
+    },
     /// Print archive health and counts as JSON.
     Status,
     /// Optional multi-currency billing report (requires `--features ledger`).
@@ -865,13 +869,22 @@ async fn main() -> Result<()> {
             let rep = search::rebuild(&db)?;
             print_json(&rep)
         }
-        Cmd::ReparseMessages => {
+        Cmd::ReparseMessages { only_forwards } => {
             let mut db = ArchiveDb::open(&cli.root)?;
-            let updated = db.reparse_existing_messages()?;
-            let video_repaired = db.repair_video_attachment_mimes()?;
-            let urls_repaired = db.repair_article_urls()?;
+            let updated = db.reparse_existing_messages_filtered(only_forwards)?;
+            let video_repaired = if only_forwards {
+                0
+            } else {
+                db.repair_video_attachment_mimes()?
+            };
+            let urls_repaired = if only_forwards {
+                0
+            } else {
+                db.repair_article_urls()?
+            };
             let indexed = search::sync_dirty(&db)?;
             print_json(&serde_json::json!({
+                "only_forwards": only_forwards,
                 "messages_reparsed": updated,
                 "video_mimes_repaired": video_repaired,
                 "article_urls_repaired": urls_repaired,
