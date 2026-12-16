@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { ShieldCheck, Cpu, Smile, UserPlus, ListOrdered, Search, X } from 'lucide-preact';
 import { apiJson, blobUrl, fmtFullDateTime, fmtShortDate, fmtTime } from '../lib/api';
-import { Avatar, EmptyState, LoadingState, Odometer, SegmentedControl } from '../components/Motion';
+import { Avatar, EmptyState, InfiniteScrollFooter, LoadingState, Odometer, SegmentedControl } from '../components/Motion';
 
 const SCENE_LABELS = {
   1: 'QQ 号',
@@ -40,6 +40,7 @@ export function ArchivePage({ onOpenLightbox }) {
   const [emoticons, setEmoticons] = useState([]);
   const [hasMoreEmoticons, setHasMoreEmoticons] = useState(false);
   const [loadingMoreEmoticons, setLoadingMoreEmoticons] = useState(false);
+  const [emoticonError, setEmoticonError] = useState(false);
   const [activePkg, setActivePkg] = useState('');
   const [requests, setRequests] = useState(null);
   const [loadingRequests, setLoadingRequests] = useState(false);
@@ -48,6 +49,8 @@ export function ArchivePage({ onOpenLightbox }) {
   const [solitaires, setSolitaires] = useState(null);
   const [loadingSolitaires, setLoadingSolitaires] = useState(false);
   const [loading, setLoading] = useState(true);
+  const emoticonReqSeqRef = useRef(0);
+  const loadingMoreEmoticonsRef = useRef(false);
 
   useEffect(() => {
     let alive = true;
@@ -93,19 +96,27 @@ export function ArchivePage({ onOpenLightbox }) {
   }, [tab, requests, solitaires]);
 
   const selectPkg = async (pid) => {
+    const reqSeq = ++emoticonReqSeqRef.current;
+    loadingMoreEmoticonsRef.current = false;
+    setLoadingMoreEmoticons(false);
+    setEmoticonError(false);
     setActivePkg(pid);
     const q = pid
       ? `?package_id=${encodeURIComponent(pid)}&limit=${EMOTICON_PAGE_SIZE}`
       : `?limit=${EMOTICON_PAGE_SIZE}`;
     const res = await apiJson(`/api/emoticons${q}`);
+    if (reqSeq !== emoticonReqSeqRef.current) return;
     const list = res || [];
     setEmoticons(list);
     setHasMoreEmoticons(list.length >= EMOTICON_PAGE_SIZE);
   };
 
   const loadMoreEmoticons = async () => {
-    if (loadingMoreEmoticons || !hasMoreEmoticons) return;
+    if (loadingMoreEmoticonsRef.current || !hasMoreEmoticons) return;
+    const reqSeq = emoticonReqSeqRef.current;
+    loadingMoreEmoticonsRef.current = true;
     setLoadingMoreEmoticons(true);
+    setEmoticonError(false);
     try {
       const p = new URLSearchParams({
         limit: String(EMOTICON_PAGE_SIZE),
@@ -113,11 +124,27 @@ export function ArchivePage({ onOpenLightbox }) {
       });
       if (activePkg) p.set('package_id', activePkg);
       const res = await apiJson(`/api/emoticons?${p.toString()}`);
+      if (reqSeq !== emoticonReqSeqRef.current) return;
       const more = res || [];
-      setEmoticons((prev) => [...prev, ...more]);
+      setEmoticons((prev) => {
+        const keyOf = (x) => x.id ?? x.md5 ?? x.blob_sha256;
+        const seen = new Set(prev.map(keyOf));
+        const fresh = more.filter((x) => {
+          const k = keyOf(x);
+          if (k != null && seen.has(k)) return false;
+          if (k != null) seen.add(k);
+          return true;
+        });
+        return [...prev, ...fresh];
+      });
       setHasMoreEmoticons(more.length >= EMOTICON_PAGE_SIZE);
+    } catch {
+      if (reqSeq === emoticonReqSeqRef.current) setEmoticonError(true);
     } finally {
-      setLoadingMoreEmoticons(false);
+      if (reqSeq === emoticonReqSeqRef.current) {
+        loadingMoreEmoticonsRef.current = false;
+        setLoadingMoreEmoticons(false);
+      }
     }
   };
 
@@ -361,18 +388,14 @@ export function ArchivePage({ onOpenLightbox }) {
                     </button>
                   ))}
                 </div>
-                {hasMoreEmoticons && (
-                  <div style={{ display: 'flex', justifyContent: 'center', marginTop: '14px' }}>
-                    <button
-                      type="button"
-                      class="btn btn-secondary btn-sm press"
-                      disabled={loadingMoreEmoticons}
-                      onClick={loadMoreEmoticons}
-                    >
-                      {loadingMoreEmoticons ? '加载中…' : '加载更多表情'}
-                    </button>
-                  </div>
-                )}
+                <InfiniteScrollFooter
+                  hasMore={hasMoreEmoticons}
+                  loading={loadingMoreEmoticons}
+                  error={emoticonError}
+                  cursor={`${activePkg}:${emoticons.length}`}
+                  onLoadMore={loadMoreEmoticons}
+                  endText={`已加载全部 ${emoticons.length.toLocaleString('en-US')} 个表情`}
+                />
               </>
             )}
           </div>

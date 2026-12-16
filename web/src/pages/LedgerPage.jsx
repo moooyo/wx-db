@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import {
   Receipt,
   ArrowLeftRight,
@@ -10,7 +10,7 @@ import {
   X,
 } from 'lucide-preact';
 import { apiJson, fmtFullDateTime, fmtMinorMoney, fmtShortDate, navigate } from '../lib/api';
-import { EmptyState, LoadingState, SegmentedControl, SheenCard } from '../components/Motion';
+import { EmptyState, InfiniteScrollFooter, LoadingState, SegmentedControl, SheenCard } from '../components/Motion';
 import { DateRangePillPicker } from '../components/DateRangePicker';
 import { ExportFormatPill, PillCombobox } from '../components/Controls';
 
@@ -21,6 +21,8 @@ export function LedgerPage({ subroute = 'entries', showToast }) {
   const [dateRange, setDateRange] = useState({ after: null, before: null });
   const [entries, setEntries] = useState([]);
   const [entriesCursor, setEntriesCursor] = useState(null);
+  const [loadingMoreEntries, setLoadingMoreEntries] = useState(false);
+  const [entriesError, setEntriesError] = useState(false);
   const [issues, setIssues] = useState(null);
   const [statements, setStatements] = useState([]);
   const [direction, setDirection] = useState('all');
@@ -28,7 +30,11 @@ export function LedgerPage({ subroute = 'entries', showToast }) {
   const [debouncedQ, setDebouncedQ] = useState('');
   const [transferData, setTransferData] = useState(null);
   const [loadingMoreTr, setLoadingMoreTr] = useState(false);
+  const [transferError, setTransferError] = useState(false);
   const [loading, setLoading] = useState(true);
+  const listReqSeqRef = useRef(0);
+  const loadingMoreEntriesRef = useRef(false);
+  const loadingMoreTrRef = useRef(false);
 
   useEffect(() => {
     const t = setTimeout(() => setDebouncedQ(transferQ.trim()), 180);
@@ -56,6 +62,13 @@ export function LedgerPage({ subroute = 'entries', showToast }) {
 
   useEffect(() => {
     let alive = true;
+    const reqSeq = ++listReqSeqRef.current;
+    loadingMoreEntriesRef.current = false;
+    loadingMoreTrRef.current = false;
+    setLoadingMoreEntries(false);
+    setLoadingMoreTr(false);
+    setEntriesError(false);
+    setTransferError(false);
     setLoading(true);
     if (subroute === 'entries') {
       const mParam = month && month !== 'all' ? `&month=${encodeURIComponent(month)}` : '';
@@ -66,14 +79,14 @@ export function LedgerPage({ subroute = 'entries', showToast }) {
         apiJson('/api/ledger/statements'),
       ])
         .then(([ent, iss, stmts]) => {
-          if (!alive) return;
+          if (!alive || reqSeq !== listReqSeqRef.current) return;
           setEntries(ent?.items || []);
           setEntriesCursor(ent?.next_cursor || null);
           setIssues(iss);
           setStatements(stmts || []);
         })
         .catch(() => {})
-        .finally(() => alive && setLoading(false));
+        .finally(() => alive && reqSeq === listReqSeqRef.current && setLoading(false));
     } else {
       const kind = subroute === 'transfers' ? 'transfer' : 'red_envelope';
       const dirQ = direction === 'all' ? '' : `&direction=${direction}`;
@@ -82,11 +95,11 @@ export function LedgerPage({ subroute = 'entries', showToast }) {
       const qParam = debouncedQ ? `&q=${encodeURIComponent(debouncedQ)}` : '';
       apiJson(`/api/transfers?kind=${kind}${dirQ}${afterQ}${beforeQ}${qParam}&limit=120`)
         .then((tr) => {
-          if (!alive) return;
+          if (!alive || reqSeq !== listReqSeqRef.current) return;
           setTransferData(tr);
         })
         .catch(() => {})
-        .finally(() => alive && setLoading(false));
+        .finally(() => alive && reqSeq === listReqSeqRef.current && setLoading(false));
     }
     return () => {
       alive = false;
@@ -94,8 +107,11 @@ export function LedgerPage({ subroute = 'entries', showToast }) {
   }, [subroute, month, currency, direction, dateRange.after, dateRange.before, debouncedQ]);
 
   const loadMoreTransfers = async () => {
-    if (!transferData?.next_cursor || loadingMoreTr) return;
+    if (!transferData?.next_cursor || loadingMoreTrRef.current || loading) return;
+    const reqSeq = listReqSeqRef.current;
+    loadingMoreTrRef.current = true;
     setLoadingMoreTr(true);
+    setTransferError(false);
     try {
       const kind = subroute === 'transfers' ? 'transfer' : 'red_envelope';
       const dirQ = direction === 'all' ? '' : `&direction=${direction}`;
@@ -107,24 +123,64 @@ export function LedgerPage({ subroute = 'entries', showToast }) {
           transferData.next_cursor
         )}`
       );
-      setTransferData((prev) => ({
-        ...res,
-        items: [...(prev?.items || []), ...(res.items || [])],
-      }));
+      if (reqSeq !== listReqSeqRef.current) return;
+      setTransferData((prev) => {
+        const keyOf = (x) => x.id ?? `${x.room_id}:${x.begin_ts}:${x.amount}:${x.transaction_id || ''}`;
+        const seen = new Set((prev?.items || []).map(keyOf));
+        const fresh = (res.items || []).filter((x) => {
+          const k = keyOf(x);
+          if (seen.has(k)) return false;
+          seen.add(k);
+          return true;
+        });
+        return {
+          ...res,
+          items: [...(prev?.items || []), ...fresh],
+        };
+      });
+    } catch {
+      if (reqSeq === listReqSeqRef.current) setTransferError(true);
     } finally {
-      setLoadingMoreTr(false);
+      if (reqSeq === listReqSeqRef.current) {
+        loadingMoreTrRef.current = false;
+        setLoadingMoreTr(false);
+      }
     }
   };
 
   const loadMoreEntries = async () => {
-    if (!entriesCursor) return;
-    const mParam = month && month !== 'all' ? `&month=${encodeURIComponent(month)}` : '';
-    const cParam = currency ? `&currency=${encodeURIComponent(currency)}` : '';
-    const res = await apiJson(
-      `/api/ledger/entries?limit=100&cursor=${encodeURIComponent(entriesCursor)}${cParam}${mParam}`
-    );
-    setEntries((prev) => [...prev, ...(res.items || [])]);
-    setEntriesCursor(res.next_cursor || null);
+    if (!entriesCursor || loadingMoreEntriesRef.current || loading) return;
+    const reqSeq = listReqSeqRef.current;
+    loadingMoreEntriesRef.current = true;
+    setLoadingMoreEntries(true);
+    setEntriesError(false);
+    try {
+      const mParam = month && month !== 'all' ? `&month=${encodeURIComponent(month)}` : '';
+      const cParam = currency ? `&currency=${encodeURIComponent(currency)}` : '';
+      const res = await apiJson(
+        `/api/ledger/entries?limit=100&cursor=${encodeURIComponent(entriesCursor)}${cParam}${mParam}`
+      );
+      if (reqSeq !== listReqSeqRef.current) return;
+      setEntries((prev) => {
+        const keyOf = (x) => x.id ?? `${x.ts}:${x.amount_formatted}:${x.counterparty || ''}`;
+        const seen = new Set(prev.map(keyOf));
+        const fresh = (res.items || []).filter((x) => {
+          const k = keyOf(x);
+          if (seen.has(k)) return false;
+          seen.add(k);
+          return true;
+        });
+        return [...prev, ...fresh];
+      });
+      setEntriesCursor(res.next_cursor || null);
+    } catch {
+      if (reqSeq === listReqSeqRef.current) setEntriesError(true);
+    } finally {
+      if (reqSeq === listReqSeqRef.current) {
+        loadingMoreEntriesRef.current = false;
+        setLoadingMoreEntries(false);
+      }
+    }
   };
 
   const counts = summary?.counts || { entries: 0, transfers: 0, red_packets: 0, issues: 0 };
@@ -298,13 +354,14 @@ export function LedgerPage({ subroute = 'entries', showToast }) {
                         </tbody>
                       </table>
                     </div>
-                    {entriesCursor && (
-                      <div style={{ marginTop: '14px', textAlign: 'center' }}>
-                        <button type="button" class="btn btn-secondary press" onClick={loadMoreEntries}>
-                          加载更多
-                        </button>
-                      </div>
-                    )}
+                    <InfiniteScrollFooter
+                      hasMore={Boolean(entriesCursor)}
+                      loading={loadingMoreEntries}
+                      error={entriesError}
+                      cursor={entriesCursor}
+                      onLoadMore={loadMoreEntries}
+                      endText={`已加载全部 ${entries.length.toLocaleString('en-US')} 笔`}
+                    />
                   </>
                 )}
               </div>
@@ -557,20 +614,14 @@ export function LedgerPage({ subroute = 'entries', showToast }) {
                     </tbody>
                   </table>
                 </div>
-                {transferData.next_cursor && (
-                  <div style={{ marginTop: '14px', textAlign: 'center' }}>
-                    <button
-                      type="button"
-                      class="btn btn-secondary press"
-                      disabled={loadingMoreTr}
-                      onClick={loadMoreTransfers}
-                    >
-                      {loadingMoreTr
-                        ? '正在加载…'
-                        : `加载更多（已显示 ${transferData.items.length} / ${transferData.total}）`}
-                    </button>
-                  </div>
-                )}
+                <InfiniteScrollFooter
+                  hasMore={Boolean(transferData.next_cursor)}
+                  loading={loadingMoreTr}
+                  error={transferError}
+                  cursor={transferData.next_cursor}
+                  onLoadMore={loadMoreTransfers}
+                  endText={`已加载全部 ${(transferData.total ?? transferData.items.length).toLocaleString('en-US')} 笔`}
+                />
               </>
             )}
           </>
@@ -716,20 +767,14 @@ export function LedgerPage({ subroute = 'entries', showToast }) {
                     </SheenCard>
                   ))}
                 </div>
-                {transferData.next_cursor && (
-                  <div style={{ marginTop: '16px', textAlign: 'center' }}>
-                    <button
-                      type="button"
-                      class="btn btn-secondary press"
-                      disabled={loadingMoreTr}
-                      onClick={loadMoreTransfers}
-                    >
-                      {loadingMoreTr
-                        ? '正在加载…'
-                        : `加载更多（已显示 ${transferData.items.length} / ${transferData.total}）`}
-                    </button>
-                  </div>
-                )}
+                <InfiniteScrollFooter
+                  hasMore={Boolean(transferData.next_cursor)}
+                  loading={loadingMoreTr}
+                  error={transferError}
+                  cursor={transferData.next_cursor}
+                  onLoadMore={loadMoreTransfers}
+                  endText={`已加载全部 ${(transferData.total ?? transferData.items.length).toLocaleString('en-US')} 条`}
+                />
               </>
             )}
           </>

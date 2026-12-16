@@ -7,7 +7,6 @@ import {
   User,
   ChevronDown,
   Check,
-  Loader2,
   PanelRight,
   ArrowLeft,
   Info,
@@ -32,6 +31,7 @@ import {
   Avatar,
   EmptyState,
   HighlightText,
+  InfiniteScrollFooter,
   KindChip,
   LoadingState,
   SegmentedControl,
@@ -84,67 +84,6 @@ const ROOM_FILTER_LABELS = {
 
 const MEDIA_PAGE_SIZE = 36;
 
-function findScrollParent(el) {
-  let p = el?.parentElement;
-  while (p && p !== document.body && p !== document.documentElement) {
-    const oy = window.getComputedStyle(p).overflowY;
-    if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') return p;
-    p = p.parentElement;
-  }
-  return null;
-}
-
-function MediaScrollSentinel({ active, cursor, onLoadMore }) {
-  const ref = useRef(null);
-  const cbRef = useRef(onLoadMore);
-  cbRef.current = onLoadMore;
-
-  useEffect(() => {
-    const el = ref.current;
-    if (!active || !el) return;
-    const root = findScrollParent(el);
-
-    const checkNearBottom = () => {
-      if (!el.isConnected) return;
-      if (root) {
-        if (root.scrollHeight - root.scrollTop - root.clientHeight < 320) {
-          cbRef.current();
-        }
-      } else {
-        const rect = el.getBoundingClientRect();
-        if (rect.top <= window.innerHeight + 320) {
-          cbRef.current();
-        }
-      }
-    };
-
-    let io = null;
-    if (typeof IntersectionObserver !== 'undefined') {
-      io = new IntersectionObserver(
-        (entries) => {
-          if (entries.some((e) => e.isIntersecting)) {
-            cbRef.current();
-          }
-        },
-        { root, rootMargin: '0px 0px 320px 0px', threshold: 0 }
-      );
-      io.observe(el);
-    }
-
-    const scrollTarget = root || window;
-    scrollTarget.addEventListener('scroll', checkNearBottom, { passive: true });
-    const raf = requestAnimationFrame(checkNearBottom);
-
-    return () => {
-      cancelAnimationFrame(raf);
-      scrollTarget.removeEventListener('scroll', checkNearBottom);
-      if (io) io.disconnect();
-    };
-  }, [active, cursor]);
-
-  return <div ref={ref} class="media-scroll-sentinel" aria-hidden="true" />;
-}
-
 function MediaSenderFilter({ roomKind, roomTitle, value, onChange, senders, loading }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -155,6 +94,14 @@ function MediaSenderFilter({ roomKind, roomTitle, value, onChange, senders, load
   const nonSelfSenders = useMemo(() => senders.filter((s) => !s.is_self), [senders]);
   const allCount = useMemo(() => senders.reduce((sum, s) => sum + (s.count || 0), 0), [senders]);
   const isMultiSender = roomKind === 'group' || nonSelfSenders.length > 1;
+  const hasDistinctRoomNick = useMemo(
+    () =>
+      senders.some(
+        (s) => !s.is_self && s.room_nickname && s.room_nickname !== s.display_name
+      ),
+    [senders]
+  );
+  const showSearch = senders.length > 3 || hasDistinctRoomNick;
 
   const filteredOptions = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -173,6 +120,7 @@ function MediaSenderFilter({ roomKind, roomTitle, value, onChange, senders, load
         !q ||
         label.toLowerCase().includes(q) ||
         String(s.display_name || '').toLowerCase().includes(q) ||
+        String(s.room_nickname || '').toLowerCase().includes(q) ||
         String(s.handle || '').toLowerCase().includes(q)
       ) {
         list.push({ ...s, key: s.is_self ? '__self__' : s.handle });
@@ -186,7 +134,7 @@ function MediaSenderFilter({ roomKind, roomTitle, value, onChange, senders, load
       setQuery('');
       return;
     }
-    if (senders.length > 4) {
+    if (showSearch) {
       requestAnimationFrame(() => inputRef.current?.focus());
     }
     const onDown = (e) => {
@@ -203,7 +151,7 @@ function MediaSenderFilter({ roomKind, roomTitle, value, onChange, senders, load
       window.removeEventListener('pointerdown', onDown);
       window.removeEventListener('keydown', onKey);
     };
-  }, [open, senders.length]);
+  }, [open, showSearch]);
 
   useEffect(() => {
     if (!open) return;
@@ -358,15 +306,15 @@ function MediaSenderFilter({ roomKind, roomTitle, value, onChange, senders, load
 
         {open && (
           <div class="media-picker-sheet pop-in" role="listbox" aria-label="选择发送者">
-            {senders.length > 4 && (
+            {showSearch && (
               <div class="pc-search">
                 <Search size={13} class="subtle" aria-hidden="true" />
                 <input
                   ref={inputRef}
                   type="text"
                   value={query}
-                  placeholder="搜索发送者…"
-                  aria-label="搜索发送者"
+                  placeholder="搜索昵称或群昵称…"
+                  aria-label="搜索昵称或群昵称"
                   onInput={(e) => setQuery(e.currentTarget.value)}
                   onKeyDown={handlePickerKeyDown}
                 />
@@ -394,6 +342,11 @@ function MediaSenderFilter({ roomKind, roomTitle, value, onChange, senders, load
                     : opt.is_self
                     ? value.mode === 'self'
                     : value.mode === 'handle' && value.handle === opt.handle;
+                  const showRoomNick =
+                    !opt.isAll &&
+                    !opt.is_self &&
+                    opt.room_nickname &&
+                    opt.room_nickname !== opt.display_name;
                   return (
                     <button
                       key={opt.key}
@@ -418,8 +371,15 @@ function MediaSenderFilter({ roomKind, roomTitle, value, onChange, senders, load
                           size={22}
                         />
                       )}
-                      <span class="media-picker-opt-name truncate">
-                        {opt.is_self ? '我' : opt.display_name || opt.handle}
+                      <span class="media-picker-opt-text">
+                        <span class="media-picker-opt-name truncate">
+                          {opt.is_self ? '我' : opt.display_name || opt.handle}
+                        </span>
+                        {showRoomNick && (
+                          <span class="media-picker-opt-sub truncate">
+                            群昵称：{opt.room_nickname}
+                          </span>
+                        )}
                       </span>
                       <span class="media-picker-cnt mono">
                         {(opt.count || 0).toLocaleString('en-US')}
@@ -1172,36 +1132,19 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
           </div>
         ))}
 
-        <MediaScrollSentinel
-          active={Boolean(mediaPage.next_cursor) && !loadingMedia && !loadingMoreMedia && !mediaError}
+        <InfiniteScrollFooter
+          compact
+          hasMore={Boolean(mediaPage.next_cursor) && !loadingMedia}
+          loading={loadingMoreMedia}
+          error={mediaError}
           cursor={mediaPage.next_cursor}
           onLoadMore={loadMoreMedia}
+          endText={
+            mediaPage.items.length > 0
+              ? `已加载全部 ${mediaPage.total.toLocaleString('en-US')} 项`
+              : ''
+          }
         />
-
-        {loadingMoreMedia && (
-          <div class="media-scroll-status">
-            <Loader2 size={14} class="spin" aria-hidden="true" />
-            <span>正在载入更多…</span>
-          </div>
-        )}
-
-        {mediaError && mediaPage.next_cursor && !loadingMoreMedia && (
-          <div class="media-scroll-status">
-            <button
-              type="button"
-              class="btn btn-secondary btn-sm press"
-              onClick={loadMoreMedia}
-            >
-              加载失败，点击重试
-            </button>
-          </div>
-        )}
-
-        {!mediaPage.next_cursor && !loadingMoreMedia && mediaPage.items.length > 0 && (
-          <div class="media-scroll-status is-end mono">
-            已加载全部 {mediaPage.total.toLocaleString('en-US')} 项
-          </div>
-        )}
       </div>
     );
   };

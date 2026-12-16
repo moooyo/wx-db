@@ -1,20 +1,25 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { Bell, ArrowUp, MapPin, Link2, Heart, MessageCircle, Aperture } from 'lucide-preact';
 import { apiJson, blobUrl, fmtFullDateTime, fmtShortDate, parseJsonSafe } from '../lib/api';
-import { Avatar, EmptyState, LoadingState, SheenCard } from '../components/Motion';
+import { Avatar, EmptyState, InfiniteScrollFooter, LoadingState, SheenCard } from '../components/Motion';
 import { Drawer } from '../components/Overlays';
 
 export function MomentsPage({ onOpenLightbox }) {
   const [items, setItems] = useState([]);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [moreError, setMoreError] = useState(false);
   const [hasMore, setHasMore] = useState(true);
   const [notifOpen, setNotifOpen] = useState(false);
   const [notifTotal, setNotifTotal] = useState(0);
   const [notifs, setNotifs] = useState([]);
   const [notifCursor, setNotifCursor] = useState(null);
+  const [loadingMoreNotifs, setLoadingMoreNotifs] = useState(false);
+  const [notifError, setNotifError] = useState(false);
   const [showTop, setShowTop] = useState(false);
   const scrollRef = useRef(null);
+  const loadingMoreRef = useRef(false);
+  const loadingMoreNotifsRef = useRef(false);
 
   useEffect(() => {
     let alive = true;
@@ -39,37 +44,56 @@ export function MomentsPage({ onOpenLightbox }) {
   }, []);
 
   const loadMore = async () => {
-    if (loadingMore || !hasMore || items.length === 0) return;
+    if (loadingMoreRef.current || !hasMore || items.length === 0) return;
     const lastTs = items[items.length - 1].posted_ts;
+    loadingMoreRef.current = true;
     setLoadingMore(true);
+    setMoreError(false);
     try {
       const next = await apiJson(`/api/moments?before_ts=${lastTs}&limit=30`);
       if (!next || next.length === 0) {
         setHasMore(false);
       } else {
-        setItems((prev) => [...prev, ...next]);
+        setItems((prev) => {
+          const seen = new Set(prev.map((m) => m.id));
+          const fresh = next.filter((m) => !seen.has(m.id));
+          return [...prev, ...fresh];
+        });
         if (next.length < 30) setHasMore(false);
       }
+    } catch {
+      setMoreError(true);
     } finally {
+      loadingMoreRef.current = false;
       setLoadingMore(false);
     }
   };
 
   const loadMoreNotifs = async () => {
-    if (!notifCursor) return;
-    const res = await apiJson(
-      `/api/moment-notifications?cursor=${encodeURIComponent(notifCursor)}&limit=50`
-    );
-    setNotifs((prev) => [...prev, ...(res.items || [])]);
-    setNotifCursor(res.next_cursor || null);
+    if (!notifCursor || loadingMoreNotifsRef.current) return;
+    loadingMoreNotifsRef.current = true;
+    setLoadingMoreNotifs(true);
+    setNotifError(false);
+    try {
+      const res = await apiJson(
+        `/api/moment-notifications?cursor=${encodeURIComponent(notifCursor)}&limit=50`
+      );
+      setNotifs((prev) => {
+        const seen = new Set(prev.map((n) => n.id));
+        const fresh = (res.items || []).filter((n) => !seen.has(n.id));
+        return [...prev, ...fresh];
+      });
+      setNotifCursor(res.next_cursor || null);
+    } catch {
+      setNotifError(true);
+    } finally {
+      loadingMoreNotifsRef.current = false;
+      setLoadingMoreNotifs(false);
+    }
   };
 
   const handleScroll = (e) => {
-    const el = e.currentTarget;
-    setShowTop(el.scrollTop > 480);
-    if (el.scrollHeight - el.scrollTop - el.clientHeight < 360) {
-      loadMore();
-    }
+    setShowTop(e.currentTarget.scrollTop > 480);
   };
 
   // Group moments by year.
@@ -225,11 +249,16 @@ export function MomentsPage({ onOpenLightbox }) {
           ))
         )}
 
-        {loadingMore && <LoadingState text="载入更早的朋友圈" />}
-        {!loading && items.length > 0 && !hasMore && (
-          <div class="mono subtle" style={{ textAlign: 'center', padding: '20px 0', fontSize: 'var(--fs-micro)' }}>
-            — 已到底部 —
-          </div>
+        {!loading && items.length > 0 && (
+          <InfiniteScrollFooter
+            hasMore={hasMore}
+            loading={loadingMore}
+            error={moreError}
+            cursor={items[items.length - 1]?.id}
+            onLoadMore={loadMore}
+            loadingText="载入更早的朋友圈…"
+            endText="— 已到底部 —"
+          />
         )}
       </div>
 
@@ -283,11 +312,15 @@ export function MomentsPage({ onOpenLightbox }) {
                   <div class="muted">{n.content || (n.notif_type === 1 ? '赞了你的朋友圈' : '评论了朋友圈')}</div>
                 </div>
               ))}
-              {notifCursor && (
-                <button type="button" class="btn btn-secondary press" onClick={loadMoreNotifs}>
-                  加载更多
-                </button>
-              )}
+              <InfiniteScrollFooter
+                compact
+                hasMore={Boolean(notifCursor)}
+                loading={loadingMoreNotifs}
+                error={notifError}
+                cursor={notifCursor}
+                onLoadMore={loadMoreNotifs}
+                endText={`已加载全部 ${notifs.length.toLocaleString('en-US')} 条`}
+              />
             </div>
           )}
         </Drawer>

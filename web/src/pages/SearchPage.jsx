@@ -30,6 +30,7 @@ import {
   Avatar,
   EmptyState,
   HighlightText,
+  InfiniteScrollFooter,
   KindChip,
   LoadingState,
   SegmentedControl,
@@ -82,6 +83,8 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
   const [artRes, setArtRes] = useState(null);
   const [ledRes, setLedRes] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [loadingMoreScope, setLoadingMoreScope] = useState(null);
+  const [moreErrorScope, setMoreErrorScope] = useState(null);
   const [indexUnavailable, setIndexUnavailable] = useState(false);
 
   const [recent, setRecent] = useState(loadRecentSearches);
@@ -92,6 +95,8 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
   const [blobRefCounts, setBlobRefCounts] = useState({});
 
   const inputRef = useRef(null);
+  const searchReqSeqRef = useRef(0);
+  const loadingMoreRef = useRef(false);
 
   useEffect(() => {
     setInputVal(urlQ);
@@ -174,6 +179,10 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
     }
 
     let alive = true;
+    searchReqSeqRef.current += 1;
+    loadingMoreRef.current = false;
+    setLoadingMoreScope(null);
+    setMoreErrorScope(null);
     const { q: parsedQ, exclude } = parseQueryInput(urlQ);
     const excludeStr = exclude.join(' ');
     const monthBounds = monthToUnixRange(urlMonth);
@@ -412,31 +421,141 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
     }
   };
 
-  const loadMoreMessages = async () => {
-    if (!msgRes?.next_cursor) return;
+  const mergeHits = (prev, more) => {
+    const seen = new Set((prev?.hits || []).map((h) => h.id));
+    const fresh = (more?.hits || []).filter((h) => !seen.has(h.id));
+    return {
+      ...more,
+      hits: [...(prev?.hits || []), ...fresh],
+    };
+  };
+
+  const loadMoreScope = async (scope) => {
+    const currentRes =
+      scope === 'messages'
+        ? msgRes
+        : scope === 'images'
+        ? imgRes
+        : scope === 'files'
+        ? fileRes
+        : scope === 'moments'
+        ? momRes
+        : scope === 'articles'
+        ? artRes
+        : null;
+    if (!currentRes?.next_cursor || loading || loadingMoreRef.current) return;
+
+    const reqSeq = searchReqSeqRef.current;
+    loadingMoreRef.current = true;
+    setLoadingMoreScope(scope);
+    setMoreErrorScope(null);
+
     const { q: parsedQ, exclude } = parseQueryInput(urlQ);
+    const excludeStr = exclude.join(' ');
     const mb = monthToUnixRange(urlMonth);
     const after = urlAfter ?? mb.after;
     const before = urlBefore ?? mb.before;
-    const more = await apiJson(
-      `/api/search${qs({
-        q: parsedQ,
-        room: urlRoom,
-        sender: urlSender,
-        after,
-        before,
-        kind: urlKind,
-        has_image: urlHasImage ? 'true' : '',
-        exclude: exclude.join(' '),
-        limit: 30,
-        relevance: urlRel ? 'true' : '',
-        cursor: msgRes.next_cursor,
-      })}`
-    );
-    setMsgRes((prev) => ({
-      ...more,
-      hits: [...(prev?.hits || []), ...(more.hits || [])],
-    }));
+    const cursor = currentRes.next_cursor;
+
+    try {
+      if (scope === 'messages') {
+        const more = await apiJson(
+          `/api/search${qs({
+            q: parsedQ,
+            room: urlRoom,
+            sender: urlSender,
+            after,
+            before,
+            kind: urlKind,
+            has_image: urlHasImage ? 'true' : '',
+            exclude: excludeStr,
+            limit: 30,
+            relevance: urlRel ? 'true' : '',
+            cursor,
+          })}`
+        );
+        if (reqSeq !== searchReqSeqRef.current) return;
+        setMsgRes((prev) => mergeHits(prev, more));
+      } else if (scope === 'images') {
+        const hasTextQ = Boolean(parsedQ.trim());
+        const more = await apiJson(
+          `/api/search${qs({
+            q: parsedQ,
+            room: urlRoom,
+            sender: urlSender,
+            after,
+            before,
+            kind: hasTextQ ? 'ocr' : '',
+            has_image: hasTextQ ? '' : 'true',
+            exclude: excludeStr,
+            limit: 24,
+            cursor,
+          })}`
+        );
+        if (reqSeq !== searchReqSeqRef.current) return;
+        setImgRes((prev) => mergeHits(prev, more));
+        const seenShas = new Set();
+        (more?.hits || []).slice(0, 12).forEach((h) => {
+          const sha = h.attachment?.blob_sha256;
+          if (sha && !seenShas.has(sha) && blobRefCounts[sha] == null) {
+            seenShas.add(sha);
+            apiJson(`/api/blobs/${sha}/refs`)
+              .then((refs) =>
+                setBlobRefCounts((prev) => ({ ...prev, [sha]: (refs || []).length }))
+              )
+              .catch(() => {});
+          }
+        });
+      } else if (scope === 'files') {
+        const more = await apiJson(
+          `/api/search${qs({
+            q: parsedQ,
+            room: urlRoom,
+            sender: urlSender,
+            after,
+            before,
+            kind: 'file',
+            exclude: excludeStr,
+            limit: 30,
+            cursor,
+          })}`
+        );
+        if (reqSeq !== searchReqSeqRef.current) return;
+        setFileRes((prev) => mergeHits(prev, more));
+      } else if (scope === 'moments') {
+        const more = await apiJson(
+          `/api/moments/search${qs({
+            q: parsedQ,
+            author: urlSender,
+            after,
+            before,
+            limit: 25,
+            cursor,
+          })}`
+        );
+        if (reqSeq !== searchReqSeqRef.current) return;
+        setMomRes((prev) => mergeHits(prev, more));
+      } else if (scope === 'articles') {
+        const more = await apiJson(
+          `/api/articles/search${qs({
+            q: parsedQ,
+            after,
+            before,
+            limit: 25,
+            cursor,
+          })}`
+        );
+        if (reqSeq !== searchReqSeqRef.current) return;
+        setArtRes((prev) => mergeHits(prev, more));
+      }
+    } catch {
+      if (reqSeq === searchReqSeqRef.current) setMoreErrorScope(scope);
+    } finally {
+      if (reqSeq === searchReqSeqRef.current) {
+        loadingMoreRef.current = false;
+        setLoadingMoreScope(null);
+      }
+    }
   };
 
   // Active condition tokens
@@ -1090,13 +1209,14 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
                   ) : (
                     <>
                       {msgRes.hits.map(renderMessageHitRow)}
-                      {msgRes.next_cursor && (
-                        <div style={{ textAlign: 'center', marginTop: '14px' }}>
-                          <button type="button" class="btn btn-secondary press" onClick={loadMoreMessages}>
-                            加载更多
-                          </button>
-                        </div>
-                      )}
+                      <InfiniteScrollFooter
+                        hasMore={Boolean(msgRes.next_cursor)}
+                        loading={loadingMoreScope === 'messages'}
+                        error={moreErrorScope === 'messages'}
+                        cursor={msgRes.next_cursor}
+                        onLoadMore={() => loadMoreScope('messages')}
+                        endText={`已加载全部 ${(msgRes.total ?? msgRes.hits.length).toLocaleString('en-US')} 条`}
+                      />
                     </>
                   )}
                 </div>
@@ -1230,130 +1350,170 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
               !imgRes?.hits?.length ? (
                 <EmptyState icon={ImageIcon} text="没有结果" />
               ) : (
-                <div class="card-grid-3">
-                  {imgRes.hits.map((h) => {
-                    const sha = h.attachment?.blob_sha256;
-                    const refCnt = sha ? blobRefCounts[sha] : null;
-                    return (
-                      <div key={h.id} class="card" style={{ overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
-                        {sha && (
-                          <SheenCard
-                            style={{ border: 0, padding: 0, background: 'var(--sunken)', height: '180px', cursor: 'pointer' }}
-                            onClick={() =>
-                              onOpenLightbox({
-                                sha256: sha,
-                                kind: 'image',
-                                roomId: h.room_id,
-                                messageId: h.id,
-                              })
-                            }
-                          >
-                            <img
-                              src={blobUrl(sha, { thumb: 480 })}
-                              alt=""
-                              loading="lazy"
-                              style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
-                            />
-                          </SheenCard>
-                        )}
-                        <div style={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: '6px', flex: 1 }}>
-                          {h.snippets?.[0] && (
-                            <div style={{ fontSize: 'var(--fs-meta)', color: 'var(--ink-2)', lineHeight: 1.5 }}>
-                              <HighlightText text={h.snippets[0].text.slice(0, 110)} byteSpans={h.snippets[0].spans} />
-                            </div>
+                <>
+                  <div class="card-grid-3">
+                    {imgRes.hits.map((h) => {
+                      const sha = h.attachment?.blob_sha256;
+                      const refCnt = sha ? blobRefCounts[sha] : null;
+                      return (
+                        <div key={h.id} class="card" style={{ overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
+                          {sha && (
+                            <SheenCard
+                              style={{ border: 0, padding: 0, background: 'var(--sunken)', height: '180px', cursor: 'pointer' }}
+                              onClick={() =>
+                                onOpenLightbox({
+                                  sha256: sha,
+                                  kind: 'image',
+                                  roomId: h.room_id,
+                                  messageId: h.id,
+                                })
+                              }
+                            >
+                              <img
+                                src={blobUrl(sha, { thumb: 480 })}
+                                alt=""
+                                loading="lazy"
+                                style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+                              />
+                            </SheenCard>
                           )}
-                          <div style={{ marginTop: 'auto', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 'var(--fs-micro)' }}>
-                            <span class="subtle truncate">{h.room_title} · {fmtShortDate(h.sent_ts)}</span>
-                            {sha && (
-                              <button
-                                type="button"
-                                class="chip press"
-                                style={{ border: 0, cursor: 'pointer' }}
-                                onClick={() => openSameImageDrawer(sha)}
-                              >
-                                <Layers size={11} aria-hidden="true" />
-                                出现 {refCnt ?? '…'} 处
-                              </button>
+                          <div style={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: '6px', flex: 1 }}>
+                            {h.snippets?.[0] && (
+                              <div style={{ fontSize: 'var(--fs-meta)', color: 'var(--ink-2)', lineHeight: 1.5 }}>
+                                <HighlightText text={h.snippets[0].text.slice(0, 110)} byteSpans={h.snippets[0].spans} />
+                              </div>
                             )}
+                            <div style={{ marginTop: 'auto', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 'var(--fs-micro)' }}>
+                              <span class="subtle truncate">{h.room_title} · {fmtShortDate(h.sent_ts)}</span>
+                              {sha && (
+                                <button
+                                  type="button"
+                                  class="chip press"
+                                  style={{ border: 0, cursor: 'pointer' }}
+                                  onClick={() => openSameImageDrawer(sha)}
+                                >
+                                  <Layers size={11} aria-hidden="true" />
+                                  出现 {refCnt ?? '…'} 处
+                                </button>
+                              )}
+                            </div>
                           </div>
                         </div>
-                      </div>
-                    );
-                  })}
-                </div>
+                      );
+                    })}
+                  </div>
+                  <InfiniteScrollFooter
+                    hasMore={Boolean(imgRes.next_cursor)}
+                    loading={loadingMoreScope === 'images'}
+                    error={moreErrorScope === 'images'}
+                    cursor={imgRes.next_cursor}
+                    onLoadMore={() => loadMoreScope('images')}
+                    endText={`已加载全部 ${(imgRes.total ?? imgRes.hits.length).toLocaleString('en-US')} 张`}
+                  />
+                </>
               )
             ) : urlScope === 'files' ? (
               !fileRes?.hits?.length ? (
                 <EmptyState icon={FileText} text="没有结果" />
               ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                  {fileRes.hits.map((h) => {
-                    const fname = h.attachment?.filename || h.snippets?.[0]?.text || '文件';
-                    const ext = fname.includes('.') ? fname.split('.').pop().slice(0, 5).toUpperCase() : 'FILE';
-                    return (
-                      <div key={h.id} class="card" style={{ padding: '14px 16px', display: 'flex', alignItems: 'center', gap: '14px' }}>
-                        <span class="chip mono" style={{ height: '36px', padding: '0 10px', fontWeight: 600 }}>
-                          {ext}
-                        </span>
-                        <div style={{ flex: 1, minWidth: 0 }}>
-                          <div style={{ fontWeight: 550 }}>
-                            <HighlightText text={fname} byteSpans={h.snippets?.[0]?.spans} query={urlQ} />
+                <>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                    {fileRes.hits.map((h) => {
+                      const fname = h.attachment?.filename || h.snippets?.[0]?.text || '文件';
+                      const ext = fname.includes('.') ? fname.split('.').pop().slice(0, 5).toUpperCase() : 'FILE';
+                      return (
+                        <div key={h.id} class="card" style={{ padding: '14px 16px', display: 'flex', alignItems: 'center', gap: '14px' }}>
+                          <span class="chip mono" style={{ height: '36px', padding: '0 10px', fontWeight: 600 }}>
+                            {ext}
+                          </span>
+                          <div style={{ flex: 1, minWidth: 0 }}>
+                            <div style={{ fontWeight: 550 }}>
+                              <HighlightText text={fname} byteSpans={h.snippets?.[0]?.spans} query={urlQ} />
+                            </div>
+                            <div class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
+                              {h.attachment?.size_bytes != null ? `${fmtBytes(h.attachment.size_bytes)} · ` : ''}
+                              {h.room_title} · {h.sender_name} · {fmtShortDate(h.sent_ts)}
+                            </div>
                           </div>
-                          <div class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
-                            {h.attachment?.size_bytes != null ? `${fmtBytes(h.attachment.size_bytes)} · ` : ''}
-                            {h.room_title} · {h.sender_name} · {fmtShortDate(h.sent_ts)}
-                          </div>
+                          <button type="button" class="btn btn-secondary btn-sm press" onClick={() => openContextDrawer(h)}>
+                            上下文
+                          </button>
                         </div>
-                        <button type="button" class="btn btn-secondary btn-sm press" onClick={() => openContextDrawer(h)}>
-                          上下文
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
+                      );
+                    })}
+                  </div>
+                  <InfiniteScrollFooter
+                    hasMore={Boolean(fileRes.next_cursor)}
+                    loading={loadingMoreScope === 'files'}
+                    error={moreErrorScope === 'files'}
+                    cursor={fileRes.next_cursor}
+                    onLoadMore={() => loadMoreScope('files')}
+                    endText={`已加载全部 ${(fileRes.total ?? fileRes.hits.length).toLocaleString('en-US')} 个文件`}
+                  />
+                </>
               )
             ) : urlScope === 'moments' ? (
               !momRes?.hits?.length ? (
                 <EmptyState text="没有结果" />
               ) : (
-                momRes.hits.map((m) => (
-                  <div key={m.id} class="card moment-card">
-                    <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px' }}>
-                      <strong>{m.author_name}</strong>
-                      <span class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>{fmtFullDateTime(m.posted_ts)}</span>
+                <>
+                  {momRes.hits.map((m) => (
+                    <div key={m.id} class="card moment-card">
+                      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px' }}>
+                        <strong>{m.author_name}</strong>
+                        <span class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>{fmtFullDateTime(m.posted_ts)}</span>
+                      </div>
+                      <div class="msg-text">
+                        <HighlightText text={m.text} query={urlQ} />
+                      </div>
                     </div>
-                    <div class="msg-text">
-                      <HighlightText text={m.text} query={urlQ} />
-                    </div>
-                  </div>
-                ))
+                  ))}
+                  <InfiniteScrollFooter
+                    hasMore={Boolean(momRes.next_cursor)}
+                    loading={loadingMoreScope === 'moments'}
+                    error={moreErrorScope === 'moments'}
+                    cursor={momRes.next_cursor}
+                    onLoadMore={() => loadMoreScope('moments')}
+                    endText={`已加载全部 ${(momRes.total ?? momRes.hits.length).toLocaleString('en-US')} 条`}
+                  />
+                </>
               )
             ) : urlScope === 'articles' ? (
               !artRes?.hits?.length ? (
                 <EmptyState text="没有结果" />
               ) : (
-                artRes.hits.map((a) => (
-                  <button
-                    key={a.id}
-                    type="button"
-                    class="hit-row press"
-                    onClick={() => navigate(`/articles/${a.id}`)}
-                  >
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div class="serif" style={{ fontSize: 'var(--fs-article)', fontWeight: 600, color: 'var(--ink)' }}>
-                        <HighlightText text={a.title || a.canonical_key} query={urlQ} />
-                      </div>
-                      <div class="subtle" style={{ fontSize: 'var(--fs-meta)', marginTop: '4px' }}>
-                        {a.publisher_name || a.publisher_id} · {fmtShortDate(a.published_ts)}
-                      </div>
-                      {a.snippets?.[0] && (
-                        <div class="muted" style={{ fontSize: 'var(--fs-small)', marginTop: '6px' }}>
-                          <HighlightText text={a.snippets[0].text} byteSpans={a.snippets[0].spans} />
+                <>
+                  {artRes.hits.map((a) => (
+                    <button
+                      key={a.id}
+                      type="button"
+                      class="hit-row press"
+                      onClick={() => navigate(`/articles/${a.id}`)}
+                    >
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div class="serif" style={{ fontSize: 'var(--fs-article)', fontWeight: 600, color: 'var(--ink)' }}>
+                          <HighlightText text={a.title || a.canonical_key} query={urlQ} />
                         </div>
-                      )}
-                    </div>
-                  </button>
-                ))
+                        <div class="subtle" style={{ fontSize: 'var(--fs-meta)', marginTop: '4px' }}>
+                          {a.publisher_name || a.publisher_id} · {fmtShortDate(a.published_ts)}
+                        </div>
+                        {a.snippets?.[0] && (
+                          <div class="muted" style={{ fontSize: 'var(--fs-small)', marginTop: '6px' }}>
+                            <HighlightText text={a.snippets[0].text} byteSpans={a.snippets[0].spans} />
+                          </div>
+                        )}
+                      </div>
+                    </button>
+                  ))}
+                  <InfiniteScrollFooter
+                    hasMore={Boolean(artRes.next_cursor)}
+                    loading={loadingMoreScope === 'articles'}
+                    error={moreErrorScope === 'articles'}
+                    cursor={artRes.next_cursor}
+                    onLoadMore={() => loadMoreScope('articles')}
+                    endText={`已加载全部 ${(artRes.total ?? artRes.hits.length).toLocaleString('en-US')} 篇`}
+                  />
+                </>
               )
             ) : (
               /* LEDGER SCOPE */

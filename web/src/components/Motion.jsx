@@ -618,3 +618,106 @@ export function LoadingState({ text = '正在载入' }) {
     </div>
   );
 }
+
+function findScrollParent(el) {
+  let p = el?.parentElement;
+  while (p && p !== document.body && p !== document.documentElement) {
+    const oy = window.getComputedStyle(p).overflowY;
+    if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') return p;
+    p = p.parentElement;
+  }
+  return null;
+}
+
+/**
+ * Reusable infinite-scroll sentinel + status footer.
+ * Automatically binds to the nearest scrollable ancestor (`.page-scroll`, `.chat-list-scroll`,
+ * `.info-pane-body`, `.drawer-body`, etc.) and auto-chains pages if the container isn't filled yet.
+ */
+export function InfiniteScrollFooter({
+  hasMore = false,
+  loading = false,
+  error = false,
+  cursor = null,
+  onLoadMore,
+  loadingText = '正在载入更多…',
+  endText = '',
+  margin = 320,
+  compact = false,
+}) {
+  const sentinelRef = useRef(null);
+  const cbRef = useRef(onLoadMore);
+  cbRef.current = onLoadMore;
+  const active = Boolean(hasMore) && !loading && !error;
+
+  useEffect(() => {
+    const el = sentinelRef.current;
+    if (!active || !el) return;
+    const root = findScrollParent(el);
+
+    const checkNearBottom = () => {
+      if (!el.isConnected) return;
+      if (root) {
+        if (root.scrollHeight - root.scrollTop - root.clientHeight < margin) {
+          cbRef.current?.();
+        }
+      } else {
+        const rect = el.getBoundingClientRect();
+        if (rect.top <= window.innerHeight + margin) {
+          cbRef.current?.();
+        }
+      }
+    };
+
+    let io = null;
+    if (typeof IntersectionObserver !== 'undefined') {
+      io = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((e) => e.isIntersecting)) {
+            cbRef.current?.();
+          }
+        },
+        { root, rootMargin: `0px 0px ${margin}px 0px`, threshold: 0 }
+      );
+      io.observe(el);
+    }
+
+    const scrollTarget = root || window;
+    scrollTarget.addEventListener('scroll', checkNearBottom, { passive: true });
+    const raf = requestAnimationFrame(checkNearBottom);
+
+    return () => {
+      cancelAnimationFrame(raf);
+      scrollTarget.removeEventListener('scroll', checkNearBottom);
+      if (io) io.disconnect();
+    };
+  }, [active, cursor, margin]);
+
+  return (
+    <>
+      <div ref={sentinelRef} class="infinite-scroll-sentinel" aria-hidden="true" />
+      {loading && (
+        <div class={`infinite-scroll-status ${compact ? 'is-compact' : ''}`}>
+          <Loader2 size={14} class="spin" aria-hidden="true" />
+          <span>{loadingText}</span>
+        </div>
+      )}
+      {error && hasMore && !loading && (
+        <div class={`infinite-scroll-status ${compact ? 'is-compact' : ''}`}>
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm press"
+            onClick={() => cbRef.current?.()}
+          >
+            加载失败，点击重试
+          </button>
+        </div>
+      )}
+      {!hasMore && !loading && endText && (
+        <div class={`infinite-scroll-status is-end mono ${compact ? 'is-compact' : ''}`}>
+          {endText}
+        </div>
+      )}
+    </>
+  );
+}

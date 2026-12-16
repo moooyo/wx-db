@@ -8,7 +8,7 @@ import {
   MessageSquare,
 } from 'lucide-preact';
 import { apiFetch, apiJson, fmtFullDate, fmtFullDateTime, navigate, parseJsonSafe } from '../lib/api';
-import { EmptyState, LoadingState, SegmentedControl } from '../components/Motion';
+import { EmptyState, InfiniteScrollFooter, LoadingState, SegmentedControl } from '../components/Motion';
 import { LiquidDropzone, ReadingTimeBar, TagAutocomplete } from '../components/Controls';
 
 const STATE_LABELS = {
@@ -27,6 +27,7 @@ export function ArticlesPage({ articleId, showToast }) {
   const [list, setList] = useState([]);
   const [nextCursor, setNextCursor] = useState(null);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [moreError, setMoreError] = useState(false);
   const [stateCounts, setStateCounts] = useState({});
   const [loadingList, setLoadingList] = useState(true);
   const [detail, setDetail] = useState(null);
@@ -37,35 +38,58 @@ export function ArticlesPage({ articleId, showToast }) {
   const [tags, setTags] = useState([]);
   const fileRef = useRef(null);
   const readerRef = useRef(null);
+  const listScrollRef = useRef(null);
+  const listReqSeqRef = useRef(0);
+  const loadingMoreRef = useRef(false);
 
   const loadList = async (st = filter) => {
+    const reqSeq = ++listReqSeqRef.current;
+    loadingMoreRef.current = false;
+    setLoadingMore(false);
+    setMoreError(false);
     setLoadingList(true);
+    if (listScrollRef.current) listScrollRef.current.scrollTop = 0;
     try {
       const q = st === 'all' ? '' : `&state=${st}`;
       const res = await apiJson(`/api/articles/search?limit=${ARTICLE_PAGE_SIZE}${q}`);
+      if (reqSeq !== listReqSeqRef.current) return;
       setList(res.hits || []);
       setNextCursor(res.next_cursor || null);
       setStateCounts(res.state_counts || {});
     } catch {
+      if (reqSeq !== listReqSeqRef.current) return;
       setList([]);
       setNextCursor(null);
     } finally {
-      setLoadingList(false);
+      if (reqSeq === listReqSeqRef.current) setLoadingList(false);
     }
   };
 
   const loadMore = async () => {
-    if (!nextCursor || loadingMore) return;
+    if (!nextCursor || loadingMoreRef.current || loadingList) return;
+    const reqSeq = listReqSeqRef.current;
+    loadingMoreRef.current = true;
     setLoadingMore(true);
+    setMoreError(false);
     try {
       const q = filter === 'all' ? '' : `&state=${filter}`;
       const res = await apiJson(
         `/api/articles/search?limit=${ARTICLE_PAGE_SIZE}${q}&cursor=${encodeURIComponent(nextCursor)}`
       );
-      setList((prev) => [...prev, ...(res.hits || [])]);
+      if (reqSeq !== listReqSeqRef.current) return;
+      setList((prev) => {
+        const seen = new Set(prev.map((a) => a.id));
+        const fresh = (res.hits || []).filter((a) => !seen.has(a.id));
+        return [...prev, ...fresh];
+      });
       setNextCursor(res.next_cursor || null);
+    } catch {
+      if (reqSeq === listReqSeqRef.current) setMoreError(true);
     } finally {
-      setLoadingMore(false);
+      if (reqSeq === listReqSeqRef.current) {
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+      }
     }
   };
 
@@ -172,7 +196,7 @@ export function ArticlesPage({ articleId, showToast }) {
           />
         </div>
 
-        <div class="chat-list-scroll">
+        <div ref={listScrollRef} class="chat-list-scroll">
           {loadingList ? (
             <LoadingState />
           ) : list.length === 0 ? (
@@ -215,17 +239,15 @@ export function ArticlesPage({ articleId, showToast }) {
                   </button>
                 );
               })}
-              {nextCursor && (
-                <button
-                  type="button"
-                  class="btn btn-secondary btn-sm press"
-                  style={{ width: '100%', marginTop: '10px' }}
-                  disabled={loadingMore}
-                  onClick={loadMore}
-                >
-                  {loadingMore ? '加载中…' : '加载更多文章'}
-                </button>
-              )}
+              <InfiniteScrollFooter
+                compact
+                hasMore={Boolean(nextCursor)}
+                loading={loadingMore}
+                error={moreError}
+                cursor={nextCursor}
+                onLoadMore={loadMore}
+                endText={`已加载全部 ${list.length.toLocaleString('en-US')} 篇`}
+              />
             </>
           )}
         </div>

@@ -3057,26 +3057,37 @@ impl ArchiveDb {
                 }
             };
 
-        let collect_senders = |rows_raw: Vec<(String, bool, String, Option<String>, usize)>| -> (usize, Vec<RoomMediaSender>) {
+        let collect_senders = |rows_raw: Vec<(
+            String,
+            bool,
+            String,
+            Option<String>,
+            Option<String>,
+            usize,
+        )>|
+         -> (usize, Vec<RoomMediaSender>) {
             let total: usize = rows_raw
                 .iter()
-                .filter(|(handle, is_self, _, _, _)| match sender_filter {
+                .filter(|(handle, is_self, _, _, _, _)| match sender_filter {
                     SenderFilter::All => true,
                     SenderFilter::SelfOnly => *is_self,
                     SenderFilter::OtherOnly => !*is_self,
                     SenderFilter::Handle(h) => handle == h,
                 })
-                .map(|(_, _, _, _, cnt)| *cnt)
+                .map(|(_, _, _, _, _, cnt)| *cnt)
                 .sum();
 
             let mut self_entry: Option<RoomMediaSender> = None;
             let mut senders = Vec::new();
-            for (handle, is_self, display_name, avatar_sha256, count) in rows_raw {
+            for (handle, is_self, display_name, room_nickname, avatar_sha256, count) in rows_raw {
                 if is_self {
                     if let Some(existing) = self_entry.as_mut() {
                         existing.count += count;
                         if existing.handle.is_empty() && !handle.is_empty() {
                             existing.handle = handle;
+                        }
+                        if existing.room_nickname.is_none() && room_nickname.is_some() {
+                            existing.room_nickname = room_nickname;
                         }
                         if existing.avatar_sha256.is_none() && avatar_sha256.is_some() {
                             existing.avatar_sha256 = avatar_sha256;
@@ -3085,6 +3096,7 @@ impl ArchiveDb {
                         self_entry = Some(RoomMediaSender {
                             handle,
                             display_name,
+                            room_nickname,
                             avatar_sha256,
                             is_self: true,
                             count,
@@ -3094,6 +3106,7 @@ impl ArchiveDb {
                     senders.push(RoomMediaSender {
                         handle,
                         display_name,
+                        room_nickname,
                         avatar_sha256,
                         is_self: false,
                         count,
@@ -3129,6 +3142,7 @@ impl ArchiveDb {
                     "SELECT m.sender,
                             CASE WHEN m.outgoing != 0 THEN 1 ELSE 0 END AS is_self,
                             COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), NULLIF(rm.display_name,''), m.sender) AS display_name,
+                            NULLIF(rm.display_name,'') AS room_nickname,
                             c.avatar_sha256,
                             COUNT(*) AS cnt
                      FROM messages m
@@ -3145,7 +3159,8 @@ impl ArchiveDb {
                         r.get::<_, i64>(1)? != 0,
                         r.get::<_, String>(2)?,
                         r.get::<_, Option<String>>(3)?,
-                        r.get::<_, i64>(4)?.max(0) as usize,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, i64>(5)?.max(0) as usize,
                     ));
                 }
                 let (t, s) = collect_senders(raw);
@@ -3271,6 +3286,7 @@ impl ArchiveDb {
                 "SELECT m.sender,
                         CASE WHEN m.outgoing != 0 THEN 1 ELSE 0 END AS is_self,
                         COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), NULLIF(rm.display_name,''), m.sender) AS display_name,
+                        NULLIF(rm.display_name,'') AS room_nickname,
                         c.avatar_sha256,
                         COUNT(*) AS cnt
                  FROM messages m
@@ -3288,7 +3304,8 @@ impl ArchiveDb {
                     r.get::<_, i64>(1)? != 0,
                     r.get::<_, String>(2)?,
                     r.get::<_, Option<String>>(3)?,
-                    r.get::<_, i64>(4)?.max(0) as usize,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, i64>(5)?.max(0) as usize,
                 ));
             }
             let (t, s) = collect_senders(raw);
@@ -5066,6 +5083,8 @@ pub struct RoomMediaItem {
 pub struct RoomMediaSender {
     pub handle: String,
     pub display_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_nickname: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub avatar_sha256: Option<String>,
     pub is_self: bool,
@@ -7925,7 +7944,10 @@ mod sysmsg_tests {
             }),
             IngestRecord::RoomMembers(RoomMembersInput {
                 room_id: "200@chatroom".into(),
-                members: vec![("wxid_bob".into(), Some("BobInGroup".into()))],
+                members: vec![
+                    ("wxid_alice".into(), Some("AliceAlias".into())),
+                    ("wxid_bob".into(), Some("BobInGroup".into())),
+                ],
             }),
             // Equal sent_ts=2000 with different sort_seq to verify cursor stability
             IngestRecord::Message(MessageInput {
@@ -8039,8 +8061,15 @@ mod sysmsg_tests {
                 assert_eq!(senders[0].handle, "wxid_me");
                 assert!(senders[0].is_self);
                 assert_eq!(senders[0].count, 2);
+                let alice = senders
+                    .iter()
+                    .find(|s| s.handle == "wxid_alice")
+                    .expect("alice sender");
+                assert_eq!(alice.display_name, "Alice");
+                assert_eq!(alice.room_nickname.as_deref(), Some("AliceAlias"));
                 let bob = senders.iter().find(|s| s.handle == "wxid_bob").expect("bob sender");
                 assert_eq!(bob.display_name, "BobInGroup");
+                assert_eq!(bob.room_nickname.as_deref(), Some("BobInGroup"));
                 assert_eq!(bob.count, 1);
             } else {
                 assert!(page.senders.is_none(), "senders skipped on subsequent pages");
