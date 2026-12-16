@@ -27,7 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import cv2
 import numpy as np
 from PIL import Image, ImageFile
-from rapidocr import ModelType, OCRVersion, RapidOCR
+from rapidocr import EngineType, ModelType, OCRVersion, RapidOCR
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
@@ -46,6 +46,7 @@ WHISPER_PROMPT = os.environ.get(
 )
 
 OCR_VERSION_STR = os.environ.get("OCR_VERSION", "PP-OCRv5").strip()
+OCR_ENGINE_STR = os.environ.get("OCR_ENGINE", "openvino").strip().lower()
 OCR_WORKERS = max(1, int(os.environ.get("OCR_WORKERS", "4")))
 OCR_INTRA_THREADS = max(1, int(os.environ.get("OCR_INTRA_THREADS", "2")))
 OCR_MAX_SIDE = max(0, int(os.environ.get("OCR_MAX_SIDE", "0")))
@@ -71,6 +72,20 @@ def _resolve_ocr_version():
 
 def _build_ocr_engine():
     ver, mtype = _resolve_ocr_version()
+    if OCR_ENGINE_STR == "openvino":
+        return RapidOCR(
+            params={
+                "Global.log_level": "warning",
+                "Det.engine_type": EngineType.OPENVINO,
+                "Det.ocr_version": ver,
+                "Det.model_type": mtype,
+                "Cls.engine_type": EngineType.OPENVINO,
+                "Rec.engine_type": EngineType.OPENVINO,
+                "Rec.ocr_version": ver,
+                "Rec.model_type": mtype,
+                "EngineConfig.openvino.inference_num_threads": OCR_INTRA_THREADS,
+            }
+        )
     return RapidOCR(
         params={
             "Global.log_level": "warning",
@@ -335,6 +350,7 @@ class Handler(BaseHTTPRequestHandler):
                     "whisper_model": os.path.basename(WHISPER_MODEL),
                     "whisper_backend": "server" if server_ready else "cli",
                     "ocr_version": OCR_VERSION_STR,
+                    "ocr_engine": OCR_ENGINE_STR,
                     "ocr_workers": OCR_WORKERS,
                 },
             )

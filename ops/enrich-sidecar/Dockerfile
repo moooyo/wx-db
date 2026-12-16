@@ -39,16 +39,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN pip install --no-cache-dir \
     onnxruntime \
+    openvino \
     pillow \
     rapidocr \
     && python3 -c "\
 import cv2, numpy as np; \
-from rapidocr import ModelType, OCRVersion, RapidOCR; \
+from rapidocr import EngineType, ModelType, OCRVersion, RapidOCR; \
 img = np.full((120, 420, 3), 255, dtype=np.uint8); \
 cv2.putText(img, 'Hello OCR 123', (20, 80), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 0, 0), 3); \
-eng = RapidOCR(params={'Det.ocr_version': OCRVersion.PPOCRV5, 'Det.model_type': ModelType.MOBILE, 'Rec.ocr_version': OCRVersion.PPOCRV5, 'Rec.model_type': ModelType.MOBILE, 'EngineConfig.onnxruntime.intra_op_num_threads': 2, 'EngineConfig.onnxruntime.inter_op_num_threads': 1}); \
+eng = RapidOCR(params={'Det.engine_type': EngineType.OPENVINO, 'Det.ocr_version': OCRVersion.PPOCRV5, 'Det.model_type': ModelType.MOBILE, 'Cls.engine_type': EngineType.OPENVINO, 'Rec.engine_type': EngineType.OPENVINO, 'Rec.ocr_version': OCRVersion.PPOCRV5, 'Rec.model_type': ModelType.MOBILE, 'EngineConfig.openvino.inference_num_threads': 2}); \
 res = eng(img); \
-assert res.txts, f'PP-OCRv5 warmup failed: {res}'"
+assert res.txts, f'PP-OCRv5 OpenVINO warmup failed: {res}'"
 
 COPY --from=whisper-builder /usr/local/bin/whisper-cli /usr/local/bin/whisper-cli
 COPY --from=whisper-builder /usr/local/bin/whisper-server /usr/local/bin/whisper-server
@@ -60,6 +61,7 @@ ENV WHISPER_MODEL=/models/ggml-large-v3-turbo-q5_0.bin \
     WHISPER_LANG=zh \
     WHISPER_THREADS=6 \
     OCR_VERSION=PP-OCRv5 \
+    OCR_ENGINE=openvino \
     OCR_WORKERS=4 \
     OCR_INTRA_THREADS=2 \
     PORT=8788
