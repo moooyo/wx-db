@@ -245,11 +245,25 @@ impl ContactIndex {
         }
 
         let mut active_rooms = HashSet::new();
-        if let Ok(mut stmt) = conn.prepare("SELECT DISTINCT room_id FROM messages") {
-            if let Ok(mut rows) = stmt.query([]) {
-                while let Ok(Some(row)) = rows.next() {
+        let loaded_from_stats = conn
+            .prepare("SELECT room_id FROM room_stats WHERE msg_count > 0")
+            .and_then(|mut stmt| {
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
                     if let Ok(rid) = row.get::<_, String>(0) {
                         active_rooms.insert(rid);
+                    }
+                }
+                Ok(())
+            })
+            .is_ok();
+        if !loaded_from_stats {
+            if let Ok(mut stmt) = conn.prepare("SELECT DISTINCT room_id FROM messages") {
+                if let Ok(mut rows) = stmt.query([]) {
+                    while let Ok(Some(row)) = rows.next() {
+                        if let Ok(rid) = row.get::<_, String>(0) {
+                            active_rooms.insert(rid);
+                        }
                     }
                 }
             }

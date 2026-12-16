@@ -182,9 +182,15 @@ impl WebState {
 
     fn refresh_contacts(&self, db: &ArchiveDb) {
         let latest = Self::contacts_latest_ms(db);
-        let mut cidx = self.contacts.lock().expect("contacts lock");
-        if latest != cidx.max_updated_ms() {
-            if let Ok(reloaded) = ContactIndex::load(db.conn()) {
+        {
+            let cidx = self.contacts.lock().expect("contacts lock");
+            if latest == cidx.max_updated_ms() {
+                return;
+            }
+        }
+        if let Ok(reloaded) = ContactIndex::load(db.conn()) {
+            let mut cidx = self.contacts.lock().expect("contacts lock");
+            if reloaded.max_updated_ms() >= cidx.max_updated_ms() {
                 *cidx = reloaded;
             }
         }
@@ -946,36 +952,32 @@ async fn api_rooms(
         }
 
         st.refresh_contacts(&db);
-        let mut rooms = match db.list_rooms(50_000) {
+        let candidates = match db.list_room_search_candidates(p.kind.as_deref(), pinned_only) {
             Ok(v) => v,
             Err(e) => return err_resp(e),
         };
 
-        if let Some(kind) = p.kind.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != "all") {
-            rooms.retain(|r| r.kind == kind);
-        }
-        if pinned_only {
-            rooms.retain(|r| r.pinned_ts.is_some_and(|t| t > 0));
-        }
-
         let matched = st.contacts.lock().expect("contacts lock").match_rooms(query);
         let q_lower = query.to_lowercase();
-        let mut ranked: Vec<(u8, crate::db::RoomSummary)> = Vec::new();
-        for mut r in rooms {
-            if let Some((grp, field, text)) = matched.get(&r.room_id) {
-                r.match_info = Some(RoomMatchInfo {
-                    field: field.clone(),
-                    text: text.clone(),
-                });
-                ranked.push((*grp, r));
-            } else if r.title.to_lowercase().contains(&q_lower)
-                || r.room_id.to_lowercase().contains(&q_lower)
+        let mut ranked: Vec<(u8, crate::db::RoomSearchCandidate, RoomMatchInfo)> = Vec::new();
+        for c in candidates {
+            if let Some((grp, field, text)) = matched.get(&c.room_id) {
+                ranked.push((
+                    *grp,
+                    c,
+                    RoomMatchInfo {
+                        field: field.clone(),
+                        text: text.clone(),
+                    },
+                ));
+            } else if c.title.to_lowercase().contains(&q_lower)
+                || c.room_id.to_lowercase().contains(&q_lower)
             {
-                r.match_info = Some(RoomMatchInfo {
+                let info = RoomMatchInfo {
                     field: "title".into(),
-                    text: r.title.clone(),
-                });
-                ranked.push((0, r));
+                    text: c.title.clone(),
+                };
+                ranked.push((0, c, info));
             }
         }
         ranked.sort_by(|a, b| {
@@ -988,10 +990,21 @@ async fn api_rooms(
                 .then_with(|| b.1.last_ts.cmp(&a.1.last_ts))
                 .then_with(|| a.1.room_id.cmp(&b.1.room_id))
         });
-        rooms = ranked.into_iter().map(|(_, r)| r).collect();
 
-        let total = rooms.len();
-        let page: Vec<_> = rooms.into_iter().skip(offset).take(limit).collect();
+        let total = ranked.len();
+        let page_entries: Vec<_> = ranked.into_iter().skip(offset).take(limit).collect();
+        let page_ids: Vec<String> = page_entries.iter().map(|(_, c, _)| c.room_id.clone()).collect();
+        let mut hydrated = match db.load_room_summaries_by_ids(&page_ids) {
+            Ok(v) => v,
+            Err(e) => return err_resp(e),
+        };
+        let mut page = Vec::with_capacity(page_entries.len());
+        for (_, cand, info) in page_entries {
+            if let Some(mut summary) = hydrated.remove(&cand.room_id) {
+                summary.match_info = Some(info);
+                page.push(summary);
+            }
+        }
         let next_cursor = if offset + page.len() < total {
             Some((offset + page.len()).to_string())
         } else {

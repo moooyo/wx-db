@@ -108,6 +108,7 @@ CREATE TABLE messages (
     updated_ms     INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX idx_messages_timeline ON messages (room_id, sent_ts, sort_seq, id);
+CREATE INDEX idx_messages_sender_ts ON messages (sender, sent_ts);
 CREATE INDEX idx_messages_server   ON messages (room_id, server_id) WHERE server_id IS NOT NULL;
 CREATE UNIQUE INDEX idx_messages_source ON messages (source_key) WHERE source_key IS NOT NULL;
 
@@ -1852,6 +1853,185 @@ impl ArchiveDb {
         }
     }
 
+    /// Lightweight active-room metadata scan (from `room_stats` + `contacts`, touching zero rows
+    /// of `messages`) used as phase 1 of `/api/rooms?q=...` search before hydrating only matched IDs.
+    pub fn list_room_search_candidates(
+        &self,
+        kind: Option<&str>,
+        pinned_only: bool,
+    ) -> Result<Vec<RoomSearchCandidate>> {
+        let kind_filter = kind
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all");
+        let pinned_flag: i64 = if pinned_only { 1 } else { 0 };
+
+        if !self.has_room_stats() {
+            let (_, rooms) = self.list_rooms_page(kind, pinned_only, 0, 50_000)?;
+            return Ok(rooms
+                .into_iter()
+                .map(|r| RoomSearchCandidate {
+                    room_id: r.room_id,
+                    title: r.title,
+                    kind: r.kind,
+                    pinned_ts: r.pinned_ts,
+                    last_ts: r.last_ts,
+                })
+                .collect());
+        }
+
+        let sql = "SELECT rs.room_id,
+                          COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), rs.room_id) AS title,
+                          COALESCE(c.kind,
+                            CASE
+                              WHEN rs.room_id LIKE '%@chatroom' OR rs.room_id LIKE '%@im.chatroom' THEN 'group'
+                              WHEN rs.room_id LIKE 'gh_%' THEN 'biz'
+                              WHEN rs.room_id IN ('brandservicebox@hardcode', 'brandprivatemsg@hardcode', 'notifymessage', 'weixin', 'fmessage') THEN 'service'
+                              ELSE 'person'
+                            END) AS kind,
+                          c.pinned_ts,
+                          rs.last_ts
+                   FROM room_stats rs
+                   LEFT JOIN contacts c ON c.handle = rs.room_id
+                   WHERE rs.msg_count > 0
+                     AND (?1 IS NULL OR COALESCE(c.kind,
+                          CASE
+                            WHEN rs.room_id LIKE '%@chatroom' OR rs.room_id LIKE '%@im.chatroom' THEN 'group'
+                            WHEN rs.room_id LIKE 'gh_%' THEN 'biz'
+                            WHEN rs.room_id IN ('brandservicebox@hardcode', 'brandprivatemsg@hardcode', 'notifymessage', 'weixin', 'fmessage') THEN 'service'
+                            ELSE 'person'
+                          END) = ?1)
+                     AND (?2 = 0 OR (c.pinned_ts IS NOT NULL AND c.pinned_ts > 0))";
+        let mut stmt = self.conn.prepare(sql)?;
+        let mut rows = stmt.query(params![kind_filter, pinned_flag])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let room_id: String = r.get(0)?;
+            let mut title: String = r.get(1)?;
+            let mut kind: String = r.get(2)?;
+            if title == room_id {
+                if let Some((sys_name, sys_kind)) = known_system_contact(&room_id) {
+                    title = sys_name.to_string();
+                    if kind == "person" {
+                        kind = sys_kind.to_string();
+                    }
+                } else if room_id.ends_with("@chatroom") || room_id.ends_with("@im.chatroom") {
+                    if let Some(synth) = self.synthesize_group_title(&room_id) {
+                        title = synth;
+                    }
+                }
+            }
+            out.push(RoomSearchCandidate {
+                room_id,
+                title,
+                kind,
+                pinned_ts: r.get(3)?,
+                last_ts: r.get(4)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Hydrate full [`RoomSummary`] rows (including `last_preview`, `first_ts`, `member_count`)
+    /// strictly for the given `room_ids` slice.
+    pub fn load_room_summaries_by_ids(
+        &self,
+        room_ids: &[String],
+    ) -> Result<HashMap<String, RoomSummary>> {
+        let mut map = HashMap::with_capacity(room_ids.len());
+        if room_ids.is_empty() {
+            return Ok(map);
+        }
+        if !self.has_room_stats() {
+            let want: std::collections::HashSet<&str> =
+                room_ids.iter().map(String::as_str).collect();
+            for r in self.list_rooms(50_000)? {
+                if want.contains(r.room_id.as_str()) {
+                    map.insert(r.room_id.clone(), r);
+                }
+            }
+            return Ok(map);
+        }
+
+        for chunk in room_ids.chunks(400) {
+            let placeholders = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "WITH page AS (
+                    SELECT rs.room_id, rs.msg_count, rs.last_ts,
+                           c.remark, c.nickname,
+                           COALESCE(c.kind,
+                             CASE
+                               WHEN rs.room_id LIKE '%@chatroom' OR rs.room_id LIKE '%@im.chatroom' THEN 'group'
+                               WHEN rs.room_id LIKE 'gh_%' THEN 'biz'
+                               WHEN rs.room_id IN ('brandservicebox@hardcode', 'brandprivatemsg@hardcode', 'notifymessage', 'weixin', 'fmessage') THEN 'service'
+                               ELSE 'person'
+                             END) AS kind,
+                           c.avatar_sha256,
+                           c.announcement, c.announcement_editor, c.announcement_ts,
+                           c.owner, c.signature, c.region, c.labels_json,
+                           c.pinned_ts, COALESCE(c.is_hidden, 0) AS is_hidden, c.draft,
+                           (SELECT lm.id FROM messages lm
+                            WHERE lm.room_id = rs.room_id
+                            ORDER BY lm.sent_ts DESC, lm.sort_seq DESC, lm.id DESC
+                            LIMIT 1) AS last_msg_id
+                    FROM room_stats rs
+                    LEFT JOIN contacts c ON c.handle = rs.room_id
+                    WHERE rs.room_id IN ({placeholders})
+                )
+                SELECT p.room_id,
+                       COALESCE(NULLIF(p.remark,''), NULLIF(p.nickname,''), p.room_id) AS title,
+                       p.kind,
+                       p.avatar_sha256,
+                       p.announcement,
+                       p.announcement_editor,
+                       p.announcement_ts,
+                       p.owner,
+                       p.signature,
+                       p.region,
+                       p.labels_json,
+                       p.pinned_ts,
+                       p.is_hidden,
+                       p.draft,
+                       (SELECT COUNT(*) FROM room_members rm WHERE rm.room_id = p.room_id) AS member_count,
+                       p.msg_count,
+                       (SELECT MIN(fm.sent_ts) FROM messages fm WHERE fm.room_id = p.room_id) AS first_ts,
+                       p.last_ts,
+                       CASE
+                         WHEN lm.id IS NULL THEN NULL
+                         WHEN lm.text != '' THEN lm.text
+                         ELSE (SELECT CASE ma.role
+                                 WHEN 'image' THEN '[图片]'
+                                 WHEN 'voice' THEN '[语音]'
+                                 WHEN 'video' THEN '[视频]'
+                                 WHEN 'file'  THEN COALESCE('[文件] ' || ma.filename, '[文件]')
+                                 ELSE ''
+                               END
+                               FROM message_attachments ma
+                               WHERE ma.message_id = lm.id
+                               ORDER BY ma.slot LIMIT 1)
+                       END AS last_preview,
+                       CASE
+                         WHEN lm.id IS NULL THEN NULL
+                         ELSE COALESCE(NULLIF(sc.remark,''), NULLIF(sc.nickname,''), lm.sender)
+                       END AS last_sender_name,
+                       lm.msg_type AS last_msg_type
+                FROM page p
+                LEFT JOIN messages lm ON lm.id = p.last_msg_id
+                LEFT JOIN contacts sc ON sc.handle = lm.sender"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+            let mut items = collect_room_summaries(&mut rows)?;
+            self.enrich_room_display_titles(&mut items);
+            for item in items {
+                map.insert(item.room_id.clone(), item);
+            }
+        }
+        Ok(map)
+    }
+
     pub fn list_rooms(&self, limit: usize) -> Result<Vec<RoomSummary>> {
         let (_, page) = self.list_rooms_page(None, false, 0, limit)?;
         Ok(page)
@@ -2147,24 +2327,78 @@ impl ArchiveDb {
         let shared_rooms: Vec<(String, String)> = stmt
             .query_map([&handle], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let has_dm: bool = self
-            .conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM messages WHERE room_id = ?1 LIMIT 1)",
-                [&handle],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0)
-            != 0;
+        let has_dm: bool = if self.has_room_stats() {
+            self.conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM room_stats WHERE room_id = ?1 AND msg_count > 0)",
+                    [&handle],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                != 0
+        } else {
+            self.conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM messages WHERE room_id = ?1 LIMIT 1)",
+                    [&handle],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                != 0
+        };
         let dm_room_id = has_dm.then(|| handle.clone());
-        let (first_ts, last_ts): (Option<i64>, Option<i64>) = self
+        // Split `WHERE sender = ?1 OR room_id = ?1` into separate single-seek MIN/MAX index lookups
+        // (`idx_messages_timeline` for `room_id`, `idx_messages_sender_ts` for `sender`) to avoid
+        // full-table scans on large archives.
+        let room_min: Option<i64> = self
             .conn
             .query_row(
-                "SELECT MIN(sent_ts), MAX(sent_ts) FROM messages WHERE sender = ?1 OR room_id = ?1",
+                "SELECT MIN(sent_ts) FROM messages WHERE room_id = ?1",
                 [&handle],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.get(0),
             )
-            .unwrap_or((None, None));
+            .ok()
+            .flatten();
+        let room_max: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT MAX(sent_ts) FROM messages WHERE room_id = ?1",
+                [&handle],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        let (sender_min, sender_max) = if is_group_room_id(&handle) {
+            (None, None)
+        } else {
+            let smin: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT MIN(sent_ts) FROM messages WHERE sender = ?1",
+                    [&handle],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten();
+            let smax: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT MAX(sent_ts) FROM messages WHERE sender = ?1",
+                    [&handle],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten();
+            (smin, smax)
+        };
+        let first_ts = match (room_min, sender_min) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let last_ts = match (room_max, sender_max) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
         Ok(Some(ContactProfile {
             handle,
             kind,
@@ -4587,6 +4821,15 @@ pub struct MessageRow {
     pub attachments: Vec<AttachmentRow>,
 }
 
+#[derive(Debug, Clone)]
+pub struct RoomSearchCandidate {
+    pub room_id: String,
+    pub title: String,
+    pub kind: String,
+    pub pinned_ts: Option<i64>,
+    pub last_ts: i64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RoomSummary {
     pub room_id: String,
@@ -6267,7 +6510,8 @@ fn ensure_extensions(conn: &Connection) -> Result<()> {
         }
     }
     conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_blobs_status ON blobs (status);
+        "CREATE INDEX IF NOT EXISTS idx_messages_sender_ts ON messages (sender, sent_ts);
+         CREATE INDEX IF NOT EXISTS idx_blobs_status ON blobs (status);
          CREATE INDEX IF NOT EXISTS idx_att_thumb ON message_attachments (thumb_sha256) WHERE thumb_sha256 IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_att_msg_role ON message_attachments (message_id, role);
          DROP INDEX IF EXISTS idx_att_role_msg;
@@ -7373,6 +7617,94 @@ mod sysmsg_tests {
             |r| r.get(0),
         )?;
         assert_eq!(last_ts, 1_750_000_000);
+        Ok(())
+    }
+
+    #[test]
+    fn contact_profile_uses_sender_ts_index_and_room_search_candidates_hydrate_subset() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+
+        db.ingest_batch(&[
+            IngestRecord::Contact(ContactInput {
+                handle: "wxid_alice".into(),
+                kind: "person".into(),
+                nickname: Some("Alice".into()),
+                ..Default::default()
+            }),
+            IngestRecord::Contact(ContactInput {
+                handle: "100@chatroom".into(),
+                kind: "group".into(),
+                nickname: Some("Alpha Group".into()),
+                ..Default::default()
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "dm1".into(),
+                source_key: None,
+                room_id: "wxid_alice".into(),
+                sender: "wxid_me".into(),
+                server_id: Some(1),
+                msg_type: 1,
+                sub_type: 0,
+                sent_ts: 1000,
+                sort_seq: 1,
+                outgoing: true,
+                recalled: false,
+                text: "hello dm".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![],
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "grp1".into(),
+                source_key: None,
+                room_id: "100@chatroom".into(),
+                sender: "wxid_alice".into(),
+                server_id: Some(2),
+                msg_type: 1,
+                sub_type: 0,
+                sent_ts: 2500,
+                sort_seq: 2,
+                outgoing: false,
+                recalled: false,
+                text: "hello group".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![],
+            }),
+        ])?;
+
+        // 1. Verify idx_messages_sender_ts is used as covering index for sender MIN/MAX lookups
+        let plan: String = db.conn().query_row(
+            "EXPLAIN QUERY PLAN SELECT MIN(sent_ts) FROM messages WHERE sender = 'wxid_alice'",
+            [],
+            |r| r.get(3),
+        )?;
+        assert!(
+            plan.contains("idx_messages_sender_ts"),
+            "expected idx_messages_sender_ts covering seek, got: {plan}"
+        );
+
+        // 2. Verify contact_profile merges DM (room_id=wxid_alice, ts=1000) and group (sender=wxid_alice, ts=2500)
+        let prof = db.contact_profile("wxid_alice")?.expect("profile exists");
+        assert_eq!(prof.dm_room_id.as_deref(), Some("wxid_alice"));
+        assert_eq!(prof.first_ts, Some(1000));
+        assert_eq!(prof.last_ts, Some(2500));
+
+        // 3. Verify two-phase room search candidates + targeted hydration
+        let cands = db.list_room_search_candidates(Some("group"), false)?;
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].room_id, "100@chatroom");
+        assert_eq!(cands[0].title, "Alpha Group");
+
+        let hydrated = db.load_room_summaries_by_ids(&["100@chatroom".to_string()])?;
+        let sum = hydrated.get("100@chatroom").expect("hydrated summary");
+        assert_eq!(sum.last_preview.as_deref(), Some("hello group"));
+        assert_eq!(sum.first_ts, Some(2500));
         Ok(())
     }
 }
