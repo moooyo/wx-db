@@ -431,6 +431,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
     avatar: null,
   });
   const [mediaSenders, setMediaSenders] = useState([]);
+  const [loadingMediaSenders, setLoadingMediaSenders] = useState(false);
   const [loadingMedia, setLoadingMedia] = useState(false);
   const [loadingMoreMedia, setLoadingMoreMedia] = useState(false);
   const [mediaError, setMediaError] = useState(false);
@@ -448,7 +449,9 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
   const pendingAroundRef = useRef(null);
   const lastBottomScrollRef = useRef(0);
   const lastInfoFetchKeyRef = useRef('');
+  const lastSendersFetchKeyRef = useRef('');
   const mediaReqSeqRef = useRef(0);
+  const sendersReqSeqRef = useRef(0);
   const loadingMoreMediaRef = useRef(false);
 
   const mediaSenderParam =
@@ -655,17 +658,48 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
     setMemberQ('');
     setMediaSender({ mode: 'all', handle: null, name: null, avatar: null });
     setMediaSenders([]);
-    setMediaPage({ total: 0, items: [], next_cursor: null });
+    setLoadingMediaSenders(false);
+    setMediaPage({ total: null, items: [], next_cursor: null });
     setMediaError(false);
     loadingMoreMediaRef.current = false;
     setLoadingMoreMedia(false);
     lastInfoFetchKeyRef.current = '';
+    lastSendersFetchKeyRef.current = '';
   }, [roomId]);
 
   // Clear cached sender breakdown when switching between media tabs (image/video/file/link)
   useEffect(() => {
     setMediaSenders([]);
+    lastSendersFetchKeyRef.current = '';
   }, [infoTab]);
+
+  // Load media sender breakdown + total in parallel once per (roomId, infoTab), cached server-side
+  useEffect(() => {
+    if (!roomId || (!infoOpen && !infoDrawerOpen) || infoTab === 'members') return;
+    if (loadingRooms && !activeRoom) return;
+    if (!infoTabs.some((t) => t.value === infoTab)) return;
+    const key = `${roomId}:${infoTab}`;
+    if (lastSendersFetchKeyRef.current === key) return;
+    lastSendersFetchKeyRef.current = key;
+    const reqSeq = ++sendersReqSeqRef.current;
+    let alive = true;
+    setLoadingMediaSenders(true);
+    apiJson(`/api/rooms/${encodeURIComponent(roomId)}/media/senders?kind=${infoTab}`)
+      .then((res) => {
+        if (!alive || reqSeq !== sendersReqSeqRef.current) return;
+        setMediaSenders(Array.isArray(res?.senders) ? res.senders : []);
+        setLoadingMediaSenders(false);
+      })
+      .catch(() => {
+        if (!alive || reqSeq !== sendersReqSeqRef.current) return;
+        lastSendersFetchKeyRef.current = '';
+        setMediaSenders([]);
+        setLoadingMediaSenders(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [roomId, infoTab, infoOpen, infoDrawerOpen, Boolean(activeRoom)]);
 
   // Load InfoPane content (members or media) once room metadata is ready, avoiding duplicate calls
   useEffect(() => {
@@ -694,12 +728,13 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
       setLoadingMoreMedia(false);
       setLoadingMedia(true);
       setMediaError(false);
-      setMediaPage({ total: 0, items: [], next_cursor: null });
+      setMediaPage({ total: null, items: [], next_cursor: null });
       if (infoBodyRef.current) infoBodyRef.current.scrollTop = 0;
 
       const p = new URLSearchParams({
         kind: infoTab,
         limit: String(MEDIA_PAGE_SIZE),
+        count: '0',
       });
       if (mediaSenderParam) p.set('sender', mediaSenderParam);
 
@@ -707,19 +742,16 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
         .then((mp) => {
           if (!alive || reqSeq !== mediaReqSeqRef.current) return;
           setMediaPage({
-            total: mp?.total || 0,
+            total: typeof mp?.total === 'number' ? mp.total : null,
             items: mp?.items || [],
             next_cursor: mp?.next_cursor || null,
           });
-          if (Array.isArray(mp?.senders)) {
-            setMediaSenders(mp.senders);
-          }
           setLoadingMedia(false);
         })
         .catch(() => {
           if (!alive || reqSeq !== mediaReqSeqRef.current) return;
           lastInfoFetchKeyRef.current = '';
-          setMediaPage({ total: 0, items: [], next_cursor: null });
+          setMediaPage({ total: null, items: [], next_cursor: null });
           setMediaError(true);
           setLoadingMedia(false);
         });
@@ -748,6 +780,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
         kind: infoTab,
         cursor: mediaPage.next_cursor,
         limit: String(MEDIA_PAGE_SIZE),
+        count: '0',
       });
       if (mediaSenderParam) p.set('sender', mediaSenderParam);
       const more = await apiJson(
@@ -847,11 +880,13 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
       setMemberQ('');
       setMediaSender({ mode: 'all', handle: null, name: null, avatar: null });
       setMediaSenders([]);
-      setMediaPage({ total: 0, items: [], next_cursor: null });
+      setLoadingMediaSenders(false);
+      setMediaPage({ total: null, items: [], next_cursor: null });
       setMediaError(false);
       loadingMoreMediaRef.current = false;
       setLoadingMoreMedia(false);
       lastInfoFetchKeyRef.current = '';
+      lastSendersFetchKeyRef.current = '';
     }
     navigate(`/chat/${encodeURIComponent(rid)}${around ? `?around=${around}` : ''}`);
   };
@@ -1097,10 +1132,32 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
     }
 
     const allSenderTotal = mediaSenders.reduce((sum, s) => sum + (s.count || 0), 0);
+    const derivedSenderTotal =
+      mediaSenders.length > 0
+        ? mediaSender.mode === 'all'
+          ? allSenderTotal
+          : mediaSender.mode === 'self'
+          ? mediaSenders.filter((s) => s.is_self).reduce((sum, s) => sum + (s.count || 0), 0)
+          : mediaSender.mode === 'other'
+          ? mediaSenders.filter((s) => !s.is_self).reduce((sum, s) => sum + (s.count || 0), 0)
+          : mediaSenders
+              .filter((s) => s.handle === mediaSender.handle)
+              .reduce((sum, s) => sum + (s.count || 0), 0)
+        : null;
+    const effectiveTotal =
+      typeof mediaPage.total === 'number'
+        ? mediaPage.total
+        : derivedSenderTotal != null
+        ? derivedSenderTotal
+        : !mediaPage.next_cursor
+        ? mediaPage.items.length
+        : null;
     const countLabel =
-      mediaSender.mode !== 'all' && allSenderTotal > 0
-        ? `${mediaPage.total.toLocaleString('en-US')} / ${allSenderTotal.toLocaleString('en-US')} 项`
-        : `共 ${mediaPage.total.toLocaleString('en-US')} 项`;
+      effectiveTotal != null
+        ? mediaSender.mode !== 'all' && allSenderTotal > 0
+          ? `${effectiveTotal.toLocaleString('en-US')} / ${allSenderTotal.toLocaleString('en-US')} 项`
+          : `共 ${effectiveTotal.toLocaleString('en-US')} 项`
+        : '';
 
     // Group media by month
     const groups = [];
@@ -1120,7 +1177,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
           <div key={g.month}>
             <div class="media-month-title">
               <span>{g.month}</span>
-              {gIdx === 0 && <span class="media-total-count">{countLabel}</span>}
+              {gIdx === 0 && countLabel && <span class="media-total-count">{countLabel}</span>}
             </div>
             {infoTab === 'image' || infoTab === 'video' ? (
               <div class="media-grid">
@@ -1215,7 +1272,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
           onLoadMore={loadMoreMedia}
           endText={
             mediaPage.items.length > 0
-              ? `已加载全部 ${mediaPage.total.toLocaleString('en-US')} 项`
+              ? `已加载全部 ${(effectiveTotal ?? mediaPage.items.length).toLocaleString('en-US')} 项`
               : ''
           }
         />
@@ -1708,7 +1765,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
                 value={mediaSender}
                 onChange={setMediaSender}
                 senders={mediaSenders}
-                loading={loadingMedia}
+                loading={loadingMediaSenders}
               />
             )}
           </div>
@@ -1737,7 +1794,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
                 value={mediaSender}
                 onChange={setMediaSender}
                 senders={mediaSenders}
-                loading={loadingMedia}
+                loading={loadingMediaSenders}
               />
             )}
           </div>

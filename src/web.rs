@@ -12,7 +12,10 @@ use std::{
     io::{BufReader, Write as _},
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock, RwLock,
+    },
     time::{Duration, Instant},
 };
 
@@ -56,7 +59,9 @@ struct CachedLedger {
     report: Arc<wx_ledger::Report>,
 }
 
-const STATUS_CACHE_TTL: Duration = Duration::from_secs(10);
+const STATUS_CACHE_TTL: Duration = Duration::from_secs(60);
+const DEFAULT_SLOW_HTTP_MS: u64 = 200;
+const MEDIA_SENDERS_CACHE_CAP: usize = 256;
 const SEARCH_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(5);
 const COMPRESS_MIN_BYTES: usize = 512;
 const COMPRESS_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -71,6 +76,7 @@ const MAX_MISSING_CHECK_SHAS: usize = 10_000;
 
 type ContactDisplayMap = HashMap<String, (String, Option<String>)>;
 type CachedTransfers = ((i64, i64), Arc<Vec<crate::db::TransferRow>>);
+type CachedMediaSenders = (i64, i64, Arc<crate::db::RoomMediaSendersPage>);
 type WriteJob = Box<dyn FnOnce(std::result::Result<&mut ArchiveDb, &str>) + Send + 'static>;
 
 /// Dedicated single-writer OS thread serializing all HTTP mutations and sync commits.
@@ -159,8 +165,11 @@ struct WebState {
     contact_display_cache: RwLock<(i64, Arc<ContactDisplayMap>)>,
     ord_maps_cache: RwLock<(i64, Arc<search::OrdMaps>)>,
     transfers_cache: RwLock<Option<CachedTransfers>>,
+    media_senders_cache: RwLock<HashMap<(String, String), CachedMediaSenders>>,
     self_wxid_cache: RwLock<Option<String>>,
-    status_cache: tokio::sync::Mutex<Option<(Instant, crate::db::StatusSummary)>>,
+    /// `(refreshed_at, stale, summary)` supporting lock-free Stale-While-Revalidate.
+    status_cache: RwLock<Option<(Instant, bool, crate::db::StatusSummary)>>,
+    status_refreshing: AtomicBool,
     #[cfg(feature = "ledger")]
     ledger_cache: Mutex<Option<CachedLedger>>,
     derivatives: DerivativeCache,
@@ -225,8 +234,10 @@ impl WebState {
             contact_display_cache: RwLock::new((contact_max_ms, cmap)),
             ord_maps_cache: RwLock::new((contact_max_ms, ord_maps)),
             transfers_cache: RwLock::new(None),
+            media_senders_cache: RwLock::new(HashMap::new()),
             self_wxid_cache: RwLock::new(self_wxid),
-            status_cache: tokio::sync::Mutex::new(None),
+            status_cache: RwLock::new(None),
+            status_refreshing: AtomicBool::new(false),
             #[cfg(feature = "ledger")]
             ledger_cache: Mutex::new(None),
             derivatives: DerivativeCache::default(),
@@ -250,13 +261,44 @@ impl WebState {
             .clone()
     }
 
+    fn spawn_status_refresh(self: &Arc<Self>) {
+        if self.status_refreshing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let st = Arc::clone(self);
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.status_refreshing.store(false, Ordering::Release);
+            return;
+        };
+        handle.spawn(async move {
+            let st_bg = Arc::clone(&st);
+            let res = tokio::task::spawn_blocking(move || {
+                st_bg.refresh_search();
+                ArchiveDb::open_readonly(&st_bg.root).and_then(|db| db.status_summary())
+            })
+            .await;
+            if let Ok(Ok(v)) = res {
+                *st.status_cache.write().expect("status_cache write") =
+                    Some((Instant::now(), false, v));
+            }
+            st.status_refreshing.store(false, Ordering::Release);
+        });
+    }
+
     async fn after_write(self: &Arc<Self>, refresh_search: bool) {
-        *self.status_cache.lock().await = None;
+        if let Some(entry) = self.status_cache.write().expect("status_cache write").as_mut() {
+            entry.1 = true;
+        }
         *self.transfers_cache.write().expect("transfers_cache write") = None;
+        self.media_senders_cache
+            .write()
+            .expect("media_senders_cache write")
+            .clear();
         if refresh_search {
             let st = Arc::clone(self);
             let _ = tokio::task::spawn_blocking(move || st.force_refresh_search()).await;
         }
+        self.spawn_status_refresh();
     }
 
     fn refresh_search(&self) {
@@ -320,6 +362,42 @@ impl WebState {
                 *cidx = reloaded;
             }
         }
+    }
+
+    fn cached_room_media_senders(
+        &self,
+        db: &ArchiveDb,
+        room_id: &str,
+        kind: &str,
+    ) -> Result<Arc<crate::db::RoomMediaSendersPage>> {
+        let canonical_kind = match kind {
+            "article" => "link",
+            other => other,
+        };
+        let room_last_ts = db.room_last_ts(room_id).unwrap_or(0);
+        let contact_ms = Self::contacts_latest_ms(db);
+        let key = (room_id.to_string(), canonical_kind.to_string());
+        {
+            let guard = self
+                .media_senders_cache
+                .read()
+                .expect("media_senders_cache read");
+            if let Some((cached_ts, cached_cms, page)) = guard.get(&key) {
+                if *cached_ts == room_last_ts && *cached_cms == contact_ms {
+                    return Ok(Arc::clone(page));
+                }
+            }
+        }
+        let fresh = Arc::new(db.list_room_media_senders(room_id, canonical_kind)?);
+        let mut guard = self
+            .media_senders_cache
+            .write()
+            .expect("media_senders_cache write");
+        if guard.len() >= MEDIA_SENDERS_CACHE_CAP {
+            guard.clear();
+        }
+        guard.insert(key, (room_last_ts, contact_ms, Arc::clone(&fresh)));
+        Ok(fresh)
     }
 
     fn cached_contact_display_map(&self, db: &ArchiveDb) -> Arc<ContactDisplayMap> {
@@ -459,8 +537,10 @@ pub fn build_router_with_tokens(
 ) -> Result<Router> {
     let state = WebState::open(root, api_token, sync_token)?;
 
-    // Warm complete sender/room ordinal lookup map and transfers cache once in the background
-    // so faceted searches and transfer queries stay sub-second even on the first request.
+    // Warm complete sender/room ordinal lookup map, transfers cache, and status summary once in the
+    // background so faceted searches, transfer queries, and /api/status stay sub-millisecond even
+    // on the first request after startup.
+    state.spawn_status_refresh();
     let warm_st = Arc::clone(&state);
     tokio::task::spawn_blocking(move || {
         if let Ok(db) = ArchiveDb::open_readonly(&warm_st.root) {
@@ -494,6 +574,10 @@ pub fn build_router_with_tokens(
         .route("/api/rooms/{room_id}/members", get(api_room_members))
         .route("/api/rooms/{room_id}/messages", get(api_room_messages))
         .route("/api/rooms/{room_id}/media", get(api_room_media))
+        .route(
+            "/api/rooms/{room_id}/media/senders",
+            get(api_room_media_senders),
+        )
         .route("/api/directory", get(api_directory))
         .route("/api/contacts", get(api_contacts))
         .route("/api/contacts/{handle}/profile", get(api_contact_profile))
@@ -568,6 +652,7 @@ pub fn build_router_with_tokens(
         ))
         .layer(middleware::from_fn(compression_middleware))
         .layer(middleware::from_fn(security_headers_middleware))
+        .layer(middleware::from_fn(slow_request_log_middleware))
         .with_state(state))
 }
 
@@ -736,6 +821,53 @@ fn append_vary_accept_encoding(headers: &mut HeaderMap) {
             headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
         }
     }
+}
+
+fn slow_http_threshold_ms() -> u64 {
+    static THRESHOLD: OnceLock<u64> = OnceLock::new();
+    *THRESHOLD.get_or_init(|| {
+        std::env::var("WX_DB_SLOW_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_SLOW_HTTP_MS)
+    })
+}
+
+fn sanitize_uri_for_log(uri: &axum::http::Uri) -> String {
+    let path = uri.path();
+    let Some(query) = uri.query() else {
+        return path.to_string();
+    };
+    let sanitized: Vec<String> = query
+        .split('&')
+        .map(|pair| {
+            let key = pair.split('=').next().unwrap_or("");
+            if key.eq_ignore_ascii_case("token")
+                || key.eq_ignore_ascii_case("api_token")
+                || key.eq_ignore_ascii_case("sync_token")
+            {
+                format!("{key}=REDACTED")
+            } else {
+                pair.to_string()
+            }
+        })
+        .collect();
+    format!("{path}?{}", sanitized.join("&"))
+}
+
+async fn slow_request_log_middleware(req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    let uri = req.uri().clone();
+    let started = Instant::now();
+    let resp = next.run(req).await;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let status = resp.status().as_u16();
+    let threshold = slow_http_threshold_ms();
+    if elapsed_ms >= threshold || status >= 500 {
+        let safe_uri = sanitize_uri_for_log(&uri);
+        eprintln!("[slow-http] {elapsed_ms}ms {status} {method} {safe_uri}");
+    }
+    resp
 }
 
 async fn security_headers_middleware(req: Request, next: Next) -> Response {
@@ -1052,26 +1184,18 @@ fn not_found_resp(err: anyhow::Error) -> Response {
 // ============================================================================
 
 async fn api_status(State(st): State<Arc<WebState>>) -> Response {
-    let mut cache_guard = st.status_cache.lock().await;
-    let summary_res = if let Some((ts, cached)) = cache_guard.as_ref() {
-        if ts.elapsed() < STATUS_CACHE_TTL {
-            Ok(cached.clone())
-        } else {
-            let st_bg = Arc::clone(&st);
-            match tokio::task::spawn_blocking(move || {
-                st_bg.refresh_search();
-                ArchiveDb::open_readonly(&st_bg.root).and_then(|db| db.status_summary())
-            })
-            .await
-            {
-                Ok(Ok(v)) => {
-                    *cache_guard = Some((Instant::now(), v.clone()));
-                    Ok(v)
-                }
-                Ok(Err(e)) => Err(e),
-                Err(e) => Err(anyhow::anyhow!("status task failed: {e}")),
-            }
+    let cached_snapshot = {
+        let guard = st.status_cache.read().expect("status_cache read");
+        guard
+            .as_ref()
+            .map(|(ts, stale, v)| (*ts, *stale, v.clone()))
+    };
+
+    let summary_res = if let Some((ts, stale, cached)) = cached_snapshot {
+        if stale || ts.elapsed() >= STATUS_CACHE_TTL {
+            st.spawn_status_refresh();
         }
+        Ok(cached)
     } else {
         let st_bg = Arc::clone(&st);
         match tokio::task::spawn_blocking(move || {
@@ -1081,14 +1205,14 @@ async fn api_status(State(st): State<Arc<WebState>>) -> Response {
         .await
         {
             Ok(Ok(v)) => {
-                *cache_guard = Some((Instant::now(), v.clone()));
+                *st.status_cache.write().expect("status_cache write") =
+                    Some((Instant::now(), false, v.clone()));
                 Ok(v)
             }
             Ok(Err(e)) => Err(e),
             Err(e) => Err(anyhow::anyhow!("status task failed: {e}")),
         }
     };
-    drop(cache_guard);
 
     match summary_res {
         Ok(v) => {
@@ -2276,6 +2400,9 @@ struct RoomMediaParams {
     cursor: Option<String>,
     limit: Option<usize>,
     sender: Option<String>,
+    /// Set `count=0` or `count=false` to skip `COUNT(*)` when the client fetches totals in
+    /// parallel via `/api/rooms/{room_id}/media/senders`.
+    count: Option<String>,
 }
 
 async fn api_room_media(
@@ -2285,16 +2412,48 @@ async fn api_room_media(
 ) -> Response {
     run_blocking(move || {
         let kind = p.kind.as_deref().unwrap_or("image");
+        let want_total = !matches!(
+            p.count.as_deref().map(str::trim),
+            Some("0") | Some("false") | Some("False")
+        );
         match ArchiveDb::open_readonly(&st.root).and_then(|db| {
-            db.list_room_media(
+            let mut page = db.list_room_media(
                 &room_id,
                 kind,
                 p.cursor.as_deref(),
                 p.limit.unwrap_or(60),
                 p.sender.as_deref(),
-            )
+                false,
+            )?;
+            if want_total && p.cursor.is_none() && page.total.is_none() {
+                let senders_page = st.cached_room_media_senders(&db, &room_id, kind)?;
+                page.total = Some(senders_page.filtered_total(p.sender.as_deref()));
+            }
+            Ok(page)
         }) {
             Ok(v) => Json(v).into_response(),
+            Err(e) => err_resp(e),
+        }
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct RoomMediaSendersParams {
+    kind: Option<String>,
+}
+
+async fn api_room_media_senders(
+    State(st): State<Arc<WebState>>,
+    AxumPath(room_id): AxumPath<String>,
+    AxumQuery(p): AxumQuery<RoomMediaSendersParams>,
+) -> Response {
+    run_blocking(move || {
+        let kind = p.kind.as_deref().unwrap_or("image");
+        match ArchiveDb::open_readonly(&st.root)
+            .and_then(|db| st.cached_room_media_senders(&db, &room_id, kind))
+        {
+            Ok(v) => Json((*v).clone()).into_response(),
             Err(e) => err_resp(e),
         }
     })
@@ -4276,5 +4435,31 @@ async fn api_sync_batch(
             .into_response()
         }
         Err(e) => err_resp(e),
+    }
+}
+
+#[cfg(test)]
+mod slow_log_tests {
+    use super::sanitize_uri_for_log;
+    use axum::http::Uri;
+
+    #[test]
+    fn sanitize_uri_redacts_token_query_params_and_preserves_others() {
+        let u1: Uri = "/api/rooms/r1/media?kind=link&token=supersecret&limit=36"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            sanitize_uri_for_log(&u1),
+            "/api/rooms/r1/media?kind=link&token=REDACTED&limit=36"
+        );
+        let u2: Uri = "/blob/abc?api_token=s1&SYNC_TOKEN=s2&thumb=240"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            sanitize_uri_for_log(&u2),
+            "/blob/abc?api_token=REDACTED&SYNC_TOKEN=REDACTED&thumb=240"
+        );
+        let u3: Uri = "/api/status".parse().unwrap();
+        assert_eq!(sanitize_uri_for_log(&u3), "/api/status");
     }
 }
