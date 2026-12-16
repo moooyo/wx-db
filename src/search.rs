@@ -40,6 +40,15 @@ pub struct MessageSearchQuery {
     pub limit: usize,
     pub relevance: bool,
     pub cursor: Option<String>,
+    #[serde(default)]
+    pub skip_facets: bool,
+}
+
+/// Cached ordinal -> identifier lookup maps for resolving Tantivy facet keys without scanning `messages`.
+#[derive(Debug, Clone, Default)]
+pub struct OrdMaps {
+    pub room_map: HashMap<u64, String>,
+    pub sender_map: HashMap<u64, String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -495,7 +504,16 @@ impl SearchReader {
         db: &ArchiveDb,
         q: &MessageSearchQuery,
     ) -> Result<MessageSearchResponse> {
-        execute_message_search(db, &self.messages, q)
+        execute_message_search(db, &self.messages, q, None)
+    }
+
+    pub fn search_messages_with_maps(
+        &self,
+        db: &ArchiveDb,
+        q: &MessageSearchQuery,
+        ord_maps: Option<&OrdMaps>,
+    ) -> Result<MessageSearchResponse> {
+        execute_message_search(db, &self.messages, q, ord_maps)
     }
 
     pub fn search_articles(
@@ -551,7 +569,7 @@ impl SearchReader {
             limit: 0,
             relevance: false,
         };
-        Ok(self.messages.search(&lex_q)?.total)
+        self.messages.count(&lex_q)
     }
 
     /// Count-only fast query against the moments lexical index.
@@ -567,7 +585,7 @@ impl SearchReader {
             limit: 0,
             ..Default::default()
         };
-        Ok(reader.search(&lex_q)?.total)
+        reader.count(&lex_q)
     }
 
     /// Count-only fast query against the articles lexical index.
@@ -580,7 +598,7 @@ impl SearchReader {
             limit: 0,
             ..Default::default()
         };
-        Ok(self.articles.search(&lex_q)?.total)
+        self.articles.count(&lex_q)
     }
 }
 
@@ -604,6 +622,7 @@ fn execute_message_search(
     db: &ArchiveDb,
     reader: &LexicalReadOnly,
     q: &MessageSearchQuery,
+    cached_maps: Option<&OrdMaps>,
 ) -> Result<MessageSearchResponse> {
     let limit = if q.limit == 0 { 30 } else { q.limit };
     if q.same_image {
@@ -643,7 +662,6 @@ fn execute_message_search(
     } else {
         reader.search_cursor(&lex_q, q.cursor.as_deref())?
     };
-    let (room_map, sender_map) = load_ord_maps(db)?;
 
     if q.same_image {
         if res.total > SAME_IMAGE_CANDIDATE_CAP {
@@ -679,66 +697,97 @@ fn execute_message_search(
         });
     }
 
-    // Disjunctive faceting: each facet dimension drops its own active filter so users
-    // can switch rooms/senders/months/kinds without clearing first.
-    let room_raw = if lex_q.room.is_some() {
-        let mut fq = lex_q.clone();
-        fq.room = None;
-        fq.limit = 0;
-        fq.relevance = false;
-        reader.search(&fq)?.facets
+    let facets = if q.skip_facets {
+        StructuredFacets::default()
     } else {
-        res.facets
-    };
-    let sender_raw = if lex_q.sender.is_some() {
-        let mut fq = lex_q.clone();
-        fq.sender = None;
-        fq.limit = 0;
-        fq.relevance = false;
-        reader.search(&fq)?.sender_facets
-    } else {
-        res.sender_facets
-    };
-    let month_facets = if lex_q.after.is_some() || lex_q.before.is_some() {
-        let mut fq = lex_q.clone();
-        fq.after = None;
-        fq.before = None;
-        fq.limit = 0;
-        fq.relevance = false;
-        reader.search(&fq)?.month_facets
-    } else {
-        res.month_facets
-    };
+        // Disjunctive faceting: each facet dimension drops its own active filter so users
+        // can switch rooms/senders/months/kinds without clearing first.
+        let room_raw = if lex_q.room.is_some() {
+            let mut fq = lex_q.clone();
+            fq.room = None;
+            fq.limit = 0;
+            fq.relevance = false;
+            reader.search(&fq)?.facets
+        } else {
+            res.facets
+        };
+        let sender_raw = if lex_q.sender.is_some() {
+            let mut fq = lex_q.clone();
+            fq.sender = None;
+            fq.limit = 0;
+            fq.relevance = false;
+            reader.search(&fq)?.sender_facets
+        } else {
+            res.sender_facets
+        };
+        let month_facets = if lex_q.after.is_some() || lex_q.before.is_some() {
+            let mut fq = lex_q.clone();
+            fq.after = None;
+            fq.before = None;
+            fq.limit = 0;
+            fq.relevance = false;
+            reader.search(&fq)?.month_facets
+        } else {
+            res.month_facets
+        };
 
-    let mut kind_facets = BTreeMap::new();
-    for k in ["body", "ocr", "voice", "forward", "file"] {
-        let mut fq = lex_q.clone();
-        fq.kind = Some(k.to_string());
-        fq.limit = 0;
-        fq.relevance = false;
-        if let Ok(kr) = reader.search(&fq) {
-            if kr.total > 0 {
-                kind_facets.insert(k.to_string(), kr.total);
+        let mut kind_facets = BTreeMap::new();
+        for k in ["body", "ocr", "voice", "forward", "file"] {
+            let mut fq = lex_q.clone();
+            fq.kind = Some(k.to_string());
+            fq.limit = 0;
+            fq.relevance = false;
+            if let Ok(cnt) = reader.count(&fq) {
+                if cnt > 0 {
+                    kind_facets.insert(k.to_string(), cnt);
+                }
             }
         }
-    }
 
-    let mut room_facets = BTreeMap::new();
-    for (ord, count) in room_raw {
-        let room_name = room_map
-            .get(&ord)
-            .cloned()
-            .unwrap_or_else(|| format!("ord:{ord}"));
-        room_facets.insert(room_name, count);
-    }
-    let mut sender_facets = BTreeMap::new();
-    for (ord, count) in sender_raw {
-        let sender_name = sender_map
-            .get(&ord)
-            .cloned()
-            .unwrap_or_else(|| format!("ord:{ord}"));
-        sender_facets.insert(sender_name, count);
-    }
+        let owned_maps;
+        let maps = match cached_maps {
+            Some(m) => m,
+            None => {
+                owned_maps = load_ord_maps_fast(db)?;
+                &owned_maps
+            }
+        };
+        let missing_any = room_raw.keys().any(|k| !maps.room_map.contains_key(k))
+            || sender_raw.keys().any(|k| !maps.sender_map.contains_key(k));
+        let fallback_maps;
+        let resolved_maps = if missing_any {
+            fallback_maps = load_ord_maps_full(db)?;
+            &fallback_maps
+        } else {
+            maps
+        };
+
+        let mut room_facets = BTreeMap::new();
+        for (ord, count) in room_raw {
+            let room_name = resolved_maps
+                .room_map
+                .get(&ord)
+                .cloned()
+                .unwrap_or_else(|| format!("ord:{ord}"));
+            room_facets.insert(room_name, count);
+        }
+        let mut sender_facets = BTreeMap::new();
+        for (ord, count) in sender_raw {
+            let sender_name = resolved_maps
+                .sender_map
+                .get(&ord)
+                .cloned()
+                .unwrap_or_else(|| format!("ord:{ord}"));
+            sender_facets.insert(sender_name, count);
+        }
+
+        StructuredFacets {
+            room: room_facets,
+            sender: sender_facets,
+            kind: kind_facets,
+            month: month_facets,
+        }
+    };
 
     let mut hits = Vec::with_capacity(res.hits.len());
     for hit in res.hits {
@@ -750,12 +799,7 @@ fn execute_message_search(
 
     Ok(MessageSearchResponse {
         total: res.total,
-        facets: StructuredFacets {
-            room: room_facets,
-            sender: sender_facets,
-            kind: kind_facets,
-            month: month_facets,
-        },
+        facets,
         hits,
         next_cursor: res.next_cursor,
     })
@@ -848,8 +892,52 @@ fn execute_article_search(
     })
 }
 
-fn load_ord_maps(db: &ArchiveDb) -> Result<(HashMap<u64, String>, HashMap<u64, String>)> {
+/// Fast ordinal lookup built purely from small metadata tables (`contacts`, `room_stats`,
+/// `room_members`) without scanning the multi-million-row `messages` table.
+pub fn load_ord_maps_fast(db: &ArchiveDb) -> Result<OrdMaps> {
     let mut room_map = HashMap::new();
+    let mut sender_map = HashMap::new();
+    if let Ok(mut stmt) = db.conn().prepare("SELECT handle FROM contacts") {
+        if let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                if let Ok(handle) = r.get::<_, String>(0) {
+                    let ord = stable_ord(&handle);
+                    room_map.entry(ord).or_insert_with(|| handle.clone());
+                    sender_map.entry(ord).or_insert(handle);
+                }
+            }
+        }
+    }
+    if let Ok(mut stmt) = db.conn().prepare("SELECT room_id FROM room_stats") {
+        if let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                if let Ok(room) = r.get::<_, String>(0) {
+                    let ord = stable_ord(&room);
+                    room_map.entry(ord).or_insert_with(|| room.clone());
+                    sender_map.entry(ord).or_insert(room);
+                }
+            }
+        }
+    }
+    if let Ok(mut stmt) = db.conn().prepare("SELECT DISTINCT member_id FROM room_members") {
+        if let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                if let Ok(member) = r.get::<_, String>(0) {
+                    sender_map.entry(stable_ord(&member)).or_insert(member);
+                }
+            }
+        }
+    }
+    Ok(OrdMaps {
+        room_map,
+        sender_map,
+    })
+}
+
+/// Complete ordinal lookup including a fallback scan over `messages` for any handles absent
+/// from `contacts` / `room_stats` / `room_members`.
+pub fn load_ord_maps_full(db: &ArchiveDb) -> Result<OrdMaps> {
+    let mut maps = load_ord_maps_fast(db)?;
     {
         // Loose index scan over `idx_messages_timeline(room_id, ...)` so distinct room lookup
         // runs in O(distinct_rooms * log N) milliseconds even on 10M+ message tables.
@@ -866,19 +954,18 @@ fn load_ord_maps(db: &ArchiveDb) -> Result<(HashMap<u64, String>, HashMap<u64, S
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let room: String = r.get(0)?;
-            room_map.insert(stable_ord(&room), room);
+            maps.room_map.entry(stable_ord(&room)).or_insert(room);
         }
     }
-    let mut sender_map = HashMap::new();
     {
         let mut stmt = db.conn().prepare("SELECT DISTINCT sender FROM messages")?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let sender: String = r.get(0)?;
-            sender_map.insert(stable_ord(&sender), sender);
+            maps.sender_map.entry(stable_ord(&sender)).or_insert(sender);
         }
     }
-    Ok((room_map, sender_map))
+    Ok(maps)
 }
 
 struct AttDocPart {

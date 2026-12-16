@@ -1189,6 +1189,223 @@ async fn web_redesign_api_endpoints_and_annotations() -> Result<()> {
 }
 
 #[tokio::test]
+async fn web_performance_caching_compression_thumbnails_and_fast_search() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = ArchiveDb::init(dir.path(), "wxid_perf")?;
+
+    // Create 3 test image blobs: large opaque PNG, small compact JPEG, and GIF.
+    let large_png = {
+        let mut img = image::RgbImage::new(600, 400);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8]);
+        }
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img).write_to(&mut buf, image::ImageFormat::Png)?;
+        buf.into_inner()
+    };
+    let (large_sha, _) = objects::put_bytes(db.paths(), &large_png)?;
+
+    let small_jpg = {
+        let mut img = image::RgbImage::new(80, 80);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = image::Rgb([(x * 3) as u8, (y * 3) as u8, 128]);
+        }
+        let mut buf = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 75);
+        enc.encode(img.as_raw(), 80, 80, image::ExtendedColorType::Rgb8)?;
+        buf
+    };
+    let (small_sha, _) = objects::put_bytes(db.paths(), &small_jpg)?;
+
+    let gif_bytes = {
+        let img = image::RgbaImage::from_pixel(320, 320, image::Rgba([20, 140, 220, 255]));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img).write_to(&mut buf, image::ImageFormat::Gif)?;
+        buf.into_inner()
+    };
+    let (gif_sha, _) = objects::put_bytes(db.paths(), &gif_bytes)?;
+
+    let mut records: Vec<IngestRecord> = Vec::new();
+    for i in 0..5 {
+        let room_id = format!("room_perf_{i}@chatroom");
+        records.push(IngestRecord::Contact(ContactInput {
+            handle: room_id.clone(),
+            kind: if i % 2 == 0 { "group" } else { "person" }.into(),
+            nickname: Some(format!("测试会话 {i}")),
+            announcement: Some("公告内容重复填充用于测试 HTTP 压缩效果 ".repeat(20)),
+            ..Default::default()
+        }));
+        records.push(IngestRecord::Message(MessageInput {
+            msg_key: format!("perf-m-{i}"),
+            source_key: None,
+            room_id,
+            sender: "wxid_perf".into(),
+            server_id: Some(1000 + i),
+            msg_type: 1,
+            sub_type: 0,
+            sent_ts: 1_700_000_100 + i * 10,
+            sort_seq: 0,
+            outgoing: true,
+            recalled: false,
+            text: format!("今天讨论性能调优与缓存策略 #{i}"),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![],
+        }));
+    }
+    for idx in 0..3 {
+        records.push(IngestRecord::Emoticon(wx_db::db::EmoticonInput {
+            md5: format!("em_md5_{idx}"),
+            package_id: Some("pkg_1".into()),
+            caption: Some(format!("表情 {idx}")),
+            emoticon_type: Some(1),
+            blob_sha256: Some(gif_sha.clone()),
+            cdn_url: None,
+            thumb_url: None,
+            encrypt_url: None,
+            aes_key: None,
+        }));
+    }
+    db.ingest_batch(&records)?;
+    search::rebuild(&db)?;
+    drop(db);
+
+    let router = web::build_router(dir.path().to_path_buf())?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    // reqwest client without auto-decompression so we can assert wire Content-Encoding headers.
+    let client = reqwest::Client::builder().no_gzip().build()?;
+
+    // 1. Immutable caching + ETag + 304 Not Modified on /blob/{sha}.
+    let blob_resp = client
+        .get(format!("http://{addr}/blob/{large_sha}?thumb=240"))
+        .header("Accept-Encoding", "zstd, gzip")
+        .send()
+        .await?;
+    assert_eq!(blob_resp.status(), 200);
+    assert_eq!(
+        blob_resp.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("private, max-age=31536000, immutable")
+    );
+    assert!(
+        blob_resp.headers().get("content-encoding").is_none(),
+        "binary /blob/* responses must not be double-compressed"
+    );
+    assert_eq!(
+        blob_resp.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        Some("image/jpeg")
+    );
+    let etag = blob_resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .expect("blob must include ETag")
+        .to_string();
+    let thumb_bytes = blob_resp.bytes().await?;
+    assert!(
+        thumb_bytes.len() < large_png.len(),
+        "lossy JPEG thumbnail ({}) must be smaller than original PNG ({})",
+        thumb_bytes.len(),
+        large_png.len()
+    );
+
+    let not_mod = client
+        .get(format!("http://{addr}/blob/{large_sha}?thumb=240"))
+        .header("If-None-Match", &etag)
+        .send()
+        .await?;
+    assert_eq!(not_mod.status(), 304);
+
+    // 2. Small JPEG must NOT be bloated by ?thumb=240.
+    let small_resp = client
+        .get(format!("http://{addr}/blob/{small_sha}?thumb=240"))
+        .send()
+        .await?;
+    assert_eq!(small_resp.status(), 200);
+    let small_thumb_bytes = small_resp.bytes().await?;
+    assert!(
+        small_thumb_bytes.len() <= small_jpg.len(),
+        "already-small JPEG ({}) must not inflate ({})",
+        small_jpg.len(),
+        small_thumb_bytes.len()
+    );
+
+    // 3. GIF thumbnail succeeds and produces a compact resized image.
+    let gif_thumb = client
+        .get(format!("http://{addr}/blob/{gif_sha}?thumb=240"))
+        .send()
+        .await?;
+    assert_eq!(gif_thumb.status(), 200);
+    let gif_thumb_bytes = gif_thumb.bytes().await?;
+    assert!(!gif_thumb_bytes.is_empty());
+
+    // 4. HTTP compression on JSON APIs (zstd & gzip).
+    let zstd_resp = client
+        .get(format!("http://{addr}/api/rooms?limit=10"))
+        .header("Accept-Encoding", "zstd, gzip")
+        .send()
+        .await?;
+    assert_eq!(zstd_resp.status(), 200);
+    assert_eq!(
+        zstd_resp.headers().get("content-encoding").and_then(|v| v.to_str().ok()),
+        Some("zstd")
+    );
+    let zstd_raw = zstd_resp.bytes().await?;
+    let decompressed = zstd::bulk::decompress(&zstd_raw, 1024 * 1024)?;
+    let rooms_json: serde_json::Value = serde_json::from_slice(&decompressed)?;
+    assert_eq!(rooms_json["total"], 5);
+    assert_eq!(rooms_json["items"].as_array().unwrap().len(), 5);
+
+    let gzip_resp = client
+        .get(format!("http://{addr}/api/rooms?kind=group&limit=2&cursor=1"))
+        .header("Accept-Encoding", "gzip")
+        .send()
+        .await?;
+    assert_eq!(gzip_resp.status(), 200);
+    assert_eq!(
+        gzip_resp.headers().get("content-encoding").and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    let gz_raw = gzip_resp.bytes().await?;
+    let mut gz_dec = flate2::read::GzDecoder::new(gz_raw.as_ref());
+    let mut gz_str = String::new();
+    std::io::Read::read_to_string(&mut gz_dec, &mut gz_str)?;
+    let paged_rooms: serde_json::Value = serde_json::from_str(&gz_str)?;
+    assert_eq!(paged_rooms["total"], 3);
+    assert_eq!(paged_rooms["items"].as_array().unwrap().len(), 2);
+
+    // 5. Search with facets=false skips facets & facet_titles while keeping exact hits/total.
+    let fast_search: serde_json::Value = client
+        .get(format!("http://{addr}/api/search?q=今天&limit=2&facets=false"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(fast_search["total"], 5);
+    assert_eq!(fast_search["hits"].as_array().unwrap().len(), 2);
+    assert!(fast_search["facets"]["room"].as_object().unwrap().is_empty());
+    assert!(fast_search["facets"]["kind"].as_object().unwrap().is_empty());
+    assert!(fast_search["facet_titles"].as_object().unwrap().is_empty());
+
+    // 6. Emoticon pagination (offset + limit).
+    let em_page: serde_json::Value = client
+        .get(format!("http://{addr}/api/emoticons?offset=1&limit=2"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(em_page.as_array().unwrap().len(), 2);
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn ios_rich_data_web_api_support() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let mut db = ArchiveDb::init(tmp.path(), "wxid_me")?;

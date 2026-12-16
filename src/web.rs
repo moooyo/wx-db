@@ -6,15 +6,16 @@
 //! Ledger endpoints are strictly read-only (CSV statements are imported via CLI).
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
+    io::Write as _,
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 
 use anyhow::Result;
 use axum::{
-    body::Bytes,
+    body::{self, Body, Bytes},
     extract::{Path as AxumPath, Query as AxumQuery, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
@@ -50,12 +51,21 @@ struct CachedLedger {
 }
 
 const STATUS_CACHE_TTL: Duration = Duration::from_secs(10);
+const SEARCH_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(5);
+const COMPRESS_MIN_BYTES: usize = 512;
+const COMPRESS_MAX_BYTES: usize = 16 * 1024 * 1024;
+const FACET_TITLES_TOP_N: usize = 64;
+
+type ContactDisplayMap = HashMap<String, (String, Option<String>)>;
 
 struct WebState {
     root: PathBuf,
     paths: ArchivePaths,
-    search: Mutex<Option<SearchReader>>,
+    search: RwLock<Option<SearchReader>>,
+    search_refreshed_at: Mutex<Instant>,
     contacts: Mutex<ContactIndex>,
+    contact_display_cache: RwLock<(i64, Arc<ContactDisplayMap>)>,
+    ord_maps_cache: RwLock<(i64, Arc<search::OrdMaps>)>,
     status_cache: tokio::sync::Mutex<Option<(Instant, crate::db::StatusSummary)>>,
     #[cfg(feature = "ledger")]
     ledger_cache: Mutex<Option<CachedLedger>>,
@@ -68,10 +78,14 @@ struct WebState {
 
 impl WebState {
     fn open(root: PathBuf, api_token: Option<String>) -> Result<Arc<Self>> {
+        ArchiveDb::ensure_web_read_indexes(&root);
         let paths = ArchivePaths::new(&root);
         let db = ArchiveDb::open_readonly(&root)?;
         let search = SearchReader::open(&paths, &db.meta().archive_uid).ok();
         let contacts = ContactIndex::load(db.conn())?;
+        let contact_max_ms = contacts.max_updated_ms();
+        let cmap = Arc::new(db.contact_display_map().unwrap_or_default());
+        let ord_maps = Arc::new(search::load_ord_maps_fast(&db).unwrap_or_default());
         let cleaned_token = api_token
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
@@ -80,8 +94,11 @@ impl WebState {
         Ok(Arc::new(Self {
             root,
             paths,
-            search: Mutex::new(search),
+            search: RwLock::new(search),
+            search_refreshed_at: Mutex::new(Instant::now()),
             contacts: Mutex::new(contacts),
+            contact_display_cache: RwLock::new((contact_max_ms, cmap)),
+            ord_maps_cache: RwLock::new((contact_max_ms, ord_maps)),
             status_cache: tokio::sync::Mutex::new(None),
             #[cfg(feature = "ledger")]
             ledger_cache: Mutex::new(None),
@@ -94,8 +111,25 @@ impl WebState {
     }
 
     fn refresh_search(&self) {
+        self.refresh_search_inner(false);
+    }
+
+    fn force_refresh_search(&self) {
+        self.refresh_search_inner(true);
+    }
+
+    fn refresh_search_inner(&self, force: bool) {
+        if !force {
+            let last = self
+                .search_refreshed_at
+                .lock()
+                .expect("search_refreshed_at lock");
+            if last.elapsed() < SEARCH_REFRESH_MIN_INTERVAL {
+                return;
+            }
+        }
         if let Ok(db) = ArchiveDb::open_readonly(&self.root) {
-            let mut guard = self.search.lock().expect("search lock");
+            let mut guard = self.search.write().expect("search write lock");
             match guard.as_mut() {
                 Some(r) => {
                     if r.refresh().is_err() {
@@ -106,24 +140,71 @@ impl WebState {
                     *guard = SearchReader::open(&self.paths, &db.meta().archive_uid).ok();
                 }
             }
+            *self
+                .search_refreshed_at
+                .lock()
+                .expect("search_refreshed_at lock") = Instant::now();
         }
     }
 
-    fn refresh_contacts(&self, db: &ArchiveDb) {
-        let latest: i64 = db
-            .conn()
+    fn contacts_latest_ms(db: &ArchiveDb) -> i64 {
+        db.conn()
             .query_row(
                 "SELECT COALESCE(MAX(updated_ms), 0) FROM contacts",
                 [],
                 |r| r.get(0),
             )
-            .unwrap_or(0);
+            .unwrap_or(0)
+    }
+
+    fn refresh_contacts(&self, db: &ArchiveDb) {
+        let latest = Self::contacts_latest_ms(db);
         let mut cidx = self.contacts.lock().expect("contacts lock");
         if latest != cidx.max_updated_ms() {
             if let Ok(reloaded) = ContactIndex::load(db.conn()) {
                 *cidx = reloaded;
             }
         }
+    }
+
+    fn cached_contact_display_map(&self, db: &ArchiveDb) -> Arc<ContactDisplayMap> {
+        let latest = Self::contacts_latest_ms(db);
+        {
+            let guard = self
+                .contact_display_cache
+                .read()
+                .expect("contact_display_cache read lock");
+            if guard.0 == latest {
+                return Arc::clone(&guard.1);
+            }
+        }
+        let fresh = Arc::new(db.contact_display_map().unwrap_or_default());
+        let mut guard = self
+            .contact_display_cache
+            .write()
+            .expect("contact_display_cache write lock");
+        *guard = (latest, Arc::clone(&fresh));
+        fresh
+    }
+
+    fn cached_ord_maps(&self, db: &ArchiveDb) -> Arc<search::OrdMaps> {
+        let latest = Self::contacts_latest_ms(db);
+        {
+            let guard = self
+                .ord_maps_cache
+                .read()
+                .expect("ord_maps_cache read lock");
+            if guard.0 == latest {
+                return Arc::clone(&guard.1);
+            }
+        }
+        let fresh = Arc::new(search::load_ord_maps_fast(db).unwrap_or_default());
+        let mut guard = self
+            .ord_maps_cache
+            .write()
+            .expect("ord_maps_cache write lock");
+        *guard = (latest, Arc::clone(&fresh));
+        fresh
     }
 
     #[cfg(feature = "ledger")]
@@ -162,7 +243,8 @@ pub fn build_router_with_token(root: PathBuf, api_token: Option<String>) -> Resu
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         loop {
             tick.tick().await;
-            bg.refresh_search();
+            let bg2 = Arc::clone(&bg);
+            let _ = tokio::task::spawn_blocking(move || bg2.force_refresh_search()).await;
         }
     });
 
@@ -220,6 +302,7 @@ pub fn build_router_with_token(root: PathBuf, api_token: Option<String>) -> Resu
             Arc::clone(&state),
             auth_middleware,
         ))
+        .layer(middleware::from_fn(compression_middleware))
         .layer(middleware::from_fn(security_headers_middleware))
         .with_state(state))
 }
@@ -267,6 +350,128 @@ async fn spa_fallback(req: Request) -> Response {
         return resp;
     }
     serve_index().await
+}
+
+async fn compression_middleware(req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    let skip = path.starts_with("/blob/");
+    let accept_enc = if skip {
+        None
+    } else {
+        req.headers()
+            .get(header::ACCEPT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .and_then(pick_encoding)
+    };
+
+    let resp = next.run(req).await;
+    let Some(encoding) = accept_enc else {
+        return resp;
+    };
+    if resp.status() != StatusCode::OK || resp.headers().contains_key(header::CONTENT_ENCODING) {
+        return resp;
+    }
+    let is_compressible = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.starts_with("application/json")
+                || ct.starts_with("application/javascript")
+                || ct.starts_with("text/")
+                || ct.starts_with("image/svg+xml")
+        });
+    if !is_compressible {
+        return resp;
+    }
+
+    let (mut parts, body) = resp.into_parts();
+    let Ok(bytes) = body::to_bytes(body, COMPRESS_MAX_BYTES).await else {
+        return Response::from_parts(parts, Body::empty());
+    };
+    if bytes.len() < COMPRESS_MIN_BYTES {
+        parts
+            .headers
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+        return Response::from_parts(parts, Body::from(bytes));
+    }
+
+    let compressed = match encoding {
+        "zstd" => zstd::bulk::compress(&bytes, 3).ok(),
+        "gzip" => {
+            let mut enc =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            if enc.write_all(&bytes).is_ok() {
+                enc.finish().ok()
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    match compressed {
+        Some(out) if out.len() < bytes.len() => {
+            parts
+                .headers
+                .insert(header::CONTENT_ENCODING, HeaderValue::from_static(encoding));
+            parts
+                .headers
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(out.len()));
+            append_vary_accept_encoding(&mut parts.headers);
+            Response::from_parts(parts, Body::from(out))
+        }
+        _ => {
+            parts
+                .headers
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+            Response::from_parts(parts, Body::from(bytes))
+        }
+    }
+}
+
+fn pick_encoding(accept_encoding: &str) -> Option<&'static str> {
+    let mut has_zstd = false;
+    let mut has_gzip = false;
+    for item in accept_encoding.split(',') {
+        let mut parts = item.trim().split(';');
+        let enc = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+        let rejected = parts.any(|p| {
+            let p = p.trim();
+            p.strip_prefix("q=")
+                .and_then(|q| q.parse::<f32>().ok())
+                .is_some_and(|v| v <= 0.0)
+        });
+        if rejected {
+            continue;
+        }
+        if enc == "zstd" {
+            has_zstd = true;
+        } else if enc == "gzip" {
+            has_gzip = true;
+        }
+    }
+    if has_zstd {
+        Some("zstd")
+    } else if has_gzip {
+        Some("gzip")
+    } else {
+        None
+    }
+}
+
+fn append_vary_accept_encoding(headers: &mut HeaderMap) {
+    match headers.get(header::VARY).and_then(|v| v.to_str().ok()) {
+        Some(existing) if existing.to_ascii_lowercase().contains("accept-encoding") => {}
+        Some(existing) => {
+            if let Ok(val) = HeaderValue::from_str(&format!("{existing}, Accept-Encoding")) {
+                headers.insert(header::VARY, val);
+            }
+        }
+        None => {
+            headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        }
+    }
 }
 
 async fn security_headers_middleware(req: Request, next: Next) -> Response {
@@ -537,7 +742,7 @@ async fn api_status(State(st): State<Arc<WebState>>) -> Response {
 
     match summary_res {
         Ok(v) => {
-            let search_available = st.search.lock().expect("search lock").is_some();
+            let search_available = st.search.read().expect("search read lock").is_some();
             let index_state = if !search_available {
                 "unavailable"
             } else if v.index_dirty > 0 {
@@ -604,6 +809,29 @@ async fn api_rooms(
             Ok(d) => d,
             Err(e) => return err_resp(e),
         };
+        let query = p.q.as_deref().map(str::trim).unwrap_or("");
+        let offset = p.cursor.unwrap_or(0);
+        let limit = p.limit.unwrap_or(200).clamp(1, 1000);
+        let pinned_only = p.pinned == Some(1);
+
+        if query.is_empty() {
+            let (total, page) = match db.list_rooms_page(p.kind.as_deref(), pinned_only, offset, limit) {
+                Ok(v) => v,
+                Err(e) => return err_resp(e),
+            };
+            let next_cursor = if offset + page.len() < total {
+                Some((offset + page.len()).to_string())
+            } else {
+                None
+            };
+            return Json(serde_json::json!({
+                "total": total,
+                "items": page,
+                "next_cursor": next_cursor,
+            }))
+            .into_response();
+        }
+
         st.refresh_contacts(&db);
         let mut rooms = match db.list_rooms(50_000) {
             Ok(v) => v,
@@ -613,47 +841,42 @@ async fn api_rooms(
         if let Some(kind) = p.kind.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != "all") {
             rooms.retain(|r| r.kind == kind);
         }
-        if p.pinned == Some(1) {
+        if pinned_only {
             rooms.retain(|r| r.pinned_ts.is_some_and(|t| t > 0));
         }
 
-        let query = p.q.as_deref().map(str::trim).unwrap_or("");
-        if !query.is_empty() {
-            let matched = st.contacts.lock().expect("contacts lock").match_rooms(query);
-            let q_lower = query.to_lowercase();
-            let mut ranked: Vec<(u8, crate::db::RoomSummary)> = Vec::new();
-            for mut r in rooms {
-                if let Some((grp, field, text)) = matched.get(&r.room_id) {
-                    r.match_info = Some(RoomMatchInfo {
-                        field: field.clone(),
-                        text: text.clone(),
-                    });
-                    ranked.push((*grp, r));
-                } else if r.title.to_lowercase().contains(&q_lower)
-                    || r.room_id.to_lowercase().contains(&q_lower)
-                {
-                    r.match_info = Some(RoomMatchInfo {
-                        field: "title".into(),
-                        text: r.title.clone(),
-                    });
-                    ranked.push((0, r));
-                }
+        let matched = st.contacts.lock().expect("contacts lock").match_rooms(query);
+        let q_lower = query.to_lowercase();
+        let mut ranked: Vec<(u8, crate::db::RoomSummary)> = Vec::new();
+        for mut r in rooms {
+            if let Some((grp, field, text)) = matched.get(&r.room_id) {
+                r.match_info = Some(RoomMatchInfo {
+                    field: field.clone(),
+                    text: text.clone(),
+                });
+                ranked.push((*grp, r));
+            } else if r.title.to_lowercase().contains(&q_lower)
+                || r.room_id.to_lowercase().contains(&q_lower)
+            {
+                r.match_info = Some(RoomMatchInfo {
+                    field: "title".into(),
+                    text: r.title.clone(),
+                });
+                ranked.push((0, r));
             }
-            ranked.sort_by(|a, b| {
-                a.0.cmp(&b.0)
-                    .then_with(|| {
-                        let pa = a.1.pinned_ts.unwrap_or(0) > 0;
-                        let pb = b.1.pinned_ts.unwrap_or(0) > 0;
-                        pb.cmp(&pa)
-                    })
-                    .then_with(|| b.1.last_ts.cmp(&a.1.last_ts))
-            });
-            rooms = ranked.into_iter().map(|(_, r)| r).collect();
         }
+        ranked.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| {
+                    let pa = a.1.pinned_ts.unwrap_or(0) > 0;
+                    let pb = b.1.pinned_ts.unwrap_or(0) > 0;
+                    pb.cmp(&pa)
+                })
+                .then_with(|| b.1.last_ts.cmp(&a.1.last_ts))
+        });
+        rooms = ranked.into_iter().map(|(_, r)| r).collect();
 
         let total = rooms.len();
-        let offset = p.cursor.unwrap_or(0);
-        let limit = p.limit.unwrap_or(200).clamp(1, 1000);
         let page: Vec<_> = rooms.into_iter().skip(offset).take(limit).collect();
         let next_cursor = if offset + page.len() < total {
             Some((offset + page.len()).to_string())
@@ -740,6 +963,7 @@ struct SearchParams {
     limit: Option<usize>,
     relevance: Option<bool>,
     cursor: Option<String>,
+    facets: Option<bool>,
 }
 
 async fn api_search(
@@ -752,6 +976,7 @@ async fn api_search(
             Err(e) => return err_resp(e),
         };
         let text = p.q.unwrap_or_default();
+        let skip_facets = p.facets == Some(false);
         let q = MessageSearchQuery {
             text: text.clone(),
             room: p.room,
@@ -765,13 +990,19 @@ async fn api_search(
             limit: p.limit.unwrap_or(30),
             relevance: p.relevance.unwrap_or(false),
             cursor: p.cursor,
+            skip_facets,
         };
 
         let result = if text.trim().is_empty() {
             db.filter_messages(&q)
         } else {
             st.refresh_search();
-            let guard = st.search.lock().expect("search lock");
+            let ord_maps = if skip_facets {
+                None
+            } else {
+                Some(st.cached_ord_maps(&db))
+            };
+            let guard = st.search.read().expect("search read lock");
             let Some(reader) = guard.as_ref() else {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -779,12 +1010,12 @@ async fn api_search(
                 )
                     .into_response();
             };
-            reader.search_messages(&db, &q)
+            reader.search_messages_with_maps(&db, &q, ord_maps.as_deref())
         };
 
         match result {
             Ok(v) => {
-                let cmap = db.contact_display_map().unwrap_or_default();
+                let cmap = st.cached_contact_display_map(&db);
                 let hits: Vec<WebSearchHit> = v
                     .hits
                     .into_iter()
@@ -801,10 +1032,23 @@ async fn api_search(
                     })
                     .collect();
                 let mut facet_titles: HashMap<String, String> = HashMap::new();
-                for k in v.facets.room.keys().chain(v.facets.sender.keys()) {
-                    facet_titles
-                        .entry(k.clone())
-                        .or_insert_with(|| resolve_contact(&cmap, k).0);
+                if !skip_facets {
+                    let mut top_rooms: Vec<(&String, usize)> =
+                        v.facets.room.iter().map(|(k, &c)| (k, c)).collect();
+                    top_rooms.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
+                    for (k, _) in top_rooms.into_iter().take(FACET_TITLES_TOP_N) {
+                        facet_titles
+                            .entry(k.clone())
+                            .or_insert_with(|| resolve_contact(&cmap, k).0);
+                    }
+                    let mut top_senders: Vec<(&String, usize)> =
+                        v.facets.sender.iter().map(|(k, &c)| (k, c)).collect();
+                    top_senders.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
+                    for (k, _) in top_senders.into_iter().take(FACET_TITLES_TOP_N) {
+                        facet_titles
+                            .entry(k.clone())
+                            .or_insert_with(|| resolve_contact(&cmap, k).0);
+                    }
                 }
                 Json(serde_json::json!({
                     "total": v.total,
@@ -846,6 +1090,7 @@ async fn api_search_counts(
             limit: 1,
             relevance: false,
             cursor: None,
+            skip_facets: true,
         };
 
         // 1. Messages, Images, Files counts
@@ -861,7 +1106,7 @@ async fn api_search_counts(
             (msgs, imgs, fls)
         } else {
             st.refresh_search();
-            let guard = st.search.lock().expect("search lock");
+            let guard = st.search.read().expect("search read lock");
             let Some(reader) = guard.as_ref() else {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -914,7 +1159,7 @@ async fn api_search_counts(
                 .max(0) as usize;
             (mom, art)
         } else {
-            let guard = st.search.lock().expect("search lock");
+            let guard = st.search.read().expect("search read lock");
             if let Some(reader) = guard.as_ref() {
                 let mom = reader
                     .count_moments(&MomentSearchQuery {
@@ -945,7 +1190,9 @@ async fn api_search_counts(
         };
 
         // 4. Ledger count (transfers + cached ledger settlements matching q/time)
-        let mut ledger_cnt = count_matching_transfers(&db, trimmed, p.after, p.before).unwrap_or(0);
+        let cmap = st.cached_contact_display_map(&db);
+        let mut ledger_cnt =
+            count_matching_transfers(&db, &cmap, trimmed, p.after, p.before).unwrap_or(0);
         #[cfg(feature = "ledger")]
         if let Ok(rep) = st.cached_ledger_report(&db) {
             let q_low = trimmed.to_lowercase();
@@ -999,41 +1246,30 @@ async fn api_search_counts(
 
 fn count_matching_transfers(
     db: &ArchiveDb,
+    cmap: &ContactDisplayMap,
     q: &str,
     after: Option<i64>,
     before: Option<i64>,
 ) -> Result<usize> {
-    let rows = db.list_transfers(5_000)?;
-    let cmap = db.contact_display_map().unwrap_or_default();
+    let rows = db.list_transfers_filtered(None, after, before, 5_000)?;
     let q_low = q.to_lowercase();
     let mut cnt = 0usize;
     for t in rows {
-        let ts = t.begin_ts.unwrap_or(0);
-        if let Some(a) = after {
-            if ts < a {
-                continue;
-            }
-        }
-        if let Some(b) = before {
-            if ts >= b {
-                continue;
-            }
-        }
         if !q_low.is_empty() {
             let room_t = t
                 .room_id
                 .as_deref()
-                .map(|r| resolve_contact(&cmap, r).0.to_lowercase())
+                .map(|r| resolve_contact(cmap, r).0.to_lowercase())
                 .unwrap_or_default();
             let payer_n = t
                 .payer
                 .as_deref()
-                .map(|u| resolve_contact(&cmap, u).0.to_lowercase())
+                .map(|u| resolve_contact(cmap, u).0.to_lowercase())
                 .unwrap_or_default();
             let recv_n = t
                 .receiver
                 .as_deref()
-                .map(|u| resolve_contact(&cmap, u).0.to_lowercase())
+                .map(|u| resolve_contact(cmap, u).0.to_lowercase())
                 .unwrap_or_default();
             let memo = t.memo.as_deref().unwrap_or("").to_lowercase();
             let amt = t.amount.as_deref().unwrap_or("").to_lowercase();
@@ -1080,7 +1316,7 @@ async fn api_saved_searches_list(State(st): State<Arc<WebState>>) -> Response {
             Err(e) => return err_resp(e),
         };
         st.refresh_search();
-        let guard = st.search.lock().expect("search lock");
+        let guard = st.search.read().expect("search read lock");
         let reader = guard.as_ref();
 
         let out: Vec<serde_json::Value> = rows
@@ -1112,6 +1348,7 @@ async fn api_saved_searches_list(State(st): State<Arc<WebState>>) -> Response {
                     limit: 1,
                     relevance: false,
                     cursor: None,
+                    skip_facets: true,
                 };
                 let new_count = if row.q.trim().is_empty() {
                     db.filter_messages(&mq).map(|r| r.total).unwrap_or(0)
@@ -1377,7 +1614,7 @@ async fn api_article_search(
         }
 
         st.refresh_search();
-        let guard = st.search.lock().expect("search lock");
+        let guard = st.search.read().expect("search read lock");
         let Some(reader) = guard.as_ref() else {
             return (StatusCode::SERVICE_UNAVAILABLE, "search index unavailable").into_response();
         };
@@ -1436,7 +1673,7 @@ async fn api_article_import_mhtml(State(st): State<Arc<WebState>>, body: Bytes) 
             let mut db = ArchiveDb::open(&st.root)?;
             article_import::import_bytes(&mut db, &body, true, None, None, true)
         })();
-        st.refresh_search();
+        st.force_refresh_search();
         match res {
             Ok(v) => Json(v).into_response(),
             Err(e) => err_resp(e),
@@ -1465,8 +1702,8 @@ async fn api_message_get(
                 anyhow::bail!("message {id} not found");
             };
             let rows = vec![row];
-            let cmap = db.contact_display_map()?;
-            let tmap = db.transfer_status_map().unwrap_or_default();
+            let cmap = st.cached_contact_display_map(&db);
+            let tmap = db.transfer_statuses_for_messages(&rows).unwrap_or_default();
             let smap = db.message_sticker_blobs(&rows).unwrap_or_default();
             let rmap = db.message_reply_previews(&rows).unwrap_or_default();
             let amap = db.message_article_refs(&rows).unwrap_or_default();
@@ -1490,8 +1727,8 @@ async fn api_message_context(
     run_blocking(move || {
         match ArchiveDb::open_readonly(&st.root).and_then(|db| {
             let rows = db.message_context(id, p.before.unwrap_or(20), p.after.unwrap_or(20))?;
-            let cmap = db.contact_display_map()?;
-            let tmap = db.transfer_status_map().unwrap_or_default();
+            let cmap = st.cached_contact_display_map(&db);
+            let tmap = db.transfer_statuses_for_messages(&rows).unwrap_or_default();
             let smap = db.message_sticker_blobs(&rows).unwrap_or_default();
             let rmap = db.message_reply_previews(&rows).unwrap_or_default();
             let amap = db.message_article_refs(&rows).unwrap_or_default();
@@ -1551,8 +1788,8 @@ async fn api_room_messages(
             } else {
                 db.room_messages_filtered(&room_id, p.sender.as_deref(), before_cursor, lim)?
             };
-            let cmap = db.contact_display_map()?;
-            let tmap = db.transfer_status_map().unwrap_or_default();
+            let cmap = st.cached_contact_display_map(&db);
+            let tmap = db.transfer_statuses_for_messages(&rows).unwrap_or_default();
             let smap = db.message_sticker_blobs(&rows).unwrap_or_default();
             let rmap = db.message_reply_previews(&rows).unwrap_or_default();
             let amap = db.message_article_refs(&rows).unwrap_or_default();
@@ -1741,6 +1978,7 @@ async fn api_emoticon_packages(State(st): State<Arc<WebState>>) -> Response {
 #[derive(Deserialize)]
 struct EmoticonParams {
     package_id: Option<String>,
+    offset: Option<usize>,
     limit: Option<usize>,
 }
 
@@ -1749,9 +1987,13 @@ async fn api_emoticons(
     AxumQuery(p): AxumQuery<EmoticonParams>,
 ) -> Response {
     run_blocking(move || {
-        match ArchiveDb::open_readonly(&st.root)
-            .and_then(|db| db.list_emoticons(p.package_id.as_deref(), p.limit.unwrap_or(200)))
-        {
+        match ArchiveDb::open_readonly(&st.root).and_then(|db| {
+            db.list_emoticons_page(
+                p.package_id.as_deref(),
+                p.offset.unwrap_or(0),
+                p.limit.unwrap_or(200),
+            )
+        }) {
             Ok(v) => Json(v).into_response(),
             Err(e) => err_resp(e),
         }
@@ -1948,7 +2190,7 @@ async fn api_moments(
     run_blocking(move || {
         match ArchiveDb::open_readonly(&st.root).and_then(|db| {
             let rows = db.list_moments(p.before_ts, p.limit.unwrap_or(40))?;
-            let cmap = db.contact_display_map()?;
+            let cmap = st.cached_contact_display_map(&db);
             Ok(rows
                 .into_iter()
                 .map(|m| enrich_moment(m, &cmap))
@@ -2021,7 +2263,7 @@ async fn api_moments_search(
                     cur_ts,
                     lim + 1
                 ])?;
-                let cmap = db.contact_display_map().unwrap_or_default();
+                let cmap = st.cached_contact_display_map(&db);
                 let mut hits = Vec::new();
                 let mut has_more = false;
                 while let Some(r) = rows.next()? {
@@ -2066,7 +2308,7 @@ async fn api_moments_search(
         }
 
         st.refresh_search();
-        let guard = st.search.lock().expect("search lock");
+        let guard = st.search.read().expect("search read lock");
         let Some(reader) = guard.as_ref() else {
             return (StatusCode::SERVICE_UNAVAILABLE, "search index unavailable").into_response();
         };
@@ -2080,7 +2322,7 @@ async fn api_moments_search(
         };
         match reader.search_moments_query(&db, &mq) {
             Ok(v) => {
-                let cmap = db.contact_display_map().unwrap_or_default();
+                let cmap = st.cached_contact_display_map(&db);
                 let hits: Vec<WebMomentRow> = v
                     .hits
                     .into_iter()
@@ -2188,8 +2430,8 @@ async fn api_transfers(
             .unwrap_or_default();
 
         match ArchiveDb::open_readonly(&st.root).and_then(|db| {
-            let rows = db.list_transfers(10_000)?;
-            let cmap = db.contact_display_map().unwrap_or_default();
+            let rows = db.list_transfers_filtered(kind_filter, p.after, p.before, 10_000)?;
+            let cmap = st.cached_contact_display_map(&db);
             let account = db.meta().account.clone();
             let mut filtered: Vec<WebTransferRow> = Vec::new();
             let mut in_count = 0usize;
@@ -2198,22 +2440,6 @@ async fn api_transfers(
             let mut out_sum_cents = 0i64;
 
             for t in rows {
-                if let Some(kf) = kind_filter {
-                    if t.kind != kf {
-                        continue;
-                    }
-                }
-                let ts = t.begin_ts.unwrap_or(0);
-                if let Some(a) = p.after {
-                    if ts < a {
-                        continue;
-                    }
-                }
-                if let Some(b) = p.before {
-                    if ts >= b {
-                        continue;
-                    }
-                }
                 let room_title = t.room_id.as_deref().map(|r| resolve_contact(&cmap, r).0);
                 let payer_name = t.payer.as_deref().map(|u| resolve_contact(&cmap, u).0);
                 let receiver_name = t.receiver.as_deref().map(|u| resolve_contact(&cmap, u).0);
@@ -2786,7 +3012,7 @@ async fn api_annotate(State(st): State<Arc<WebState>>, Json(body): Json<Annotate
             search::sync_dirty(&db)?;
             Ok(())
         })();
-        st.refresh_search();
+        st.force_refresh_search();
         match res {
             Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
             Err(e) => err_resp(e),
@@ -2846,7 +3072,7 @@ async fn api_purge_record(
             search::sync_dirty(&db)?;
             Ok(rep)
         })();
-        st.refresh_search();
+        st.force_refresh_search();
         match res {
             Ok(v) => Json(v).into_response(),
             Err(e) => err_resp(e),

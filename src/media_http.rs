@@ -59,6 +59,22 @@ impl MediaType {
 /// (`200 OK`, `206 Partial Content`, `416 Range Not Satisfiable`) with bounded
 /// per-stream memory.
 pub async fn stream(file: std::fs::File, headers: HeaderMap) -> Response {
+    stream_with_etag(file, headers, None).await
+}
+
+/// Streams a read-only content-addressed blob with immutable private caching and
+/// optional `ETag` / `If-None-Match` (`304 Not Modified`) handling.
+pub async fn stream_with_etag(
+    file: std::fs::File,
+    headers: HeaderMap,
+    etag: Option<&str>,
+) -> Response {
+    if let Some(tag) = etag {
+        if if_none_match_matches(&headers, tag) {
+            return not_modified_response(tag);
+        }
+    }
+
     let mut file = tokio::fs::File::from_std(file);
 
     let meta = match file.metadata().await {
@@ -121,14 +137,54 @@ pub async fn stream(file: std::fs::File, headers: HeaderMap) -> Response {
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
         )
+        .header(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=31536000, immutable"),
+        )
         .header(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"))
         .header(header::CONTENT_LENGTH, HeaderValue::from(content_len));
+
+    if let Some(tag) = etag {
+        if let Ok(val) = HeaderValue::from_str(tag) {
+            builder = builder.header(header::ETAG, val);
+        }
+    }
 
     if let Some(cr) = content_range {
         builder = builder.header(header::CONTENT_RANGE, cr);
     }
 
     builder.body(body).unwrap_or_else(|_| internal_error())
+}
+
+fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
+    let Some(raw) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    raw.split(',').any(|part| {
+        let p = part.trim();
+        p == "*" || p == etag || p.strip_prefix("W/") == Some(etag)
+    })
+}
+
+fn not_modified_response(etag: &str) -> Response {
+    let mut builder = Response::builder()
+        .status(StatusCode::NOT_MODIFIED)
+        .header(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=31536000, immutable"),
+        )
+        .header(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+    if let Ok(val) = HeaderValue::from_str(etag) {
+        builder = builder.header(header::ETAG, val);
+    }
+    builder.body(Body::empty()).unwrap_or_else(|_| internal_error())
 }
 
 fn internal_error() -> Response {

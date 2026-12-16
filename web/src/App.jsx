@@ -130,7 +130,7 @@ export function App() {
           <ArticlesPage articleId={route.articleId} showToast={showToast} />
         )}
         {route.page === 'ledger' && <LedgerPage subroute={route.subroute} showToast={showToast} />}
-        {route.page === 'archive' && <ArchivePage />}
+        {route.page === 'archive' && <ArchivePage onOpenLightbox={setLightbox} />}
       </div>
 
       <Lightbox

@@ -149,6 +149,8 @@ CREATE TABLE message_attachments (
     PRIMARY KEY (message_id, slot)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX idx_att_blob ON message_attachments (blob_sha256) WHERE blob_sha256 IS NOT NULL;
+CREATE INDEX idx_att_msg_role ON message_attachments (message_id, role);
+CREATE INDEX idx_att_role_msg ON message_attachments (role, message_id);
 
 CREATE TABLE articles (
     id             INTEGER PRIMARY KEY,
@@ -170,6 +172,7 @@ CREATE TABLE articles (
     updated_ms     INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX idx_articles_state ON articles (capture_state, updated_ms);
+CREATE INDEX idx_articles_updated ON articles (updated_ms DESC, id DESC);
 
 CREATE TABLE article_refs (
     article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
@@ -222,6 +225,8 @@ CREATE TABLE transfers (
     updated_ms    INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX idx_transfers_room_srv ON transfers (room_id, server_id) WHERE server_id IS NOT NULL;
+CREATE INDEX idx_transfers_ts ON transfers (begin_ts DESC);
+CREATE INDEX idx_transfers_kind_ts ON transfers (kind, begin_ts DESC);
 
 CREATE TABLE friend_requests (
     id          INTEGER PRIMARY KEY,
@@ -287,6 +292,8 @@ CREATE TABLE emoticons (
     updated_ms    INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX idx_emoticons_pkg ON emoticons (package_id) WHERE package_id IS NOT NULL;
+CREATE INDEX idx_emoticons_blob_upd ON emoticons (updated_ms DESC) WHERE blob_sha256 IS NOT NULL;
+CREATE INDEX idx_emoticons_updated ON emoticons (updated_ms DESC);
 
 CREATE TABLE purge_blocklist (
     entity_kind TEXT NOT NULL,
@@ -1570,10 +1577,8 @@ impl ArchiveDb {
         let mut rows = stmt.query(params)?;
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
-            let id: i64 = r.get(0)?;
-            let attachments = self.attachments_for_message(id)?;
             out.push(MessageRow {
-                id,
+                id: r.get(0)?,
                 msg_key: r.get(1)?,
                 room_id: r.get(2)?,
                 sender: r.get(3)?,
@@ -1589,10 +1594,67 @@ impl ArchiveDb {
                 forwarded_json: r.get(13)?,
                 note: r.get(14)?,
                 tags_json: r.get(15)?,
-                attachments,
+                attachments: Vec::new(),
             });
         }
+        if !out.is_empty() {
+            let ids: Vec<i64> = out.iter().map(|m| m.id).collect();
+            let mut by_msg = self.attachments_for_messages(&ids)?;
+            for m in &mut out {
+                if let Some(atts) = by_msg.remove(&m.id) {
+                    m.attachments = atts;
+                }
+            }
+        }
         Ok(out)
+    }
+
+    /// Batch-fetch attachments for a slice of message IDs in a single query instead of N+1.
+    pub fn attachments_for_messages(
+        &self,
+        message_ids: &[i64],
+    ) -> Result<HashMap<i64, Vec<AttachmentRow>>> {
+        let mut by_msg: HashMap<i64, Vec<AttachmentRow>> = HashMap::new();
+        if message_ids.is_empty() {
+            return Ok(by_msg);
+        }
+        for chunk in message_ids.chunks(500) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT ma.message_id, ma.slot, ma.role, ma.quality, ma.blob_sha256, ma.thumb_sha256,
+                        ma.filename, ma.duration_ms, ma.width, ma.height,
+                        b.status, b.mime, b.bytes, b.enrich_model, b.ocr_text, b.transcript_text,
+                        b.transcript_segments_json
+                 FROM message_attachments ma
+                 LEFT JOIN blobs b ON b.sha256 = ma.blob_sha256
+                 WHERE ma.message_id IN ({placeholders})
+                 ORDER BY ma.message_id, ma.slot"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+            while let Some(r) = rows.next()? {
+                let mid: i64 = r.get(0)?;
+                by_msg.entry(mid).or_default().push(AttachmentRow {
+                    slot: r.get(1)?,
+                    role: r.get(2)?,
+                    quality: r.get(3)?,
+                    blob_sha256: r.get(4)?,
+                    thumb_sha256: r.get(5)?,
+                    filename: r.get(6)?,
+                    duration_ms: r.get(7)?,
+                    width: r.get(8)?,
+                    height: r.get(9)?,
+                    blob_status: r.get(10)?,
+                    mime: r.get(11)?,
+                    bytes: r.get(12)?,
+                    enrich_model: r.get(13)?,
+                    ocr_text: r.get(14)?,
+                    transcript_text: r.get(15)?,
+                    transcript_segments_json: r.get(16)?,
+                });
+            }
+        }
+        Ok(by_msg)
     }
 
     pub fn attachments_for_message(&self, message_id: i64) -> Result<Vec<AttachmentRow>> {
@@ -1641,155 +1703,201 @@ impl ArchiveDb {
             .unwrap_or(false)
     }
 
-    pub fn list_rooms(&self, limit: usize) -> Result<Vec<RoomSummary>> {
-        let sql = if self.has_room_stats() {
-            "SELECT rs.room_id,
-                    COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), rs.room_id) AS title,
-                    COALESCE(c.kind, 'person') AS kind,
-                    c.avatar_sha256,
-                    c.announcement,
-                    c.announcement_editor,
-                    c.announcement_ts,
-                    c.owner,
-                    c.signature,
-                    c.region,
-                    c.labels_json,
-                    c.pinned_ts,
-                    COALESCE(c.is_hidden, 0) AS is_hidden,
-                    c.draft,
-                    (SELECT COUNT(*) FROM room_members rm WHERE rm.room_id = rs.room_id) AS member_count,
-                    rs.msg_count,
-                    (SELECT MIN(fm.sent_ts) FROM messages fm WHERE fm.room_id = rs.room_id) AS first_ts,
-                    rs.last_ts,
-                    (SELECT CASE
-                              WHEN lm.text != '' THEN lm.text
-                              ELSE (SELECT CASE ma.role
-                                      WHEN 'image' THEN '[图片]'
-                                      WHEN 'voice' THEN '[语音]'
-                                      WHEN 'video' THEN '[视频]'
-                                      WHEN 'file'  THEN COALESCE('[文件] ' || ma.filename, '[文件]')
-                                      ELSE ''
-                                    END
-                                    FROM message_attachments ma
-                                    WHERE ma.message_id = lm.id
-                                    ORDER BY ma.slot LIMIT 1)
-                            END
-                     FROM messages lm
-                     WHERE lm.room_id = rs.room_id
-                     ORDER BY lm.sent_ts DESC, lm.sort_seq DESC, lm.id DESC
-                     LIMIT 1) AS last_preview,
-                    (SELECT COALESCE(NULLIF(sc.remark,''), NULLIF(sc.nickname,''), lm.sender)
-                     FROM messages lm
-                     LEFT JOIN contacts sc ON sc.handle = lm.sender
-                     WHERE lm.room_id = rs.room_id
-                     ORDER BY lm.sent_ts DESC, lm.sort_seq DESC, lm.id DESC
-                     LIMIT 1) AS last_sender_name,
-                    (SELECT lm.msg_type
-                     FROM messages lm
-                     WHERE lm.room_id = rs.room_id
-                     ORDER BY lm.sent_ts DESC, lm.sort_seq DESC, lm.id DESC
-                     LIMIT 1) AS last_msg_type
-             FROM room_stats rs
-             LEFT JOIN contacts c ON c.handle = rs.room_id
-             WHERE rs.msg_count > 0
-             ORDER BY (CASE WHEN c.pinned_ts IS NOT NULL AND c.pinned_ts > 0 THEN 1 ELSE 0 END) DESC,
-                      COALESCE(c.pinned_ts, 0) DESC,
-                      rs.last_ts DESC
-             LIMIT ?1"
-        } else {
-            "SELECT m.room_id,
-                    COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.room_id) AS title,
-                    COALESCE(c.kind, 'person') AS kind,
-                    c.avatar_sha256,
-                    c.announcement,
-                    c.announcement_editor,
-                    c.announcement_ts,
-                    c.owner,
-                    c.signature,
-                    c.region,
-                    c.labels_json,
-                    c.pinned_ts,
-                    COALESCE(c.is_hidden, 0) AS is_hidden,
-                    c.draft,
-                    (SELECT COUNT(*) FROM room_members rm WHERE rm.room_id = m.room_id) AS member_count,
-                    COUNT(*) AS msg_count,
-                    MIN(m.sent_ts) AS first_ts,
-                    MAX(m.sent_ts) AS last_ts,
-                    (SELECT CASE
-                              WHEN lm.text != '' THEN lm.text
-                              ELSE (SELECT CASE ma.role
-                                      WHEN 'image' THEN '[图片]'
-                                      WHEN 'voice' THEN '[语音]'
-                                      WHEN 'video' THEN '[视频]'
-                                      WHEN 'file'  THEN COALESCE('[文件] ' || ma.filename, '[文件]')
-                                      ELSE ''
-                                    END
-                                    FROM message_attachments ma
-                                    WHERE ma.message_id = lm.id
-                                    ORDER BY ma.slot LIMIT 1)
-                            END
-                     FROM messages lm
-                     WHERE lm.room_id = m.room_id
-                     ORDER BY lm.sent_ts DESC, lm.sort_seq DESC, lm.id DESC
-                     LIMIT 1) AS last_preview,
-                    (SELECT COALESCE(NULLIF(sc.remark,''), NULLIF(sc.nickname,''), lm.sender)
-                     FROM messages lm
-                     LEFT JOIN contacts sc ON sc.handle = lm.sender
-                     WHERE lm.room_id = m.room_id
-                     ORDER BY lm.sent_ts DESC, lm.sort_seq DESC, lm.id DESC
-                     LIMIT 1) AS last_sender_name,
-                    (SELECT lm.msg_type
-                     FROM messages lm
-                     WHERE lm.room_id = m.room_id
-                     ORDER BY lm.sent_ts DESC, lm.sort_seq DESC, lm.id DESC
-                     LIMIT 1) AS last_msg_type
-             FROM messages m
-             LEFT JOIN contacts c ON c.handle = m.room_id
-             GROUP BY m.room_id
-             ORDER BY (CASE WHEN c.pinned_ts IS NOT NULL AND c.pinned_ts > 0 THEN 1 ELSE 0 END) DESC,
-                      COALESCE(c.pinned_ts, 0) DESC,
-                      last_ts DESC
-             LIMIT ?1"
+    /// Best-effort creation of read-performance indexes on startup when the archive is writable.
+    /// Checks `sqlite_master` read-only first so already-indexed archives take zero write locks.
+    pub fn ensure_web_read_indexes(root: &Path) {
+        const REQUIRED: &[&str] = &[
+            "idx_att_msg_role",
+            "idx_att_role_msg",
+            "idx_articles_updated",
+            "idx_transfers_ts",
+            "idx_transfers_kind_ts",
+            "idx_emoticons_blob_upd",
+            "idx_emoticons_updated",
+        ];
+        let Ok(ro) = Self::open_readonly(root) else {
+            return;
         };
-        let mut stmt = self.conn.prepare(sql)?;
-        let mut rows = stmt.query([limit as i64])?;
-        let mut out = Vec::new();
-        while let Some(r) = rows.next()? {
-            let last_ts: i64 = r.get(17)?;
-            let last_preview: Option<String> = r.get(18)?;
-            let last_sender_name: Option<String> = r.get(19)?;
-            let last_msg_type: Option<i64> = r.get(20)?;
-            let last_message = last_sender_name.map(|sender_name| RoomLastMessage {
-                sender_name,
-                preview: last_preview.clone().unwrap_or_default(),
-                msg_type: last_msg_type.unwrap_or(1),
-                sent_ts: last_ts,
-            });
-            out.push(RoomSummary {
-                room_id: r.get(0)?,
-                title: r.get(1)?,
-                kind: r.get(2)?,
-                avatar_sha256: r.get(3)?,
-                announcement: r.get(4)?,
-                announcement_editor: r.get(5)?,
-                announcement_ts: r.get(6)?,
-                owner: r.get(7)?,
-                signature: r.get(8)?,
-                region: r.get(9)?,
-                labels_json: r.get(10)?,
-                pinned_ts: r.get(11)?,
-                is_hidden: r.get::<_, i64>(12)? != 0,
-                draft: r.get(13)?,
-                member_count: r.get(14)?,
-                message_count: r.get(15)?,
-                first_ts: r.get(16)?,
-                last_ts,
-                last_preview,
-                last_message,
-                match_info: None,
-            });
+        let missing = REQUIRED.iter().any(|name| {
+            !ro.conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+                    [name],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap_or(false)
+        });
+        drop(ro);
+        if missing {
+            let _ = Self::open(root);
         }
-        Ok(out)
+    }
+
+    pub fn list_rooms(&self, limit: usize) -> Result<Vec<RoomSummary>> {
+        let (_, page) = self.list_rooms_page(None, false, 0, limit)?;
+        Ok(page)
+    }
+
+    /// Paginated, SQL-filtered room list returning `(total, items)` with a single
+    /// last-message lookup per room in the page.
+    pub fn list_rooms_page(
+        &self,
+        kind: Option<&str>,
+        pinned_only: bool,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(usize, Vec<RoomSummary>)> {
+        let kind_filter = kind
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all");
+        let pinned_flag: i64 = if pinned_only { 1 } else { 0 };
+
+        if self.has_room_stats() {
+            let total: usize = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*)
+                     FROM room_stats rs
+                     LEFT JOIN contacts c ON c.handle = rs.room_id
+                     WHERE rs.msg_count > 0
+                       AND (?1 IS NULL OR COALESCE(c.kind, 'person') = ?1)
+                       AND (?2 = 0 OR (c.pinned_ts IS NOT NULL AND c.pinned_ts > 0))",
+                    params![kind_filter, pinned_flag],
+                    |r| r.get::<_, i64>(0),
+                )?
+                .max(0) as usize;
+
+            let sql = "WITH page AS (
+                SELECT rs.room_id, rs.msg_count, rs.last_ts,
+                       c.remark, c.nickname, c.kind, c.avatar_sha256,
+                       c.announcement, c.announcement_editor, c.announcement_ts,
+                       c.owner, c.signature, c.region, c.labels_json,
+                       c.pinned_ts, COALESCE(c.is_hidden, 0) AS is_hidden, c.draft,
+                       (SELECT lm.id FROM messages lm
+                        WHERE lm.room_id = rs.room_id
+                        ORDER BY lm.sent_ts DESC, lm.sort_seq DESC, lm.id DESC
+                        LIMIT 1) AS last_msg_id
+                FROM room_stats rs
+                LEFT JOIN contacts c ON c.handle = rs.room_id
+                WHERE rs.msg_count > 0
+                  AND (?1 IS NULL OR COALESCE(c.kind, 'person') = ?1)
+                  AND (?2 = 0 OR (c.pinned_ts IS NOT NULL AND c.pinned_ts > 0))
+                ORDER BY (CASE WHEN c.pinned_ts IS NOT NULL AND c.pinned_ts > 0 THEN 1 ELSE 0 END) DESC,
+                         COALESCE(c.pinned_ts, 0) DESC,
+                         rs.last_ts DESC
+                LIMIT ?3 OFFSET ?4
+            )
+            SELECT p.room_id,
+                   COALESCE(NULLIF(p.remark,''), NULLIF(p.nickname,''), p.room_id) AS title,
+                   COALESCE(p.kind, 'person') AS kind,
+                   p.avatar_sha256,
+                   p.announcement,
+                   p.announcement_editor,
+                   p.announcement_ts,
+                   p.owner,
+                   p.signature,
+                   p.region,
+                   p.labels_json,
+                   p.pinned_ts,
+                   p.is_hidden,
+                   p.draft,
+                   (SELECT COUNT(*) FROM room_members rm WHERE rm.room_id = p.room_id) AS member_count,
+                   p.msg_count,
+                   (SELECT MIN(fm.sent_ts) FROM messages fm WHERE fm.room_id = p.room_id) AS first_ts,
+                   p.last_ts,
+                   CASE
+                     WHEN lm.id IS NULL THEN NULL
+                     WHEN lm.text != '' THEN lm.text
+                     ELSE (SELECT CASE ma.role
+                             WHEN 'image' THEN '[图片]'
+                             WHEN 'voice' THEN '[语音]'
+                             WHEN 'video' THEN '[视频]'
+                             WHEN 'file'  THEN COALESCE('[文件] ' || ma.filename, '[文件]')
+                             ELSE ''
+                           END
+                           FROM message_attachments ma
+                           WHERE ma.message_id = lm.id
+                           ORDER BY ma.slot LIMIT 1)
+                   END AS last_preview,
+                   CASE
+                     WHEN lm.id IS NULL THEN NULL
+                     ELSE COALESCE(NULLIF(sc.remark,''), NULLIF(sc.nickname,''), lm.sender)
+                   END AS last_sender_name,
+                   lm.msg_type AS last_msg_type
+            FROM page p
+            LEFT JOIN messages lm ON lm.id = p.last_msg_id
+            LEFT JOIN contacts sc ON sc.handle = lm.sender";
+            let mut stmt = self.conn.prepare(sql)?;
+            let mut rows = stmt.query(params![
+                kind_filter,
+                pinned_flag,
+                limit as i64,
+                offset as i64
+            ])?;
+            return Ok((total, collect_room_summaries(&mut rows)?));
+        }
+
+        // Legacy fallback when `room_stats` table does not exist.
+        let sql = "SELECT m.room_id,
+                COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.room_id) AS title,
+                COALESCE(c.kind, 'person') AS kind,
+                c.avatar_sha256,
+                c.announcement,
+                c.announcement_editor,
+                c.announcement_ts,
+                c.owner,
+                c.signature,
+                c.region,
+                c.labels_json,
+                c.pinned_ts,
+                COALESCE(c.is_hidden, 0) AS is_hidden,
+                c.draft,
+                (SELECT COUNT(*) FROM room_members rm WHERE rm.room_id = m.room_id) AS member_count,
+                COUNT(*) AS msg_count,
+                MIN(m.sent_ts) AS first_ts,
+                MAX(m.sent_ts) AS last_ts,
+                (SELECT CASE
+                          WHEN lm.text != '' THEN lm.text
+                          ELSE (SELECT CASE ma.role
+                                  WHEN 'image' THEN '[图片]'
+                                  WHEN 'voice' THEN '[语音]'
+                                  WHEN 'video' THEN '[视频]'
+                                  WHEN 'file'  THEN COALESCE('[文件] ' || ma.filename, '[文件]')
+                                  ELSE ''
+                                END
+                                FROM message_attachments ma
+                                WHERE ma.message_id = lm.id
+                                ORDER BY ma.slot LIMIT 1)
+                        END
+                 FROM messages lm
+                 WHERE lm.room_id = m.room_id
+                 ORDER BY lm.sent_ts DESC, lm.sort_seq DESC, lm.id DESC
+                 LIMIT 1) AS last_preview,
+                (SELECT COALESCE(NULLIF(sc.remark,''), NULLIF(sc.nickname,''), lm.sender)
+                 FROM messages lm
+                 LEFT JOIN contacts sc ON sc.handle = lm.sender
+                 WHERE lm.room_id = m.room_id
+                 ORDER BY lm.sent_ts DESC, lm.sort_seq DESC, lm.id DESC
+                 LIMIT 1) AS last_sender_name,
+                (SELECT lm.msg_type
+                 FROM messages lm
+                 WHERE lm.room_id = m.room_id
+                 ORDER BY lm.sent_ts DESC, lm.sort_seq DESC, lm.id DESC
+                 LIMIT 1) AS last_msg_type
+         FROM messages m
+         LEFT JOIN contacts c ON c.handle = m.room_id
+         WHERE (?1 IS NULL OR COALESCE(c.kind, 'person') = ?1)
+           AND (?2 = 0 OR (c.pinned_ts IS NOT NULL AND c.pinned_ts > 0))
+         GROUP BY m.room_id
+         ORDER BY (CASE WHEN c.pinned_ts IS NOT NULL AND c.pinned_ts > 0 THEN 1 ELSE 0 END) DESC,
+                  COALESCE(c.pinned_ts, 0) DESC,
+                  last_ts DESC";
+        let mut stmt = self.conn.prepare(sql)?;
+        let mut rows = stmt.query(params![kind_filter, pinned_flag])?;
+        let all = collect_room_summaries(&mut rows)?;
+        let total = all.len();
+        let page: Vec<_> = all.into_iter().skip(offset).take(limit).collect();
+        Ok((total, page))
     }
 
     pub fn list_room_members(&self, room_id: &str) -> Result<Vec<RoomMemberRow>> {
@@ -1916,6 +2024,42 @@ impl ArchiveDb {
         Ok(map)
     }
 
+    /// Targeted transfer status lookup for a page of messages using `idx_transfers_room_srv`
+    /// instead of scanning the entire `transfers` table.
+    pub fn transfer_statuses_for_messages(
+        &self,
+        rows: &[MessageRow],
+    ) -> Result<HashMap<(String, i64), (String, i64)>> {
+        let mut out = HashMap::new();
+        let candidates: Vec<(&str, i64)> = rows
+            .iter()
+            .filter_map(|m| {
+                if m.msg_type == 49 && (m.sub_type == 2000 || m.sub_type == 2001) {
+                    m.server_id.map(|sid| (m.room_id.as_str(), sid))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Ok(out);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT kind, COALESCE(status_code, 0)
+             FROM transfers
+             WHERE room_id = ?1 AND server_id = ?2
+             LIMIT 1",
+        )?;
+        for (room_id, sid) in candidates {
+            if let Ok((kind, status)) =
+                stmt.query_row(params![room_id, sid], |r| Ok((r.get(0)?, r.get(1)?)))
+            {
+                out.insert((room_id.to_string(), sid), (kind, status));
+            }
+        }
+        Ok(out)
+    }
+
     pub fn emoticon_blob_map(&self) -> Result<HashMap<String, String>> {
         let mut stmt = self
             .conn
@@ -1928,7 +2072,8 @@ impl ArchiveDb {
         Ok(map)
     }
 
-    /// Resolve `<emoji md5="...">` -> archived `emoticons.blob_sha256` for a batch of sticker messages.
+    /// Resolve `<emoji md5="...">` -> archived `emoticons.blob_sha256` for a batch of sticker messages
+    /// using primary-key point lookups instead of scanning the full `emoticons` table.
     pub fn message_sticker_blobs(&self, rows: &[MessageRow]) -> Result<HashMap<i64, String>> {
         let sticker_ids: Vec<i64> = rows
             .iter()
@@ -1938,16 +2083,12 @@ impl ArchiveDb {
         if sticker_ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let em_map = self.emoticon_blob_map()?;
-        if em_map.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let mut out = HashMap::new();
-        let mut stmt = self
+        let mut msg_md5s: Vec<(i64, String)> = Vec::with_capacity(sticker_ids.len());
+        let mut raw_stmt = self
             .conn
             .prepare("SELECT raw_json FROM messages WHERE id = ?1")?;
         for id in sticker_ids {
-            if let Ok(raw) = stmt.query_row([id], |r| r.get::<_, String>(0)) {
+            if let Ok(raw) = raw_stmt.query_row([id], |r| r.get::<_, String>(0)) {
                 let body = serde_json::from_str::<serde_json::Value>(&raw)
                     .ok()
                     .and_then(|v| {
@@ -1957,10 +2098,26 @@ impl ArchiveDb {
                     })
                     .unwrap_or(raw);
                 if let Some(md5) = crate::wechat::emoticons::extract_xml_attr(&body, "md5") {
-                    if let Some(sha) = em_map.get(&md5.to_ascii_lowercase()) {
-                        out.insert(id, sha.clone());
-                    }
+                    msg_md5s.push((id, md5));
                 }
+            }
+        }
+        if msg_md5s.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let mut em_stmt = self.conn.prepare(
+            "SELECT blob_sha256 FROM emoticons
+             WHERE (md5 = ?1 OR md5 = ?2 OR md5 = ?3) AND blob_sha256 IS NOT NULL
+             LIMIT 1",
+        )?;
+        let mut out = HashMap::new();
+        for (id, md5) in msg_md5s {
+            let low = md5.to_ascii_lowercase();
+            let up = md5.to_ascii_uppercase();
+            if let Ok(sha) = em_stmt.query_row(params![&md5, &low, &up], |r| r.get::<_, String>(0))
+            {
+                out.insert(id, sha);
             }
         }
         Ok(out)
@@ -2113,13 +2270,23 @@ impl ArchiveDb {
         package_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<EmoticonRow>> {
+        self.list_emoticons_page(package_id, 0, limit)
+    }
+
+    /// Indexed paginated emoticon query (blobs first, then unarchived) avoiding full-table sorts.
+    pub fn list_emoticons_page(
+        &self,
+        package_id: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<EmoticonRow>> {
         let mut out = Vec::new();
         if let Some(pid) = package_id {
             let mut stmt = self.conn.prepare(
                 "SELECT md5, package_id, caption, emoticon_type, blob_sha256, cdn_url, thumb_url
-                 FROM emoticons WHERE package_id = ?1 ORDER BY updated_ms DESC LIMIT ?2",
+                 FROM emoticons WHERE package_id = ?1 ORDER BY updated_ms DESC LIMIT ?2 OFFSET ?3",
             )?;
-            let mut rows = stmt.query(params![pid, limit as i64])?;
+            let mut rows = stmt.query(params![pid, limit as i64, offset as i64])?;
             while let Some(r) = rows.next()? {
                 out.push(EmoticonRow {
                     md5: r.get(0)?,
@@ -2131,13 +2298,49 @@ impl ArchiveDb {
                     thumb_url: r.get(6)?,
                 });
             }
-        } else {
-            let mut stmt = self.conn.prepare(
+            return Ok(out);
+        }
+
+        // First slice from the indexed `WHERE blob_sha256 IS NOT NULL` set.
+        let mut stmt = self.conn.prepare(
+            "SELECT md5, package_id, caption, emoticon_type, blob_sha256, cdn_url, thumb_url
+             FROM emoticons
+             WHERE blob_sha256 IS NOT NULL
+             ORDER BY updated_ms DESC
+             LIMIT ?1 OFFSET ?2",
+        )?;
+        let mut rows = stmt.query(params![limit as i64, offset as i64])?;
+        while let Some(r) = rows.next()? {
+            out.push(EmoticonRow {
+                md5: r.get(0)?,
+                package_id: r.get(1)?,
+                caption: r.get(2)?,
+                emoticon_type: r.get(3)?,
+                blob_sha256: r.get(4)?,
+                cdn_url: r.get(5)?,
+                thumb_url: r.get(6)?,
+            });
+        }
+        if out.len() < limit {
+            let with_blob_count: usize = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM emoticons WHERE blob_sha256 IS NOT NULL",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )?
+                .max(0) as usize;
+            let rem_limit = limit - out.len();
+            let rem_offset = offset.saturating_sub(with_blob_count);
+            let mut stmt2 = self.conn.prepare(
                 "SELECT md5, package_id, caption, emoticon_type, blob_sha256, cdn_url, thumb_url
-                 FROM emoticons ORDER BY (blob_sha256 IS NOT NULL) DESC, updated_ms DESC LIMIT ?1",
+                 FROM emoticons
+                 WHERE blob_sha256 IS NULL
+                 ORDER BY updated_ms DESC
+                 LIMIT ?1 OFFSET ?2",
             )?;
-            let mut rows = stmt.query([limit as i64])?;
-            while let Some(r) = rows.next()? {
+            let mut rows2 = stmt2.query(params![rem_limit as i64, rem_offset as i64])?;
+            while let Some(r) = rows2.next()? {
                 out.push(EmoticonRow {
                     md5: r.get(0)?,
                     package_id: r.get(1)?,
@@ -2854,7 +3057,38 @@ impl ArchiveDb {
     }
 
     pub fn list_transfers(&self, limit: usize) -> Result<Vec<TransferRow>> {
-        let mut stmt = self.conn.prepare(
+        self.list_transfers_filtered(None, None, None, limit)
+    }
+
+    /// Indexed transfer listing pushing `kind` and `[after, before)` predicates into SQL.
+    pub fn list_transfers_filtered(
+        &self,
+        kind: Option<&str>,
+        after: Option<i64>,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<TransferRow>> {
+        let mut conds: Vec<String> = Vec::new();
+        let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(k) = kind {
+            binds.push(k.to_string().into());
+            conds.push(format!("t.kind = ?{}", binds.len()));
+        }
+        if let Some(a) = after {
+            binds.push(a.into());
+            conds.push(format!("t.begin_ts >= ?{}", binds.len()));
+        }
+        if let Some(b) = before {
+            binds.push(b.into());
+            conds.push(format!("t.begin_ts < ?{}", binds.len()));
+        }
+        binds.push((limit as i64).into());
+        let where_sql = if conds.is_empty() {
+            "1=1".to_string()
+        } else {
+            conds.join(" AND ")
+        };
+        let sql = format!(
             "SELECT t.transfer_id, t.kind, t.room_id, t.payer, t.receiver, t.server_id,
                     t.status_code, t.begin_ts, t.modified_ts,
                     m.id, m.outgoing, m.text, m.raw_json
@@ -2864,10 +3098,13 @@ impl ArchiveDb {
               AND t.server_id IS NOT NULL
               AND m.room_id = t.room_id
               AND m.server_id = t.server_id
-             ORDER BY COALESCE(t.begin_ts, m.sent_ts, 0) DESC
-             LIMIT ?1",
-        )?;
-        let mut rows = stmt.query([limit as i64])?;
+             WHERE {where_sql}
+             ORDER BY t.begin_ts DESC
+             LIMIT ?{}",
+            binds.len()
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(binds.iter()))?;
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
             let kind: String = r.get(1)?;
@@ -4200,6 +4437,46 @@ fn parse_sql_msg_cursor(raw: &str) -> Option<(i64, i64, i64)> {
 // ============================================================================
 
 /// Extract transfer amount + memo (or red-envelope greeting) from the linked message's XML or text.
+fn collect_room_summaries(rows: &mut rusqlite::Rows<'_>) -> Result<Vec<RoomSummary>> {
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let last_ts: i64 = r.get(17)?;
+        let last_preview: Option<String> = r.get(18)?;
+        let last_sender_name: Option<String> = r.get(19)?;
+        let last_msg_type: Option<i64> = r.get(20)?;
+        let last_message = last_sender_name.map(|sender_name| RoomLastMessage {
+            sender_name,
+            preview: last_preview.clone().unwrap_or_default(),
+            msg_type: last_msg_type.unwrap_or(1),
+            sent_ts: last_ts,
+        });
+        out.push(RoomSummary {
+            room_id: r.get(0)?,
+            title: r.get(1)?,
+            kind: r.get(2)?,
+            avatar_sha256: r.get(3)?,
+            announcement: r.get(4)?,
+            announcement_editor: r.get(5)?,
+            announcement_ts: r.get(6)?,
+            owner: r.get(7)?,
+            signature: r.get(8)?,
+            region: r.get(9)?,
+            labels_json: r.get(10)?,
+            pinned_ts: r.get(11)?,
+            is_hidden: r.get::<_, i64>(12)? != 0,
+            draft: r.get(13)?,
+            member_count: r.get(14)?,
+            message_count: r.get(15)?,
+            first_ts: r.get(16)?,
+            last_ts,
+            last_preview,
+            last_message,
+            match_info: None,
+        });
+    }
+    Ok(out)
+}
+
 fn extract_transfer_amount_memo(
     kind: &str,
     msg_text: Option<&str>,
@@ -5138,6 +5415,13 @@ fn ensure_extensions(conn: &Connection) -> Result<()> {
     }
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_blobs_status ON blobs (status);
+         CREATE INDEX IF NOT EXISTS idx_att_msg_role ON message_attachments (message_id, role);
+         CREATE INDEX IF NOT EXISTS idx_att_role_msg ON message_attachments (role, message_id);
+         CREATE INDEX IF NOT EXISTS idx_articles_updated ON articles (updated_ms DESC, id DESC);
+         CREATE INDEX IF NOT EXISTS idx_transfers_ts ON transfers (begin_ts DESC);
+         CREATE INDEX IF NOT EXISTS idx_transfers_kind_ts ON transfers (kind, begin_ts DESC);
+         CREATE INDEX IF NOT EXISTS idx_emoticons_blob_upd ON emoticons (updated_ms DESC) WHERE blob_sha256 IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_emoticons_updated ON emoticons (updated_ms DESC);
          CREATE TABLE IF NOT EXISTS room_stats (
              room_id    TEXT PRIMARY KEY,
              msg_count  INTEGER NOT NULL DEFAULT 0,

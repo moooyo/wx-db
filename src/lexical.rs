@@ -18,6 +18,7 @@ use std::sync::Mutex;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use tantivy::collector::Count;
 use tantivy::directory::MmapDirectory;
 use tantivy::merge_policy::NoMergePolicy;
 use tantivy::query::{
@@ -554,6 +555,15 @@ impl LexicalReadOnly {
         self.search_cursor(q, None)
     }
 
+    /// Fast count-only search using Tantivy's `Count` collector without fast-field or facet overhead.
+    pub fn count(&self, q: &Query) -> Result<usize> {
+        let reader = LexicalReader {
+            fields: self.fields,
+            published: self.published.clone(),
+        };
+        reader.count(q)
+    }
+
     pub fn search_cursor(&self, q: &Query, cursor: Option<&str>) -> Result<Results> {
         let reader = LexicalReader {
             fields: self.fields,
@@ -569,25 +579,7 @@ impl LexicalReadOnly {
 }
 
 impl LexicalReader {
-    fn page(
-        &self,
-        q: &Query,
-        dense_budget_bytes: usize,
-        boundary: Option<(i64, i64, u64)>,
-    ) -> Result<Results> {
-        self.page_with_rel(q, dense_budget_bytes, boundary, None)
-    }
-
-    fn page_with_rel(
-        &self,
-        q: &Query,
-        dense_budget_bytes: usize,
-        boundary: Option<(i64, i64, u64)>,
-        rel_boundary: Option<(u32, i64, i64, u64)>,
-    ) -> Result<Results> {
-        if q.relevance && boundary.is_some() {
-            bail!("continuation requires chronological order");
-        }
+    fn compile_root_query(&self, q: &Query) -> Result<Option<Box<dyn TantivyQuery>>> {
         let eligible_kinds: Vec<SourceKind> = match q.kind.as_deref() {
             Some(k) => vec![SourceKind::parse(k)?],
             None => SourceKind::ALL.to_vec(),
@@ -602,26 +594,12 @@ impl LexicalReader {
         // Half-open [after, before) empty range short-circuit after validating query syntax.
         if let (Some(a), Some(b)) = (q.after, q.before) {
             if a >= b {
-                return Ok(Results {
-                    total: 0,
-                    facets: BTreeMap::new(),
-                    sender_facets: BTreeMap::new(),
-                    month_facets: BTreeMap::new(),
-                    hits: Vec::new(),
-                    next_cursor: None,
-                });
+                return Ok(None);
             }
         }
         // If upper bound is i64::MIN, no valid known timestamp can satisfy time < i64::MIN.
         if q.before == Some(i64::MIN) {
-            return Ok(Results {
-                total: 0,
-                facets: BTreeMap::new(),
-                sender_facets: BTreeMap::new(),
-                month_facets: BTreeMap::new(),
-                hits: Vec::new(),
-                next_cursor: None,
-            });
+            return Ok(None);
         }
 
         let mut root_clauses: Vec<(Occur, Box<dyn TantivyQuery>)> = Vec::new();
@@ -684,6 +662,45 @@ impl LexicalReader {
             } else {
                 Box::new(BooleanQuery::new(root_clauses))
             };
+        Ok(Some(tantivy_query))
+    }
+
+    fn count(&self, q: &Query) -> Result<usize> {
+        let Some(tantivy_query) = self.compile_root_query(q)? else {
+            return Ok(0);
+        };
+        Ok(self.published.searcher.search(&tantivy_query, &Count)?)
+    }
+
+    fn page(
+        &self,
+        q: &Query,
+        dense_budget_bytes: usize,
+        boundary: Option<(i64, i64, u64)>,
+    ) -> Result<Results> {
+        self.page_with_rel(q, dense_budget_bytes, boundary, None)
+    }
+
+    fn page_with_rel(
+        &self,
+        q: &Query,
+        dense_budget_bytes: usize,
+        boundary: Option<(i64, i64, u64)>,
+        rel_boundary: Option<(u32, i64, i64, u64)>,
+    ) -> Result<Results> {
+        if q.relevance && boundary.is_some() {
+            bail!("continuation requires chronological order");
+        }
+        let Some(tantivy_query) = self.compile_root_query(q)? else {
+            return Ok(Results {
+                total: 0,
+                facets: BTreeMap::new(),
+                sender_facets: BTreeMap::new(),
+                month_facets: BTreeMap::new(),
+                hits: Vec::new(),
+                next_cursor: None,
+            });
+        };
 
         let searcher = &self.published.searcher;
         let num_segments = searcher.segment_readers().len();

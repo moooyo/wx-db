@@ -35,6 +35,25 @@ export function LedgerPage({ subroute = 'entries', showToast }) {
     return () => clearTimeout(t);
   }, [transferQ]);
 
+  // Load summary once per (month, currency) instead of re-fetching on every subroute switch
+  useEffect(() => {
+    let alive = true;
+    const mParam = month && month !== 'all' ? `&month=${encodeURIComponent(month)}` : '';
+    const cParam = currency ? `&currency=${encodeURIComponent(currency)}` : '';
+    apiJson(`/api/ledger/summary?${cParam}${mParam}`)
+      .then((sum) => {
+        if (!alive) return;
+        setSummary(sum);
+        if (sum?.currencies?.length && !sum.currencies.includes(currency)) {
+          setCurrency(sum.currencies[0]);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [month, currency]);
+
   useEffect(() => {
     let alive = true;
     setLoading(true);
@@ -42,17 +61,12 @@ export function LedgerPage({ subroute = 'entries', showToast }) {
       const mParam = month && month !== 'all' ? `&month=${encodeURIComponent(month)}` : '';
       const cParam = currency ? `&currency=${encodeURIComponent(currency)}` : '';
       Promise.all([
-        apiJson(`/api/ledger/summary?${cParam}${mParam}`),
         apiJson(`/api/ledger/entries?limit=100${cParam}${mParam}`),
         apiJson('/api/ledger/issues'),
         apiJson('/api/ledger/statements'),
       ])
-        .then(([sum, ent, iss, stmts]) => {
+        .then(([ent, iss, stmts]) => {
           if (!alive) return;
-          setSummary(sum);
-          if (sum?.currencies?.length && !sum.currencies.includes(currency)) {
-            setCurrency(sum.currencies[0]);
-          }
           setEntries(ent?.items || []);
           setEntriesCursor(ent?.next_cursor || null);
           setIssues(iss);
@@ -66,13 +80,9 @@ export function LedgerPage({ subroute = 'entries', showToast }) {
       const afterQ = dateRange.after ? `&after=${dateRange.after}` : '';
       const beforeQ = dateRange.before ? `&before=${dateRange.before}` : '';
       const qParam = debouncedQ ? `&q=${encodeURIComponent(debouncedQ)}` : '';
-      Promise.all([
-        apiJson('/api/ledger/summary'),
-        apiJson(`/api/transfers?kind=${kind}${dirQ}${afterQ}${beforeQ}${qParam}&limit=120`),
-      ])
-        .then(([sum, tr]) => {
+      apiJson(`/api/transfers?kind=${kind}${dirQ}${afterQ}${beforeQ}${qParam}&limit=120`)
+        .then((tr) => {
           if (!alive) return;
-          setSummary(sum);
           setTransferData(tr);
         })
         .catch(() => {})

@@ -235,8 +235,19 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
     }
     if (urlScope === 'all' || urlScope === 'images') {
       const imgParams = parsedQ
-        ? { ...common, kind: 'ocr', limit: urlScope === 'all' ? 4 : 30 }
-        : { ...common, kind: '', has_image: 'true', limit: urlScope === 'all' ? 4 : 30 };
+        ? {
+            ...common,
+            kind: 'ocr',
+            limit: urlScope === 'all' ? 4 : 30,
+            facets: urlScope === 'all' ? 'false' : '',
+          }
+        : {
+            ...common,
+            kind: '',
+            has_image: 'true',
+            limit: urlScope === 'all' ? 4 : 30,
+            facets: urlScope === 'all' ? 'false' : '',
+          };
       jobs.push(
         apiJson(`/api/search${qs(imgParams)}`)
           .then((r) => {
@@ -259,7 +270,14 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
     }
     if (urlScope === 'all' || urlScope === 'files') {
       jobs.push(
-        apiJson(`/api/search${qs({ ...common, kind: 'file', limit: urlScope === 'all' ? 4 : 30 })}`)
+        apiJson(
+          `/api/search${qs({
+            ...common,
+            kind: 'file',
+            limit: urlScope === 'all' ? 4 : 30,
+            facets: urlScope === 'all' ? 'false' : '',
+          })}`
+        )
           .then((r) => alive && setFileRes(r))
           .catch(() => {})
       );
@@ -854,7 +872,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
               />
             </div>
 
-            {loading && !msgRes && !dirRes.people.length ? (
+            {(loading && urlScope === 'all') || (loading && !msgRes && !dirRes.people.length) ? (
               <LoadingState />
             ) : urlScope === 'all' ? (
               /* ALL OVERVIEW */

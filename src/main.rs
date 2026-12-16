@@ -956,6 +956,7 @@ async fn main() -> Result<()> {
                 limit,
                 relevance,
                 cursor: None,
+                skip_facets: false,
             };
             let res = search::search_messages(&db, &q)?;
             print_json(&res)

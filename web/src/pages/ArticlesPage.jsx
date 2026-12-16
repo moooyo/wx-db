@@ -20,9 +20,13 @@ const STATE_LABELS = {
   deleted: { label: '已删除', cls: 'kind-recalled' },
 };
 
+const ARTICLE_PAGE_SIZE = 60;
+
 export function ArticlesPage({ articleId, showToast }) {
   const [filter, setFilter] = useState('all'); // all | complete | todo
   const [list, setList] = useState([]);
+  const [nextCursor, setNextCursor] = useState(null);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [stateCounts, setStateCounts] = useState({});
   const [loadingList, setLoadingList] = useState(true);
   const [detail, setDetail] = useState(null);
@@ -38,13 +42,30 @@ export function ArticlesPage({ articleId, showToast }) {
     setLoadingList(true);
     try {
       const q = st === 'all' ? '' : `&state=${st}`;
-      const res = await apiJson(`/api/articles/search?limit=200${q}`);
+      const res = await apiJson(`/api/articles/search?limit=${ARTICLE_PAGE_SIZE}${q}`);
       setList(res.hits || []);
+      setNextCursor(res.next_cursor || null);
       setStateCounts(res.state_counts || {});
     } catch {
       setList([]);
+      setNextCursor(null);
     } finally {
       setLoadingList(false);
+    }
+  };
+
+  const loadMore = async () => {
+    if (!nextCursor || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const q = filter === 'all' ? '' : `&state=${filter}`;
+      const res = await apiJson(
+        `/api/articles/search?limit=${ARTICLE_PAGE_SIZE}${q}&cursor=${encodeURIComponent(nextCursor)}`
+      );
+      setList((prev) => [...prev, ...(res.hits || [])]);
+      setNextCursor(res.next_cursor || null);
+    } finally {
+      setLoadingMore(false);
     }
   };
 
@@ -157,42 +178,55 @@ export function ArticlesPage({ articleId, showToast }) {
           ) : list.length === 0 ? (
             <EmptyState icon={BookOpen} text="暂无文章" />
           ) : (
-            list.map((a) => {
-              const st = STATE_LABELS[a.capture_state] || { label: a.capture_state, cls: '' };
-              const active = String(a.id) === String(articleId);
-              return (
-                <button
-                  key={a.id}
-                  type="button"
-                  class={`room-item ${active ? 'active' : ''}`}
-                  style={{ flexDirection: 'column', alignItems: 'stretch', gap: '6px' }}
-                  onClick={() => navigate(`/articles/${a.id}`)}
-                >
-                  <div
-                    class="serif"
-                    style={{
-                      fontSize: 'var(--fs-body)',
-                      fontWeight: 600,
-                      color: 'var(--ink)',
-                      lineHeight: 1.4,
-                    }}
+            <>
+              {list.map((a) => {
+                const st = STATE_LABELS[a.capture_state] || { label: a.capture_state, cls: '' };
+                const active = String(a.id) === String(articleId);
+                return (
+                  <button
+                    key={a.id}
+                    type="button"
+                    class={`room-item ${active ? 'active' : ''}`}
+                    style={{ flexDirection: 'column', alignItems: 'stretch', gap: '6px' }}
+                    onClick={() => navigate(`/articles/${a.id}`)}
                   >
-                    {a.title || a.canonical_key}
-                  </div>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
-                    <span class="subtle truncate" style={{ fontSize: 'var(--fs-meta)' }}>
-                      {a.publisher_name || a.publisher_id}
-                    </span>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
-                      <span class={`chip ${st.cls}`}>{st.label}</span>
-                      <span class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
-                        {fmtShortDate(a.published_ts)}
-                      </span>
+                    <div
+                      class="serif"
+                      style={{
+                        fontSize: 'var(--fs-body)',
+                        fontWeight: 600,
+                        color: 'var(--ink)',
+                        lineHeight: 1.4,
+                      }}
+                    >
+                      {a.title || a.canonical_key}
                     </div>
-                  </div>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                      <span class="subtle truncate" style={{ fontSize: 'var(--fs-meta)' }}>
+                        {a.publisher_name || a.publisher_id}
+                      </span>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+                        <span class={`chip ${st.cls}`}>{st.label}</span>
+                        <span class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
+                          {fmtShortDate(a.published_ts)}
+                        </span>
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+              {nextCursor && (
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm press"
+                  style={{ width: '100%', marginTop: '10px' }}
+                  disabled={loadingMore}
+                  onClick={loadMore}
+                >
+                  {loadingMore ? '加载中…' : '加载更多文章'}
                 </button>
-              );
-            })
+              )}
+            </>
           )}
         </div>
 

@@ -160,6 +160,10 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
     }
     let alive = true;
     setLoadingMsgs(true);
+    setMessages([]);
+    setHasOlder(false);
+    setHasNewer(false);
+    initialBottomRef.current = !aroundId;
     const p = new URLSearchParams({ limit: '50' });
     if (senderFilter?.handle) p.set('sender', senderFilter.handle);
     if (aroundId) p.set('around', String(aroundId));
@@ -202,23 +206,24 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
     }
   }, [messages]);
 
-  // Load InfoPane content (members or media)
+  // Load InfoPane content (members or media) only when pane is visible and tab matches room kind
   useEffect(() => {
-    if (!roomId) return;
+    if (!roomId || (!infoOpen && !infoDrawerOpen)) return;
+    if (!infoTabs.some((t) => t.value === infoTab)) return;
     let alive = true;
     if (infoTab === 'members') {
       apiJson(`/api/rooms/${encodeURIComponent(roomId)}/members`)
         .then((m) => alive && setMembers(m || []))
         .catch(() => alive && setMembers([]));
     } else {
-      apiJson(`/api/rooms/${encodeURIComponent(roomId)}/media?kind=${infoTab}&limit=60`)
+      apiJson(`/api/rooms/${encodeURIComponent(roomId)}/media?kind=${infoTab}&limit=24`)
         .then((mp) => alive && setMediaPage(mp || { total: 0, items: [], next_cursor: null }))
         .catch(() => alive && setMediaPage({ total: 0, items: [], next_cursor: null }));
     }
     return () => {
       alive = false;
     };
-  }, [roomId, infoTab]);
+  }, [roomId, infoTab, infoOpen, infoDrawerOpen, activeKind]);
 
   const loadOlder = async () => {
     if (loadingOlder || !hasOlder || !roomId || messages.length === 0) return;
@@ -265,6 +270,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
   };
 
   const handleTimelineScroll = (e) => {
+    if (loadingMsgs || initialBottomRef.current) return;
     const el = e.currentTarget;
     if (el.scrollTop < 120) loadOlder();
     if (hasNewer && el.scrollHeight - el.scrollTop - el.clientHeight < 120) loadNewer();
@@ -429,7 +435,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
               const more = await apiJson(
                 `/api/rooms/${encodeURIComponent(roomId)}/media?kind=${infoTab}&cursor=${encodeURIComponent(
                   mediaPage.next_cursor
-                )}&limit=60`
+                )}&limit=24`
               );
               setMediaPage((prev) => ({
                 total: more.total,

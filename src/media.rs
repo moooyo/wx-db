@@ -48,7 +48,7 @@ impl DerivativeCache {
     /// Serve a blob from `objects/`, lazily transcoding SILK -> Ogg Opus or HEVC/HEIC -> WebP
     /// into `views/derivatives/` unless `raw == true` or external tools are unavailable.
     /// When `thumb` is provided (allowlisted longest-edge pixels), lazily generates and caches
-    /// a WebP thumbnail.
+    /// a compact lossy JPEG thumbnail (or lossless WebP when alpha transparency is present).
     pub async fn serve_blob(
         &self,
         paths: &ArchivePaths,
@@ -60,9 +60,14 @@ impl DerivativeCache {
         let Ok(orig_path) = objects::object_path(paths, sha256) else {
             return (StatusCode::BAD_REQUEST, "invalid sha256").into_response();
         };
-        if !orig_path.is_file() {
-            return (StatusCode::NOT_FOUND, "blob not found").into_response();
-        }
+
+        let etag = if raw {
+            format!("\"{sha256}-raw\"")
+        } else if let Some(px) = thumb {
+            format!("\"{sha256}-t{px}-v2\"")
+        } else {
+            format!("\"{sha256}\"")
+        };
 
         if let Some(px) = thumb {
             if !ALLOWED_THUMB_SIZES.contains(&px) {
@@ -73,23 +78,47 @@ impl DerivativeCache {
                     .into_response();
             }
             if !raw {
-                // First ensure HEVC/HEIC is converted to a standard image if needed.
-                let src_for_thumb = match detect_needs_transcode(&orig_path) {
+                // Fast path: check cached thumbnail BEFORE sniffing/opening the original object.
+                if let Some(cached) = find_cached_thumbnail(paths, sha256, px).await {
+                    if let Ok(file) = tokio::fs::File::open(&cached).await {
+                        return media_http::stream_with_etag(
+                            file.into_std().await,
+                            headers.clone(),
+                            Some(&etag),
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+
+        if !tokio::fs::try_exists(&orig_path).await.unwrap_or(false) {
+            return (StatusCode::NOT_FOUND, "blob not found").into_response();
+        }
+
+        if let Some(px) = thumb {
+            if !raw {
+                let needs = detect_needs_transcode_async(&orig_path).await;
+                let src_for_thumb = match needs {
                     Some(TranscodeKind::HevcOrHeicToWebp) => self
                         .ensure_derivative(paths, sha256, &orig_path, TranscodeKind::HevcOrHeicToWebp)
                         .await
                         .unwrap_or_else(|_| orig_path.clone()),
-                    Some(TranscodeKind::SilkToOpus | TranscodeKind::OpusRawV1ToOgg) => {
+                    Some(TranscodeKind::SilkToOpus | TranscodeKind::OpusRawV1ToOgg) | None => {
                         orig_path.clone()
                     }
-                    None => orig_path.clone(),
                 };
                 if let Ok(thumb_path) = self
                     .ensure_thumbnail(paths, sha256, &src_for_thumb, px)
                     .await
                 {
-                    if let Ok(file) = File::open(&thumb_path) {
-                        return media_http::stream(file, headers.clone()).await;
+                    if let Ok(file) = tokio::fs::File::open(&thumb_path).await {
+                        return media_http::stream_with_etag(
+                            file.into_std().await,
+                            headers.clone(),
+                            Some(&etag),
+                        )
+                        .await;
                     }
                 }
             }
@@ -98,7 +127,7 @@ impl DerivativeCache {
         let target_path = if raw {
             orig_path
         } else {
-            match detect_needs_transcode(&orig_path) {
+            match detect_needs_transcode_async(&orig_path).await {
                 Some(kind) => self
                     .ensure_derivative(paths, sha256, &orig_path, kind)
                     .await
@@ -107,8 +136,11 @@ impl DerivativeCache {
             }
         };
 
-        match File::open(&target_path) {
-            Ok(file) => media_http::stream(file, headers.clone()).await,
+        match tokio::fs::File::open(&target_path).await {
+            Ok(file) => {
+                media_http::stream_with_etag(file.into_std().await, headers.clone(), Some(&etag))
+                    .await
+            }
             Err(_) => (StatusCode::NOT_FOUND, "unable to open blob").into_response(),
         }
     }
@@ -120,36 +152,77 @@ impl DerivativeCache {
         src_path: &Path,
         max_edge: u32,
     ) -> Result<PathBuf> {
-        let shard = paths.derivatives_dir().join(&sha256[..2]);
-        let dst = shard.join(format!("{sha256}.thumb-{max_edge}.webp"));
-        if dst.is_file() {
-            return Ok(dst);
+        if let Some(existing) = find_cached_thumbnail(paths, sha256, max_edge).await {
+            return Ok(existing);
         }
 
         let lock_key = format!("{sha256}:thumb:{max_edge}");
         let gate = self.lock_for(&lock_key);
         let _guard = gate.lock().await;
-        if dst.is_file() {
-            return Ok(dst);
+        if let Some(existing) = find_cached_thumbnail(paths, sha256, max_edge).await {
+            return Ok(existing);
         }
 
+        let shard = paths.derivatives_dir().join(&sha256[..2]);
+        let dst_jpg = shard.join(format!("{sha256}.thumb-{max_edge}.v2.jpg"));
+        let dst_webp = shard.join(format!("{sha256}.thumb-{max_edge}.v2.webp"));
         let src = src_path.to_path_buf();
-        let dst_clone = dst.clone();
         tokio::task::spawn_blocking(move || -> Result<PathBuf> {
-            fs::create_dir_all(&shard)?;
+            let orig_len = fs::metadata(&src)?.len();
+            let reader = image::ImageReader::open(&src)?.with_guessed_format()?;
+            let orig_fmt = reader.format();
+            let is_web_static = matches!(
+                orig_fmt,
+                Some(image::ImageFormat::Jpeg | image::ImageFormat::Png | image::ImageFormat::WebP)
+            );
+            let (orig_w, orig_h) = reader.into_dimensions()?;
+            let fits_bounds = orig_w <= max_edge && orig_h <= max_edge;
+
+            // Avoid inflating already-compact web-safe static images that fit within `max_edge`.
+            if is_web_static && fits_bounds && orig_len <= 48 * 1024 {
+                return Ok(src);
+            }
+
             let img = image::ImageReader::open(&src)?
                 .with_guessed_format()?
                 .decode()?;
-            let resized = if img.width() > max_edge || img.height() > max_edge {
-                img.resize(max_edge, max_edge, image::imageops::FilterType::Triangle)
-            } else {
+            let resized = if fits_bounds {
                 img
+            } else {
+                img.resize(max_edge, max_edge, image::imageops::FilterType::Triangle)
             };
-            let tmp = tempfile::NamedTempFile::new_in(&shard)?;
-            let tmp_out = tmp.path().with_extension("webp");
-            resized.save_with_format(&tmp_out, image::ImageFormat::WebP)?;
-            fs::rename(&tmp_out, &dst_clone)?;
-            Ok(dst_clone)
+
+            fs::create_dir_all(&shard)?;
+            if has_transparency(&resized) {
+                let tmp = tempfile::NamedTempFile::new_in(&shard)?;
+                let tmp_out = tmp.path().with_extension("webp");
+                resized.save_with_format(&tmp_out, image::ImageFormat::WebP)?;
+                let new_len = fs::metadata(&tmp_out)?.len();
+                if is_web_static && fits_bounds && new_len >= orig_len {
+                    let _ = fs::remove_file(&tmp_out);
+                    return Ok(src);
+                }
+                fs::rename(&tmp_out, &dst_webp)?;
+                Ok(dst_webp)
+            } else {
+                let rgb = resized.to_rgb8();
+                let mut buf = Vec::with_capacity(16 * 1024);
+                let mut enc =
+                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 82);
+                enc.encode(
+                    rgb.as_raw(),
+                    rgb.width(),
+                    rgb.height(),
+                    image::ExtendedColorType::Rgb8,
+                )?;
+                if is_web_static && fits_bounds && buf.len() as u64 >= orig_len {
+                    return Ok(src);
+                }
+                let mut tmp = tempfile::NamedTempFile::new_in(&shard)?;
+                std::io::Write::write_all(&mut tmp, &buf)?;
+                tmp.persist(&dst_jpg).map_err(|e| e.error)?;
+                Ok(dst_jpg)
+            }
         })
         .await?
     }
@@ -227,11 +300,35 @@ pub fn is_opus_raw_v1_file(path: &Path) -> bool {
     is_opus_raw_v1_bytes(&head[..n])
 }
 
-fn detect_needs_transcode(path: &Path) -> Option<TranscodeKind> {
-    let mut f = File::open(path).ok()?;
+async fn find_cached_thumbnail(paths: &ArchivePaths, sha256: &str, max_edge: u32) -> Option<PathBuf> {
+    let shard = paths.derivatives_dir().join(&sha256[..2]);
+    let jpg = shard.join(format!("{sha256}.thumb-{max_edge}.v2.jpg"));
+    if tokio::fs::try_exists(&jpg).await.unwrap_or(false) {
+        return Some(jpg);
+    }
+    let webp = shard.join(format!("{sha256}.thumb-{max_edge}.v2.webp"));
+    if tokio::fs::try_exists(&webp).await.unwrap_or(false) {
+        return Some(webp);
+    }
+    None
+}
+
+fn has_transparency(img: &image::DynamicImage) -> bool {
+    if !img.color().has_alpha() {
+        return false;
+    }
+    img.to_rgba8().pixels().any(|p| p.0[3] < 255)
+}
+
+async fn detect_needs_transcode_async(path: &Path) -> Option<TranscodeKind> {
+    use tokio::io::AsyncReadExt;
+    let mut f = tokio::fs::File::open(path).await.ok()?;
     let mut head = [0u8; 16];
-    let n = f.read(&mut head).ok()?;
-    let h = &head[..n];
+    let n = f.read(&mut head).await.ok()?;
+    detect_needs_transcode_bytes(&head[..n])
+}
+
+fn detect_needs_transcode_bytes(h: &[u8]) -> Option<TranscodeKind> {
     // WeChat SILK v3 (optional leading 0x02 byte followed by "#!SILK_V3")
     if h.starts_with(b"\x02#!SILK_V3") || h.starts_with(b"#!SILK_V3") {
         return Some(TranscodeKind::SilkToOpus);

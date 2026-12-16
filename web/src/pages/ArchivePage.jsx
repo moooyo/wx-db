@@ -31,16 +31,22 @@ function formatFriendScene(scene) {
   return SCENE_LABELS[scene] || `来源 #${scene}`;
 }
 
-export function ArchivePage() {
+const EMOTICON_PAGE_SIZE = 48;
+
+export function ArchivePage({ onOpenLightbox }) {
   const [status, setStatus] = useState(null);
   const [tab, setTab] = useState('emoticons');
   const [packages, setPackages] = useState([]);
   const [emoticons, setEmoticons] = useState([]);
+  const [hasMoreEmoticons, setHasMoreEmoticons] = useState(false);
+  const [loadingMoreEmoticons, setLoadingMoreEmoticons] = useState(false);
   const [activePkg, setActivePkg] = useState('');
-  const [requests, setRequests] = useState([]);
+  const [requests, setRequests] = useState(null);
+  const [loadingRequests, setLoadingRequests] = useState(false);
   const [reqDir, setReqDir] = useState('all');
   const [reqQ, setReqQ] = useState('');
-  const [solitaires, setSolitaires] = useState([]);
+  const [solitaires, setSolitaires] = useState(null);
+  const [loadingSolitaires, setLoadingSolitaires] = useState(false);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -48,17 +54,15 @@ export function ArchivePage() {
     Promise.all([
       apiJson('/api/status'),
       apiJson('/api/emoticons/packages'),
-      apiJson('/api/emoticons?limit=120'),
-      apiJson('/api/friend-requests?limit=500'),
-      apiJson('/api/solitaires'),
+      apiJson(`/api/emoticons?limit=${EMOTICON_PAGE_SIZE}`),
     ])
-      .then(([st, pkgs, ems, reqs, sols]) => {
+      .then(([st, pkgs, ems]) => {
         if (!alive) return;
+        const list = ems || [];
         setStatus(st);
         setPackages(pkgs || []);
-        setEmoticons(ems || []);
-        setRequests(reqs || []);
-        setSolitaires(sols || []);
+        setEmoticons(list);
+        setHasMoreEmoticons(list.length >= EMOTICON_PAGE_SIZE);
       })
       .catch(() => {})
       .finally(() => alive && setLoading(false));
@@ -67,11 +71,54 @@ export function ArchivePage() {
     };
   }, []);
 
+  // Lazy-load secondary archive tabs only when selected
+  useEffect(() => {
+    let alive = true;
+    if (tab === 'requests' && requests === null) {
+      setLoadingRequests(true);
+      apiJson('/api/friend-requests?limit=500')
+        .then((reqs) => alive && setRequests(reqs || []))
+        .catch(() => alive && setRequests([]))
+        .finally(() => alive && setLoadingRequests(false));
+    } else if (tab === 'solitaires' && solitaires === null) {
+      setLoadingSolitaires(true);
+      apiJson('/api/solitaires')
+        .then((sols) => alive && setSolitaires(sols || []))
+        .catch(() => alive && setSolitaires([]))
+        .finally(() => alive && setLoadingSolitaires(false));
+    }
+    return () => {
+      alive = false;
+    };
+  }, [tab, requests, solitaires]);
+
   const selectPkg = async (pid) => {
     setActivePkg(pid);
-    const q = pid ? `?package_id=${encodeURIComponent(pid)}&limit=160` : '?limit=120';
+    const q = pid
+      ? `?package_id=${encodeURIComponent(pid)}&limit=${EMOTICON_PAGE_SIZE}`
+      : `?limit=${EMOTICON_PAGE_SIZE}`;
     const res = await apiJson(`/api/emoticons${q}`);
-    setEmoticons(res || []);
+    const list = res || [];
+    setEmoticons(list);
+    setHasMoreEmoticons(list.length >= EMOTICON_PAGE_SIZE);
+  };
+
+  const loadMoreEmoticons = async () => {
+    if (loadingMoreEmoticons || !hasMoreEmoticons) return;
+    setLoadingMoreEmoticons(true);
+    try {
+      const p = new URLSearchParams({
+        limit: String(EMOTICON_PAGE_SIZE),
+        offset: String(emoticons.length),
+      });
+      if (activePkg) p.set('package_id', activePkg);
+      const res = await apiJson(`/api/emoticons?${p.toString()}`);
+      const more = res || [];
+      setEmoticons((prev) => [...prev, ...more]);
+      setHasMoreEmoticons(more.length >= EMOTICON_PAGE_SIZE);
+    } finally {
+      setLoadingMoreEmoticons(false);
+    }
   };
 
   if (loading || !status) {
@@ -220,8 +267,16 @@ export function ArchivePage() {
             onChange={setTab}
             items={[
               { value: 'emoticons', label: '表情', count: emoticons.length },
-              { value: 'requests', label: '好友验证', count: requests.length },
-              { value: 'solitaires', label: '群接龙', count: solitaires.length },
+              {
+                value: 'requests',
+                label: '好友验证',
+                ...(requests !== null ? { count: requests.length } : {}),
+              },
+              {
+                value: 'solitaires',
+                label: '群接龙',
+                ...(solitaires !== null ? { count: solitaires.length } : {}),
+              },
             ]}
           />
         </div>
@@ -255,41 +310,67 @@ export function ArchivePage() {
             {emoticons.length === 0 ? (
               <EmptyState icon={Smile} text="暂无已归档表情" />
             ) : (
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(76px, 1fr))', gap: '10px' }}>
-                {emoticons.map((e) => (
-                  <div
-                    key={e.md5}
-                    title={e.caption || e.md5}
-                    style={{
-                      padding: '8px',
-                      borderRadius: '12px',
-                      background: 'var(--paper)',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      alignItems: 'center',
-                      gap: '4px',
-                    }}
-                  >
-                    {e.blob_sha256 ? (
-                      <img
-                        src={blobUrl(e.blob_sha256)}
-                        alt={e.caption || ''}
-                        loading="lazy"
-                        style={{ width: '56px', height: '56px', objectFit: 'contain' }}
-                      />
-                    ) : (
-                      <div class="subtle" style={{ width: '56px', height: '56px', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '11px' }}>
-                        未离线
-                      </div>
-                    )}
-                    {e.caption && (
-                      <span class="subtle truncate" style={{ maxWidth: '100%', fontSize: '11px' }}>
-                        {e.caption}
-                      </span>
-                    )}
+              <>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(76px, 1fr))', gap: '10px' }}>
+                  {emoticons.map((e) => (
+                    <button
+                      key={e.md5}
+                      type="button"
+                      title={e.caption || e.md5}
+                      onClick={() =>
+                        e.blob_sha256 &&
+                        onOpenLightbox?.({
+                          kind: 'image',
+                          sha256: e.blob_sha256,
+                          filename: e.caption || e.md5,
+                        })
+                      }
+                      style={{
+                        padding: '8px',
+                        border: 0,
+                        borderRadius: '12px',
+                        background: 'var(--paper)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        alignItems: 'center',
+                        gap: '4px',
+                        cursor: e.blob_sha256 ? 'pointer' : 'default',
+                      }}
+                    >
+                      {e.blob_sha256 ? (
+                        <img
+                          src={blobUrl(e.blob_sha256, { thumb: 240 })}
+                          alt={e.caption || ''}
+                          loading="lazy"
+                          decoding="async"
+                          style={{ width: '56px', height: '56px', objectFit: 'contain' }}
+                        />
+                      ) : (
+                        <div class="subtle" style={{ width: '56px', height: '56px', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '11px' }}>
+                          未离线
+                        </div>
+                      )}
+                      {e.caption && (
+                        <span class="subtle truncate" style={{ maxWidth: '100%', fontSize: '11px' }}>
+                          {e.caption}
+                        </span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+                {hasMoreEmoticons && (
+                  <div style={{ display: 'flex', justifyContent: 'center', marginTop: '14px' }}>
+                    <button
+                      type="button"
+                      class="btn btn-secondary btn-sm press"
+                      disabled={loadingMoreEmoticons}
+                      onClick={loadMoreEmoticons}
+                    >
+                      {loadingMoreEmoticons ? '加载中…' : '加载更多表情'}
+                    </button>
                   </div>
-                ))}
-              </div>
+                )}
+              </>
             )}
           </div>
         )}
@@ -327,6 +408,9 @@ export function ArchivePage() {
             </div>
 
             {(() => {
+              if (loadingRequests || requests === null) {
+                return <LoadingState />;
+              }
               const qLow = reqQ.trim().toLowerCase();
               const filteredReqs = requests.filter((r) => {
                 if (reqDir === 'in' && r.is_sender) return false;
@@ -391,7 +475,9 @@ export function ArchivePage() {
 
         {tab === 'solitaires' && (
           <div class="card" style={{ padding: '16px 20px' }}>
-            {solitaires.length === 0 ? (
+            {loadingSolitaires || solitaires === null ? (
+              <LoadingState />
+            ) : solitaires.length === 0 ? (
               <EmptyState icon={ListOrdered} text="暂无群接龙记录" />
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
