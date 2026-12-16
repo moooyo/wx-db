@@ -35,3 +35,4 @@ services:
       - WHISPER_MODEL=/models/ggml-small-q5_1.bin
       - WHISPER_LANG=zh
       - WHISPER_THREADS=6
+      - OCR_WORKERS=10

@@ -59,7 +59,7 @@ WHISPER_PROMPT = os.environ.get(
 )
 
 OCR_VERSION_STR = os.environ.get("OCR_VERSION", "PP-OCRv6").strip()
-OCR_WORKERS = max(1, int(os.environ.get("OCR_WORKERS", "8")))
+OCR_WORKERS = max(1, int(os.environ.get("OCR_WORKERS", "10")))
 OCR_INTRA_THREADS = max(1, int(os.environ.get("OCR_INTRA_THREADS", "1")))
 OCR_MAX_SIDE = max(0, int(os.environ.get("OCR_MAX_SIDE", "2560")))
 OCR_PREWARM = os.environ.get("OCR_PREWARM", "1") != "0"

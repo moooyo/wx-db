@@ -60,7 +60,7 @@ ENV WHISPER_MODEL=/models/ggml-large-v3-turbo-q5_0.bin \
     WHISPER_LANG=zh \
     WHISPER_THREADS=6 \
     OCR_VERSION=PP-OCRv6 \
-    OCR_WORKERS=8 \
+    OCR_WORKERS=10 \
     OCR_INTRA_THREADS=1 \
     PORT=8788
 
