@@ -1,6 +1,7 @@
 //! Manual HTML and Chromium MHTML offline article importer (fallback for captcha/paywalled pages).
 use std::{
-    collections::{BTreeMap, HashMap},
+    borrow::Cow,
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::Path,
 };
@@ -57,10 +58,10 @@ pub fn import_bytes(
     url_override: Option<&str>,
     force: bool,
 ) -> Result<ArticleImportReport> {
-    let (container_sha, _) = objects::put_bytes(db.paths(), raw)?;
-
+    // Parse and validate BEFORE writing anything to `objects/` so malformed, captcha, or notice
+    // inputs never leak orphan blobs on disk.
     let (html_bytes, container_location, mhtml_parts): (
-        Vec<u8>,
+        Cow<'_, [u8]>,
         Option<String>,
         HashMap<String, Vec<u8>>,
     ) = if is_mhtml {
@@ -80,9 +81,9 @@ pub fn import_bytes(
                 }
             }
         }
-        (pkg.html, Some(pkg.location), parts_by_loc)
+        (Cow::Owned(pkg.html), Some(pkg.location), parts_by_loc)
     } else {
-        (raw.to_vec(), None, HashMap::new())
+        (Cow::Borrowed(raw), None, HashMap::new())
     };
 
     let doc = article::extract(&html_bytes)?;
@@ -95,6 +96,9 @@ pub fn import_bytes(
         doc.kind
     );
 
+    let mut tracker = objects::BatchSyncTracker::new();
+    let (container_sha, _) = tracker.put_bytes_staged(db.paths(), raw)?;
+
     let raw_url = url_override
         .map(str::to_string)
         .or(container_location)
@@ -106,18 +110,25 @@ pub fn import_bytes(
         .unwrap_or_else(|| (format!("sha:{container_sha}"), raw_url.clone(), raw_url));
 
     let mut assets = BTreeMap::new();
+    let mut seen_urls = HashSet::new();
     let mut missing = 0usize;
     for img in &doc.images {
         let Some(url) = img.url.as_deref() else {
             continue;
         };
+        if !seen_urls.insert(url) {
+            continue;
+        }
         if let Some(bytes) = mhtml_parts.get(url) {
-            let (sha, _) = objects::put_bytes(db.paths(), bytes)?;
+            let (sha, _) = tracker.put_bytes_staged(db.paths(), bytes)?;
             assets.insert(url.to_string(), sha);
         } else {
             missing += 1;
         }
     }
+
+    // Flush container + all newly staged images in a single durability barrier before DB commit.
+    tracker.flush(db.paths())?;
 
     let capture_state = if missing == 0 { "complete" } else { "partial" };
     let pub_id = publisher_id
@@ -141,7 +152,14 @@ pub fn import_bytes(
         ref_msg_key: None,
         ref_item_index: 0,
     })])?;
-    let _ = search::sync_dirty(db)?;
+    let has_dirty: bool = db.conn().query_row(
+        "SELECT EXISTS(SELECT 1 FROM index_dirty LIMIT 1)",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_dirty {
+        let _ = search::sync_dirty(db)?;
+    }
 
     Ok(ArticleImportReport {
         canonical_key,
@@ -150,4 +168,36 @@ pub fn import_bytes(
         images_bound: assets.len(),
         images_missing: missing,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejected_import_writes_zero_orphan_blobs() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+        let unrelated = b"<!DOCTYPE html><html><head><title>Not an article</title></head><body><p>hi</p></body></html>";
+        let res = import_bytes(&mut db, unrelated, false, None, None, false);
+        assert!(res.is_err());
+
+        let objects_dir = db.paths().objects_dir();
+        let mut file_count = 0usize;
+        if objects_dir.is_dir() {
+            for entry in fs::read_dir(&objects_dir)? {
+                let p = entry?.path();
+                if p.is_dir() {
+                    file_count += fs::read_dir(p)?.count();
+                } else {
+                    file_count += 1;
+                }
+            }
+        }
+        assert_eq!(
+            file_count, 0,
+            "rejected HTML import must not leak orphan blobs into objects/"
+        );
+        Ok(())
+    }
 }

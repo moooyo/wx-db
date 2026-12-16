@@ -1,16 +1,21 @@
 //! Polite allowlisted downloader for archiving WeChat emoticon originals into `objects/`.
-use std::{net::ToSocketAddrs, sync::Arc, time::Duration};
+use std::{
+    net::IpAddr,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use aes::Aes128;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
-use md5::{Digest as _, Md5};
-use reqwest::{redirect::Policy, Url};
+use reqwest::redirect::Policy;
 use serde::Serialize;
+use url::{Host, Url};
 
 use crate::{
     articles::fetch::{is_non_public_ip, PublicIpResolver},
-    db::ArchiveDb,
+    db::{ArchiveDb, ArchivePaths},
     objects,
 };
 
@@ -125,39 +130,111 @@ struct PendingEmoticon {
     thumb_url: Option<String>,
 }
 
+struct EmoticonFetchBatchOutcome {
+    report: EmoticonFetchReport,
+    db_updates: Vec<(String, String, u64, String)>,
+}
+
+fn query_pending_emoticons(db: &ArchiveDb, limit: usize) -> Result<Vec<PendingEmoticon>> {
+    let mut stmt = db.conn().prepare(
+        "SELECT md5, cdn_url, encrypt_url, aes_key, thumb_url
+         FROM emoticons
+         WHERE blob_sha256 IS NULL
+           AND (cdn_url IS NOT NULL OR encrypt_url IS NOT NULL OR thumb_url IS NOT NULL)
+         ORDER BY (cdn_url IS NOT NULL) DESC, updated_ms DESC
+         LIMIT ?1",
+    )?;
+    let out = stmt
+        .query_map([limit as i64], |r| {
+            Ok(PendingEmoticon {
+                md5: r.get(0)?,
+                cdn_url: r.get(1)?,
+                encrypt_url: r.get(2)?,
+                aes_key: r.get(3)?,
+                thumb_url: r.get(4)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(out)
+}
+
+fn count_remaining_emoticons(db: &ArchiveDb) -> usize {
+    db.conn()
+        .query_row(
+            "SELECT COUNT(*) FROM emoticons
+             WHERE blob_sha256 IS NULL
+               AND (cdn_url IS NOT NULL OR encrypt_url IS NOT NULL OR thumb_url IS NOT NULL)",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0) as usize
+}
+
+/// Lock-free three-phase emoticon downloader:
+/// 1. Read-only snapshot of pending emoticons (zero `write.lock`; returns early if empty).
+/// 2. Polite HTTP downloads + batched object sync via `BatchSyncTracker` (zero `write.lock`).
+/// 3. Brief `write.lock` acquisition solely when committing newly downloaded blob bindings.
+pub async fn fetch_pending_lock_free(
+    root: &Path,
+    policy: &EmoticonFetchPolicy,
+    limit: usize,
+) -> Result<EmoticonFetchReport> {
+    let (paths, candidates) = {
+        let ro = ArchiveDb::open_readonly(root)?;
+        let paths = ro.paths().clone();
+        let candidates = query_pending_emoticons(&ro, limit)?;
+        (paths, candidates)
+    };
+
+    if candidates.is_empty() {
+        return Ok(EmoticonFetchReport::default());
+    }
+
+    let mut outcome = execute_emoticon_fetch_batch(&paths, policy, candidates).await?;
+
+    if !outcome.db_updates.is_empty() {
+        let mut db = ArchiveDb::open(root)?;
+        db.set_emoticon_blobs_batch(&outcome.db_updates)?;
+        outcome.report.remaining = count_remaining_emoticons(&db);
+    } else {
+        let ro = ArchiveDb::open_readonly(root)?;
+        outcome.report.remaining = count_remaining_emoticons(&ro);
+    }
+
+    Ok(outcome.report)
+}
+
 /// Download pending emoticon originals from allowlisted WeChat CDN hosts into `objects/`.
 pub async fn fetch_pending(
     db: &mut ArchiveDb,
     policy: &EmoticonFetchPolicy,
     limit: usize,
 ) -> Result<EmoticonFetchReport> {
-    let candidates: Vec<PendingEmoticon> = {
-        let mut stmt = db.conn().prepare(
-            "SELECT md5, cdn_url, encrypt_url, aes_key, thumb_url
-             FROM emoticons
-             WHERE blob_sha256 IS NULL
-               AND (cdn_url IS NOT NULL OR encrypt_url IS NOT NULL OR thumb_url IS NOT NULL)
-             ORDER BY (cdn_url IS NOT NULL) DESC, updated_ms DESC
-             LIMIT ?1",
-        )?;
-        let out = stmt
-            .query_map([limit as i64], |r| {
-                Ok(PendingEmoticon {
-                    md5: r.get(0)?,
-                    cdn_url: r.get(1)?,
-                    encrypt_url: r.get(2)?,
-                    aes_key: r.get(3)?,
-                    thumb_url: r.get(4)?,
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        out
-    };
+    let candidates = query_pending_emoticons(db, limit)?;
+    if candidates.is_empty() {
+        return Ok(EmoticonFetchReport::default());
+    }
 
+    let paths = db.paths().clone();
+    let mut outcome = execute_emoticon_fetch_batch(&paths, policy, candidates).await?;
+
+    if !outcome.db_updates.is_empty() {
+        db.set_emoticon_blobs_batch(&outcome.db_updates)?;
+    }
+
+    outcome.report.remaining = count_remaining_emoticons(db);
+    Ok(outcome.report)
+}
+
+async fn execute_emoticon_fetch_batch(
+    paths: &ArchivePaths,
+    policy: &EmoticonFetchPolicy,
+    candidates: Vec<PendingEmoticon>,
+) -> Result<EmoticonFetchBatchOutcome> {
     let client = build_client(policy)?;
+    let tracker = Arc::new(Mutex::new(objects::BatchSyncTracker::new()));
 
     let mut report = EmoticonFetchReport::default();
-    let mut touched_shards: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut db_updates: Vec<(String, String, u64, String)> = Vec::new();
     for (
         idx,
@@ -175,43 +252,47 @@ pub async fn fetch_pending(
         }
         report.attempted += 1;
 
-        let mut downloaded_bytes: Option<Vec<u8>> = None;
+        let mut downloaded: Option<(Vec<u8>, &'static str)> = None;
 
         if let Some(u) = cdn_url.as_deref() {
             if let Ok(b) = download_allowlisted(&client, u, policy).await {
-                if sniff_image_mime(&b).is_some() {
-                    downloaded_bytes = Some(b);
+                if let Some(mime) = sniff_image_mime(&b) {
+                    downloaded = Some((b, mime));
                 }
             }
         }
-        if downloaded_bytes.is_none() {
+        if downloaded.is_none() {
             if let (Some(u), Some(akey)) = (encrypt_url.as_deref(), aes_key.as_deref()) {
                 if let Ok(enc) = download_allowlisted(&client, u, policy).await {
                     if let Ok(dec) = decrypt_cdn_emoticon(&enc, akey) {
-                        if sniff_image_mime(&dec).is_some() {
-                            downloaded_bytes = Some(dec);
+                        if let Some(mime) = sniff_image_mime(&dec) {
+                            downloaded = Some((dec, mime));
                         }
                     }
                 }
             }
         }
-        if downloaded_bytes.is_none() {
+        if downloaded.is_none() {
             if let Some(u) = thumb_url.as_deref() {
                 if let Ok(b) = download_allowlisted(&client, u, policy).await {
-                    if sniff_image_mime(&b).is_some() {
-                        downloaded_bytes = Some(b);
+                    if let Some(mime) = sniff_image_mime(&b) {
+                        downloaded = Some((b, mime));
                     }
                 }
             }
         }
 
-        if let Some(bytes) = downloaded_bytes {
-            let mime = sniff_image_mime(&bytes).unwrap_or("application/octet-stream");
-            let _actual_md5 = hex::encode(Md5::digest(&bytes));
-            let (sha, len, shard) = objects::put_bytes_deferred_dir_sync(db.paths(), &bytes)?;
-            if let Some(s) = shard {
-                touched_shards.insert(s);
-            }
+        if let Some((bytes, mime)) = downloaded {
+            let paths_stage = paths.clone();
+            let tracker_stage = Arc::clone(&tracker);
+            let (sha, len) = tokio::task::spawn_blocking(move || -> Result<(String, u64)> {
+                let mut guard = tracker_stage
+                    .lock()
+                    .map_err(|_| anyhow!("emoticon batch sync tracker mutex poisoned"))?;
+                guard.put_bytes_staged(&paths_stage, &bytes)
+            })
+            .await
+            .context("emoticon blob stage task panicked")??;
             db_updates.push((md5, sha, len, mime.to_string()));
             report.downloaded += 1;
         } else {
@@ -219,24 +300,18 @@ pub async fn fetch_pending(
         }
     }
 
-    if !touched_shards.is_empty() {
-        objects::sync_shard_dirs(db.paths(), &touched_shards)?;
-    }
-    if !db_updates.is_empty() {
-        db.set_emoticon_blobs_batch(&db_updates)?;
-    }
+    let paths_flush = paths.clone();
+    let tracker_flush = Arc::clone(&tracker);
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut guard = tracker_flush
+            .lock()
+            .map_err(|_| anyhow!("emoticon batch sync tracker mutex poisoned"))?;
+        guard.flush(&paths_flush)
+    })
+    .await
+    .context("emoticon batch sync flush task panicked")??;
 
-    report.remaining = db
-        .conn()
-        .query_row(
-            "SELECT COUNT(*) FROM emoticons
-             WHERE blob_sha256 IS NULL
-               AND (cdn_url IS NOT NULL OR encrypt_url IS NOT NULL OR thumb_url IS NOT NULL)",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(0) as usize;
-    Ok(report)
+    Ok(EmoticonFetchBatchOutcome { report, db_updates })
 }
 
 fn build_client(policy: &EmoticonFetchPolicy) -> Result<reqwest::Client> {
@@ -275,6 +350,9 @@ fn host_matches_allowlist(host: &str, allowed_hosts: &[String]) -> bool {
     })
 }
 
+/// Zero-network preflight validation of URL scheme, host allowlist, and literal non-public IPs.
+/// Domain DNS resolution and resolved-IP verification happen asynchronously at connect time via
+/// [`PublicIpResolver`].
 fn validate_target_url(url: &Url, allowed_hosts: &[String], allow_private_ips: bool) -> Result<()> {
     ensure!(
         matches!(url.scheme(), "http" | "https"),
@@ -290,14 +368,20 @@ fn validate_target_url(url: &Url, allowed_hosts: &[String], allow_private_ips: b
         "host {host:?} not in allowlist"
     );
     if !allow_private_ips {
-        let port = url.port_or_known_default().unwrap_or(443);
-        let addrs = (host.as_str(), port)
-            .to_socket_addrs()
-            .with_context(|| format!("DNS lookup failed for {host}"))?;
-        for addr in addrs {
-            if is_non_public_ip(addr.ip()) {
-                bail!("refusing non-public IP {} for host {host}", addr.ip());
+        match url.host() {
+            Some(Host::Ipv4(v4)) if is_non_public_ip(IpAddr::V4(v4)) => {
+                bail!("refusing non-public IP {v4} for host {host}");
             }
+            Some(Host::Ipv6(v6)) if is_non_public_ip(IpAddr::V6(v6)) => {
+                bail!("refusing non-public IP {v6} for host {host}");
+            }
+            Some(Host::Domain(d))
+                if d.eq_ignore_ascii_case("localhost")
+                    || d.to_ascii_lowercase().ends_with(".localhost") =>
+            {
+                bail!("refusing localhost host {host}");
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -320,7 +404,11 @@ async fn download_allowlisted(
             "invalid payload Content-Length {cl}"
         );
     }
-    let mut out = Vec::new();
+    let initial_cap = resp
+        .content_length()
+        .map(|cl| (cl as usize).min(policy.max_bytes))
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(initial_cap);
     while let Some(chunk) = resp.chunk().await? {
         ensure!(
             out.len() + chunk.len() <= policy.max_bytes,

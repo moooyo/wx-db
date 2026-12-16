@@ -62,7 +62,8 @@ OCR_VERSION_STR = os.environ.get("OCR_VERSION", "PP-OCRv6").strip()
 OCR_ENGINE_STR = os.environ.get("OCR_ENGINE", "onnxruntime").strip().lower()
 OCR_WORKERS = max(1, int(os.environ.get("OCR_WORKERS", "8")))
 OCR_INTRA_THREADS = max(1, int(os.environ.get("OCR_INTRA_THREADS", "1")))
-OCR_MAX_SIDE = max(0, int(os.environ.get("OCR_MAX_SIDE", "0")))
+OCR_MAX_SIDE = max(0, int(os.environ.get("OCR_MAX_SIDE", "2560")))
+OCR_PREWARM = os.environ.get("OCR_PREWARM", "1") != "0"
 
 BIND_ADDR = os.environ.get("ENRICH_BIND", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8788"))
@@ -122,6 +123,18 @@ def _get_ocr_pool():
                     pool.put(_build_ocr_engine())
                 _ocr_pool = pool
     return _ocr_pool
+
+
+def _prewarm_ocr_pool():
+    try:
+        t0 = time.monotonic()
+        _get_ocr_pool()
+        print(
+            f"ocr pool prewarmed ({OCR_WORKERS} workers in {time.monotonic() - t0:.2f}s)",
+            flush=True,
+        )
+    except Exception as exc:
+        print(f"ocr pool prewarm failed: {exc}", file=sys.stderr, flush=True)
 
 
 def run_ocr(raw_bytes: bytes) -> dict:
@@ -216,18 +229,29 @@ def _ensure_whisper_server() -> bool:
                 return True
             time.sleep(0.2)
         print("whisper-server timed out waiting for port", file=sys.stderr, flush=True)
+        proc = _whisper_proc
+        _whisper_proc = None
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
         return False
 
 
 def _stop_whisper_server():
     global _whisper_proc
     proc = _whisper_proc
+    _whisper_proc = None
     if proc is not None and proc.poll() is None:
         proc.terminate()
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
+            proc.wait(timeout=5)
 
 
 atexit.register(_stop_whisper_server)
@@ -340,17 +364,33 @@ def run_transcribe(raw_bytes: bytes) -> dict:
     return _run_transcribe_cli(raw_bytes)
 
 
+class EnrichHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, fmt, *args):
         pass
 
-    def _send_json(self, status: int, obj: dict):
+    def _send_json(self, status: int, obj: dict, close: bool = False):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        client_wants_close = (self.headers.get("Connection") or "").lower() == "close"
+        should_close = close or client_wants_close
+        if should_close:
+            self.close_connection = True
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        if should_close:
+            self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
 
     def do_GET(self):
         if self.path == "/health":
@@ -365,6 +405,7 @@ class Handler(BaseHTTPRequestHandler):
                     "ocr_version": OCR_VERSION_STR,
                     "ocr_engine": OCR_ENGINE_STR,
                     "ocr_workers": OCR_WORKERS,
+                    "ocr_max_side": OCR_MAX_SIDE,
                 },
             )
         else:
@@ -374,12 +415,15 @@ class Handler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get("Content-Length") or "0")
         except ValueError:
-            self._send_json(400, {"error": "invalid content length"})
+            self._send_json(400, {"error": "invalid content length"}, close=True)
             return
         if length <= 0 or length > 64 * 1024 * 1024:
-            self._send_json(400, {"error": "invalid content length"})
+            self._send_json(400, {"error": "invalid content length"}, close=True)
             return
         raw = self.rfile.read(length)
+        if len(raw) != length:
+            self._send_json(400, {"error": "truncated request body"}, close=True)
+            return
         try:
             if self.path == "/ocr":
                 self._send_json(200, run_ocr(raw))
@@ -395,9 +439,12 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     if _can_use_whisper_server():
         _ensure_whisper_server()
+    if OCR_PREWARM:
+        threading.Thread(target=_prewarm_ocr_pool, name="ocr-prewarm", daemon=True).start()
     print(
         f"wx-db-enrich listening on {BIND_ADDR}:{PORT} "
-        f"(ocr={OCR_VERSION_STR}, ocr_workers={OCR_WORKERS}, ocr_intra_threads={OCR_INTRA_THREADS})",
+        f"(ocr={OCR_VERSION_STR}, ocr_workers={OCR_WORKERS}, ocr_intra_threads={OCR_INTRA_THREADS}, "
+        f"ocr_max_side={OCR_MAX_SIDE})",
         flush=True,
     )
-    ThreadingHTTPServer((BIND_ADDR, PORT), Handler).serve_forever()
+    EnrichHTTPServer((BIND_ADDR, PORT), Handler).serve_forever()

@@ -13,7 +13,7 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Semaphore;
+use tokio::io::AsyncReadExt;
 use tokio::task::JoinSet;
 
 use crate::{db::ArchiveDb, objects, search};
@@ -71,7 +71,8 @@ struct WhisperOffsets {
     to: i64,
 }
 
-const COMMIT_BATCH_SIZE: usize = 16;
+const COMMIT_BATCH_SIZE: usize = 64;
+const SEARCH_SYNC_BATCH_THRESHOLD: usize = 256;
 
 enum WorkerResult {
     MissingFile,
@@ -80,7 +81,7 @@ enum WorkerResult {
     EngineErr(String),
 }
 
-type CompletedWork = (String, String, WorkerResult);
+type CompletedWork = (String, WorkerResult);
 
 /// Run enrichment without holding `write.lock` during candidate scan or AI inference.
 ///
@@ -89,6 +90,8 @@ type CompletedWork = (String, String, WorkerResult);
 /// 3. Briefly acquires `ArchiveDb::open` only to commit completed batches (merging fresh
 ///    `local_state` so concurrent OCR & voice workers never clobber each other), then releases
 ///    `write.lock` immediately so live `ingest` / `ingest-stream` is never blocked by inference.
+///    Tantivy `sync_dirty` is decoupled from SQLite commit batches and runs only every
+///    `SEARCH_SYNC_BATCH_THRESHOLD` enriched blobs and once at the end of the run.
 pub async fn run_enrich_lock_free(root: &Path, opts: &EnrichOptions) -> Result<EnrichReport> {
     validate_options(opts)?;
     let candidates = {
@@ -104,17 +107,24 @@ pub async fn run_enrich_lock_free(root: &Path, opts: &EnrichOptions) -> Result<E
         return Ok(report);
     }
 
-    let mut join_set = spawn_enrich_workers(candidates, opts)?;
+    let mut runner = EnrichRunner::new(candidates, opts)?;
     let mut pending_commit: Vec<CompletedWork> = Vec::with_capacity(COMMIT_BATCH_SIZE);
+    let mut enriched_since_search_sync = 0usize;
 
-    while let Some(joined) = join_set.join_next().await {
+    while let Some(joined) = runner.next().await {
         match joined {
             Ok(item) => {
                 pending_commit.push(item);
                 if pending_commit.len() >= COMMIT_BATCH_SIZE {
                     let batch = std::mem::take(&mut pending_commit);
                     let mut db = ArchiveDb::open(root)?;
-                    commit_enrich_batch(&mut db, opts, batch, &mut report)?;
+                    let newly_enriched =
+                        commit_enrich_batch(&mut db, opts, batch, &mut report, false)?;
+                    enriched_since_search_sync += newly_enriched;
+                    if !opts.no_index && enriched_since_search_sync >= SEARCH_SYNC_BATCH_THRESHOLD {
+                        let _ = search::sync_dirty(&db)?;
+                        enriched_since_search_sync = 0;
+                    }
                 }
             }
             Err(_) => {
@@ -123,9 +133,15 @@ pub async fn run_enrich_lock_free(root: &Path, opts: &EnrichOptions) -> Result<E
         }
     }
 
-    if !pending_commit.is_empty() {
+    if !pending_commit.is_empty() || (!opts.no_index && enriched_since_search_sync > 0) {
         let mut db = ArchiveDb::open(root)?;
-        commit_enrich_batch(&mut db, opts, pending_commit, &mut report)?;
+        if !pending_commit.is_empty() {
+            enriched_since_search_sync +=
+                commit_enrich_batch(&mut db, opts, pending_commit, &mut report, false)?;
+        }
+        if !opts.no_index && enriched_since_search_sync > 0 {
+            let _ = search::sync_dirty(&db)?;
+        }
     }
 
     Ok(report)
@@ -142,15 +158,15 @@ pub async fn run_enrich(db: &mut ArchiveDb, opts: &EnrichOptions) -> Result<Enri
         return Ok(report);
     }
 
-    let mut join_set = spawn_enrich_workers(candidates, opts)?;
+    let mut runner = EnrichRunner::new(candidates, opts)?;
     let mut completed: Vec<CompletedWork> = Vec::with_capacity(report.scanned);
-    while let Some(joined) = join_set.join_next().await {
+    while let Some(joined) = runner.next().await {
         match joined {
             Ok(item) => completed.push(item),
             Err(_) => report.failed += 1,
         }
     }
-    commit_enrich_batch(db, opts, completed, &mut report)?;
+    commit_enrich_batch(db, opts, completed, &mut report, true)?;
     Ok(report)
 }
 
@@ -351,34 +367,39 @@ fn select_candidates(db: &ArchiveDb, opts: &EnrichOptions) -> Result<Vec<(String
                 );
             }
         }
-        sql.push_str(" GROUP BY b.sha256 ORDER BY MAX(m.sent_ts) DESC");
+        if !opts.force && has_attempts_table {
+            sql.push_str(" GROUP BY b.sha256 ORDER BY MAX(m.sent_ts) DESC LIMIT ?6");
+        } else {
+            sql.push_str(" GROUP BY b.sha256 ORDER BY MAX(m.sent_ts) DESC LIMIT ?5");
+        }
 
         let mut stmt = db.conn().prepare(&sql)?;
-        let mut rows = if !opts.force && has_attempts_table {
-            stmt.query(rusqlite::params![
-                opts.min_bytes as i64,
-                role_filter,
-                opts.since.unwrap_or(0),
-                opts.room.as_deref().unwrap_or(""),
-                opts.kind,
-            ])?
+        if !opts.force && has_attempts_table {
+            let rows = stmt.query_map(
+                rusqlite::params![
+                    opts.min_bytes as i64,
+                    role_filter,
+                    opts.since.unwrap_or(0),
+                    opts.room.as_deref().unwrap_or(""),
+                    opts.kind,
+                    opts.limit as i64,
+                ],
+                |r| r.get::<_, String>(0),
+            )?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
         } else {
-            stmt.query(rusqlite::params![
-                opts.min_bytes as i64,
-                role_filter,
-                opts.since.unwrap_or(0),
-                opts.room.as_deref().unwrap_or(""),
-            ])?
-        };
-        let mut out = Vec::with_capacity(opts.limit.min(1024));
-        while let Some(r) = rows.next()? {
-            let sha: String = r.get(0)?;
-            out.push(sha);
-            if out.len() >= opts.limit {
-                break;
-            }
+            let rows = stmt.query_map(
+                rusqlite::params![
+                    opts.min_bytes as i64,
+                    role_filter,
+                    opts.since.unwrap_or(0),
+                    opts.room.as_deref().unwrap_or(""),
+                    opts.limit as i64,
+                ],
+                |r| r.get::<_, String>(0),
+            )?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
         }
-        out
     };
 
     let mut resolved = Vec::with_capacity(shas.len());
@@ -389,84 +410,168 @@ fn select_candidates(db: &ArchiveDb, opts: &EnrichOptions) -> Result<Vec<(String
     Ok(resolved)
 }
 
-fn spawn_enrich_workers(
-    candidates: Vec<(String, PathBuf)>,
-    opts: &EnrichOptions,
-) -> Result<JoinSet<CompletedWork>> {
-    let concurrency = opts.concurrency.clamp(1, 32);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(180))
-        .pool_max_idle_per_host(concurrency.max(8))
-        .build()?;
+struct WorkerConfig {
+    kind: String,
+    cmd: Option<String>,
+    endpoint: Option<String>,
+}
 
-    let sem = Arc::new(Semaphore::new(concurrency));
-    let mut join_set: JoinSet<CompletedWork> = JoinSet::new();
+/// Bounded worker feeder keeping at most `concurrency` tasks spawned on `JoinSet` at any time.
+struct EnrichRunner {
+    pending: std::vec::IntoIter<(String, PathBuf)>,
+    join_set: JoinSet<CompletedWork>,
+    concurrency: usize,
+    client: reqwest::Client,
+    cfg: Arc<WorkerConfig>,
+}
 
-    for (sha, path) in candidates {
-        let attempt_key = format!("{}:{sha}", opts.kind);
-        let sem_clone = Arc::clone(&sem);
-        let client_clone = client.clone();
-        let kind = opts.kind.clone();
-        let cmd_tpl = opts.cmd.clone();
-        let endpoint = opts.endpoint.clone();
+impl EnrichRunner {
+    fn new(candidates: Vec<(String, PathBuf)>, opts: &EnrichOptions) -> Result<Self> {
+        let concurrency = opts.concurrency.clamp(1, 32);
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(180))
+            .pool_max_idle_per_host(concurrency.max(8))
+            .build()?;
+        let mut runner = Self {
+            pending: candidates.into_iter(),
+            join_set: JoinSet::new(),
+            concurrency,
+            client,
+            cfg: Arc::new(WorkerConfig {
+                kind: opts.kind.clone(),
+                cmd: opts.cmd.clone(),
+                endpoint: opts.endpoint.clone(),
+            }),
+        };
+        runner.fill();
+        Ok(runner)
+    }
 
-        join_set.spawn(async move {
-            let _permit = sem_clone
-                .acquire_owned()
-                .await
-                .expect("enrich semaphore closed");
+    fn fill(&mut self) {
+        while self.join_set.len() < self.concurrency {
+            let Some((sha, path)) = self.pending.next() else {
+                break;
+            };
+            let client = self.client.clone();
+            let cfg = Arc::clone(&self.cfg);
+            self.join_set
+                .spawn(async move { process_one_candidate(sha, path, client, cfg).await });
+        }
+    }
 
-            if !path.is_file() {
-                return (sha, attempt_key, WorkerResult::MissingFile);
+    async fn next(&mut self) -> Option<std::result::Result<CompletedWork, tokio::task::JoinError>> {
+        let res = self.join_set.join_next().await?;
+        self.fill();
+        Some(res)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DetectedFormat {
+    Plain,
+    Silk,
+    OpusRawV1,
+    RawHevc,
+    Heic,
+}
+
+fn detect_format(head: &[u8], kind: &str) -> DetectedFormat {
+    if kind == "transcript" {
+        if head.starts_with(b"\x02#!SILK_V3") || head.starts_with(b"#!SILK_V3") {
+            return DetectedFormat::Silk;
+        }
+        if crate::media::is_opus_raw_v1_bytes(head) {
+            return DetectedFormat::OpusRawV1;
+        }
+    } else if kind == "ocr" {
+        if head.starts_with(&[0x00, 0x00, 0x00, 0x01])
+            || (head.len() >= 3 && head[..3] == [0x00, 0x00, 0x01])
+        {
+            return DetectedFormat::RawHevc;
+        }
+        if head.len() >= 12
+            && &head[4..8] == b"ftyp"
+            && matches!(&head[8..12], b"heic" | b"heix" | b"mif1")
+        {
+            return DetectedFormat::Heic;
+        }
+    }
+    DetectedFormat::Plain
+}
+
+fn cached_webp_derivative_path(blob_path: &Path) -> Option<PathBuf> {
+    let root = blob_path.parent()?.parent()?.parent()?;
+    let name = blob_path.file_name()?.to_str()?;
+    if name.len() < 2 {
+        return None;
+    }
+    Some(
+        root.join("views/derivatives")
+            .join(&name[..2])
+            .join(format!("{name}.webp")),
+    )
+}
+
+async fn process_one_candidate(
+    sha: String,
+    path: PathBuf,
+    client: reqwest::Client,
+    cfg: Arc<WorkerConfig>,
+) -> CompletedWork {
+    let mut f = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(_) => return (sha, WorkerResult::MissingFile),
+    };
+    let meta = match f.metadata().await {
+        Ok(m) if m.is_file() => m,
+        _ => return (sha, WorkerResult::MissingFile),
+    };
+    let mut head = [0u8; 16];
+    let mut n = 0usize;
+    while n < head.len() {
+        match f.read(&mut head[n..]).await {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(err) => {
+                return (
+                    sha,
+                    WorkerResult::DecodeErr(format!("err:read-head:{err}")),
+                );
             }
+        }
+    }
+    let fmt = detect_format(&head[..n], &cfg.kind);
 
-            // Normalize WeChat-specific formats on a blocking worker thread so CPU decoding
-            // runs in parallel without blocking the async HTTP runtime:
-            // - `transcript`: SILK v3 -> temporary 16 kHz mono WAV
-            // - `ocr`: raw Annex-B HEVC (WXGF) / HEIC -> temporary PNG
-            let decode_path = path.clone();
-            let decode_kind = kind.clone();
-            let prepared = tokio::task::spawn_blocking(
-                move || -> std::result::Result<(PathBuf, Option<tempfile::NamedTempFile>), String> {
-                    if decode_kind == "transcript" && is_silk_file(&decode_path) {
-                        match decode_silk_to_wav16k(&decode_path) {
-                            Ok(tmp) => {
-                                let p = tmp.path().to_path_buf();
-                                Ok((p, Some(tmp)))
-                            }
-                            Err(err) => Err(format!("err:silk-decode:{err}")),
+    if let Some(tpl) = cfg.cmd.clone() {
+        drop(f);
+        let decode_path = path;
+        let prepared = tokio::task::spawn_blocking(
+            move || -> std::result::Result<(PathBuf, Option<tempfile::NamedTempFile>), String> {
+                match fmt {
+                    DetectedFormat::Silk => match decode_silk_to_wav16k_file(&decode_path) {
+                        Ok(tmp) => {
+                            let p = tmp.path().to_path_buf();
+                            Ok((p, Some(tmp)))
                         }
-                    } else if decode_kind == "transcript"
-                        && crate::media::is_opus_raw_v1_file(&decode_path)
-                    {
-                        match decode_opus_raw_v1_to_wav16k(&decode_path) {
+                        Err(err) => Err(format!("err:silk-decode:{err}")),
+                    },
+                    DetectedFormat::OpusRawV1 => {
+                        match decode_opus_raw_v1_to_wav16k_file(&decode_path) {
                             Ok(tmp) => {
                                 let p = tmp.path().to_path_buf();
                                 Ok((p, Some(tmp)))
                             }
                             Err(err) => Err(format!("err:opus-raw-decode:{err}")),
                         }
-                    } else if decode_kind == "ocr" && is_hevc_or_heic(&decode_path) {
-                        // Reuse already-generated WebP derivative if present (zero temp PNG write!).
-                        let cached_webp = decode_path
-                            .parent()
-                            .and_then(|p| p.parent())
-                            .and_then(|p| p.parent())
-                            .and_then(|root| {
-                                let name = decode_path.file_name()?.to_str()?;
-                                if name.len() < 2 {
-                                    return None;
-                                }
-                                let cand = root
-                                    .join("views/derivatives")
-                                    .join(&name[..2])
-                                    .join(format!("{name}.webp"));
-                                cand.is_file().then_some(cand)
-                            });
-                        if let Some(webp) = cached_webp {
-                            Ok((webp, None))
+                    }
+                    DetectedFormat::RawHevc | DetectedFormat::Heic => {
+                        if let Some(cand) =
+                            cached_webp_derivative_path(&decode_path).filter(|p| p.is_file())
+                        {
+                            Ok((cand, None))
                         } else {
-                            match decode_image_to_png(&decode_path) {
+                            let is_raw_hevc = matches!(fmt, DetectedFormat::RawHevc);
+                            match decode_image_to_png_file(&decode_path, is_raw_hevc) {
                                 Ok(tmp) => {
                                     let p = tmp.path().to_path_buf();
                                     Ok((p, Some(tmp)))
@@ -474,46 +579,102 @@ fn spawn_enrich_workers(
                                 Err(err) => Err(format!("err:img-decode:{err}")),
                             }
                         }
-                    } else {
-                        Ok((decode_path, None))
                     }
-                },
-            )
-            .await;
-
-            let (effective_path, _tmp_guard) = match prepared {
-                Ok(Ok(pair)) => pair,
-                Ok(Err(msg)) => return (sha, attempt_key, WorkerResult::DecodeErr(msg)),
-                Err(err) => {
-                    return (
-                        sha,
-                        attempt_key,
-                        WorkerResult::DecodeErr(format!("err:decode-join:{err}")),
-                    );
+                    DetectedFormat::Plain => Ok((decode_path, None)),
                 }
-            };
+            },
+        )
+        .await;
 
-            let res = if let Some(tpl) = cmd_tpl {
-                let p = effective_path.clone();
-                match tokio::task::spawn_blocking(move || invoke_cli(&tpl, &p)).await {
-                    Ok(r) => r,
-                    Err(e) => Err(anyhow::anyhow!("cli task panicked: {e}")),
-                }
-            } else if let Some(ep) = endpoint {
-                invoke_http(&client_clone, &ep, &effective_path).await
-            } else {
-                Err(anyhow::anyhow!("no engine configured"))
-            };
+        let (effective_path, _tmp_guard) = match prepared {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(msg)) => return (sha, WorkerResult::DecodeErr(msg)),
+            Err(err) => {
+                return (
+                    sha,
+                    WorkerResult::DecodeErr(format!("err:decode-join:{err}")),
+                );
+            }
+        };
 
-            let outcome = match res {
-                Ok((text, segments_json)) => WorkerResult::EngineOk(text, segments_json),
-                Err(err) => WorkerResult::EngineErr(format!("err:{err}")),
-            };
-            (sha, attempt_key, outcome)
-        });
+        let res = match tokio::task::spawn_blocking(move || invoke_cli(&tpl, &effective_path)).await
+        {
+            Ok(r) => r,
+            Err(e) => Err(anyhow::anyhow!("cli task panicked: {e}")),
+        };
+        let outcome = match res {
+            Ok((text, segments_json)) => WorkerResult::EngineOk(text, segments_json),
+            Err(err) => WorkerResult::EngineErr(format!("err:{err}")),
+        };
+        return (sha, outcome);
     }
 
-    Ok(join_set)
+    let Some(ep) = cfg.endpoint.clone() else {
+        return (sha, WorkerResult::EngineErr("err:no engine configured".into()));
+    };
+
+    // HTTP `--endpoint` path: normalize directly into in-memory `Vec<u8>` without temp WAV/PNG
+    // writes or blocking `std::fs::read` calls on Tokio worker threads.
+    let payload: std::result::Result<Vec<u8>, String> = match fmt {
+        DetectedFormat::Plain => {
+            let mut bytes = Vec::with_capacity((meta.len() as usize).max(n));
+            bytes.extend_from_slice(&head[..n]);
+            match f.read_to_end(&mut bytes).await {
+                Ok(_) => Ok(bytes),
+                Err(err) => Err(format!("err:read:{err}")),
+            }
+        }
+        DetectedFormat::RawHevc | DetectedFormat::Heic => {
+            drop(f);
+            let cached = match cached_webp_derivative_path(&path) {
+                Some(cand) => tokio::fs::read(&cand).await.ok(),
+                None => None,
+            };
+            if let Some(webp_bytes) = cached {
+                Ok(webp_bytes)
+            } else {
+                let is_raw_hevc = matches!(fmt, DetectedFormat::RawHevc);
+                match tokio::task::spawn_blocking(move || {
+                    decode_image_to_png_bytes(&path, is_raw_hevc)
+                })
+                .await
+                {
+                    Ok(Ok(bytes)) => Ok(bytes),
+                    Ok(Err(err)) => Err(format!("err:img-decode:{err}")),
+                    Err(err) => Err(format!("err:decode-join:{err}")),
+                }
+            }
+        }
+        DetectedFormat::OpusRawV1 => {
+            drop(f);
+            match tokio::task::spawn_blocking(move || decode_opus_raw_v1_to_wav16k_bytes(&path))
+                .await
+            {
+                Ok(Ok(bytes)) => Ok(bytes),
+                Ok(Err(err)) => Err(format!("err:opus-raw-decode:{err}")),
+                Err(err) => Err(format!("err:decode-join:{err}")),
+            }
+        }
+        DetectedFormat::Silk => {
+            drop(f);
+            match tokio::task::spawn_blocking(move || decode_silk_to_wav16k_bytes(&path)).await {
+                Ok(Ok(bytes)) => Ok(bytes),
+                Ok(Err(err)) => Err(format!("err:silk-decode:{err}")),
+                Err(err) => Err(format!("err:decode-join:{err}")),
+            }
+        }
+    };
+
+    let bytes = match payload {
+        Ok(b) => b,
+        Err(msg) => return (sha, WorkerResult::DecodeErr(msg)),
+    };
+
+    let outcome = match invoke_http_bytes(&client, &ep, bytes).await {
+        Ok((text, segments_json)) => WorkerResult::EngineOk(text, segments_json),
+        Err(err) => WorkerResult::EngineErr(format!("err:{err}")),
+    };
+    (sha, outcome)
 }
 
 fn commit_enrich_batch(
@@ -521,11 +682,12 @@ fn commit_enrich_batch(
     opts: &EnrichOptions,
     batch: Vec<CompletedWork>,
     report: &mut EnrichReport,
-) -> Result<()> {
+    sync_search: bool,
+) -> Result<usize> {
     let mut db_updates: Vec<crate::db::BlobEnrichBatchItem> = Vec::with_capacity(batch.len());
     let mut non_ok_attempts: Vec<(String, String)> = Vec::new();
 
-    for (sha, _attempt_key, outcome) in batch {
+    for (sha, outcome) in batch {
         match outcome {
             WorkerResult::MissingFile => {
                 report.failed += 1;
@@ -561,6 +723,7 @@ fn commit_enrich_batch(
         }
     }
 
+    let newly_enriched = db_updates.len();
     if !db_updates.is_empty() || !non_ok_attempts.is_empty() {
         let affected = db.commit_enrich_batch_opts(
             &db_updates,
@@ -572,10 +735,10 @@ fn commit_enrich_batch(
         report.messages_reindexed += affected;
     }
 
-    if !opts.no_index && !db_updates.is_empty() {
+    if sync_search && !opts.no_index && !db_updates.is_empty() {
         let _ = search::sync_dirty(db)?;
     }
-    Ok(())
+    Ok(newly_enriched)
 }
 
 fn invoke_cli(template: &str, file_path: &Path) -> Result<(String, Option<String>)> {
@@ -604,12 +767,11 @@ fn invoke_cli(template: &str, file_path: &Path) -> Result<(String, Option<String
     parse_engine_payload(&out.stdout)
 }
 
-async fn invoke_http(
+async fn invoke_http_bytes(
     client: &reqwest::Client,
     endpoint: &str,
-    file_path: &Path,
+    bytes: Vec<u8>,
 ) -> Result<(String, Option<String>)> {
-    let bytes = fs::read(file_path)?;
     let resp = client
         .post(endpoint)
         .header("content-type", "application/octet-stream")
@@ -653,23 +815,74 @@ fn parse_engine_payload(raw: &[u8]) -> Result<(String, Option<String>)> {
     Ok((String::from_utf8_lossy(raw).into_owned(), None))
 }
 
-fn is_silk_file(path: &Path) -> bool {
-    let Ok(mut f) = fs::File::open(path) else {
-        return false;
-    };
-    let mut head = [0u8; 16];
-    let Ok(n) = std::io::Read::read(&mut f, &mut head) else {
-        return false;
-    };
-    let h = &head[..n];
-    h.starts_with(b"\x02#!SILK_V3") || h.starts_with(b"#!SILK_V3")
+fn scratch_temp_dir() -> Option<&'static Path> {
+    #[cfg(target_os = "linux")]
+    {
+        static SHM_WRITABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let ok = *SHM_WRITABLE.get_or_init(|| {
+            let shm = Path::new("/dev/shm");
+            shm.is_dir() && tempfile::NamedTempFile::new_in(shm).is_ok()
+        });
+        if ok {
+            return Some(Path::new("/dev/shm"));
+        }
+    }
+    None
 }
 
-fn decode_silk_to_wav16k(src: &Path) -> Result<tempfile::NamedTempFile> {
+fn new_scratch_tempfile(suffix: &str) -> std::io::Result<tempfile::NamedTempFile> {
+    if let Some(dir) = scratch_temp_dir() {
+        let mut b = tempfile::Builder::new();
+        if !suffix.is_empty() {
+            b.suffix(suffix);
+        }
+        if let Ok(f) = b.tempfile_in(dir) {
+            return Ok(f);
+        }
+    }
+    let mut b = tempfile::Builder::new();
+    if !suffix.is_empty() {
+        b.suffix(suffix);
+    }
+    b.tempfile()
+}
+
+/// Wrap raw 16-bit signed little-endian mono PCM samples in a standard 44-byte RIFF/WAV header.
+fn pcm16le_mono_to_wav(sample_rate: u32, pcm: &[u8]) -> Result<Vec<u8>> {
+    ensure!(!pcm.is_empty(), "ffmpeg produced empty PCM audio");
+    let data_len: u32 = u32::try_from(pcm.len())
+        .ok()
+        .filter(|&n| n <= u32::MAX - 36)
+        .ok_or_else(|| anyhow::anyhow!("PCM payload too large for RIFF/WAV header"))?;
+    let riff_size: u32 = 36 + data_len;
+    let num_channels: u16 = 1;
+    let bits_per_sample: u16 = 16;
+    let block_align: u16 = num_channels * (bits_per_sample / 8);
+    let byte_rate: u32 = sample_rate * u32::from(block_align);
+
+    let mut wav = Vec::with_capacity(44 + pcm.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_size.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&num_channels.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&byte_rate.to_le_bytes());
+    wav.extend_from_slice(&block_align.to_le_bytes());
+    wav.extend_from_slice(&bits_per_sample.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.extend_from_slice(pcm);
+    Ok(wav)
+}
+
+fn decode_silk_to_pcm24k_scratch(src: &Path) -> Result<tempfile::NamedTempFile> {
     let raw = fs::read(src)?;
     let _stripped;
     let dec_in: &Path = if raw.starts_with(b"\x02#!SILK_V3") {
-        let mut f = tempfile::NamedTempFile::new()?;
+        let mut f = new_scratch_tempfile("")?;
         std::io::Write::write_all(&mut f, &raw[1..])?;
         _stripped = Some(f);
         _stripped.as_ref().unwrap().path()
@@ -677,7 +890,7 @@ fn decode_silk_to_wav16k(src: &Path) -> Result<tempfile::NamedTempFile> {
         _stripped = None;
         src
     };
-    let pcm_tmp = tempfile::NamedTempFile::new()?;
+    let pcm_tmp = new_scratch_tempfile("")?;
     let dec = Command::new("silk-v3-decoder")
         .arg(dec_in)
         .arg(pcm_tmp.path())
@@ -687,8 +900,41 @@ fn decode_silk_to_wav16k(src: &Path) -> Result<tempfile::NamedTempFile> {
         .status()
         .context("failed to invoke silk-v3-decoder")?;
     ensure!(dec.success(), "silk-v3-decoder exited with {dec}");
+    Ok(pcm_tmp)
+}
 
-    let wav_tmp = tempfile::Builder::new().suffix(".wav").tempfile()?;
+fn decode_silk_to_wav16k_bytes(src: &Path) -> Result<Vec<u8>> {
+    let pcm_tmp = decode_silk_to_pcm24k_scratch(src)?;
+    let out = Command::new("ffmpeg")
+        .args([
+            "-loglevel",
+            "error",
+            "-f",
+            "s16le",
+            "-ar",
+            "24000",
+            "-ac",
+            "1",
+            "-i",
+        ])
+        .arg(pcm_tmp.path())
+        .args(["-ar", "16000", "-ac", "1", "-f", "s16le", "pipe:1"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .context("failed to invoke ffmpeg")?;
+    ensure!(
+        out.status.success(),
+        "ffmpeg WAV conversion exited with {}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    pcm16le_mono_to_wav(16_000, &out.stdout)
+}
+
+fn decode_silk_to_wav16k_file(src: &Path) -> Result<tempfile::NamedTempFile> {
+    let pcm_tmp = decode_silk_to_pcm24k_scratch(src)?;
+    let wav_tmp = new_scratch_tempfile(".wav")?;
     let ff = Command::new("ffmpeg")
         .args([
             "-y",
@@ -711,11 +957,67 @@ fn decode_silk_to_wav16k(src: &Path) -> Result<tempfile::NamedTempFile> {
     Ok(wav_tmp)
 }
 
-fn decode_opus_raw_v1_to_wav16k(src: &Path) -> Result<tempfile::NamedTempFile> {
+fn decode_opus_raw_v1_to_wav16k_bytes(src: &Path) -> Result<Vec<u8>> {
+    let raw = fs::read(src)?;
+    let ogg_bytes = crate::media::remux_opus_raw_v1_to_ogg(&raw)?;
+    let mut child = Command::new("ffmpeg")
+        .args([
+            "-loglevel",
+            "error",
+            "-f",
+            "ogg",
+            "-i",
+            "pipe:0",
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            "-f",
+            "s16le",
+            "pipe:1",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("failed to invoke ffmpeg for OPUS_RAW_V1")?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    // Feed stdin on a scoped thread while draining stdout to prevent pipe deadlock on long voices.
+    let (write_res, output) = std::thread::scope(|s| {
+        let writer = s.spawn(move || {
+            let res = std::io::Write::write_all(&mut stdin, &ogg_bytes);
+            drop(stdin);
+            res
+        });
+        let out = child.wait_with_output();
+        let wres = writer.join();
+        (wres, out)
+    });
+    let out = output.context("failed to wait for ffmpeg")?;
+    if let Ok(Err(e)) = write_res {
+        if !out.status.success() {
+            anyhow::bail!(
+                "ffmpeg OPUS_RAW_V1 -> PCM exited with {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        return Err(e).context("failed to write Ogg stream to ffmpeg stdin");
+    }
+    ensure!(
+        out.status.success(),
+        "ffmpeg OPUS_RAW_V1 -> PCM exited with {}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    pcm16le_mono_to_wav(16_000, &out.stdout)
+}
+
+fn decode_opus_raw_v1_to_wav16k_file(src: &Path) -> Result<tempfile::NamedTempFile> {
     use std::io::Write as _;
     let raw = fs::read(src)?;
     let ogg_bytes = crate::media::remux_opus_raw_v1_to_ogg(&raw)?;
-    let wav_tmp = tempfile::Builder::new().suffix(".wav").tempfile()?;
+    let wav_tmp = new_scratch_tempfile(".wav")?;
     // Pipe in-memory Ogg directly to ffmpeg stdin so no intermediate `.ogg` temp file hits disk.
     let mut child = Command::new("ffmpeg")
         .args(["-y", "-loglevel", "error", "-f", "ogg", "-i", "pipe:0"])
@@ -737,48 +1039,120 @@ fn decode_opus_raw_v1_to_wav16k(src: &Path) -> Result<tempfile::NamedTempFile> {
     Ok(wav_tmp)
 }
 
-fn is_hevc_or_heic(path: &Path) -> bool {
-    let Ok(mut f) = fs::File::open(path) else {
-        return false;
-    };
-    let mut head = [0u8; 16];
-    let Ok(n) = std::io::Read::read(&mut f, &mut head) else {
-        return false;
-    };
-    let h = &head[..n];
-    h.starts_with(&[0x00, 0x00, 0x00, 0x01])
-        || (h.len() >= 12
-            && &h[4..8] == b"ftyp"
-            && matches!(&h[8..12], b"heic" | b"heix" | b"mif1"))
+fn decode_image_to_png_bytes(src: &Path, is_raw_hevc: bool) -> Result<Vec<u8>> {
+    use std::io::Write as _;
+    if is_raw_hevc {
+        let mut head = [0u8; 11];
+        let head_len = fs::File::open(src)
+            .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
+            .unwrap_or(0);
+        if crate::media::raw_hevc_head_needs_reslice(&head[..head_len]) {
+            let raw = fs::read(src)?;
+            if let Some(pos) = crate::media::raw_hevc_nal_offset(&raw).filter(|&p| p > 0) {
+                let mut child = Command::new("ffmpeg")
+                    .args([
+                        "-loglevel",
+                        "error",
+                        "-f",
+                        "hevc",
+                        "-i",
+                        "pipe:0",
+                        "-frames:v",
+                        "1",
+                        "-f",
+                        "image2pipe",
+                        "-vcodec",
+                        "png",
+                        "pipe:1",
+                    ])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .context("failed to invoke ffmpeg")?;
+                let mut stdin = child.stdin.take();
+                let payload = &raw[pos..];
+                let out = std::thread::scope(|s| -> Result<std::process::Output> {
+                    let writer = s.spawn(move || {
+                        if let Some(mut w) = stdin.take() {
+                            let _ = w.write_all(payload);
+                        }
+                    });
+                    let out = child
+                        .wait_with_output()
+                        .context("failed to wait for ffmpeg")?;
+                    let _ = writer.join();
+                    Ok(out)
+                })?;
+                ensure!(
+                    out.status.success(),
+                    "ffmpeg PNG conversion exited with {}: {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                ensure!(!out.stdout.is_empty(), "ffmpeg produced empty PNG output");
+                return Ok(out.stdout);
+            }
+        }
+    }
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-loglevel", "error"]);
+    if is_raw_hevc {
+        cmd.args(["-f", "hevc"]);
+    }
+    let out = cmd
+        .arg("-i")
+        .arg(src)
+        .args([
+            "-frames:v",
+            "1",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "pipe:1",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .context("failed to invoke ffmpeg")?;
+    ensure!(
+        out.status.success(),
+        "ffmpeg PNG conversion exited with {}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    ensure!(!out.stdout.is_empty(), "ffmpeg produced empty PNG output");
+    Ok(out.stdout)
 }
 
-fn decode_image_to_png(src: &Path) -> Result<tempfile::NamedTempFile> {
+fn decode_image_to_png_file(src: &Path, is_raw_hevc: bool) -> Result<tempfile::NamedTempFile> {
     use std::io::Write as _;
-    let mut head = [0u8; 11];
-    let head_len = fs::File::open(src)
-        .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
-        .unwrap_or(0);
-    let is_raw_hevc = (head_len >= 4 && head[..4] == [0x00, 0x00, 0x00, 0x01])
-        || (head_len >= 3 && head[..3] == [0x00, 0x00, 0x01]);
-    let png_tmp = tempfile::Builder::new().suffix(".png").tempfile()?;
-    if is_raw_hevc && crate::media::raw_hevc_head_needs_reslice(&head[..head_len]) {
-        let raw = fs::read(src)?;
-        if let Some(pos) = crate::media::raw_hevc_nal_offset(&raw).filter(|&p| p > 0) {
-            let mut child = Command::new("ffmpeg")
-                .args(["-y", "-loglevel", "error", "-f", "hevc", "-i", "pipe:0"])
-                .args(["-frames:v", "1", "-update", "1"])
-                .arg(png_tmp.path())
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .context("failed to invoke ffmpeg")?;
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(&raw[pos..]);
+    let png_tmp = new_scratch_tempfile(".png")?;
+    if is_raw_hevc {
+        let mut head = [0u8; 11];
+        let head_len = fs::File::open(src)
+            .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
+            .unwrap_or(0);
+        if crate::media::raw_hevc_head_needs_reslice(&head[..head_len]) {
+            let raw = fs::read(src)?;
+            if let Some(pos) = crate::media::raw_hevc_nal_offset(&raw).filter(|&p| p > 0) {
+                let mut child = Command::new("ffmpeg")
+                    .args(["-y", "-loglevel", "error", "-f", "hevc", "-i", "pipe:0"])
+                    .args(["-frames:v", "1", "-update", "1"])
+                    .arg(png_tmp.path())
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .context("failed to invoke ffmpeg")?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(&raw[pos..]);
+                }
+                let ff = child.wait().context("failed to wait for ffmpeg")?;
+                ensure!(ff.success(), "ffmpeg PNG conversion exited with {ff}");
+                return Ok(png_tmp);
             }
-            let ff = child.wait().context("failed to wait for ffmpeg")?;
-            ensure!(ff.success(), "ffmpeg PNG conversion exited with {ff}");
-            return Ok(png_tmp);
         }
     }
     let mut cmd = Command::new("ffmpeg");
@@ -1527,6 +1901,29 @@ mod tests {
         )?;
         assert!(t5.is_none());
         let _ = sha_same_model_empty;
+        Ok(())
+    }
+
+    #[test]
+    fn pcm16le_mono_to_wav_builds_valid_44_byte_header() -> Result<()> {
+        let pcm = [0x01u8, 0x02, 0x03, 0x04, 0x05, 0x06];
+        let wav = pcm16le_mono_to_wav(16_000, &pcm)?;
+        assert_eq!(wav.len(), 44 + pcm.len());
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(wav[4..8].try_into().unwrap()), 36 + 6);
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[12..16], b"fmt ");
+        assert_eq!(u32::from_le_bytes(wav[16..20].try_into().unwrap()), 16);
+        assert_eq!(u16::from_le_bytes(wav[20..22].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16_000);
+        assert_eq!(u32::from_le_bytes(wav[28..32].try_into().unwrap()), 32_000);
+        assert_eq!(u16::from_le_bytes(wav[32..34].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(wav[34..36].try_into().unwrap()), 16);
+        assert_eq!(&wav[36..40], b"data");
+        assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 6);
+        assert_eq!(&wav[44..], &pcm);
+        assert!(pcm16le_mono_to_wav(16_000, &[]).is_err());
         Ok(())
     }
 }

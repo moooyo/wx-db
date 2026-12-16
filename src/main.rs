@@ -516,13 +516,12 @@ async fn main() -> Result<()> {
             min_delay_ms,
             max_delay_ms,
         } => {
-            let mut db = ArchiveDb::open(&cli.root)?;
             let policy = FetchPolicy {
                 min_delay_ms,
                 max_delay_ms,
                 ..Default::default()
             };
-            let rep = article_fetch::fetch_pending(&mut db, &policy, limit).await?;
+            let rep = article_fetch::fetch_pending_lock_free(&cli.root, &policy, limit).await?;
             print_json(&rep)
         }
         Cmd::FetchEmoticons {
@@ -530,8 +529,8 @@ async fn main() -> Result<()> {
             delay_ms,
             seed_from_messages,
         } => {
-            let mut db = ArchiveDb::open(&cli.root)?;
             let seeded = if seed_from_messages {
+                let mut db = ArchiveDb::open(&cli.root)?;
                 wechat::emoticons::seed_from_messages(&mut db)?
             } else {
                 0
@@ -540,7 +539,7 @@ async fn main() -> Result<()> {
                 delay_ms,
                 ..Default::default()
             };
-            let rep = wechat::emoticons::fetch_pending(&mut db, &policy, limit).await?;
+            let rep = wechat::emoticons::fetch_pending_lock_free(&cli.root, &policy, limit).await?;
             print_json(&serde_json::json!({
                 "seeded_from_messages": seeded,
                 "fetch": rep,
