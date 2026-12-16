@@ -1,5 +1,5 @@
 # Vulkan GPU-accelerated Whisper.cpp (AMD RADV / Intel ANV / NVIDIA) + concurrent RapidOCR v3
-# (PP-OCRv5 ONNX) HTTP sidecar for `wx-db enrich`.
+# (PP-OCRv6 ONNX) HTTP sidecar for `wx-db enrich`.
 #
 # Uses Debian Trixie (Mesa 25+ RADV) for native Vulkan 1.4 support on modern AMD iGPUs
 # (including Strix Point / RDNA 3.5 gfx1150) without requiring a multi-GB ROCm runtime.
@@ -52,12 +52,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN python3 -m venv /opt/venv \
     && /opt/venv/bin/pip install --no-cache-dir \
        onnxruntime \
-       openvino \
        pillow \
        rapidocr \
     && /opt/venv/bin/python -c "\
 import cv2, numpy as np; \
-from rapidocr import EngineType, ModelType, OCRVersion, RapidOCR; \
+from rapidocr import ModelType, OCRVersion, RapidOCR; \
 img = np.full((120, 420, 3), 255, dtype=np.uint8); \
 cv2.putText(img, 'Hello OCR 123', (20, 80), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 0, 0), 3); \
 eng = RapidOCR(params={'Det.ocr_version': OCRVersion.PPOCRV6, 'Det.model_type': ModelType.SMALL, 'Rec.ocr_version': OCRVersion.PPOCRV6, 'Rec.model_type': ModelType.SMALL, 'EngineConfig.onnxruntime.intra_op_num_threads': 1, 'EngineConfig.onnxruntime.inter_op_num_threads': 1}); \
@@ -76,7 +75,6 @@ ENV PATH="/opt/venv/bin:${PATH}" \
     WHISPER_THREADS=4 \
     GGML_VK_VISIBLE_DEVICES=0 \
     OCR_VERSION=PP-OCRv6 \
-    OCR_ENGINE=onnxruntime \
     OCR_WORKERS=8 \
     OCR_INTRA_THREADS=1 \
     PORT=8788

@@ -1,4 +1,4 @@
-# Lightweight local offline Whisper.cpp + RapidOCR (ONNX PP-OCRv4) HTTP sidecar for `wx-db enrich`.
+# Lightweight local offline Whisper.cpp + RapidOCR (ONNX PP-OCRv6) HTTP sidecar for `wx-db enrich`.
 # Exposes:
 #   POST /ocr        (raw image bytes -> {"text": "..."})
 #   POST /transcribe (raw 16 kHz mono WAV bytes -> {"text": "...", "segments": [{start_ms, end_ms, text}]})
@@ -39,12 +39,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN pip install --no-cache-dir \
     onnxruntime \
-    openvino \
     pillow \
     rapidocr \
     && python3 -c "\
 import cv2, numpy as np; \
-from rapidocr import EngineType, ModelType, OCRVersion, RapidOCR; \
+from rapidocr import ModelType, OCRVersion, RapidOCR; \
 img = np.full((120, 420, 3), 255, dtype=np.uint8); \
 cv2.putText(img, 'Hello OCR 123', (20, 80), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 0, 0), 3); \
 eng = RapidOCR(params={'Det.ocr_version': OCRVersion.PPOCRV6, 'Det.model_type': ModelType.SMALL, 'Rec.ocr_version': OCRVersion.PPOCRV6, 'Rec.model_type': ModelType.SMALL, 'EngineConfig.onnxruntime.intra_op_num_threads': 1, 'EngineConfig.onnxruntime.inter_op_num_threads': 1}); \
@@ -61,7 +60,6 @@ ENV WHISPER_MODEL=/models/ggml-large-v3-turbo-q5_0.bin \
     WHISPER_LANG=zh \
     WHISPER_THREADS=6 \
     OCR_VERSION=PP-OCRv6 \
-    OCR_ENGINE=onnxruntime \
     OCR_WORKERS=8 \
     OCR_INTRA_THREADS=1 \
     PORT=8788

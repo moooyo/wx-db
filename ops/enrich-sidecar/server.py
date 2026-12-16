@@ -5,8 +5,8 @@ for `wx-db enrich --endpoint`.
 Features:
 - Persistent `whisper-server` child process (keeps model resident in GPU/RAM with zero cold-start
   reload per request), with Simplified Chinese punctuation prompt support and fallback to `whisper-cli`.
-- Thread-safe pool of RapidOCR v3 workers (PP-OCRv5 by default, configurable via `OCR_VERSION`)
-  with explicit ONNX Runtime intra/inter op thread limits.
+- Thread-safe pool of RapidOCR v3 workers (PP-OCRv6 SMALL on ONNX Runtime by default,
+  configurable via `OCR_VERSION`) with explicit ONNX Runtime intra/inter op thread limits.
 """
 
 import atexit
@@ -28,7 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import cv2
 import numpy as np
 from PIL import Image, ImageFile
-from rapidocr import EngineType, ModelType, OCRVersion, RapidOCR
+from rapidocr import ModelType, OCRVersion, RapidOCR
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
@@ -59,7 +59,6 @@ WHISPER_PROMPT = os.environ.get(
 )
 
 OCR_VERSION_STR = os.environ.get("OCR_VERSION", "PP-OCRv6").strip()
-OCR_ENGINE_STR = os.environ.get("OCR_ENGINE", "onnxruntime").strip().lower()
 OCR_WORKERS = max(1, int(os.environ.get("OCR_WORKERS", "8")))
 OCR_INTRA_THREADS = max(1, int(os.environ.get("OCR_INTRA_THREADS", "1")))
 OCR_MAX_SIDE = max(0, int(os.environ.get("OCR_MAX_SIDE", "2560")))
@@ -86,20 +85,8 @@ def _resolve_ocr_version():
 
 def _build_ocr_engine():
     ver, mtype = _resolve_ocr_version()
-    if OCR_ENGINE_STR == "openvino":
-        return RapidOCR(
-            params={
-                "Global.log_level": "warning",
-                "Det.engine_type": EngineType.OPENVINO,
-                "Det.ocr_version": ver,
-                "Det.model_type": mtype,
-                "Cls.engine_type": EngineType.OPENVINO,
-                "Rec.engine_type": EngineType.OPENVINO,
-                "Rec.ocr_version": ver,
-                "Rec.model_type": mtype,
-                "EngineConfig.openvino.inference_num_threads": OCR_INTRA_THREADS,
-            }
-        )
+    # Keep ONNX Runtime as the sole OCR backend: OpenVINO CPU grows memory without bound
+    # on varied chat image dimensions (per-worker oneDNN dynamic-shape kernel caches).
     return RapidOCR(
         params={
             "Global.log_level": "warning",
@@ -403,7 +390,7 @@ class Handler(BaseHTTPRequestHandler):
                     "whisper_model": os.path.basename(WHISPER_MODEL),
                     "whisper_backend": "server" if server_ready else "cli",
                     "ocr_version": OCR_VERSION_STR,
-                    "ocr_engine": OCR_ENGINE_STR,
+                    "ocr_engine": "onnxruntime",
                     "ocr_workers": OCR_WORKERS,
                     "ocr_max_side": OCR_MAX_SIDE,
                 },
