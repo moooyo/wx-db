@@ -13,6 +13,7 @@ import atexit
 import http.client
 import io
 import json
+import logging
 import os
 import queue
 import socket
@@ -30,6 +31,18 @@ from PIL import Image, ImageFile
 from rapidocr import EngineType, ModelType, OCRVersion, RapidOCR
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
+
+
+class _SuppressEmptyOcrWarning(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno == logging.WARNING:
+            msg = record.getMessage()
+            if "result is empty" in msg:
+                return False
+        return True
+
+
+logging.getLogger("RapidOCR").addFilter(_SuppressEmptyOcrWarning())
 
 WHISPER_BIN = os.environ.get("WHISPER_BIN", "/usr/local/bin/whisper-cli")
 WHISPER_SERVER_BIN = os.environ.get("WHISPER_SERVER_BIN", "/usr/local/bin/whisper-server")
