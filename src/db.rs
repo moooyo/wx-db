@@ -1906,6 +1906,27 @@ impl ArchiveDb {
         Ok((total, page))
     }
 
+    pub fn set_room_pinned(&mut self, room_id: &str, pinned: bool) -> Result<Option<i64>> {
+        let now = now_ms();
+        let pinned_ts = pinned.then_some(now / 1000);
+        let kind = if room_id.ends_with("@chatroom") {
+            "group"
+        } else if room_id.starts_with("gh_") {
+            "biz"
+        } else {
+            "person"
+        };
+        self.conn.execute(
+            "INSERT INTO contacts (handle, kind, pinned_ts, updated_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(handle) DO UPDATE SET
+               pinned_ts = ?3,
+               updated_ms = excluded.updated_ms",
+            params![room_id, kind, pinned_ts, now],
+        )?;
+        Ok(pinned_ts)
+    }
+
     pub fn list_room_members(&self, room_id: &str) -> Result<Vec<RoomMemberRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT rm.member_id,

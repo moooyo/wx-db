@@ -357,6 +357,7 @@ export function SegmentedControl({
       {useWebGL && <canvas ref={glCanvasRef} class="lens-gl" aria-hidden="true" />}
       {items.map((it, i) => {
         const selected = it.value === value;
+        const ItemIcon = it.Icon;
         const ariaProp =
           itemRole === 'radio'
             ? { 'aria-checked': String(selected) }
@@ -375,6 +376,7 @@ export function SegmentedControl({
               if (!dragRef.current.moved) onChange(it.value);
             }}
           >
+            {ItemIcon && <ItemIcon size={14} strokeWidth={2} aria-hidden="true" />}
             <span>{it.label}</span>
             {it.count !== undefined && it.count !== null && (
               <span class="seg-count">{it.count}</span>

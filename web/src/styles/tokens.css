@@ -11,6 +11,8 @@
   --paper-2: #FBFBFD;
   --card: #FFFFFF;
   --sunken: #F5F5F7;
+  --pinned-bg: #EFEFF4;
+  --pinned-hover: #E6E7EE;
   --hover: rgba(120, 120, 128, .08);
   --hover-2: rgba(120, 120, 128, .05);
   --chip: rgba(120, 120, 128, .10);
@@ -131,7 +133,7 @@
 
   /* Layout */
   --rail-w: 72px;
-  --list-w: 340px;
+  --list-w: 364px;
   --info-w: 300px;
   --drawer-w: 460px;
   --content-max: 1180px;

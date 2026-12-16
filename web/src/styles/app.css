@@ -218,6 +218,15 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 }
 .icon-btn:hover { background: var(--hover); color: var(--ink); }
 .icon-btn.active { background: var(--card); color: var(--ink); box-shadow: var(--ring); }
+.icon-btn.pin-active {
+  background: var(--jade-soft);
+  color: var(--jade);
+  box-shadow: inset 0 0 0 1px rgba(var(--accent-rgb), .24);
+}
+.icon-btn.pin-active:hover {
+  background: rgba(var(--accent-rgb), .20);
+  color: var(--jade-strong);
+}
 
 /* Avatar (12px squircle) */
 .avatar {
@@ -311,15 +320,49 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   min-height: 0;
 }
 .chat-list-top {
-  padding: 18px 16px 12px;
+  padding: 18px 16px 10px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
+}
+.chat-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 32px;
+}
+.chat-list-count {
+  font-size: var(--fs-meta);
+  color: var(--subtle);
+}
+.chat-filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px 0 10px;
+  border: 0;
+  border-radius: 9999px;
+  background: var(--jade-soft);
+  color: var(--jade-ink);
+  font-size: var(--fs-meta);
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: inset 0 0 0 1px rgba(var(--accent-rgb), .22);
+  transition: background-color 160ms ease, transform 200ms var(--ease-press);
+}
+.chat-filter-pill:hover {
+  background: rgba(var(--accent-rgb), .18);
 }
 .chat-list-scroll {
   flex: 1;
   overflow-y: auto;
   padding: 4px 10px 16px;
+  transition: opacity 140ms ease;
+}
+.chat-list-scroll.is-refreshing {
+  opacity: .56;
 }
 .list-section-label {
   font-size: var(--fs-micro);
@@ -327,6 +370,88 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   letter-spacing: 0.08em;
   color: var(--subtle);
   padding: 12px 10px 6px;
+}
+.room-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  border-radius: var(--r-row);
+  margin-bottom: 3px;
+  contain: layout style;
+  transition: background-color 140ms ease, box-shadow 140ms ease;
+}
+.room-row:hover {
+  background: var(--hover);
+}
+/* Native WeChat-inspired distinct shaded surface for pinned conversations */
+.room-row.pinned {
+  background: var(--pinned-bg);
+  box-shadow:
+    inset 3px 0 0 var(--jade),
+    inset 0 0 0 1px var(--line-soft);
+}
+.room-row.pinned:hover {
+  background: var(--pinned-hover);
+}
+.room-row.active {
+  background: var(--jade-tint);
+  box-shadow: inset 0 0 0 1px rgba(var(--accent-rgb), .26);
+}
+.room-row.pinned.active {
+  background: var(--jade-soft);
+  box-shadow:
+    inset 3px 0 0 var(--jade),
+    inset 0 0 0 1px rgba(var(--accent-rgb), .32);
+}
+.room-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 8px 10px 12px;
+  border: 0;
+  border-radius: var(--r-row);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+.room-pin-btn {
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  margin-right: 8px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--subtle);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  transition:
+    opacity 150ms ease,
+    background-color 150ms ease,
+    color 150ms ease,
+    transform 220ms var(--ease-press);
+}
+.room-row:hover .room-pin-btn,
+.room-row:focus-within .room-pin-btn {
+  opacity: 1;
+}
+.room-pin-btn:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.room-pin-btn.pinned {
+  opacity: 1;
+  background: var(--jade-soft);
+  color: var(--jade);
+}
+.room-pin-btn.pinned:hover {
+  background: rgba(var(--accent-rgb), .20);
+  color: var(--jade-strong);
 }
 .room-item {
   width: 100%;
@@ -345,8 +470,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 }
 .room-item:hover { background: var(--hover); }
 .room-item.active {
-  background: var(--sunken);
-  box-shadow: none;
+  background: var(--jade-tint);
+  box-shadow: inset 0 0 0 1px rgba(var(--accent-rgb), .22);
 }
 .room-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .room-row1 { display: flex; align-items: center; justify-content: space-between; gap: 8px; }

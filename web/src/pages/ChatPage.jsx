@@ -65,14 +65,30 @@ const INFO_TABSETS = {
   ],
 };
 
+const ROOM_FILTER_ITEMS = [
+  { value: 'all', label: '全部' },
+  { value: 'pinned', label: '置顶', Icon: Pin },
+  { value: 'group', label: '群聊' },
+  { value: 'biz', label: '公众号' },
+];
+
+const ROOM_FILTER_LABELS = {
+  pinned: '仅看置顶',
+  group: '仅看群聊',
+  biz: '仅看公众号',
+};
+
 export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
   const [roomFilter, setRoomFilter] = useState('all'); // all | pinned | group | biz
   const [findQ, setFindQ] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   const [rooms, setRooms] = useState([]);
+  const [roomTotal, setRoomTotal] = useState(null);
   const [dirPeople, setDirPeople] = useState([]);
   const [loadingRooms, setLoadingRooms] = useState(true);
+  const [activeRoomSnap, setActiveRoomSnap] = useState(null);
   const searchInputRef = useRef(null);
+  const listScrollRef = useRef(null);
 
   const [messages, setMessages] = useState([]);
   const [loadingMsgs, setLoadingMsgs] = useState(false);
@@ -101,9 +117,16 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
   const pendingAroundRef = useRef(null);
   const lastBottomScrollRef = useRef(0);
 
-  const activeRoom = rooms.find((r) => r.room_id === roomId) || null;
+  const matchedRoom = rooms.find((r) => r.room_id === roomId) || null;
+  const activeRoom =
+    matchedRoom || (activeRoomSnap && activeRoomSnap.room_id === roomId ? activeRoomSnap : null);
   const activeKind = activeRoom?.kind || 'person';
+  const activePinned = Boolean(activeRoom?.pinned_ts && activeRoom.pinned_ts > 0);
   const infoTabs = INFO_TABSETS[activeKind] || INFO_TABSETS.person;
+
+  useEffect(() => {
+    if (matchedRoom) setActiveRoomSnap(matchedRoom);
+  }, [matchedRoom]);
 
   // Focus morphing search input when expanded
   useEffect(() => {
@@ -129,6 +152,8 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
         if (!alive) return;
         const list = res.items || [];
         setRooms(list);
+        setRoomTotal(typeof res.total === 'number' ? res.total : list.length);
+        if (listScrollRef.current) listScrollRef.current.scrollTop = 0;
 
         if (findQ.trim()) {
           const dir = await apiJson(`/api/directory?q=${encodeURIComponent(findQ.trim())}&limit=12`);
@@ -366,6 +391,65 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
     navigate(`/chat/${encodeURIComponent(rid)}${around ? `?around=${around}` : ''}`);
   };
 
+  const toggleRoomPin = async (targetRoom, e) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    if (!targetRoom?.room_id) return;
+    const rid = targetRoom.room_id;
+    const nextPinned = !(targetRoom.pinned_ts && targetRoom.pinned_ts > 0);
+    const optimisticTs = nextPinned ? Math.floor(Date.now() / 1000) : null;
+
+    setRooms((prev) => {
+      if (!nextPinned && roomFilter === 'pinned') {
+        return prev.filter((r) => r.room_id !== rid);
+      }
+      return prev.map((r) => (r.room_id === rid ? { ...r, pinned_ts: optimisticTs } : r));
+    });
+    if (!nextPinned && roomFilter === 'pinned') {
+      setRoomTotal((t) => (typeof t === 'number' ? Math.max(0, t - 1) : t));
+    }
+    if (activeRoomSnap?.room_id === rid) {
+      setActiveRoomSnap((prev) => (prev ? { ...prev, pinned_ts: optimisticTs } : prev));
+    }
+
+    try {
+      const res = await apiJson(`/api/rooms/${encodeURIComponent(rid)}/pin`, {
+        method: 'POST',
+        body: { pinned: nextPinned },
+      });
+      const confirmedTs = res?.pinned_ts ?? null;
+      setRooms((prev) =>
+        prev.map((r) => (r.room_id === rid ? { ...r, pinned_ts: confirmedTs } : r))
+      );
+      if (activeRoomSnap?.room_id === rid) {
+        setActiveRoomSnap((prev) => (prev ? { ...prev, pinned_ts: confirmedTs } : prev));
+      }
+      showToast?.(nextPinned ? '已置顶会话' : '已取消置顶', 'success');
+    } catch {
+      // Revert optimistic update on failure
+      setRooms((prev) => {
+        const exists = prev.some((r) => r.room_id === rid);
+        if (!exists && !nextPinned && roomFilter === 'pinned') {
+          return [targetRoom, ...prev].sort((a, b) => (b.last_ts || 0) - (a.last_ts || 0));
+        }
+        return prev.map((r) =>
+          r.room_id === rid ? { ...r, pinned_ts: targetRoom.pinned_ts } : r
+        );
+      });
+      if (!nextPinned && roomFilter === 'pinned') {
+        setRoomTotal((t) => (typeof t === 'number' ? t + 1 : t));
+      }
+      if (activeRoomSnap?.room_id === rid) {
+        setActiveRoomSnap((prev) =>
+          prev ? { ...prev, pinned_ts: targetRoom.pinned_ts } : prev
+        );
+      }
+      showToast?.('置顶状态更新失败', 'error');
+    }
+  };
+
   const jumpToMessage = (targetId) => {
     if (!targetId) return;
     const el = document.getElementById(`msg-${targetId}`);
@@ -540,48 +624,92 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
     <div class={`chat-layout ${roomId ? 'has-room' : ''}`}>
       {/* Left: Room List */}
       <aside class="chat-list-pane">
-        <div class="chat-list-top" style={{ paddingBottom: '8px' }}>
-          <h1 class="pane-title">聊天</h1>
+        <div class="chat-list-top">
+          <div class="chat-list-head">
+            <h1 class="pane-title">聊天</h1>
+            {roomFilter !== 'all' ? (
+              <button
+                type="button"
+                class="chat-filter-pill press"
+                title="点击返回全部会话"
+                aria-label={`当前${ROOM_FILTER_LABELS[roomFilter]}，点击显示全部`}
+                onClick={() => setRoomFilter('all')}
+              >
+                {roomFilter === 'pinned' && <Pin size={12} strokeWidth={2.2} aria-hidden="true" />}
+                <span>{ROOM_FILTER_LABELS[roomFilter]}</span>
+                {roomTotal != null && (
+                  <span class="mono">{roomTotal.toLocaleString('en-US')}</span>
+                )}
+                <X size={12} aria-hidden="true" />
+              </button>
+            ) : (
+              roomTotal != null && (
+                <span class="chat-list-count mono">{roomTotal.toLocaleString('en-US')}</span>
+              )
+            )}
+          </div>
         </div>
 
-        <div class="chat-list-scroll with-dock">
-          {loadingRooms ? (
+        <div
+          ref={listScrollRef}
+          class={`chat-list-scroll with-dock ${loadingRooms && rooms.length > 0 ? 'is-refreshing' : ''}`}
+        >
+          {loadingRooms && rooms.length === 0 ? (
             <LoadingState />
           ) : rooms.length === 0 && dirPeople.length === 0 ? (
-            <EmptyState icon={MessageSquare} text={findQ ? '无匹配' : '暂无会话'} />
+            <EmptyState
+              icon={roomFilter === 'pinned' ? Pin : MessageSquare}
+              text={findQ ? '无匹配' : roomFilter === 'pinned' ? '暂无置顶会话' : '暂无会话'}
+            />
           ) : (
             <>
               {rooms.map((r) => {
                 const active = r.room_id === roomId;
                 const preview = r.last_message?.preview || r.last_preview || '';
-                const isPinned = r.pinned_ts && r.pinned_ts > 0;
+                const isPinned = Boolean(r.pinned_ts && r.pinned_ts > 0);
                 return (
-                  <button
+                  <div
                     key={r.room_id}
-                    type="button"
-                    class={`room-item ${active ? 'active' : ''}`}
-                    onClick={() => openRoom(r.room_id)}
+                    class={`room-row ${isPinned ? 'pinned' : ''} ${active ? 'active' : ''}`}
                   >
-                    <Avatar id={r.room_id} name={r.title} sha256={r.avatar_sha256} size={40} />
-                    <div class="room-meta">
-                      <div class="room-row1">
-                        <span class="room-title truncate">
-                          <HighlightText text={r.title} query={findQ} />
-                        </span>
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                          {isPinned && <Pin size={11} class="subtle" aria-hidden="true" />}
+                    <button
+                      type="button"
+                      class="room-row-main"
+                      onClick={() => openRoom(r.room_id)}
+                    >
+                      <Avatar id={r.room_id} name={r.title} sha256={r.avatar_sha256} size={40} />
+                      <div class="room-meta">
+                        <div class="room-row1">
+                          <span class="room-title truncate">
+                            <HighlightText text={r.title} query={findQ} />
+                          </span>
                           <span class="room-time">{fmtShortDate(r.last_ts)}</span>
-                        </span>
+                        </div>
+                        <div class="room-preview truncate">
+                          {findQ && r.match && r.match.field !== 'title' ? (
+                            <span class="room-match-reason truncate">{r.match.text}</span>
+                          ) : (
+                            <span class="truncate">{preview || '—'}</span>
+                          )}
+                        </div>
                       </div>
-                      <div class="room-preview truncate">
-                        {findQ && r.match && r.match.field !== 'title' ? (
-                          <span class="room-match-reason truncate">{r.match.text}</span>
-                        ) : (
-                          <span class="truncate">{preview || '—'}</span>
-                        )}
-                      </div>
-                    </div>
-                  </button>
+                    </button>
+                    <button
+                      type="button"
+                      class={`room-pin-btn press ${isPinned ? 'pinned' : ''}`}
+                      aria-label={isPinned ? `取消置顶 ${r.title}` : `置顶 ${r.title}`}
+                      aria-pressed={isPinned}
+                      title={isPinned ? '取消置顶' : '置顶会话'}
+                      onClick={(e) => toggleRoomPin(r, e)}
+                    >
+                      <Pin
+                        size={14}
+                        strokeWidth={2}
+                        fill={isPinned ? 'currentColor' : 'none'}
+                        aria-hidden="true"
+                      />
+                    </button>
+                  </div>
                 );
               })}
 
@@ -635,12 +763,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
                 ariaLabel="搜索范围筛选"
                 value={roomFilter}
                 onChange={setRoomFilter}
-                items={[
-                  { value: 'all', label: '全部' },
-                  { value: 'pinned', label: '置顶' },
-                  { value: 'group', label: '群聊' },
-                  { value: 'biz', label: '公众号' },
-                ]}
+                items={ROOM_FILTER_ITEMS}
               />
             </div>
           )}
@@ -648,18 +771,13 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
           <div class="chat-dock-row">
             <div
               class={`chat-dock-tabs ${searchOpen ? 'hidden-for-search' : ''}`}
-              style={{ marginRight: '62px' }}
+              style={{ marginRight: '66px' }}
             >
               <SegmentedControl
                 ariaLabel="会话筛选"
                 value={roomFilter}
                 onChange={setRoomFilter}
-                items={[
-                  { value: 'all', label: '全部' },
-                  { value: 'pinned', label: '置顶' },
-                  { value: 'group', label: '群聊' },
-                  { value: 'biz', label: '公众号' },
-                ]}
+                items={ROOM_FILTER_ITEMS}
               />
             </div>
 
@@ -756,6 +874,22 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
                 </button>
               </div>
               <div class="chat-header-actions">
+                <button
+                  type="button"
+                  class={`icon-btn press ${activePinned ? 'pin-active' : ''}`}
+                  aria-label={activePinned ? '取消置顶此会话' : '置顶此会话'}
+                  aria-pressed={activePinned}
+                  title={activePinned ? '取消置顶' : '置顶此会话'}
+                  onClick={() =>
+                    toggleRoomPin(activeRoom || { room_id: roomId, pinned_ts: null })
+                  }
+                >
+                  <Pin
+                    size={16}
+                    fill={activePinned ? 'currentColor' : 'none'}
+                    aria-hidden="true"
+                  />
+                </button>
                 <button
                   type="button"
                   class="icon-btn press"

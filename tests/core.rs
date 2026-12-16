@@ -1004,5 +1004,15 @@ fn list_rooms_orders_by_latest_message_desc() -> Result<()> {
     let pinned_ids: Vec<&str> = pinned_rooms.iter().map(|r| r.room_id.as_str()).collect();
     assert_eq!(pinned_ids, vec!["room_pinned_mid", "room_pinned_old"]);
 
+    // Verify manual pin / unpin toggling via set_room_pinned.
+    let new_pin_ts = db.set_room_pinned("room_unpinned_newest", true)?;
+    assert!(new_pin_ts.is_some_and(|t| t > 0));
+    let cleared = db.set_room_pinned("room_pinned_old", false)?;
+    assert!(cleared.is_none());
+    let (pinned_total2, pinned_rooms2) = db.list_rooms_page(None, true, 0, 10)?;
+    assert_eq!(pinned_total2, 2);
+    let pinned_ids2: Vec<&str> = pinned_rooms2.iter().map(|r| r.room_id.as_str()).collect();
+    assert_eq!(pinned_ids2, vec!["room_unpinned_newest", "room_pinned_mid"]);
+
     Ok(())
 }

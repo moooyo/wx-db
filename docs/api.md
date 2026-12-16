@@ -90,6 +90,10 @@ Response: `{ "total": <int>, "items": [...], "next_cursor": <string | null> }`.
 
 Each item includes `room_id`, `title`, `kind`, `avatar_sha256`, `announcement`, `announcement_editor`, `announcement_ts`, `owner`, `member_count`, `signature`, `region`, `labels_json`, `pinned_ts`, `is_hidden`, `draft`, `message_count`, `first_ts`, `last_ts`, `last_preview`, `last_message` (`{ sender_name, preview, msg_type, sent_ts }`), and (when `q` is set) `match` (`{ field, text }`).
 
+### `POST /api/rooms/{room_id}/pin`
+
+Pins or unpins a conversation by updating `contacts.pinned_ts`. Body: `{ "pinned": true | false }`. Response: `{ "ok": true, "room_id": "...", "pinned_ts": <int | null> }`.
+
 ### `GET /api/directory`
 
 Unified people and group/official-account lookup across contacts, aliases, labels, signatures, and group memberships (literal, full pinyin, and initials).

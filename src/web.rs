@@ -304,6 +304,7 @@ pub fn build_router_with_token(root: PathBuf, api_token: Option<String>) -> Resu
         .route("/api/auth/logout", post(api_auth_logout))
         .route("/api/status", get(api_status))
         .route("/api/rooms", get(api_rooms))
+        .route("/api/rooms/{room_id}/pin", post(api_room_pin))
         .route("/api/rooms/{room_id}/members", get(api_room_members))
         .route("/api/rooms/{room_id}/messages", get(api_room_messages))
         .route("/api/rooms/{room_id}/media", get(api_room_media))
@@ -935,6 +936,34 @@ async fn api_rooms(
             "next_cursor": next_cursor,
         }))
         .into_response()
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct RoomPinBody {
+    pinned: bool,
+}
+
+async fn api_room_pin(
+    State(st): State<Arc<WebState>>,
+    AxumPath(room_id): AxumPath<String>,
+    Json(body): Json<RoomPinBody>,
+) -> Response {
+    run_blocking(move || {
+        let res = (|| -> Result<Option<i64>> {
+            let mut db = ArchiveDb::open(&st.root)?;
+            db.set_room_pinned(&room_id, body.pinned)
+        })();
+        match res {
+            Ok(pinned_ts) => Json(serde_json::json!({
+                "ok": true,
+                "room_id": room_id,
+                "pinned_ts": pinned_ts,
+            }))
+            .into_response(),
+            Err(e) => err_resp(e),
+        }
     })
     .await
 }

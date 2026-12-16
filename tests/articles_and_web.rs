@@ -973,6 +973,40 @@ async fn web_redesign_api_endpoints_and_annotations() -> Result<()> {
     assert_eq!(rooms_q["items"].as_array().unwrap().len(), 1);
     assert_eq!(rooms_q["items"][0]["room_id"], "room_hike");
 
+    // Pin and unpin room via POST /api/rooms/{room_id}/pin.
+    let pin_resp: serde_json::Value = client
+        .post(format!("http://{addr}/api/rooms/room_hike/pin"))
+        .json(&serde_json::json!({ "pinned": true }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(pin_resp["ok"], true);
+    assert!(pin_resp["pinned_ts"].as_i64().is_some_and(|t| t > 0));
+    let pinned_list: serde_json::Value = client
+        .get(format!("http://{addr}/api/rooms?pinned=1"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(pinned_list["total"], 1);
+    let unpin_resp: serde_json::Value = client
+        .post(format!("http://{addr}/api/rooms/room_hike/pin"))
+        .json(&serde_json::json!({ "pinned": false }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(unpin_resp["ok"], true);
+    assert!(unpin_resp["pinned_ts"].is_null());
+    let pinned_after: serde_json::Value = client
+        .get(format!("http://{addr}/api/rooms?pinned=1"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(pinned_after["total"], 0);
+
     // Room media endpoint.
     let media_empty: serde_json::Value = client
         .get(format!("http://{addr}/api/rooms/room_hike/media?kind=link"))
