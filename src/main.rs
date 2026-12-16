@@ -242,8 +242,11 @@ enum Cmd {
     /// Re-parse existing archived rich XML messages (stickers, video channels, mini-programs, etc.) into readable text.
     ReparseMessages {
         /// Restrict reparsing strictly to `(49, 19)` merged-forward records (skips other types and MIME/URL repairs).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "only_system")]
         only_forwards: bool,
+        /// Restrict reparsing strictly to `10000` / `10002` system messages (skips other types and MIME/URL repairs).
+        #[arg(long, conflicts_with = "only_forwards")]
+        only_system: bool,
     },
     /// Print archive health and counts as JSON.
     Status,
@@ -1066,15 +1069,26 @@ async fn main() -> Result<()> {
             let rep = search::rebuild(&db)?;
             print_json(&rep)
         }
-        Cmd::ReparseMessages { only_forwards } => {
+        Cmd::ReparseMessages {
+            only_forwards,
+            only_system,
+        } => {
             let mut db = ArchiveDb::open(&cli.root)?;
-            let updated = db.reparse_existing_messages_filtered(only_forwards)?;
-            let video_repaired = if only_forwards {
+            let scope = if only_forwards {
+                wx_db::db::ReparseScope::OnlyForwards
+            } else if only_system {
+                wx_db::db::ReparseScope::OnlySystem
+            } else {
+                wx_db::db::ReparseScope::All
+            };
+            let updated = db.reparse_existing_messages_scoped(scope)?;
+            let skip_extra = only_forwards || only_system;
+            let video_repaired = if skip_extra {
                 0
             } else {
                 db.repair_video_attachment_mimes()?
             };
-            let urls_repaired = if only_forwards {
+            let urls_repaired = if skip_extra {
                 0
             } else {
                 db.repair_article_urls()?
@@ -1082,6 +1096,7 @@ async fn main() -> Result<()> {
             let indexed = search::sync_dirty(&db)?;
             print_json(&serde_json::json!({
                 "only_forwards": only_forwards,
+                "only_system": only_system,
                 "messages_reparsed": updated,
                 "video_mimes_repaired": video_repaired,
                 "article_urls_repaired": urls_repaired,

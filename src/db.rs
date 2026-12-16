@@ -3202,12 +3202,22 @@ impl ArchiveDb {
     /// Re-extract clean readable `text` / `forwarded_json` for already-archived rich XML messages
     /// from `raw_json` in bounded memory chunks.
     pub fn reparse_existing_messages(&mut self) -> Result<usize> {
-        self.reparse_existing_messages_filtered(false)
+        self.reparse_existing_messages_scoped(ReparseScope::All)
     }
 
     /// Streaming, chunked variant of [`Self::reparse_existing_messages`]. When `only_forwards` is
     /// true, only `(49, 19)` merged-forward records are scanned and updated.
     pub fn reparse_existing_messages_filtered(&mut self, only_forwards: bool) -> Result<usize> {
+        let scope = if only_forwards {
+            ReparseScope::OnlyForwards
+        } else {
+            ReparseScope::All
+        };
+        self.reparse_existing_messages_scoped(scope)
+    }
+
+    /// Streaming, chunked re-parse restricted to `scope` (`All`, `OnlyForwards`, or `OnlySystem`).
+    pub fn reparse_existing_messages_scoped(&mut self, scope: ReparseScope) -> Result<usize> {
         const CHUNK: i64 = 2_000;
         struct ReparseRow {
             id: i64,
@@ -3221,18 +3231,28 @@ impl ArchiveDb {
             raw_json: String,
         }
         let empty_caps = HashMap::new();
-        let select_sql = if only_forwards {
-            "SELECT id, room_id, sender, msg_type, sub_type, text, reply_to_key, forwarded_json, raw_json
-             FROM messages
-             WHERE id > ?1 AND msg_type = 49 AND sub_type = 19
-             ORDER BY id ASC
-             LIMIT ?2"
-        } else {
-            "SELECT id, room_id, sender, msg_type, sub_type, text, reply_to_key, forwarded_json, raw_json
-             FROM messages
-             WHERE id > ?1 AND msg_type IN (42, 43, 47, 48, 49, 50, 66, 10000, 10002)
-             ORDER BY id ASC
-             LIMIT ?2"
+        let select_sql = match scope {
+            ReparseScope::OnlyForwards => {
+                "SELECT id, room_id, sender, msg_type, sub_type, text, reply_to_key, forwarded_json, raw_json
+                 FROM messages
+                 WHERE id > ?1 AND msg_type = 49 AND sub_type = 19
+                 ORDER BY id ASC
+                 LIMIT ?2"
+            }
+            ReparseScope::OnlySystem => {
+                "SELECT id, room_id, sender, msg_type, sub_type, text, reply_to_key, forwarded_json, raw_json
+                 FROM messages
+                 WHERE id > ?1 AND msg_type IN (10000, 10002)
+                 ORDER BY id ASC
+                 LIMIT ?2"
+            }
+            ReparseScope::All => {
+                "SELECT id, room_id, sender, msg_type, sub_type, text, reply_to_key, forwarded_json, raw_json
+                 FROM messages
+                 WHERE id > ?1 AND msg_type IN (42, 43, 47, 48, 49, 50, 66, 10000, 10002)
+                 ORDER BY id ASC
+                 LIMIT ?2"
+            }
         };
 
         let mut after_id: i64 = 0;
@@ -3348,7 +3368,13 @@ impl ArchiveDb {
 
                 let parsed =
                     crate::wechat::rich::parse_rich_message(msg_type, sub_type, &body, &empty_caps);
-                if let Some(new_text) = parsed.readable_text {
+                if let Some(mut new_text) = parsed.readable_text {
+                    if matches!(msg_type, 10000 | 10002) && new_text.contains("$wxid_") {
+                        new_text = crate::wechat::rich::resolve_inline_wxid_placeholders(
+                            &new_text,
+                            |handle| lookup_contact_display_tx(&tx, handle),
+                        );
+                    }
                     if new_text != old_text {
                         tx.execute(
                             "UPDATE messages SET text = ?1, updated_ms = ?2 WHERE id = ?3",
@@ -3733,6 +3759,13 @@ pub struct BlobInput {
     pub transcript_segments_json: Option<String>,
     #[serde(default)]
     pub enrich_model: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReparseScope {
+    All,
+    OnlyForwards,
+    OnlySystem,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -4821,6 +4854,17 @@ fn record_alias_tx(
     Ok(())
 }
 
+fn lookup_contact_display_tx(tx: &Transaction<'_>, handle: &str) -> Option<String> {
+    tx.query_row(
+        "SELECT COALESCE(NULLIF(remark, ''), NULLIF(nickname, '')) FROM contacts WHERE handle = ?1",
+        [handle],
+        |r| r.get::<_, Option<String>>(0),
+    )
+    .ok()
+    .flatten()
+    .filter(|s| !s.trim().is_empty())
+}
+
 fn upsert_message_tx(
     tx: &Transaction<'_>,
     m: &MessageInput,
@@ -4868,9 +4912,19 @@ fn upsert_message_tx(
         },
     };
 
+    let resolved_text: std::borrow::Cow<'_, str> =
+        if matches!(m.msg_type, 10000 | 10002) && m.text.contains("$wxid_") {
+            std::borrow::Cow::Owned(crate::wechat::rich::resolve_inline_wxid_placeholders(
+                &m.text,
+                |handle| lookup_contact_display_tx(tx, handle),
+            ))
+        } else {
+            std::borrow::Cow::Borrowed(m.text.as_str())
+        };
+
     let recall_target = m
         .recall_target_server_id
-        .or_else(|| extract_recall_newmsgid(m.msg_type, &m.raw_json, &m.text));
+        .or_else(|| extract_recall_newmsgid(m.msg_type, &m.raw_json, &resolved_text));
 
     let msg_id = if let Some((id, old_key, old_msg_type, old_recalled, old_text, old_fwd)) =
         existing
@@ -4889,13 +4943,16 @@ fn upsert_message_tx(
         // Never overwrite archived message content (including empty text on media rows)
         // with an in-place recall notice or empty string.
         let merged_text = if incoming_is_recall {
-            if matches!(old_msg_type, 10000 | 10002) && old_text.is_empty() && !m.text.is_empty() {
-                m.text.clone()
+            if matches!(old_msg_type, 10000 | 10002)
+                && old_text.is_empty()
+                && !resolved_text.is_empty()
+            {
+                resolved_text.as_ref().to_string()
             } else {
                 old_text
             }
-        } else if !m.text.is_empty() {
-            m.text.clone()
+        } else if !resolved_text.is_empty() {
+            resolved_text.as_ref().to_string()
         } else {
             old_text
         };
@@ -4957,7 +5014,7 @@ fn upsert_message_tx(
                 m.sort_seq,
                 m.outgoing as i64,
                 m.recalled as i64,
-                m.text,
+                resolved_text.as_ref(),
                 m.reply_to_key,
                 m.forwarded_json,
                 m.raw_json,
@@ -5819,4 +5876,71 @@ fn blob_ref_count_tx(tx: &Transaction<'_>, sha256: &str) -> Result<i64> {
         |r| r.get(0),
     )?;
     Ok(count)
+}
+
+#[cfg(test)]
+mod sysmsg_tests {
+    use super::*;
+
+    #[test]
+    fn reparse_only_system_repairs_sysmsgtemplate_revokemsgcontent_and_wxid_placeholders() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+
+        // Seed contact for $wxid_...$ resolution
+        db.ingest_batch(&[IngestRecord::Contact(ContactInput {
+            handle: "wxid_alice01".into(),
+            kind: "person".into(),
+            nickname: Some("Alice".into()),
+            ..Default::default()
+        })])?;
+
+        // Seed broken legacy 10002 sysmsgtemplate + revokemsgcontent + 10000 hongbao wxid notice + normal text msg
+        let raw_tmpl = serde_json::json!({
+            "content": r#"<sysmsg type="sysmsgtemplate"><sysmsgtemplate><content_template type="tmpl_type_profile"><plain><![CDATA[]]></plain><template><![CDATA["$username$"修改群名为“$remark$”]]></template><link_list><link name="username" type="link_profile"><memberlist><member><username><![CDATA[wxid_alice01]]></username><nickname><![CDATA[Alice]]></nickname></member></memberlist></link><link name="remark" type="link_plain"><plain><![CDATA[已结算]]></plain></link></link_list></content_template></sysmsgtemplate></sysmsg>"#
+        })
+        .to_string();
+        let raw_revoke = serde_json::json!({
+            "content": r#"<sysmsg type="revokemsgcontent"><revokemsgcontent><link><isRead>1</isRead><scene>revokemsgcontent</scene><stringContent>&quot;Alice&quot; 撤回了一条消息</stringContent></link><text>&quot;Alice&quot; 撤回了一条消息</text></revokemsgcontent></sysmsg>"#
+        })
+        .to_string();
+        let raw_hongbao = serde_json::json!({
+            "content": r#"<img src="SystemMessages_HongbaoIcon.png"/> 你领取了$wxid_alice01$的<_wc_custom_link_ href="weixin://hb">红包</_wc_custom_link_>"#
+        })
+        .to_string();
+
+        // Insert directly with old broken texts to simulate pre-fix archive rows
+        db.conn().execute(
+            "INSERT INTO messages (msg_key, room_id, sender, msg_type, sub_type, sent_ts, sort_seq, outgoing, recalled, text, raw_json, updated_ms)
+             VALUES ('m1', '100@chatroom', '100@chatroom', 10002, 0, 1000, 1, 0, 0, '\"$username$\"修改群名为“$remark$” wxid_alice01 Alice 已结算', ?1, 1000)",
+            [&raw_tmpl],
+        )?;
+        db.conn().execute(
+            "INSERT INTO messages (msg_key, room_id, sender, msg_type, sub_type, sent_ts, sort_seq, outgoing, recalled, text, raw_json, updated_ms)
+             VALUES ('m2', '100@chatroom', '100@chatroom', 10002, 0, 1001, 2, 0, 0, '1revokemsgcontent\"Alice\" 撤回了一条消息\"Alice\" 撤回了一条消息', ?1, 1001)",
+            [&raw_revoke],
+        )?;
+        db.conn().execute(
+            "INSERT INTO messages (msg_key, room_id, sender, msg_type, sub_type, sent_ts, sort_seq, outgoing, recalled, text, raw_json, updated_ms)
+             VALUES ('m3', '100@chatroom', '100@chatroom', 10000, 0, 1002, 3, 0, 0, '你领取了$wxid_alice01$的红包', ?1, 1002)",
+            [&raw_hongbao],
+        )?;
+
+        let updated = db.reparse_existing_messages_scoped(ReparseScope::OnlySystem)?;
+        assert_eq!(updated, 3);
+
+        let t1: String = db
+            .conn()
+            .query_row("SELECT text FROM messages WHERE msg_key = 'm1'", [], |r| r.get(0))?;
+        let t2: String = db
+            .conn()
+            .query_row("SELECT text FROM messages WHERE msg_key = 'm2'", [], |r| r.get(0))?;
+        let t3: String = db
+            .conn()
+            .query_row("SELECT text FROM messages WHERE msg_key = 'm3'", [], |r| r.get(0))?;
+        assert_eq!(t1, "\"Alice\"修改群名为“已结算”");
+        assert_eq!(t2, "\"Alice\" 撤回了一条消息");
+        assert_eq!(t3, "你领取了Alice的红包");
+        Ok(())
+    }
 }

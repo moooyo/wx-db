@@ -34,7 +34,7 @@ pub fn parse_rich_message(
         },
         // System / pat / recall notices
         (10000, _) | (10002, _) => RichMessageInfo {
-            readable_text: Some(strip_xml_tags(body_raw)),
+            readable_text: Some(parse_system_message(body_raw)),
             ..Default::default()
         },
         // Composite appmsg (type 49)
@@ -321,6 +321,518 @@ fn parse_link_card(xml: &str, sub_type: i64) -> RichMessageInfo {
         readable_text: Some(text),
         ..Default::default()
     }
+}
+
+/// Collapse runs of ASCII/Unicode whitespace into single spaces and trim ends.
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Read an XML attribute value from a `quick_xml` start/empty tag event.
+fn event_attr(e: &quick_xml::events::BytesStart<'_>, wanted: &str) -> Option<String> {
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref().eq_ignore_ascii_case(wanted.as_bytes()) {
+            if let Ok(v) = attr.unescape_value() {
+                return Some(v.into_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Find the `<sysmsg ...>` slice (case-insensitive) inside a system message body.
+fn find_sysmsg_slice(input: &str) -> Option<&str> {
+    if let Some(pos) = input.find("<sysmsg") {
+        return Some(&input[pos..]);
+    }
+    let lower = input.to_ascii_lowercase();
+    let pos = lower.find("<sysmsg")?;
+    input.get(pos..)
+}
+
+struct SysMsgLinkAcc {
+    name: String,
+    hidden: bool,
+    members: Vec<String>,
+    has_memberlist: bool,
+    separator: Option<String>,
+    plain: Option<String>,
+    title: Option<String>,
+    content: Option<String>,
+}
+
+/// Parse `<sysmsg type="sysmsgtemplate">` into `(plain, template, link_map)`.
+fn parse_sysmsgtemplate_parts(xml: &str) -> Option<(String, String, HashMap<String, String>)> {
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+
+    let mut in_ct = false;
+    let mut ct_depth = 0usize;
+    let mut plain = String::new();
+    let mut template = String::new();
+
+    let mut links: HashMap<String, String> = HashMap::new();
+    let mut cur_link: Option<SysMsgLinkAcc> = None;
+    let mut link_depth = 0usize;
+    let mut cur_member_nick = String::new();
+    let mut cur_member_user = String::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                stack.push(tag.clone());
+                let depth = stack.len();
+
+                if !in_ct && tag == "content_template" {
+                    in_ct = true;
+                    ct_depth = depth;
+                } else if in_ct && cur_link.is_none() && tag == "link" && depth == ct_depth + 2 {
+                    let name = event_attr(&e, "name").unwrap_or_default();
+                    let hidden = event_attr(&e, "hidden")
+                        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                    if !name.is_empty() {
+                        cur_link = Some(SysMsgLinkAcc {
+                            name,
+                            hidden,
+                            members: Vec::new(),
+                            has_memberlist: false,
+                            separator: None,
+                            plain: None,
+                            title: None,
+                            content: None,
+                        });
+                        link_depth = depth;
+                    }
+                } else if let Some(ref mut lk) = cur_link {
+                    let rel = depth.saturating_sub(link_depth);
+                    match (rel, tag.as_str()) {
+                        (1, "memberlist") => lk.has_memberlist = true,
+                        (1, "separator") => lk.separator = Some(String::new()),
+                        (1, "plain") => lk.plain = Some(String::new()),
+                        (1, "title") => lk.title = Some(String::new()),
+                        (1, "content") => lk.content = Some(String::new()),
+                        (2, "member") => {
+                            cur_member_nick.clear();
+                            cur_member_user.clear();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                if in_ct && cur_link.is_none() && tag == "link" && stack.len() == ct_depth + 1 {
+                    if let Some(name) = event_attr(&e, "name").filter(|s| !s.is_empty()) {
+                        links.insert(name, String::new());
+                    }
+                }
+            }
+            Ok(Event::End(_)) => {
+                let depth = stack.len();
+                let popped = stack.pop().unwrap_or_default();
+                if let Some(ref mut lk) = cur_link {
+                    let rel = depth.saturating_sub(link_depth);
+                    if rel == 2 && popped == "member" {
+                        let nn = cur_member_nick.trim();
+                        let un = cur_member_user.trim();
+                        if !nn.is_empty() {
+                            lk.members.push(nn.to_string());
+                        } else if !un.is_empty() {
+                            lk.members.push(un.to_string());
+                        }
+                        cur_member_nick.clear();
+                        cur_member_user.clear();
+                    } else if depth == link_depth {
+                        let finished = cur_link.take().expect("cur_link is Some");
+                        let val = if finished.hidden {
+                            String::new()
+                        } else if finished.has_memberlist && !finished.members.is_empty() {
+                            let sep = finished.separator.as_deref().unwrap_or("、");
+                            finished.members.join(sep)
+                        } else if let Some(p) = finished.plain {
+                            p.trim().to_string()
+                        } else if let Some(t) = finished.title {
+                            t.trim().to_string()
+                        } else if let Some(c) = finished.content {
+                            c.trim().to_string()
+                        } else {
+                            String::new()
+                        };
+                        links.insert(finished.name, val);
+                    }
+                } else if in_ct && depth == ct_depth {
+                    break;
+                }
+            }
+            Ok(Event::Text(e)) => {
+                if let Ok(t) = e.unescape() {
+                    push_sysmsgtemplate_text(
+                        &t,
+                        in_ct,
+                        ct_depth,
+                        &stack,
+                        cur_link.as_mut().map(|lk| (link_depth, lk)),
+                        &mut plain,
+                        &mut template,
+                        &mut cur_member_nick,
+                        &mut cur_member_user,
+                    );
+                }
+            }
+            Ok(Event::CData(e)) => {
+                let t = String::from_utf8_lossy(e.as_ref());
+                push_sysmsgtemplate_text(
+                    &t,
+                    in_ct,
+                    ct_depth,
+                    &stack,
+                    cur_link.as_mut().map(|lk| (link_depth, lk)),
+                    &mut plain,
+                    &mut template,
+                    &mut cur_member_nick,
+                    &mut cur_member_user,
+                );
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    if !in_ct {
+        return None;
+    }
+    Some((plain.trim().to_string(), template.trim().to_string(), links))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_sysmsgtemplate_text(
+    text: &str,
+    in_ct: bool,
+    ct_depth: usize,
+    stack: &[String],
+    cur_link: Option<(usize, &mut SysMsgLinkAcc)>,
+    plain: &mut String,
+    template: &mut String,
+    cur_member_nick: &mut String,
+    cur_member_user: &mut String,
+) {
+    if !in_ct {
+        return;
+    }
+    let depth = stack.len();
+    let Some(cur_tag) = stack.last().map(String::as_str) else {
+        return;
+    };
+    if let Some((link_depth, lk)) = cur_link {
+        let rel = depth.saturating_sub(link_depth);
+        match (rel, cur_tag) {
+            (1, "separator") => {
+                if let Some(s) = lk.separator.as_mut() {
+                    s.push_str(text);
+                }
+            }
+            (1, "plain") => {
+                if let Some(s) = lk.plain.as_mut() {
+                    s.push_str(text);
+                }
+            }
+            (1, "title") => {
+                if let Some(s) = lk.title.as_mut() {
+                    s.push_str(text);
+                }
+            }
+            (1, "content") => {
+                if let Some(s) = lk.content.as_mut() {
+                    s.push_str(text);
+                }
+            }
+            (3, "nickname")
+                if stack
+                    .get(depth.saturating_sub(2))
+                    .is_some_and(|p| p == "member") =>
+            {
+                cur_member_nick.push_str(text);
+            }
+            (3, "username")
+                if stack
+                    .get(depth.saturating_sub(2))
+                    .is_some_and(|p| p == "member") =>
+            {
+                cur_member_user.push_str(text);
+            }
+            _ => {}
+        }
+    } else if depth == ct_depth + 1 {
+        match cur_tag {
+            "plain" => plain.push_str(text),
+            "template" => template.push_str(text),
+            _ => {}
+        }
+    }
+}
+
+fn has_template_placeholder(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if j > start && j < bytes.len() && bytes[j] == b'$' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn parse_sysmsgtemplate(xml: &str) -> Option<String> {
+    let (plain, template, links) = parse_sysmsgtemplate_parts(xml)?;
+    if !plain.is_empty() && !has_template_placeholder(&plain) {
+        let out = collapse_ws(&plain);
+        if !out.is_empty() {
+            return Some(out);
+        }
+    }
+    if template.is_empty() {
+        return None;
+    }
+    let mut rendered = template;
+    for (name, val) in &links {
+        let token = format!("${name}$");
+        if rendered.contains(&token) {
+            rendered = rendered.replace(&token, val);
+        }
+    }
+    rendered = rendered.replace("\\n", " ");
+    let out = collapse_ws(&rendered);
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// If `input` is a WeChat `<sysmsg type="sysmsgtemplate">` group-rename notice, return the new group name.
+pub fn extract_group_rename_name(input: &str) -> Option<String> {
+    let xml = find_sysmsg_slice(input)?;
+    let (_, template, links) = parse_sysmsgtemplate_parts(xml)?;
+    let is_rename = template.contains("修改群名为")
+        || template
+            .to_ascii_lowercase()
+            .contains("changed the group name to");
+    if !is_rename {
+        return None;
+    }
+    links
+        .get("remark")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_revokemsgcontent(xml: &str) -> Option<String> {
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    let mut direct_text = String::new();
+    let mut string_content = String::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                stack.push(String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase());
+            }
+            Ok(Event::End(_)) => {
+                stack.pop();
+            }
+            Ok(Event::Text(e)) => {
+                if let Ok(t) = e.unescape() {
+                    if stack.len() >= 2
+                        && stack[stack.len() - 2] == "revokemsgcontent"
+                        && stack[stack.len() - 1] == "text"
+                    {
+                        direct_text.push_str(&t);
+                    } else if stack.last().is_some_and(|s| s == "stringcontent") {
+                        string_content.push_str(&t);
+                    }
+                }
+            }
+            Ok(Event::CData(e)) => {
+                let t = String::from_utf8_lossy(e.as_ref());
+                if stack.len() >= 2
+                    && stack[stack.len() - 2] == "revokemsgcontent"
+                    && stack[stack.len() - 1] == "text"
+                {
+                    direct_text.push_str(&t);
+                } else if stack.last().is_some_and(|s| s == "stringcontent") {
+                    string_content.push_str(&t);
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    let primary = collapse_ws(&direct_text);
+    if !primary.is_empty() {
+        return Some(primary);
+    }
+    let fallback = collapse_ws(&string_content);
+    if !fallback.is_empty() {
+        return Some(fallback);
+    }
+    None
+}
+
+fn parse_editrevokecontent(xml: &str) -> Option<String> {
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    let mut direct_text = String::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                stack.push(String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase());
+            }
+            Ok(Event::End(_)) => {
+                stack.pop();
+            }
+            Ok(Event::Text(e)) => {
+                if stack.len() >= 2
+                    && stack[stack.len() - 2] == "editrevokecontent"
+                    && stack[stack.len() - 1] == "text"
+                {
+                    if let Ok(t) = e.unescape() {
+                        direct_text.push_str(&t);
+                    }
+                }
+            }
+            Ok(Event::CData(e)) => {
+                if stack.len() >= 2
+                    && stack[stack.len() - 2] == "editrevokecontent"
+                    && stack[stack.len() - 1] == "text"
+                {
+                    direct_text.push_str(&String::from_utf8_lossy(e.as_ref()));
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    let out = collapse_ws(&direct_text);
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn parse_revokemsg(xml: &str) -> Option<String> {
+    let text = extract_tag_text(xml, "replacemsg").or_else(|| extract_tag_text(xml, "content"))?;
+    let out = collapse_ws(&text);
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn parse_mmchatroomtopmsg(xml: &str) -> Option<String> {
+    let nick = extract_tag_text(xml, "nickname").unwrap_or_default();
+    let user = extract_tag_text(xml, "username").unwrap_or_default();
+    let op = extract_tag_text(xml, "op").unwrap_or_default();
+    let who = if !nick.is_empty() { nick } else { user };
+    let action = if op == "2" {
+        "移除了置顶消息"
+    } else {
+        "置顶了一条消息"
+    };
+    if who.is_empty() {
+        Some(action.to_string())
+    } else {
+        Some(format!("\"{who}\" {action}"))
+    }
+}
+
+/// Parse WeChat system messages (`msg_type` 10000 / 10002), handling structured `<sysmsg>`
+/// payloads (`sysmsgtemplate`, `revokemsgcontent`, `editrevokecontent`, `revokemsg`,
+/// `mmchatroomtopmsg`) and falling back to [`strip_xml_tags`] for custom-link/plain notices.
+pub fn parse_system_message(input: &str) -> String {
+    if let Some(xml) = find_sysmsg_slice(input) {
+        let mut reader = Reader::from_str(xml);
+        let mut buf = Vec::new();
+        let mut sysmsg_type = String::new();
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(Event::Start(e)) if e.name().as_ref().eq_ignore_ascii_case(b"sysmsg") => {
+                    sysmsg_type = event_attr(&e, "type")
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    break;
+                }
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+            buf.clear();
+        }
+        let parsed = match sysmsg_type.as_str() {
+            "sysmsgtemplate" => parse_sysmsgtemplate(xml),
+            "revokemsgcontent" => parse_revokemsgcontent(xml),
+            "editrevokecontent" => parse_editrevokecontent(xml),
+            "revokemsg" => parse_revokemsg(xml),
+            "mmchatroomtopmsg" => parse_mmchatroomtopmsg(xml),
+            _ => None,
+        };
+        if let Some(text) = parsed {
+            return text;
+        }
+    }
+    strip_xml_tags(input)
+}
+
+/// Replace inline `$wxid_...$` placeholders (e.g. Hongbao receipt notices) using `lookup`.
+pub fn resolve_inline_wxid_placeholders<F>(text: &str, mut lookup: F) -> String
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if !text.contains("$wxid_") {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && text[i..].starts_with("$wxid_") {
+            let start = i + 1;
+            let mut j = start + "wxid_".len();
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if j > start + "wxid_".len() && j < bytes.len() && bytes[j] == b'$' {
+                let handle = &text[start..j];
+                if let Some(name) = lookup(handle).filter(|s| !s.trim().is_empty()) {
+                    out.push_str(name.trim());
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = text[i..].chars().next().expect("valid utf8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// Strip XML/HTML tags (such as `<_wc_custom_link_ ...>` in pat/system notices) into plain text.
@@ -1180,5 +1692,111 @@ mod tests {
         assert_eq!(citems.len(), 1);
         assert_eq!(citems[0]["items"][0]["sender"], "Bob");
         assert_eq!(citems[0]["items"][0]["text"], "转义嵌套正文");
+    }
+
+    #[test]
+    fn parses_all_structured_sysmsg_variants_and_group_renames() {
+        let caps = HashMap::new();
+
+        // 1. sysmsgtemplate group rename (Chinese)
+        let rename_zh = r#"<sysmsg type="sysmsgtemplate">
+            <sysmsgtemplate>
+                <content_template type="tmpl_type_profile">
+                    <plain><![CDATA[]]></plain>
+                    <template><![CDATA["$username$"修改群名为“$remark$”]]></template>
+                    <link_list>
+                        <link name="username" type="link_profile">
+                            <memberlist>
+                                <member>
+                                    <username><![CDATA[wxid_alice01]]></username>
+                                    <nickname><![CDATA[Alice]]></nickname>
+                                </member>
+                            </memberlist>
+                        </link>
+                        <link name="remark" type="link_plain">
+                            <plain><![CDATA[已结算]]></plain>
+                        </link>
+                    </link_list>
+                </content_template>
+            </sysmsgtemplate>
+        </sysmsg>"#;
+        assert_eq!(
+            parse_rich_message(10002, 0, rename_zh, &caps).readable_text.as_deref(),
+            Some("\"Alice\"修改群名为“已结算”")
+        );
+        assert_eq!(extract_group_rename_name(rename_zh).as_deref(), Some("已结算"));
+
+        // 2. sysmsgtemplate group rename (English)
+        let rename_en = r#"<sysmsg type="sysmsgtemplate"><sysmsgtemplate><content_template type="tmpl_type_profile"><plain><![CDATA[]]></plain><template><![CDATA["$username$" changed the group name to "$remark$"]]></template><link_list><link name="username" type="link_profile"><memberlist><member><username><![CDATA[wxid_bob]]></username><nickname><![CDATA[Bob]]></nickname></member></memberlist></link><link name="remark" type="link_plain"><plain><![CDATA[Project Alpha]]></plain></link></link_list></content_template></sysmsgtemplate></sysmsg>"#;
+        assert_eq!(
+            parse_rich_message(10002, 0, rename_en, &caps).readable_text.as_deref(),
+            Some("\"Bob\" changed the group name to \"Project Alpha\"")
+        );
+        assert_eq!(
+            extract_group_rename_name(rename_en).as_deref(),
+            Some("Project Alpha")
+        );
+
+        // 3. sysmsgtemplate invite with multiple members and separator preserving trailing space
+        let invite = r#"<sysmsg type="sysmsgtemplate"><sysmsgtemplate><content_template type="tmpl_type_profile"><plain><![CDATA[]]></plain><template><![CDATA[$username$ invited $names$ to the group chat]]></template><link_list><link name="username" type="link_profile"><memberlist><member><username><![CDATA[u1]]></username><nickname><![CDATA[Alice]]></nickname></member></memberlist></link><link name="names" type="link_profile"><memberlist><member><username><![CDATA[u2]]></username><nickname><![CDATA[Bob]]></nickname></member><member><username><![CDATA[u3]]></username><nickname><![CDATA[Carol]]></nickname></member></memberlist><separator><![CDATA[, ]]></separator></link></link_list></content_template></sysmsgtemplate></sysmsg>"#;
+        assert_eq!(
+            parse_rich_message(10002, 0, invite, &caps).readable_text.as_deref(),
+            Some("Alice invited Bob, Carol to the group chat")
+        );
+        assert_eq!(extract_group_rename_name(invite), None);
+
+        // 4. sysmsgtemplate with hidden="1" revoke link suppressed cleanly
+        let with_revoke = r#"<sysmsg type="sysmsgtemplate"><sysmsgtemplate><content_template type="tmpl_type_profilewithrevoke"><plain><![CDATA[]]></plain><template><![CDATA[你邀请"$names$"加入了群聊  $revoke$]]></template><link_list><link name="names" type="link_profile"><memberlist><member><username><![CDATA[wxid_u1]]></username><nickname><![CDATA[小明]]></nickname></member></memberlist><separator><![CDATA[、]]></separator></link><link name="revoke" type="link_revoke" hidden="1"><title><![CDATA[撤销]]></title><usernamelist><username><![CDATA[wxid_u1]]></username></usernamelist></link></link_list></content_template></sysmsgtemplate></sysmsg>"#;
+        assert_eq!(
+            parse_rich_message(10002, 0, with_revoke, &caps).readable_text.as_deref(),
+            Some("你邀请\"小明\"加入了群聊")
+        );
+
+        // 5. sysmsgtemplate with populated <plain> fallback (e.g. gift draw / ecs jump info)
+        let gift_draw = r#"<sysmsg type="sysmsgtemplate"><sysmsgtemplate><content_template type="tmpl_type_ecs_receive_gift"><plain><![CDATA[你参与了好友发起的礼物抽奖，但未抽中]]></plain><pc_plain><![CDATA[你参与了好友发起的礼物抽奖，但未抽中]]></pc_plain><template><![CDATA[你参与了好友发起的$gift$抽奖，但未抽中]]></template><link_list><link name="gift" type="link_ecs_gift"><ecsgift><orderid><![CDATA[4225703860581964800]]></orderid></ecsgift></link></link_list></content_template></sysmsgtemplate></sysmsg>"#;
+        assert_eq!(
+            parse_rich_message(10002, 0, gift_draw, &caps).readable_text.as_deref(),
+            Some("你参与了好友发起的礼物抽奖，但未抽中")
+        );
+
+        // 6. sysmsgtemplate with nested <window_template><title> must use direct child <title>
+        let succeed = r#"<sysmsg type="sysmsgtemplate"><sysmsgtemplate><content_template type="new_tmpl_type_succeed_contact"><plain><![CDATA[]]></plain><template><![CDATA[$heirname$ will take over from $originname$.\n$switch$]]></template><link_list><link name="heirname" type="link_plain"><plain><![CDATA[Agent B]]></plain></link><link name="originname" type="link_plain"><plain><![CDATA[Agent A]]></plain></link><link name="switch" type="new_link_succeed_contact"><title><![CDATA[Don't Add Now]]></title><window_template type="new_tmpl_type_succeed_contact_window"><title><![CDATA[Modal warning title]]></title></window_template></link></link_list></content_template></sysmsgtemplate></sysmsg>"#;
+        assert_eq!(
+            parse_rich_message(10002, 0, succeed, &caps).readable_text.as_deref(),
+            Some("Agent B will take over from Agent A. Don't Add Now")
+        );
+
+        // 7. revokemsgcontent (unescaping &quot; and dropping isRead/scene/reEdit metadata)
+        let rmc = r#"<sysmsg type="revokemsgcontent"><revokemsgcontent><link><isRead>1</isRead><scene>revokemsgcontent</scene><reEditStringContent>secret text</reEditStringContent><stringContent>&quot;Alice&quot; 撤回了一条消息</stringContent><reEditServerTime>1791953385</reEditServerTime><canReEdit>1</canReEdit></link><text>&quot;Alice&quot; 撤回了一条消息</text></revokemsgcontent></sysmsg>"#;
+        assert_eq!(
+            parse_rich_message(10002, 0, rmc, &caps).readable_text.as_deref(),
+            Some("\"Alice\" 撤回了一条消息")
+        );
+
+        // 8. editrevokecontent (direct child <text> only, ignoring <link><text> and metadata)
+        let erc = r#"<sysmsg type="editrevokecontent"><editrevokecontent><text><![CDATA[你撤回了一条消息]]></text><link><scene>editrevokecontent</scene><text><![CDATA[重新编辑]]></text><revokecontent><![CDATA[original body]]></revokecontent><referid><![CDATA[0]]></referid><createTime><![CDATA[1760451332]]></createTime></link></editrevokecontent></sysmsg>"#;
+        assert_eq!(
+            parse_rich_message(10002, 0, erc, &caps).readable_text.as_deref(),
+            Some("你撤回了一条消息")
+        );
+
+        // 9. mmchatroomtopmsg pin (op=1) and unpin (op=2)
+        let pin = r#"<sysmsg type="mmchatroomtopmsg"><mmchatroomtopmsg><chatroomname><![CDATA[100@chatroom]]></chatroomname><op><![CDATA[1]]></op><newmsgid><![CDATA[12345]]></newmsgid><username><![CDATA[wxid_u1]]></username><nickname><![CDATA[Alice]]></nickname></mmchatroomtopmsg><chatroominfoversion><![CDATA[10]]></chatroominfoversion></sysmsg>"#;
+        assert_eq!(
+            parse_rich_message(10000, 0, pin, &caps).readable_text.as_deref(),
+            Some("\"Alice\" 置顶了一条消息")
+        );
+        let unpin = pin.replace("<op><![CDATA[1]]></op>", "<op><![CDATA[2]]></op>");
+        assert_eq!(
+            parse_rich_message(10000, 0, &unpin, &caps).readable_text.as_deref(),
+            Some("\"Alice\" 移除了置顶消息")
+        );
+
+        // 10. Inline $wxid_...$ placeholder resolution
+        let resolved = resolve_inline_wxid_placeholders(
+            "你领取了$wxid_alice01$和$wxid_unknown$的红包",
+            |h| (h == "wxid_alice01").then(|| "Alice".to_string()),
+        );
+        assert_eq!(resolved, "你领取了Alice和$wxid_unknown$的红包");
     }
 }

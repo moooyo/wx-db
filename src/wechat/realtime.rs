@@ -26,15 +26,15 @@ use uuid::Uuid;
 
 use crate::{
     articles::push::extract_push_articles,
-    db::{now_ms, ArticleInput, AttachmentInput, IngestRecord, MessageInput},
+    db::{now_ms, ArticleInput, AttachmentInput, ContactInput, IngestRecord, MessageInput},
     objects,
     wechat::{
         crypto::DerivedKeyCache,
         extract::{
-            decode_content_bytes, extract_appmsg_title, extract_media_md5_from_packed,
-            extract_recall_newmsgid, extract_xml_attr_md5, find_matching_dbs, md5_hex,
-            media_quality_rank, resolve_media_attachment, resolve_room_id, split_group_sender,
-            stage_macos_forwarded_media,
+            classify_contact_kind, decode_content_bytes, extract_appmsg_title,
+            extract_media_md5_from_packed, extract_recall_newmsgid, extract_xml_attr_md5,
+            find_matching_dbs, md5_hex, media_quality_rank, resolve_media_attachment,
+            resolve_room_id, split_group_sender, stage_macos_forwarded_media,
         },
         media::{decode_dat, detect_xor_tail_key, discover_v2_aes_key},
         wal_btree::{SqlValue, TableRow, TableSchema, WalDbReader},
@@ -67,6 +67,7 @@ pub enum RealtimeEventKind {
     Recall,
     MediaUpgrade,
     Article,
+    ContactUpdate,
 }
 
 /// One persistence-agnostic real-time event emitted by [`RealtimeCollector`].
@@ -141,6 +142,19 @@ struct PendingMedia {
     expires_ms: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct ContactNameSnapshot {
+    alias_id: Option<String>,
+    remark: Option<String>,
+    nickname: Option<String>,
+}
+
+impl ContactNameSnapshot {
+    fn is_empty(&self) -> bool {
+        self.alias_id.is_none() && self.remark.is_none() && self.nickname.is_none()
+    }
+}
+
 /// Stateful, read-only, pure-Rust real-time WeChat text + media watcher.
 pub struct RealtimeCollector {
     wechat_dir: PathBuf,
@@ -151,6 +165,8 @@ pub struct RealtimeCollector {
     v2_key: Option<[u8; 16]>,
     xor_tail: Option<u8>,
     md5_to_room: HashMap<String, String>,
+    contact_names: HashMap<String, ContactNameSnapshot>,
+    replay_cutoff_ts: Option<i64>,
     contact_reader: Option<WalDbReader>,
     session_reader: Option<WalDbReader>,
     hardlink_reader: Option<WalDbReader>,
@@ -180,6 +196,9 @@ impl RealtimeCollector {
         let v2_key = discover_v2_aes_key(&opts.wechat_dir, &opts.wxid);
         let xor_tail = detect_xor_tail_key(&opts.wechat_dir.join("msg/attach"));
 
+        let started_ms = now_ms();
+        let replay_cutoff_ts = opts.replay_since_ts.map(|_| started_ms / 1000 - 5);
+
         let mut collector = Self {
             wechat_dir: opts.wechat_dir,
             wxid: opts.wxid,
@@ -189,6 +208,8 @@ impl RealtimeCollector {
             v2_key,
             xor_tail,
             md5_to_room: HashMap::new(),
+            contact_names: HashMap::new(),
+            replay_cutoff_ts,
             contact_reader: None,
             session_reader: None,
             hardlink_reader: None,
@@ -199,7 +220,7 @@ impl RealtimeCollector {
             msg_shards: HashMap::new(),
             pending_voices: HashMap::new(),
             pending_media: Vec::new(),
-            last_shard_discovery_ms: now_ms(),
+            last_shard_discovery_ms: started_ms,
         };
 
         collector.init_aux_readers()?;
@@ -245,8 +266,8 @@ impl RealtimeCollector {
             let _ = self.discover_shards(false, None, now, &mut events);
         }
 
-        // 1. Refresh contacts/sessions if their WAL changed (lightweight md5 -> room_id map).
-        self.poll_contact_and_session();
+        // 1. Refresh contacts/sessions if their WAL changed (md5 -> room_id map + live contact/group renames).
+        self.poll_contact_and_session(now, &mut events);
 
         // 2. Poll hardlink.db-wal for newly registered image/video/file paths.
         self.poll_hardlinks();
@@ -280,7 +301,7 @@ impl RealtimeCollector {
                 &mut self.key_cache,
                 &["contact", "chat_room"],
             ) {
-                load_md5_names_from_reader(&mut r, "contact", "username", &mut self.md5_to_room);
+                load_contacts_from_reader(&mut r, &mut self.md5_to_room, &mut self.contact_names);
                 load_md5_names_from_reader(&mut r, "chat_room", "username", &mut self.md5_to_room);
                 self.contact_reader = Some(r);
             }
@@ -445,7 +466,7 @@ impl RealtimeCollector {
         Ok(())
     }
 
-    fn poll_contact_and_session(&mut self) {
+    fn poll_contact_and_session(&mut self, now: i64, events: &mut Vec<RealtimeEvent>) {
         if let Some(r) = self.contact_reader.as_mut() {
             if let Ok(commits) = r.poll_commits() {
                 for c in commits {
@@ -453,7 +474,13 @@ impl RealtimeCollector {
                         continue;
                     }
                     if c.checkpoint_reset {
-                        load_md5_names_from_reader(r, "contact", "username", &mut self.md5_to_room);
+                        diff_contacts_from_reader(
+                            r,
+                            &mut self.md5_to_room,
+                            &mut self.contact_names,
+                            now,
+                            events,
+                        );
                         load_md5_names_from_reader(
                             r,
                             "chat_room",
@@ -461,10 +488,18 @@ impl RealtimeCollector {
                             &mut self.md5_to_room,
                         );
                     } else {
+                        diff_contacts_from_changed_pages(
+                            r,
+                            &c.changed_pages,
+                            &mut self.md5_to_room,
+                            &mut self.contact_names,
+                            now,
+                            events,
+                        );
                         load_md5_names_from_changed_pages(
                             r,
                             &c.changed_pages,
-                            &["contact", "chat_room"],
+                            &["chat_room"],
                             "username",
                             &mut self.md5_to_room,
                         );
@@ -1172,6 +1207,18 @@ impl RealtimeCollector {
             })
             .collect();
 
+        let is_live_row = self
+            .replay_cutoff_ts
+            .is_none_or(|cutoff| row.create_time >= cutoff);
+        let group_rename_name = if is_live_row
+            && matches!(row.msg_type, 10000 | 10002)
+            && (room_id.ends_with("@chatroom") || room_id.ends_with("@im.chatroom"))
+        {
+            crate::wechat::rich::extract_group_rename_name(&body_raw)
+        } else {
+            None
+        };
+
         events.push(RealtimeEvent {
             kind,
             observed_ms: now,
@@ -1179,7 +1226,7 @@ impl RealtimeCollector {
             record: IngestRecord::Message(MessageInput {
                 msg_key,
                 source_key: Some(source_key),
-                room_id,
+                room_id: room_id.clone(),
                 sender,
                 server_id: (row.server_id > 0).then_some(row.server_id),
                 msg_type: row.msg_type,
@@ -1197,6 +1244,25 @@ impl RealtimeCollector {
             }),
             blobs,
         });
+
+        if let Some(new_name) = group_rename_name {
+            let entry = self.contact_names.entry(room_id.clone()).or_default();
+            if entry.nickname.as_deref() != Some(new_name.as_str()) {
+                entry.nickname = Some(new_name.clone());
+                events.push(RealtimeEvent {
+                    kind: RealtimeEventKind::ContactUpdate,
+                    observed_ms: now,
+                    shard: shard_name.to_string(),
+                    record: IngestRecord::Contact(ContactInput {
+                        handle: room_id,
+                        kind: "group".into(),
+                        nickname: Some(new_name),
+                        ..Default::default()
+                    }),
+                    blobs: Vec::new(),
+                });
+            }
+        }
 
         Ok(())
     }
@@ -1676,6 +1742,164 @@ fn load_name2id_from_reader(
     id_to_name
 }
 
+fn parse_contact_name_row(
+    row: &TableRow,
+    user_col: Option<usize>,
+    alias_col: Option<usize>,
+    remark_col: Option<usize>,
+    nick_col: Option<usize>,
+) -> Option<(String, ContactNameSnapshot)> {
+    let username = row
+        .get(user_col)
+        .and_then(SqlValue::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let alias_id = row
+        .get(alias_col)
+        .and_then(SqlValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let remark = row
+        .get(remark_col)
+        .and_then(SqlValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let nickname = row
+        .get(nick_col)
+        .and_then(SqlValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some((
+        username,
+        ContactNameSnapshot {
+            alias_id,
+            remark,
+            nickname,
+        },
+    ))
+}
+
+fn load_contacts_from_reader(
+    reader: &mut WalDbReader,
+    md5_to_room: &mut HashMap<String, String>,
+    contact_names: &mut HashMap<String, ContactNameSnapshot>,
+) {
+    let Some(schema) = reader.schema("contact").cloned() else {
+        return;
+    };
+    let user_col = schema.col_index("username");
+    let alias_col = schema.col_index("alias");
+    let remark_col = schema.col_index("remark");
+    let nick_col = schema.col_index("nick_name");
+    if let Ok(rows) = reader.read_table_rows("contact") {
+        for r in rows {
+            if let Some((u, snap)) =
+                parse_contact_name_row(&r, user_col, alias_col, remark_col, nick_col)
+            {
+                md5_to_room.insert(md5_hex(&u), u.clone());
+                contact_names.insert(u, snap);
+            }
+        }
+    }
+}
+
+fn apply_contact_row_diff(
+    username: String,
+    snap: ContactNameSnapshot,
+    md5_to_room: &mut HashMap<String, String>,
+    contact_names: &mut HashMap<String, ContactNameSnapshot>,
+    now: i64,
+    events: &mut Vec<RealtimeEvent>,
+) {
+    md5_to_room.insert(md5_hex(&username), username.clone());
+    match contact_names.get(&username) {
+        Some(prev) if *prev == snap => return,
+        None if snap.is_empty() => {
+            contact_names.insert(username, snap);
+            return;
+        }
+        _ => {}
+    }
+    contact_names.insert(username.clone(), snap.clone());
+    if snap.is_empty() {
+        return;
+    }
+    let kind = classify_contact_kind(&username).to_string();
+    events.push(RealtimeEvent {
+        kind: RealtimeEventKind::ContactUpdate,
+        observed_ms: now,
+        shard: "contact.db".into(),
+        record: IngestRecord::Contact(ContactInput {
+            handle: username,
+            kind,
+            alias_id: snap.alias_id,
+            nickname: snap.nickname,
+            remark: snap.remark,
+            ..Default::default()
+        }),
+        blobs: Vec::new(),
+    });
+}
+
+fn diff_contacts_from_reader(
+    reader: &mut WalDbReader,
+    md5_to_room: &mut HashMap<String, String>,
+    contact_names: &mut HashMap<String, ContactNameSnapshot>,
+    now: i64,
+    events: &mut Vec<RealtimeEvent>,
+) {
+    let Some(schema) = reader.schema("contact").cloned() else {
+        return;
+    };
+    let user_col = schema.col_index("username");
+    let alias_col = schema.col_index("alias");
+    let remark_col = schema.col_index("remark");
+    let nick_col = schema.col_index("nick_name");
+    if let Ok(rows) = reader.read_table_rows("contact") {
+        for r in rows {
+            if let Some((u, snap)) =
+                parse_contact_name_row(&r, user_col, alias_col, remark_col, nick_col)
+            {
+                apply_contact_row_diff(u, snap, md5_to_room, contact_names, now, events);
+            }
+        }
+    }
+}
+
+fn diff_contacts_from_changed_pages(
+    reader: &mut WalDbReader,
+    changed_pages: &std::collections::BTreeSet<u32>,
+    md5_to_room: &mut HashMap<String, String>,
+    contact_names: &mut HashMap<String, ContactNameSnapshot>,
+    now: i64,
+    events: &mut Vec<RealtimeEvent>,
+) {
+    for &pgno in changed_pages {
+        let Some(tbl) = reader.table_for_page(pgno).map(str::to_string) else {
+            continue;
+        };
+        if !tbl.eq_ignore_ascii_case("contact") {
+            continue;
+        }
+        let Some(schema) = reader.schema(&tbl).cloned() else {
+            continue;
+        };
+        let user_col = schema.col_index("username");
+        let alias_col = schema.col_index("alias");
+        let remark_col = schema.col_index("remark");
+        let nick_col = schema.col_index("nick_name");
+        if let Ok(rows) = reader.read_leaf_page_rows(pgno, &schema) {
+            for r in rows {
+                if let Some((u, snap)) =
+                    parse_contact_name_row(&r, user_col, alias_col, remark_col, nick_col)
+                {
+                    apply_contact_row_diff(u, snap, md5_to_room, contact_names, now, events);
+                }
+            }
+        }
+    }
+}
+
 fn load_md5_names_from_reader(
     reader: &mut WalDbReader,
     table: &str,
@@ -2077,6 +2301,121 @@ mod tests {
         assert_eq!(evs2[0].blobs.len(), 1);
         assert_eq!(evs2[0].blobs[0].data, b"%PDF-1.7\nrealtime contract\n");
         assert_eq!(rt.pending_media_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn realtime_collector_syncs_group_name_changes_via_contact_wal_and_sysmsg() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let wx_dir = tmp.path().join("wx");
+        let msg_dir = wx_dir.join("db_storage/message");
+        let contact_dir = wx_dir.join("db_storage/contact");
+        fs::create_dir_all(&msg_dir)?;
+        fs::create_dir_all(&contact_dir)?;
+
+        let room = "999888777@chatroom";
+        let room_md5 = md5_hex(room);
+        let msg_tbl = format!("Msg_{room_md5}");
+
+        let contact_conn = Connection::open(contact_dir.join("contact.db"))?;
+        contact_conn.execute_batch(&format!(
+            "PRAGMA page_size = 4096;
+             PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE contact(username TEXT PRIMARY KEY, alias TEXT, remark TEXT, nick_name TEXT);
+             INSERT INTO contact VALUES ('wxid_other', '', '', 'Unchanged Friend');
+             INSERT INTO contact VALUES ('{room}', '', '', '');"
+        ))?;
+
+        let msg_conn = Connection::open(msg_dir.join("message_0.db"))?;
+        msg_conn.execute_batch(&format!(
+            "PRAGMA page_size = 4096;
+             PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);
+             INSERT INTO Name2Id(rowid, user_name, is_session) VALUES (1, 'wxid_me', 0);
+             INSERT INTO Name2Id(rowid, user_name, is_session) VALUES (2, '{room}', 1);
+             CREATE TABLE \"{msg_tbl}\"(
+               local_id INTEGER PRIMARY KEY,
+               sort_seq INTEGER,
+               server_id INTEGER,
+               local_type INTEGER,
+               create_time INTEGER,
+               message_content TEXT,
+               packed_info_data BLOB,
+               status INTEGER,
+               WCDB_CT_message_content INTEGER,
+               real_sender_id INTEGER
+             );
+             INSERT INTO \"{msg_tbl}\" VALUES (1, 10, 1000, 1, 1700000000, 'baseline', NULL, 3, 0, 2);"
+        ))?;
+
+        let mut rt = RealtimeCollector::open(
+            RealtimeOptions {
+                wechat_dir: wx_dir.clone(),
+                wxid: "wxid_me".into(),
+                source_batch: Some("rt_rename".into()),
+                replay_since_ts: None,
+            },
+            [0u8; 32],
+        )?;
+        assert!(rt.poll_once()?.is_empty(), "baseline should emit nothing");
+
+        // 1. Live rename sysmsg arrives in message_0.db-wal BEFORE contact.db updates!
+        let rename_xml = r#"<sysmsg type="sysmsgtemplate"><sysmsgtemplate><content_template type="tmpl_type_profile"><plain><![CDATA[]]></plain><template><![CDATA["$username$"修改群名为“$remark$”]]></template><link_list><link name="username" type="link_profile"><memberlist><member><username><![CDATA[wxid_alice]]></username><nickname><![CDATA[Alice]]></nickname></member></memberlist></link><link name="remark" type="link_plain"><plain><![CDATA[已结算]]></plain></link></link_list></content_template></sysmsgtemplate></sysmsg>"#;
+        msg_conn.execute(
+            &format!("INSERT INTO \"{msg_tbl}\" VALUES (2, 20, 2001, 10002, 1765000100, ?1, NULL, 3, 0, 2)"),
+            [rename_xml],
+        )?;
+
+        let evs1 = rt.poll_once()?;
+        assert_eq!(evs1.len(), 2, "expected message + ContactUpdate");
+        assert_eq!(evs1[0].kind, RealtimeEventKind::Message);
+        match &evs1[0].record {
+            IngestRecord::Message(m) => {
+                assert_eq!(m.text, "\"Alice\"修改群名为“已结算”");
+            }
+            other => panic!("expected Message, got {other:?}"),
+        }
+        assert_eq!(evs1[1].kind, RealtimeEventKind::ContactUpdate);
+        match &evs1[1].record {
+            IngestRecord::Contact(c) => {
+                assert_eq!(c.handle, room);
+                assert_eq!(c.kind, "group");
+                assert_eq!(c.nickname.as_deref(), Some("已结算"));
+            }
+            other => panic!("expected Contact, got {other:?}"),
+        }
+
+        // 2. When contact.db-wal commits the SAME name, no duplicate ContactUpdate is emitted
+        //    (and unchanged neighbor 'wxid_other' on the same leaf page is NOT emitted).
+        contact_conn.execute(
+            "UPDATE contact SET nick_name = '已结算' WHERE username = ?1",
+            [room],
+        )?;
+        assert!(
+            rt.poll_once()?.is_empty(),
+            "matching contact.db commit should not emit duplicate"
+        );
+
+        // 3. Subsequent rename in contact.db-wal (e.g., another rename or user remark edit)
+        //    emits exactly ONE ContactUpdate and updates ArchiveDb room title!
+        contact_conn.execute(
+            "UPDATE contact SET nick_name = '已归档' WHERE username = ?1",
+            [room],
+        )?;
+        let evs2 = rt.poll_once()?;
+        assert_eq!(evs2.len(), 1);
+        assert_eq!(evs2[0].kind, RealtimeEventKind::ContactUpdate);
+
+        let archive_tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(archive_tmp.path(), "personal")?;
+        for ev in evs1.iter().chain(evs2.iter()) {
+            db.ingest_batch(std::slice::from_ref(&ev.record))?;
+        }
+        let rooms = db.list_rooms(10)?;
+        let r = rooms.iter().find(|r| r.room_id == room).expect("room exists");
+        assert_eq!(r.title, "已归档");
         Ok(())
     }
 }

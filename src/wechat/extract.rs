@@ -591,15 +591,7 @@ fn extract_contacts(
             continue;
         }
         md5_to_room.insert(md5_hex(&username), username.clone());
-        let kind = if username.ends_with("@chatroom") {
-            "group"
-        } else if username.starts_with("gh_") {
-            "biz"
-        } else if matches!(username.as_str(), "notifymessage" | "weixin" | "fmessage") {
-            "service"
-        } else {
-            "person"
-        };
+        let kind = classify_contact_kind(&username);
         let room_nicknames = room_member_nicks.remove(&username).unwrap_or_default();
         let avatar_sha256 = avatars_by_user.get(&username).cloned();
         let (announcement, announcement_editor, announcement_ts) =
@@ -662,6 +654,18 @@ fn extract_contacts(
         }));
     }
     Ok(())
+}
+
+pub(crate) fn classify_contact_kind(username: &str) -> &'static str {
+    if username.ends_with("@chatroom") || username.ends_with("@im.chatroom") {
+        "group"
+    } else if username.starts_with("gh_") {
+        "biz"
+    } else if matches!(username, "notifymessage" | "weixin" | "fmessage") {
+        "service"
+    } else {
+        "person"
+    }
 }
 
 #[derive(Default)]

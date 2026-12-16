@@ -2006,7 +2006,13 @@ fn enrich_messages(
     amap: &HashMap<i64, Vec<crate::db::MessageArticleRef>>,
 ) -> Vec<WebMessageRow> {
     rows.into_iter()
-        .map(|msg| {
+        .map(|mut msg| {
+            if matches!(msg.msg_type, 10000 | 10002) && msg.text.contains("$wxid_") {
+                msg.text = crate::wechat::rich::resolve_inline_wxid_placeholders(
+                    &msg.text,
+                    |handle| cmap.get(handle).map(|(name, _)| name.clone()),
+                );
+            }
             let (sender_name, sender_avatar) = resolve_contact(cmap, &msg.sender);
             let transfer_status = msg
                 .server_id
