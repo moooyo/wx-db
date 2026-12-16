@@ -474,42 +474,81 @@ fn transcode_silk_to_opus(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Locate the start of the real Annex-B HEVC bitstream (VPS `0x40` or SPS `0x42` NAL unit).
+/// Returns `true` when `slice` begins with an Annex-B HEVC VPS (`00 00 00 01 40 01`) whose
+/// `general_profile_idc` is `4` (Format Range Extensions — used by WeChat dual-plane `wxgf\x12`
+/// images for the leading monochrome alpha plane).
+fn is_hevc_alpha_vps(slice: &[u8]) -> bool {
+    slice.len() >= 11
+        && slice[..6] == [0x00, 0x00, 0x00, 0x01, 0x40, 0x01]
+        && (slice[10] & 0x1F) == 4
+}
+
+/// Returns `true` if the leading bytes of a raw Annex-B HEVC file require reslicing via
+/// [`raw_hevc_nal_offset`] (either a non-VPS/SPS prefix such as an ICC profile, or a leading
+/// dual-plane WXGF monochrome alpha VPS).
+pub fn raw_hevc_head_needs_reslice(head: &[u8]) -> bool {
+    let starts_valid_nal = head.len() >= 5
+        && head[..4] == [0x00, 0x00, 0x00, 0x01]
+        && matches!(head[4], 0x40 | 0x42 | 0x44 | 0x46);
+    !starts_valid_nal || is_hevc_alpha_vps(head)
+}
+
+/// Locate the start of the real color Annex-B HEVC bitstream (VPS `0x40` or SPS `0x42` NAL unit).
 ///
-/// Some legacy WeChat WXGF blobs carry a leading ICC color profile containing a spurious
-/// `00 00 00 01` byte sequence before the real HEVC VPS/SPS header. When `data` already starts
-/// with a VPS/SPS/PPS/AUD NAL unit, returns `Some(0)`; otherwise scans the first 16 KiB for the
-/// real VPS/SPS start code.
+/// Handles two WeChat WXGF quirks:
+/// 1. Legacy WXGF blobs carrying a leading ICC color profile with a spurious `00 00 00 01`
+///    sequence before the real HEVC VPS/SPS header.
+/// 2. Dual-plane `wxgf\x12` blobs where Plane 1 is a monochrome alpha mask (`general_profile_idc
+///    == 4`, RExt) followed by Plane 2, the actual color image (`general_profile_idc` in `1..=3`).
 pub fn raw_hevc_nal_offset(data: &[u8]) -> Option<usize> {
-    if data.len() >= 5
+    let first = if data.len() >= 5
         && data[..4] == [0x00, 0x00, 0x00, 0x01]
         && matches!(data[4], 0x40 | 0x42 | 0x44 | 0x46)
     {
-        return Some(0);
+        0
+    } else {
+        let scan_end = data.len().min(16_384);
+        let head = &data[..scan_end];
+        head.windows(5)
+            .position(|w| w == [0x00, 0x00, 0x00, 0x01, 0x40])
+            .or_else(|| {
+                head.windows(5)
+                    .position(|w| w == [0x00, 0x00, 0x00, 0x01, 0x42])
+            })?
+    };
+
+    if is_hevc_alpha_vps(&data[first..]) {
+        let search_start = first + 6;
+        let search_end = data.len().min(search_start + 65_536);
+        let tail = &data[search_start..search_end];
+        let mut cursor = 0usize;
+        while cursor + 11 <= tail.len() {
+            let Some(rel) = tail[cursor..]
+                .windows(6)
+                .position(|w| w == [0x00, 0x00, 0x00, 0x01, 0x40, 0x01])
+            else {
+                break;
+            };
+            let cand = cursor + rel;
+            if cand + 11 <= tail.len() && matches!(tail[cand + 10] & 0x1F, 1..=3) {
+                return Some(search_start + cand);
+            }
+            cursor = cand + 6;
+        }
     }
-    let scan_end = data.len().min(16_384);
-    let head = &data[..scan_end];
-    head.windows(5)
-        .position(|w| w == [0x00, 0x00, 0x00, 0x01, 0x40])
-        .or_else(|| {
-            head.windows(5)
-                .position(|w| w == [0x00, 0x00, 0x00, 0x01, 0x42])
-        })
+
+    Some(first)
 }
 
 fn transcode_image_to_webp(src: &Path, dst: &Path) -> Result<()> {
     use std::io::Write as _;
-    let mut head = [0u8; 5];
+    let mut head = [0u8; 11];
     let head_len = File::open(src)
         .and_then(|mut f| f.read(&mut head))
         .unwrap_or(0);
     let is_raw_hevc = (head_len >= 4 && head[..4] == [0x00, 0x00, 0x00, 0x01])
         || (head_len >= 3 && head[..3] == [0x00, 0x00, 0x01]);
-    if is_raw_hevc
-        && !(head_len >= 5
-            && head[..4] == [0x00, 0x00, 0x00, 0x01]
-            && matches!(head[4], 0x40 | 0x42 | 0x44 | 0x46))
-    {
+    if is_raw_hevc && raw_hevc_head_needs_reslice(&head[..head_len]) {
         let raw = fs::read(src)?;
         if let Some(pos) = raw_hevc_nal_offset(&raw).filter(|&p| p > 0) {
             let mut child = Command::new("ffmpeg")
@@ -744,7 +783,20 @@ mod tests {
         // Legacy WXGF blob starting with spurious `00 00 00 01 16 CC XYZ ` ICC profile before VPS.
         let mut icc_prefixed = vec![0x00, 0x00, 0x00, 0x01, 0x16, 0xCC, b'X', b'Y', b'Z', b' '];
         icc_prefixed.resize(2375, 0x00);
-        icc_prefixed.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01]);
+        icc_prefixed.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x03]);
+        assert!(raw_hevc_head_needs_reslice(&icc_prefixed[..11]));
         assert_eq!(raw_hevc_nal_offset(&icc_prefixed), Some(2375));
+
+        // Dual-plane `wxgf\x12` blob: Plane 1 = monochrome alpha (profile_idc = 4),
+        // Plane 2 = Main 4:2:0 color image (profile_idc = 1).
+        let mut dual_plane = vec![
+            0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x04, 0x08,
+        ];
+        dual_plane.resize(177, 0x11);
+        dual_plane.extend_from_slice(&[
+            0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x01, 0x60,
+        ]);
+        assert!(raw_hevc_head_needs_reslice(&dual_plane[..11]));
+        assert_eq!(raw_hevc_nal_offset(&dual_plane), Some(177));
     }
 }

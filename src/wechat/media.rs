@@ -242,9 +242,9 @@ fn maybe_unwrap_wxgf(bytes: Vec<u8>, mime: &'static str) -> Result<(Vec<u8>, &'s
     if let Some(pos) = find_subslice(header, &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
         return Ok((bytes[pos..].to_vec(), "image/png"));
     }
-    // Extract raw HEVC bitstream (prefer real VPS/SPS NAL start code over earlier header/ICC bytes).
-    if let Some(pos) = find_subslice(header, &[0x00, 0x00, 0x00, 0x01, 0x40])
-        .or_else(|| find_subslice(header, &[0x00, 0x00, 0x00, 0x01, 0x42]))
+    // Extract raw HEVC bitstream (skip leading ICC profile bytes and dual-plane `wxgf\x12`
+    // monochrome alpha masks so the stored blob starts at the real color VPS/SPS).
+    if let Some(pos) = crate::media::raw_hevc_nal_offset(&bytes)
         .or_else(|| find_subslice(header, &[0x00, 0x00, 0x00, 0x01]))
         .or_else(|| find_subslice(header, &[0x00, 0x00, 0x01]))
     {
@@ -532,6 +532,22 @@ mod tests {
         let (dec_hevc, mime_hevc) = decode_dat(&wxgf_icc, None, None)?;
         assert_eq!(mime_hevc, "video/hevc");
         assert_eq!(dec_hevc, hevc_payload);
+
+        // 7. Dual-plane `wxgf\x12`: skips monochrome alpha VPS (profile_idc = 4) and slices
+        //    directly at the color Main VPS (profile_idc = 1).
+        let mut wxgf_dual = b"wxgf\x12\x00\x02\x05".to_vec();
+        wxgf_dual.resize(40, 0x00);
+        wxgf_dual.extend_from_slice(&[
+            0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x04, 0x08,
+        ]);
+        wxgf_dual.resize(217, 0x22);
+        let color_plane = [
+            0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x01, 0x60, 0xAA,
+        ];
+        wxgf_dual.extend_from_slice(&color_plane);
+        let (dec_dual, mime_dual) = decode_dat(&wxgf_dual, None, None)?;
+        assert_eq!(mime_dual, "video/hevc");
+        assert_eq!(dec_dual, color_plane);
         Ok(())
     }
 }

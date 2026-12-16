@@ -754,18 +754,14 @@ fn is_hevc_or_heic(path: &Path) -> bool {
 
 fn decode_image_to_png(src: &Path) -> Result<tempfile::NamedTempFile> {
     use std::io::Write as _;
-    let mut head = [0u8; 5];
+    let mut head = [0u8; 11];
     let head_len = fs::File::open(src)
         .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
         .unwrap_or(0);
     let is_raw_hevc = (head_len >= 4 && head[..4] == [0x00, 0x00, 0x00, 0x01])
         || (head_len >= 3 && head[..3] == [0x00, 0x00, 0x01]);
     let png_tmp = tempfile::Builder::new().suffix(".png").tempfile()?;
-    if is_raw_hevc
-        && !(head_len >= 5
-            && head[..4] == [0x00, 0x00, 0x00, 0x01]
-            && matches!(head[4], 0x40 | 0x42 | 0x44 | 0x46))
-    {
+    if is_raw_hevc && crate::media::raw_hevc_head_needs_reslice(&head[..head_len]) {
         let raw = fs::read(src)?;
         if let Some(pos) = crate::media::raw_hevc_nal_offset(&raw).filter(|&p| p > 0) {
             let mut child = Command::new("ffmpeg")
