@@ -95,11 +95,22 @@ struct AppConfig: Codable, Equatable, Sendable {
         return ("", "")
     }
 
+    static func inferWxid(from directoryPath: String) -> String? {
+        let name = URL(fileURLWithPath: directoryPath).lastPathComponent
+        guard name.hasPrefix("wxid_") else { return nil }
+        let parts = name.split(separator: "_")
+        return parts.count >= 2 ? "\(parts[0])_\(parts[1])" : name
+    }
+
     static var configFileURL: URL {
         let home = FileManager.default.homeDirectoryForCurrentUser
         return home
             .appendingPathComponent("Library/Application Support/wx-db", isDirectory: true)
             .appendingPathComponent("gui-config.json")
+    }
+
+    static var configFileExists: Bool {
+        FileManager.default.fileExists(atPath: configFileURL.path)
     }
 
     static func load() -> AppConfig {
@@ -124,6 +135,18 @@ struct AppConfig: Codable, Equatable, Sendable {
                 ofItemAtPath: Self.configFileURL.path
             )
         }
+    }
+
+    var serverHostDisplay: String {
+        let trimmed = apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "未配置服务器" }
+        if let url = URL(string: trimmed), let host = url.host, !host.isEmpty {
+            if let port = url.port {
+                return "\(host):\(port)"
+            }
+            return host
+        }
+        return trimmed
     }
 }
 
@@ -166,7 +189,7 @@ enum KeychainStore {
     }
 }
 
-/// Matches `GET /api/status` JSON returned by `wx-db web`.
+/// Matches `GET /api/sync/status` JSON returned by `wx-db web`.
 struct RemoteStatus: Decodable, Equatable, Sendable {
     let archive_uid: String
     let account: String
@@ -253,6 +276,25 @@ struct PendingUpgradeItem: Decodable, Identifiable, Equatable, Sendable {
     let expires_ms: Int64
 
     var id: String { "\(msg_key):\(media_md5)" }
+
+    var isVideo: Bool {
+        role.lowercased().contains("video")
+    }
+
+    var roleDisplay: String {
+        isVideo ? "视频" : "图片"
+    }
+
+    var qualityDisplay: String {
+        switch current_quality.lowercased() {
+        case "thumb", "thumbnail": "缩略图"
+        case "cover", "poster", "frame": "封面帧"
+        case "mid", "medium", "preview": "中图"
+        case "orig", "original", "full": "原件"
+        case "missing", "none", "": "待下载"
+        default: current_quality
+        }
+    }
 }
 
 struct CollectorStateFile: Decodable, Sendable {
@@ -282,6 +324,10 @@ struct SpoolQueueSnapshot: Equatable, Sendable {
     var totalPendingWork: Int {
         outboxBatches.count + stagedFileCount
     }
+
+    var totalDiskBytes: Int64 {
+        outboxBatches.reduce(0) { $0 + $1.bytes } + stagedTotalBytes
+    }
 }
 
 enum SyncPhase: Equatable, Sendable {
@@ -293,38 +339,149 @@ enum SyncPhase: Equatable, Sendable {
     var label: String {
         switch self {
         case .idle: "待命"
-        case .syncing: "正在增量同步…"
+        case .syncing: "正在同步…"
         case .succeeded: "已同步"
         case .failed: "同步异常"
         }
     }
 }
 
+enum SyncTrigger: String, Equatable, Sendable {
+    case manual = "手动"
+    case scheduled = "定期"
+    case startup = "启动"
+    case wake = "唤醒"
+}
+
 struct SyncHistoryEntry: Identifiable, Equatable, Sendable {
     let id = UUID()
     let timestamp: Date
+    let trigger: SyncTrigger
     let durationSeconds: Double
     let recordsExtracted: Int
     let blobsStaged: Int
     let batchesDelivered: Int
     let success: Bool
     let summary: String
+    let isNoChange: Bool
+}
+
+enum SetupReason: Equatable, Sendable {
+    case missingFullDiskAccess
+    case missingServer
+    case missingWeChatAccount
+
+    var shortDescription: String {
+        switch self {
+        case .missingFullDiskAccess: "缺少完全磁盘访问权限"
+        case .missingServer: "尚未配置归档服务器"
+        case .missingWeChatAccount: "未检测到本地微信账号目录"
+        }
+    }
+}
+
+struct SyncStep: Identifiable, Equatable, Sendable {
+    enum Status: Equatable, Sendable {
+        case completed
+        case active
+        case pending
+    }
+
+    let id: Int
+    let title: String
+    let detail: String
+    let status: Status
+}
+
+struct SyncProgress: Equatable, Sendable {
+    let trigger: SyncTrigger
+    let startedAt: Date
+    let fraction: Double?
+    let currentStepIndex: Int?
+    let currentStepName: String?
+    let steps: [SyncStep]?
+    let recordsExtracted: Int
+    let pendingBlobs: Int
+    let deliveredBatches: Int
+}
+
+enum AppHealth: Equatable, Sendable {
+    case setupRequired(reason: SetupReason)
+    case healthy
+    case syncing(progress: SyncProgress)
+    case offline(since: Date, reason: String)
+    case authError(code: Int, timestamp: Date?, message: String)
+
+    var isAuthError: Bool {
+        if case .authError = self { return true }
+        return false
+    }
+
+    var isSyncing: Bool {
+        if case .syncing = self { return true }
+        return false
+    }
+
+    var isSetupRequired: Bool {
+        if case .setupRequired = self { return true }
+        return false
+    }
+}
+
+enum LogLevel: String, Equatable, Sendable {
+    case info = "INFO"
+    case warn = "WARN"
+    case error = "ERROR"
+}
+
+struct LogEntry: Identifiable, Equatable, Sendable {
+    let id = UUID()
+    let timestamp: Date
+    let level: LogLevel
+    let module: String
+    let message: String
+}
+
+struct ConnectionTestResult: Equatable, Sendable {
+    let succeeded: Bool
+    let httpStatus: Int?
+    let latencyMs: Int?
+    let title: String
+    let subtitle: String
+    let testedAt: Date
+    let remoteStatus: RemoteStatus?
 }
 
 enum SidebarSection: String, CaseIterable, Identifiable {
     case overview = "概览"
-    case queue = "任务队列"
-    case logs = "日志与诊断"
-    case settings = "配置"
+    case history = "同步记录"
+    case queue = "传输队列"
+    case diagnostics = "诊断"
 
     var id: String { rawValue }
 
     var icon: String {
         switch self {
-        case .overview: "sparkles.rectangle.stack"
-        case .queue: "tray.full"
-        case .logs: "terminal"
-        case .settings: "slider.horizontal.3"
+        case .overview: "square.grid.2x2"
+        case .history: "clock"
+        case .queue: "tray"
+        case .diagnostics: "waveform.path.ecg"
+        }
+    }
+}
+
+enum SettingsTab: String, CaseIterable, Identifiable {
+    case server = "服务器"
+    case sync = "同步"
+    case source = "数据源"
+
+    var id: String { rawValue }
+
+    var icon: String {
+        switch self {
+        case .server: "server.rack"
+        case .sync: "arrow.triangle.2.circlepath"
+        case .source: "folder"
         }
     }
 }
