@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { Bell, ArrowUp, MapPin, Link2, Heart, MessageCircle, Aperture } from 'lucide-preact';
+import { Bell, ArrowUp, MapPin, Link2, Heart, MessageCircle, Aperture, Play } from 'lucide-preact';
 import { apiJson, blobUrl, fmtFullDateTime, fmtShortDate, parseJsonSafe } from '../lib/api';
 import { Avatar, EmptyState, InfiniteScrollFooter, LoadingState, SheenCard } from '../components/Motion';
 import { Drawer } from '../components/Overlays';
@@ -170,21 +170,46 @@ export function MomentsPage({ onOpenLightbox }) {
 
                     {media.length > 0 && (
                       <div class={`moment-grid ${gridClass}`}>
-                        {media.slice(0, 9).map((it, mi) => (
-                          <SheenCard
-                            key={mi}
-                            className="moment-img"
-                            onClick={() =>
-                              onOpenLightbox({
-                                sha256: it.blob_sha256,
-                                kind: it.kind === 'video' ? 'video' : 'image',
-                                alt: m.author_name,
-                              })
-                            }
-                          >
-                            <img src={blobUrl(it.blob_sha256, { thumb: 480 })} alt="" loading="lazy" />
-                          </SheenCard>
-                        ))}
+                        {media.slice(0, 9).map((it, mi) => {
+                          const isVideo = it.kind === 'video';
+                          return (
+                            <SheenCard
+                              key={mi}
+                              className="moment-img"
+                              onClick={() =>
+                                onOpenLightbox({
+                                  sha256: it.blob_sha256,
+                                  kind: isVideo ? 'video' : 'image',
+                                  alt: m.author_name,
+                                })
+                              }
+                            >
+                              {isVideo ? (
+                                <>
+                                  {it.thumb_sha256 ? (
+                                    <img
+                                      src={blobUrl(it.thumb_sha256, { thumb: 480 })}
+                                      alt="视频封面"
+                                      loading="lazy"
+                                    />
+                                  ) : (
+                                    <video
+                                      src={`${blobUrl(it.blob_sha256)}#t=0.001`}
+                                      muted
+                                      playsInline
+                                      preload="metadata"
+                                    />
+                                  )}
+                                  <span class="moment-play" aria-hidden="true">
+                                    <Play size={18} fill="currentColor" />
+                                  </span>
+                                </>
+                              ) : (
+                                <img src={blobUrl(it.blob_sha256, { thumb: 480 })} alt="" loading="lazy" />
+                              )}
+                            </SheenCard>
+                          );
+                        })}
                       </div>
                     )}
 

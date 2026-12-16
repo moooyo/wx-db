@@ -1431,6 +1431,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .moment-grid.single { grid-template-columns: 1fr; max-width: 320px; }
 .moment-grid.two { grid-template-columns: repeat(2, 1fr); max-width: 320px; }
 .moment-img {
+  position: relative;
   aspect-ratio: 1;
   border-radius: 12px;
   overflow: hidden;
@@ -1439,7 +1440,34 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   background: var(--sunken);
   cursor: pointer;
 }
-.moment-img img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.moment-img img,
+.moment-img video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.moment-img video {
+  pointer-events: none;
+  background: #171716;
+}
+.moment-play {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: rgba(17, 17, 16, .46);
+  backdrop-filter: blur(10px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  pointer-events: none;
+}
 .moment-social {
   margin-top: 12px;
   padding: 10px 14px;
