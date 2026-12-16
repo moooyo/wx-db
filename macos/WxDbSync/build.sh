@@ -11,7 +11,14 @@ if [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
   export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
 fi
 
-echo "1. Ensuring release wx-db CLI binary is built..."
+if [ "${SKIP_TESTS:-0}" != "1" ]; then
+  echo "1. Running headless SwiftUI & state unit tests..."
+  swift test --package-path "$APP_SRC"
+else
+  echo "1. Skipping Swift unit tests (SKIP_TESTS=1)..."
+fi
+
+echo "2. Ensuring release wx-db CLI binary is built..."
 export PATH="$HOME/.cargo/bin:$PATH"
 (cd "$ROOT_DIR" && cargo build --release --locked --offline --bin wx-db)
 
@@ -20,7 +27,7 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 cp "$APP_SRC/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 install -m 755 "$ROOT_DIR/target/release/wx-db" "$APP_BUNDLE/Contents/MacOS/wx-db"
 
-echo "2. Compiling macOS 26 Light/Dark AppIcon (.icon) and Assets.car..."
+echo "3. Compiling macOS 26 Light/Dark AppIcon (.icon) and Assets.car..."
 ICON_BUNDLE="$STAGE_DIR/AppIcon.icon"
 mkdir -p "$ICON_BUNDLE/Assets"
 cp "$APP_SRC/Assets.xcassets/AppLogo.imageset/AppIcon-Light-1024.png" "$ICON_BUNDLE/Assets/light.png"
@@ -79,7 +86,7 @@ xcrun actool \
   --app-icon AppIcon \
   --output-partial-info-plist "$STAGE_DIR/assetcatalog_info.plist" >/dev/null
 
-echo "3. Compiling SwiftUI Liquid Glass desktop app..."
+echo "4. Compiling SwiftUI Liquid Glass desktop app..."
 PLUGIN_FLAGS=()
 if [ -n "${DEVELOPER_DIR:-}" ]; then
   PLUGIN_DIR="$DEVELOPER_DIR/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins"
@@ -100,7 +107,7 @@ xcrun swiftc -O -parse-as-library \
   "${SWIFT_FILES[@]}" \
   -o "$APP_BUNDLE/Contents/MacOS/WxDbSync"
 
-echo "4. Signing bundle..."
+echo "5. Signing bundle..."
 IDENTITY="${SIGN_IDENTITY:-}"
 if [ -z "$IDENTITY" ]; then
   IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
@@ -115,7 +122,7 @@ else
   codesign --force --deep --sign - "$APP_BUNDLE"
 fi
 
-echo "5. Installing to $OUT_APP..."
+echo "6. Installing to $OUT_APP..."
 rm -rf "$OUT_APP"
 cp -R "$APP_BUNDLE" "$OUT_APP"
 echo "Done: $OUT_APP"
