@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" fill="none">
+  <defs>
+    <!-- Apple Messages / WeChat emerald vertical gradient -->
+    <linearGradient id="bg-grad" x1="512" y1="0" x2="512" y2="1024" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#52E886"/>
+      <stop offset="52%" stop-color="#22CB72"/>
+      <stop offset="100%" stop-color="#06B366"/>
+    </linearGradient>
+
+    <!-- Subtle top inner sheen for Apple HIG squircle rim -->
+    <linearGradient id="rim-grad" x1="512" y1="0" x2="512" y2="1024" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="28%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#003D1F" stop-opacity="0.14"/>
+    </linearGradient>
+
+    <!-- Whisper-soft Apple ambient shadow under foreground symbol -->
+    <filter id="glyph-shadow" x="-14%" y="-14%" width="128%" height="132%" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#004D29" flood-opacity="0.16"/>
+    </filter>
+
+    <!-- Cloud mask: punches out crescent gap for speech bubble + upward backup arrow -->
+    <mask id="cloud-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <rect width="1024" height="1024" fill="#FFFFFF"/>
+      <!-- Clean negative-space crescent around WeChat speech bubble -->
+      <ellipse cx="378" cy="612" rx="192" ry="162" fill="#000000"/>
+      <!-- Minimalist SF-Symbols upward backup arrow -->
+      <path d="M644 432
+               C650.5 425.5 661.5 425.5 668 432
+               L740 504
+               C749.5 513.5 742.8 530 729.3 530
+               L688 530
+               L688 614
+               C688 629.5 675.5 642 660 642
+               L652 642
+               C636.5 642 624 629.5 624 614
+               L624 530
+               L582.7 530
+               C569.2 530 562.5 513.5 572 504
+               Z" fill="#000000"/>
+    </mask>
+
+    <!-- Speech bubble mask: punches out the two WeChat eye dots -->
+    <mask id="bubble-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <rect width="1024" height="1024" fill="#FFFFFF"/>
+      <circle cx="326" cy="596" r="24" fill="#000000"/>
+      <circle cx="430" cy="596" r="24" fill="#000000"/>
+    </mask>
+  </defs>
+
+  <!-- Authentic Apple continuous squircle (iOS / macOS HIG template, 1024x1024) -->
+  <path id="squircle"
+        d="M342 0
+           L682 0
+           C785 0 836.5 0 892 17.5
+           C952.5 39.5 984.5 71.5 1006.5 132
+           C1024 187.5 1024 239 1024 342
+           L1024 682
+           C1024 785 1024 836.5 1006.5 892
+           C984.5 952.5 952.5 984.5 892 1006.5
+           C836.5 1024 785 1024 682 1024
+           L342 1024
+           C239 1024 187.5 1024 132 1006.5
+           C71.5 984.5 39.5 952.5 17.5 892
+           C0 836.5 0 785 0 682
+           L0 342
+           C0 239 0 187.5 17.5 132
+           C39.5 71.5 71.5 39.5 132 17.5
+           C187.5 0 239 0 342 0 Z"
+        fill="url(#bg-grad)"/>
+
+  <!-- Subtle Apple HIG inner rim highlight -->
+  <path d="M342 2.5
+           L682 2.5
+           C784.4 2.5 835.6 2.5 890.9 19.9
+           C950.9 41.7 982.3 73.1 1004.1 133.1
+           C1021.5 188.4 1021.5 239.6 1021.5 342
+           L1021.5 682
+           C1021.5 784.4 1021.5 835.6 1004.1 890.9
+           C982.3 950.9 950.9 982.3 890.9 1004.1
+           C835.6 1021.5 784.4 1021.5 682 1021.5
+           L342 1021.5
+           C239.6 1021.5 188.4 1021.5 133.1 1004.1
+           C73.1 982.3 41.7 950.9 19.9 890.9
+           C2.5 835.6 2.5 784.4 2.5 682
+           L2.5 342
+           C2.5 239.6 2.5 188.4 19.9 133.1
+           C41.7 73.1 73.1 41.7 133.1 19.9
+           C188.4 2.5 239.6 2.5 342 2.5 Z"
+        stroke="url(#rim-grad)"
+        stroke-width="5"/>
+
+  <!-- Foreground pure-white emblem (optically centered with Apple HIG breathing room) -->
+  <g transform="translate(512 512) scale(0.92) translate(-514 -512)" filter="url(#glyph-shadow)">
+    <!-- Cloud silhouette (left lobe + tall main dome + right lobe + flat baseline) -->
+    <g mask="url(#cloud-mask)" fill="#FFFFFF">
+      <circle cx="332" cy="488" r="142"/>
+      <circle cx="536" cy="410" r="186"/>
+      <circle cx="702" cy="542" r="154"/>
+      <rect x="332" y="490" width="370" height="206" rx="20"/>
+    </g>
+
+    <!-- WeChat speech bubble nested cleanly in lower-left cutout -->
+    <g mask="url(#bubble-mask)" fill="#FFFFFF">
+      <ellipse cx="378" cy="612" rx="164" ry="134"/>
+      <!-- Crisp compact WeChat speech-bubble tail -->
+      <path d="M254 692
+               L236 774
+               C234 783 243 790 251 785
+               L324 740
+               Z"/>
+    </g>
+  </g>
+</svg>

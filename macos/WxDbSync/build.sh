@@ -16,14 +16,21 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 cp "$APP_SRC/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 install -m 755 "$ROOT_DIR/target/release/wx-db" "$APP_BUNDLE/Contents/MacOS/wx-db"
 
-echo "2. Generating native macOS app icon..."
+echo "2. Generating native macOS app icon from assets/logo.png..."
 ICONSET="$STAGE_DIR/AppIcon.iconset"
 mkdir -p "$ICONSET"
-swift - "$ICONSET" << 'SWIFT'
+swift - "$ROOT_DIR/assets/logo.png" "$ICONSET" << 'SWIFT'
 import AppKit
 import Foundation
 
-let outDir = CommandLine.arguments[1]
+let srcPath = CommandLine.arguments[1]
+let outDir = CommandLine.arguments[2]
+guard let srcImg = NSImage(contentsOfFile: srcPath),
+      let srcCg = srcImg.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+    fputs("Failed to load icon source: \(srcPath)\n", stderr)
+    exit(1)
+}
+
 let specs: [(String, Int)] = [
     ("icon_16x16.png", 16),
     ("icon_16x16@2x.png", 32),
@@ -50,45 +57,23 @@ for (name, px) in specs {
         bytesPerRow: 0,
         bitsPerPixel: 0
     )!
+    rep.size = NSSize(width: px, height: px)
     NSGraphicsContext.saveGraphicsState()
-    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-    let rect = NSRect(x: 0, y: 0, width: px, height: px)
-    let inset = CGFloat(px) * 0.08
-    let card = rect.insetBy(dx: inset, dy: inset)
-    let radius = CGFloat(px) * 0.22
-    let path = NSBezierPath(roundedRect: card, xRadius: radius, yRadius: radius)
-
-    let grad = NSGradient(colors: [
-        NSColor(calibratedRed: 0.05, green: 0.76, blue: 0.42, alpha: 1.0),
-        NSColor(calibratedRed: 0.03, green: 0.52, blue: 0.56, alpha: 1.0),
-    ])!
-    grad.draw(in: path, angle: -55)
-
-    // Soft glass top sheen
-    let sheen = NSBezierPath(roundedRect: NSRect(
-        x: card.minX + card.width * 0.06,
-        y: card.midY,
-        width: card.width * 0.88,
-        height: card.height * 0.44
-    ), xRadius: radius * 0.75, yRadius: radius * 0.75)
-    NSColor.white.withAlphaComponent(0.18).setFill()
-    sheen.fill()
-
-    // Crisp archive + sync symbol
-    if let sym = NSImage(systemSymbolName: "tray.and.arrow.up.fill", accessibilityDescription: nil) {
-        let cfg = NSImage.SymbolConfiguration(pointSize: CGFloat(px) * 0.40, weight: .semibold)
-        if let styled = sym.withSymbolConfiguration(cfg) {
-            let s = styled.size
-            let dst = NSRect(
-                x: (CGFloat(px) - s.width) / 2,
-                y: (CGFloat(px) - s.height) / 2,
-                width: s.width,
-                height: s.height
-            )
-            NSColor.white.set()
-            styled.draw(in: dst, from: .zero, operation: .sourceOver, fraction: 0.96)
-        }
+    let nsCtx = NSGraphicsContext(bitmapImageRep: rep)!
+    nsCtx.imageInterpolation = .high
+    NSGraphicsContext.current = nsCtx
+    let cgCtx = nsCtx.cgContext
+    // Apple macOS HIG icon grid: 824x824 squircle centered on 1024x1024 canvas (~9.77% margin)
+    let inset = CGFloat(px) * (100.0 / 1024.0)
+    let dst = CGRect(x: inset, y: inset, width: CGFloat(px) - inset * 2, height: CGFloat(px) - inset * 2)
+    if px >= 64 {
+        cgCtx.setShadow(
+            offset: CGSize(width: 0, height: -CGFloat(px) * 0.012),
+            blur: CGFloat(px) * 0.024,
+            color: NSColor.black.withAlphaComponent(0.24).cgColor
+        )
     }
+    cgCtx.draw(srcCg, in: dst)
     NSGraphicsContext.restoreGraphicsState()
     let data = rep.representation(using: .png, properties: [:])!
     try data.write(to: URL(fileURLWithPath: "\(outDir)/\(name)"))

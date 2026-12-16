@@ -80,23 +80,18 @@ export function LoginPage({ onSuccess }) {
       </div>
 
       <div class="login-center">
-        <div
+        <img
+          src="/favicon.svg"
+          alt="wx-db"
+          width="60"
+          height="60"
           style={{
-            width: '56px',
-            height: '56px',
-            borderRadius: '18px',
-            background: '#F4F4F2',
-            color: '#0E0E0D',
-            fontFamily: 'var(--font-mono)',
-            fontSize: '19px',
-            fontWeight: 600,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
+            display: 'block',
+            width: '60px',
+            height: '60px',
+            filter: 'drop-shadow(0 12px 28px rgba(6, 179, 102, 0.38))',
           }}
-        >
-          wx
-        </div>
+        />
 
         <h1
           class="serif"

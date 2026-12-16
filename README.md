@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="assets/logo.svg" alt="wx-db logo" width="72" height="72" />
+</p>
+
 # wx-db
 
 A local-first, single-owner personal WeChat archive built in Rust (`#![forbid(unsafe_code)]`).
