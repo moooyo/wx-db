@@ -30,6 +30,9 @@ pub struct EnrichOptions {
     pub force: bool,
     pub min_bytes: u64,
     pub concurrency: usize,
+    /// Skip enqueuing `index_dirty` and running Tantivy `sync_dirty` during bulk backfill
+    /// (run `wx-db rebuild` once afterwards to index all enriched blobs in one pass).
+    pub no_index: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -394,12 +397,16 @@ fn commit_enrich_batch(
     }
 
     if !db_updates.is_empty() {
-        let affected = db.update_blob_enrichments_batch(&db_updates, Some(&opts.model))?;
+        let affected = db.update_blob_enrichments_batch_opts(
+            &db_updates,
+            Some(&opts.model),
+            !opts.no_index,
+        )?;
         report.messages_reindexed += affected;
     }
 
     db.save_local_state(&state)?;
-    if !db_updates.is_empty() {
+    if !opts.no_index && !db_updates.is_empty() {
         let _ = search::sync_dirty(db)?;
     }
     Ok(())
@@ -646,6 +653,7 @@ mod tests {
             force: false,
             min_bytes: 1,
             concurrency: 2,
+            no_index: false,
         };
 
         let root_enrich = root.clone();

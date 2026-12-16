@@ -626,6 +626,7 @@ impl ArchiveDb {
                             b.transcript_text.as_deref(),
                             b.transcript_segments_json.as_deref(),
                             b.enrich_model.as_deref(),
+                            true,
                         )?;
                     }
                 }
@@ -1048,6 +1049,7 @@ impl ArchiveDb {
             transcript_text,
             transcript_segments_json,
             enrich_model,
+            true,
         )?;
         tx.commit()?;
         Ok(affected)
@@ -1058,6 +1060,15 @@ impl ArchiveDb {
         &mut self,
         items: &[BlobEnrichBatchItem],
         enrich_model: Option<&str>,
+    ) -> Result<usize> {
+        self.update_blob_enrichments_batch_opts(items, enrich_model, true)
+    }
+
+    pub fn update_blob_enrichments_batch_opts(
+        &mut self,
+        items: &[BlobEnrichBatchItem],
+        enrich_model: Option<&str>,
+        enqueue_dirty: bool,
     ) -> Result<usize> {
         if items.is_empty() {
             return Ok(0);
@@ -1072,6 +1083,7 @@ impl ArchiveDb {
                 item.transcript_text.as_deref(),
                 item.transcript_segments_json.as_deref(),
                 enrich_model,
+                enqueue_dirty,
             )?;
         }
         tx.commit()?;
@@ -4362,6 +4374,7 @@ fn update_blob_enrichment_tx(
     transcript_text: Option<&str>,
     transcript_segments_json: Option<&str>,
     enrich_model: Option<&str>,
+    enqueue_dirty: bool,
 ) -> Result<usize> {
     tx.execute(
         "UPDATE blobs SET
@@ -4378,6 +4391,9 @@ fn update_blob_enrichment_tx(
             enrich_model
         ],
     )?;
+    if !enqueue_dirty {
+        return Ok(0);
+    }
     // Mark every message referencing this blob dirty so Tantivy picks up OCR/transcript.
     let mut stmt =
         tx.prepare("SELECT DISTINCT message_id FROM message_attachments WHERE blob_sha256 = ?1")?;

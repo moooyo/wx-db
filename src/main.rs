@@ -132,6 +132,9 @@ enum Cmd {
         /// Number of concurrent decode + inference requests (1..=32).
         #[arg(short = 'j', long, default_value_t = 4)]
         concurrency: usize,
+        /// Write enrichments to SQLite only without updating Tantivy (run `wx-db rebuild` after bulk backfill).
+        #[arg(long)]
+        no_index: bool,
     },
     /// Start the lightweight local read-only Web UI and HTTP JSON API (Token auth enabled by default).
     Web {
@@ -883,6 +886,7 @@ async fn main() -> Result<()> {
             force,
             min_bytes,
             concurrency,
+            no_index,
         } => {
             let opts = EnrichOptions {
                 kind,
@@ -895,6 +899,7 @@ async fn main() -> Result<()> {
                 force,
                 min_bytes,
                 concurrency,
+                no_index,
             };
             let rep = enrich::run_enrich_lock_free(&cli.root, &opts).await?;
             print_json(&rep)
