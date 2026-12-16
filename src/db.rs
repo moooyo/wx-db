@@ -3324,6 +3324,7 @@ impl ArchiveDb {
             ("notifymessage", "服务通知"),
             ("weixin", "微信团队"),
             ("fmessage", "朋友推荐消息"),
+            ("moments", "朋友圈"),
         ] {
             map.entry(handle.to_string())
                 .or_insert_with(|| (sys_name.to_string(), None));
@@ -4914,6 +4915,7 @@ pub fn known_system_contact(handle: &str) -> Option<(&'static str, &'static str)
         "notifymessage" => Some(("服务通知", "service")),
         "weixin" => Some(("微信团队", "service")),
         "fmessage" => Some(("朋友推荐消息", "service")),
+        "moments" => Some(("朋友圈", "service")),
         _ => None,
     }
 }
@@ -4923,7 +4925,13 @@ fn collect_room_summaries(rows: &mut rusqlite::Rows<'_>) -> Result<Vec<RoomSumma
     let mut out = Vec::new();
     while let Some(r) = rows.next()? {
         let last_ts: i64 = r.get(17)?;
-        let last_preview: Option<String> = r.get(18)?;
+        let last_preview: Option<String> = r.get::<_, Option<String>>(18)?.map(|p| {
+            if p.contains("<a ") && p.contains("</a>") {
+                crate::wechat::rich::strip_inline_html_tags(&p)
+            } else {
+                p
+            }
+        });
         let last_sender_name: Option<String> = r.get(19)?;
         let last_msg_type: Option<i64> = r.get(20)?;
         let last_message = last_sender_name.map(|sender_name| RoomLastMessage {

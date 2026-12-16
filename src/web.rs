@@ -873,6 +873,7 @@ async fn api_status(State(st): State<Arc<WebState>>) -> Response {
                 "articles_total": v.articles_total,
                 "articles_pending": v.articles_pending,
                 "moments": v.moments,
+                "emoticons": v.emoticons,
                 "statements": v.statements,
                 "index_dirty": v.index_dirty,
                 "last_message_ts": v.last_message_ts,
@@ -2208,6 +2209,8 @@ fn enrich_messages(
                     &msg.text,
                     |handle| cmap.get(handle).map(|(name, _)| name.clone()),
                 );
+            } else if msg.msg_type == 1 && msg.text.contains("<a ") && msg.text.contains("</a>") {
+                msg.text = crate::wechat::rich::strip_inline_html_tags(&msg.text);
             }
             let (sender_name, sender_avatar) = resolve_contact(cmap, &msg.sender);
             let (transfer_status, transfer_info) = match tmap.get(&msg.id) {
