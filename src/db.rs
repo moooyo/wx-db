@@ -156,6 +156,45 @@ CREATE INDEX idx_att_blob ON message_attachments (blob_sha256) WHERE blob_sha256
 CREATE INDEX idx_att_thumb ON message_attachments (thumb_sha256) WHERE thumb_sha256 IS NOT NULL;
 CREATE INDEX idx_att_msg_role ON message_attachments (message_id, role);
 
+CREATE TABLE room_media (
+    room_id    TEXT NOT NULL,
+    role       TEXT NOT NULL,
+    sent_ts    INTEGER NOT NULL,
+    sort_seq   INTEGER NOT NULL,
+    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    slot       TEXT NOT NULL,
+    sender     TEXT NOT NULL,
+    outgoing   INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (room_id, role, sent_ts DESC, sort_seq DESC, message_id DESC, slot DESC)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX idx_room_media_msg ON room_media (message_id, slot);
+CREATE INDEX idx_room_media_sender ON room_media (room_id, role, outgoing, sender, sent_ts DESC, sort_seq DESC, message_id DESC, slot DESC);
+CREATE TRIGGER trg_att_ai_room_media AFTER INSERT ON message_attachments
+WHEN NEW.role IN ('image', 'video', 'file') BEGIN
+    INSERT OR REPLACE INTO room_media (room_id, role, sent_ts, sort_seq, message_id, slot, sender, outgoing)
+    SELECT m.room_id, NEW.role, m.sent_ts, m.sort_seq, NEW.message_id, NEW.slot, m.sender,
+           CASE WHEN m.outgoing != 0 THEN 1 ELSE 0 END
+    FROM messages m WHERE m.id = NEW.message_id;
+END;
+CREATE TRIGGER trg_att_au_room_media AFTER UPDATE OF role ON message_attachments BEGIN
+    DELETE FROM room_media WHERE message_id = OLD.message_id AND slot = OLD.slot;
+    INSERT OR REPLACE INTO room_media (room_id, role, sent_ts, sort_seq, message_id, slot, sender, outgoing)
+    SELECT m.room_id, NEW.role, m.sent_ts, m.sort_seq, NEW.message_id, NEW.slot, m.sender,
+           CASE WHEN m.outgoing != 0 THEN 1 ELSE 0 END
+    FROM messages m WHERE m.id = NEW.message_id AND NEW.role IN ('image', 'video', 'file');
+END;
+CREATE TRIGGER trg_att_ad_room_media AFTER DELETE ON message_attachments BEGIN
+    DELETE FROM room_media WHERE message_id = OLD.message_id AND slot = OLD.slot;
+END;
+CREATE TRIGGER trg_msg_au_room_media AFTER UPDATE OF room_id, sent_ts, sort_seq, sender, outgoing ON messages BEGIN
+    DELETE FROM room_media WHERE message_id = OLD.id;
+    INSERT OR REPLACE INTO room_media (room_id, role, sent_ts, sort_seq, message_id, slot, sender, outgoing)
+    SELECT NEW.room_id, ma.role, NEW.sent_ts, NEW.sort_seq, NEW.id, ma.slot, NEW.sender,
+           CASE WHEN NEW.outgoing != 0 THEN 1 ELSE 0 END
+    FROM message_attachments ma
+    WHERE ma.message_id = NEW.id AND ma.role IN ('image', 'video', 'file');
+END;
+
 CREATE TABLE articles (
     id             INTEGER PRIMARY KEY,
     canonical_key  TEXT NOT NULL UNIQUE,
@@ -1826,6 +1865,8 @@ impl ArchiveDb {
         const REQUIRED: &[&str] = &[
             "idx_att_thumb",
             "idx_att_msg_role",
+            "idx_room_media_msg",
+            "idx_room_media_sender",
             "idx_article_refs_msg",
             "idx_article_refs_room_msg",
             "idx_messages_room_link",
@@ -3089,17 +3130,6 @@ impl ArchiveDb {
 
         let lim = if limit == 0 { 60 } else { limit.min(200) };
 
-        let append_sender_clause =
-            |sql: &mut String, alias: &str, binds: &mut Vec<rusqlite::types::Value>| match sender_filter {
-                SenderFilter::All => {}
-                SenderFilter::SelfOnly => sql.push_str(&format!(" AND {alias}.outgoing != 0")),
-                SenderFilter::OtherOnly => sql.push_str(&format!(" AND {alias}.outgoing = 0")),
-                SenderFilter::Handle(h) => {
-                    binds.push(h.to_string().into());
-                    sql.push_str(&format!(" AND {alias}.sender = ?{}", binds.len()));
-                }
-            };
-
         if kind == "link" || kind == "article" {
             let parsed_cur = cursor.and_then(|c| {
                 let mut it = c.split(':');
@@ -3293,20 +3323,28 @@ impl ArchiveDb {
         });
 
         let mut sql = String::from(
-            "SELECT m.id, m.sent_ts, m.sort_seq, ma.slot, m.sender, m.outgoing,
-                    COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), NULLIF(rm.display_name,''), m.sender),
+            "SELECT rm.message_id, rm.sent_ts, rm.sort_seq, rm.slot, rm.sender, rm.outgoing,
+                    COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), NULLIF(gm.display_name,''), rm.sender),
                     ma.blob_sha256, ma.thumb_sha256, ma.filename, b.bytes,
                     ma.duration_ms, ma.width, ma.height
-             FROM messages m
-             CROSS JOIN message_attachments ma ON ma.message_id = m.id
+             FROM room_media rm
+             JOIN message_attachments ma ON ma.message_id = rm.message_id AND ma.slot = rm.slot
              LEFT JOIN blobs b ON b.sha256 = ma.blob_sha256
-             LEFT JOIN contacts c ON c.handle = m.sender
-             LEFT JOIN room_members rm ON rm.room_id = m.room_id AND rm.member_id = m.sender
-             WHERE m.room_id = ?1 AND ma.role = ?2",
+             LEFT JOIN contacts c ON c.handle = rm.sender
+             LEFT JOIN room_members gm ON gm.room_id = rm.room_id AND gm.member_id = rm.sender
+             WHERE rm.room_id = ?1 AND rm.role = ?2",
         );
         let mut binds: Vec<rusqlite::types::Value> =
             vec![room_id.to_string().into(), role.to_string().into()];
-        append_sender_clause(&mut sql, "m", &mut binds);
+        match sender_filter {
+            SenderFilter::All => {}
+            SenderFilter::SelfOnly => sql.push_str(" AND rm.outgoing = 1"),
+            SenderFilter::OtherOnly => sql.push_str(" AND rm.outgoing = 0"),
+            SenderFilter::Handle(h) => {
+                binds.push(h.to_string().into());
+                sql.push_str(&format!(" AND rm.outgoing IN (0, 1) AND rm.sender = ?{}", binds.len()));
+            }
+        }
         if let Some((ts, seq, id, slot)) = parsed_cur {
             let p_ts = binds.len() + 1;
             let p_seq = binds.len() + 2;
@@ -3317,13 +3355,13 @@ impl ArchiveDb {
             binds.push(id.into());
             binds.push(slot.to_string().into());
             sql.push_str(&format!(
-                " AND (m.sent_ts < ?{p_ts} OR (m.sent_ts = ?{p_ts} AND (m.sort_seq < ?{p_seq} OR (m.sort_seq = ?{p_seq} AND (m.id < ?{p_id} OR (m.id = ?{p_id} AND ma.slot < ?{p_slot}))))))"
+                " AND (rm.sent_ts < ?{p_ts} OR (rm.sent_ts = ?{p_ts} AND (rm.sort_seq < ?{p_seq} OR (rm.sort_seq = ?{p_seq} AND (rm.message_id < ?{p_id} OR (rm.message_id = ?{p_id} AND rm.slot < ?{p_slot}))))))"
             ));
         }
         let p_lim = binds.len() + 1;
         binds.push(((lim + 1) as i64).into());
         sql.push_str(&format!(
-            " ORDER BY m.sent_ts DESC, m.sort_seq DESC, m.id DESC, ma.slot DESC LIMIT ?{p_lim}"
+            " ORDER BY rm.sent_ts DESC, rm.sort_seq DESC, rm.message_id DESC, rm.slot DESC LIMIT ?{p_lim}"
         ));
 
         let mut stmt = self.conn.prepare(&sql)?;
@@ -3436,23 +3474,20 @@ impl ArchiveDb {
             };
             let mut stmt = self.conn.prepare(
                 "WITH agg(sender, is_self, cnt) AS (
-                     SELECT m.sender,
-                            CASE WHEN m.outgoing != 0 THEN 1 ELSE 0 END,
-                            COUNT(*)
-                     FROM messages m
-                     CROSS JOIN message_attachments ma ON ma.message_id = m.id
-                     WHERE m.room_id = ?1 AND ma.role = ?2
-                     GROUP BY CASE WHEN m.outgoing != 0 THEN 1 ELSE 0 END, m.sender
+                     SELECT rm.sender, rm.outgoing, COUNT(*)
+                     FROM room_media rm
+                     WHERE rm.room_id = ?1 AND rm.role = ?2
+                     GROUP BY rm.outgoing, rm.sender
                  )
                  SELECT agg.sender,
                         agg.is_self,
-                        COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), NULLIF(rm.display_name,''), agg.sender),
-                        NULLIF(rm.display_name,''),
+                        COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), NULLIF(gm.display_name,''), agg.sender),
+                        NULLIF(gm.display_name,''),
                         c.avatar_sha256,
                         agg.cnt
                  FROM agg
                  LEFT JOIN contacts c ON c.handle = agg.sender
-                 LEFT JOIN room_members rm ON rm.room_id = ?1 AND rm.member_id = agg.sender",
+                 LEFT JOIN room_members gm ON gm.room_id = ?1 AND gm.member_id = agg.sender",
             )?;
             let mut rows = stmt.query(params![room_id, role])?;
             while let Some(r) = rows.next()? {
@@ -6914,6 +6949,44 @@ fn ensure_extensions(conn: &Connection) -> Result<()> {
                  )
              WHERE room_id = OLD.room_id;
              DELETE FROM room_stats WHERE room_id = OLD.room_id AND msg_count <= 0;
+         END;
+         CREATE TABLE IF NOT EXISTS room_media (
+             room_id    TEXT NOT NULL,
+             role       TEXT NOT NULL,
+             sent_ts    INTEGER NOT NULL,
+             sort_seq   INTEGER NOT NULL,
+             message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+             slot       TEXT NOT NULL,
+             sender     TEXT NOT NULL,
+             outgoing   INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY (room_id, role, sent_ts DESC, sort_seq DESC, message_id DESC, slot DESC)
+         ) STRICT, WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS idx_room_media_msg ON room_media (message_id, slot);
+         CREATE INDEX IF NOT EXISTS idx_room_media_sender ON room_media (room_id, role, outgoing, sender, sent_ts DESC, sort_seq DESC, message_id DESC, slot DESC);
+         CREATE TRIGGER IF NOT EXISTS trg_att_ai_room_media AFTER INSERT ON message_attachments
+         WHEN NEW.role IN ('image', 'video', 'file') BEGIN
+             INSERT OR REPLACE INTO room_media (room_id, role, sent_ts, sort_seq, message_id, slot, sender, outgoing)
+             SELECT m.room_id, NEW.role, m.sent_ts, m.sort_seq, NEW.message_id, NEW.slot, m.sender,
+                    CASE WHEN m.outgoing != 0 THEN 1 ELSE 0 END
+             FROM messages m WHERE m.id = NEW.message_id;
+         END;
+         CREATE TRIGGER IF NOT EXISTS trg_att_au_room_media AFTER UPDATE OF role ON message_attachments BEGIN
+             DELETE FROM room_media WHERE message_id = OLD.message_id AND slot = OLD.slot;
+             INSERT OR REPLACE INTO room_media (room_id, role, sent_ts, sort_seq, message_id, slot, sender, outgoing)
+             SELECT m.room_id, NEW.role, m.sent_ts, m.sort_seq, NEW.message_id, NEW.slot, m.sender,
+                    CASE WHEN m.outgoing != 0 THEN 1 ELSE 0 END
+             FROM messages m WHERE m.id = NEW.message_id AND NEW.role IN ('image', 'video', 'file');
+         END;
+         CREATE TRIGGER IF NOT EXISTS trg_att_ad_room_media AFTER DELETE ON message_attachments BEGIN
+             DELETE FROM room_media WHERE message_id = OLD.message_id AND slot = OLD.slot;
+         END;
+         CREATE TRIGGER IF NOT EXISTS trg_msg_au_room_media AFTER UPDATE OF room_id, sent_ts, sort_seq, sender, outgoing ON messages BEGIN
+             DELETE FROM room_media WHERE message_id = OLD.id;
+             INSERT OR REPLACE INTO room_media (room_id, role, sent_ts, sort_seq, message_id, slot, sender, outgoing)
+             SELECT NEW.room_id, ma.role, NEW.sent_ts, NEW.sort_seq, NEW.id, ma.slot, NEW.sender,
+                    CASE WHEN NEW.outgoing != 0 THEN 1 ELSE 0 END
+             FROM message_attachments ma
+             WHERE ma.message_id = NEW.id AND ma.role IN ('image', 'video', 'file');
          END;",
     )?;
     let rs_empty: bool = conn.query_row(
@@ -6932,6 +7005,29 @@ fn ensure_extensions(conn: &Connection) -> Result<()> {
                  SELECT room_id, COUNT(*), COALESCE(MAX(sent_ts), 0)
                  FROM messages
                  GROUP BY room_id",
+                [],
+            )?;
+        }
+    }
+    let rm_empty: bool = conn.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM room_media LIMIT 1)",
+        [],
+        |r| r.get(0),
+    )?;
+    if rm_empty {
+        let has_att: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM message_attachments WHERE role IN ('image', 'video', 'file') LIMIT 1)",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_att {
+            conn.execute(
+                "INSERT OR REPLACE INTO room_media (room_id, role, sent_ts, sort_seq, message_id, slot, sender, outgoing)
+                 SELECT m.room_id, ma.role, m.sent_ts, m.sort_seq, ma.message_id, ma.slot, m.sender,
+                        CASE WHEN m.outgoing != 0 THEN 1 ELSE 0 END
+                 FROM message_attachments ma
+                 JOIN messages m ON m.id = ma.message_id
+                 WHERE ma.role IN ('image', 'video', 'file')",
                 [],
             )?;
         }
@@ -8343,6 +8439,64 @@ mod sysmsg_tests {
         assert!(
             link_plan.contains("idx_messages_room_link"),
             "expected idx_messages_room_link, got: {link_plan}"
+        );
+
+        // Verify room_media covering index avoids temp B-tree for GROUP BY and avoids messages scan
+        let mut senders_plan_lines = Vec::new();
+        {
+            let mut st = db.conn().prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT rm.sender, rm.outgoing, COUNT(*)
+                 FROM room_media rm
+                 WHERE rm.room_id = '200@chatroom' AND rm.role = 'image'
+                 GROUP BY rm.outgoing, rm.sender",
+            )?;
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                senders_plan_lines.push(r.get::<_, String>(3)?);
+            }
+        }
+        let senders_plan = senders_plan_lines.join(" | ");
+        assert!(
+            senders_plan.contains("idx_room_media_sender"),
+            "expected idx_room_media_sender covering scan, got: {senders_plan}"
+        );
+        assert!(
+            !senders_plan.contains("TEMP B-TREE"),
+            "expected zero temp B-tree for room_media senders GROUP BY, got: {senders_plan}"
+        );
+
+        // Verify triggers keep room_media consistent on message UPDATE, attachment role UPDATE, and DELETE
+        let bob_msg_id = bob_page.items[0].message_id;
+        db.conn().execute(
+            "UPDATE messages SET sender = 'wxid_alice', sent_ts = 2500 WHERE id = ?1",
+            [bob_msg_id],
+        )?;
+        let after_upd = db.list_room_media_senders("200@chatroom", "image")?;
+        assert_eq!(after_upd.filtered_total(Some("wxid_bob")), 0);
+        assert_eq!(after_upd.filtered_total(Some("wxid_alice")), 2);
+        let newest_img = db.list_room_media("200@chatroom", "image", None, 1, None, false)?;
+        assert_eq!(newest_img.items[0].message_id, bob_msg_id);
+        assert_eq!(newest_img.items[0].sent_ts, 2500);
+
+        db.conn().execute(
+            "UPDATE message_attachments SET role = 'video' WHERE message_id = ?1",
+            [bob_msg_id],
+        )?;
+        assert_eq!(
+            db.list_room_media_senders("200@chatroom", "image")?.total,
+            3
+        );
+        assert_eq!(
+            db.list_room_media_senders("200@chatroom", "video")?.total,
+            1
+        );
+
+        db.conn()
+            .execute("DELETE FROM messages WHERE id = ?1", [bob_msg_id])?;
+        assert_eq!(
+            db.list_room_media_senders("200@chatroom", "video")?.total,
+            0
         );
         Ok(())
     }
