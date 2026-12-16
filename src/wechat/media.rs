@@ -186,14 +186,17 @@ pub fn decode_dat(
 
         if xor_size > 0 {
             let tail = &body[mid_end..];
-            let k = xor_tail_key.unwrap_or_else(|| {
-                if tail.len() >= 2 && (tail[tail.len() - 2] ^ 0xFF) == (tail[tail.len() - 1] ^ 0xD9)
+            let k = match xor_tail_key {
+                Some(k) => k,
+                None if tail.len() >= 2
+                    && (tail[tail.len() - 2] ^ 0xFF) == (tail[tail.len() - 1] ^ 0xD9) =>
                 {
                     tail[tail.len() - 1] ^ 0xD9
-                } else {
-                    0
                 }
-            });
+                None => {
+                    bail!("V1/V2 .dat non-JPEG XOR tail cannot be decoded without xor_tail_key");
+                }
+            };
             for &b in tail {
                 out.push(b ^ k);
             }
@@ -485,6 +488,26 @@ mod tests {
         let enc = decode_channels_video(&mp4, 987_654_321);
         assert_ne!(enc, mp4);
         assert_eq!(decode_channels_video(&enc, 987_654_321), mp4);
+
+        // 5. V2 non-JPEG tail without xor_tail_key must fail rather than corrupting tail with k=0.
+        let mut png_head = [0u8; 16];
+        png_head[..8].copy_from_slice(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+        png_head[8..16].fill(8);
+        cipher.encrypt_block(GenericArray::from_mut_slice(&mut png_head));
+        let mut v2_png = Vec::new();
+        v2_png.extend_from_slice(V2_MAGIC);
+        v2_png.extend_from_slice(&8u32.to_le_bytes());
+        v2_png.extend_from_slice(&4u32.to_le_bytes());
+        v2_png.push(1);
+        v2_png.extend_from_slice(&png_head);
+        v2_png.extend_from_slice(&[0xAE ^ 0x42, 0x42 ^ 0x42, 0x60 ^ 0x42, 0x82 ^ 0x42]);
+        assert!(
+            decode_dat(&v2_png, Some(v2_key), None).is_err(),
+            "non-JPEG V2 .dat with unknown xor_tail_key must not silently decode with k=0"
+        );
+        let (dec_png, mime_png) = decode_dat(&v2_png, Some(v2_key), Some(0x42))?;
+        assert_eq!(mime_png, "image/png");
+        assert_eq!(&dec_png[8..12], &[0xAE, 0x42, 0x60, 0x82]);
         Ok(())
     }
 }

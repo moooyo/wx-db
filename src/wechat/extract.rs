@@ -1700,14 +1700,38 @@ fn walk_file_dir(dir: &Path, files: &mut HashMap<String, PathBuf>, depth: usize)
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
+    let parent_dir = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_string);
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_dir() {
             walk_file_dir(&p, files, depth + 1);
         } else if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+            // Index both month-scoped `YYYY-MM/<filename>` (prevents cross-month collisions for
+            // generic names like `resume.pdf`) and bare `<filename>` fallback.
+            if let Some(ref ym) = parent_dir {
+                if ym.len() == 7 && ym.as_bytes()[4] == b'-' {
+                    files.entry(format!("{ym}/{fname}")).or_insert_with(|| p.clone());
+                }
+            }
             files.entry(fname.to_string()).or_insert(p);
         }
     }
+}
+
+fn lookup_chat_file<'a>(
+    files_by_name: &'a HashMap<String, PathBuf>,
+    fname: &str,
+    create_time: i64,
+) -> Option<&'a PathBuf> {
+    for ym in crate::wechat::realtime::candidate_months(create_time, create_time) {
+        if let Some(p) = files_by_name.get(&format!("{ym}/{fname}")) {
+            return Some(p);
+        }
+    }
+    files_by_name.get(fname)
 }
 
 fn load_voices(conn: &Connection, voices: &mut HashMap<i64, Vec<u8>>) -> Result<()> {
@@ -2022,7 +2046,7 @@ fn extract_msg_table(
                 if let Some(fname) = extract_appmsg_title(&body_raw) {
                     clean_text = fname.clone();
                     let mut staged_file = false;
-                    if let Some(fp) = files_by_name.get(&fname) {
+                    if let Some(fp) = lookup_chat_file(files_by_name, &fname, create_time) {
                         if is_file_stable_for_ingest(fp) {
                             if let Ok(bytes) = fs::read(fp) {
                                 let mp4_ok = !fp
@@ -2454,9 +2478,8 @@ pub(crate) fn stage_macos_forwarded_media(
     }
 
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut slot_idx = 0usize;
 
-    for r in refs {
+    for (ref_idx, r) in refs.into_iter().enumerate() {
         let dedup_key = if !r.dataid.is_empty() {
             format!("id:{}", r.dataid.to_ascii_lowercase())
         } else if let Some(m) = &r.fullmd5 {
@@ -2469,6 +2492,9 @@ pub(crate) fn stage_macos_forwarded_media(
         if !seen.insert(dedup_key) {
             continue;
         }
+        // Stable slot key anchored to the XML item's fixed index (`ref_idx`) rather than found
+        // count, so late-downloaded earlier items never shift later items' slot names and misbind.
+        let stable_slot = format!("fwd_{ref_idx}");
 
         let role = match r.datatype.as_str() {
             "2" => "image",
@@ -2579,7 +2605,7 @@ pub(crate) fn stage_macos_forwarded_media(
         if let Some(op) = best_orig {
             if let Some((sha, len, mime)) = load_file(&op, role == "image", staged) {
                 attachments.push(AttachmentInput {
-                    slot: format!("fwd_{slot_idx}"),
+                    slot: stable_slot.clone(),
                     role: role.into(),
                     quality: "original".into(),
                     blob_sha256: Some(sha),
@@ -2591,7 +2617,6 @@ pub(crate) fn stage_macos_forwarded_media(
                     width: None,
                     height: None,
                 });
-                slot_idx += 1;
                 continue;
             }
         }
@@ -2599,7 +2624,7 @@ pub(crate) fn stage_macos_forwarded_media(
         if let Some(ts) = thumb_sha {
             let tlen = staged.get(&ts).map(|b| b.len() as u64);
             attachments.push(AttachmentInput {
-                slot: format!("fwd_{slot_idx}"),
+                slot: stable_slot,
                 role: role.into(),
                 quality: "thumb".into(),
                 blob_sha256: Some(ts.clone()),
@@ -2611,7 +2636,6 @@ pub(crate) fn stage_macos_forwarded_media(
                 width: None,
                 height: None,
             });
-            slot_idx += 1;
         }
     }
 }

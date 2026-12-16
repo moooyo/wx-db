@@ -83,6 +83,23 @@ impl WebState {
     fn open(root: PathBuf, api_token: Option<String>) -> Result<Arc<Self>> {
         ArchiveDb::ensure_web_read_indexes(&root);
         let paths = ArchivePaths::new(&root);
+        // Drain any orphaned `index_dirty` rows left behind by a prior crash between SQLite
+        // commit and Tantivy commit (pure read-only check first; acquires write.lock only if dirty).
+        let needs_index_catchup = ArchiveDb::open_readonly(&root)
+            .ok()
+            .and_then(|ro| {
+                ro.conn()
+                    .query_row("SELECT EXISTS(SELECT 1 FROM index_dirty LIMIT 1)", [], |r| {
+                        r.get::<_, bool>(0)
+                    })
+                    .ok()
+            })
+            .unwrap_or(false);
+        if needs_index_catchup && paths.tantivy_link().exists() {
+            if let Ok(mut rw) = ArchiveDb::open(&root) {
+                let _ = search::sync_dirty(&mut rw);
+            }
+        }
         let db = ArchiveDb::open_readonly(&root)?;
         let search = SearchReader::open(&paths, &db.meta().archive_uid).ok();
         let contacts = ContactIndex::load(db.conn())?;

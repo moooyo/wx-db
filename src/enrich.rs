@@ -337,12 +337,32 @@ fn spawn_enrich_workers(
                             Err(err) => Err(format!("err:opus-raw-decode:{err}")),
                         }
                     } else if decode_kind == "ocr" && is_hevc_or_heic(&decode_path) {
-                        match decode_image_to_png(&decode_path) {
-                            Ok(tmp) => {
-                                let p = tmp.path().to_path_buf();
-                                Ok((p, Some(tmp)))
+                        // Reuse already-generated WebP derivative if present (zero temp PNG write!).
+                        let cached_webp = decode_path
+                            .parent()
+                            .and_then(|p| p.parent())
+                            .and_then(|p| p.parent())
+                            .and_then(|root| {
+                                let name = decode_path.file_name()?.to_str()?;
+                                if name.len() < 2 {
+                                    return None;
+                                }
+                                let cand = root
+                                    .join("views/derivatives")
+                                    .join(&name[..2])
+                                    .join(format!("{name}.webp"));
+                                cand.is_file().then_some(cand)
+                            });
+                        if let Some(webp) = cached_webp {
+                            Ok((webp, None))
+                        } else {
+                            match decode_image_to_png(&decode_path) {
+                                Ok(tmp) => {
+                                    let p = tmp.path().to_path_buf();
+                                    Ok((p, Some(tmp)))
+                                }
+                                Err(err) => Err(format!("err:img-decode:{err}")),
                             }
-                            Err(err) => Err(format!("err:img-decode:{err}")),
                         }
                     } else {
                         Ok((decode_path, None))
@@ -582,18 +602,24 @@ fn decode_silk_to_wav16k(src: &Path) -> Result<tempfile::NamedTempFile> {
 }
 
 fn decode_opus_raw_v1_to_wav16k(src: &Path) -> Result<tempfile::NamedTempFile> {
+    use std::io::Write as _;
     let raw = fs::read(src)?;
     let ogg_bytes = crate::media::remux_opus_raw_v1_to_ogg(&raw)?;
-    let mut ogg_tmp = tempfile::Builder::new().suffix(".ogg").tempfile()?;
-    std::io::Write::write_all(&mut ogg_tmp, &ogg_bytes)?;
     let wav_tmp = tempfile::Builder::new().suffix(".wav").tempfile()?;
-    let ff = Command::new("ffmpeg")
-        .args(["-y", "-loglevel", "error", "-i"])
-        .arg(ogg_tmp.path())
+    // Pipe in-memory Ogg directly to ffmpeg stdin so no intermediate `.ogg` temp file hits disk.
+    let mut child = Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-f", "ogg", "-i", "pipe:0"])
         .args(["-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"])
         .arg(wav_tmp.path())
-        .status()
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
         .context("failed to invoke ffmpeg for OPUS_RAW_V1")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(&ogg_bytes)?;
+    }
+    let ff = child.wait().context("failed to wait for ffmpeg")?;
     ensure!(
         ff.success(),
         "ffmpeg OPUS_RAW_V1 -> WAV conversion exited with {ff}"

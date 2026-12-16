@@ -75,6 +75,28 @@ final class SyncManager {
             }
         }
 
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.isTerminating, self.hasFullDiskAccess else { return }
+                self.appendLog("检测到系统从休眠唤醒，5 秒后执行补同步")
+                Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(5))
+                    guard let self, !self.isTerminating else { return }
+                    if self.config.realtimeEnabled && !self.realtimeRunning {
+                        self.startRealtimeWatcher()
+                    }
+                    if self.config.autoSyncEnabled && !self.isSyncing {
+                        self.secondsUntilNextSync = max(30, self.config.syncIntervalSeconds)
+                        await self.performSync()
+                    }
+                }
+            }
+        }
+
         Task {
             await refreshRemoteStatus()
             if self.config.realtimeEnabled && self.hasFullDiskAccess {

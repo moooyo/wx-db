@@ -790,8 +790,11 @@ impl ArchiveDb {
             }
         }
 
-        // Best-effort cleanup of stale unreferenced incoming/ orphans (> 7 days).
-        let _ = objects::sweep_stale_incoming(&self.paths, STALE_INCOMING_AGE);
+        // Best-effort cleanup of stale unreferenced incoming/ orphans (> 7 days) only when
+        // this batch actually installed files from `incoming/`.
+        if stats.blobs_installed > 0 {
+            let _ = objects::sweep_stale_incoming(&self.paths, STALE_INCOMING_AGE);
+        }
 
         Ok(stats)
     }
@@ -1063,12 +1066,19 @@ impl ArchiveDb {
 
         tx.commit()?;
 
-        let mut state = self.load_local_state()?;
-        for sha in &deleted_blobs {
-            objects::remove_object_and_derivatives(&self.paths, sha)?;
-            state.corrupt_blobs.remove(sha);
+        if !deleted_blobs.is_empty() {
+            let mut state = self.load_local_state()?;
+            let mut state_dirty = false;
+            for sha in &deleted_blobs {
+                objects::remove_object_and_derivatives(&self.paths, sha)?;
+                if state.corrupt_blobs.remove(sha) {
+                    state_dirty = true;
+                }
+            }
+            if state_dirty {
+                self.save_local_state(&state)?;
+            }
         }
-        self.save_local_state(&state)?;
 
         if vacuum {
             self.conn.execute("VACUUM", [])?;
@@ -3254,21 +3264,37 @@ impl ArchiveDb {
         bytes: u64,
         mime: &str,
     ) -> Result<()> {
+        self.set_emoticon_blobs_batch(&[(
+            md5.to_string(),
+            sha256.to_string(),
+            bytes,
+            mime.to_string(),
+        )])
+    }
+
+    /// Record a batch of freshly downloaded emoticon original blobs in a single SQLite transaction.
+    pub fn set_emoticon_blobs_batch(&mut self, items: &[(String, String, u64, String)]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
         let now = now_ms();
         let tx = self.conn.transaction()?;
-        upsert_blob_tx(
-            &tx,
-            sha256,
-            bytes as i64,
-            Some(mime),
-            Some("image"),
-            "present",
-            now,
-        )?;
-        tx.execute(
-            "UPDATE emoticons SET blob_sha256 = ?2, updated_ms = ?3 WHERE md5 = ?1",
-            params![md5.to_ascii_lowercase(), sha256, now],
-        )?;
+        for (md5, sha256, bytes, mime) in items {
+            upsert_blob_tx(
+                &tx,
+                sha256,
+                *bytes as i64,
+                Some(mime.as_str()),
+                Some("image"),
+                "present",
+                now,
+            )?;
+            tx.execute(
+                "UPDATE emoticons SET blob_sha256 = ?2, updated_ms = ?3
+                 WHERE md5 = ?1 AND blob_sha256 IS NOT ?2",
+                params![md5.to_ascii_lowercase(), sha256, now],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -5337,6 +5363,9 @@ struct ExistingMessageRow {
     sender: String,
     outgoing: i64,
     msg_type: i64,
+    sub_type: i64,
+    sent_ts: i64,
+    sort_seq: i64,
     recalled: i64,
     text: String,
     reply_to_key: Option<String>,
@@ -5358,11 +5387,14 @@ fn fetch_existing_message_tx(
             sender: r.get(4)?,
             outgoing: r.get(5)?,
             msg_type: r.get(6)?,
-            recalled: r.get(7)?,
-            text: r.get(8)?,
-            reply_to_key: r.get(9)?,
-            forwarded_json: r.get(10)?,
-            raw_json: r.get(11)?,
+            sub_type: r.get(7)?,
+            sent_ts: r.get(8)?,
+            sort_seq: r.get(9)?,
+            recalled: r.get(10)?,
+            text: r.get(11)?,
+            reply_to_key: r.get(12)?,
+            forwarded_json: r.get(13)?,
+            raw_json: r.get(14)?,
         })
     })
     .optional()
@@ -5391,9 +5423,11 @@ fn upsert_message_tx(
     now: i64,
 ) -> Result<i64> {
     const MSG_SELECT_BY_KEY: &str = "SELECT id, msg_key, source_key, server_id, sender, outgoing, \
-        msg_type, recalled, text, reply_to_key, forwarded_json, raw_json FROM messages WHERE msg_key = ?1";
+        msg_type, sub_type, sent_ts, sort_seq, recalled, text, reply_to_key, forwarded_json, raw_json \
+        FROM messages WHERE msg_key = ?1";
     const MSG_SELECT_BY_SRC: &str = "SELECT id, msg_key, source_key, server_id, sender, outgoing, \
-        msg_type, recalled, text, reply_to_key, forwarded_json, raw_json FROM messages WHERE source_key = ?1";
+        msg_type, sub_type, sent_ts, sort_seq, recalled, text, reply_to_key, forwarded_json, raw_json \
+        FROM messages WHERE source_key = ?1";
 
     // 1. Resolve existing message by msg_key, or fallback to source_key for late server_id backfill
     //    / server_id-cleared recall. Never merge two DISTINCT `srv:` messages that collided on
@@ -5493,11 +5527,27 @@ fn upsert_message_tx(
             m.raw_json.as_str()
         };
 
+        // If a MediaUpgrade placeholder arrived before the main message (`sent_ts == 0`), backfill
+        // the true timestamp, sort_seq, msg_type, and sub_type once the real message arrives.
+        let backfill_shell = old.sent_ts == 0 && m.sent_ts > 0;
+        let merged_sent_ts = if backfill_shell { m.sent_ts } else { old.sent_ts };
+        let merged_sort_seq = if old.sort_seq == 0 && m.sort_seq > 0 {
+            m.sort_seq
+        } else {
+            old.sort_seq
+        };
+        let merged_msg_type = if backfill_shell { m.msg_type } else { old.msg_type };
+        let merged_sub_type = if backfill_shell { m.sub_type } else { old.sub_type };
+
         let row_changed = merged_msg_key != old.msg_key
             || merged_source_key != old.source_key
             || merged_server_id != old.server_id
             || merged_sender != old.sender
             || merged_outgoing != old.outgoing
+            || merged_msg_type != old.msg_type
+            || merged_sub_type != old.sub_type
+            || merged_sent_ts != old.sent_ts
+            || merged_sort_seq != old.sort_seq
             || merged_recalled != old.recalled
             || merged_text != old.text
             || merged_reply_to != old.reply_to_key.as_deref()
@@ -5506,7 +5556,9 @@ fn upsert_message_tx(
 
         let search_changed = merged_sender != old.sender
             || merged_text != old.text
-            || merged_fwd != old.forwarded_json.as_deref();
+            || merged_fwd != old.forwarded_json.as_deref()
+            || merged_sent_ts != old.sent_ts
+            || merged_sort_seq != old.sort_seq;
 
         if row_changed {
             tx.execute(
@@ -5516,12 +5568,16 @@ fn upsert_message_tx(
                    server_id = ?4,
                    sender = ?5,
                    outgoing = ?6,
-                   recalled = ?7,
-                   text = ?8,
-                   reply_to_key = ?9,
-                   forwarded_json = ?10,
-                   raw_json = ?11,
-                   updated_ms = ?12
+                   msg_type = ?7,
+                   sub_type = ?8,
+                   sent_ts = ?9,
+                   sort_seq = ?10,
+                   recalled = ?11,
+                   text = ?12,
+                   reply_to_key = ?13,
+                   forwarded_json = ?14,
+                   raw_json = ?15,
+                   updated_ms = ?16
                  WHERE id = ?1",
                 params![
                     old.id,
@@ -5530,6 +5586,10 @@ fn upsert_message_tx(
                     merged_server_id,
                     merged_sender,
                     merged_outgoing,
+                    merged_msg_type,
+                    merged_sub_type,
+                    merged_sent_ts,
+                    merged_sort_seq,
                     merged_recalled,
                     merged_text,
                     merged_reply_to,
@@ -5538,6 +5598,12 @@ fn upsert_message_tx(
                     now
                 ],
             )?;
+            if backfill_shell {
+                tx.execute(
+                    "UPDATE room_stats SET last_ts = MAX(last_ts, ?2) WHERE room_id = ?1",
+                    params![m.room_id, merged_sent_ts],
+                )?;
+            }
         }
         (old.id, search_changed)
     } else {
@@ -7236,6 +7302,69 @@ mod sysmsg_tests {
             .conn()
             .query_row("SELECT text FROM messages WHERE msg_key = 'm_mal'", [], |r| r.get(0))?;
         assert_eq!(cleaned, "[链接] 通知 — 查看详情");
+        Ok(())
+    }
+
+    #[test]
+    fn media_upgrade_shell_before_main_message_backfills_sent_ts_and_room_stats() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+
+        // 1. Out-of-order MediaUpgrade arrives first with sent_ts = 0, sort_seq = 0.
+        db.ingest_batch(&[IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_m2:555".into(),
+            source_key: Some("b1:message_0.db:room_m2:10".into()),
+            room_id: "room_m2".into(),
+            sender: String::new(),
+            server_id: Some(555),
+            msg_type: 3,
+            sub_type: 0,
+            sent_ts: 0,
+            sort_seq: 0,
+            outgoing: false,
+            recalled: false,
+            text: String::new(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![],
+        })])?;
+
+        // 2. Real message arrives afterwards -> must backfill sent_ts, sort_seq, and room_stats.last_ts.
+        db.ingest_batch(&[IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_m2:555".into(),
+            source_key: Some("b1:message_0.db:room_m2:10".into()),
+            room_id: "room_m2".into(),
+            sender: "alice".into(),
+            server_id: Some(555),
+            msg_type: 3,
+            sub_type: 0,
+            sent_ts: 1_750_000_000,
+            sort_seq: 1_750_000_000_001,
+            outgoing: false,
+            recalled: false,
+            text: String::new(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{\"ok\":true}".into(),
+            attachments: vec![],
+        })])?;
+
+        let (ts, seq): (i64, i64) = db.conn().query_row(
+            "SELECT sent_ts, sort_seq FROM messages WHERE msg_key = 'srv:room_m2:555'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(ts, 1_750_000_000);
+        assert_eq!(seq, 1_750_000_000_001);
+        let last_ts: i64 = db.conn().query_row(
+            "SELECT last_ts FROM room_stats WHERE room_id = 'room_m2'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(last_ts, 1_750_000_000);
         Ok(())
     }
 }

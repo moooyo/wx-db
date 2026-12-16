@@ -174,6 +174,7 @@ pub struct RealtimeCollector {
     hardlink_paths: HashMap<String, Vec<PathBuf>>,
     media_readers: HashMap<String, WalDbReader>,
     recent_voices: HashMap<i64, Vec<u8>>,
+    recent_voice_order: std::collections::VecDeque<i64>,
     msg_shards: HashMap<String, MessageShardState>,
     pending_voices: HashMap<i64, PendingVoice>,
     pending_media: Vec<PendingMedia>,
@@ -217,6 +218,7 @@ impl RealtimeCollector {
             hardlink_paths: HashMap::new(),
             media_readers: HashMap::new(),
             recent_voices: HashMap::new(),
+            recent_voice_order: std::collections::VecDeque::new(),
             msg_shards: HashMap::new(),
             pending_voices: HashMap::new(),
             pending_media: Vec::new(),
@@ -263,6 +265,9 @@ impl RealtimeCollector {
 
         if now - self.last_shard_discovery_ms >= SHARD_DISCOVERY_INTERVAL_MS {
             self.last_shard_discovery_ms = now;
+            if self.xor_tail.is_none() {
+                self.xor_tail = detect_xor_tail_key(&self.wechat_dir.join("msg/attach"));
+            }
             let _ = self.discover_shards(false, None, now, &mut events);
         }
 
@@ -358,19 +363,47 @@ impl RealtimeCollector {
             return Ok(());
         }
 
+        let mut rollover_voice_svrs: Vec<i64> = Vec::new();
         for media_path in find_matching_dbs(&msg_dir, "media_")? {
             let name = file_name_string(&media_path);
             if self.media_readers.contains_key(&name) {
                 continue;
             }
-            if let Ok(r) = WalDbReader::open(
+            if let Ok(mut r) = WalDbReader::open(
                 &media_path,
                 &self.raw_key,
                 &mut self.key_cache,
                 &["VoiceInfo"],
             ) {
+                // On live rollover (new media_N.db created while watch is running), scan any
+                // VoiceInfo rows already written before discovery so they aren't skipped!
+                if !initial {
+                    if let Some(schema) = r.schema("VoiceInfo").cloned() {
+                        let svr_col = schema.col_index("svr_id");
+                        let data_col = schema.col_index("voice_data");
+                        if let Ok(rows) = r.read_table_rows("VoiceInfo") {
+                            for row in rows {
+                                let Some(svr_id) = row.get(svr_col).and_then(SqlValue::as_i64)
+                                else {
+                                    continue;
+                                };
+                                let Some(bytes) = row.get(data_col).and_then(SqlValue::as_bytes)
+                                else {
+                                    continue;
+                                };
+                                if svr_id > 0 && !bytes.is_empty() {
+                                    self.cache_recent_voice(svr_id, bytes.to_vec());
+                                    rollover_voice_svrs.push(svr_id);
+                                }
+                            }
+                        }
+                    }
+                }
                 self.media_readers.insert(name, r);
             }
+        }
+        if !rollover_voice_svrs.is_empty() {
+            self.resolve_pending_voices(&rollover_voice_svrs, now, events);
         }
 
         let mut msg_paths = find_matching_dbs(&msg_dir, "message_")?;
@@ -382,12 +415,23 @@ impl RealtimeCollector {
                 continue;
             }
             let is_biz = name.starts_with("biz_message_");
-            let mut reader = WalDbReader::open(
+            let mut reader = match WalDbReader::open(
                 &shard_path,
                 &self.raw_key,
                 &mut self.key_cache,
                 &["Msg_", "Name2Id"],
-            )?;
+            ) {
+                Ok(r) => r,
+                Err(err) if !initial => {
+                    // Don't abort discovering other new shards if one shard is mid-creation.
+                    eprintln!(
+                        "wx-db watch shard discovery warning for {} (will retry): {err:#}",
+                        shard_path.display()
+                    );
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             let id_to_name = load_name2id_from_reader(&mut reader, &mut self.md5_to_room);
             let msg_tables: Vec<String> = reader
                 .schemas()
@@ -618,66 +662,29 @@ impl RealtimeCollector {
         }
     }
 
-    fn poll_media_shards(&mut self, now: i64, events: &mut Vec<RealtimeEvent>) {
-        let names: Vec<String> = self.media_readers.keys().cloned().collect();
-        let mut newly_arrived_svrs: Vec<i64> = Vec::new();
-
-        for name in names {
-            let Some(r) = self.media_readers.get_mut(&name) else {
-                continue;
-            };
-            let Ok(commits) = r.poll_commits() else {
-                continue;
-            };
-            for commit in commits {
-                if r.apply_commit(&commit).is_err() {
-                    continue;
-                }
-                let Some(schema) = r.schema("VoiceInfo").cloned() else {
-                    continue;
-                };
-                let svr_col = schema.col_index("svr_id");
-                let data_col = schema.col_index("voice_data");
-
-                let mut candidate_rows = Vec::new();
-                if commit.checkpoint_reset && commit.changed_pages.is_empty() {
-                    if let Ok(rows) = r.read_rightmost_leaf_rows("VoiceInfo") {
-                        candidate_rows.extend(rows);
-                    }
-                } else {
-                    for &pgno in &commit.changed_pages {
-                        if r.table_for_page(pgno) == Some("VoiceInfo") {
-                            if let Ok(rows) = r.read_leaf_page_rows(pgno, &schema) {
-                                candidate_rows.extend(rows);
-                            }
-                        }
-                    }
-                }
-
-                for row in candidate_rows {
-                    let Some(svr_id) = row.get(svr_col).and_then(SqlValue::as_i64) else {
-                        continue;
-                    };
-                    let Some(bytes) = row.get(data_col).and_then(SqlValue::as_bytes) else {
-                        continue;
-                    };
-                    if svr_id <= 0 || bytes.is_empty() {
-                        continue;
-                    }
-                    if !self.recent_voices.contains_key(&svr_id) {
-                        if self.recent_voices.len() >= MAX_RECENT_VOICES {
-                            if let Some(&evict_k) = self.recent_voices.keys().next() {
-                                self.recent_voices.remove(&evict_k);
-                            }
-                        }
-                        self.recent_voices.insert(svr_id, bytes.to_vec());
-                        newly_arrived_svrs.push(svr_id);
-                    }
-                }
+    fn cache_recent_voice(&mut self, svr_id: i64, bytes: Vec<u8>) -> bool {
+        if self.recent_voices.contains_key(&svr_id) {
+            return false;
+        }
+        while self.recent_voices.len() >= MAX_RECENT_VOICES {
+            if let Some(evict_k) = self.recent_voice_order.pop_front() {
+                self.recent_voices.remove(&evict_k);
+            } else {
+                break;
             }
         }
+        self.recent_voices.insert(svr_id, bytes);
+        self.recent_voice_order.push_back(svr_id);
+        true
+    }
 
-        for svr_id in newly_arrived_svrs {
+    fn resolve_pending_voices(
+        &mut self,
+        newly_arrived_svrs: &[i64],
+        now: i64,
+        events: &mut Vec<RealtimeEvent>,
+    ) {
+        for &svr_id in newly_arrived_svrs {
             if let Some(pv) = self.pending_voices.remove(&svr_id) {
                 if let Some(silk) = self.recent_voices.get(&svr_id) {
                     let sha = objects::sha256_bytes(silk);
@@ -728,6 +735,68 @@ impl RealtimeCollector {
                 }
             }
         }
+    }
+
+    fn poll_media_shards(&mut self, now: i64, events: &mut Vec<RealtimeEvent>) {
+        let names: Vec<String> = self.media_readers.keys().cloned().collect();
+        let mut newly_arrived_svrs: Vec<i64> = Vec::new();
+
+        for name in names {
+            let mut extracted_voices: Vec<(i64, Vec<u8>)> = Vec::new();
+            {
+                let Some(r) = self.media_readers.get_mut(&name) else {
+                    continue;
+                };
+                let Ok(commits) = r.poll_commits() else {
+                    continue;
+                };
+                for commit in commits {
+                    if r.apply_commit(&commit).is_err() {
+                        continue;
+                    }
+                    let Some(schema) = r.schema("VoiceInfo").cloned() else {
+                        continue;
+                    };
+                    let svr_col = schema.col_index("svr_id");
+                    let data_col = schema.col_index("voice_data");
+
+                    let mut candidate_rows = Vec::new();
+                    if commit.checkpoint_reset && commit.changed_pages.is_empty() {
+                        if let Ok(rows) = r.read_rightmost_leaf_rows("VoiceInfo") {
+                            candidate_rows.extend(rows);
+                        }
+                    } else {
+                        for &pgno in &commit.changed_pages {
+                            if r.table_for_page(pgno) == Some("VoiceInfo") {
+                                if let Ok(rows) = r.read_leaf_page_rows(pgno, &schema) {
+                                    candidate_rows.extend(rows);
+                                }
+                            }
+                        }
+                    }
+
+                    for row in candidate_rows {
+                        let Some(svr_id) = row.get(svr_col).and_then(SqlValue::as_i64) else {
+                            continue;
+                        };
+                        let Some(bytes) = row.get(data_col).and_then(SqlValue::as_bytes) else {
+                            continue;
+                        };
+                        if svr_id <= 0 || bytes.is_empty() {
+                            continue;
+                        }
+                        extracted_voices.push((svr_id, bytes.to_vec()));
+                    }
+                }
+            }
+            for (svr_id, bytes) in extracted_voices {
+                if self.cache_recent_voice(svr_id, bytes) {
+                    newly_arrived_svrs.push(svr_id);
+                }
+            }
+        }
+
+        self.resolve_pending_voices(&newly_arrived_svrs, now, events);
     }
 
     fn poll_message_shard(
@@ -2005,11 +2074,18 @@ fn file_size_stamp(p: &Path) -> Option<FileSizeStamp> {
     })
 }
 
-/// Format UTC + local-ish `YYYY-MM` candidates (including adjacent month near boundary) without
-/// adding a chrono dependency.
-fn candidate_months(create_ts: i64, now_ts: i64) -> Vec<String> {
+/// Format `YYYY-MM` candidates covering any timezone offset (-12h to +14h) at month boundaries
+/// without adding a chrono dependency.
+pub(crate) fn candidate_months(create_ts: i64, now_ts: i64) -> Vec<String> {
     let mut out = Vec::new();
-    for ts in [create_ts, create_ts + 8 * 3600, now_ts, now_ts + 8 * 3600] {
+    for ts in [
+        create_ts,
+        create_ts.saturating_add(86_400),
+        create_ts.saturating_sub(86_400),
+        now_ts,
+        now_ts.saturating_add(86_400),
+        now_ts.saturating_sub(86_400),
+    ] {
         if ts <= 0 {
             continue;
         }

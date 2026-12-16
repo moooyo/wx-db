@@ -1,12 +1,13 @@
 //! Lazy playable media derivatives (`views/derivatives/<xx>/<sha256>.{ogg,webp}`)
 //! paired with safe HTTP Range streaming from `crate::media_http`.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
@@ -31,10 +32,17 @@ pub fn tool_available(bin: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Singleflight cache preventing duplicate concurrent transcodes of the same blob.
+const MAX_NEG_CACHE_ENTRIES: usize = 4_096;
+const FAILED_TRANSCODE_TTL: Duration = Duration::from_secs(600);
+
+/// Singleflight cache preventing duplicate concurrent transcodes of the same blob, plus bounded
+/// negative caches so passthrough transparent images and broken/unsupported media don't repeatedly
+/// create and delete temp files on every request.
 #[derive(Default)]
 pub struct DerivativeCache {
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    passthrough_thumbs: Mutex<HashSet<String>>,
+    failed_transcodes: Mutex<HashMap<String, Instant>>,
 }
 
 impl DerivativeCache {
@@ -43,6 +51,49 @@ impl DerivativeCache {
         map.entry(key.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
+    }
+
+    fn is_passthrough_thumb(&self, key: &str) -> bool {
+        self.passthrough_thumbs
+            .lock()
+            .expect("passthrough_thumbs lock")
+            .contains(key)
+    }
+
+    fn record_passthrough_thumb(&self, key: String) {
+        let mut set = self
+            .passthrough_thumbs
+            .lock()
+            .expect("passthrough_thumbs lock");
+        if set.len() >= MAX_NEG_CACHE_ENTRIES {
+            set.clear();
+        }
+        set.insert(key);
+    }
+
+    fn is_recent_failed_transcode(&self, key: &str) -> bool {
+        let mut map = self
+            .failed_transcodes
+            .lock()
+            .expect("failed_transcodes lock");
+        if let Some(&ts) = map.get(key) {
+            if ts.elapsed() < FAILED_TRANSCODE_TTL {
+                return true;
+            }
+            map.remove(key);
+        }
+        false
+    }
+
+    fn record_failed_transcode(&self, key: String) {
+        let mut map = self
+            .failed_transcodes
+            .lock()
+            .expect("failed_transcodes lock");
+        if map.len() >= MAX_NEG_CACHE_ENTRIES {
+            map.clear();
+        }
+        map.insert(key, Instant::now());
     }
 
     /// Serve a blob from `objects/`, lazily transcoding SILK -> Ogg Opus or HEVC/HEIC -> WebP
@@ -152,13 +203,19 @@ impl DerivativeCache {
         src_path: &Path,
         max_edge: u32,
     ) -> Result<PathBuf> {
+        let lock_key = format!("{sha256}:thumb:{max_edge}");
+        if self.is_passthrough_thumb(&lock_key) {
+            return Ok(src_path.to_path_buf());
+        }
         if let Some(existing) = find_cached_thumbnail(paths, sha256, max_edge).await {
             return Ok(existing);
         }
 
-        let lock_key = format!("{sha256}:thumb:{max_edge}");
         let gate = self.lock_for(&lock_key);
         let _guard = gate.lock().await;
+        if self.is_passthrough_thumb(&lock_key) {
+            return Ok(src_path.to_path_buf());
+        }
         if let Some(existing) = find_cached_thumbnail(paths, sha256, max_edge).await {
             return Ok(existing);
         }
@@ -167,7 +224,7 @@ impl DerivativeCache {
         let dst_jpg = shard.join(format!("{sha256}.thumb-{max_edge}.v2.jpg"));
         let dst_webp = shard.join(format!("{sha256}.thumb-{max_edge}.v2.webp"));
         let src = src_path.to_path_buf();
-        tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+        let (result_path, passthrough) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, bool)> {
             let orig_len = fs::metadata(&src)?.len();
             let reader = image::ImageReader::open(&src)?.with_guessed_format()?;
             let orig_fmt = reader.format();
@@ -180,7 +237,7 @@ impl DerivativeCache {
 
             // Avoid inflating already-compact web-safe static images that fit within `max_edge`.
             if is_web_static && fits_bounds && orig_len <= 48 * 1024 {
-                return Ok(src);
+                return Ok((src, true));
             }
 
             let img = image::ImageReader::open(&src)?
@@ -194,16 +251,17 @@ impl DerivativeCache {
 
             fs::create_dir_all(&shard)?;
             if has_transparency(&resized) {
-                let tmp = tempfile::NamedTempFile::new_in(&shard)?;
-                let tmp_out = tmp.path().with_extension("webp");
-                resized.save_with_format(&tmp_out, image::ImageFormat::WebP)?;
-                let new_len = fs::metadata(&tmp_out)?.len();
+                let tmp = tempfile::Builder::new()
+                    .prefix(".tmp-thumb-")
+                    .suffix(".webp")
+                    .tempfile_in(&shard)?;
+                resized.save_with_format(tmp.path(), image::ImageFormat::WebP)?;
+                let new_len = fs::metadata(tmp.path())?.len();
                 if is_web_static && fits_bounds && new_len >= orig_len {
-                    let _ = fs::remove_file(&tmp_out);
-                    return Ok(src);
+                    return Ok((src, true));
                 }
-                fs::rename(&tmp_out, &dst_webp)?;
-                Ok(dst_webp)
+                tmp.persist(&dst_webp).map_err(|e| e.error)?;
+                Ok((dst_webp, false))
             } else {
                 let rgb = resized.to_rgb8();
                 let mut buf = Vec::with_capacity(16 * 1024);
@@ -216,15 +274,22 @@ impl DerivativeCache {
                     image::ExtendedColorType::Rgb8,
                 )?;
                 if is_web_static && fits_bounds && buf.len() as u64 >= orig_len {
-                    return Ok(src);
+                    return Ok((src, true));
                 }
-                let mut tmp = tempfile::NamedTempFile::new_in(&shard)?;
+                let mut tmp = tempfile::Builder::new()
+                    .prefix(".tmp-thumb-")
+                    .suffix(".jpg")
+                    .tempfile_in(&shard)?;
                 std::io::Write::write_all(&mut tmp, &buf)?;
                 tmp.persist(&dst_jpg).map_err(|e| e.error)?;
-                Ok(dst_jpg)
+                Ok((dst_jpg, false))
             }
         })
-        .await?
+        .await??;
+        if passthrough {
+            self.record_passthrough_thumb(lock_key);
+        }
+        Ok(result_path)
     }
 
     async fn ensure_derivative(
@@ -243,33 +308,46 @@ impl DerivativeCache {
         if dst.is_file() {
             return Ok(dst);
         }
+        let fail_key = format!("{sha256}:{ext}");
+        if self.is_recent_failed_transcode(&fail_key) {
+            anyhow::bail!("recent transcode failure cached; falling back to original");
+        }
 
         let gate = self.lock_for(sha256);
         let _guard = gate.lock().await;
         if dst.is_file() {
             return Ok(dst);
         }
+        if self.is_recent_failed_transcode(&fail_key) {
+            anyhow::bail!("recent transcode failure cached; falling back to original");
+        }
 
         let orig = orig_path.to_path_buf();
         let dst_clone = dst.clone();
-        tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+        let ext_suffix = format!(".{ext}");
+        let res = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
             fs::create_dir_all(&shard)?;
-            let tmp = tempfile::NamedTempFile::new_in(&shard)?;
-            let tmp_out = tmp.path().with_extension(ext);
+            let tmp = tempfile::Builder::new()
+                .prefix(".tmp-deriv-")
+                .suffix(&ext_suffix)
+                .tempfile_in(&shard)?;
             let ok = match kind {
-                TranscodeKind::SilkToOpus => transcode_silk_to_opus(&orig, &tmp_out),
-                TranscodeKind::OpusRawV1ToOgg => remux_opus_raw_v1_file(&orig, &tmp_out),
-                TranscodeKind::HevcOrHeicToWebp => transcode_image_to_webp(&orig, &tmp_out),
+                TranscodeKind::SilkToOpus => transcode_silk_to_opus(&orig, tmp.path()),
+                TranscodeKind::OpusRawV1ToOgg => remux_opus_raw_v1_file(&orig, tmp.path()),
+                TranscodeKind::HevcOrHeicToWebp => transcode_image_to_webp(&orig, tmp.path()),
             };
-            if ok.is_ok() && tmp_out.is_file() {
-                fs::rename(&tmp_out, &dst_clone)?;
+            if ok.is_ok() && tmp.path().is_file() {
+                tmp.persist(&dst_clone).map_err(|e| e.error)?;
                 Ok(dst_clone)
             } else {
-                let _ = fs::remove_file(&tmp_out);
                 anyhow::bail!("transcode failed; falling back to original")
             }
         })
-        .await?
+        .await?;
+        if res.is_err() {
+            self.record_failed_transcode(fail_key);
+        }
+        res
     }
 }
 

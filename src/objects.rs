@@ -59,10 +59,24 @@ pub fn incoming_path(paths: &ArchivePaths, sha256: &str) -> Result<PathBuf> {
 /// Atomically store in-memory bytes into `objects/<xx>/<sha256>`.
 /// Returns `(sha256, bytes_len)`. Existing identical files are reused without overwrite.
 pub fn put_bytes(paths: &ArchivePaths, bytes: &[u8]) -> Result<(String, u64)> {
+    let (hash, len, touched_shard) = put_bytes_deferred_dir_sync(paths, bytes)?;
+    if let Some(shard) = touched_shard {
+        sync_dir(&paths.objects_dir().join(shard))?;
+    }
+    Ok((hash, len))
+}
+
+/// Write a single blob into `objects/<xx>/<sha256>` (syncing the file itself) and return the
+/// touched 2-hex shard directory if newly installed so callers installing a batch can call
+/// [`sync_shard_dirs`] once per shard instead of once per blob.
+pub fn put_bytes_deferred_dir_sync(
+    paths: &ArchivePaths,
+    bytes: &[u8],
+) -> Result<(String, u64, Option<String>)> {
     let hash = sha256_bytes(bytes);
     let dst = object_path(paths, &hash)?;
     if dst.exists() {
-        return Ok((hash, bytes.len() as u64));
+        return Ok((hash, bytes.len() as u64, None));
     }
     let parent = dst.parent().expect("shard dir");
     fs::create_dir_all(parent)?;
@@ -70,42 +84,38 @@ pub fn put_bytes(paths: &ArchivePaths, bytes: &[u8]) -> Result<(String, u64)> {
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
     match tmp.persist_noclobber(&dst) {
-        Ok(_) => {
-            sync_dir(parent)?;
-            Ok((hash, bytes.len() as u64))
+        Ok(_) => Ok((hash.clone(), bytes.len() as u64, Some(hash[..2].to_string()))),
+        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
+            Ok((hash, bytes.len() as u64, None))
         }
-        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok((hash, bytes.len() as u64)),
         Err(e) => Err(e.error.into()),
     }
 }
 
-/// Stream a local file into `objects/<xx>/<sha256>` atomically.
-pub fn put_file(paths: &ArchivePaths, src: &Path) -> Result<(String, u64)> {
-    let mut reader =
-        File::open(src).with_context(|| format!("failed to open source {}", src.display()))?;
-    let objects_dir = paths.objects_dir();
-    fs::create_dir_all(&objects_dir)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(&objects_dir)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut total = 0u64;
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        tmp.write_all(&buf[..n])?;
-        total += n as u64;
+/// Sync each unique touched object shard directory once after a batch of [`put_bytes_deferred_dir_sync`].
+pub fn sync_shard_dirs(paths: &ArchivePaths, shards: &std::collections::HashSet<String>) -> Result<()> {
+    for shard in shards {
+        sync_dir(&paths.objects_dir().join(shard))?;
     }
-    tmp.as_file().sync_all()?;
-    let hash = hex::encode(hasher.finalize());
+    Ok(())
+}
+
+/// Stream a local file into `objects/<xx>/<sha256>` atomically.
+/// Hashes `src` first so already-archived files perform zero temp writes or fsyncs.
+pub fn put_file(paths: &ArchivePaths, src: &Path) -> Result<(String, u64)> {
+    let (hash, total) = sha256_file(src)
+        .with_context(|| format!("failed to hash source {}", src.display()))?;
     let dst = object_path(paths, &hash)?;
     if dst.exists() {
         return Ok((hash, total));
     }
     let parent = dst.parent().expect("shard dir");
     fs::create_dir_all(parent)?;
+    let mut reader =
+        File::open(src).with_context(|| format!("failed to open source {}", src.display()))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    io::copy(&mut reader, &mut tmp)?;
+    tmp.as_file().sync_all()?;
     match tmp.persist_noclobber(&dst) {
         Ok(_) => {
             sync_dir(parent)?;
@@ -213,6 +223,7 @@ pub fn install_batch_from_incoming(
                             actual
                         );
                     }
+                    File::open(&src)?.sync_all()?;
                     fs::rename(&src, &dst)
                         .with_context(|| format!("failed to install {} into objects/", sha))?;
                     local_shards.insert(sha[..2].to_string());

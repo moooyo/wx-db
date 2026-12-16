@@ -1254,7 +1254,7 @@ impl BlobSink for SpoolBlobSink {
                 if let Some(parent) = dst.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::copy(src, &dst)?;
+                clone_or_copy(src, &dst)?;
                 self.batch_bytes += len;
                 self.total_blobs += 1;
                 self.total_bytes += len;
@@ -1275,6 +1275,26 @@ impl BlobSink for SpoolBlobSink {
     fn switch_staged_dir(&mut self, dir: &Path) {
         SpoolBlobSink::switch_staged_dir(self, dir);
     }
+}
+
+fn clone_or_copy(src: &Path, dst: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(status) = Command::new("/bin/cp")
+            .args(["-c", "--"])
+            .arg(src)
+            .arg(dst)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+        {
+            if status.success() {
+                return Ok(());
+            }
+        }
+    }
+    fs::copy(src, dst)?;
+    Ok(())
 }
 
 fn sha256_file_streaming(path: &Path) -> Result<(String, u64)> {
@@ -1603,18 +1623,20 @@ fn open_ios_sqlite(files: &IosDbFiles, tmp_dir: &Path) -> Result<Connection> {
         let safe_name = files.name.replace('/', "_");
         let stage = tmp_dir.join(&safe_name);
         if !stage.exists() {
-            fs::copy(&files.db, &stage)?;
-            fs::copy(wal, tmp_dir.join(format!("{safe_name}-wal")))?;
+            clone_or_copy(&files.db, &stage)?;
+            clone_or_copy(wal, &tmp_dir.join(format!("{safe_name}-wal")))?;
             if let Some(shm) = &files.shm {
-                let _ = fs::copy(shm, tmp_dir.join(format!("{safe_name}-shm")));
+                let _ = clone_or_copy(shm, &tmp_dir.join(format!("{safe_name}-shm")));
             }
         }
         let conn = Connection::open(&stage)
             .with_context(|| format!("failed to open staged WAL DB {}", files.name))?;
+        let _ = conn.execute_batch("PRAGMA temp_store = MEMORY;");
         return Ok(conn);
     }
     let conn = Connection::open_with_flags(&files.db, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("failed to open {}", files.name))?;
+    let _ = conn.execute_batch("PRAGMA temp_store = MEMORY;");
     Ok(conn)
 }
 

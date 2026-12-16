@@ -210,7 +210,6 @@ pub fn collect_to_spool(
         if !dst.exists() {
             let mut tmp = tempfile::NamedTempFile::new_in(&shard)?;
             tmp.write_all(bytes)?;
-            tmp.as_file().sync_all()?;
             match tmp.persist_noclobber(&dst) {
                 Ok(_) => {}
                 Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}

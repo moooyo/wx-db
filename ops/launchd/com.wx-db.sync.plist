@@ -22,8 +22,9 @@
     <string>--remote-root</string>
     <string>/data/wx-db</string>
   </array>
+  <!-- 30-minute catch-up interval; use `wx-db wechat watch` (or WxDbSync.app) for sub-second realtime sync -->
   <key>StartInterval</key>
-  <integer>180</integer>
+  <integer>1800</integer>
   <key>StandardOutPath</key>
   <string>/tmp/wx-db-sync.out.log</string>
   <key>StandardErrorPath</key>

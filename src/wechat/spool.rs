@@ -479,7 +479,6 @@ impl MemorySpool {
             if !dst.exists() {
                 let mut tmp = tempfile::NamedTempFile::new_in(&shard)?;
                 tmp.write_all(bytes)?;
-                tmp.as_file().sync_all()?;
                 match tmp.persist_noclobber(&dst) {
                     Ok(_) => {}
                     Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -513,6 +512,9 @@ impl MemorySpool {
         }
 
         self.spills_total += 1;
+        // Reset outage timer after spilling so prolonged outages accumulate a full `spill_after_ms`
+        // window in RAM instead of writing a 1-message fragment file on every 30s retry.
+        self.first_error_ms = None;
         self.clear_ram();
         Ok(())
     }
@@ -603,6 +605,7 @@ pub fn read_and_ingest_stream<R: BufRead>(
     no_index: bool,
 ) -> Result<IngestStreamReport> {
     let mut blobs_received = 0usize;
+    let mut touched_shards: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut records: Vec<IngestRecord> = Vec::new();
     let mut line = String::new();
     let mut saw_end = false;
@@ -647,7 +650,10 @@ pub fn read_and_ingest_stream<R: BufRead>(
                 actual.eq_ignore_ascii_case(sha),
                 "blob sha256 mismatch (header={sha}, actual={actual})"
             );
-            let _ = objects::put_bytes(db.paths(), &buf)?;
+            let (_, _, shard) = objects::put_bytes_deferred_dir_sync(db.paths(), &buf)?;
+            if let Some(s) = shard {
+                touched_shards.insert(s);
+            }
             blobs_received += 1;
         } else if let Some(rest) = trimmed.strip_prefix("R ") {
             let len: usize = rest.trim().parse().context("invalid R length")?;
@@ -670,6 +676,10 @@ pub fn read_and_ingest_stream<R: BufRead>(
         saw_end,
         "ingest-stream ended prematurely without terminating E marker (refusing partial commit)"
     );
+
+    if !touched_shards.is_empty() {
+        objects::sync_shard_dirs(db.paths(), &touched_shards)?;
+    }
 
     let records_received = records.len();
     let stats = if records.is_empty() {

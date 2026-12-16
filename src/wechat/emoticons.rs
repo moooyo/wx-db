@@ -157,6 +157,8 @@ pub async fn fetch_pending(
     let client = build_client(policy)?;
 
     let mut report = EmoticonFetchReport::default();
+    let mut touched_shards: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut db_updates: Vec<(String, String, u64, String)> = Vec::new();
     for (
         idx,
         PendingEmoticon {
@@ -206,12 +208,22 @@ pub async fn fetch_pending(
         if let Some(bytes) = downloaded_bytes {
             let mime = sniff_image_mime(&bytes).unwrap_or("application/octet-stream");
             let _actual_md5 = hex::encode(Md5::digest(&bytes));
-            let (sha, len) = objects::put_bytes(db.paths(), &bytes)?;
-            db.set_emoticon_blob(&md5, &sha, len, mime)?;
+            let (sha, len, shard) = objects::put_bytes_deferred_dir_sync(db.paths(), &bytes)?;
+            if let Some(s) = shard {
+                touched_shards.insert(s);
+            }
+            db_updates.push((md5, sha, len, mime.to_string()));
             report.downloaded += 1;
         } else {
             report.failed += 1;
         }
+    }
+
+    if !touched_shards.is_empty() {
+        objects::sync_shard_dirs(db.paths(), &touched_shards)?;
+    }
+    if !db_updates.is_empty() {
+        db.set_emoticon_blobs_batch(&db_updates)?;
     }
 
     report.remaining = db
