@@ -76,9 +76,9 @@ ENV PATH="/opt/venv/bin:${PATH}" \
     WHISPER_THREADS=4 \
     GGML_VK_VISIBLE_DEVICES=0 \
     OCR_VERSION=PP-OCRv5 \
-    OCR_ENGINE=openvino \
-    OCR_WORKERS=4 \
-    OCR_INTRA_THREADS=2 \
+    OCR_ENGINE=onnxruntime \
+    OCR_WORKERS=8 \
+    OCR_INTRA_THREADS=1 \
     PORT=8788
 
 USER wxdb

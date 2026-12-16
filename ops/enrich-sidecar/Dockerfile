@@ -61,9 +61,9 @@ ENV WHISPER_MODEL=/models/ggml-large-v3-turbo-q5_0.bin \
     WHISPER_LANG=zh \
     WHISPER_THREADS=6 \
     OCR_VERSION=PP-OCRv5 \
-    OCR_ENGINE=openvino \
-    OCR_WORKERS=4 \
-    OCR_INTRA_THREADS=2 \
+    OCR_ENGINE=onnxruntime \
+    OCR_WORKERS=8 \
+    OCR_INTRA_THREADS=1 \
     PORT=8788
 
 USER wxdb
