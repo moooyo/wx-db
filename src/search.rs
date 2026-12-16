@@ -49,6 +49,8 @@ pub struct MessageSearchQuery {
 pub struct OrdMaps {
     pub room_map: HashMap<u64, String>,
     pub sender_map: HashMap<u64, String>,
+    /// True once a full `messages` distinct-sender fallback scan has been merged in.
+    pub is_complete: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -504,7 +506,7 @@ impl SearchReader {
         db: &ArchiveDb,
         q: &MessageSearchQuery,
     ) -> Result<MessageSearchResponse> {
-        execute_message_search(db, &self.messages, q, None)
+        execute_message_search(db, &self.messages, q, None, None)
     }
 
     pub fn search_messages_with_maps(
@@ -512,8 +514,9 @@ impl SearchReader {
         db: &ArchiveDb,
         q: &MessageSearchQuery,
         ord_maps: Option<&OrdMaps>,
+        on_full_fallback: Option<&mut dyn FnMut(&OrdMaps)>,
     ) -> Result<MessageSearchResponse> {
-        execute_message_search(db, &self.messages, q, ord_maps)
+        execute_message_search(db, &self.messages, q, ord_maps, on_full_fallback)
     }
 
     pub fn search_articles(
@@ -623,6 +626,7 @@ fn execute_message_search(
     reader: &LexicalReadOnly,
     q: &MessageSearchQuery,
     cached_maps: Option<&OrdMaps>,
+    on_full_fallback: Option<&mut dyn FnMut(&OrdMaps)>,
 ) -> Result<MessageSearchResponse> {
     let limit = if q.limit == 0 { 30 } else { q.limit };
     if q.same_image {
@@ -752,11 +756,15 @@ fn execute_message_search(
                 &owned_maps
             }
         };
-        let missing_any = room_raw.keys().any(|k| !maps.room_map.contains_key(k))
-            || sender_raw.keys().any(|k| !maps.sender_map.contains_key(k));
+        let missing_any = !maps.is_complete
+            && (room_raw.keys().any(|k| !maps.room_map.contains_key(k))
+                || sender_raw.keys().any(|k| !maps.sender_map.contains_key(k)));
         let fallback_maps;
         let resolved_maps = if missing_any {
             fallback_maps = load_ord_maps_full(db)?;
+            if let Some(cb) = on_full_fallback {
+                cb(&fallback_maps);
+            }
             &fallback_maps
         } else {
             maps
@@ -931,6 +939,7 @@ pub fn load_ord_maps_fast(db: &ArchiveDb) -> Result<OrdMaps> {
     Ok(OrdMaps {
         room_map,
         sender_map,
+        is_complete: false,
     })
 }
 
@@ -965,6 +974,7 @@ pub fn load_ord_maps_full(db: &ArchiveDb) -> Result<OrdMaps> {
             maps.sender_map.entry(stable_ord(&sender)).or_insert(sender);
         }
     }
+    maps.is_complete = true;
     Ok(maps)
 }
 

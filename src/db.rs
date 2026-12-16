@@ -150,7 +150,6 @@ CREATE TABLE message_attachments (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX idx_att_blob ON message_attachments (blob_sha256) WHERE blob_sha256 IS NOT NULL;
 CREATE INDEX idx_att_msg_role ON message_attachments (message_id, role);
-CREATE INDEX idx_att_role_msg ON message_attachments (role, message_id);
 
 CREATE TABLE articles (
     id             INTEGER PRIMARY KEY,
@@ -1708,7 +1707,6 @@ impl ArchiveDb {
     pub fn ensure_web_read_indexes(root: &Path) {
         const REQUIRED: &[&str] = &[
             "idx_att_msg_role",
-            "idx_att_role_msg",
             "idx_articles_updated",
             "idx_transfers_ts",
             "idx_transfers_kind_ts",
@@ -1727,8 +1725,16 @@ impl ArchiveDb {
                 )
                 .unwrap_or(false)
         });
+        let has_obsolete = ro
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_att_role_msg')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false);
         drop(ro);
-        if missing {
+        if missing || has_obsolete {
             let _ = Self::open(root);
         }
     }
@@ -2614,8 +2620,8 @@ impl ArchiveDb {
         let total: usize = self
             .conn
             .query_row(
-                "SELECT COUNT(*) FROM message_attachments ma
-                 JOIN messages m ON m.id = ma.message_id
+                "SELECT COUNT(*) FROM messages m
+                 CROSS JOIN message_attachments ma ON ma.message_id = m.id
                  WHERE m.room_id = ?1 AND ma.role = ?2",
                 params![room_id, role],
                 |r| r.get::<_, i64>(0),
@@ -2627,13 +2633,13 @@ impl ArchiveDb {
                         COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.sender),
                         ma.blob_sha256, ma.thumb_sha256, ma.filename, b.bytes,
                         ma.duration_ms, ma.width, ma.height
-                 FROM message_attachments ma
-                 JOIN messages m ON m.id = ma.message_id
+                 FROM messages m
+                 CROSS JOIN message_attachments ma ON ma.message_id = m.id
                  LEFT JOIN blobs b ON b.sha256 = ma.blob_sha256
                  LEFT JOIN contacts c ON c.handle = m.sender
                  WHERE m.room_id = ?1 AND ma.role = ?2
                    AND (m.sent_ts < ?3 OR (m.sent_ts = ?3 AND m.id < ?4))
-                 ORDER BY m.sent_ts DESC, m.id DESC
+                 ORDER BY m.sent_ts DESC, m.sort_seq DESC, m.id DESC
                  LIMIT ?5",
                 vec![
                     room_id.to_string().into(),
@@ -2648,12 +2654,12 @@ impl ArchiveDb {
                         COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.sender),
                         ma.blob_sha256, ma.thumb_sha256, ma.filename, b.bytes,
                         ma.duration_ms, ma.width, ma.height
-                 FROM message_attachments ma
-                 JOIN messages m ON m.id = ma.message_id
+                 FROM messages m
+                 CROSS JOIN message_attachments ma ON ma.message_id = m.id
                  LEFT JOIN blobs b ON b.sha256 = ma.blob_sha256
                  LEFT JOIN contacts c ON c.handle = m.sender
                  WHERE m.room_id = ?1 AND ma.role = ?2
-                 ORDER BY m.sent_ts DESC, m.id DESC
+                 ORDER BY m.sent_ts DESC, m.sort_seq DESC, m.id DESC
                  LIMIT ?3",
                 vec![
                     room_id.to_string().into(),
@@ -5416,7 +5422,7 @@ fn ensure_extensions(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_blobs_status ON blobs (status);
          CREATE INDEX IF NOT EXISTS idx_att_msg_role ON message_attachments (message_id, role);
-         CREATE INDEX IF NOT EXISTS idx_att_role_msg ON message_attachments (role, message_id);
+         DROP INDEX IF EXISTS idx_att_role_msg;
          CREATE INDEX IF NOT EXISTS idx_articles_updated ON articles (updated_ms DESC, id DESC);
          CREATE INDEX IF NOT EXISTS idx_transfers_ts ON transfers (begin_ts DESC);
          CREATE INDEX IF NOT EXISTS idx_transfers_kind_ts ON transfers (kind, begin_ts DESC);

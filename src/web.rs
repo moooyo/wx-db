@@ -194,7 +194,7 @@ impl WebState {
                 .ord_maps_cache
                 .read()
                 .expect("ord_maps_cache read lock");
-            if guard.0 == latest {
+            if guard.0 == latest || guard.1.is_complete {
                 return Arc::clone(&guard.1);
             }
         }
@@ -203,8 +203,20 @@ impl WebState {
             .ord_maps_cache
             .write()
             .expect("ord_maps_cache write lock");
+        if guard.1.is_complete {
+            return Arc::clone(&guard.1);
+        }
         *guard = (latest, Arc::clone(&fresh));
         fresh
+    }
+
+    fn store_complete_ord_maps(&self, db: &ArchiveDb, full: &search::OrdMaps) {
+        let latest = Self::contacts_latest_ms(db);
+        let mut guard = self
+            .ord_maps_cache
+            .write()
+            .expect("ord_maps_cache write lock");
+        *guard = (latest, Arc::new(full.clone()));
     }
 
     #[cfg(feature = "ledger")]
@@ -236,6 +248,17 @@ pub fn build_router(root: PathBuf) -> Result<Router> {
 /// Build the Axum router with optional bearer/cookie API token authentication.
 pub fn build_router_with_token(root: PathBuf, api_token: Option<String>) -> Result<Router> {
     let state = WebState::open(root, api_token)?;
+
+    // Warm complete sender/room ordinal lookup map once in the background so faceted searches
+    // never stall on a full `SELECT DISTINCT sender FROM messages` scan.
+    let warm_st = Arc::clone(&state);
+    tokio::task::spawn_blocking(move || {
+        if let Ok(db) = ArchiveDb::open_readonly(&warm_st.root) {
+            if let Ok(full) = search::load_ord_maps_full(&db) {
+                warm_st.store_complete_ord_maps(&db, &full);
+            }
+        }
+    });
 
     // Periodic 60-second lightweight reload to release deleted Tantivy segments even while idle.
     let bg = Arc::clone(&state);
@@ -1010,7 +1033,10 @@ async fn api_search(
                 )
                     .into_response();
             };
-            reader.search_messages_with_maps(&db, &q, ord_maps.as_deref())
+            let mut on_full = |full: &search::OrdMaps| {
+                st.store_complete_ord_maps(&db, full);
+            };
+            reader.search_messages_with_maps(&db, &q, ord_maps.as_deref(), Some(&mut on_full))
         };
 
         match result {

@@ -206,9 +206,10 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
     }
   }, [messages]);
 
-  // Load InfoPane content (members or media) only when pane is visible and tab matches room kind
+  // Load InfoPane content (members or media) once room metadata is ready, avoiding duplicate calls
   useEffect(() => {
     if (!roomId || (!infoOpen && !infoDrawerOpen)) return;
+    if (loadingRooms && !activeRoom) return;
     if (!infoTabs.some((t) => t.value === infoTab)) return;
     let alive = true;
     if (infoTab === 'members') {
@@ -223,7 +224,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
     return () => {
       alive = false;
     };
-  }, [roomId, infoTab, infoOpen, infoDrawerOpen, activeKind]);
+  }, [roomId, infoTab, infoOpen, infoDrawerOpen, loadingRooms]);
 
   const loadOlder = async () => {
     if (loadingOlder || !hasOlder || !roomId || messages.length === 0) return;

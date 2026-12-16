@@ -209,6 +209,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
             ...common,
             limit: urlScope === 'all' ? 5 : 30,
             relevance: urlRel ? 'true' : '',
+            facets: urlScope === 'all' ? 'false' : '',
           })}`
         )
           .then((r) => {
