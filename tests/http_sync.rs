@@ -15,7 +15,14 @@ async fn spawn_server(
     api_token: Option<String>,
     sync_token: Option<String>,
 ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
-    let app = web::build_router_with_tokens(root, api_token, sync_token)?;
+    let app = web::build_router_with_config(
+        root,
+        web::WebConfig {
+            api_token,
+            sync_token,
+            search_flush_interval: Some(std::time::Duration::ZERO),
+        },
+    )?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let handle = tokio::spawn(async move {

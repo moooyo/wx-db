@@ -79,6 +79,16 @@ export async function apiJson(url, opts = {}) {
   return resp.json();
 }
 
+export async function apiBlobRefsBatch(shas, { signal } = {}) {
+  const unique = Array.from(new Set((shas || []).filter(Boolean))).slice(0, 64);
+  if (unique.length === 0) return { refs: {} };
+  return apiJson('/api/blobs/refs-batch', {
+    method: 'POST',
+    body: { shas: unique },
+    signal,
+  });
+}
+
 export function qs(obj) {
   const sp = new URLSearchParams();
   Object.entries(obj || {}).forEach(([k, v]) => {

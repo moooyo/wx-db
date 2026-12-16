@@ -12,6 +12,7 @@ import {
   ExternalLink,
 } from 'lucide-preact';
 import {
+  apiBlobRefsBatch,
   apiJson,
   blobUrl,
   fmtBytes,
@@ -73,6 +74,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
   const urlRel = params.get('relevance') === '1';
 
   const [inputVal, setInputVal] = useState(urlQ);
+  const [isComposing, setIsComposing] = useState(false);
   const [focused, setFocused] = useState(false);
   const [counts, setCounts] = useState(null);
   const [msgRes, setMsgRes] = useState(null);
@@ -97,6 +99,8 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
   const inputRef = useRef(null);
   const searchReqSeqRef = useRef(0);
   const loadingMoreRef = useRef(false);
+  const loadMoreAbortRef = useRef(null);
+  const blobRefCountsRef = useRef({});
 
   useEffect(() => {
     setInputVal(urlQ);
@@ -151,16 +155,42 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
     inputVal.trim() || urlRoom || urlSender || urlMonth || urlAfter || urlBefore || urlKind || urlHasImage
   );
 
-  // Sync typed input into URL with 150ms debounce
+  const fetchMissingBlobRefCounts = (hits, signal) => {
+    const shas = [];
+    const seen = new Set();
+    for (const h of (hits || []).slice(0, 12)) {
+      const sha = h.attachment?.blob_sha256;
+      if (sha && !seen.has(sha) && blobRefCountsRef.current[sha] == null) {
+        seen.add(sha);
+        shas.push(sha);
+      }
+    }
+    if (shas.length === 0) return;
+    apiBlobRefsBatch(shas, { signal })
+      .then((res) => {
+        if (signal?.aborted) return;
+        const refsMap = res?.refs || {};
+        const patch = {};
+        for (const sha of shas) {
+          const cnt = (refsMap[sha] || []).length;
+          blobRefCountsRef.current[sha] = cnt;
+          patch[sha] = cnt;
+        }
+        setBlobRefCounts((prev) => ({ ...prev, ...patch }));
+      })
+      .catch(() => {});
+  };
+
+  // Sync typed input into URL with 220ms debounce, paused during IME composition
   useEffect(() => {
-    if (inputVal === urlQ) return;
+    if (isComposing || inputVal === urlQ) return;
     const t = setTimeout(() => {
       updateUrl({ q: inputVal }, { replace: true });
-    }, 150);
+    }, 220);
     return () => clearTimeout(t);
-  }, [inputVal]);
+  }, [inputVal, isComposing, urlQ]);
 
-  // Execute search queries whenever URL parameters change
+  // Fetch scope counts only when query or filter criteria change (not when switching scope tabs)
   useEffect(() => {
     if (
       !urlQ.trim() &&
@@ -173,12 +203,67 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
       !urlHasImage
     ) {
       setCounts(null);
+      return;
+    }
+
+    let alive = true;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const { q: parsedQ, exclude } = parseQueryInput(urlQ);
+    const excludeStr = exclude.join(' ');
+    const monthBounds = monthToUnixRange(urlMonth);
+    const after = urlAfter ?? monthBounds.after;
+    const before = urlBefore ?? monthBounds.before;
+
+    const common = {
+      q: parsedQ,
+      room: urlRoom,
+      sender: urlSender,
+      after,
+      before,
+      kind: urlKind,
+      has_image: urlHasImage ? 'true' : '',
+      exclude: excludeStr,
+    };
+
+    apiJson(`/api/search/counts${qs(common)}`, { signal })
+      .then((c) => alive && setCounts(c))
+      .catch((e) => {
+        if (alive && e?.name !== 'AbortError' && e.status === 503) {
+          setIndexUnavailable(true);
+        }
+      });
+
+    return () => {
+      alive = false;
+      controller.abort();
+    };
+  }, [urlQ, urlRoom, urlSender, urlMonth, urlAfter, urlBefore, urlKind, urlHasImage]);
+
+  // Execute active-scope search queries whenever URL parameters change
+  useEffect(() => {
+    if (loadMoreAbortRef.current) {
+      loadMoreAbortRef.current.abort();
+      loadMoreAbortRef.current = null;
+    }
+    if (
+      !urlQ.trim() &&
+      !urlRoom &&
+      !urlSender &&
+      !urlMonth &&
+      !urlAfter &&
+      !urlBefore &&
+      !urlKind &&
+      !urlHasImage
+    ) {
       setMsgRes(null);
       setIndexUnavailable(false);
       return;
     }
 
     let alive = true;
+    const controller = new AbortController();
+    const { signal } = controller;
     searchReqSeqRef.current += 1;
     loadingMoreRef.current = false;
     setLoadingMoreScope(null);
@@ -203,13 +288,6 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
       exclude: excludeStr,
     };
 
-    // Fetch scope counts asynchronously without blocking main content
-    apiJson(`/api/search/counts${qs(common)}`)
-      .then((c) => alive && setCounts(c))
-      .catch((e) => {
-        if (alive && e.status === 503) setIndexUnavailable(true);
-      });
-
     const jobs = [];
     if (urlScope === 'all' || urlScope === 'messages') {
       jobs.push(
@@ -219,7 +297,8 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
             limit: urlScope === 'all' ? 5 : 30,
             relevance: urlRel ? 'true' : '',
             facets: urlScope === 'all' ? 'false' : '',
-          })}`
+          })}`,
+          { signal }
         )
           .then((r) => {
             if (!alive) return;
@@ -232,13 +311,13 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
             }
           })
           .catch((e) => {
-            if (alive && e.status === 503) setIndexUnavailable(true);
+            if (alive && e?.name !== 'AbortError' && e.status === 503) setIndexUnavailable(true);
           })
       );
     }
     if (urlScope === 'all' || urlScope === 'contacts') {
       jobs.push(
-        apiJson(`/api/directory${qs({ q: parsedQ, room: urlRoom, limit: 30 })}`)
+        apiJson(`/api/directory${qs({ q: parsedQ, room: urlRoom, limit: 30 })}`, { signal })
           .then((d) => alive && setDirRes(d || { people: [], rooms: [] }))
           .catch(() => {})
       );
@@ -259,23 +338,11 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
             facets: urlScope === 'all' ? 'false' : '',
           };
       jobs.push(
-        apiJson(`/api/search${qs(imgParams)}`)
+        apiJson(`/api/search${qs(imgParams)}`, { signal })
           .then((r) => {
             if (!alive) return;
             setImgRes(r);
-            // Fetch ref counts lazily for unique visible image hits
-            const seenShas = new Set();
-            (r?.hits || []).slice(0, 12).forEach((h) => {
-              const sha = h.attachment?.blob_sha256;
-              if (sha && !seenShas.has(sha) && blobRefCounts[sha] == null) {
-                seenShas.add(sha);
-                apiJson(`/api/blobs/${sha}/refs`)
-                  .then((refs) =>
-                    setBlobRefCounts((prev) => ({ ...prev, [sha]: (refs || []).length }))
-                  )
-                  .catch(() => {});
-              }
-            });
+            fetchMissingBlobRefCounts(r?.hits, signal);
           })
           .catch(() => {})
       );
@@ -288,7 +355,8 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
             kind: 'file',
             limit: urlScope === 'all' ? 4 : 30,
             facets: urlScope === 'all' ? 'false' : '',
-          })}`
+          })}`,
+          { signal }
         )
           .then((r) => alive && setFileRes(r))
           .catch(() => {})
@@ -303,7 +371,8 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
             after,
             before,
             limit: urlScope === 'all' ? 4 : 25,
-          })}`
+          })}`,
+          { signal }
         )
           .then((r) => alive && setMomRes(r))
           .catch(() => {})
@@ -317,7 +386,8 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
             after,
             before,
             limit: urlScope === 'all' ? 4 : 25,
-          })}`
+          })}`,
+          { signal }
         )
           .then((r) => alive && setArtRes(r))
           .catch(() => {})
@@ -326,10 +396,10 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
     if (urlScope === 'all' || urlScope === 'ledger') {
       jobs.push(
         Promise.all([
-          apiJson(`/api/transfers${qs({ q: parsedQ, after, before, limit: 20 })}`).catch(() => ({
+          apiJson(`/api/transfers${qs({ q: parsedQ, after, before, limit: 20 })}`, { signal }).catch(() => ({
             items: [],
           })),
-          apiJson(`/api/ledger/entries${qs({ q: parsedQ, limit: 20 })}`).catch(() => ({
+          apiJson(`/api/ledger/entries${qs({ q: parsedQ, limit: 20 })}`, { signal }).catch(() => ({
             items: [],
           })),
         ]).then(([tr, le]) => alive && setLedRes({ transfers: tr.items || [], entries: le.items || [] }))
@@ -339,6 +409,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
     Promise.all(jobs).finally(() => alive && setLoading(false));
     return () => {
       alive = false;
+      controller.abort();
     };
   }, [urlQ, urlRoom, urlSender, urlMonth, urlAfter, urlBefore, urlKind, urlHasImage, urlScope, urlRel]);
 
@@ -425,7 +496,11 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
     const seen = new Set((prev?.hits || []).map((h) => h.id));
     const fresh = (more?.hits || []).filter((h) => !seen.has(h.id));
     return {
+      ...prev,
       ...more,
+      total: more?.total || prev?.total || 0,
+      facets: prev?.facets || more?.facets,
+      facet_titles: prev?.facet_titles || more?.facet_titles,
       hits: [...(prev?.hits || []), ...fresh],
     };
   };
@@ -450,6 +525,13 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
     setLoadingMoreScope(scope);
     setMoreErrorScope(null);
 
+    if (loadMoreAbortRef.current) {
+      loadMoreAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    loadMoreAbortRef.current = controller;
+    const { signal } = controller;
+
     const { q: parsedQ, exclude } = parseQueryInput(urlQ);
     const excludeStr = exclude.join(' ');
     const mb = monthToUnixRange(urlMonth);
@@ -471,8 +553,10 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
             exclude: excludeStr,
             limit: 30,
             relevance: urlRel ? 'true' : '',
+            facets: 'false',
             cursor,
-          })}`
+          })}`,
+          { signal }
         );
         if (reqSeq !== searchReqSeqRef.current) return;
         setMsgRes((prev) => mergeHits(prev, more));
@@ -489,23 +573,14 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
             has_image: hasTextQ ? '' : 'true',
             exclude: excludeStr,
             limit: 24,
+            facets: 'false',
             cursor,
-          })}`
+          })}`,
+          { signal }
         );
         if (reqSeq !== searchReqSeqRef.current) return;
         setImgRes((prev) => mergeHits(prev, more));
-        const seenShas = new Set();
-        (more?.hits || []).slice(0, 12).forEach((h) => {
-          const sha = h.attachment?.blob_sha256;
-          if (sha && !seenShas.has(sha) && blobRefCounts[sha] == null) {
-            seenShas.add(sha);
-            apiJson(`/api/blobs/${sha}/refs`)
-              .then((refs) =>
-                setBlobRefCounts((prev) => ({ ...prev, [sha]: (refs || []).length }))
-              )
-              .catch(() => {});
-          }
-        });
+        fetchMissingBlobRefCounts(more?.hits, signal);
       } else if (scope === 'files') {
         const more = await apiJson(
           `/api/search${qs({
@@ -517,8 +592,10 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
             kind: 'file',
             exclude: excludeStr,
             limit: 30,
+            facets: 'false',
             cursor,
-          })}`
+          })}`,
+          { signal }
         );
         if (reqSeq !== searchReqSeqRef.current) return;
         setFileRes((prev) => mergeHits(prev, more));
@@ -531,7 +608,8 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
             before,
             limit: 25,
             cursor,
-          })}`
+          })}`,
+          { signal }
         );
         if (reqSeq !== searchReqSeqRef.current) return;
         setMomRes((prev) => mergeHits(prev, more));
@@ -543,13 +621,16 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
             before,
             limit: 25,
             cursor,
-          })}`
+          })}`,
+          { signal }
         );
         if (reqSeq !== searchReqSeqRef.current) return;
         setArtRes((prev) => mergeHits(prev, more));
       }
-    } catch {
-      if (reqSeq === searchReqSeqRef.current) setMoreErrorScope(scope);
+    } catch (e) {
+      if (e?.name !== 'AbortError' && reqSeq === searchReqSeqRef.current) {
+        setMoreErrorScope(scope);
+      }
     } finally {
       if (reqSeq === searchReqSeqRef.current) {
         loadingMoreRef.current = false;
@@ -715,8 +796,14 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
               aria-label="全局检索"
               onFocus={() => setFocused(true)}
               onBlur={() => setTimeout(() => setFocused(false), 160)}
+              onCompositionStart={() => setIsComposing(true)}
+              onCompositionEnd={(e) => {
+                setIsComposing(false);
+                setInputVal(e.currentTarget.value);
+              }}
               onInput={(e) => setInputVal(e.currentTarget.value)}
               onKeyDown={(e) => {
+                if (e.isComposing || isComposing) return;
                 if (e.key === 'Backspace' && !inputVal && tokens.length > 0) {
                   removeToken(tokens[tokens.length - 1].key);
                 } else if (e.key === 'Enter') {

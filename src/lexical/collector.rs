@@ -52,6 +52,13 @@ fn format_month_key(ym: i32) -> String {
 /// Default per-query memory budget for dense per-segment room counter arrays (256 KiB).
 pub const DEFAULT_DENSE_BUDGET_BYTES: usize = 256 * 1024;
 
+/// Bitmask flags controlling which facet dimensions a collector computes.
+pub(crate) const FACET_NONE: u8 = 0;
+pub(crate) const FACET_ROOM: u8 = 1;
+pub(crate) const FACET_SENDER: u8 = 2;
+pub(crate) const FACET_MONTH: u8 = 4;
+pub(crate) const FACET_ALL: u8 = FACET_ROOM | FACET_SENDER | FACET_MONTH;
+
 /// Hard cap on dense array slots per segment even if a caller passes a larger budget.
 const MAX_DENSE_SLOTS_PER_SEGMENT: usize = 65_536;
 
@@ -295,10 +302,11 @@ pub struct ChronoSegmentFruit {
     winners: Vec<ChronoWinner>,
 }
 
-/// No-score collector returning exact totals, exact room/sender/month facets, and deterministic
+/// No-score collector returning exact totals, requested room/sender/month facets, and deterministic
 /// chronological top-K hits ordered descending by `(event_time, timeline_order, root_key)`.
 pub struct ChronologicalFacetCollector {
     pub before_key: Option<(i64, i64, u64)>,
+    pub facet_mask: u8,
     limit: usize,
     fixed_room: Option<u64>,
     max_dense_slots: usize,
@@ -313,6 +321,7 @@ impl ChronologicalFacetCollector {
     ) -> Self {
         Self {
             before_key: None,
+            facet_mask: FACET_ALL,
             limit,
             fixed_room,
             max_dense_slots: max_dense_slots_for_query(dense_budget_bytes, num_segments),
@@ -323,13 +332,14 @@ impl ChronologicalFacetCollector {
 pub struct ChronologicalSegmentCollector {
     before_key: Option<(i64, i64, u64)>,
     limit: usize,
-    room_col: Column<u64>,
-    sender_col: Column<u64>,
-    time_col: Column<i64>,
+    want_month: bool,
+    room_col: Option<Column<u64>>,
+    sender_col: Option<Column<u64>>,
+    time_col: Option<Column<i64>>,
     order_col: Column<i64>,
     key_col: Column<u64>,
     version_col: Column<u64>,
-    counter: RoomCounter,
+    counter: Option<RoomCounter>,
     sender_counts: HashMap<u64, u32, BuildFxHasher>,
     month_counts: HashMap<i32, u32, BuildFxHasher>,
     total: u64,
@@ -347,22 +357,40 @@ impl Collector for ChronologicalFacetCollector {
         reader: &SegmentReader,
     ) -> tantivy::Result<Self::Child> {
         let ff = reader.fast_fields();
-        let room_col = ff.u64(FIELD_ROOM_ORD)?;
-        let sender_col = ff.u64(FIELD_SENDER_ORD)?;
-        let time_col = ff.i64(FIELD_EVENT_TIME)?;
+        let want_room = (self.facet_mask & FACET_ROOM) != 0;
+        let want_sender = (self.facet_mask & FACET_SENDER) != 0;
+        let want_month = (self.facet_mask & FACET_MONTH) != 0;
+
+        let (room_col, counter) = if want_room {
+            let col = ff.u64(FIELD_ROOM_ORD)?;
+            let ctr = RoomCounter::new(
+                self.fixed_room,
+                &col,
+                reader.num_docs() > 0,
+                self.max_dense_slots,
+            );
+            (Some(col), Some(ctr))
+        } else {
+            (None, None)
+        };
+        let sender_col = if want_sender {
+            Some(ff.u64(FIELD_SENDER_ORD)?)
+        } else {
+            None
+        };
+        let time_col = if want_month || self.limit > 0 {
+            Some(ff.i64(FIELD_EVENT_TIME)?)
+        } else {
+            None
+        };
         let order_col = ff.i64(FIELD_TIMELINE_ORDER)?;
         let key_col = ff.u64(FIELD_ROOT_KEY)?;
         let version_col = ff.u64(FIELD_SEARCH_VERSION)?;
-        let counter = RoomCounter::new(
-            self.fixed_room,
-            &room_col,
-            reader.num_docs() > 0,
-            self.max_dense_slots,
-        );
 
         Ok(ChronologicalSegmentCollector {
             before_key: self.before_key,
             limit: self.limit,
+            want_month,
             room_col,
             sender_col,
             time_col,
@@ -439,14 +467,25 @@ impl SegmentCollector for ChronologicalSegmentCollector {
     #[inline]
     fn collect(&mut self, doc: DocId, _score: Score) {
         self.total += 1;
-        self.counter.record(doc, &self.room_col);
-        if let Some(sender) = self.sender_col.first(doc) {
-            *self.sender_counts.entry(sender).or_insert(0) += 1;
+        if let (Some(counter), Some(room_col)) = (&mut self.counter, &self.room_col) {
+            counter.record(doc, room_col);
         }
-        let time = self.time_col.first(doc).unwrap_or(i64::MIN);
-        if let Some(ym) = unix_secs_to_month_key(time) {
-            *self.month_counts.entry(ym).or_insert(0) += 1;
+        if let Some(sender_col) = &self.sender_col {
+            if let Some(sender) = sender_col.first(doc) {
+                *self.sender_counts.entry(sender).or_insert(0) += 1;
+            }
         }
+        let time = if let Some(time_col) = &self.time_col {
+            let t = time_col.first(doc).unwrap_or(i64::MIN);
+            if self.want_month {
+                if let Some(ym) = unix_secs_to_month_key(t) {
+                    *self.month_counts.entry(ym).or_insert(0) += 1;
+                }
+            }
+            t
+        } else {
+            i64::MIN
+        };
 
         if self.limit == 0 {
             return;
@@ -521,7 +560,10 @@ impl SegmentCollector for ChronologicalSegmentCollector {
         ChronoSegmentFruit {
             total: self.total,
             eligible_total: self.eligible_total,
-            room_pairs: self.counter.into_pairs(),
+            room_pairs: self
+                .counter
+                .map(RoomCounter::into_pairs)
+                .unwrap_or_default(),
             sender_pairs: self
                 .sender_counts
                 .into_iter()
@@ -623,10 +665,11 @@ pub struct RelSegmentFruit {
     winners: Vec<RelWinner>,
 }
 
-/// Relevance collector returning exact totals, exact room/sender/month facets, and top-K hits ordered
+/// Relevance collector returning exact totals, requested room/sender/month facets, and top-K hits ordered
 /// descending by `(score, event_time, timeline_order, root_key)`.
 pub struct RelevanceFacetCollector {
     pub before_rel: Option<(u32, i64, i64, u64)>,
+    pub facet_mask: u8,
     limit: usize,
     fixed_room: Option<u64>,
     max_dense_slots: usize,
@@ -641,6 +684,7 @@ impl RelevanceFacetCollector {
     ) -> Self {
         Self {
             before_rel: None,
+            facet_mask: FACET_ALL,
             limit,
             fixed_room,
             max_dense_slots: max_dense_slots_for_query(dense_budget_bytes, num_segments),
@@ -651,13 +695,14 @@ impl RelevanceFacetCollector {
 pub struct RelevanceSegmentCollector {
     before_rel: Option<(OrderedScore, i64, i64, u64)>,
     limit: usize,
-    room_col: Column<u64>,
-    sender_col: Column<u64>,
-    time_col: Column<i64>,
+    want_month: bool,
+    room_col: Option<Column<u64>>,
+    sender_col: Option<Column<u64>>,
+    time_col: Option<Column<i64>>,
     order_col: Column<i64>,
     key_col: Column<u64>,
     version_col: Column<u64>,
-    counter: RoomCounter,
+    counter: Option<RoomCounter>,
     sender_counts: HashMap<u64, u32, BuildFxHasher>,
     month_counts: HashMap<i32, u32, BuildFxHasher>,
     total: u64,
@@ -675,24 +720,42 @@ impl Collector for RelevanceFacetCollector {
         reader: &SegmentReader,
     ) -> tantivy::Result<Self::Child> {
         let ff = reader.fast_fields();
-        let room_col = ff.u64(FIELD_ROOM_ORD)?;
-        let sender_col = ff.u64(FIELD_SENDER_ORD)?;
-        let time_col = ff.i64(FIELD_EVENT_TIME)?;
+        let want_room = (self.facet_mask & FACET_ROOM) != 0;
+        let want_sender = (self.facet_mask & FACET_SENDER) != 0;
+        let want_month = (self.facet_mask & FACET_MONTH) != 0;
+
+        let (room_col, counter) = if want_room {
+            let col = ff.u64(FIELD_ROOM_ORD)?;
+            let ctr = RoomCounter::new(
+                self.fixed_room,
+                &col,
+                reader.num_docs() > 0,
+                self.max_dense_slots,
+            );
+            (Some(col), Some(ctr))
+        } else {
+            (None, None)
+        };
+        let sender_col = if want_sender {
+            Some(ff.u64(FIELD_SENDER_ORD)?)
+        } else {
+            None
+        };
+        let time_col = if want_month || self.limit > 0 {
+            Some(ff.i64(FIELD_EVENT_TIME)?)
+        } else {
+            None
+        };
         let order_col = ff.i64(FIELD_TIMELINE_ORDER)?;
         let key_col = ff.u64(FIELD_ROOT_KEY)?;
         let version_col = ff.u64(FIELD_SEARCH_VERSION)?;
-        let counter = RoomCounter::new(
-            self.fixed_room,
-            &room_col,
-            reader.num_docs() > 0,
-            self.max_dense_slots,
-        );
 
         Ok(RelevanceSegmentCollector {
             before_rel: self
                 .before_rel
                 .map(|(sb, t, o, k)| (OrderedScore(f32::from_bits(sb)), t, o, k)),
             limit: self.limit,
+            want_month,
             room_col,
             sender_col,
             time_col,
@@ -776,14 +839,25 @@ impl SegmentCollector for RelevanceSegmentCollector {
     #[inline]
     fn collect(&mut self, doc: DocId, score: Score) {
         self.total += 1;
-        self.counter.record(doc, &self.room_col);
-        if let Some(sender) = self.sender_col.first(doc) {
-            *self.sender_counts.entry(sender).or_insert(0) += 1;
+        if let (Some(counter), Some(room_col)) = (&mut self.counter, &self.room_col) {
+            counter.record(doc, room_col);
         }
-        let time = self.time_col.first(doc).unwrap_or(i64::MIN);
-        if let Some(ym) = unix_secs_to_month_key(time) {
-            *self.month_counts.entry(ym).or_insert(0) += 1;
+        if let Some(sender_col) = &self.sender_col {
+            if let Some(sender) = sender_col.first(doc) {
+                *self.sender_counts.entry(sender).or_insert(0) += 1;
+            }
         }
+        let time = if let Some(time_col) = &self.time_col {
+            let t = time_col.first(doc).unwrap_or(i64::MIN);
+            if self.want_month {
+                if let Some(ym) = unix_secs_to_month_key(t) {
+                    *self.month_counts.entry(ym).or_insert(0) += 1;
+                }
+            }
+            t
+        } else {
+            i64::MIN
+        };
 
         if self.limit == 0 {
             return;
@@ -876,7 +950,10 @@ impl SegmentCollector for RelevanceSegmentCollector {
         RelSegmentFruit {
             total: self.total,
             eligible_total: self.eligible_total,
-            room_pairs: self.counter.into_pairs(),
+            room_pairs: self
+                .counter
+                .map(RoomCounter::into_pairs)
+                .unwrap_or_default(),
             sender_pairs: self
                 .sender_counts
                 .into_iter()

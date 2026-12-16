@@ -77,9 +77,13 @@ struct ProfileMeta {
 #[derive(Debug, Default)]
 pub struct ContactIndex {
     aliases: Vec<IndexedAlias>,
+    /// Inverted index: `handle -> indices into aliases`.
+    aliases_by_handle: HashMap<String, Vec<usize>>,
     profiles: HashMap<String, ProfileMeta>,
     /// `member_id -> Vec<(room_id, Option<room_nickname>)>`
     member_rooms: HashMap<String, Vec<(String, Option<String>)>>,
+    /// Inverted index: `room_id -> Vec<(member_id, Option<room_nickname>)>`
+    room_members_by_room: HashMap<String, Vec<(String, Option<String>)>>,
     /// `room_id -> member_count`
     room_member_counts: HashMap<String, usize>,
     /// Handles that have at least one message as `messages.room_id`
@@ -201,6 +205,8 @@ impl ContactIndex {
         }
 
         let mut member_rooms: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
+        let mut room_members_by_room: HashMap<String, Vec<(String, Option<String>)>> =
+            HashMap::new();
         let mut room_member_counts: HashMap<String, usize> = HashMap::new();
         if let Ok(mut stmt) = conn.prepare(
             "SELECT room_id, member_id, display_name FROM room_members ORDER BY room_id, member_id",
@@ -236,12 +242,24 @@ impl ContactIndex {
                             },
                         );
                     }
+                    room_members_by_room
+                        .entry(room_id.clone())
+                        .or_default()
+                        .push((member_id.clone(), clean_nick.clone()));
                     member_rooms
                         .entry(member_id)
                         .or_default()
                         .push((room_id, clean_nick));
                 }
             }
+        }
+
+        let mut aliases_by_handle: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, alias) in aliases.iter().enumerate() {
+            aliases_by_handle
+                .entry(alias.handle.clone())
+                .or_default()
+                .push(idx);
         }
 
         let mut active_rooms = HashSet::new();
@@ -271,8 +289,10 @@ impl ContactIndex {
 
         Ok(Self {
             aliases,
+            aliases_by_handle,
             profiles,
             member_rooms,
+            room_members_by_room,
             room_member_counts,
             active_rooms,
             max_updated_ms,
@@ -433,80 +453,90 @@ impl ContactIndex {
                 .map(|p| p.display_name.clone())
                 .unwrap_or_else(|| target_room.to_string());
             let mut people = Vec::new();
-            for (handle, rooms) in &self.member_rooms {
-                let Some((_, rnick)) = rooms.iter().find(|(r, _)| r == target_room) else {
-                    continue;
-                };
-                let prof = self.profiles.get(handle);
-                let display_name = prof
-                    .map(|p| p.display_name.clone())
-                    .or_else(|| rnick.clone())
-                    .unwrap_or_else(|| handle.clone());
-                let avatar_sha256 = prof.and_then(|p| p.avatar_sha256.clone());
-                let dm_room_id = self
-                    .active_rooms
-                    .contains(handle)
-                    .then(|| handle.clone());
+            if let Some(members) = self.room_members_by_room.get(target_room) {
+                for (handle, rnick) in members {
+                    let prof = self.profiles.get(handle);
+                    let display_name = prof
+                        .map(|p| p.display_name.clone())
+                        .or_else(|| rnick.clone())
+                        .unwrap_or_else(|| handle.clone());
+                    let avatar_sha256 = prof.and_then(|p| p.avatar_sha256.clone());
+                    let dm_room_id = self.active_rooms.contains(handle).then(|| handle.clone());
 
-                if raw.is_empty() {
-                    let matched = match rnick {
-                        Some(n) => DirectoryMatch {
-                            field: "room_nickname".into(),
-                            text: n.clone(),
-                            room_id: Some(target_room.to_string()),
-                            room_title: Some(room_title.clone()),
-                        },
-                        None => DirectoryMatch {
-                            field: "name".into(),
-                            text: display_name.clone(),
-                            room_id: Some(target_room.to_string()),
-                            room_title: Some(room_title.clone()),
-                        },
-                    };
-                    people.push((0u8, DirectoryPerson {
-                        handle: handle.clone(),
-                        display_name,
-                        avatar_sha256,
-                        dm_room_id,
-                        matched,
-                    }));
-                    continue;
-                }
+                    if raw.is_empty() {
+                        let matched = match rnick {
+                            Some(n) => DirectoryMatch {
+                                field: "room_nickname".into(),
+                                text: n.clone(),
+                                room_id: Some(target_room.to_string()),
+                                room_title: Some(room_title.clone()),
+                            },
+                            None => DirectoryMatch {
+                                field: "name".into(),
+                                text: display_name.clone(),
+                                room_id: Some(target_room.to_string()),
+                                room_title: Some(room_title.clone()),
+                            },
+                        };
+                        people.push((
+                            0u8,
+                            DirectoryPerson {
+                                handle: handle.clone(),
+                                display_name,
+                                avatar_sha256,
+                                dm_room_id,
+                                matched,
+                            },
+                        ));
+                        continue;
+                    }
 
-                let mut best_hit: Option<(u8, DirectoryMatch)> = None;
-                for a in self
-                    .aliases
-                    .iter()
-                    .filter(|a| a.handle == *handle && (a.room_id.is_empty() || a.room_id == target_room))
-                {
-                    if let Some(tier) = eval_tier(a, raw, &lit_q, &py_q, allow_phonetic) {
-                        let field = if tier >= 2 && a.room_id.is_empty() && !matches!(a.field, "label" | "signature") {
-                            "pinyin".to_string()
-                        } else {
-                            a.field.to_string()
-                        };
-                        let m = DirectoryMatch {
-                            field,
-                            text: a.name.clone(),
-                            room_id: Some(target_room.to_string()),
-                            room_title: Some(room_title.clone()),
-                        };
-                        if best_hit.as_ref().is_none_or(|b| tier < b.0) {
-                            best_hit = Some((tier, m));
+                    let mut best_hit: Option<(u8, DirectoryMatch)> = None;
+                    if let Some(alias_idxs) = self.aliases_by_handle.get(handle) {
+                        for &idx in alias_idxs {
+                            let a = &self.aliases[idx];
+                            if !a.room_id.is_empty() && a.room_id != target_room {
+                                continue;
+                            }
+                            if let Some(tier) = eval_tier(a, raw, &lit_q, &py_q, allow_phonetic) {
+                                let field = if tier >= 2
+                                    && a.room_id.is_empty()
+                                    && !matches!(a.field, "label" | "signature")
+                                {
+                                    "pinyin".to_string()
+                                } else {
+                                    a.field.to_string()
+                                };
+                                let m = DirectoryMatch {
+                                    field,
+                                    text: a.name.clone(),
+                                    room_id: Some(target_room.to_string()),
+                                    room_title: Some(room_title.clone()),
+                                };
+                                if best_hit.as_ref().is_none_or(|b| tier < b.0) {
+                                    best_hit = Some((tier, m));
+                                }
+                            }
                         }
                     }
-                }
-                if let Some((tier, matched)) = best_hit {
-                    people.push((tier, DirectoryPerson {
-                        handle: handle.clone(),
-                        display_name,
-                        avatar_sha256,
-                        dm_room_id,
-                        matched,
-                    }));
+                    if let Some((tier, matched)) = best_hit {
+                        people.push((
+                            tier,
+                            DirectoryPerson {
+                                handle: handle.clone(),
+                                display_name,
+                                avatar_sha256,
+                                dm_room_id,
+                                matched,
+                            },
+                        ));
+                    }
                 }
             }
-            people.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.display_name.cmp(&b.1.display_name)));
+            people.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.display_name.cmp(&b.1.display_name))
+            });
             people.truncate(lim);
             return DirectoryResponse {
                 people: people.into_iter().map(|(_, p)| p).collect(),

@@ -15,7 +15,10 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     db::{now_ms, ArchiveDb, ArchivePaths},
-    lexical::{self, Document, Lexical, LexicalReadOnly, Passage, Query},
+    lexical::{
+        self, Document, Lexical, LexicalReadOnly, Passage, Query, FACET_MONTH, FACET_NONE,
+        FACET_ROOM, FACET_SENDER,
+    },
 };
 
 const SAME_IMAGE_CANDIDATE_CAP: usize = 2_048;
@@ -172,7 +175,7 @@ pub fn ensure_index_dir(paths: &ArchivePaths, epoch: &str) -> Result<PathBuf> {
         if target.join("messages").is_dir() && target.join("articles").is_dir() {
             if !target.join("moments").is_dir() {
                 fs::create_dir_all(target.join("moments"))?;
-                let _ = Lexical::open(&target.join("moments"), epoch)?;
+                let _ = Lexical::open_incremental(&target.join("moments"), epoch)?;
             }
             return Ok(target);
         }
@@ -183,9 +186,9 @@ pub fn ensure_index_dir(paths: &ArchivePaths, epoch: &str) -> Result<PathBuf> {
     fs::create_dir_all(dir.join("messages"))?;
     fs::create_dir_all(dir.join("articles"))?;
     fs::create_dir_all(dir.join("moments"))?;
-    let _ = Lexical::open(&dir.join("messages"), epoch)?;
-    let _ = Lexical::open(&dir.join("articles"), epoch)?;
-    let _ = Lexical::open(&dir.join("moments"), epoch)?;
+    let _ = Lexical::open_incremental(&dir.join("messages"), epoch)?;
+    let _ = Lexical::open_incremental(&dir.join("articles"), epoch)?;
+    let _ = Lexical::open_incremental(&dir.join("moments"), epoch)?;
     atomic_swap_symlink(&link, Path::new(&dir_name))?;
     Ok(dir)
 }
@@ -203,9 +206,18 @@ pub fn resolve_active_dir(paths: &ArchivePaths) -> Result<PathBuf> {
 }
 
 const INDEX_CHUNK_SIZE: usize = 50_000;
+const SQL_IN_CHUNK_SIZE: usize = 500;
 
-/// Drain all rows from `index_dirty` into Tantivy incrementally in bounded chunks (caller holds `write.lock`).
+/// Drain all rows from `index_dirty` into Tantivy incrementally in bounded chunks (caller holds `write.lock`),
+/// running full multi-band segment compaction.
 pub fn sync_dirty(db: &ArchiveDb) -> Result<usize> {
+    sync_dirty_opts(db, true)
+}
+
+/// Drain all rows from `index_dirty` into Tantivy using a lightweight single-thread incremental
+/// writer (15 MiB heap, no `IndexReader` open/reload). When `run_heavy_compaction` is false,
+/// only Band 0 tiny-segment compaction runs so synchronous HTTP flushes stay fast.
+pub fn sync_dirty_opts(db: &ArchiveDb, run_heavy_compaction: bool) -> Result<usize> {
     let epoch = &db.meta().archive_uid;
     let dir = ensure_index_dir(db.paths(), epoch)?;
     let mut total_processed = 0usize;
@@ -228,60 +240,78 @@ pub fn sync_dirty(db: &ArchiveDb) -> Result<usize> {
             break;
         }
 
-        let mut msg_upserts = Vec::new();
+        let mut msg_upsert_ids = Vec::new();
         let mut msg_deletes = Vec::new();
-        let mut art_upserts = Vec::new();
+        let mut art_upsert_ids = Vec::new();
         let mut art_deletes = Vec::new();
-        let mut mom_upserts = Vec::new();
+        let mut mom_upsert_ids = Vec::new();
         let mut mom_deletes = Vec::new();
 
         for (kind, id, op) in &dirty {
             match (kind.as_str(), op.as_str()) {
                 ("message", "delete") => msg_deletes.push(*id as u64),
-                ("message", _) => {
-                    if let Some(doc) = load_message_doc(db, *id)? {
-                        msg_upserts.push(doc);
-                    } else {
-                        msg_deletes.push(*id as u64);
-                    }
-                }
+                ("message", _) => msg_upsert_ids.push(*id),
                 ("article", "delete") => art_deletes.push(*id as u64),
-                ("article", _) => {
-                    if let Some(doc) = load_article_doc(db, *id)? {
-                        art_upserts.push(doc);
-                    } else {
-                        art_deletes.push(*id as u64);
-                    }
-                }
+                ("article", _) => art_upsert_ids.push(*id),
                 ("moment", "delete") => mom_deletes.push(*id as u64),
-                ("moment", _) => {
-                    if let Some(doc) = load_moment_doc(db, *id)? {
-                        mom_upserts.push(doc);
-                    } else {
-                        mom_deletes.push(*id as u64);
-                    }
-                }
+                ("moment", _) => mom_upsert_ids.push(*id),
                 _ => {}
             }
         }
 
+        let mut msg_upserts = Vec::with_capacity(msg_upsert_ids.len());
+        if !msg_upsert_ids.is_empty() {
+            let mut loaded = load_message_docs_by_ids(db, &msg_upsert_ids)?;
+            for id in msg_upsert_ids {
+                if let Some(doc) = loaded.remove(&id) {
+                    msg_upserts.push(doc);
+                } else {
+                    msg_deletes.push(id as u64);
+                }
+            }
+        }
+
+        let mut art_upserts = Vec::with_capacity(art_upsert_ids.len());
+        if !art_upsert_ids.is_empty() {
+            let mut loaded = load_article_docs_by_ids(db, &art_upsert_ids)?;
+            for id in art_upsert_ids {
+                if let Some(doc) = loaded.remove(&id) {
+                    art_upserts.push(doc);
+                } else {
+                    art_deletes.push(id as u64);
+                }
+            }
+        }
+
+        let mut mom_upserts = Vec::with_capacity(mom_upsert_ids.len());
+        if !mom_upsert_ids.is_empty() {
+            let mut loaded = load_moment_docs_by_ids(db, &mom_upsert_ids)?;
+            for id in mom_upsert_ids {
+                if let Some(doc) = loaded.remove(&id) {
+                    mom_upserts.push(doc);
+                } else {
+                    mom_deletes.push(id as u64);
+                }
+            }
+        }
+
         if !msg_upserts.is_empty() || !msg_deletes.is_empty() {
-            let mut idx = Lexical::open(&dir.join("messages"), epoch)?;
+            let mut idx = Lexical::open_incremental(&dir.join("messages"), epoch)?;
             let next_seq = idx.seq() + 1;
             idx.apply(&msg_upserts, &msg_deletes, next_seq)?;
-            let _ = idx.compact_small_segments()?;
+            let _ = idx.compact_small_segments(run_heavy_compaction)?;
         }
         if !art_upserts.is_empty() || !art_deletes.is_empty() {
-            let mut idx = Lexical::open(&dir.join("articles"), epoch)?;
+            let mut idx = Lexical::open_incremental(&dir.join("articles"), epoch)?;
             let next_seq = idx.seq() + 1;
             idx.apply(&art_upserts, &art_deletes, next_seq)?;
-            let _ = idx.compact_small_segments()?;
+            let _ = idx.compact_small_segments(run_heavy_compaction)?;
         }
         if !mom_upserts.is_empty() || !mom_deletes.is_empty() {
-            let mut idx = Lexical::open(&dir.join("moments"), epoch)?;
+            let mut idx = Lexical::open_incremental(&dir.join("moments"), epoch)?;
             let next_seq = idx.seq() + 1;
             idx.apply(&mom_upserts, &mom_deletes, next_seq)?;
-            let _ = idx.compact_small_segments()?;
+            let _ = idx.compact_small_segments(run_heavy_compaction)?;
         }
 
         // Remove processed chunk inside a single transaction.
@@ -375,8 +405,9 @@ pub fn rebuild(db: &ArchiveDb) -> Result<RebuildReport> {
         }
         last_art_id = *ids.last().unwrap();
         chunk_docs.clear();
+        let mut loaded = load_article_docs_by_ids(db, &ids)?;
         for id in ids {
-            if let Some(doc) = load_article_doc(db, id)? {
+            if let Some(doc) = loaded.remove(&id) {
                 chunk_docs.push(doc);
             }
         }
@@ -416,8 +447,9 @@ pub fn rebuild(db: &ArchiveDb) -> Result<RebuildReport> {
         }
         last_mom_id = *ids.last().unwrap();
         chunk_docs.clear();
+        let mut loaded = load_moment_docs_by_ids(db, &ids)?;
         for id in ids {
-            if let Some(doc) = load_moment_doc(db, id)? {
+            if let Some(doc) = loaded.remove(&id) {
                 chunk_docs.push(doc);
             }
         }
@@ -661,10 +693,26 @@ fn execute_message_search(
         relevance: q.relevance,
     };
 
-    let res = if q.same_image {
-        reader.search(&lex_q)?
+    let main_facet_mask = if q.same_image || q.skip_facets {
+        FACET_NONE
     } else {
-        reader.search_cursor(&lex_q, q.cursor.as_deref())?
+        let mut mask = FACET_NONE;
+        if lex_q.room.is_none() {
+            mask |= FACET_ROOM;
+        }
+        if lex_q.sender.is_none() {
+            mask |= FACET_SENDER;
+        }
+        if lex_q.after.is_none() && lex_q.before.is_none() {
+            mask |= FACET_MONTH;
+        }
+        mask
+    };
+
+    let res = if q.same_image {
+        reader.search_with_facets(&lex_q, FACET_NONE)?
+    } else {
+        reader.search_cursor_with_facets(&lex_q, q.cursor.as_deref(), main_facet_mask)?
     };
 
     if q.same_image {
@@ -711,7 +759,7 @@ fn execute_message_search(
             fq.room = None;
             fq.limit = 0;
             fq.relevance = false;
-            reader.search(&fq)?.facets
+            reader.search_with_facets(&fq, FACET_ROOM)?.facets
         } else {
             res.facets
         };
@@ -720,7 +768,7 @@ fn execute_message_search(
             fq.sender = None;
             fq.limit = 0;
             fq.relevance = false;
-            reader.search(&fq)?.sender_facets
+            reader.search_with_facets(&fq, FACET_SENDER)?.sender_facets
         } else {
             res.sender_facets
         };
@@ -730,7 +778,7 @@ fn execute_message_search(
             fq.before = None;
             fq.limit = 0;
             fq.relevance = false;
-            reader.search(&fq)?.month_facets
+            reader.search_with_facets(&fq, FACET_MONTH)?.month_facets
         } else {
             res.month_facets
         };
@@ -797,13 +845,8 @@ fn execute_message_search(
         }
     };
 
-    let mut hits = Vec::with_capacity(res.hits.len());
-    for hit in res.hits {
-        if let Some(hydrated) = hydrate_message_hit(db, hit.key as i64, &q.text, q.kind.as_deref())?
-        {
-            hits.push(hydrated);
-        }
-    }
+    let hit_ids: Vec<i64> = res.hits.iter().map(|h| h.key as i64).collect();
+    let hits = hydrate_message_hits_batch(db, &hit_ids, &q.text, q.kind.as_deref())?;
 
     Ok(MessageSearchResponse {
         total: res.total,
@@ -839,63 +882,94 @@ fn execute_article_search(
         relevance: q.relevance,
     };
     let res = if state_filter.is_some() {
-        reader.search(&lex_q)?
+        reader.search_with_facets(&lex_q, FACET_NONE)?
     } else {
-        reader.search_cursor(&lex_q, q.cursor.as_deref())?
+        reader.search_cursor_with_facets(&lex_q, q.cursor.as_deref(), FACET_NONE)?
     };
 
-    let mut state_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut hits = Vec::new();
-    let mut filtered_total = 0usize;
-    let skip_after_id: Option<i64> = if state_filter.is_some() {
-        q.cursor.as_deref().and_then(|c| c.parse::<i64>().ok())
-    } else {
-        None
-    };
-    let mut past_cursor = skip_after_id.is_none();
+    let hit_ids: Vec<i64> = res.hits.iter().map(|h| h.key as i64).collect();
+    if hit_ids.is_empty() {
+        return Ok(ArticleSearchResponse {
+            total: if state_filter.is_some() { 0 } else { res.total },
+            hits: Vec::new(),
+            next_cursor: None,
+            state_counts: BTreeMap::new(),
+        });
+    }
 
-    for hit in res.hits {
-        if let Some(h) = hydrate_article_hit(db, hit.key as i64, &q.text)? {
-            *state_counts.entry(h.capture_state.clone()).or_default() += 1;
-            let matches_state = match state_filter {
-                None => true,
-                Some("todo") => matches!(
-                    h.capture_state.as_str(),
+    if let Some(st_filter) = state_filter {
+        // Lightweight batched state lookup avoids reading full `body_text` and running span
+        // highlighting on up to 2,000 candidates before filtering down to `<= limit` hits.
+        let mut states_by_id: HashMap<i64, String> = HashMap::with_capacity(hit_ids.len());
+        for chunk in hit_ids.chunks(SQL_IN_CHUNK_SIZE) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!("SELECT id, capture_state FROM articles WHERE id IN ({placeholders})");
+            let mut stmt = db.conn().prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+            while let Some(r) = rows.next()? {
+                states_by_id.insert(r.get(0)?, r.get(1)?);
+            }
+        }
+
+        let mut state_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut filtered_total = 0usize;
+        let mut eligible_after_cursor = 0usize;
+        let skip_after_id: Option<i64> = q.cursor.as_deref().and_then(|c| c.parse::<i64>().ok());
+        let mut past_cursor = skip_after_id.is_none();
+        let mut selected_ids = Vec::with_capacity(limit);
+
+        for id in hit_ids {
+            let Some(capture_state) = states_by_id.get(&id) else {
+                continue;
+            };
+            *state_counts.entry(capture_state.clone()).or_default() += 1;
+            let matches_state = match st_filter {
+                "todo" => matches!(
+                    capture_state.as_str(),
                     "pending" | "partial" | "blocked" | "failed"
                 ),
-                Some(st) => h.capture_state == st,
+                st => capture_state == st,
             };
             if matches_state {
                 filtered_total += 1;
                 if !past_cursor {
-                    if Some(h.id) == skip_after_id {
+                    if Some(id) == skip_after_id {
                         past_cursor = true;
                     }
                     continue;
                 }
-                if hits.len() < limit {
-                    hits.push(h);
+                eligible_after_cursor += 1;
+                if selected_ids.len() < limit {
+                    selected_ids.push(id);
                 }
             }
         }
-    }
 
-    let (total, next_cursor) = if state_filter.is_some() {
-        let has_more = filtered_total > hits.len();
-        let nc = if has_more {
+        let hits = hydrate_article_hits_batch(db, &selected_ids, &q.text)?;
+        let has_more = eligible_after_cursor > hits.len();
+        let next_cursor = if has_more {
             hits.last().map(|h| h.id.to_string())
         } else {
             None
         };
-        (filtered_total, nc)
-    } else {
-        (res.total, res.next_cursor)
-    };
+        return Ok(ArticleSearchResponse {
+            total: filtered_total,
+            hits,
+            next_cursor,
+            state_counts,
+        });
+    }
+
+    let hits = hydrate_article_hits_batch(db, &hit_ids, &q.text)?;
+    let mut state_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for h in &hits {
+        *state_counts.entry(h.capture_state.clone()).or_default() += 1;
+    }
 
     Ok(ArticleSearchResponse {
-        total,
+        total: res.total,
         hits,
-        next_cursor,
+        next_cursor: res.next_cursor,
         state_counts,
     })
 }
@@ -1050,77 +1124,8 @@ fn load_message_docs_chunk(
     }
 
     for (id, m) in msg_rows {
-        let mut passages = Vec::new();
-        if !m.text.trim().is_empty() {
-            passages.push(Passage {
-                kind: "body".into(),
-                text: m.text,
-            });
-        }
-        if let Some(n) = m.note.filter(|s| !s.trim().is_empty()) {
-            passages.push(Passage {
-                kind: "body".into(),
-                text: n,
-            });
-        }
-        if let Some(tj) = m.tags_json {
-            if let Ok(tags) = serde_json::from_str::<Vec<String>>(&tj) {
-                let joined = tags.join(" ");
-                if !joined.trim().is_empty() {
-                    passages.push(Passage {
-                        kind: "body".into(),
-                        text: joined,
-                    });
-                }
-            }
-        }
-        if let Some(fj) = m.fwd_json {
-            for piece in extract_forwarded_texts(&fj) {
-                if !piece.trim().is_empty() {
-                    passages.push(Passage {
-                        kind: "forward".into(),
-                        text: piece,
-                    });
-                }
-            }
-        }
-        let mut has_image = false;
-        if let Some(atts) = atts_by_msg.remove(&id) {
-            for att in atts {
-                if att.role == "image" {
-                    has_image = true;
-                }
-                if let Some(fname) = att.filename.filter(|s| !s.trim().is_empty()) {
-                    passages.push(Passage {
-                        kind: "file".into(),
-                        text: fname,
-                    });
-                }
-                if let Some(ocr) = att.ocr_text.filter(|s| !s.trim().is_empty()) {
-                    passages.push(Passage {
-                        kind: "ocr".into(),
-                        text: ocr,
-                    });
-                }
-                if let Some(tr) = att.transcript_text.filter(|s| !s.trim().is_empty()) {
-                    passages.push(Passage {
-                        kind: "voice".into(),
-                        text: tr,
-                    });
-                }
-            }
-        }
-        sanitize_passages(&mut passages);
-        out.push(Document {
-            key: id as u64,
-            version: m.updated_ms.max(0) as u64,
-            room: stable_ord(&m.room_id),
-            sender: stable_ord(&m.sender),
-            time: m.sent_ts,
-            order: m.sort_seq,
-            has_image,
-            passages,
-        });
+        let atts = atts_by_msg.remove(&id).unwrap_or_default();
+        out.push(build_message_document(id, m, atts));
     }
 
     Ok(Some(max_id))
@@ -1180,58 +1185,21 @@ struct MsgDocRow {
     updated_ms: i64,
 }
 
-fn load_message_doc(db: &ArchiveDb, id: i64) -> Result<Option<Document>> {
-    let row = db
-        .conn()
-        .query_row(
-            "SELECT room_id, sender, sent_ts, sort_seq, text, forwarded_json, note, tags_json, updated_ms
-             FROM messages WHERE id = ?1",
-            [id],
-            |r| {
-                Ok(MsgDocRow {
-                    room_id: r.get(0)?,
-                    sender: r.get(1)?,
-                    sent_ts: r.get(2)?,
-                    sort_seq: r.get(3)?,
-                    text: r.get(4)?,
-                    fwd_json: r.get(5)?,
-                    note: r.get(6)?,
-                    tags_json: r.get(7)?,
-                    updated_ms: r.get(8)?,
-                })
-            },
-        )
-        .optional()?;
-
-    let Some(MsgDocRow {
-        room_id,
-        sender,
-        sent_ts,
-        sort_seq,
-        text,
-        fwd_json,
-        note,
-        tags_json,
-        updated_ms,
-    }) = row
-    else {
-        return Ok(None);
-    };
-
+fn build_message_document(id: i64, m: MsgDocRow, atts: Vec<AttDocPart>) -> Document {
     let mut passages = Vec::new();
-    if !text.trim().is_empty() {
+    if !m.text.trim().is_empty() {
         passages.push(Passage {
             kind: "body".into(),
-            text,
+            text: m.text,
         });
     }
-    if let Some(n) = note.filter(|s| !s.trim().is_empty()) {
+    if let Some(n) = m.note.filter(|s| !s.trim().is_empty()) {
         passages.push(Passage {
             kind: "body".into(),
             text: n,
         });
     }
-    if let Some(tj) = tags_json {
+    if let Some(tj) = m.tags_json {
         if let Ok(tags) = serde_json::from_str::<Vec<String>>(&tj) {
             let joined = tags.join(" ");
             if !joined.trim().is_empty() {
@@ -1242,7 +1210,7 @@ fn load_message_doc(db: &ArchiveDb, id: i64) -> Result<Option<Document>> {
             }
         }
     }
-    if let Some(fj) = fwd_json {
+    if let Some(fj) = m.fwd_json {
         for piece in extract_forwarded_texts(&fj) {
             if !piece.trim().is_empty() {
                 passages.push(Passage {
@@ -1252,8 +1220,6 @@ fn load_message_doc(db: &ArchiveDb, id: i64) -> Result<Option<Document>> {
             }
         }
     }
-
-    let atts = db.attachments_for_message(id)?;
     let mut has_image = false;
     for att in atts {
         if att.role == "image" {
@@ -1278,18 +1244,81 @@ fn load_message_doc(db: &ArchiveDb, id: i64) -> Result<Option<Document>> {
             });
         }
     }
-
     sanitize_passages(&mut passages);
-    Ok(Some(Document {
+    Document {
         key: id as u64,
-        version: updated_ms.max(0) as u64,
-        room: stable_ord(&room_id),
-        sender: stable_ord(&sender),
-        time: sent_ts,
-        order: sort_seq,
+        version: m.updated_ms.max(0) as u64,
+        room: stable_ord(&m.room_id),
+        sender: stable_ord(&m.sender),
+        time: m.sent_ts,
+        order: m.sort_seq,
         has_image,
         passages,
-    }))
+    }
+}
+
+fn load_message_docs_by_ids(db: &ArchiveDb, ids: &[i64]) -> Result<HashMap<i64, Document>> {
+    let mut out = HashMap::with_capacity(ids.len());
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    for chunk in ids.chunks(SQL_IN_CHUNK_SIZE) {
+        let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT id, room_id, sender, sent_ts, sort_seq, text, forwarded_json, note, tags_json, updated_ms
+             FROM messages WHERE id IN ({placeholders})"
+        );
+        let mut msg_rows: Vec<(i64, MsgDocRow)> = Vec::with_capacity(chunk.len());
+        {
+            let mut stmt = db.conn().prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+            while let Some(r) = rows.next()? {
+                msg_rows.push((
+                    r.get(0)?,
+                    MsgDocRow {
+                        room_id: r.get(1)?,
+                        sender: r.get(2)?,
+                        sent_ts: r.get(3)?,
+                        sort_seq: r.get(4)?,
+                        text: r.get(5)?,
+                        fwd_json: r.get(6)?,
+                        note: r.get(7)?,
+                        tags_json: r.get(8)?,
+                        updated_ms: r.get(9)?,
+                    },
+                ));
+            }
+        }
+        if msg_rows.is_empty() {
+            continue;
+        }
+        let att_sql = format!(
+            "SELECT ma.message_id, ma.role, ma.filename, b.ocr_text, b.transcript_text
+             FROM message_attachments ma
+             LEFT JOIN blobs b ON b.sha256 = ma.blob_sha256
+             WHERE ma.message_id IN ({placeholders})
+             ORDER BY ma.message_id, ma.slot"
+        );
+        let mut atts_by_msg: HashMap<i64, Vec<AttDocPart>> = HashMap::new();
+        {
+            let mut stmt = db.conn().prepare(&att_sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+            while let Some(r) = rows.next()? {
+                let mid: i64 = r.get(0)?;
+                atts_by_msg.entry(mid).or_default().push(AttDocPart {
+                    role: r.get(1)?,
+                    filename: r.get(2)?,
+                    ocr_text: r.get(3)?,
+                    transcript_text: r.get(4)?,
+                });
+            }
+        }
+        for (id, m) in msg_rows {
+            let atts = atts_by_msg.remove(&id).unwrap_or_default();
+            out.insert(id, build_message_document(id, m, atts));
+        }
+    }
+    Ok(out)
 }
 
 struct ArtDocRow {
@@ -1304,31 +1333,8 @@ struct ArtDocRow {
     updated_ms: i64,
 }
 
-fn load_article_doc(db: &ArchiveDb, id: i64) -> Result<Option<Document>> {
-    let row = db
-        .conn()
-        .query_row(
-            "SELECT publisher_id, publisher_name, title, author, published_ts,
-                    body_text, note, tags_json, updated_ms
-             FROM articles WHERE id = ?1",
-            [id],
-            |r| {
-                Ok(ArtDocRow {
-                    pub_id: r.get(0)?,
-                    pub_name: r.get(1)?,
-                    title: r.get(2)?,
-                    author: r.get(3)?,
-                    pub_ts: r.get(4)?,
-                    body_text: r.get(5)?,
-                    note: r.get(6)?,
-                    tags_json: r.get(7)?,
-                    updated_ms: r.get(8)?,
-                })
-            },
-        )
-        .optional()?;
-
-    let Some(ArtDocRow {
+fn build_article_document(id: i64, row: ArtDocRow) -> Document {
+    let ArtDocRow {
         pub_id,
         pub_name,
         title,
@@ -1338,11 +1344,7 @@ fn load_article_doc(db: &ArchiveDb, id: i64) -> Result<Option<Document>> {
         note,
         tags_json,
         updated_ms,
-    }) = row
-    else {
-        return Ok(None);
-    };
-
+    } = row;
     let mut passages = Vec::new();
     for field in [title, author, pub_name, note] {
         if let Some(t) = field.filter(|s| !s.trim().is_empty()) {
@@ -1371,7 +1373,7 @@ fn load_article_doc(db: &ArchiveDb, id: i64) -> Result<Option<Document>> {
     }
 
     sanitize_passages(&mut passages);
-    Ok(Some(Document {
+    Document {
         key: id as u64,
         version: updated_ms.max(0) as u64,
         room: stable_ord(&pub_id),
@@ -1380,7 +1382,40 @@ fn load_article_doc(db: &ArchiveDb, id: i64) -> Result<Option<Document>> {
         order: id,
         has_image: false,
         passages,
-    }))
+    }
+}
+
+fn load_article_docs_by_ids(db: &ArchiveDb, ids: &[i64]) -> Result<HashMap<i64, Document>> {
+    let mut out = HashMap::with_capacity(ids.len());
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    for chunk in ids.chunks(SQL_IN_CHUNK_SIZE) {
+        let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT id, publisher_id, publisher_name, title, author, published_ts,
+                    body_text, note, tags_json, updated_ms
+             FROM articles WHERE id IN ({placeholders})"
+        );
+        let mut stmt = db.conn().prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let row = ArtDocRow {
+                pub_id: r.get(1)?,
+                pub_name: r.get(2)?,
+                title: r.get(3)?,
+                author: r.get(4)?,
+                pub_ts: r.get(5)?,
+                body_text: r.get(6)?,
+                note: r.get(7)?,
+                tags_json: r.get(8)?,
+                updated_ms: r.get(9)?,
+            };
+            out.insert(id, build_article_document(id, row));
+        }
+    }
+    Ok(out)
 }
 
 struct MsgHydrateRow {
@@ -1394,173 +1429,189 @@ struct MsgHydrateRow {
     note: Option<String>,
 }
 
-fn hydrate_message_hit(
+fn hydrate_message_hits_batch(
     db: &ArchiveDb,
-    id: i64,
+    ids: &[i64],
     query_text: &str,
     kind_filter: Option<&str>,
-) -> Result<Option<MessageHit>> {
-    let row = db
-        .conn()
-        .query_row(
-            "SELECT msg_key, room_id, sender, sent_ts, recalled, text, forwarded_json, note
-                 FROM messages WHERE id = ?1",
-            [id],
-            |r| {
-                Ok(MsgHydrateRow {
-                    msg_key: r.get(0)?,
-                    room_id: r.get(1)?,
-                    sender: r.get(2)?,
-                    sent_ts: r.get(3)?,
-                    recalled: r.get(4)?,
-                    text: r.get(5)?,
-                    fwd_json: r.get(6)?,
-                    note: r.get(7)?,
-                })
-            },
-        )
-        .optional()?;
-    let Some(MsgHydrateRow {
-        msg_key,
-        room_id,
-        sender,
-        sent_ts,
-        recalled,
-        text,
-        fwd_json,
-        note,
-    }) = row
-    else {
-        return Ok(None);
-    };
-
-    let mut snippets = Vec::new();
-    let mut hit_attachment: Option<SearchHitAttachment> = None;
-    let mut forward_title: Option<String> = None;
+) -> Result<Vec<MessageHit>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut rows_by_id: HashMap<i64, MsgHydrateRow> = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(SQL_IN_CHUNK_SIZE) {
+        let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT id, msg_key, room_id, sender, sent_ts, recalled, text, forwarded_json, note
+             FROM messages WHERE id IN ({placeholders})"
+        );
+        let mut stmt = db.conn().prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            rows_by_id.insert(
+                id,
+                MsgHydrateRow {
+                    msg_key: r.get(1)?,
+                    room_id: r.get(2)?,
+                    sender: r.get(3)?,
+                    sent_ts: r.get(4)?,
+                    recalled: r.get(5)?,
+                    text: r.get(6)?,
+                    fwd_json: r.get(7)?,
+                    note: r.get(8)?,
+                },
+            );
+        }
+    }
+    let mut atts_by_msg = db.attachments_for_messages(ids)?;
     let allow = |k: &str| kind_filter.is_none() || kind_filter == Some(k);
+    let mut hits = Vec::with_capacity(ids.len());
 
-    if allow("body") {
-        if !text.is_empty() {
-            let spans = lexical::spans(&text, query_text).unwrap_or_default();
-            if !spans.is_empty() || query_text.trim().is_empty() {
-                snippets.push(Snippet {
-                    kind: "body".into(),
-                    text: text.clone(),
-                    spans,
-                    offset_ms: None,
-                });
-            }
-        }
-        if let Some(n) = note.filter(|s| !s.is_empty()) {
-            let spans = lexical::spans(&n, query_text).unwrap_or_default();
-            if !spans.is_empty() {
-                snippets.push(Snippet {
-                    kind: "note".into(),
-                    text: n,
-                    spans,
-                    offset_ms: None,
-                });
-            }
-        }
-    }
-    if allow("forward") {
-        if let Some(fj) = &fwd_json {
-            for piece in extract_forwarded_texts(fj) {
-                let spans = lexical::spans(&piece, query_text).unwrap_or_default();
-                if !spans.is_empty() {
-                    if forward_title.is_none() {
-                        forward_title = extract_forward_title(fj, &text);
-                    }
-                    snippets.push(Snippet {
-                        kind: "forward".into(),
-                        text: piece,
-                        spans,
-                        offset_ms: None,
-                    });
-                }
-            }
-        }
-    }
-    for att in db.attachments_for_message(id)? {
-        let to_hit_att = |a: &crate::db::AttachmentRow| SearchHitAttachment {
-            blob_sha256: a.blob_sha256.clone(),
-            thumb_sha256: a.thumb_sha256.clone(),
-            filename: a.filename.clone(),
-            size_bytes: a.bytes,
-            mime: a.mime.clone(),
-            width: a.width,
-            height: a.height,
-        };
-        if allow("ocr") {
-            if let Some(ocr) = att.ocr_text.as_deref().filter(|s| !s.is_empty()) {
-                let spans = lexical::spans(ocr, query_text).unwrap_or_default();
-                if !spans.is_empty() {
-                    if hit_attachment.is_none() {
-                        hit_attachment = Some(to_hit_att(&att));
-                    }
-                    snippets.push(Snippet {
-                        kind: "ocr".into(),
-                        text: ocr.to_string(),
-                        spans,
-                        offset_ms: None,
-                    });
-                }
-            }
-        }
-        if allow("voice") {
-            if let Some(tr) = att.transcript_text.as_deref().filter(|s| !s.is_empty()) {
-                let spans = lexical::spans(tr, query_text).unwrap_or_default();
-                if !spans.is_empty() {
-                    let offset_ms = find_voice_segment_offset(
-                        att.transcript_segments_json.as_deref(),
-                        query_text,
-                    );
-                    snippets.push(Snippet {
-                        kind: "voice".into(),
-                        text: tr.to_string(),
-                        spans,
-                        offset_ms,
-                    });
-                }
-            }
-        }
-        if allow("file") {
-            if let Some(fname) = att.filename.as_deref().filter(|s| !s.is_empty()) {
-                let spans = lexical::spans(fname, query_text).unwrap_or_default();
-                if !spans.is_empty() {
-                    if hit_attachment.is_none() {
-                        hit_attachment = Some(to_hit_att(&att));
-                    }
-                    snippets.push(Snippet {
-                        kind: "file".into(),
-                        text: fname.to_string(),
-                        spans,
-                        offset_ms: None,
-                    });
-                }
-            }
-        }
-    }
-    if snippets.is_empty() && !text.is_empty() {
-        snippets.push(Snippet {
-            kind: "body".into(),
+    for &id in ids {
+        let Some(MsgHydrateRow {
+            msg_key,
+            room_id,
+            sender,
+            sent_ts,
+            recalled,
             text,
-            spans: vec![],
-            offset_ms: None,
+            fwd_json,
+            note,
+        }) = rows_by_id.remove(&id)
+        else {
+            continue;
+        };
+
+        let mut snippets = Vec::new();
+        let mut hit_attachment: Option<SearchHitAttachment> = None;
+        let mut forward_title: Option<String> = None;
+
+        if allow("body") {
+            if !text.is_empty() {
+                let spans = lexical::spans(&text, query_text).unwrap_or_default();
+                if !spans.is_empty() || query_text.trim().is_empty() {
+                    snippets.push(Snippet {
+                        kind: "body".into(),
+                        text: text.clone(),
+                        spans,
+                        offset_ms: None,
+                    });
+                }
+            }
+            if let Some(n) = note.filter(|s| !s.is_empty()) {
+                let spans = lexical::spans(&n, query_text).unwrap_or_default();
+                if !spans.is_empty() {
+                    snippets.push(Snippet {
+                        kind: "note".into(),
+                        text: n,
+                        spans,
+                        offset_ms: None,
+                    });
+                }
+            }
+        }
+        if allow("forward") {
+            if let Some(fj) = &fwd_json {
+                for piece in extract_forwarded_texts(fj) {
+                    let spans = lexical::spans(&piece, query_text).unwrap_or_default();
+                    if !spans.is_empty() {
+                        if forward_title.is_none() {
+                            forward_title = extract_forward_title(fj, &text);
+                        }
+                        snippets.push(Snippet {
+                            kind: "forward".into(),
+                            text: piece,
+                            spans,
+                            offset_ms: None,
+                        });
+                    }
+                }
+            }
+        }
+        for att in atts_by_msg.remove(&id).unwrap_or_default() {
+            let to_hit_att = |a: &crate::db::AttachmentRow| SearchHitAttachment {
+                blob_sha256: a.blob_sha256.clone(),
+                thumb_sha256: a.thumb_sha256.clone(),
+                filename: a.filename.clone(),
+                size_bytes: a.bytes,
+                mime: a.mime.clone(),
+                width: a.width,
+                height: a.height,
+            };
+            if allow("ocr") {
+                if let Some(ocr) = att.ocr_text.as_deref().filter(|s| !s.is_empty()) {
+                    let spans = lexical::spans(ocr, query_text).unwrap_or_default();
+                    if !spans.is_empty() {
+                        if hit_attachment.is_none() {
+                            hit_attachment = Some(to_hit_att(&att));
+                        }
+                        snippets.push(Snippet {
+                            kind: "ocr".into(),
+                            text: ocr.to_string(),
+                            spans,
+                            offset_ms: None,
+                        });
+                    }
+                }
+            }
+            if allow("voice") {
+                if let Some(tr) = att.transcript_text.as_deref().filter(|s| !s.is_empty()) {
+                    let spans = lexical::spans(tr, query_text).unwrap_or_default();
+                    if !spans.is_empty() {
+                        let offset_ms = find_voice_segment_offset(
+                            att.transcript_segments_json.as_deref(),
+                            query_text,
+                        );
+                        snippets.push(Snippet {
+                            kind: "voice".into(),
+                            text: tr.to_string(),
+                            spans,
+                            offset_ms,
+                        });
+                    }
+                }
+            }
+            if allow("file") {
+                if let Some(fname) = att.filename.as_deref().filter(|s| !s.is_empty()) {
+                    let spans = lexical::spans(fname, query_text).unwrap_or_default();
+                    if !spans.is_empty() {
+                        if hit_attachment.is_none() {
+                            hit_attachment = Some(to_hit_att(&att));
+                        }
+                        snippets.push(Snippet {
+                            kind: "file".into(),
+                            text: fname.to_string(),
+                            spans,
+                            offset_ms: None,
+                        });
+                    }
+                }
+            }
+        }
+        if snippets.is_empty() && !text.is_empty() {
+            snippets.push(Snippet {
+                kind: "body".into(),
+                text,
+                spans: vec![],
+                offset_ms: None,
+            });
+        }
+
+        hits.push(MessageHit {
+            id,
+            msg_key,
+            room_id,
+            sender,
+            sent_ts,
+            recalled: recalled != 0,
+            snippets,
+            attachment: hit_attachment,
+            forward_title,
         });
     }
 
-    Ok(Some(MessageHit {
-        id,
-        msg_key,
-        room_id,
-        sender,
-        sent_ts,
-        recalled: recalled != 0,
-        snippets,
-        attachment: hit_attachment,
-        forward_title,
-    }))
+    Ok(hits)
 }
 
 fn find_voice_segment_offset(segments_json: Option<&str>, query_text: &str) -> Option<i64> {
@@ -1670,83 +1721,101 @@ struct ArtHydrateRow {
     body: String,
 }
 
-fn hydrate_article_hit(db: &ArchiveDb, id: i64, query_text: &str) -> Result<Option<ArticleHit>> {
-    let row = db
-        .conn()
-        .query_row(
-            "SELECT canonical_key, publisher_id, publisher_name, title, published_ts,
+fn hydrate_article_hits_batch(
+    db: &ArchiveDb,
+    ids: &[i64],
+    query_text: &str,
+) -> Result<Vec<ArticleHit>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut rows_by_id: HashMap<i64, ArtHydrateRow> = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(SQL_IN_CHUNK_SIZE) {
+        let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT id, canonical_key, publisher_id, publisher_name, title, published_ts,
                     capture_state, body_text
-             FROM articles WHERE id = ?1",
-            [id],
-            |r| {
-                Ok(ArtHydrateRow {
-                    canonical_key: r.get(0)?,
-                    publisher_id: r.get(1)?,
-                    publisher_name: r.get(2)?,
-                    title: r.get(3)?,
-                    published_ts: r.get(4)?,
-                    capture_state: r.get(5)?,
-                    body: r.get(6)?,
-                })
-            },
-        )
-        .optional()?;
-    let Some(ArtHydrateRow {
-        canonical_key,
-        publisher_id,
-        publisher_name,
-        title,
-        published_ts,
-        capture_state,
-        body,
-    }) = row
-    else {
-        return Ok(None);
-    };
+             FROM articles WHERE id IN ({placeholders})"
+        );
+        let mut stmt = db.conn().prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            rows_by_id.insert(
+                id,
+                ArtHydrateRow {
+                    canonical_key: r.get(1)?,
+                    publisher_id: r.get(2)?,
+                    publisher_name: r.get(3)?,
+                    title: r.get(4)?,
+                    published_ts: r.get(5)?,
+                    capture_state: r.get(6)?,
+                    body: r.get(7)?,
+                },
+            );
+        }
+    }
 
-    let mut snippets = Vec::new();
-    if let Some(t) = &title {
-        let spans = lexical::spans(t, query_text).unwrap_or_default();
-        if !spans.is_empty() {
-            snippets.push(Snippet {
-                kind: "title".into(),
-                text: t.clone(),
-                spans,
-                offset_ms: None,
-            });
+    let mut out = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let Some(ArtHydrateRow {
+            canonical_key,
+            publisher_id,
+            publisher_name,
+            title,
+            published_ts,
+            capture_state,
+            body,
+        }) = rows_by_id.remove(&id)
+        else {
+            continue;
+        };
+
+        let mut snippets = Vec::new();
+        if let Some(t) = &title {
+            let spans = lexical::spans(t, query_text).unwrap_or_default();
+            if !spans.is_empty() {
+                snippets.push(Snippet {
+                    kind: "title".into(),
+                    text: t.clone(),
+                    spans,
+                    offset_ms: None,
+                });
+            }
         }
-    }
-    if !body.is_empty() {
-        let spans = lexical::spans(&body, query_text).unwrap_or_default();
-        if !spans.is_empty() {
-            // Return bounded excerpt around first match.
-            let (s0, e0) = spans[0];
-            let start = floor_char_boundary(&body, s0.saturating_sub(80));
-            let end = ceil_char_boundary(&body, (e0 + 160).min(body.len()));
-            let slice = body[start..end].to_string();
-            let adj_spans: Vec<(usize, usize)> = spans
-                .into_iter()
-                .filter(|&(a, b)| a >= start && b <= end)
-                .map(|(a, b)| (a - start, b - start))
-                .collect();
-            snippets.push(Snippet {
-                kind: "body".into(),
-                text: slice,
-                spans: adj_spans,
-                offset_ms: None,
-            });
+        if !body.is_empty() {
+            let spans = lexical::spans(&body, query_text).unwrap_or_default();
+            if !spans.is_empty() {
+                // Return bounded excerpt around first match.
+                let (s0, e0) = spans[0];
+                let start = floor_char_boundary(&body, s0.saturating_sub(80));
+                let end = ceil_char_boundary(&body, (e0 + 160).min(body.len()));
+                let slice = body[start..end].to_string();
+                let adj_spans: Vec<(usize, usize)> = spans
+                    .into_iter()
+                    .filter(|&(a, b)| a >= start && b <= end)
+                    .map(|(a, b)| (a - start, b - start))
+                    .collect();
+                snippets.push(Snippet {
+                    kind: "body".into(),
+                    text: slice,
+                    spans: adj_spans,
+                    offset_ms: None,
+                });
+            }
         }
+        out.push(ArticleHit {
+            id,
+            canonical_key,
+            publisher_id,
+            publisher_name,
+            title,
+            published_ts,
+            capture_state,
+            snippets,
+        });
     }
-    Ok(Some(ArticleHit {
-        id,
-        canonical_key,
-        publisher_id,
-        publisher_name,
-        title,
-        published_ts,
-        capture_state,
-        snippets,
-    }))
+    Ok(out)
 }
 
 struct MomentDocRow {
@@ -1760,30 +1829,7 @@ struct MomentDocRow {
     updated_ms: i64,
 }
 
-fn load_moment_doc(db: &ArchiveDb, id: i64) -> Result<Option<Document>> {
-    let row = db
-        .conn()
-        .query_row(
-            "SELECT author, posted_ts, text, location, link_title, comments_json, note, updated_ms
-             FROM moments WHERE id = ?1",
-            [id],
-            |r| {
-                Ok(MomentDocRow {
-                    author: r.get(0)?,
-                    posted_ts: r.get(1)?,
-                    text: r.get(2)?,
-                    location: r.get(3)?,
-                    link_title: r.get(4)?,
-                    comments_json: r.get(5)?,
-                    note: r.get(6)?,
-                    updated_ms: r.get(7)?,
-                })
-            },
-        )
-        .optional()?;
-    let Some(m) = row else {
-        return Ok(None);
-    };
+fn build_moment_document(id: i64, m: MomentDocRow) -> Document {
     let mut passages = Vec::new();
     if !m.text.trim().is_empty() {
         passages.push(Passage {
@@ -1816,7 +1862,7 @@ fn load_moment_doc(db: &ArchiveDb, id: i64) -> Result<Option<Document>> {
         }
     }
     sanitize_passages(&mut passages);
-    Ok(Some(Document {
+    Document {
         key: id as u64,
         version: m.updated_ms.max(0) as u64,
         room: stable_ord(&m.author),
@@ -1825,7 +1871,38 @@ fn load_moment_doc(db: &ArchiveDb, id: i64) -> Result<Option<Document>> {
         order: id,
         has_image: false,
         passages,
-    }))
+    }
+}
+
+fn load_moment_docs_by_ids(db: &ArchiveDb, ids: &[i64]) -> Result<HashMap<i64, Document>> {
+    let mut out = HashMap::with_capacity(ids.len());
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    for chunk in ids.chunks(SQL_IN_CHUNK_SIZE) {
+        let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT id, author, posted_ts, text, location, link_title, comments_json, note, updated_ms
+             FROM moments WHERE id IN ({placeholders})"
+        );
+        let mut stmt = db.conn().prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let row = MomentDocRow {
+                author: r.get(1)?,
+                posted_ts: r.get(2)?,
+                text: r.get(3)?,
+                location: r.get(4)?,
+                link_title: r.get(5)?,
+                comments_json: r.get(6)?,
+                note: r.get(7)?,
+                updated_ms: r.get(8)?,
+            };
+            out.insert(id, build_moment_document(id, row));
+        }
+    }
+    Ok(out)
 }
 
 fn execute_moment_search(
@@ -1842,43 +1919,58 @@ fn execute_moment_search(
         limit: lim,
         ..Default::default()
     };
-    let res = reader.search_cursor(&lex_q, q.cursor.as_deref())?;
-    let mut hits = Vec::with_capacity(res.hits.len());
-    for h in res.hits {
-        let id = h.key as i64;
-        if let Some(row) = db
-            .conn()
-            .query_row(
-                "SELECT m.id, m.tid, m.author,
-                        COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author),
-                        c.avatar_sha256, m.posted_ts, m.text, m.location, m.link_title, m.link_url,
-                        m.media_json, m.likes_json, m.comments_json, m.note, m.tags_json
-                 FROM moments m
-                 LEFT JOIN contacts c ON c.handle = m.author
-                 WHERE m.id = ?1",
-                [id],
-                |r| {
-                    Ok(crate::db::MomentRow {
-                        id: r.get(0)?,
-                        tid: r.get(1)?,
-                        author: r.get(2)?,
-                        author_name: r.get(3)?,
-                        author_avatar: r.get(4)?,
-                        posted_ts: r.get(5)?,
-                        text: r.get(6)?,
-                        location: r.get(7)?,
-                        link_title: r.get(8)?,
-                        link_url: r.get(9)?,
-                        media_json: r.get(10)?,
-                        likes_json: r.get(11)?,
-                        comments_json: r.get(12)?,
-                        note: r.get(13)?,
-                        tags_json: r.get(14)?,
-                    })
+    let res = reader.search_cursor_with_facets(&lex_q, q.cursor.as_deref(), FACET_NONE)?;
+    let hit_ids: Vec<i64> = res.hits.iter().map(|h| h.key as i64).collect();
+    if hit_ids.is_empty() {
+        return Ok(MomentSearchResponse {
+            total: res.total,
+            hits: Vec::new(),
+            next_cursor: res.next_cursor,
+        });
+    }
+
+    let mut rows_by_id: HashMap<i64, crate::db::MomentRow> = HashMap::with_capacity(hit_ids.len());
+    for chunk in hit_ids.chunks(SQL_IN_CHUNK_SIZE) {
+        let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT m.id, m.tid, m.author,
+                    COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author),
+                    c.avatar_sha256, m.posted_ts, m.text, m.location, m.link_title, m.link_url,
+                    m.media_json, m.likes_json, m.comments_json, m.note, m.tags_json
+             FROM moments m
+             LEFT JOIN contacts c ON c.handle = m.author
+             WHERE m.id IN ({placeholders})"
+        );
+        let mut stmt = db.conn().prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            rows_by_id.insert(
+                id,
+                crate::db::MomentRow {
+                    id,
+                    tid: r.get(1)?,
+                    author: r.get(2)?,
+                    author_name: r.get(3)?,
+                    author_avatar: r.get(4)?,
+                    posted_ts: r.get(5)?,
+                    text: r.get(6)?,
+                    location: r.get(7)?,
+                    link_title: r.get(8)?,
+                    link_url: r.get(9)?,
+                    media_json: r.get(10)?,
+                    likes_json: r.get(11)?,
+                    comments_json: r.get(12)?,
+                    note: r.get(13)?,
+                    tags_json: r.get(14)?,
                 },
-            )
-            .optional()?
-        {
+            );
+        }
+    }
+
+    let mut hits = Vec::with_capacity(hit_ids.len());
+    for id in hit_ids {
+        if let Some(row) = rows_by_id.remove(&id) {
             hits.push(row);
         }
     }

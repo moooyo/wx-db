@@ -55,16 +55,32 @@ struct ArticleRow {
     assets_json: Option<String>,
     note: Option<String>,
     tags_json: Option<String>,
+    updated_ms: i64,
 }
 
 /// Render an archived article into sanitized offline HTML referencing only local `/blob/<sha256>` routes.
 pub fn render_offline(db: &ArchiveDb, article_id: i64) -> Result<RenderedArticle> {
+    render_offline_with_html_cache(db, article_id, |_| None, |_, _, _| {})
+}
+
+/// Render an archived article while consulting an in-memory cache keyed by `(article_id, updated_ms)`
+/// for the sanitized `(safe_html, missing_images)` pair.
+pub fn render_offline_with_html_cache<G, S>(
+    db: &ArchiveDb,
+    article_id: i64,
+    get_cached: G,
+    put_cached: S,
+) -> Result<RenderedArticle>
+where
+    G: FnOnce((i64, i64)) -> Option<(String, usize)>,
+    S: FnOnce((i64, i64), String, usize),
+{
     let row = db
         .conn()
         .query_row(
             "SELECT canonical_key, canonical_url, publisher_id, publisher_name, title, author,
                     published_ts, captured_ms, capture_state, html_sha256, body_text, assets_json,
-                    note, tags_json
+                    note, tags_json, updated_ms
              FROM articles WHERE id = ?1",
             [article_id],
             |r| {
@@ -83,6 +99,7 @@ pub fn render_offline(db: &ArchiveDb, article_id: i64) -> Result<RenderedArticle
                     assets_json: r.get(11)?,
                     note: r.get(12)?,
                     tags_json: r.get(13)?,
+                    updated_ms: r.get(14)?,
                 })
             },
         )
@@ -95,23 +112,30 @@ pub fn render_offline(db: &ArchiveDb, article_id: i64) -> Result<RenderedArticle
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
 
-    let (safe_html, missing_images) = if let Some(sha) = &row.html_sha256 {
-        let p = objects::object_path(db.paths(), sha)?;
-        if p.exists() {
-            let raw = fs::read(&p)?;
-            let html = match mhtml::parse(&raw) {
-                Ok(pkg) => pkg.html,
-                Err(_) => raw,
-            };
-            match article::extract(&html) {
-                Ok(doc) => render_document_with_stats(&doc, &assets),
-                Err(_) => (render_fallback_text(&row.body_text), 0),
+    let cache_key = (article_id, row.updated_ms);
+    let (safe_html, missing_images) = if let Some(hit) = get_cached(cache_key) {
+        hit
+    } else {
+        let rendered = if let Some(sha) = &row.html_sha256 {
+            let p = objects::object_path(db.paths(), sha)?;
+            if p.exists() {
+                let raw = fs::read(&p)?;
+                let html = match mhtml::parse_html_only(&raw) {
+                    Ok(html) => html,
+                    Err(_) => raw,
+                };
+                match article::extract(&html) {
+                    Ok(doc) => render_document_with_stats(&doc, &assets),
+                    Err(_) => (render_fallback_text(&row.body_text), 0),
+                }
+            } else {
+                (render_fallback_text(&row.body_text), 0)
             }
         } else {
             (render_fallback_text(&row.body_text), 0)
-        }
-    } else {
-        (render_fallback_text(&row.body_text), 0)
+        };
+        put_cached(cache_key, rendered.0.clone(), rendered.1);
+        rendered
     };
 
     let refs = load_article_refs(db, article_id).unwrap_or_default();

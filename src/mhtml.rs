@@ -33,7 +33,14 @@ struct ContentType {
     params: HashMap<String, String>,
 }
 
-pub fn parse(raw: &[u8]) -> Result<Package> {
+struct TopLevelMeta<'a> {
+    headers: HashMap<String, String>,
+    boundary: String,
+    expected_start: Option<String>,
+    body: &'a [u8],
+}
+
+fn parse_top_level(raw: &[u8]) -> Result<TopLevelMeta<'_>> {
     ensure!(!raw.is_empty(), "MHTML input is empty");
     ensure!(
         raw.len() <= MAX_INPUT_BYTES,
@@ -75,22 +82,130 @@ pub fn parse(raw: &[u8]) -> Result<Package> {
     let boundary = ct
         .params
         .get("boundary")
-        .ok_or_else(|| anyhow!("missing multipart/related boundary parameter"))?;
-    validate_boundary(boundary)?;
+        .ok_or_else(|| anyhow!("missing multipart/related boundary parameter"))?
+        .clone();
+    validate_boundary(&boundary)?;
 
     let expected_start = match ct.params.get("start") {
         Some(start) => Some(normalize_content_id(start)?),
         None => None,
     };
 
-    let raw_parts = split_multipart(body, boundary)?;
+    Ok(TopLevelMeta {
+        headers,
+        boundary,
+        expected_start,
+        body,
+    })
+}
+
+fn parse_root_html_part(
+    part_raw: &[u8],
+    top_headers: &HashMap<String, String>,
+    expected_start: Option<&str>,
+) -> Result<(Vec<u8>, String)> {
+    let (part_hdr_bytes, part_body) = split_header_and_body(part_raw)?;
+    let part_hdrs = parse_headers(part_hdr_bytes)?;
+    let part_ct_raw = part_hdrs
+        .get("content-type")
+        .ok_or_else(|| anyhow!("part 0 missing Content-Type header"))?;
+    let part_ct = parse_content_type(part_ct_raw)?;
+
+    ensure!(
+        !part_ct.mime.starts_with("multipart/") && !part_ct.mime.starts_with("message/"),
+        "nested MIME part is not allowed: {}",
+        part_ct.mime
+    );
+
+    let location = match part_hdrs.get("content-location") {
+        Some(loc) => {
+            let trimmed = loc.trim();
+            ensure!(!trimmed.is_empty(), "part 0 has empty Content-Location");
+            Some(trimmed.to_owned())
+        }
+        None => None,
+    };
+
+    let encoding = part_hdrs
+        .get("content-transfer-encoding")
+        .map(|s| s.trim())
+        .unwrap_or("7bit");
+    ensure!(
+        !encoding.is_empty(),
+        "part 0 has empty Content-Transfer-Encoding"
+    );
+
+    if let Some(start_cid) = expected_start {
+        let part_cid = part_hdrs
+            .get("content-id")
+            .ok_or_else(|| anyhow!("conflicting start parameter: first part has no Content-ID"))?;
+        ensure!(
+            normalize_content_id(part_cid)? == start_cid,
+            "conflicting start parameter: does not match first part Content-ID"
+        );
+    }
+    ensure!(
+        part_ct.mime == "text/html",
+        "first part must be text/html, got {}",
+        part_ct.mime
+    );
+    if let Some(charset) = part_ct.params.get("charset") {
+        ensure!(
+            charset.eq_ignore_ascii_case("utf-8"),
+            "first HTML part must use UTF-8 charset, got {charset}"
+        );
+    }
+    let root_location =
+        location.ok_or_else(|| anyhow!("first HTML part missing Content-Location header"))?;
+    if let Some(snapshot) = top_headers.get("snapshot-content-location") {
+        ensure!(
+            snapshot == &root_location,
+            "conflicting HTML snapshot location"
+        );
+    }
+    let html = decode_body(part_body, encoding, MAX_HTML_BYTES)?;
+    std::str::from_utf8(&html).map_err(|_| anyhow!("first HTML part is not valid UTF-8"))?;
+    Ok((html, root_location))
+}
+
+/// Fast path for offline rendering: immediately rejects plain HTML and for valid MHTML decodes
+/// only the root `text/html` part without splitting or base64-decoding any resource parts.
+pub fn parse_html_only(raw: &[u8]) -> Result<Vec<u8>> {
+    ensure!(!raw.is_empty(), "MHTML input is empty");
+    let mut trimmed = raw;
+    if let Some(rest) = trimmed.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        trimmed = rest;
+    }
+    while let Some((&b, rest)) = trimmed.split_first() {
+        if b.is_ascii_whitespace() {
+            trimmed = rest;
+        } else {
+            break;
+        }
+    }
+    if trimmed.starts_with(b"<") {
+        bail!("input appears to be plain HTML, not MHTML");
+    }
+
+    let top = parse_top_level(raw)?;
+    let first_part = extract_first_multipart(top.body, &top.boundary)?;
+    let (html, _) =
+        parse_root_html_part(first_part, &top.headers, top.expected_start.as_deref())?;
+    Ok(html)
+}
+
+pub fn parse(raw: &[u8]) -> Result<Package> {
+    let top = parse_top_level(raw)?;
+    let raw_parts = split_multipart(top.body, &top.boundary)?;
     ensure!(!raw_parts.is_empty(), "MHTML contains no parts");
 
-    let mut html = Vec::new();
-    let mut root_location = String::new();
-    let mut parts = Vec::with_capacity(raw_parts.len().saturating_sub(1));
+    let mut iter = raw_parts.into_iter().enumerate();
+    let (_, first_raw) = iter.next().expect("non-empty parts");
+    let (html, root_location) =
+        parse_root_html_part(first_raw, &top.headers, top.expected_start.as_deref())?;
 
-    for (idx, part_raw) in raw_parts.into_iter().enumerate() {
+    let mut parts = Vec::with_capacity(iter.len());
+    for (idx, part_raw) in iter {
         let (part_hdr_bytes, part_body) = split_header_and_body(part_raw)?;
         let part_hdrs = parse_headers(part_hdr_bytes)?;
         let part_ct_raw = part_hdrs
@@ -122,58 +237,24 @@ pub fn parse(raw: &[u8]) -> Result<Package> {
             "part {idx} has empty Content-Transfer-Encoding"
         );
 
-        if idx == 0 {
-            if let Some(ref start_cid) = expected_start {
-                let part_cid = part_hdrs.get("content-id").ok_or_else(|| {
-                    anyhow!("conflicting start parameter: first part has no Content-ID")
-                })?;
-                ensure!(
-                    &normalize_content_id(part_cid)? == start_cid,
-                    "conflicting start parameter: does not match first part Content-ID"
-                );
-            }
+        ensure!(
+            part_ct.mime != "text/html" && part_ct.mime != "application/xhtml+xml",
+            "multiple HTML parts are not allowed (part {idx})"
+        );
+        if let (Some(ref start_cid), Some(part_cid)) =
+            (&top.expected_start, part_hdrs.get("content-id"))
+        {
             ensure!(
-                part_ct.mime == "text/html",
-                "first part must be text/html, got {}",
-                part_ct.mime
+                &normalize_content_id(part_cid)? != start_cid,
+                "conflicting start parameter: duplicate Content-ID in part {idx}"
             );
-            if let Some(charset) = part_ct.params.get("charset") {
-                ensure!(
-                    charset.eq_ignore_ascii_case("utf-8"),
-                    "first HTML part must use UTF-8 charset, got {charset}"
-                );
-            }
-            root_location = location
-                .ok_or_else(|| anyhow!("first HTML part missing Content-Location header"))?;
-            if let Some(snapshot) = headers.get("snapshot-content-location") {
-                ensure!(
-                    snapshot == &root_location,
-                    "conflicting HTML snapshot location"
-                );
-            }
-            html = decode_body(part_body, encoding, MAX_HTML_BYTES)?;
-            std::str::from_utf8(&html)
-                .map_err(|_| anyhow!("first HTML part is not valid UTF-8"))?;
-        } else {
-            ensure!(
-                part_ct.mime != "text/html" && part_ct.mime != "application/xhtml+xml",
-                "multiple HTML parts are not allowed (part {idx})"
-            );
-            if let (Some(ref start_cid), Some(part_cid)) =
-                (&expected_start, part_hdrs.get("content-id"))
-            {
-                ensure!(
-                    &normalize_content_id(part_cid)? != start_cid,
-                    "conflicting start parameter: duplicate Content-ID in part {idx}"
-                );
-            }
-            let bytes = decode_body(part_body, encoding, MAX_PART_BYTES)?;
-            parts.push(Part {
-                location,
-                mime: part_ct.mime,
-                bytes,
-            });
         }
+        let bytes = decode_body(part_body, encoding, MAX_PART_BYTES)?;
+        parts.push(Part {
+            location,
+            mime: part_ct.mime,
+            bytes,
+        });
     }
 
     Ok(Package {
@@ -422,6 +503,74 @@ fn normalize_content_id(value: &str) -> Result<String> {
         "invalid Content-ID/start value: {value}"
     );
     Ok(inner.to_owned())
+}
+
+fn extract_first_multipart<'a>(body: &'a [u8], boundary: &str) -> Result<&'a [u8]> {
+    let dash_boundary = format!("--{boundary}");
+    let delim = dash_boundary.as_bytes();
+
+    let mut current_start: Option<usize> = None;
+    let mut pos = 0;
+
+    while pos <= body.len() {
+        let line_end = body[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|rel| pos + rel);
+        let next_pos = match line_end {
+            Some(nl) => nl + 1,
+            None => body.len() + 1,
+        };
+
+        if body[pos..].starts_with(delim) {
+            let after_delim = pos + delim.len();
+            let raw_tail = match line_end {
+                Some(nl) => {
+                    if nl > pos && body[nl - 1] == b'\r' {
+                        &body[after_delim..nl - 1]
+                    } else {
+                        &body[after_delim..nl]
+                    }
+                }
+                None => &body[after_delim..],
+            };
+            ensure!(
+                !raw_tail.contains(&b'\r'),
+                "bare CR on multipart boundary line"
+            );
+
+            let (is_closing, padding) = match raw_tail.strip_prefix(b"--") {
+                Some(rest) => (true, rest),
+                None => (false, raw_tail),
+            };
+            ensure!(
+                padding.iter().all(|&b| b == b' ' || b == b'\t'),
+                "malformed multipart boundary delimiter line"
+            );
+
+            if let Some(part_start) = current_start {
+                let content_end = if pos >= part_start + 2 && &body[pos - 2..pos] == b"\r\n" {
+                    pos - 2
+                } else if pos > part_start && body[pos - 1] == b'\n' {
+                    pos - 1
+                } else {
+                    bail!("empty multipart section");
+                };
+                return Ok(&body[part_start..content_end]);
+            }
+
+            if is_closing {
+                bail!("MHTML contains no parts");
+            }
+
+            let nl = line_end.ok_or_else(|| anyhow!("unterminated multipart boundary line"))?;
+            current_start = Some(nl + 1);
+        }
+
+        pos = next_pos;
+    }
+
+    bail!("missing closing multipart boundary");
 }
 
 fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Result<Vec<&'a [u8]>> {

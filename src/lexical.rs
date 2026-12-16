@@ -32,6 +32,9 @@ use self::analyzer::{encode_pair, encode_unit, match_spans, parse_query_clauses,
 use self::collector::{
     ChronologicalFacetCollector, RelevanceFacetCollector, DEFAULT_DENSE_BUDGET_BYTES,
 };
+pub(crate) use self::collector::{
+    FACET_ALL, FACET_MONTH, FACET_NONE, FACET_ROOM, FACET_SENDER,
+};
 use self::schema::{
     build_schema, build_tantivy_document, validate_schema, CommitMeta, SchemaFields, SourceKind,
     FIELD_EVENT_TIME,
@@ -41,10 +44,14 @@ use self::schema::{
 const DEFAULT_WRITER_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_WRITER_THREADS: usize = 2;
 
+/// Lightweight incremental writer heap budget (15 MiB on a single indexing thread).
+const INCREMENTAL_WRITER_BUDGET_BYTES: usize = 15 * 1024 * 1024;
+const INCREMENTAL_WRITER_THREADS: usize = 1;
+
 /// Disjoint size-tiered synchronous compaction bands for short-lived CLI writers running with
 /// `NoMergePolicy`.
 ///
-/// Each band `[min_docs, max_docs)` with `min_docs > 0` satisfies `threshold * min_docs >= max_docs`,
+/// Each band `[min_docs, max_docs)` satisfies `threshold * max(min_docs, 1) >= max_docs`,
 /// so merging `threshold..=max_merge` segments from a band graduates the result directly to the
 /// next band in a single merge instead of repeatedly rewriting a growing segment alongside tiny
 /// 1-doc realtime commits. Large base segments (`>= 200_000` docs, e.g. from `wx-db rebuild`) are
@@ -61,15 +68,15 @@ const COMPACT_SEGMENT_THRESHOLD: usize = 32;
 const COMPACTION_BANDS: [CompactionBand; 4] = [
     CompactionBand {
         min_docs: 0,
-        max_docs: 64,
+        max_docs: 32,
         threshold: COMPACT_SEGMENT_THRESHOLD,
         max_merge: 64,
     },
     CompactionBand {
-        min_docs: 64,
+        min_docs: 32,
         max_docs: 1_024,
-        threshold: 16,
-        max_merge: 32,
+        threshold: 32,
+        max_merge: 64,
     },
     CompactionBand {
         min_docs: 1_024,
@@ -209,6 +216,12 @@ impl Lexical {
             DEFAULT_WRITER_THREADS,
             DEFAULT_WRITER_BUDGET_BYTES,
         )
+    }
+
+    /// Opens a lightweight write-only incremental writer (1 thread, 15 MiB heap budget) that
+    /// skips constructing or reloading an `IndexReader`. Ideal for short-lived `sync_dirty` runs.
+    pub fn open_incremental(dir: &Path, epoch: &str) -> Result<LexicalWriter> {
+        LexicalWriter::open(dir, epoch)
     }
 
     /// Opens or creates a scoped lexical index with explicit writer thread count and heap budget.
@@ -444,36 +457,11 @@ impl Lexical {
     ///
     /// Returns the number of segments merged (0 when below threshold).
     pub fn compact_small_segments(&mut self) -> Result<usize> {
-        let mut total_merged = 0usize;
-        for band in COMPACTION_BANDS {
-            let mut candidates: Vec<(u32, SegmentId)> = self
-                .index
-                .searchable_segment_metas()?
-                .into_iter()
-                .filter(|m| {
-                    let docs = m.num_docs();
-                    docs >= band.min_docs && docs < band.max_docs
-                })
-                .map(|m| (m.num_docs(), m.id()))
-                .collect();
-            if candidates.len() < band.threshold {
-                continue;
-            }
-            candidates.sort_by_key(|(docs, _)| *docs);
-            let ids: Vec<SegmentId> = candidates
-                .into_iter()
-                .take(band.max_merge)
-                .map(|(_, id)| id)
-                .collect();
-            let count = ids.len();
-            let writer = self
-                .writer
-                .get_mut()
-                .map_err(|_| anyhow!("lexical index writer mutex poisoned"))?;
-            let _ = writer.merge(&ids).wait()?;
-            let _ = writer.garbage_collect_files().wait()?;
-            total_merged += count;
-        }
+        let writer = self
+            .writer
+            .get_mut()
+            .map_err(|_| anyhow!("lexical index writer mutex poisoned"))?;
+        let total_merged = compact_segments_in_bands(&self.index, writer, &COMPACTION_BANDS)?;
         if total_merged > 0 {
             self.reader.reload()?;
             self.published.searcher = self.reader.searcher();
@@ -514,6 +502,190 @@ impl Lexical {
             fields: self.fields,
             published: self.published.clone(),
         }
+    }
+}
+
+fn compact_segments_in_bands(
+    index: &Index,
+    writer: &mut IndexWriter,
+    bands: &[CompactionBand],
+) -> Result<usize> {
+    let mut total_merged = 0usize;
+    for band in bands {
+        let mut candidates: Vec<(u32, SegmentId)> = index
+            .searchable_segment_metas()?
+            .into_iter()
+            .filter(|m| {
+                let docs = m.num_docs();
+                docs >= band.min_docs && docs < band.max_docs
+            })
+            .map(|m| (m.num_docs(), m.id()))
+            .collect();
+        if candidates.len() < band.threshold {
+            continue;
+        }
+        candidates.sort_by_key(|(docs, _)| *docs);
+        let ids: Vec<SegmentId> = candidates
+            .into_iter()
+            .take(band.max_merge)
+            .map(|(_, id)| id)
+            .collect();
+        let count = ids.len();
+        let _ = writer.merge(&ids).wait()?;
+        let _ = writer.garbage_collect_files().wait()?;
+        total_merged += count;
+    }
+    Ok(total_merged)
+}
+
+/// Lightweight write-only incremental Tantivy writer (1 indexing thread, 15 MiB heap budget)
+/// that avoids opening or reloading an `IndexReader`.
+pub struct LexicalWriter {
+    index: Index,
+    writer: IndexWriter,
+    fields: SchemaFields,
+    epoch: String,
+    seq: u64,
+}
+
+impl LexicalWriter {
+    pub fn open(dir: &Path, epoch: &str) -> Result<Self> {
+        if epoch.is_empty() {
+            bail!("lexical index epoch must not be empty");
+        }
+        fs::create_dir_all(dir).with_context(|| {
+            format!("failed to create lexical index directory {}", dir.display())
+        })?;
+        let directory = MmapDirectory::open(dir)
+            .with_context(|| format!("failed to open lexical index directory {}", dir.display()))?;
+
+        let (index, fields, writer, seq) = if Index::exists(&directory)? {
+            let index = Index::open(directory)
+                .with_context(|| format!("failed to open Tantivy index in {}", dir.display()))?;
+            let fields = validate_schema(&index.schema())?;
+            let metas = index.load_metas()?;
+            let payload = metas.payload.as_deref().ok_or_else(|| {
+                anyhow!("existing lexical index is missing authoritative commit metadata payload")
+            })?;
+            let meta: CommitMeta = serde_json::from_str(payload)
+                .context("failed to parse lexical index commit metadata payload")?;
+            meta.validate(epoch)?;
+
+            let writer: IndexWriter = index.writer_with_num_threads(
+                INCREMENTAL_WRITER_THREADS,
+                INCREMENTAL_WRITER_BUDGET_BYTES,
+            )?;
+            writer.set_merge_policy(Box::new(NoMergePolicy));
+            (index, fields, writer, meta.seq)
+        } else {
+            let (schema, fields) = build_schema();
+            let index = Index::create(directory, schema, IndexSettings::default())
+                .with_context(|| format!("failed to create Tantivy index in {}", dir.display()))?;
+            let mut writer: IndexWriter = index.writer_with_num_threads(
+                INCREMENTAL_WRITER_THREADS,
+                INCREMENTAL_WRITER_BUDGET_BYTES,
+            )?;
+            writer.set_merge_policy(Box::new(NoMergePolicy));
+
+            let init_meta = CommitMeta::new(epoch.to_string(), 0);
+            let payload = serde_json::to_string(&init_meta)?;
+            let mut prepared = writer.prepare_commit()?;
+            prepared.set_payload(&payload);
+            prepared.commit()?;
+            (index, fields, writer, 0)
+        };
+
+        Ok(Self {
+            index,
+            writer,
+            fields,
+            epoch: epoch.to_string(),
+            seq,
+        })
+    }
+
+    #[inline]
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// Atomically applies replacements and tombstones and commits without reloading any reader.
+    pub fn apply(&mut self, docs: &[Document], removed: &[u64], seq: u64) -> Result<()> {
+        if seq < self.seq {
+            bail!(
+                "cannot regress lexical sequence from {} to {}",
+                self.seq,
+                seq
+            );
+        }
+
+        let mut last_idx_by_key: HashMap<u64, usize> = HashMap::with_capacity(docs.len());
+        for (idx, doc) in docs.iter().enumerate() {
+            last_idx_by_key.insert(doc.key, idx);
+        }
+
+        let mut prepared_docs = Vec::with_capacity(last_idx_by_key.len());
+        for (idx, doc) in docs.iter().enumerate() {
+            if last_idx_by_key.get(&doc.key).copied() == Some(idx) {
+                let tdoc = build_tantivy_document(&self.fields, doc)?;
+                prepared_docs.push((doc.key, tdoc));
+            }
+        }
+
+        let payload = serde_json::to_string(&CommitMeta::new(self.epoch.clone(), seq))?;
+        let is_empty_index = self
+            .index
+            .searchable_segment_metas()?
+            .iter()
+            .all(|m| m.num_docs() == 0);
+        let root_key_field = self.fields.root_key;
+
+        let commit_res: Result<()> = (|| {
+            if !is_empty_index {
+                let mut delete_keys: HashSet<u64> =
+                    HashSet::with_capacity(removed.len() + prepared_docs.len());
+                for &key in removed {
+                    if delete_keys.insert(key) {
+                        self.writer
+                            .delete_term(Term::from_field_u64(root_key_field, key));
+                    }
+                }
+                for (key, _) in &prepared_docs {
+                    if delete_keys.insert(*key) {
+                        self.writer
+                            .delete_term(Term::from_field_u64(root_key_field, *key));
+                    }
+                }
+            }
+
+            for (_, tdoc) in prepared_docs {
+                self.writer.add_document(tdoc)?;
+            }
+
+            let mut prepared = self.writer.prepare_commit()?;
+            prepared.set_payload(&payload);
+            prepared.commit()?;
+            Ok(())
+        })();
+
+        if let Err(err) = commit_res {
+            let _ = self.writer.rollback();
+            return Err(err);
+        }
+
+        self.seq = seq;
+        Ok(())
+    }
+
+    /// Synchronously compacts segments. When `run_heavy_compaction` is false, only Band 0
+    /// (tiny segments `[0, 32)`) is compacted so synchronous HTTP paths stay fast.
+    pub fn compact_small_segments(&mut self, run_heavy_compaction: bool) -> Result<usize> {
+        let bands = if run_heavy_compaction {
+            &COMPACTION_BANDS[..]
+        } else {
+            &COMPACTION_BANDS[..1]
+        };
+        compact_segments_in_bands(&self.index, &mut self.writer, bands)
     }
 }
 
@@ -590,7 +762,11 @@ impl LexicalReadOnly {
     }
 
     pub fn search(&self, q: &Query) -> Result<Results> {
-        self.search_cursor(q, None)
+        self.search_cursor_with_facets(q, None, FACET_ALL)
+    }
+
+    pub(crate) fn search_with_facets(&self, q: &Query, facet_mask: u8) -> Result<Results> {
+        self.search_cursor_with_facets(q, None, facet_mask)
     }
 
     /// Fast count-only search using Tantivy's `Count` collector without fast-field or facet overhead.
@@ -603,6 +779,15 @@ impl LexicalReadOnly {
     }
 
     pub fn search_cursor(&self, q: &Query, cursor: Option<&str>) -> Result<Results> {
+        self.search_cursor_with_facets(q, cursor, FACET_ALL)
+    }
+
+    pub(crate) fn search_cursor_with_facets(
+        &self,
+        q: &Query,
+        cursor: Option<&str>,
+        facet_mask: u8,
+    ) -> Result<Results> {
         let reader = LexicalReader {
             fields: self.fields,
             published: self.published.clone(),
@@ -612,7 +797,7 @@ impl LexicalReadOnly {
             Some(c) if q.relevance => (None, Some(parse_rel_cursor(c)?)),
             Some(c) => (Some(parse_chrono_cursor(c)?), None),
         };
-        reader.page_with_rel(q, DEFAULT_DENSE_BUDGET_BYTES, chrono_cur, rel_cur)
+        reader.page_with_rel(q, DEFAULT_DENSE_BUDGET_BYTES, chrono_cur, rel_cur, facet_mask)
     }
 }
 
@@ -716,7 +901,7 @@ impl LexicalReader {
         dense_budget_bytes: usize,
         boundary: Option<(i64, i64, u64)>,
     ) -> Result<Results> {
-        self.page_with_rel(q, dense_budget_bytes, boundary, None)
+        self.page_with_rel(q, dense_budget_bytes, boundary, None, FACET_ALL)
     }
 
     fn page_with_rel(
@@ -725,6 +910,7 @@ impl LexicalReader {
         dense_budget_bytes: usize,
         boundary: Option<(i64, i64, u64)>,
         rel_boundary: Option<(u32, i64, i64, u64)>,
+        facet_mask: u8,
     ) -> Result<Results> {
         if q.relevance && boundary.is_some() {
             bail!("continuation requires chronological order");
@@ -747,11 +933,13 @@ impl LexicalReader {
             let mut collector =
                 RelevanceFacetCollector::new(q.limit, q.room, num_segments, dense_budget_bytes);
             collector.before_rel = rel_boundary;
+            collector.facet_mask = facet_mask;
             searcher.search(&tantivy_query, &collector)?
         } else {
             let mut collector =
                 ChronologicalFacetCollector::new(q.limit, q.room, num_segments, dense_budget_bytes);
             collector.before_key = boundary;
+            collector.facet_mask = facet_mask;
             searcher.search(&tantivy_query, &collector)?
         };
 
@@ -1986,7 +2174,7 @@ mod tests {
         let mut lex = Lexical::open(dir.path(), "no-snowball-epoch").unwrap();
 
         // Create 1 Band-1 segment (160 docs -> merge initial per-thread segments into a single
-        // 160-doc Band-1 segment in [64, 1_024)).
+        // 160-doc Band-1 segment in [32, 1_024)).
         let batch: Vec<Document> = (1..=160u64)
             .map(|i| Document {
                 key: i,
