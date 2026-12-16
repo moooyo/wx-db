@@ -42,7 +42,7 @@ struct WxDbSyncApp: App {
         }
         .menuBarExtraStyle(.window)
 
-        // 2. Main Window (NavigationSplitView, floating glass sidebar, no toolbar/title)
+        // 2. Main Window (NavigationSplitView, floating Liquid Glass sidebar, no toolbar/title)
         Window("WxDbSync", id: "main") {
             MainWindowView(
                 manager: manager,
@@ -82,11 +82,11 @@ struct WxDbSyncApp: App {
             }
         }
 
-        // 3. Settings Window (⌘, — toolbar Liquid Glass tabs, dynamic height per tab)
+        // 3. Settings Window (⌘, — toolbar Liquid Glass tabs, grouped Form, dynamic per-tab height)
         Settings {
             SettingsWindowView(manager: manager)
                 .background(WindowAccessor { window in
-                    configureSettingsWindow(window)
+                    WindowPolicyCoordinator.shared.track(window: window)
                 })
                 .onAppear {
                     WindowPolicyCoordinator.shared.markWindowVisible()
@@ -151,7 +151,7 @@ struct WxDbSyncApp: App {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    // MARK: - AppKit Window Refinements
+    // MARK: - Minimal AppKit Window Refinements
 
     private func configureMainWindow(_ window: NSWindow) {
         window.titleVisibility = .hidden
@@ -161,19 +161,9 @@ struct WxDbSyncApp: App {
         WindowPolicyCoordinator.shared.track(window: window)
     }
 
-    private func configureSettingsWindow(_ window: NSWindow) {
-        window.standardWindowButton(.miniaturizeButton)?.isEnabled = false
-        window.standardWindowButton(.zoomButton)?.isEnabled = false
-        window.styleMask.remove(.resizable)
-        WindowPolicyCoordinator.shared.track(window: window)
-    }
-
     private func configureOnboardingWindow(_ window: NSWindow) {
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
-        window.standardWindowButton(.miniaturizeButton)?.isEnabled = false
-        window.standardWindowButton(.zoomButton)?.isEnabled = false
-        window.styleMask.remove(.resizable)
         window.isMovableByWindowBackground = true
         WindowPolicyCoordinator.shared.track(window: window)
     }
@@ -186,7 +176,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var onReopenMainWindow: (() -> Void)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Start as menu bar agent; switch to .regular whenever a standard window opens.
         if NSApp.activationPolicy() != .accessory {
             NSApp.setActivationPolicy(.accessory)
         }
@@ -260,7 +249,6 @@ final class WindowPolicyCoordinator {
     }
 }
 
-/// Lightweight helper to access the hosting `NSWindow` for macOS window chrome tuning.
 private struct WindowAccessor: NSViewRepresentable {
     let configure: (NSWindow) -> Void
 

@@ -1,11 +1,12 @@
 import SwiftUI
 
 /// Shared status header rendered at the top of every main-window page.
-/// Reflects the global `AppHealth` state regardless of the active sidebar tab.
+/// Adjacent Liquid Glass controls are grouped in a `GlassEffectContainer` per WWDC 25/26 HIG.
 struct StatusHeaderView: View {
     let manager: SyncManager
     let openSettingsServer: () -> Void
     let openOnboarding: () -> Void
+    @Namespace private var glassNamespace
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
@@ -14,29 +15,98 @@ struct StatusHeaderView: View {
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text(titleText)
-                        .font(.system(size: 26, weight: .bold))
-                        .foregroundStyle(DS.label)
+                        .font(.largeTitle.bold())
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
                     Text(subtitleText(now: context.date))
-                        .font(.system(size: 13))
-                        .foregroundStyle(DS.secondaryLabel)
+                        .font(.body)
+                        .foregroundStyle(.secondary)
                         .monospacedDigit()
                         .lineLimit(1)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                rightSection(now: context.date)
+                trailingCluster(now: context.date)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func trailingCluster(now: Date) -> some View {
+        switch manager.appHealth {
+        case .authError, .setupRequired:
+            GlassEffectContainer(spacing: 12) {
+                HStack(alignment: .center, spacing: 12) {
+                    if case .authError = manager.appHealth {
+                        Button {
+                            Task { await manager.refreshRemoteStatus() }
+                        } label: {
+                            Text(manager.isTestingAPI ? "测试中…" : "重新测试")
+                                .font(.body.weight(.medium))
+                                .padding(.horizontal, 6)
+                        }
+                        .buttonStyle(.glass)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.large)
+                        .disabled(manager.isTestingAPI)
+                        .glassEffectID("retest", in: glassNamespace)
+
+                        Button {
+                            openSettingsServer()
+                        } label: {
+                            Text("更新 Token…")
+                                .font(.body.weight(.semibold))
+                                .padding(.horizontal, 8)
+                        }
+                        .buttonStyle(.glassProminent)
+                        .buttonBorderShape(.capsule)
+                        .tint(DS.action)
+                        .controlSize(.large)
+                        .glassEffectID("fix-token", in: glassNamespace)
+                    } else {
+                        Button {
+                            openOnboarding()
+                        } label: {
+                            Text("完成设置")
+                                .font(.body.weight(.semibold))
+                                .padding(.horizontal, 8)
+                        }
+                        .buttonStyle(.glassProminent)
+                        .buttonBorderShape(.capsule)
+                        .tint(DS.action)
+                        .controlSize(.large)
+                        .glassEffectID("setup", in: glassNamespace)
+                    }
+
+                    HStack(spacing: 20) {
+                        Rectangle()
+                            .fill(DS.separator)
+                            .frame(width: 1, height: 36)
+
+                        SyncCircleButton(health: manager.appHealth, glassNamespace: glassNamespace) {
+                            manager.triggerSyncNow(trigger: .manual)
+                        }
+                    }
+                    .padding(.leading, 4)
+                }
+            }
+
+        default:
+            HStack(alignment: .center, spacing: 0) {
+                metricsGroup(now: now)
 
                 HStack(spacing: 20) {
                     Rectangle()
                         .fill(DS.separator)
                         .frame(width: 1, height: 36)
 
-                    SyncCircleButton(health: manager.appHealth) {
-                        manager.triggerSyncNow(trigger: .manual)
+                    GlassEffectContainer(spacing: 12) {
+                        SyncCircleButton(health: manager.appHealth, glassNamespace: glassNamespace) {
+                            manager.triggerSyncNow(trigger: .manual)
+                        }
                     }
                 }
-                .padding(.leading, 4)
+                .padding(.leading, 20)
             }
         }
     }
@@ -137,7 +207,7 @@ struct StatusHeaderView: View {
     }
 
     @ViewBuilder
-    private func rightSection(now: Date) -> some View {
+    private func metricsGroup(now: Date) -> some View {
         switch manager.appHealth {
         case .healthy:
             HStack(spacing: 28) {
@@ -198,45 +268,8 @@ struct StatusHeaderView: View {
                 )
             }
 
-        case .authError:
-            HStack(spacing: 12) {
-                Button {
-                    Task { await manager.refreshRemoteStatus() }
-                } label: {
-                    Text(manager.isTestingAPI ? "测试中…" : "重新测试")
-                        .font(.system(size: 13, weight: .medium))
-                        .padding(.horizontal, 6)
-                }
-                .buttonStyle(.glass)
-                .buttonBorderShape(.capsule)
-                .controlSize(.large)
-                .disabled(manager.isTestingAPI)
-
-                Button {
-                    openSettingsServer()
-                } label: {
-                    Text("更新 Token…")
-                        .font(.system(size: 13, weight: .semibold))
-                        .padding(.horizontal, 8)
-                }
-                .buttonStyle(.glassProminent)
-                .buttonBorderShape(.capsule)
-                .tint(DS.action)
-                .controlSize(.large)
-            }
-
-        case .setupRequired:
-            Button {
-                openOnboarding()
-            } label: {
-                Text("完成设置")
-                    .font(.system(size: 13, weight: .semibold))
-                    .padding(.horizontal, 8)
-            }
-            .buttonStyle(.glassProminent)
-            .buttonBorderShape(.capsule)
-            .tint(DS.action)
-            .controlSize(.large)
+        case .authError, .setupRequired:
+            EmptyView()
         }
     }
 
@@ -259,18 +292,18 @@ private struct HeaderMetric: View {
         VStack(alignment: .trailing, spacing: 2) {
             HStack(alignment: .firstTextBaseline, spacing: 0) {
                 Text(value)
-                    .font(.system(size: 22, weight: .semibold))
-                    .foregroundStyle(DS.label)
+                    .font(.title.weight(.semibold))
+                    .foregroundStyle(.primary)
                     .monospacedDigit()
                 if let unit {
                     Text(unit)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(DS.secondaryLabel)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(.secondary)
                 }
             }
             Text(label)
-                .font(.system(size: 12))
-                .foregroundStyle(DS.secondaryLabel)
+                .font(.callout)
+                .foregroundStyle(.secondary)
                 .fixedSize(horizontal: true, vertical: false)
         }
     }
@@ -280,6 +313,7 @@ private struct HeaderMetric: View {
 
 struct SyncCircleButton: View {
     let health: AppHealth
+    let glassNamespace: Namespace.ID
     let action: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var spinAngle: Double = 0
@@ -287,6 +321,7 @@ struct SyncCircleButton: View {
     var body: some View {
         switch health {
         case .syncing(let progress):
+            let pctText = progress.fraction.map { "\(Int(($0 * 100).rounded()))%" } ?? "进行中"
             let helpLabel = progress.fraction.map { "同步中 \(Int(($0 * 100).rounded()))%" } ?? "同步中…"
             Button(action: {}) {
                 ZStack {
@@ -317,8 +352,10 @@ struct SyncCircleButton: View {
             .buttonStyle(.glass)
             .buttonBorderShape(.circle)
             .disabled(true)
+            .glassEffectID("sync-circle", in: glassNamespace)
             .help(helpLabel)
-            .accessibilityLabel(helpLabel)
+            .accessibilityLabel("立即同步")
+            .accessibilityValue(pctText)
             .onAppear {
                 guard !reduceMotion else { return }
                 spinAngle = 0
@@ -340,6 +377,7 @@ struct SyncCircleButton: View {
             .buttonBorderShape(.circle)
             .controlSize(.large)
             .disabled(health.isSetupRequired)
+            .glassEffectID("sync-circle", in: glassNamespace)
             .help("立即同步")
             .accessibilityLabel("立即同步")
 
@@ -353,6 +391,7 @@ struct SyncCircleButton: View {
             .buttonBorderShape(.circle)
             .controlSize(.large)
             .tint(DS.action)
+            .glassEffectID("sync-circle", in: glassNamespace)
             .help("立即同步")
             .accessibilityLabel("立即同步")
         }

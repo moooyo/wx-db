@@ -1,10 +1,11 @@
 import AppKit
 import SwiftUI
 
-/// Centralized color, typography, spacing, and formatting tokens matching `design-tokens.json`.
+/// Design tokens aligned with macOS 26 / 27 Liquid Glass HIG:
+/// - Prefer semantic system colors & vibrancy (`.primary`, `.secondary`, `.accentColor`, `.background.secondary`)
+///   so text over Liquid Glass, Increase Contrast, Reduce Transparency, and user Accent Color work natively.
+/// - Keep high-contrast WCAG-checked fills (`*Fill`, `*Text`) strictly for status emblems, badges, and pills.
 enum DS {
-    // MARK: - Dynamic Color Helper
-
     private static func dynamic(
         light: (CGFloat, CGFloat, CGFloat, CGFloat),
         dark: (CGFloat, CGFloat, CGFloat, CGFloat)
@@ -25,43 +26,39 @@ enum DS {
         )
     }
 
-    // MARK: - Semantic & Token Colors
+    // MARK: - Semantic Accent & Primary Action
 
-    static let accent = dynamic(light: hex(0x0088FF), dark: hex(0x0091FF))
+    static let accent = Color.accentColor
     static let accentText = dynamic(light: hex(0x0068D6), dark: hex(0x5AB4FF))
     static let accentTint = dynamic(light: hex(0x0088FF, alpha: 0.12), dark: hex(0x0091FF, alpha: 0.20))
     static let action = Color(nsColor: NSColor(srgbRed: 0.0, green: 0x71 / 255.0, blue: 0xE3 / 255.0, alpha: 1.0))
 
-    static let green = dynamic(light: hex(0x34C759), dark: hex(0x30D158))
+    // MARK: - Semantic Status Colors (Accessible ≥4.5:1 Text, ≥3:1 Icon Fills)
+
+    static let green = Color.green
     static let greenText = dynamic(light: hex(0x1A7F37), dark: hex(0x4CDB72))
-    static let greenTint = dynamic(light: hex(0x34C759, alpha: 0.13), dark: hex(0x30D158, alpha: 0.14))
+    static let greenTint = dynamic(light: hex(0x34C759, alpha: 0.13), dark: hex(0x30D158, alpha: 0.15))
     static let greenFill = Color(nsColor: NSColor(srgbRed: 0x24 / 255.0, green: 0xA1 / 255.0, blue: 0x48 / 255.0, alpha: 1.0))
 
-    static let orange = dynamic(light: hex(0xFF8D28), dark: hex(0xFF9230))
+    static let orange = Color.orange
     static let orangeText = dynamic(light: hex(0xA64B00), dark: hex(0xFFA552))
-    static let orangeTint = dynamic(light: hex(0xFF8D28, alpha: 0.14), dark: hex(0xFF9230, alpha: 0.15))
+    static let orangeTint = dynamic(light: hex(0xFF8D28, alpha: 0.14), dark: hex(0xFF9230, alpha: 0.16))
     static let orangeFill = Color(nsColor: NSColor(srgbRed: 0xB3 / 255.0, green: 0x55 / 255.0, blue: 0.0, alpha: 1.0))
 
-    static let red = dynamic(light: hex(0xFF383C), dark: hex(0xFF4245))
+    static let red = Color.red
     static let redText = dynamic(light: hex(0xC8001A), dark: hex(0xFF7275))
     static let redTint = dynamic(light: hex(0xFF383C, alpha: 0.10), dark: hex(0xFF4245, alpha: 0.15))
     static let redFill = Color(nsColor: NSColor(srgbRed: 0xE0 / 255.0, green: 0x24 / 255.0, blue: 0x2B / 255.0, alpha: 1.0))
 
-    static let label = dynamic(light: hex(0x1D1D1F), dark: hex(0xF5F5F7))
-    static let secondaryLabel = dynamic(light: hex(0x5C5C61), dark: hex(0xAEAEB2))
-    static let tertiaryLabel = dynamic(light: hex(0x6E6E73), dark: hex(0x98989D))
-    static let separator = dynamic(light: hex(0x000000, alpha: 0.08), dark: hex(0xFFFFFF, alpha: 0.09))
+    // MARK: - System Semantic Surfaces & Separators
 
-    static let windowBackground = dynamic(light: hex(0xFAFAFB), dark: hex(0x1C1C1E))
-    static let settingsBackground = dynamic(light: hex(0xF5F5F7), dark: hex(0x1C1C1E))
-    static let card = dynamic(light: hex(0xFFFFFF), dark: hex(0x262628))
-    static let cardBorder = dynamic(light: hex(0x000000, alpha: 0.08), dark: hex(0xFFFFFF, alpha: 0.07))
-    static let sunken = dynamic(light: hex(0x000000, alpha: 0.05), dark: hex(0xFFFFFF, alpha: 0.07))
-    static let track = dynamic(light: hex(0x000000, alpha: 0.08), dark: hex(0xFFFFFF, alpha: 0.12))
-    static let segmentSelected = dynamic(light: hex(0xFFFFFF), dark: hex(0x5A5A5F))
-    static let fieldBackground = dynamic(light: hex(0xFFFFFF), dark: hex(0x1C1C1E))
+    static let tertiaryLabel = Color(nsColor: .tertiaryLabelColor)
+    static let separator = Color(nsColor: .separatorColor)
+    static let windowBackground = Color(nsColor: .windowBackgroundColor)
+    static let sunken = Color(nsColor: .quaternarySystemFill)
+    static let track = Color(nsColor: .tertiarySystemFill)
 
-    // MARK: - Spacing & Corner Radii
+    // MARK: - Spacing & Corner Radii (4pt Grid, Concentric Hierarchy)
 
     static let contentInsetH: CGFloat = 32
     static let contentTop: CGFloat = 36
@@ -70,30 +67,33 @@ enum DS {
     static let cardPaddingV: CGFloat = 16
     static let cardPaddingH: CGFloat = 18
     static let cardRadius: CGFloat = 16
-    static let settingsGroupRadius: CGFloat = 12
     static let onboardingCardRadius: CGFloat = 14
-    static let innerBlockRadius: CGFloat = 10
 }
 
-// MARK: - Solid Content Card (No Glass — Content Layer)
+// MARK: - Solid Content Card (Content Layer — Strictly Opaque, Concentric Container)
 
 struct ContentCard<Content: View>: View {
     var paddingV: CGFloat = DS.cardPaddingV
     var paddingH: CGFloat = DS.cardPaddingH
     var cornerRadius: CGFloat = DS.cardRadius
     var fillHeight: Bool = false
+    @Environment(\.colorSchemeContrast) private var contrast
     @ViewBuilder let content: () -> Content
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         content()
             .padding(.vertical, paddingV)
             .padding(.horizontal, paddingH)
             .frame(maxWidth: .infinity, maxHeight: fillHeight ? .infinity : nil, alignment: .topLeading)
-            .background(DS.card, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .background(.background.secondary, in: shape)
             .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(DS.cardBorder, lineWidth: 1)
+                shape.strokeBorder(
+                    DS.separator.opacity(contrast == .increased ? 1.0 : 0.65),
+                    lineWidth: contrast == .increased ? 1.25 : 0.75
+                )
             )
+            .containerShape(shape)
     }
 }
 
@@ -124,6 +124,7 @@ struct StatusOrb: View {
                 .foregroundStyle(.white)
         }
         .frame(width: size, height: size)
+        .accessibilityHidden(true)
     }
 }
 
@@ -141,7 +142,7 @@ struct StatusPill: View {
                 .fill(dotColor)
                 .frame(width: 6, height: 6)
             Text(text)
-                .font(.system(size: 12, weight: .semibold))
+                .font(.callout.weight(.semibold))
                 .foregroundStyle(textColor)
         }
         .padding(.horizontal, 10)
@@ -162,7 +163,7 @@ struct ResultCircleBadge: View {
                 .fill(success ? DS.greenFill : DS.redFill)
                 .frame(width: size, height: size)
             Image(systemName: success ? "checkmark" : "xmark")
-                .font(.system(size: size * 0.58, weight: .bold))
+                .font(.system(size: size * 0.56, weight: .bold))
                 .foregroundStyle(.white)
         }
         .accessibilityLabel(success ? "成功" : "失败")
@@ -177,11 +178,14 @@ struct TriggerTag: View {
     var body: some View {
         let isManual = trigger == .manual
         Text(trigger.rawValue)
-            .font(.system(size: 12, weight: .regular))
-            .foregroundStyle(isManual ? DS.accentText : DS.secondaryLabel)
+            .font(.callout)
+            .foregroundStyle(isManual ? DS.accentText : .secondary)
             .padding(.horizontal, 8)
             .padding(.vertical, 2)
-            .background(isManual ? DS.accentTint : DS.sunken, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .background(
+                isManual ? DS.accentTint : DS.sunken,
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
     }
 }
 
@@ -191,26 +195,32 @@ struct ProgressTrackBar: View {
     let fraction: Double?
     let tint: Color
     var height: CGFloat = 6
+    var accessibilityLabelText: String = "进度"
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        if let fraction {
-            GeometryReader { geo in
+        Group {
+            if let fraction {
                 let clamped = min(1.0, max(0.0, fraction))
-                let fillWidth = clamped > 0 ? max(height, geo.size.width * clamped) : 0
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(DS.track)
-                    Capsule()
-                        .fill(tint)
-                        .frame(width: fillWidth)
+                GeometryReader { geo in
+                    let fillWidth = clamped > 0 ? max(height, geo.size.width * clamped) : 0
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(DS.track)
+                        Capsule()
+                            .fill(tint)
+                            .frame(width: fillWidth)
+                    }
                 }
+                .accessibilityLabel(accessibilityLabelText)
+                .accessibilityValue("\(Int((clamped * 100).rounded()))%")
+            } else {
+                IndeterminateProgressBar(tint: tint, height: height, reduceMotion: reduceMotion)
+                    .accessibilityLabel(accessibilityLabelText)
+                    .accessibilityValue("进行中")
             }
-            .frame(height: height)
-        } else {
-            IndeterminateProgressBar(tint: tint, height: height, reduceMotion: reduceMotion)
-                .frame(height: height)
         }
+        .frame(height: height)
     }
 }
 
@@ -240,51 +250,6 @@ private struct IndeterminateProgressBar: View {
                 }
             }
         }
-    }
-}
-
-// MARK: - Segmented Pill Control (Inline Filter / Settings Picker)
-
-struct PillSegmentedControl<Value: Hashable>: View {
-    struct Option: Identifiable {
-        let value: Value
-        let label: String
-        var id: Value { value }
-    }
-
-    @Binding var selection: Value
-    let options: [Option]
-    var height: CGFloat = 24
-    var isDisabled: Bool = false
-
-    var body: some View {
-        HStack(spacing: 2) {
-            ForEach(options) { opt in
-                let selected = selection == opt.value
-                Button {
-                    selection = opt.value
-                } label: {
-                    Text(opt.label)
-                        .font(.system(size: 12, weight: selected ? .semibold : .regular))
-                        .foregroundStyle(selected ? DS.label : DS.secondaryLabel)
-                        .padding(.horizontal, 12)
-                        .frame(height: height)
-                        .background {
-                            if selected {
-                                Capsule()
-                                    .fill(DS.segmentSelected)
-                                    .shadow(color: .black.opacity(0.14), radius: 2, x: 0, y: 1)
-                            }
-                        }
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(2)
-        .background(DS.sunken, in: Capsule())
-        .disabled(isDisabled)
-        .opacity(isDisabled ? 0.45 : 1.0)
     }
 }
 
@@ -367,7 +332,6 @@ enum MenuBarIconRenderer {
             return base
         }
 
-        // Canvas 22×18pt gives 1.5pt breathing room at bottom-right for the 7pt badge dot + halo.
         let canvasSize = NSSize(width: 22, height: 18)
         let img = NSImage(size: canvasSize, flipped: false) { _ in
             let glyphRect = NSRect(x: 0.5, y: 1.0, width: 19, height: 16)
@@ -375,7 +339,6 @@ enum MenuBarIconRenderer {
                 ? NSColor.white.withAlphaComponent(dimmed ? 0.45 : 0.94)
                 : NSColor.black.withAlphaComponent(dimmed ? 0.42 : 0.86)
 
-            // Draw tinted template silhouette
             if let cgBase = base.cgImage(forProposedRect: nil, context: nil, hints: nil),
                let ctx = NSGraphicsContext.current?.cgContext
             {
@@ -396,7 +359,6 @@ enum MenuBarIconRenderer {
                     )
                     let haloRect = dotRect.insetBy(dx: -haloWidth, dy: -haloWidth)
 
-                    // Punch transparent ring around badge dot so it separates cleanly from the glyph.
                     ctx.saveGState()
                     ctx.setBlendMode(.clear)
                     ctx.fillEllipse(in: haloRect)

@@ -38,25 +38,24 @@ struct MainWindowView: View {
             .scrollEdgeEffectStyle(.soft, for: .top)
             .background(DS.windowBackground.ignoresSafeArea())
             .toolbar(removing: .title)
+            .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         }
         .toolbar(removing: .title)
         .toolbar(removing: .sidebarToggle)
-        .background(DS.windowBackground)
+        .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
     }
 
     private var sidebarContent: some View {
         List(SidebarSection.allCases, selection: $manager.selectedSection) { section in
-            HStack(spacing: 10) {
-                Image(systemName: section.icon)
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(DS.accent)
-                    .frame(width: 18, alignment: .center)
-
-                Text(section.rawValue)
-                    .font(.system(size: 13, weight: manager.selectedSection == section ? .semibold : .regular))
-                    .foregroundStyle(DS.label)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+            HStack(spacing: 8) {
+                Label {
+                    Text(section.rawValue)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                } icon: {
+                    Image(systemName: section.icon)
+                        .foregroundStyle(Color.accentColor)
+                }
 
                 Spacer(minLength: 4)
 
@@ -68,7 +67,6 @@ struct MainWindowView: View {
                         .accessibilityLabel("\(manager.diagnosticsBadgeCount) 个问题")
                 }
             }
-            .frame(height: 28)
             .tag(section)
         }
         .listStyle(.sidebar)
@@ -77,13 +75,13 @@ struct MainWindowView: View {
                 Divider()
                     .padding(.bottom, 8)
                 Text(manager.config.wxid.isEmpty ? "未识别微信账号" : manager.config.wxid)
-                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(DS.label)
+                    .font(.callout.weight(.semibold).monospaced())
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Text(manager.config.serverHostDisplay)
-                    .font(.system(size: 12))
-                    .foregroundStyle(DS.secondaryLabel)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
@@ -101,7 +99,7 @@ private struct SidebarBadgePill: View {
 
     var body: some View {
         Text("\(count)")
-            .font(.system(size: 11, weight: .bold))
+            .font(.subheadline.weight(.bold))
             .monospacedDigit()
             .foregroundStyle(.white)
             .padding(.horizontal, 6)
@@ -133,8 +131,8 @@ private struct OverviewPage: View {
         ContentCard(paddingV: 16, paddingH: 18, fillHeight: true) {
             VStack(alignment: .leading, spacing: 0) {
                 Text("运行控制")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(DS.label)
+                    .font(.headline)
+                    .foregroundStyle(.primary)
                     .padding(.bottom, 6)
 
                 ControlToggleRow(
@@ -147,7 +145,7 @@ private struct OverviewPage: View {
                     )
                 )
 
-                Divider().overlay(DS.separator)
+                Divider()
 
                 TimelineView(.periodic(from: .now, by: 1)) { context in
                     let intervalText = "每 \(Format.intervalLabel(manager.config.syncIntervalSeconds))"
@@ -172,7 +170,7 @@ private struct OverviewPage: View {
                     )
                 }
 
-                Divider().overlay(DS.separator)
+                Divider()
 
                 ControlToggleRow(
                     icon: "power",
@@ -200,8 +198,8 @@ private struct OverviewPage: View {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
                     Text("本地管道")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(DS.label)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
                     Spacer()
                     if manager.hasBacklog {
                         StatusPill(text: "有积压", dotColor: DS.orange, textColor: DS.orangeText, background: DS.orangeTint)
@@ -213,15 +211,15 @@ private struct OverviewPage: View {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text("内存缓冲")
-                            .font(.system(size: 12))
-                            .foregroundStyle(DS.secondaryLabel)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
                         Spacer()
                         Text(Format.mibPair(usedBytes: manager.memoryUsedBytes, maxBytes: manager.memoryMaxBytes))
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(DS.label)
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(.primary)
                             .monospacedDigit()
                     }
-                    ProgressTrackBar(fraction: fraction, tint: barColor, height: 6)
+                    ProgressTrackBar(fraction: fraction, tint: barColor, height: 6, accessibilityLabelText: "内存缓冲")
                 }
 
                 HStack(spacing: 12) {
@@ -231,11 +229,11 @@ private struct OverviewPage: View {
                     PipelineMiniStat(value: diskBatches == 0 ? "空" : "\(diskBatches) 批", label: "硬盘兜底队列")
                 }
 
-                Divider().overlay(DS.separator)
+                Divider()
 
                 Text("已追踪 \(manager.queue.cursorCount) 张表游标 · 30 天内待升阶媒体 \(manager.queue.pendingUpgrades.count) 项")
-                    .font(.system(size: 12))
-                    .foregroundStyle(DS.secondaryLabel)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
                     .monospacedDigit()
             }
         }
@@ -247,13 +245,13 @@ private struct OverviewPage: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     Text("远端归档")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(DS.label)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
                     Spacer()
                     TimelineView(.periodic(from: .now, by: 30)) { context in
                         Text(Format.refreshAgo(manager.lastRemoteRefreshDate, now: context.date))
-                            .font(.system(size: 12))
-                            .foregroundStyle(DS.secondaryLabel)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
                     }
                 }
 
@@ -296,8 +294,8 @@ private struct OverviewPage: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text("最近同步")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(DS.label)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
                     Spacer()
                     Button {
                         manager.selectedSection = .history
@@ -305,9 +303,9 @@ private struct OverviewPage: View {
                         HStack(spacing: 2) {
                             Text("查看全部 \(manager.history.count) 条")
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(.caption2.weight(.semibold))
                         }
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.callout.weight(.medium))
                         .foregroundStyle(DS.accentText)
                     }
                     .buttonStyle(.plain)
@@ -342,11 +340,11 @@ private struct ControlToggleRow: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(DS.label)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(.primary)
                 Text(subtitle)
-                    .font(.system(size: 12))
-                    .foregroundStyle(DS.secondaryLabel)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
                     .monospacedDigit()
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -362,19 +360,19 @@ private struct ControlToggleRow: View {
 private struct PipelineMiniStat: View {
     let value: String
     let label: String
-    var valueColor: Color = DS.label
-    var valueSize: CGFloat = 20
+    var valueColor: Color = .primary
+    var valueFont: Font = .system(size: 20, weight: .semibold)
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(value)
-                .font(.system(size: valueSize, weight: .semibold))
+                .font(valueFont)
                 .foregroundStyle(valueColor)
                 .monospacedDigit()
                 .lineLimit(1)
             Text(label)
-                .font(.system(size: 12))
-                .foregroundStyle(DS.secondaryLabel)
+                .font(.callout)
+                .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -400,22 +398,22 @@ private struct ArchiveStatColumn: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Image(systemName: icon)
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.callout.weight(.medium))
                     Text(title)
-                        .font(.system(size: 12))
+                        .font(.callout)
                 }
-                .foregroundStyle(DS.secondaryLabel)
+                .foregroundStyle(.secondary)
 
                 Text(value)
                     .font(.system(size: 24, weight: .semibold))
-                    .foregroundStyle(DS.label)
+                    .foregroundStyle(.primary)
                     .monospacedDigit()
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
 
                 Text(detail)
-                    .font(.system(size: 12))
-                    .foregroundStyle(DS.secondaryLabel)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
                     .monospacedDigit()
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -466,24 +464,24 @@ private struct HistoryPage: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 16) {
                         Text("同步历史")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(DS.label)
+                            .font(.headline)
+                            .foregroundStyle(.primary)
 
-                        PillSegmentedControl(
-                            selection: $filter,
-                            options: [
-                                .init(value: .all, label: "全部 \(manager.history.count)"),
-                                .init(value: .succeeded, label: "成功 \(succeededCount)"),
-                                .init(value: .failed, label: "失败 \(failedCount)"),
-                            ],
-                            height: 24
-                        )
+                        Picker("筛选同步记录", selection: $filter) {
+                            Text("全部 \(manager.history.count)").tag(Filter.all)
+                            Text("成功 \(succeededCount)").tag(Filter.succeeded)
+                            Text("失败 \(failedCount)").tag(Filter.failed)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .controlSize(.small)
+                        .fixedSize()
 
                         Spacer()
 
                         Text(averageDurationText)
-                            .font(.system(size: 12))
-                            .foregroundStyle(DS.secondaryLabel)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
                             .monospacedDigit()
                     }
 
@@ -502,25 +500,25 @@ private struct HistoryPage: View {
                 HStack {
                     if let stepIdx = progress.currentStepIndex, let steps = progress.steps {
                         Text("当前同步 · 第 \(stepIdx) 步，共 \(steps.count) 步")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(DS.label)
+                            .font(.headline)
+                            .foregroundStyle(.primary)
                     } else {
                         Text("当前同步")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(DS.label)
+                            .font(.headline)
+                            .foregroundStyle(.primary)
                     }
 
                     Spacer()
 
                     if let fraction = progress.fraction {
                         Text("\(Int((fraction * 100).rounded()))%")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.headline)
                             .foregroundStyle(DS.accentText)
                             .monospacedDigit()
                     }
                 }
 
-                ProgressTrackBar(fraction: progress.fraction, tint: DS.accent, height: 6)
+                ProgressTrackBar(fraction: progress.fraction, tint: DS.accent, height: 6, accessibilityLabelText: "当前同步进度")
 
                 if let steps = progress.steps, !steps.isEmpty {
                     HStack(alignment: .top, spacing: 16) {
@@ -529,11 +527,11 @@ private struct HistoryPage: View {
                                 stepCircle(for: step.status)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(step.title)
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundStyle(step.status == .pending ? DS.secondaryLabel : DS.label)
+                                        .font(.headline)
+                                        .foregroundStyle(step.status == .pending ? .secondary : .primary)
                                     Text(step.detail)
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(DS.secondaryLabel)
+                                        .font(.callout)
+                                        .foregroundStyle(.secondary)
                                         .monospacedDigit()
                                 }
                             }
@@ -585,26 +583,26 @@ private struct SyncHistoryTable: View {
                 Text("耗时")
                     .frame(width: 68, alignment: .trailing)
             }
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(DS.secondaryLabel)
+            .font(.callout.weight(.medium))
+            .foregroundStyle(.secondary)
             .padding(.vertical, 6)
 
             if entries.isEmpty {
-                Divider().overlay(DS.separator)
+                Divider()
                 Text("暂无同步记录")
-                    .font(.system(size: 13))
-                    .foregroundStyle(DS.secondaryLabel)
+                    .font(.body)
+                    .foregroundStyle(.secondary)
                     .padding(.vertical, 14)
             } else {
                 ForEach(entries) { item in
-                    Divider().overlay(DS.separator)
+                    Divider()
                     HStack(spacing: 12) {
                         ResultCircleBadge(success: item.success, size: 18)
                             .frame(width: 22, alignment: .leading)
 
                         Text(includeDayPrefix ? Format.relativeDayTime(item.timestamp) : Format.hms(item.timestamp))
-                            .font(.system(size: 13))
-                            .foregroundStyle(DS.label)
+                            .font(.body)
+                            .foregroundStyle(.primary)
                             .monospacedDigit()
                             .frame(width: includeDayPrefix ? 124 : 84, alignment: .leading)
 
@@ -612,19 +610,19 @@ private struct SyncHistoryTable: View {
                             .frame(width: 68, alignment: .leading)
 
                         Text(item.summary)
-                            .font(.system(size: 13))
+                            .font(.body)
                             .foregroundStyle(
                                 !item.success
                                     ? DS.redText
-                                    : (item.isNoChange ? DS.secondaryLabel : DS.label)
+                                    : (item.isNoChange ? Color.secondary : Color.primary)
                             )
                             .lineLimit(1)
                             .truncationMode(.tail)
                             .frame(maxWidth: .infinity, alignment: .leading)
 
                         Text(Format.durationSeconds(item.durationSeconds))
-                            .font(.system(size: 13))
-                            .foregroundStyle(DS.secondaryLabel)
+                            .font(.body)
+                            .foregroundStyle(.secondary)
                             .monospacedDigit()
                             .frame(width: 68, alignment: .trailing)
                     }
@@ -673,8 +671,8 @@ private struct QueuePage: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text("内存缓冲")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(DS.label)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
                     Spacer()
                     if nearLimit {
                         StatusPill(text: "接近上限", dotColor: DS.orange, textColor: DS.orangeText, background: DS.orangeTint)
@@ -687,34 +685,34 @@ private struct QueuePage: View {
                     HStack(alignment: .firstTextBaseline, spacing: 0) {
                         Text(Format.mibValue(manager.memoryUsedBytes))
                             .font(.system(size: 28, weight: .semibold))
-                            .foregroundStyle(DS.label)
+                            .foregroundStyle(.primary)
                             .monospacedDigit()
                         Text(" / \(maxMiB) MiB")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(DS.secondaryLabel)
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(.secondary)
                             .monospacedDigit()
                     }
                     Spacer()
                     if manager.realtimeSpool?.has_disk_spillover == true {
                         Text("断网超过 \(Format.intervalLabel(manager.config.spillAfterSeconds))，已开始溢写硬盘")
-                            .font(.system(size: 12))
-                            .foregroundStyle(DS.secondaryLabel)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
                 }
 
-                ProgressTrackBar(fraction: fraction, tint: barColor, height: 8)
+                ProgressTrackBar(fraction: fraction, tint: barColor, height: 8, accessibilityLabelText: "内存缓冲占用")
 
                 HStack(spacing: 12) {
-                    PipelineMiniStat(value: Format.int(pendingRecords), label: "待发送记录", valueSize: 18)
-                    PipelineMiniStat(value: Format.int(pendingBlobs), label: "待发送媒体", valueSize: 18)
+                    PipelineMiniStat(value: Format.int(pendingRecords), label: "待发送记录", valueFont: .system(size: 18, weight: .semibold))
+                    PipelineMiniStat(value: Format.int(pendingBlobs), label: "待发送媒体", valueFont: .system(size: 18, weight: .semibold))
                     PipelineMiniStat(
                         value: "\(spills) 次",
                         label: "硬盘溢写",
-                        valueColor: spills > 0 ? DS.orangeText : DS.label,
-                        valueSize: 18
+                        valueColor: spills > 0 ? DS.orangeText : .primary,
+                        valueFont: .system(size: 18, weight: .semibold)
                     )
-                    PipelineMiniStat(value: Format.int(recalls), label: "防撤回捕获", valueSize: 18)
+                    PipelineMiniStat(value: Format.int(recalls), label: "防撤回捕获", valueFont: .system(size: 18, weight: .semibold))
                 }
                 .padding(.top, 4)
             }
@@ -727,22 +725,22 @@ private struct QueuePage: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     Text("采集追踪")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(DS.label)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
                     Spacer()
                     if manager.realtimeRunning {
                         StatusPill(text: "实时监听在线", dotColor: DS.green, textColor: DS.greenText, background: DS.greenTint)
                     } else {
-                        StatusPill(text: "实时监听未运行", dotColor: DS.tertiaryLabel, textColor: DS.secondaryLabel, background: DS.sunken)
+                        StatusPill(text: "实时监听未运行", dotColor: DS.tertiaryLabel, textColor: .secondary, background: DS.sunken)
                     }
                 }
 
                 Spacer(minLength: 24)
 
                 HStack(spacing: 12) {
-                    PipelineMiniStat(value: Format.int(manager.queue.cursorCount), label: "数据库表游标", valueSize: 24)
-                    PipelineMiniStat(value: Format.int(manager.realtimeMessageShards), label: "监听中消息分片", valueSize: 24)
-                    PipelineMiniStat(value: Format.int(manager.realtimeMediaShards), label: "监听中语音分片", valueSize: 24)
+                    PipelineMiniStat(value: Format.int(manager.queue.cursorCount), label: "数据库表游标", valueFont: .system(size: 24, weight: .semibold))
+                    PipelineMiniStat(value: Format.int(manager.realtimeMessageShards), label: "监听中消息分片", valueFont: .system(size: 24, weight: .semibold))
+                    PipelineMiniStat(value: Format.int(manager.realtimeMediaShards), label: "监听中语音分片", valueFont: .system(size: 24, weight: .semibold))
                 }
             }
         }
@@ -754,8 +752,8 @@ private struct QueuePage: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text("硬盘兜底队列")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(DS.label)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
                     Spacer()
                     Button {
                         manager.revealOutboxInFinder()
@@ -763,9 +761,9 @@ private struct QueuePage: View {
                         HStack(spacing: 2) {
                             Text("在访达中显示")
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(.caption2.weight(.semibold))
                         }
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.callout.weight(.medium))
                         .foregroundStyle(DS.accentText)
                     }
                     .buttonStyle(.plain)
@@ -773,8 +771,8 @@ private struct QueuePage: View {
 
                 if manager.queue.outboxBatches.isEmpty {
                     Text("队列为空")
-                        .font(.system(size: 13))
-                        .foregroundStyle(DS.secondaryLabel)
+                        .font(.body)
+                        .foregroundStyle(.secondary)
                         .padding(.vertical, 12)
                 } else {
                     HStack(spacing: 12) {
@@ -785,34 +783,34 @@ private struct QueuePage: View {
                         Text("修改时间")
                             .frame(width: 150, alignment: .trailing)
                     }
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(DS.secondaryLabel)
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.secondary)
                     .padding(.vertical, 6)
 
                     ForEach(manager.queue.outboxBatches) { batch in
-                        Divider().overlay(DS.separator)
+                        Divider()
                         HStack(spacing: 12) {
                             HStack(spacing: 8) {
                                 Image(systemName: "doc")
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(DS.secondaryLabel)
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
                                 Text(batch.name)
-                                    .font(.system(size: 12, design: .monospaced))
-                                    .foregroundStyle(DS.label)
+                                    .font(.callout.monospaced())
+                                    .foregroundStyle(.primary)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
 
                             Text(Format.bytes(batch.bytes))
-                                .font(.system(size: 13))
-                                .foregroundStyle(DS.label)
+                                .font(.body)
+                                .foregroundStyle(.primary)
                                 .monospacedDigit()
                                 .frame(width: 96, alignment: .trailing)
 
                             Text(Format.relativeDayTime(batch.modified))
-                                .font(.system(size: 13))
-                                .foregroundStyle(DS.secondaryLabel)
+                                .font(.body)
+                                .foregroundStyle(.secondary)
                                 .monospacedDigit()
                                 .frame(width: 150, alignment: .trailing)
                         }
@@ -828,20 +826,20 @@ private struct QueuePage: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 10) {
                     Text("30 天内待升阶媒体")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(DS.label)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
 
                     Text("\(manager.queue.pendingUpgrades.count) 项")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(DS.label)
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.primary)
                         .monospacedDigit()
                         .padding(.horizontal, 8)
                         .padding(.vertical, 2)
-                        .background(DS.sunken, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .background(DS.sunken, in: Capsule())
 
                     Text("原图或原视频下载后自动替换")
-                        .font(.system(size: 12))
-                        .foregroundStyle(DS.secondaryLabel)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
 
                     Spacer()
 
@@ -852,9 +850,9 @@ private struct QueuePage: View {
                             HStack(spacing: 2) {
                                 Text("查看全部")
                                 Image(systemName: "chevron.right")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(.caption2.weight(.semibold))
                             }
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.callout.weight(.medium))
                             .foregroundStyle(DS.accentText)
                         }
                         .buttonStyle(.plain)
@@ -863,8 +861,8 @@ private struct QueuePage: View {
 
                 if manager.queue.pendingUpgrades.isEmpty {
                     Text("暂无待升阶媒体")
-                        .font(.system(size: 13))
-                        .foregroundStyle(DS.secondaryLabel)
+                        .font(.body)
+                        .foregroundStyle(.secondary)
                         .padding(.vertical, 12)
                 } else {
                     PendingUpgradesTable(items: Array(manager.queue.pendingUpgrades.prefix(5)))
@@ -885,39 +883,39 @@ private struct PendingUpgradesTable: View {
                 Text("媒体哈希").frame(width: 140, alignment: .leading)
                 Text("所属会话").frame(maxWidth: .infinity, alignment: .leading)
             }
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(DS.secondaryLabel)
+            .font(.callout.weight(.medium))
+            .foregroundStyle(.secondary)
             .padding(.vertical, 6)
 
             ForEach(items) { item in
-                Divider().overlay(DS.separator)
+                Divider()
                 HStack(spacing: 12) {
                     HStack(spacing: 8) {
                         Image(systemName: item.isVideo ? "video" : "photo")
-                            .font(.system(size: 13))
+                            .font(.callout)
                             .foregroundStyle(DS.accent)
                         Text(item.roleDisplay)
-                            .font(.system(size: 13))
-                            .foregroundStyle(DS.label)
+                            .font(.body)
+                            .foregroundStyle(.primary)
                     }
                     .frame(width: 96, alignment: .leading)
 
                     Text(item.qualityDisplay)
-                        .font(.system(size: 12))
-                        .foregroundStyle(DS.secondaryLabel)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 2)
                         .background(DS.sunken, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                         .frame(width: 112, alignment: .leading)
 
                     Text("\(item.media_md5.prefix(8))…")
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(DS.label)
+                        .font(.callout.monospaced())
+                        .foregroundStyle(.primary)
                         .frame(width: 140, alignment: .leading)
 
                     Text(item.room_id)
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(DS.secondaryLabel)
+                        .font(.callout.monospaced())
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -936,12 +934,13 @@ private struct PendingUpgradesSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text("30 天内待升阶媒体（\(items.count) 项）")
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.title3.weight(.semibold))
                 Spacer()
                 Button("完成") {
                     dismiss()
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.glassProminent)
+                .buttonBorderShape(.capsule)
                 .tint(DS.action)
                 .controlSize(.small)
             }
@@ -949,6 +948,7 @@ private struct PendingUpgradesSheet: View {
             ScrollView {
                 PendingUpgradesTable(items: items)
             }
+            .scrollEdgeEffectStyle(.soft, for: .top)
         }
         .padding(20)
         .frame(width: 660, height: 440)
@@ -994,14 +994,14 @@ private struct DiagnosticsPage: View {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 10) {
                     Text("微信只读自检")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(DS.label)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
 
                     if let dt = manager.lastDoctorDate {
                         let dur = manager.lastDoctorDuration.map { " · \(Format.durationSeconds($0))" } ?? ""
                         Text("上次运行 \(Format.hms(dt))\(dur)")
-                            .font(.system(size: 12))
-                            .foregroundStyle(DS.secondaryLabel)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
                             .monospacedDigit()
                     }
 
@@ -1016,11 +1016,11 @@ private struct DiagnosticsPage: View {
                                     .controlSize(.mini)
                             } else {
                                 Image(systemName: "play.fill")
-                                    .font(.system(size: 10))
+                                    .font(.caption2)
                                     .foregroundStyle(DS.accent)
                             }
                             Text(manager.isRunningDoctor ? "自检中…" : "运行自检")
-                                .font(.system(size: 12, weight: .medium))
+                                .font(.callout.weight(.medium))
                         }
                         .padding(.horizontal, 4)
                     }
@@ -1032,11 +1032,11 @@ private struct DiagnosticsPage: View {
                 .padding(.bottom, 8)
 
                 doctorRowSQLCipher
-                Divider().overlay(DS.separator)
+                Divider()
                 doctorRowV2Key
-                Divider().overlay(DS.separator)
+                Divider()
                 doctorRowXorTail
-                Divider().overlay(DS.separator)
+                Divider()
                 doctorRowDiskAccess
             }
         }
@@ -1070,24 +1070,24 @@ private struct DiagnosticsPage: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack {
                     Text("SQLCipher 数据库解密")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(DS.label)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(.primary)
                     Spacer()
                     Text(statusText)
-                        .font(.system(size: 13, weight: hasFailure ? .semibold : .regular))
-                        .foregroundStyle(hasFailure ? DS.redText : DS.secondaryLabel)
+                        .font(hasFailure ? .body.weight(.semibold) : .body)
+                        .foregroundStyle(hasFailure ? DS.redText : .secondary)
                         .monospacedDigit()
                 }
                 if let err = manager.doctorError, !err.isEmpty {
                     Text(err)
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(DS.secondaryLabel)
+                        .font(.callout.monospaced())
+                        .foregroundStyle(.secondary)
                         .textSelection(.enabled)
                 } else if let errors = doc?.errors, !errors.isEmpty {
                     ForEach(errors.prefix(3), id: \.self) { err in
                         Text(err)
-                            .font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(DS.secondaryLabel)
+                            .font(.callout.monospaced())
+                            .foregroundStyle(.secondary)
                             .textSelection(.enabled)
                     }
                 }
@@ -1108,12 +1108,12 @@ private struct DiagnosticsPage: View {
                 Circle().strokeBorder(DS.tertiaryLabel, lineWidth: 1.5).frame(width: 18, height: 18)
             }
             Text("图片 V2 AES 密钥")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(DS.label)
+                .font(.body.weight(.medium))
+                .foregroundStyle(.primary)
             Spacer()
             Text(text)
-                .font(.system(size: 13, weight: (!ok && doc != nil) ? .semibold : .regular))
-                .foregroundStyle((!ok && doc != nil) ? DS.redText : DS.secondaryLabel)
+                .font((!ok && doc != nil) ? .body.weight(.semibold) : .body)
+                .foregroundStyle((!ok && doc != nil) ? DS.redText : .secondary)
         }
         .frame(height: 40)
     }
@@ -1135,12 +1135,12 @@ private struct DiagnosticsPage: View {
                 Circle().strokeBorder(DS.tertiaryLabel, lineWidth: 1.5).frame(width: 18, height: 18)
             }
             Text("XOR 尾字节检测")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(DS.label)
+                .font(.body.weight(.medium))
+                .foregroundStyle(.primary)
             Spacer()
             Text(text)
-                .font(.system(size: 13))
-                .foregroundStyle(DS.secondaryLabel)
+                .font(.body)
+                .foregroundStyle(.secondary)
                 .monospacedDigit()
         }
         .frame(height: 40)
@@ -1151,12 +1151,12 @@ private struct DiagnosticsPage: View {
         return HStack(spacing: 12) {
             ResultCircleBadge(success: manager.hasFullDiskAccess, size: 18)
             Text(title)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(DS.label)
+                .font(.body.weight(.medium))
+                .foregroundStyle(.primary)
             Spacer()
             Text(manager.hasFullDiskAccess ? "已授权" : "未授权")
-                .font(.system(size: 13, weight: manager.hasFullDiskAccess ? .regular : .semibold))
-                .foregroundStyle(manager.hasFullDiskAccess ? DS.secondaryLabel : DS.redText)
+                .font(manager.hasFullDiskAccess ? .body : .body.weight(.semibold))
+                .foregroundStyle(manager.hasFullDiskAccess ? Color.secondary : DS.redText)
         }
         .frame(height: 40)
     }
@@ -1165,38 +1165,38 @@ private struct DiagnosticsPage: View {
         ContentCard(paddingV: 16, paddingH: 18, fillHeight: true) {
             VStack(alignment: .leading, spacing: 0) {
                 Text("服务端连接")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(DS.label)
+                    .font(.headline)
+                    .foregroundStyle(.primary)
                     .padding(.bottom, 6)
 
                 kvRow(key: "服务器") {
                     Text(manager.config.serverHostDisplay)
-                        .font(.system(size: 13))
-                        .foregroundStyle(DS.label)
+                        .font(.body)
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
 
-                Divider().overlay(DS.separator)
+                Divider()
 
                 kvRow(key: "上次成功推送") {
                     Text(manager.lastSuccessfulPushDate.map { Format.relativeDayTime($0) } ?? "尚未推送")
-                        .font(.system(size: 13))
-                        .foregroundStyle(DS.label)
+                        .font(.body)
+                        .foregroundStyle(.primary)
                         .monospacedDigit()
                 }
 
-                Divider().overlay(DS.separator)
+                Divider()
 
                 kvRow(key: "Sync Token") {
                     HStack(spacing: 8) {
                         Text(manager.maskedTokenDisplay)
-                            .font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(DS.label)
+                            .font(.callout.monospaced())
+                            .foregroundStyle(.primary)
                         if !manager.apiToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             Text("存于钥匙串")
-                                .font(.system(size: 12))
-                                .foregroundStyle(DS.secondaryLabel)
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -1204,13 +1204,16 @@ private struct DiagnosticsPage: View {
                 if let guidance = serverErrorGuidance {
                     Spacer(minLength: 14)
                     Text(guidance)
-                        .font(.system(size: 12))
+                        .font(.callout)
                         .lineSpacing(3)
-                        .foregroundStyle(DS.label)
+                        .foregroundStyle(.primary)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 10)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(DS.redTint, in: RoundedRectangle(cornerRadius: DS.innerBlockRadius, style: .continuous))
+                        .background(
+                            DS.redTint,
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
                 }
             }
         }
@@ -1234,8 +1237,8 @@ private struct DiagnosticsPage: View {
     private func kvRow<V: View>(key: String, @ViewBuilder value: () -> V) -> some View {
         HStack(spacing: 0) {
             Text(key)
-                .font(.system(size: 13))
-                .foregroundStyle(DS.secondaryLabel)
+                .font(.body)
+                .foregroundStyle(.secondary)
                 .frame(width: 104, alignment: .leading)
             value()
             Spacer(minLength: 0)
@@ -1248,17 +1251,17 @@ private struct DiagnosticsPage: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 16) {
                     Text("运行日志")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(DS.label)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
 
-                    PillSegmentedControl(
-                        selection: $logFilter,
-                        options: [
-                            .init(value: .all, label: "全部"),
-                            .init(value: .errorsOnly, label: "仅错误 \(errorLogCount)"),
-                        ],
-                        height: 24
-                    )
+                    Picker("日志筛选", selection: $logFilter) {
+                        Text("全部").tag(LogFilter.all)
+                        Text("仅错误 \(errorLogCount)").tag(LogFilter.errorsOnly)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .fixedSize()
 
                     Spacer()
 
@@ -1271,26 +1274,18 @@ private struct DiagnosticsPage: View {
                                 copiedFeedback = false
                             }
                         } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: copiedFeedback ? "checkmark" : "doc.on.doc")
-                                    .font(.system(size: 12))
-                                Text(copiedFeedback ? "已拷贝" : "拷贝")
-                                    .font(.system(size: 12, weight: .medium))
-                            }
-                            .foregroundStyle(copiedFeedback ? DS.greenText : DS.label)
+                            Label(copiedFeedback ? "已拷贝" : "拷贝", systemImage: copiedFeedback ? "checkmark" : "doc.on.doc")
+                                .font(.callout.weight(.medium))
+                                .foregroundStyle(copiedFeedback ? DS.greenText : .primary)
                         }
                         .buttonStyle(.plain)
 
                         Button {
                             manager.clearLogs()
                         } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "trash")
-                                    .font(.system(size: 12))
-                                Text("清空")
-                                    .font(.system(size: 12, weight: .medium))
-                            }
-                            .foregroundStyle(DS.label)
+                            Label("清空", systemImage: "trash")
+                                .font(.callout.weight(.medium))
+                                .foregroundStyle(.primary)
                         }
                         .buttonStyle(.plain)
                     }
@@ -1300,15 +1295,15 @@ private struct DiagnosticsPage: View {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         if displayedLogs.isEmpty {
                             Text("暂无日志")
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundStyle(DS.secondaryLabel)
+                                .font(.callout.monospaced())
+                                .foregroundStyle(.secondary)
                                 .padding(.vertical, 12)
                                 .padding(.horizontal, 12)
                         } else {
                             ForEach(displayedLogs) { entry in
                                 HStack(alignment: .top, spacing: 14) {
                                     Text(Format.hmsMillis(entry.timestamp))
-                                        .foregroundStyle(DS.secondaryLabel)
+                                        .foregroundStyle(.secondary)
                                         .frame(width: 92, alignment: .leading)
 
                                     Text(entry.level.rawValue)
@@ -1317,14 +1312,14 @@ private struct DiagnosticsPage: View {
                                         .frame(width: 44, alignment: .leading)
 
                                     Text(entry.module)
-                                        .foregroundStyle(DS.secondaryLabel)
+                                        .foregroundStyle(.secondary)
                                         .frame(width: 52, alignment: .leading)
 
                                     Text(entry.message)
-                                        .foregroundStyle(DS.label)
+                                        .foregroundStyle(.primary)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                 }
-                                .font(.system(size: 12, design: .monospaced))
+                                .font(.callout.monospaced())
                                 .lineSpacing(4)
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 3)
@@ -1336,14 +1331,17 @@ private struct DiagnosticsPage: View {
                     .textSelection(.enabled)
                 }
                 .frame(minHeight: 230, maxHeight: 340)
-                .background(DS.sunken, in: RoundedRectangle(cornerRadius: DS.innerBlockRadius, style: .continuous))
+                .background(
+                    DS.sunken,
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
             }
         }
     }
 
     private func levelColor(_ level: LogLevel) -> Color {
         switch level {
-        case .info: DS.secondaryLabel
+        case .info: .secondary
         case .warn: DS.orangeText
         case .error: DS.redText
         }

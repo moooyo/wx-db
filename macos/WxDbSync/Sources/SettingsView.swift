@@ -1,8 +1,10 @@
 import AppKit
 import SwiftUI
 
-/// Native macOS `Settings` scene content with toolbar Liquid Glass tab switcher (`服务器` / `同步` / `数据源`),
-/// dynamic per-tab height, solid grouped sections, and sticky Save & Apply footer bar.
+/// Native macOS 26 / 27 `Settings` scene content:
+/// - Toolbar Liquid Glass tab switcher via `TabView` inside `Settings`
+/// - Native `Form` + `.formStyle(.grouped)` + `LabeledContent` + native `.segmented` `Picker`
+/// - Soft scroll edge transition into sticky bottom Liquid Glass action bar (`GlassEffectContainer`)
 struct SettingsWindowView: View {
     @Bindable var manager: SyncManager
 
@@ -20,25 +22,27 @@ struct SettingsWindowView: View {
     var body: some View {
         TabView(selection: $manager.selectedSettingsTab) {
             Tab(SettingsTab.server.rawValue, systemImage: SettingsTab.server.icon, value: SettingsTab.server) {
-                tabShell {
-                    serverTabContent
+                settingsPane(idealFormHeight: 280) {
+                    serverFormSections
                 }
             }
 
             Tab(SettingsTab.sync.rawValue, systemImage: SettingsTab.sync.icon, value: SettingsTab.sync) {
-                tabShell {
-                    syncTabContent
+                settingsPane(idealFormHeight: 540) {
+                    syncFormSections
                 }
             }
 
             Tab(SettingsTab.source.rawValue, systemImage: SettingsTab.source.icon, value: SettingsTab.source) {
-                tabShell {
-                    sourceTabContent
+                settingsPane(idealFormHeight: 380) {
+                    sourceFormSections
                 }
             }
         }
         .frame(width: 720)
-        .background(DS.settingsBackground)
+        .windowMinimizeBehavior(.disabled)
+        .windowResizeBehavior(.disabled)
+        .windowFullScreenBehavior(.disabled)
         .onAppear {
             syncDraftFromManager()
             seedInitialTestResultIfNeeded()
@@ -54,248 +58,200 @@ struct SettingsWindowView: View {
         }
     }
 
-    private func tabShell<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 18) {
-                content()
+    private func settingsPane<Sections: View>(
+        idealFormHeight: CGFloat,
+        @ViewBuilder sections: () -> Sections
+    ) -> some View {
+        VStack(spacing: 0) {
+            Form {
+                sections()
             }
-            .padding(.horizontal, 32)
-            .padding(.top, 12)
-            .padding(.bottom, 22)
-
-            Spacer(minLength: 0)
+            .formStyle(.grouped)
+            .scrollEdgeEffectStyle(.soft, for: .bottom)
+            .frame(height: idealFormHeight)
 
             footerActionBar
         }
         .frame(width: 720)
-        .frame(maxHeight: .infinity, alignment: .top)
-        .background(DS.settingsBackground)
     }
 
     // MARK: - Tab 1: Server
 
-    private var serverTabContent: some View {
+    @ViewBuilder
+    private var serverFormSections: some View {
         let hasTokenError = (testResult?.succeeded == false && (testResult?.httpStatus == 401 || testResult?.httpStatus == 503))
             || (testResult == nil && manager.appHealth.isAuthError)
 
-        return VStack(alignment: .leading, spacing: 18) {
-            SettingsGroup(
-                title: "归档服务器",
-                footer: "专用 Token 只能写入同步数据和查看汇总，无法读取聊天内容；保存在 macOS 钥匙串。"
-            ) {
-                HStack(spacing: 12) {
-                    Text("服务器地址")
-                        .font(.system(size: 13))
-                        .foregroundStyle(DS.label)
-                    Spacer()
-                    TextField("https://archive.example.com", text: $draftConfig.apiBaseURL)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 13))
-                        .padding(.horizontal, 10)
-                        .frame(width: 360, height: 30)
-                        .background(DS.fieldBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(DS.cardBorder, lineWidth: 1)
-                        )
-                }
-                .frame(height: 52)
-
-                Divider().overlay(DS.separator)
-
-                HStack(spacing: 12) {
-                    Text("Sync Token")
-                        .font(.system(size: 13))
-                        .foregroundStyle(DS.label)
-                    Spacer()
-                    TokenInputField(
-                        token: $draftToken,
-                        reveal: $revealToken,
-                        isError: hasTokenError,
-                        width: 360,
-                        height: 30
-                    )
-                }
-                .frame(height: 52)
+        Section {
+            LabeledContent("服务器地址") {
+                TextField("", text: $draftConfig.apiBaseURL, prompt: Text(verbatim: "https://archive.example.com"))
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 360)
             }
 
-            SettingsGroup(title: "连接测试") {
-                HStack(spacing: 14) {
-                    Button {
-                        runDraftConnectionTest()
-                    } label: {
-                        HStack(spacing: 6) {
-                            if isTestingDraft {
-                                ProgressView().controlSize(.mini)
-                            }
-                            Text(isTestingDraft ? "测试中…" : "测试连接")
-                                .font(.system(size: 13, weight: .medium))
-                        }
-                        .padding(.horizontal, 4)
-                    }
-                    .buttonStyle(.bordered)
-                    .buttonBorderShape(.capsule)
-                    .controlSize(.regular)
-                    .disabled(isTestingDraft)
-
-                    if let res = testResult {
-                        ResultCircleBadge(success: res.succeeded, size: 20)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(res.title)
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(res.succeeded ? DS.greenText : DS.redText)
-                            Text(res.subtitle)
-                                .font(.system(size: 12))
-                                .foregroundStyle(DS.secondaryLabel)
-                                .lineLimit(2)
-                        }
-                    } else {
-                        Text("点击测试服务器连通性与 Token 权限")
-                            .font(.system(size: 12))
-                            .foregroundStyle(DS.secondaryLabel)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(.vertical, 14)
+            LabeledContent("Sync Token") {
+                TokenInputField(
+                    token: $draftToken,
+                    reveal: $revealToken,
+                    isError: hasTokenError,
+                    width: 360
+                )
             }
+        } header: {
+            Text("归档服务器")
+        } footer: {
+            Text("专用 Token 只能写入同步数据和查看汇总，无法读取聊天内容；保存在 macOS 钥匙串。")
+        }
+
+        Section("连接测试") {
+            HStack(spacing: 14) {
+                Button {
+                    runDraftConnectionTest()
+                } label: {
+                    HStack(spacing: 6) {
+                        if isTestingDraft {
+                            ProgressView().controlSize(.mini)
+                        }
+                        Text(isTestingDraft ? "测试中…" : "测试连接")
+                    }
+                    .padding(.horizontal, 4)
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .disabled(isTestingDraft)
+
+                if let res = testResult {
+                    ResultCircleBadge(success: res.succeeded, size: 20)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(res.title)
+                            .font(.headline)
+                            .foregroundStyle(res.succeeded ? DS.greenText : DS.redText)
+                        Text(res.subtitle)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                } else {
+                    Text("点击测试服务器连通性与 Token 权限")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 2)
         }
     }
 
     // MARK: - Tab 2: Sync
 
-    private var syncTabContent: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            SettingsGroup(title: "启动") {
-                SettingsToggleRow(
-                    title: "开机自启",
-                    subtitle: "登录 macOS 时在菜单栏静默启动",
-                    isOn: $draftLoginItem
-                )
+    @ViewBuilder
+    private var syncFormSections: some View {
+        Section("启动") {
+            Toggle(isOn: $draftLoginItem) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("开机自启")
+                    Text("登录 macOS 时在菜单栏静默启动")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+
+        Section("定期兜底同步") {
+            Toggle(isOn: $draftConfig.autoSyncEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("启用")
+                    Text("按周期增量补同步；App 启动与 Mac 唤醒后也会自动触发")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
             }
 
-            SettingsGroup(title: "定期兜底同步") {
-                SettingsToggleRow(
-                    title: "启用",
-                    subtitle: "按周期增量补同步；App 启动与 Mac 唤醒后也会自动触发",
-                    isOn: $draftConfig.autoSyncEnabled
-                )
-
-                Divider().overlay(DS.separator)
-
-                HStack(spacing: 12) {
-                    Text("同步间隔")
-                        .font(.system(size: 13))
-                        .foregroundStyle(draftConfig.autoSyncEnabled ? DS.label : DS.secondaryLabel)
-                    Spacer()
-                    PillSegmentedControl(
-                        selection: $draftConfig.syncIntervalSeconds,
-                        options: [
-                            .init(value: 180, label: "3 分钟"),
-                            .init(value: 600, label: "10 分钟"),
-                            .init(value: 1800, label: "30 分钟"),
-                            .init(value: 3600, label: "60 分钟"),
-                        ],
-                        height: 26,
-                        isDisabled: !draftConfig.autoSyncEnabled
-                    )
+            LabeledContent("同步间隔") {
+                Picker("同步间隔", selection: $draftConfig.syncIntervalSeconds) {
+                    Text("3 分钟").tag(180)
+                    Text("10 分钟").tag(600)
+                    Text("30 分钟").tag(1800)
+                    Text("60 分钟").tag(3600)
                 }
-                .frame(height: 50)
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+            }
+            .disabled(!draftConfig.autoSyncEnabled)
+        }
+
+        Section {
+            Toggle(isOn: $draftConfig.realtimeEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("启用")
+                    Text("监听微信数据库变化，秒级推送并在撤回前留存")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
             }
 
-            SettingsGroup(
-                title: "纯内存实时采集",
-                footer: "仅在断网超时、内存到达上限、离线遇撤回或退出时，才写入本机硬盘队列。"
-            ) {
-                SettingsToggleRow(
-                    title: "启用",
-                    subtitle: "监听微信数据库变化，秒级推送并在撤回前留存",
-                    isOn: $draftConfig.realtimeEnabled
-                )
-
-                Divider().overlay(DS.separator)
-
-                HStack(spacing: 12) {
-                    Text("内存缓冲上限")
-                        .font(.system(size: 13))
-                        .foregroundStyle(draftConfig.realtimeEnabled ? DS.label : DS.secondaryLabel)
-                    Spacer()
-                    PillSegmentedControl(
-                        selection: $draftConfig.maxMemorySpoolMiB,
-                        options: [
-                            .init(value: 32, label: "32 MiB"),
-                            .init(value: 64, label: "64 MiB"),
-                            .init(value: 128, label: "128 MiB"),
-                            .init(value: 256, label: "256 MiB"),
-                        ],
-                        height: 26,
-                        isDisabled: !draftConfig.realtimeEnabled
-                    )
+            LabeledContent("内存缓冲上限") {
+                Picker("内存缓冲上限", selection: $draftConfig.maxMemorySpoolMiB) {
+                    Text("32 MiB").tag(32)
+                    Text("64 MiB").tag(64)
+                    Text("128 MiB").tag(128)
+                    Text("256 MiB").tag(256)
                 }
-                .frame(height: 50)
-
-                Divider().overlay(DS.separator)
-
-                HStack(spacing: 12) {
-                    Text("断网溢写落盘阈值")
-                        .font(.system(size: 13))
-                        .foregroundStyle(draftConfig.realtimeEnabled ? DS.label : DS.secondaryLabel)
-                    Spacer()
-                    PillSegmentedControl(
-                        selection: $draftConfig.spillAfterSeconds,
-                        options: [
-                            .init(value: 30, label: "30 秒"),
-                            .init(value: 60, label: "60 秒"),
-                            .init(value: 300, label: "5 分钟"),
-                        ],
-                        height: 26,
-                        isDisabled: !draftConfig.realtimeEnabled
-                    )
-                }
-                .frame(height: 50)
-
-                Divider().overlay(DS.separator)
-
-                HStack(spacing: 12) {
-                    Text("正常攒批推送间隔")
-                        .font(.system(size: 13))
-                        .foregroundStyle(draftConfig.realtimeEnabled ? DS.label : DS.secondaryLabel)
-                    Spacer()
-                    PillSegmentedControl(
-                        selection: $draftConfig.flushIntervalSeconds,
-                        options: [
-                            .init(value: 2, label: "2 秒"),
-                            .init(value: 5, label: "5 秒"),
-                            .init(value: 10, label: "10 秒"),
-                        ],
-                        height: 26,
-                        isDisabled: !draftConfig.realtimeEnabled
-                    )
-                }
-                .frame(height: 50)
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
             }
+            .disabled(!draftConfig.realtimeEnabled)
+
+            LabeledContent("断网溢写落盘阈值") {
+                Picker("断网溢写落盘阈值", selection: $draftConfig.spillAfterSeconds) {
+                    Text("30 秒").tag(30)
+                    Text("60 秒").tag(60)
+                    Text("5 分钟").tag(300)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+            }
+            .disabled(!draftConfig.realtimeEnabled)
+
+            LabeledContent("正常攒批推送间隔") {
+                Picker("正常攒批推送间隔", selection: $draftConfig.flushIntervalSeconds) {
+                    Text("2 秒").tag(2)
+                    Text("5 秒").tag(5)
+                    Text("10 秒").tag(10)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+            }
+            .disabled(!draftConfig.realtimeEnabled)
+        } header: {
+            Text("纯内存实时采集")
+        } footer: {
+            Text("仅在断网超时、内存到达上限、离线遇撤回或退出时，才写入本机硬盘队列。")
         }
     }
 
     // MARK: - Tab 3: Data Source
 
-    private var sourceTabContent: some View {
+    @ViewBuilder
+    private var sourceFormSections: some View {
         let inferredWxid = AppConfig.inferWxid(from: draftConfig.wechatDir)
         let isAutoDetected = inferredWxid != nil && inferredWxid == draftConfig.wxid
 
-        return VStack(alignment: .leading, spacing: 18) {
-            SettingsGroup(title: "本地微信") {
+        Section("本地微信") {
+            LabeledContent("微信账号目录") {
                 HStack(spacing: 12) {
-                    Text("微信账号目录")
-                        .font(.system(size: 13))
-                        .foregroundStyle(DS.label)
-                        .frame(width: 150, alignment: .leading)
-
                     Text(draftConfig.wechatDir.isEmpty ? "未选择目录" : Format.abbreviateHomePath(draftConfig.wechatDir))
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(DS.secondaryLabel)
+                        .font(.callout.monospaced())
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(maxWidth: 340, alignment: .trailing)
 
                     Button("选择…") {
                         chooseWeChatDirectory()
@@ -304,78 +260,48 @@ struct SettingsWindowView: View {
                     .buttonBorderShape(.capsule)
                     .controlSize(.small)
                 }
-                .frame(height: 52)
+            }
 
-                Divider().overlay(DS.separator)
-
-                HStack(spacing: 12) {
-                    Text("WXID")
-                        .font(.system(size: 13))
-                        .foregroundStyle(DS.label)
-                        .frame(width: 150, alignment: .leading)
-
-                    if isAutoDetected {
+            LabeledContent("WXID") {
+                if isAutoDetected {
+                    HStack(spacing: 10) {
                         Text(draftConfig.wxid)
-                            .font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(DS.label)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .font(.callout.monospaced())
+                            .foregroundStyle(.primary)
 
                         Text("自动识别")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.subheadline.weight(.semibold))
                             .foregroundStyle(DS.greenText)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 3)
                             .background(DS.greenTint, in: Capsule())
-                    } else {
-                        TextField("wxid_...", text: $draftConfig.wxid)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 12, design: .monospaced))
-                            .padding(.horizontal, 10)
-                            .frame(height: 30)
-                            .background(DS.fieldBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .strokeBorder(DS.cardBorder, lineWidth: 1)
-                            )
                     }
+                } else {
+                    TextField("", text: $draftConfig.wxid, prompt: Text(verbatim: "wxid_..."))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .font(.callout.monospaced())
+                        .frame(width: 260)
                 }
-                .frame(height: 52)
-
-                Divider().overlay(DS.separator)
-
-                HStack(spacing: 12) {
-                    Text("解密钥匙串账户名")
-                        .font(.system(size: 13))
-                        .foregroundStyle(DS.label)
-                        .frame(width: 150, alignment: .leading)
-
-                    TextField("personal", text: $draftConfig.account)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 13))
-                        .padding(.horizontal, 10)
-                        .frame(height: 30)
-                        .background(DS.fieldBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(DS.cardBorder, lineWidth: 1)
-                        )
-                }
-                .frame(height: 52)
             }
 
-            SettingsGroup(title: "本机暂存") {
-                HStack(spacing: 12) {
-                    Text("Spool 暂存目录")
-                        .font(.system(size: 13))
-                        .foregroundStyle(DS.label)
-                        .frame(width: 150, alignment: .leading)
+            LabeledContent("解密钥匙串账户名") {
+                TextField("", text: $draftConfig.account, prompt: Text(verbatim: "personal"))
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 260)
+            }
+        }
 
+        Section("本机暂存") {
+            LabeledContent("Spool 暂存目录") {
+                HStack(spacing: 12) {
                     Text(Format.abbreviateHomePath(draftConfig.spoolDir))
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(DS.secondaryLabel)
+                        .font(.callout.monospaced())
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(maxWidth: 320, alignment: .trailing)
 
                     Button("在访达中显示") {
                         manager.revealSpoolInFinder()
@@ -384,23 +310,18 @@ struct SettingsWindowView: View {
                     .buttonBorderShape(.capsule)
                     .controlSize(.small)
                 }
-                .frame(height: 52)
             }
+        }
 
-            SettingsGroup(title: "权限") {
+        Section("权限") {
+            LabeledContent("完全磁盘访问权限") {
                 HStack(spacing: 12) {
-                    Text("完全磁盘访问权限")
-                        .font(.system(size: 13))
-                        .foregroundStyle(DS.label)
-                        .frame(width: 150, alignment: .leading)
-
                     HStack(spacing: 6) {
                         ResultCircleBadge(success: manager.hasFullDiskAccess, size: 18)
                         Text(manager.hasFullDiskAccess ? "已授权 · 只读访问" : "未授权")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.body.weight(.semibold))
                             .foregroundStyle(manager.hasFullDiskAccess ? DS.greenText : DS.redText)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
 
                     Button("打开系统设置…") {
                         manager.openFullDiskAccessSettings()
@@ -409,53 +330,55 @@ struct SettingsWindowView: View {
                     .buttonBorderShape(.capsule)
                     .controlSize(.small)
                 }
-                .frame(height: 52)
             }
         }
     }
 
-    // MARK: - Sticky Bottom Action Bar
+    // MARK: - Sticky Bottom Action Bar (Liquid Glass Control Cluster)
 
     private var footerActionBar: some View {
         VStack(spacing: 0) {
-            Divider().overlay(DS.separator)
+            Divider()
             HStack(spacing: 10) {
                 Circle()
                     .fill(footerDotColor)
                     .frame(width: 8, height: 8)
 
                 Text(footerStatusText)
-                    .font(.system(size: 12))
-                    .foregroundStyle(DS.secondaryLabel)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
 
                 Spacer()
 
-                Button("还原") {
-                    syncDraftFromManager()
-                    savedBanner = false
-                }
-                .buttonStyle(.bordered)
-                .buttonBorderShape(.capsule)
-                .controlSize(.regular)
-                .disabled(!isDirty || isSaving)
+                GlassEffectContainer(spacing: 10) {
+                    HStack(spacing: 10) {
+                        Button("还原") {
+                            syncDraftFromManager()
+                            savedBanner = false
+                        }
+                        .buttonStyle(.glass)
+                        .buttonBorderShape(.capsule)
+                        .disabled(!isDirty || isSaving)
 
-                Button {
-                    saveAndApply()
-                } label: {
-                    Text(isSaving ? "保存中…" : "保存并应用")
-                        .font(.system(size: 13, weight: .semibold))
-                        .padding(.horizontal, 4)
+                        Button {
+                            saveAndApply()
+                        } label: {
+                            Text(isSaving ? "保存中…" : "保存并应用")
+                                .font(.body.weight(.semibold))
+                                .padding(.horizontal, 4)
+                        }
+                        .buttonStyle(.glassProminent)
+                        .buttonBorderShape(.capsule)
+                        .tint(DS.action)
+                        .disabled(!isDirty || isSaving)
+                    }
                 }
-                .buttonStyle(.glassProminent)
-                .buttonBorderShape(.capsule)
-                .tint(DS.action)
-                .controlSize(.regular)
-                .disabled(!isDirty || isSaving)
             }
             .padding(.vertical, 14)
             .padding(.horizontal, 24)
         }
+        .background(DS.windowBackground)
     }
 
     // MARK: - Dirty Change Tracking & Actions
@@ -510,7 +433,6 @@ struct SettingsWindowView: View {
 
     private var footerDotColor: Color {
         if isDirty { return DS.orange }
-        if savedBanner { return DS.green }
         return DS.green
     }
 
@@ -630,105 +552,44 @@ struct SettingsWindowView: View {
     }
 }
 
-// MARK: - Shared Settings Group & Input Controls
-
-struct SettingsGroup<Content: View>: View {
-    let title: String
-    var footer: String? = nil
-    @ViewBuilder let content: () -> Content
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(DS.label)
-                .padding(.horizontal, 4)
-
-            VStack(alignment: .leading, spacing: 0) {
-                content()
-            }
-            .padding(.horizontal, 16)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(DS.card, in: RoundedRectangle(cornerRadius: DS.settingsGroupRadius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: DS.settingsGroupRadius, style: .continuous)
-                    .strokeBorder(DS.cardBorder, lineWidth: 1)
-            )
-
-            if let footer {
-                Text(footer)
-                    .font(.system(size: 12))
-                    .foregroundStyle(DS.secondaryLabel)
-                    .padding(.horizontal, 4)
-            }
-        }
-    }
-}
-
-private struct SettingsToggleRow: View {
-    let title: String
-    let subtitle: String
-    @Binding var isOn: Bool
-
-    var body: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 13))
-                    .foregroundStyle(DS.label)
-                Text(subtitle)
-                    .font(.system(size: 12))
-                    .foregroundStyle(DS.secondaryLabel)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            Toggle(title, isOn: $isOn)
-                .toggleStyle(.switch)
-                .labelsHidden()
-        }
-        .frame(height: 50)
-    }
-}
-
+/// Native rounded-border token field with inline visibility toggle and semantic error outline.
 struct TokenInputField: View {
     @Binding var token: String
     @Binding var reveal: Bool
     var isError: Bool = false
     var width: CGFloat? = nil
-    var height: CGFloat = 30
 
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 6) {
             Group {
                 if reveal {
-                    TextField("输入 Sync Token", text: $token)
-                        .font(.system(size: 13, design: .monospaced))
+                    TextField("", text: $token, prompt: Text("输入 Sync Token"))
+                        .font(.body.monospaced())
                 } else {
-                    SecureField("输入 Sync Token", text: $token)
-                        .font(.system(size: 13))
+                    SecureField("", text: $token, prompt: Text("输入 Sync Token"))
                 }
             }
-            .textFieldStyle(.plain)
+            .labelsHidden()
+            .textFieldStyle(.roundedBorder)
+            .overlay {
+                if isError {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(DS.red, lineWidth: 1.5)
+                        .allowsHitTesting(false)
+                }
+            }
 
             Button {
                 reveal.toggle()
             } label: {
                 Image(systemName: reveal ? "eye.slash" : "eye")
-                    .font(.system(size: 13))
-                    .foregroundStyle(DS.secondaryLabel)
-                    .frame(width: 26, height: 22)
+                    .font(.callout)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.borderless)
+            .foregroundStyle(.secondary)
             .help(reveal ? "隐藏 Token" : "显示 Token 明文")
             .accessibilityLabel(reveal ? "隐藏 Token" : "显示 Token 明文")
         }
-        .padding(.leading, 10)
-        .padding(.trailing, 4)
-        .frame(width: width, height: height)
-        .background(DS.fieldBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(isError ? DS.red : DS.cardBorder, lineWidth: 1)
-        )
+        .frame(width: width)
     }
 }

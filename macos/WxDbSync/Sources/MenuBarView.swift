@@ -75,11 +75,14 @@ struct MenuBarStatusIcon: View {
 }
 
 /// Floating Liquid Glass popover panel for `MenuBarExtra(.window)`.
+/// Uses semantic `.primary` / `.secondary` / `.quaternary` and `ConcentricRectangle` so
+/// macOS 26/27 Liquid Glass vibrancy and concentric corner radii work natively.
 struct MenuBarPopoverView: View {
     let manager: SyncManager
     let openMainWindow: () -> Void
     let openSettings: (SettingsTab?) -> Void
     let openOnboarding: () -> Void
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
@@ -96,13 +99,13 @@ struct MenuBarPopoverView: View {
                 primaryActionButton
 
                 Divider()
-                    .overlay(DS.separator)
                     .padding(.horizontal, 2)
 
                 menuRows
             }
             .padding(14)
             .frame(width: 340)
+            .containerShape(.rect(cornerRadius: 18))
         }
     }
 
@@ -112,11 +115,11 @@ struct MenuBarPopoverView: View {
             AppLogoView(size: 28)
             VStack(alignment: .leading, spacing: 1) {
                 Text("WxDbSync")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(DS.label)
+                    .font(.headline)
+                    .foregroundStyle(.primary)
                 Text(manager.config.wxid.isEmpty ? "未识别微信账号" : manager.config.wxid)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(DS.secondaryLabel)
+                    .font(.subheadline.monospaced())
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
@@ -124,18 +127,18 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    // 2. Status Row: 36pt orb + 17pt title + 12pt subtitle
+    // 2. Status Row: 36pt orb + title2 semibold + callout secondary
     private func statusRow(now: Date) -> some View {
         HStack(spacing: 12) {
             popoverOrb
             VStack(alignment: .leading, spacing: 2) {
                 Text(statusTitle)
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(DS.label)
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
                 Text(statusSubtitle(now: now))
-                    .font(.system(size: 12))
-                    .foregroundStyle(DS.secondaryLabel)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
                     .monospacedDigit()
                     .lineLimit(1)
             }
@@ -202,21 +205,21 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    // 3. Three-Column Metric Strip
+    // 3. Three-Column Metric Strip (Concentric with popover)
     private var metricsTray: some View {
         let items = metricItems
         return HStack(spacing: 8) {
             ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.value)
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(DS.label)
+                        .font(.title2.weight(.semibold))
+                        .foregroundStyle(.primary)
                         .monospacedDigit()
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
                     Text(item.label)
-                        .font(.system(size: 11))
-                        .foregroundStyle(DS.secondaryLabel)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -224,7 +227,7 @@ struct MenuBarPopoverView: View {
         }
         .padding(.vertical, 10)
         .padding(.horizontal, 12)
-        .background(DS.sunken, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(.quaternary, in: ConcentricRectangle(corners: .concentric(minimum: 10), isUniform: true))
     }
 
     private var metricItems: [(value: String, label: String)] {
@@ -266,15 +269,15 @@ struct MenuBarPopoverView: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text("总进度")
-                        .font(.system(size: 12))
-                        .foregroundStyle(DS.secondaryLabel)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                     Spacer()
                     Text(progress.fraction.map { "\(Int(($0 * 100).rounded()))%" } ?? "进行中")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(DS.label)
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.primary)
                         .monospacedDigit()
                 }
-                ProgressTrackBar(fraction: progress.fraction, tint: DS.accent, height: 6)
+                ProgressTrackBar(fraction: progress.fraction, tint: DS.accent, height: 6, accessibilityLabelText: "总进度")
             }
 
         case .offline:
@@ -282,15 +285,15 @@ struct MenuBarPopoverView: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text(spilling ? "内存缓冲 · 已开始溢写" : "内存缓冲")
-                        .font(.system(size: 12))
-                        .foregroundStyle(DS.secondaryLabel)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                     Spacer()
                     Text(Format.mibPair(usedBytes: manager.memoryUsedBytes, maxBytes: manager.memoryMaxBytes))
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(DS.label)
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.primary)
                         .monospacedDigit()
                 }
-                ProgressTrackBar(fraction: manager.memoryUsageFraction, tint: DS.orange, height: 6)
+                ProgressTrackBar(fraction: manager.memoryUsageFraction, tint: DS.orange, height: 6, accessibilityLabelText: "内存缓冲")
             }
 
         case .healthy, .authError:
@@ -298,15 +301,15 @@ struct MenuBarPopoverView: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text("内存缓冲")
-                        .font(.system(size: 12))
-                        .foregroundStyle(DS.secondaryLabel)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                     Spacer()
                     Text(Format.mibPair(usedBytes: manager.memoryUsedBytes, maxBytes: manager.memoryMaxBytes))
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(DS.label)
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.primary)
                         .monospacedDigit()
                 }
-                ProgressTrackBar(fraction: manager.memoryUsageFraction, tint: barTint, height: 6)
+                ProgressTrackBar(fraction: manager.memoryUsageFraction, tint: barTint, height: 6, accessibilityLabelText: "内存缓冲")
             }
 
         case .setupRequired:
@@ -314,7 +317,7 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    // 5. Full-Width Capsule Button (Height 34)
+    // 5. Single Full-Width Capsule Liquid Glass Button
     @ViewBuilder
     private var primaryActionButton: some View {
         switch manager.appHealth {
@@ -322,14 +325,10 @@ struct MenuBarPopoverView: View {
             Button {
                 manager.triggerSyncNow(trigger: .manual)
             } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "arrow.triangle.2.circlepath")
-                        .font(.system(size: 13, weight: .semibold))
-                    Text("立即同步")
-                        .font(.system(size: 13, weight: .semibold))
-                }
-                .frame(maxWidth: .infinity)
-                .frame(height: 28)
+                Label("立即同步", systemImage: "arrow.triangle.2.circlepath")
+                    .font(.body.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 28)
             }
             .buttonStyle(.glassProminent)
             .buttonBorderShape(.capsule)
@@ -343,7 +342,7 @@ struct MenuBarPopoverView: View {
                         .controlSize(.mini)
                         .tint(DS.accent)
                     Text("同步中…")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.body.weight(.semibold))
                 }
                 .frame(maxWidth: .infinity)
                 .frame(height: 28)
@@ -354,16 +353,13 @@ struct MenuBarPopoverView: View {
 
         case .authError:
             Button {
+                dismiss()
                 openSettings(.server)
             } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "key")
-                        .font(.system(size: 13, weight: .semibold))
-                    Text("更新 Token…")
-                        .font(.system(size: 13, weight: .semibold))
-                }
-                .frame(maxWidth: .infinity)
-                .frame(height: 28)
+                Label("更新 Token…", systemImage: "key")
+                    .font(.body.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 28)
             }
             .buttonStyle(.glassProminent)
             .buttonBorderShape(.capsule)
@@ -371,10 +367,11 @@ struct MenuBarPopoverView: View {
 
         case .setupRequired:
             Button {
+                dismiss()
                 openOnboarding()
             } label: {
                 Text("完成设置")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.body.weight(.semibold))
                     .frame(maxWidth: .infinity)
                     .frame(height: 28)
             }
@@ -384,15 +381,17 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    // 6. Three Menu Rows
+    // 6. Three Menu Rows (dismiss popover cleanly on navigation)
     private var menuRows: some View {
         VStack(spacing: 2) {
             PopoverMenuRow(title: "打开主窗口", shortcut: "⌘O") {
+                dismiss()
                 openMainWindow()
             }
             .keyboardShortcut("o", modifiers: .command)
 
             PopoverMenuRow(title: "设置…", shortcut: "⌘,") {
+                dismiss()
                 openSettings(nil)
             }
             .keyboardShortcut(",", modifiers: .command)
@@ -413,23 +412,25 @@ private struct PopoverMenuRow: View {
     @State private var isHovering = false
 
     var body: some View {
+        let shape = ConcentricRectangle(corners: .concentric(minimum: 8), isUniform: true)
         Button(action: action) {
             HStack {
                 Text(title)
-                    .font(.system(size: 13))
-                    .foregroundStyle(DS.label)
+                    .font(.body)
+                    .foregroundStyle(.primary)
                 Spacer()
                 Text(shortcut)
-                    .font(.system(size: 13))
-                    .foregroundStyle(DS.secondaryLabel)
+                    .font(.body)
+                    .foregroundStyle(.secondary)
             }
             .padding(.horizontal, 10)
             .frame(height: 28)
-            .background(
-                isHovering ? DS.sunken : .clear,
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .background {
+                if isHovering {
+                    shape.fill(.quaternary)
+                }
+            }
+            .contentShape(shape)
         }
         .buttonStyle(.plain)
         .onHover { hovering in
