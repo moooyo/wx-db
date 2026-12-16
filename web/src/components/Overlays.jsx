@@ -47,7 +47,7 @@ const NAV_ITEMS = [
   { key: 'archive', label: '档案', path: '/archive', Icon: HardDrive },
 ];
 
-export function Rail({ active, onLogout }) {
+export function Rail({ active, logoutOpen = false, onRequestLogout }) {
   const navRef = useRef(null);
   const lensRef = useRef(null);
   const itemRefs = useRef([]);
@@ -125,14 +125,6 @@ export function Rail({ active, onLogout }) {
 
   return (
     <aside class="rail" aria-label="主导航">
-      <button
-        type="button"
-        class="rail-brand press"
-        onClick={() => navigate('/chat')}
-        aria-label="wx-db 首页"
-      >
-        wx
-      </button>
       <nav ref={navRef} class="rail-nav">
         <span ref={lensRef} class="rail-lens" aria-hidden="true" />
         {NAV_ITEMS.map(({ key, label, path, Icon }, idx) => (
@@ -151,15 +143,20 @@ export function Rail({ active, onLogout }) {
           </button>
         ))}
       </nav>
-      <button
-        type="button"
-        class="rail-logout press"
-        onClick={onLogout}
-        aria-label="退出登录"
-        title="退出登录"
-      >
-        <LogOut size={18} strokeWidth={1.7} aria-hidden="true" />
-      </button>
+      <div class="rail-foot">
+        <button
+          type="button"
+          class={`rail-logout press ${logoutOpen ? 'confirming' : ''}`}
+          onClick={(e) => onRequestLogout?.(e.currentTarget.getBoundingClientRect())}
+          aria-label="退出登录"
+          aria-haspopup="dialog"
+          aria-expanded={logoutOpen}
+          title="退出登录"
+        >
+          <LogOut size={18} strokeWidth={1.7} aria-hidden="true" />
+          <span>退出</span>
+        </button>
+      </div>
     </aside>
   );
 }

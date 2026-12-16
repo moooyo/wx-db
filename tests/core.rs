@@ -946,3 +946,63 @@ fn in_place_recall_overwrite_preserves_original_content_and_metadata() -> Result
 
     Ok(())
 }
+
+#[test]
+fn list_rooms_orders_by_latest_message_desc() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+
+    let mk_msg = |room: &str, id: i64, ts: i64| {
+        IngestRecord::Message(MessageInput {
+            msg_key: format!("srv:{room}:{id}"),
+            source_key: None,
+            room_id: room.into(),
+            sender: "wxid_alice".into(),
+            server_id: Some(id),
+            msg_type: 1,
+            sub_type: 0,
+            sent_ts: ts,
+            sort_seq: id,
+            outgoing: false,
+            recalled: false,
+            text: format!("msg {id}"),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![],
+        })
+    };
+
+    db.ingest_batch(&[
+        IngestRecord::SessionMeta(SessionMetaInput {
+            room_id: "room_pinned_old".into(),
+            pinned_ts: Some(1_900_000_000),
+            is_hidden: false,
+            draft: None,
+        }),
+        IngestRecord::SessionMeta(SessionMetaInput {
+            room_id: "room_pinned_mid".into(),
+            pinned_ts: Some(1_800_000_000),
+            is_hidden: false,
+            draft: None,
+        }),
+        mk_msg("room_pinned_old", 1, 1_700_000_100),
+        mk_msg("room_pinned_mid", 2, 1_700_000_500),
+        mk_msg("room_unpinned_newest", 3, 1_700_000_900),
+    ])?;
+
+    let rooms = db.list_rooms(10)?;
+    let ids: Vec<&str> = rooms.iter().map(|r| r.room_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["room_unpinned_newest", "room_pinned_mid", "room_pinned_old"]
+    );
+
+    let (pinned_total, pinned_rooms) = db.list_rooms_page(None, true, 0, 10)?;
+    assert_eq!(pinned_total, 2);
+    let pinned_ids: Vec<&str> = pinned_rooms.iter().map(|r| r.room_id.as_str()).collect();
+    assert_eq!(pinned_ids, vec!["room_pinned_mid", "room_pinned_old"]);
+
+    Ok(())
+}

@@ -116,6 +116,7 @@ CREATE TABLE room_stats (
     msg_count  INTEGER NOT NULL DEFAULT 0,
     last_ts    INTEGER NOT NULL DEFAULT 0
 ) STRICT;
+CREATE INDEX idx_room_stats_last_ts ON room_stats (last_ts DESC, room_id);
 CREATE TRIGGER trg_messages_ai_room_stats AFTER INSERT ON messages BEGIN
     INSERT INTO room_stats (room_id, msg_count, last_ts)
     VALUES (NEW.room_id, 1, NEW.sent_ts)
@@ -1790,9 +1791,7 @@ impl ArchiveDb {
                 WHERE rs.msg_count > 0
                   AND (?1 IS NULL OR COALESCE(c.kind, 'person') = ?1)
                   AND (?2 = 0 OR (c.pinned_ts IS NOT NULL AND c.pinned_ts > 0))
-                ORDER BY (CASE WHEN c.pinned_ts IS NOT NULL AND c.pinned_ts > 0 THEN 1 ELSE 0 END) DESC,
-                         COALESCE(c.pinned_ts, 0) DESC,
-                         rs.last_ts DESC
+                ORDER BY rs.last_ts DESC, rs.room_id ASC
                 LIMIT ?3 OFFSET ?4
             )
             SELECT p.room_id,
@@ -1834,7 +1833,8 @@ impl ArchiveDb {
                    lm.msg_type AS last_msg_type
             FROM page p
             LEFT JOIN messages lm ON lm.id = p.last_msg_id
-            LEFT JOIN contacts sc ON sc.handle = lm.sender";
+            LEFT JOIN contacts sc ON sc.handle = lm.sender
+            ORDER BY p.last_ts DESC, p.room_id ASC";
             let mut stmt = self.conn.prepare(sql)?;
             let mut rows = stmt.query(params![
                 kind_filter,
@@ -1897,9 +1897,7 @@ impl ArchiveDb {
          WHERE (?1 IS NULL OR COALESCE(c.kind, 'person') = ?1)
            AND (?2 = 0 OR (c.pinned_ts IS NOT NULL AND c.pinned_ts > 0))
          GROUP BY m.room_id
-         ORDER BY (CASE WHEN c.pinned_ts IS NOT NULL AND c.pinned_ts > 0 THEN 1 ELSE 0 END) DESC,
-                  COALESCE(c.pinned_ts, 0) DESC,
-                  last_ts DESC";
+         ORDER BY last_ts DESC, m.room_id ASC";
         let mut stmt = self.conn.prepare(sql)?;
         let mut rows = stmt.query(params![kind_filter, pinned_flag])?;
         let all = collect_room_summaries(&mut rows)?;
@@ -5449,6 +5447,7 @@ fn ensure_extensions(conn: &Connection) -> Result<()> {
              msg_count  INTEGER NOT NULL DEFAULT 0,
              last_ts    INTEGER NOT NULL DEFAULT 0
          ) STRICT;
+         CREATE INDEX IF NOT EXISTS idx_room_stats_last_ts ON room_stats (last_ts DESC, room_id);
          CREATE TRIGGER IF NOT EXISTS trg_messages_ai_room_stats AFTER INSERT ON messages BEGIN
              INSERT INTO room_stats (room_id, msg_count, last_ts)
              VALUES (NEW.room_id, 1, NEW.sent_ts)

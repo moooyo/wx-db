@@ -94,8 +94,12 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
   const [forwardPop, setForwardPop] = useState(null);
 
   const timelineRef = useRef(null);
+  const timelineInnerRef = useRef(null);
   const preserveScrollRef = useRef(null);
   const initialBottomRef = useRef(false);
+  const pinBottomRef = useRef(false);
+  const pendingAroundRef = useRef(null);
+  const lastBottomScrollRef = useRef(0);
 
   const activeRoom = rooms.find((r) => r.room_id === roomId) || null;
   const activeKind = activeRoom?.kind || 'person';
@@ -156,6 +160,10 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
   useEffect(() => {
     if (!roomId) {
       setMessages([]);
+      setLoadingMsgs(false);
+      initialBottomRef.current = false;
+      pinBottomRef.current = false;
+      pendingAroundRef.current = null;
       return;
     }
     let alive = true;
@@ -164,6 +172,8 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
     setHasOlder(false);
     setHasNewer(false);
     initialBottomRef.current = !aroundId;
+    pinBottomRef.current = !aroundId;
+    pendingAroundRef.current = aroundId ? String(aroundId) : null;
     const p = new URLSearchParams({ limit: '50' });
     if (senderFilter?.handle) p.set('sender', senderFilter.handle);
     if (aroundId) p.set('around', String(aroundId));
@@ -171,40 +181,106 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
     apiJson(`/api/rooms/${encodeURIComponent(roomId)}/messages?${p.toString()}`)
       .then((rows) => {
         if (!alive) return;
-        setMessages(rows || []);
-        setHasOlder((rows || []).length >= 20);
-        setHasNewer(Boolean(aroundId));
+        const list = rows || [];
         if (aroundId) {
           setFlashId(Number(aroundId));
           initialBottomRef.current = false;
-          setTimeout(() => {
-            const el = document.getElementById(`msg-${aroundId}`);
-            el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
-          }, 40);
+          pinBottomRef.current = false;
+          pendingAroundRef.current = String(aroundId);
         } else {
           initialBottomRef.current = true;
+          pinBottomRef.current = true;
+          pendingAroundRef.current = null;
         }
+        setMessages(list);
+        setHasOlder(list.length >= 20);
+        setHasNewer(Boolean(aroundId));
+        setLoadingMsgs(false);
       })
-      .catch(() => alive && setMessages([]))
-      .finally(() => alive && setLoadingMsgs(false));
+      .catch(() => {
+        if (!alive) return;
+        initialBottomRef.current = false;
+        pinBottomRef.current = false;
+        pendingAroundRef.current = null;
+        setMessages([]);
+        setLoadingMsgs(false);
+      });
     return () => {
       alive = false;
     };
   }, [roomId, aroundId, senderFilter?.handle]);
 
-  // Scroll to bottom on initial load, or preserve scroll offset when prepending older messages.
-  useLayoutEffect(() => {
+  const scrollTimelineToBottom = () => {
     const el = timelineRef.current;
     if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    lastBottomScrollRef.current = el.scrollTop;
+  };
+
+  // Scroll to bottom on initial load, jump to anchor on `aroundId`, or preserve scroll offset when prepending older messages.
+  useLayoutEffect(() => {
+    const el = timelineRef.current;
+    if (!el || loadingMsgs) return;
     if (preserveScrollRef.current != null) {
       const prevHeight = preserveScrollRef.current;
       preserveScrollRef.current = null;
+      pinBottomRef.current = false;
       el.scrollTop = el.scrollHeight - prevHeight + el.scrollTop;
+    } else if (pendingAroundRef.current && messages.length > 0) {
+      const targetId = pendingAroundRef.current;
+      pendingAroundRef.current = null;
+      const targetEl = document.getElementById(`msg-${targetId}`);
+      targetEl?.scrollIntoView({ block: 'center', behavior: 'smooth' });
     } else if (initialBottomRef.current && messages.length > 0) {
       initialBottomRef.current = false;
-      el.scrollTop = el.scrollHeight;
+      scrollTimelineToBottom();
+      requestAnimationFrame(() => {
+        if (pinBottomRef.current) scrollTimelineToBottom();
+      });
     }
-  }, [messages]);
+  }, [messages, loadingMsgs]);
+
+  // Keep timeline pinned to the bottom while initial lazy images/media settle, releasing immediately on user scroll-up.
+  useEffect(() => {
+    if (!roomId || loadingMsgs || aroundId || messages.length === 0) return;
+    const scroller = timelineRef.current;
+    const inner = timelineInnerRef.current;
+    if (!scroller || !inner) return;
+
+    const keepBottom = () => {
+      if (pinBottomRef.current) scrollTimelineToBottom();
+    };
+    const releasePin = () => {
+      pinBottomRef.current = false;
+    };
+    const onWheel = (e) => {
+      if (e.deltaY < 0) releasePin();
+    };
+    const onKeyDown = (e) => {
+      if (e.key === 'ArrowUp' || e.key === 'PageUp' || e.key === 'Home') releasePin();
+    };
+
+    let ro = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(keepBottom);
+      ro.observe(inner);
+      ro.observe(scroller);
+    }
+    scroller.addEventListener('load', keepBottom, true);
+    scroller.addEventListener('wheel', onWheel, { passive: true });
+    scroller.addEventListener('touchstart', releasePin, { passive: true });
+    window.addEventListener('keydown', onKeyDown);
+
+    const settleTimer = setTimeout(releasePin, 3000);
+    return () => {
+      clearTimeout(settleTimer);
+      ro && ro.disconnect();
+      scroller.removeEventListener('load', keepBottom, true);
+      scroller.removeEventListener('wheel', onWheel);
+      scroller.removeEventListener('touchstart', releasePin);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [roomId, aroundId, senderFilter?.handle, loadingMsgs]);
 
   // Load InfoPane content (members or media) once room metadata is ready, avoiding duplicate calls
   useEffect(() => {
@@ -273,6 +349,14 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
   const handleTimelineScroll = (e) => {
     if (loadingMsgs || initialBottomRef.current) return;
     const el = e.currentTarget;
+    if (pinBottomRef.current) {
+      if (el.scrollTop < lastBottomScrollRef.current - 8) {
+        pinBottomRef.current = false;
+      } else {
+        lastBottomScrollRef.current = el.scrollTop;
+        return;
+      }
+    }
     if (el.scrollTop < 120) loadOlder();
     if (hasNewer && el.scrollHeight - el.scrollTop - el.clientHeight < 120) loadNewer();
   };
@@ -725,7 +809,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
             )}
 
             <div ref={timelineRef} class="timeline-scroll" onScroll={handleTimelineScroll}>
-              <div class="timeline-inner">
+              <div ref={timelineInnerRef} class="timeline-inner">
                 {loadingOlder && (
                   <div class="subtle mono" style={{ textAlign: 'center', padding: '10px', fontSize: 'var(--fs-meta)' }}>
                     正在载入更早的消息…
@@ -797,9 +881,10 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
                                   message={m}
                                   roomId={roomId}
                                   ocrOpen={ocrOpen}
-                                  onToggleOcr={(key) =>
-                                    setOcrOpen((prev) => ({ ...prev, [key]: !prev[key] }))
-                                  }
+                                  onToggleOcr={(key) => {
+                                    pinBottomRef.current = false;
+                                    setOcrOpen((prev) => ({ ...prev, [key]: !prev[key] }));
+                                  }}
                                   onOpenLightbox={onOpenLightbox}
                                   onOpenForward={(title, items, rect, attachments, messageId) =>
                                     setForwardPop({ title, items, rect, attachments, messageId })

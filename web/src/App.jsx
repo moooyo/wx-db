@@ -5,7 +5,7 @@ import {
   setUnauthorizedHandler,
   useLocation,
 } from './lib/api';
-import { Lightbox, Rail } from './components/Overlays';
+import { Lightbox, Popover, Rail } from './components/Overlays';
 import { ToastDeck } from './components/Controls';
 import { LoginPage } from './pages/LoginPage';
 import { ChatPage } from './pages/ChatPage';
@@ -40,6 +40,7 @@ export function App() {
   const route = parseRoute(loc.pathname);
   const returnToRef = useRef('/chat');
   const [lightbox, setLightbox] = useState(null);
+  const [logoutRect, setLogoutRect] = useState(null);
   const [toasts, setToasts] = useState([]);
   const toastSeqRef = useRef(1);
   const toastPausedRef = useRef(false);
@@ -112,7 +113,11 @@ export function App() {
 
   return (
     <div class="shell">
-      <Rail active={route.page} onLogout={handleLogout} />
+      <Rail
+        active={route.page}
+        logoutOpen={Boolean(logoutRect)}
+        onRequestLogout={(rect) => setLogoutRect(rect)}
+      />
       <div class="main-stage">
         {route.page === 'chat' && (
           <ChatPage
@@ -138,6 +143,38 @@ export function App() {
         onClose={() => setLightbox(null)}
         onLocate={(rid, mid) => navigate(`/chat/${encodeURIComponent(rid)}?around=${mid}`)}
       />
+
+      {logoutRect && (
+        <Popover
+          anchorRect={logoutRect}
+          onClose={() => setLogoutRect(null)}
+          title="退出登录"
+          width={248}
+        >
+          <p class="muted" style={{ margin: '0 0 14px', fontSize: 'var(--fs-small)' }}>
+            退出后需要重新输入访问口令。
+          </p>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm press"
+              onClick={() => setLogoutRect(null)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              class="btn btn-danger btn-sm press"
+              onClick={() => {
+                setLogoutRect(null);
+                handleLogout();
+              }}
+            >
+              确认退出
+            </button>
+          </div>
+        </Popover>
+      )}
 
       <ToastDeck
         toasts={toasts}

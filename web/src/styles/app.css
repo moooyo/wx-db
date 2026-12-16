@@ -41,25 +41,9 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 14px 10px;
+  padding: 16px 10px 14px;
   gap: 8px;
   z-index: 5;
-}
-.rail-brand {
-  width: 42px;
-  height: 42px;
-  border-radius: 13px;
-  background: var(--ink);
-  color: var(--paper);
-  font-family: var(--font-mono);
-  font-size: 14px;
-  font-weight: 500;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  margin-bottom: 10px;
-  border: 0;
-  cursor: pointer;
 }
 .rail-nav {
   display: flex;
@@ -91,19 +75,45 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   font-weight: 600;
   box-shadow: var(--selected);
 }
+.rail-foot {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding-top: 10px;
+  position: relative;
+}
+.rail-foot::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 28px;
+  height: 1px;
+  background: var(--line-soft);
+}
 .rail-logout {
-  width: 44px;
-  height: 44px;
-  border-radius: 12px;
+  width: 52px;
+  height: 52px;
+  border-radius: 14px;
   border: 0;
   background: transparent;
-  color: var(--subtle);
+  color: var(--muted);
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
+  gap: 3px;
   cursor: pointer;
+  font-size: 11px;
+  font-weight: 500;
 }
-.rail-logout:hover { background: var(--hover); color: var(--ink); }
+.rail-logout:hover,
+.rail-logout.confirming {
+  background: var(--danger-soft);
+  color: var(--danger-ink);
+}
 
 .main-stage {
   flex: 1;
@@ -1270,9 +1280,11 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
     padding: 4px 10px;
     justify-content: space-around;
   }
-  .rail-brand { display: none; }
-  .rail-nav { flex-direction: row; justify-content: space-around; width: 100%; }
+  .rail-nav { flex-direction: row; justify-content: space-around; flex: 1; width: auto; }
   .rail-item { width: 48px; height: 46px; }
+  .rail-foot { width: auto; padding-top: 0; }
+  .rail-foot::before { display: none; }
+  .rail-logout { width: 48px; height: 46px; }
   .chat-list-pane, .articles-list { flex: 1 1 100%; width: 100%; border-right: 0; }
   .chat-layout.has-room .chat-list-pane { display: none; }
   .chat-layout:not(.has-room) .chat-main-pane { display: none; }
