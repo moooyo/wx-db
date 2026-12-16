@@ -477,6 +477,16 @@ fn err_resp(err: anyhow::Error) -> Response {
     (StatusCode::BAD_REQUEST, "request failed").into_response()
 }
 
+async fn run_blocking<F>(f: F) -> Response
+where
+    F: FnOnce() -> Response + Send + 'static,
+{
+    match tokio::task::spawn_blocking(f).await {
+        Ok(resp) => resp,
+        Err(e) => err_resp(anyhow::anyhow!("blocking web task failed: {e}")),
+    }
+}
+
 fn not_found_resp(err: anyhow::Error) -> Response {
     eprintln!("wx-db web not-found error: {err:#}");
     (StatusCode::NOT_FOUND, "not found").into_response()
@@ -589,73 +599,76 @@ async fn api_rooms(
     State(st): State<Arc<WebState>>,
     AxumQuery(p): AxumQuery<RoomsParams>,
 ) -> Response {
-    let db = match ArchiveDb::open_readonly(&st.root) {
-        Ok(d) => d,
-        Err(e) => return err_resp(e),
-    };
-    st.refresh_contacts(&db);
-    let mut rooms = match db.list_rooms(50_000) {
-        Ok(v) => v,
-        Err(e) => return err_resp(e),
-    };
+    run_blocking(move || {
+        let db = match ArchiveDb::open_readonly(&st.root) {
+            Ok(d) => d,
+            Err(e) => return err_resp(e),
+        };
+        st.refresh_contacts(&db);
+        let mut rooms = match db.list_rooms(50_000) {
+            Ok(v) => v,
+            Err(e) => return err_resp(e),
+        };
 
-    if let Some(kind) = p.kind.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != "all") {
-        rooms.retain(|r| r.kind == kind);
-    }
-    if p.pinned == Some(1) {
-        rooms.retain(|r| r.pinned_ts.is_some_and(|t| t > 0));
-    }
-
-    let query = p.q.as_deref().map(str::trim).unwrap_or("");
-    if !query.is_empty() {
-        let matched = st.contacts.lock().expect("contacts lock").match_rooms(query);
-        let q_lower = query.to_lowercase();
-        let mut ranked: Vec<(u8, crate::db::RoomSummary)> = Vec::new();
-        for mut r in rooms {
-            if let Some((grp, field, text)) = matched.get(&r.room_id) {
-                r.match_info = Some(RoomMatchInfo {
-                    field: field.clone(),
-                    text: text.clone(),
-                });
-                ranked.push((*grp, r));
-            } else if r.title.to_lowercase().contains(&q_lower)
-                || r.room_id.to_lowercase().contains(&q_lower)
-            {
-                r.match_info = Some(RoomMatchInfo {
-                    field: "title".into(),
-                    text: r.title.clone(),
-                });
-                ranked.push((0, r));
-            }
+        if let Some(kind) = p.kind.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != "all") {
+            rooms.retain(|r| r.kind == kind);
         }
-        ranked.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| {
-                    let pa = a.1.pinned_ts.unwrap_or(0) > 0;
-                    let pb = b.1.pinned_ts.unwrap_or(0) > 0;
-                    pb.cmp(&pa)
-                })
-                .then_with(|| b.1.last_ts.cmp(&a.1.last_ts))
-        });
-        rooms = ranked.into_iter().map(|(_, r)| r).collect();
-    }
+        if p.pinned == Some(1) {
+            rooms.retain(|r| r.pinned_ts.is_some_and(|t| t > 0));
+        }
 
-    let total = rooms.len();
-    let offset = p.cursor.unwrap_or(0);
-    let limit = p.limit.unwrap_or(200).clamp(1, 1000);
-    let page: Vec<_> = rooms.into_iter().skip(offset).take(limit).collect();
-    let next_cursor = if offset + page.len() < total {
-        Some((offset + page.len()).to_string())
-    } else {
-        None
-    };
+        let query = p.q.as_deref().map(str::trim).unwrap_or("");
+        if !query.is_empty() {
+            let matched = st.contacts.lock().expect("contacts lock").match_rooms(query);
+            let q_lower = query.to_lowercase();
+            let mut ranked: Vec<(u8, crate::db::RoomSummary)> = Vec::new();
+            for mut r in rooms {
+                if let Some((grp, field, text)) = matched.get(&r.room_id) {
+                    r.match_info = Some(RoomMatchInfo {
+                        field: field.clone(),
+                        text: text.clone(),
+                    });
+                    ranked.push((*grp, r));
+                } else if r.title.to_lowercase().contains(&q_lower)
+                    || r.room_id.to_lowercase().contains(&q_lower)
+                {
+                    r.match_info = Some(RoomMatchInfo {
+                        field: "title".into(),
+                        text: r.title.clone(),
+                    });
+                    ranked.push((0, r));
+                }
+            }
+            ranked.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| {
+                        let pa = a.1.pinned_ts.unwrap_or(0) > 0;
+                        let pb = b.1.pinned_ts.unwrap_or(0) > 0;
+                        pb.cmp(&pa)
+                    })
+                    .then_with(|| b.1.last_ts.cmp(&a.1.last_ts))
+            });
+            rooms = ranked.into_iter().map(|(_, r)| r).collect();
+        }
 
-    Json(serde_json::json!({
-        "total": total,
-        "items": page,
-        "next_cursor": next_cursor,
-    }))
-    .into_response()
+        let total = rooms.len();
+        let offset = p.cursor.unwrap_or(0);
+        let limit = p.limit.unwrap_or(200).clamp(1, 1000);
+        let page: Vec<_> = rooms.into_iter().skip(offset).take(limit).collect();
+        let next_cursor = if offset + page.len() < total {
+            Some((offset + page.len()).to_string())
+        } else {
+            None
+        };
+
+        Json(serde_json::json!({
+            "total": total,
+            "items": page,
+            "next_cursor": next_cursor,
+        }))
+        .into_response()
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -670,18 +683,21 @@ async fn api_directory(
     State(st): State<Arc<WebState>>,
     AxumQuery(p): AxumQuery<DirectoryParams>,
 ) -> Response {
-    let Ok(db) = ArchiveDb::open_readonly(&st.root) else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "failed to open archive").into_response();
-    };
-    st.refresh_contacts(&db);
-    let cidx = st.contacts.lock().expect("contacts lock");
-    let res = cidx.search_directory(
-        p.q.as_deref().unwrap_or(""),
-        p.kind.as_deref().filter(|s| !s.trim().is_empty()),
-        p.room.as_deref().filter(|s| !s.trim().is_empty()),
-        p.limit.unwrap_or(20),
-    );
-    Json(res).into_response()
+    run_blocking(move || {
+        let Ok(db) = ArchiveDb::open_readonly(&st.root) else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "failed to open archive").into_response();
+        };
+        st.refresh_contacts(&db);
+        let cidx = st.contacts.lock().expect("contacts lock");
+        let res = cidx.search_directory(
+            p.q.as_deref().unwrap_or(""),
+            p.kind.as_deref().filter(|s| !s.trim().is_empty()),
+            p.room.as_deref().filter(|s| !s.trim().is_empty()),
+            p.limit.unwrap_or(20),
+        );
+        Json(res).into_response()
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -695,12 +711,15 @@ async fn api_contacts(
     State(st): State<Arc<WebState>>,
     AxumQuery(p): AxumQuery<ContactParams>,
 ) -> Response {
-    let Ok(db) = ArchiveDb::open_readonly(&st.root) else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "failed to open archive").into_response();
-    };
-    st.refresh_contacts(&db);
-    let cidx = st.contacts.lock().expect("contacts lock");
-    Json(cidx.search(&p.q, p.room.as_deref(), p.limit.unwrap_or(20))).into_response()
+    run_blocking(move || {
+        let Ok(db) = ArchiveDb::open_readonly(&st.root) else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "failed to open archive").into_response();
+        };
+        st.refresh_contacts(&db);
+        let cidx = st.contacts.lock().expect("contacts lock");
+        Json(cidx.search(&p.q, p.room.as_deref(), p.limit.unwrap_or(20))).into_response()
+    })
+    .await
 }
 
 // ============================================================================
@@ -727,249 +746,255 @@ async fn api_search(
     State(st): State<Arc<WebState>>,
     AxumQuery(p): AxumQuery<SearchParams>,
 ) -> Response {
-    let db = match ArchiveDb::open_readonly(&st.root) {
-        Ok(d) => d,
-        Err(e) => return err_resp(e),
-    };
-    let text = p.q.unwrap_or_default();
-    let q = MessageSearchQuery {
-        text: text.clone(),
-        room: p.room,
-        sender: p.sender,
-        after: p.after,
-        before: p.before,
-        kind: p.kind,
-        has_image: p.has_image.unwrap_or(false),
-        same_image: p.same_image.unwrap_or(false),
-        exclude: p.exclude,
-        limit: p.limit.unwrap_or(30),
-        relevance: p.relevance.unwrap_or(false),
-        cursor: p.cursor,
-    };
-
-    let result = if text.trim().is_empty() {
-        db.filter_messages(&q)
-    } else {
-        st.refresh_search();
-        let guard = st.search.lock().expect("search lock");
-        let Some(reader) = guard.as_ref() else {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "search index unavailable; run rebuild",
-            )
-                .into_response();
+    run_blocking(move || {
+        let db = match ArchiveDb::open_readonly(&st.root) {
+            Ok(d) => d,
+            Err(e) => return err_resp(e),
         };
-        reader.search_messages(&db, &q)
-    };
+        let text = p.q.unwrap_or_default();
+        let q = MessageSearchQuery {
+            text: text.clone(),
+            room: p.room,
+            sender: p.sender,
+            after: p.after,
+            before: p.before,
+            kind: p.kind,
+            has_image: p.has_image.unwrap_or(false),
+            same_image: p.same_image.unwrap_or(false),
+            exclude: p.exclude,
+            limit: p.limit.unwrap_or(30),
+            relevance: p.relevance.unwrap_or(false),
+            cursor: p.cursor,
+        };
 
-    match result {
-        Ok(v) => {
-            let cmap = db.contact_display_map().unwrap_or_default();
-            let hits: Vec<WebSearchHit> = v
-                .hits
-                .into_iter()
-                .map(|h| {
-                    let (sender_name, sender_avatar) = resolve_contact(&cmap, &h.sender);
-                    let (room_title, room_avatar) = resolve_contact(&cmap, &h.room_id);
-                    WebSearchHit {
-                        hit: h,
-                        sender_name,
-                        sender_avatar,
-                        room_title,
-                        room_avatar,
-                    }
-                })
-                .collect();
-            let mut facet_titles: HashMap<String, String> = HashMap::new();
-            for k in v.facets.room.keys().chain(v.facets.sender.keys()) {
-                facet_titles
-                    .entry(k.clone())
-                    .or_insert_with(|| resolve_contact(&cmap, k).0);
+        let result = if text.trim().is_empty() {
+            db.filter_messages(&q)
+        } else {
+            st.refresh_search();
+            let guard = st.search.lock().expect("search lock");
+            let Some(reader) = guard.as_ref() else {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "search index unavailable; run rebuild",
+                )
+                    .into_response();
+            };
+            reader.search_messages(&db, &q)
+        };
+
+        match result {
+            Ok(v) => {
+                let cmap = db.contact_display_map().unwrap_or_default();
+                let hits: Vec<WebSearchHit> = v
+                    .hits
+                    .into_iter()
+                    .map(|h| {
+                        let (sender_name, sender_avatar) = resolve_contact(&cmap, &h.sender);
+                        let (room_title, room_avatar) = resolve_contact(&cmap, &h.room_id);
+                        WebSearchHit {
+                            hit: h,
+                            sender_name,
+                            sender_avatar,
+                            room_title,
+                            room_avatar,
+                        }
+                    })
+                    .collect();
+                let mut facet_titles: HashMap<String, String> = HashMap::new();
+                for k in v.facets.room.keys().chain(v.facets.sender.keys()) {
+                    facet_titles
+                        .entry(k.clone())
+                        .or_insert_with(|| resolve_contact(&cmap, k).0);
+                }
+                Json(serde_json::json!({
+                    "total": v.total,
+                    "hits": hits,
+                    "facets": v.facets,
+                    "facet_titles": facet_titles,
+                    "next_cursor": v.next_cursor,
+                }))
+                .into_response()
             }
-            Json(serde_json::json!({
-                "total": v.total,
-                "hits": hits,
-                "facets": v.facets,
-                "facet_titles": facet_titles,
-                "next_cursor": v.next_cursor,
-            }))
-            .into_response()
+            Err(e) => err_resp(e),
         }
-        Err(e) => err_resp(e),
-    }
+    })
+    .await
 }
 
 async fn api_search_counts(
     State(st): State<Arc<WebState>>,
     AxumQuery(p): AxumQuery<SearchParams>,
 ) -> Response {
-    let db = match ArchiveDb::open_readonly(&st.root) {
-        Ok(d) => d,
-        Err(e) => return err_resp(e),
-    };
-    let text = p.q.unwrap_or_default();
-    let trimmed = text.trim();
-
-    let base_q = MessageSearchQuery {
-        text: text.clone(),
-        room: p.room.clone(),
-        sender: p.sender.clone(),
-        after: p.after,
-        before: p.before,
-        kind: p.kind.clone(),
-        has_image: p.has_image.unwrap_or(false),
-        same_image: p.same_image.unwrap_or(false),
-        exclude: p.exclude.clone(),
-        limit: 1,
-        relevance: false,
-        cursor: None,
-    };
-
-    // 1. Messages, Images, Files counts
-    let (messages, images, files) = if trimmed.is_empty() {
-        let msgs = db.filter_messages(&base_q).map(|r| r.total).unwrap_or(0);
-        let mut img_q = base_q.clone();
-        img_q.kind = None;
-        img_q.has_image = true;
-        let imgs = db.filter_messages(&img_q).map(|r| r.total).unwrap_or(0);
-        let mut file_q = base_q.clone();
-        file_q.kind = Some("file".into());
-        let fls = db.filter_messages(&file_q).map(|r| r.total).unwrap_or(0);
-        (msgs, imgs, fls)
-    } else {
-        st.refresh_search();
-        let guard = st.search.lock().expect("search lock");
-        let Some(reader) = guard.as_ref() else {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "search index unavailable; run rebuild",
-            )
-                .into_response();
+    run_blocking(move || {
+        let db = match ArchiveDb::open_readonly(&st.root) {
+            Ok(d) => d,
+            Err(e) => return err_resp(e),
         };
-        let msgs = reader.count_messages(&base_q).unwrap_or(0);
-        let mut img_q = base_q.clone();
-        img_q.kind = Some("ocr".into());
-        let imgs = reader.count_messages(&img_q).unwrap_or(0);
-        let mut file_q = base_q.clone();
-        file_q.kind = Some("file".into());
-        let fls = reader.count_messages(&file_q).unwrap_or(0);
-        (msgs, imgs, fls)
-    };
+        let text = p.q.unwrap_or_default();
+        let trimmed = text.trim();
 
-    // 2. Contacts count
-    st.refresh_contacts(&db);
-    let contacts = {
-        let cidx = st.contacts.lock().expect("contacts lock");
-        let dir = cidx.search_directory(trimmed, None, p.room.as_deref(), 200);
-        dir.people.len() + dir.rooms.len()
-    };
+        let base_q = MessageSearchQuery {
+            text: text.clone(),
+            room: p.room.clone(),
+            sender: p.sender.clone(),
+            after: p.after,
+            before: p.before,
+            kind: p.kind.clone(),
+            has_image: p.has_image.unwrap_or(false),
+            same_image: p.same_image.unwrap_or(false),
+            exclude: p.exclude.clone(),
+            limit: 1,
+            relevance: false,
+            cursor: None,
+        };
 
-    // 3. Moments & Articles counts
-    let (moments, articles) = if trimmed.is_empty() {
-        let mom = db
-            .conn()
-            .query_row(
-                "SELECT COUNT(*) FROM moments
-                 WHERE (?1 IS NULL OR author = ?1)
-                   AND (?2 IS NULL OR posted_ts >= ?2)
-                   AND (?3 IS NULL OR posted_ts < ?3)",
-                rusqlite::params![p.sender.as_deref(), p.after, p.before],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0)
-            .max(0) as usize;
-        let art = db
-            .conn()
-            .query_row(
-                "SELECT COUNT(*) FROM articles
-                 WHERE (?1 IS NULL OR COALESCE(published_ts, updated_ms / 1000) >= ?1)
-                   AND (?2 IS NULL OR COALESCE(published_ts, updated_ms / 1000) < ?2)",
-                rusqlite::params![p.after, p.before],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0)
-            .max(0) as usize;
-        (mom, art)
-    } else {
-        let guard = st.search.lock().expect("search lock");
-        if let Some(reader) = guard.as_ref() {
-            let mom = reader
-                .count_moments(&MomentSearchQuery {
-                    text: text.clone(),
-                    author: p.sender.clone(),
-                    after: p.after,
-                    before: p.before,
-                    cursor: None,
-                    limit: 0,
-                })
-                .unwrap_or(0);
-            let art = reader
-                .count_articles(&ArticleSearchQuery {
-                    text: text.clone(),
-                    publisher: None,
-                    state: None,
-                    after: p.after,
-                    before: p.before,
-                    cursor: None,
-                    limit: 0,
-                    relevance: false,
-                })
-                .unwrap_or(0);
+        // 1. Messages, Images, Files counts
+        let (messages, images, files) = if trimmed.is_empty() {
+            let msgs = db.filter_messages(&base_q).map(|r| r.total).unwrap_or(0);
+            let mut img_q = base_q.clone();
+            img_q.kind = None;
+            img_q.has_image = true;
+            let imgs = db.filter_messages(&img_q).map(|r| r.total).unwrap_or(0);
+            let mut file_q = base_q.clone();
+            file_q.kind = Some("file".into());
+            let fls = db.filter_messages(&file_q).map(|r| r.total).unwrap_or(0);
+            (msgs, imgs, fls)
+        } else {
+            st.refresh_search();
+            let guard = st.search.lock().expect("search lock");
+            let Some(reader) = guard.as_ref() else {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "search index unavailable; run rebuild",
+                )
+                    .into_response();
+            };
+            let msgs = reader.count_messages(&base_q).unwrap_or(0);
+            let mut img_q = base_q.clone();
+            img_q.kind = Some("ocr".into());
+            let imgs = reader.count_messages(&img_q).unwrap_or(0);
+            let mut file_q = base_q.clone();
+            file_q.kind = Some("file".into());
+            let fls = reader.count_messages(&file_q).unwrap_or(0);
+            (msgs, imgs, fls)
+        };
+
+        // 2. Contacts count
+        st.refresh_contacts(&db);
+        let contacts = {
+            let cidx = st.contacts.lock().expect("contacts lock");
+            let dir = cidx.search_directory(trimmed, None, p.room.as_deref(), 200);
+            dir.people.len() + dir.rooms.len()
+        };
+
+        // 3. Moments & Articles counts
+        let (moments, articles) = if trimmed.is_empty() {
+            let mom = db
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM moments
+                     WHERE (?1 IS NULL OR author = ?1)
+                       AND (?2 IS NULL OR posted_ts >= ?2)
+                       AND (?3 IS NULL OR posted_ts < ?3)",
+                    rusqlite::params![p.sender.as_deref(), p.after, p.before],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                .max(0) as usize;
+            let art = db
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM articles
+                     WHERE (?1 IS NULL OR COALESCE(published_ts, updated_ms / 1000) >= ?1)
+                       AND (?2 IS NULL OR COALESCE(published_ts, updated_ms / 1000) < ?2)",
+                    rusqlite::params![p.after, p.before],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                .max(0) as usize;
             (mom, art)
         } else {
-            (0, 0)
-        }
-    };
+            let guard = st.search.lock().expect("search lock");
+            if let Some(reader) = guard.as_ref() {
+                let mom = reader
+                    .count_moments(&MomentSearchQuery {
+                        text: text.clone(),
+                        author: p.sender.clone(),
+                        after: p.after,
+                        before: p.before,
+                        cursor: None,
+                        limit: 0,
+                    })
+                    .unwrap_or(0);
+                let art = reader
+                    .count_articles(&ArticleSearchQuery {
+                        text: text.clone(),
+                        publisher: None,
+                        state: None,
+                        after: p.after,
+                        before: p.before,
+                        cursor: None,
+                        limit: 0,
+                        relevance: false,
+                    })
+                    .unwrap_or(0);
+                (mom, art)
+            } else {
+                (0, 0)
+            }
+        };
 
-    // 4. Ledger count (transfers + cached ledger settlements matching q/time)
-    let mut ledger_cnt = count_matching_transfers(&db, trimmed, p.after, p.before).unwrap_or(0);
-    #[cfg(feature = "ledger")]
-    if let Ok(rep) = st.cached_ledger_report(&db) {
-        let q_low = trimmed.to_lowercase();
-        let entry_matches = rep
-            .confirmed_settlements
-            .iter()
-            .filter(|s| {
-                if let Some(a) = p.after {
-                    if s.occurred_at.is_none_or(|ts| ts < a) {
-                        return false;
+        // 4. Ledger count (transfers + cached ledger settlements matching q/time)
+        let mut ledger_cnt = count_matching_transfers(&db, trimmed, p.after, p.before).unwrap_or(0);
+        #[cfg(feature = "ledger")]
+        if let Ok(rep) = st.cached_ledger_report(&db) {
+            let q_low = trimmed.to_lowercase();
+            let entry_matches = rep
+                .confirmed_settlements
+                .iter()
+                .filter(|s| {
+                    if let Some(a) = p.after {
+                        if s.occurred_at.is_none_or(|ts| ts < a) {
+                            return false;
+                        }
                     }
-                }
-                if let Some(b) = p.before {
-                    if s.occurred_at.is_none_or(|ts| ts >= b) {
-                        return false;
+                    if let Some(b) = p.before {
+                        if s.occurred_at.is_none_or(|ts| ts >= b) {
+                            return false;
+                        }
                     }
-                }
-                if q_low.is_empty() {
-                    return true;
-                }
-                let amt = wx_ledger::format_minor_amount(s.amount.minor, s.amount.scale);
-                s.counterparty
-                    .as_deref()
-                    .unwrap_or("")
-                    .to_lowercase()
-                    .contains(&q_low)
-                    || s.category
+                    if q_low.is_empty() {
+                        return true;
+                    }
+                    let amt = wx_ledger::format_minor_amount(s.amount.minor, s.amount.scale);
+                    s.counterparty
                         .as_deref()
                         .unwrap_or("")
                         .to_lowercase()
                         .contains(&q_low)
-                    || amt.contains(&q_low)
-            })
-            .count();
-        ledger_cnt += entry_matches;
-    }
+                        || s.category
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_lowercase()
+                            .contains(&q_low)
+                        || amt.contains(&q_low)
+                })
+                .count();
+            ledger_cnt += entry_matches;
+        }
 
-    Json(serde_json::json!({
-        "messages": messages,
-        "contacts": contacts,
-        "images": images,
-        "files": files,
-        "moments": moments,
-        "articles": articles,
-        "ledger": ledger_cnt,
-    }))
-    .into_response()
+        Json(serde_json::json!({
+            "messages": messages,
+            "contacts": contacts,
+            "images": images,
+            "files": files,
+            "moments": moments,
+            "articles": articles,
+            "ledger": ledger_cnt,
+        }))
+        .into_response()
+    })
+    .await
 }
 
 fn count_matching_transfers(
@@ -1045,66 +1070,69 @@ struct SavedSearchFilters {
 }
 
 async fn api_saved_searches_list(State(st): State<Arc<WebState>>) -> Response {
-    let db = match ArchiveDb::open_readonly(&st.root) {
-        Ok(d) => d,
-        Err(e) => return err_resp(e),
-    };
-    let rows = match db.list_saved_searches() {
-        Ok(r) => r,
-        Err(e) => return err_resp(e),
-    };
-    st.refresh_search();
-    let guard = st.search.lock().expect("search lock");
-    let reader = guard.as_ref();
+    run_blocking(move || {
+        let db = match ArchiveDb::open_readonly(&st.root) {
+            Ok(d) => d,
+            Err(e) => return err_resp(e),
+        };
+        let rows = match db.list_saved_searches() {
+            Ok(r) => r,
+            Err(e) => return err_resp(e),
+        };
+        st.refresh_search();
+        let guard = st.search.lock().expect("search lock");
+        let reader = guard.as_ref();
 
-    let out: Vec<serde_json::Value> = rows
-        .into_iter()
-        .map(|row| {
-            let filters: SavedSearchFilters =
-                serde_json::from_str(&row.filters_json).unwrap_or_default();
-            let after_bound = Some(
-                filters
-                    .after
-                    .map(|a| a.max(row.last_seen_ts + 1))
-                    .unwrap_or(row.last_seen_ts + 1),
-            );
-            let exclude_str = if filters.exclude.is_empty() {
-                None
-            } else {
-                Some(filters.exclude.join(" "))
-            };
-            let mq = MessageSearchQuery {
-                text: row.q.clone(),
-                room: filters.room.clone(),
-                sender: filters.sender.clone(),
-                after: after_bound,
-                before: filters.before,
-                kind: filters.kind.clone(),
-                has_image: filters.has_image.unwrap_or(false),
-                same_image: false,
-                exclude: exclude_str,
-                limit: 1,
-                relevance: false,
-                cursor: None,
-            };
-            let new_count = if row.q.trim().is_empty() {
-                db.filter_messages(&mq).map(|r| r.total).unwrap_or(0)
-            } else if let Some(rd) = reader {
-                rd.count_messages(&mq).unwrap_or(0)
-            } else {
-                0
-            };
-            serde_json::json!({
-                "id": row.id,
-                "name": row.name,
-                "q": row.q,
-                "filters": filters,
-                "last_seen_ts": row.last_seen_ts,
-                "new_count": new_count,
+        let out: Vec<serde_json::Value> = rows
+            .into_iter()
+            .map(|row| {
+                let filters: SavedSearchFilters =
+                    serde_json::from_str(&row.filters_json).unwrap_or_default();
+                let after_bound = Some(
+                    filters
+                        .after
+                        .map(|a| a.max(row.last_seen_ts + 1))
+                        .unwrap_or(row.last_seen_ts + 1),
+                );
+                let exclude_str = if filters.exclude.is_empty() {
+                    None
+                } else {
+                    Some(filters.exclude.join(" "))
+                };
+                let mq = MessageSearchQuery {
+                    text: row.q.clone(),
+                    room: filters.room.clone(),
+                    sender: filters.sender.clone(),
+                    after: after_bound,
+                    before: filters.before,
+                    kind: filters.kind.clone(),
+                    has_image: filters.has_image.unwrap_or(false),
+                    same_image: false,
+                    exclude: exclude_str,
+                    limit: 1,
+                    relevance: false,
+                    cursor: None,
+                };
+                let new_count = if row.q.trim().is_empty() {
+                    db.filter_messages(&mq).map(|r| r.total).unwrap_or(0)
+                } else if let Some(rd) = reader {
+                    rd.count_messages(&mq).unwrap_or(0)
+                } else {
+                    0
+                };
+                serde_json::json!({
+                    "id": row.id,
+                    "name": row.name,
+                    "q": row.q,
+                    "filters": filters,
+                    "last_seen_ts": row.last_seen_ts,
+                    "new_count": new_count,
+                })
             })
-        })
-        .collect();
-    Json(out).into_response()
+            .collect();
+        Json(out).into_response()
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1120,23 +1148,26 @@ async fn api_saved_searches_create(
     State(st): State<Arc<WebState>>,
     Json(body): Json<SavedSearchCreateBody>,
 ) -> Response {
-    let res = (|| -> Result<serde_json::Value> {
-        let mut db = ArchiveDb::open(&st.root)?;
-        let fjson = serde_json::to_string(&body.filters)?;
-        let row = db.create_saved_search(&body.name, &body.q, &fjson)?;
-        Ok(serde_json::json!({
-            "id": row.id,
-            "name": row.name,
-            "q": row.q,
-            "filters": body.filters,
-            "last_seen_ts": row.last_seen_ts,
-            "new_count": 0,
-        }))
-    })();
-    match res {
-        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
-        Err(e) => err_resp(e),
-    }
+    run_blocking(move || {
+        let res = (|| -> Result<serde_json::Value> {
+            let mut db = ArchiveDb::open(&st.root)?;
+            let fjson = serde_json::to_string(&body.filters)?;
+            let row = db.create_saved_search(&body.name, &body.q, &fjson)?;
+            Ok(serde_json::json!({
+                "id": row.id,
+                "name": row.name,
+                "q": row.q,
+                "filters": body.filters,
+                "last_seen_ts": row.last_seen_ts,
+                "new_count": 0,
+            }))
+        })();
+        match res {
+            Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+            Err(e) => err_resp(e),
+        }
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1150,46 +1181,55 @@ async fn api_saved_searches_update(
     AxumPath(id): AxumPath<i64>,
     Json(body): Json<SavedSearchUpdateBody>,
 ) -> Response {
-    let res = (|| -> Result<serde_json::Value> {
-        let mut db = ArchiveDb::open(&st.root)?;
-        let row = db.update_saved_search(id, body.name.as_deref(), body.last_seen_ts)?;
-        let filters: SavedSearchFilters =
-            serde_json::from_str(&row.filters_json).unwrap_or_default();
-        Ok(serde_json::json!({
-            "id": row.id,
-            "name": row.name,
-            "q": row.q,
-            "filters": filters,
-            "last_seen_ts": row.last_seen_ts,
-            "new_count": 0,
-        }))
-    })();
-    match res {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => not_found_resp(e),
-    }
+    run_blocking(move || {
+        let res = (|| -> Result<serde_json::Value> {
+            let mut db = ArchiveDb::open(&st.root)?;
+            let row = db.update_saved_search(id, body.name.as_deref(), body.last_seen_ts)?;
+            let filters: SavedSearchFilters =
+                serde_json::from_str(&row.filters_json).unwrap_or_default();
+            Ok(serde_json::json!({
+                "id": row.id,
+                "name": row.name,
+                "q": row.q,
+                "filters": filters,
+                "last_seen_ts": row.last_seen_ts,
+                "new_count": 0,
+            }))
+        })();
+        match res {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => not_found_resp(e),
+        }
+    })
+    .await
 }
 
 async fn api_saved_searches_delete(
     State(st): State<Arc<WebState>>,
     AxumPath(id): AxumPath<i64>,
 ) -> Response {
-    let res = (|| -> Result<bool> {
-        let mut db = ArchiveDb::open(&st.root)?;
-        db.delete_saved_search(id)
-    })();
-    match res {
-        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Ok(false) => (StatusCode::NOT_FOUND, "saved search not found").into_response(),
-        Err(e) => err_resp(e),
-    }
+    run_blocking(move || {
+        let res = (|| -> Result<bool> {
+            let mut db = ArchiveDb::open(&st.root)?;
+            db.delete_saved_search(id)
+        })();
+        match res {
+            Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
+            Ok(false) => (StatusCode::NOT_FOUND, "saved search not found").into_response(),
+            Err(e) => err_resp(e),
+        }
+    })
+    .await
 }
 
 async fn api_tags(State(st): State<Arc<WebState>>) -> Response {
-    match ArchiveDb::open_readonly(&st.root).and_then(|db| db.list_tags()) {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => err_resp(e),
-    }
+    run_blocking(move || {
+        match ArchiveDb::open_readonly(&st.root).and_then(|db| db.list_tags()) {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => err_resp(e),
+        }
+    })
+    .await
 }
 
 // ============================================================================
@@ -1212,185 +1252,197 @@ async fn api_article_search(
     State(st): State<Arc<WebState>>,
     AxumQuery(p): AxumQuery<ArticleSearchParams>,
 ) -> Response {
-    let db = match ArchiveDb::open_readonly(&st.root) {
-        Ok(d) => d,
-        Err(e) => return err_resp(e),
-    };
-    let text = p.q.unwrap_or_default();
-    if text.trim().is_empty() {
-        let lim = p.limit.unwrap_or(200).clamp(1, 500) as i64;
-        let state_filter = p
-            .state
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "all");
-        let res = (|| -> Result<search::ArticleSearchResponse> {
-            let state_counts = db.article_state_counts()?;
-            let mut conds: Vec<String> = Vec::new();
-            let mut binds: Vec<rusqlite::types::Value> = Vec::new();
-            if let Some(pub_id) = p.publisher.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                binds.push(pub_id.to_string().into());
-                conds.push(format!("publisher_id = ?{}", binds.len()));
-            }
-            if let Some(st_f) = state_filter {
-                if st_f == "todo" {
-                    conds.push(
-                        "capture_state IN ('pending', 'partial', 'blocked', 'failed')".to_string(),
-                    );
+    run_blocking(move || {
+        let db = match ArchiveDb::open_readonly(&st.root) {
+            Ok(d) => d,
+            Err(e) => return err_resp(e),
+        };
+        let text = p.q.unwrap_or_default();
+        if text.trim().is_empty() {
+            let lim = p.limit.unwrap_or(200).clamp(1, 500) as i64;
+            let state_filter = p
+                .state
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "all");
+            let res = (|| -> Result<search::ArticleSearchResponse> {
+                let state_counts = db.article_state_counts()?;
+                let mut conds: Vec<String> = Vec::new();
+                let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+                if let Some(pub_id) = p.publisher.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    binds.push(pub_id.to_string().into());
+                    conds.push(format!("publisher_id = ?{}", binds.len()));
+                }
+                if let Some(st_f) = state_filter {
+                    if st_f == "todo" {
+                        conds.push(
+                            "capture_state IN ('pending', 'partial', 'blocked', 'failed')".to_string(),
+                        );
+                    } else {
+                        binds.push(st_f.to_string().into());
+                        conds.push(format!("capture_state = ?{}", binds.len()));
+                    }
+                }
+                if let Some(after) = p.after {
+                    binds.push(after.into());
+                    conds.push(format!(
+                        "COALESCE(published_ts, updated_ms / 1000) >= ?{}",
+                        binds.len()
+                    ));
+                }
+                if let Some(before) = p.before {
+                    binds.push(before.into());
+                    conds.push(format!(
+                        "COALESCE(published_ts, updated_ms / 1000) < ?{}",
+                        binds.len()
+                    ));
+                }
+                let where_count = if conds.is_empty() {
+                    "1=1".to_string()
                 } else {
-                    binds.push(st_f.to_string().into());
-                    conds.push(format!("capture_state = ?{}", binds.len()));
-                }
-            }
-            if let Some(after) = p.after {
-                binds.push(after.into());
-                conds.push(format!(
-                    "COALESCE(published_ts, updated_ms / 1000) >= ?{}",
-                    binds.len()
-                ));
-            }
-            if let Some(before) = p.before {
-                binds.push(before.into());
-                conds.push(format!(
-                    "COALESCE(published_ts, updated_ms / 1000) < ?{}",
-                    binds.len()
-                ));
-            }
-            let where_count = if conds.is_empty() {
-                "1=1".to_string()
-            } else {
-                conds.join(" AND ")
-            };
-            let total: usize = db
-                .conn()
-                .query_row(
-                    &format!("SELECT COUNT(*) FROM articles WHERE {where_count}"),
-                    rusqlite::params_from_iter(binds.iter()),
-                    |r| r.get::<_, i64>(0),
-                )?
-                .max(0) as usize;
+                    conds.join(" AND ")
+                };
+                let total: usize = db
+                    .conn()
+                    .query_row(
+                        &format!("SELECT COUNT(*) FROM articles WHERE {where_count}"),
+                        rusqlite::params_from_iter(binds.iter()),
+                        |r| r.get::<_, i64>(0),
+                    )?
+                    .max(0) as usize;
 
-            if let Some((cur_upd, cur_id)) = p.cursor.as_deref().and_then(|c| {
-                let mut it = c.split(':');
-                Some((it.next()?.parse::<i64>().ok()?, it.next()?.parse::<i64>().ok()?))
-            }) {
-                let i1 = binds.len() + 1;
-                let i2 = i1 + 1;
-                binds.push(cur_upd.into());
-                binds.push(cur_id.into());
-                conds.push(format!(
-                    "(updated_ms < ?{i1} OR (updated_ms = ?{i1} AND id < ?{i2}))"
-                ));
-            }
-            binds.push((lim + 1).into());
-            let where_sql = if conds.is_empty() {
-                "1=1".to_string()
-            } else {
-                conds.join(" AND ")
-            };
-            let sql = format!(
-                "SELECT id, canonical_key, publisher_id, publisher_name, title, published_ts, capture_state, updated_ms
-                 FROM articles WHERE {where_sql} ORDER BY updated_ms DESC, id DESC LIMIT ?{}",
-                binds.len()
-            );
-            let mut stmt = db.conn().prepare(&sql)?;
-            let mut rows = stmt.query(rusqlite::params_from_iter(binds.iter()))?;
-            let mut hits = Vec::new();
-            let mut has_more = false;
-            let mut last_pair: Option<(i64, i64)> = None;
-            while let Some(r) = rows.next()? {
-                if hits.len() >= lim as usize {
-                    has_more = true;
-                    break;
+                if let Some((cur_upd, cur_id)) = p.cursor.as_deref().and_then(|c| {
+                    let mut it = c.split(':');
+                    Some((it.next()?.parse::<i64>().ok()?, it.next()?.parse::<i64>().ok()?))
+                }) {
+                    let i1 = binds.len() + 1;
+                    let i2 = i1 + 1;
+                    binds.push(cur_upd.into());
+                    binds.push(cur_id.into());
+                    conds.push(format!(
+                        "(updated_ms < ?{i1} OR (updated_ms = ?{i1} AND id < ?{i2}))"
+                    ));
                 }
-                let id: i64 = r.get(0)?;
-                let upd: i64 = r.get(7)?;
-                last_pair = Some((upd, id));
-                hits.push(search::ArticleHit {
-                    id,
-                    canonical_key: r.get(1)?,
-                    publisher_id: r.get(2)?,
-                    publisher_name: r.get(3)?,
-                    title: r.get(4)?,
-                    published_ts: r.get(5)?,
-                    capture_state: r.get(6)?,
-                    snippets: vec![],
-                });
-            }
-            let next_cursor = if has_more {
-                last_pair.map(|(u, i)| format!("{u}:{i}"))
-            } else {
-                None
+                binds.push((lim + 1).into());
+                let where_sql = if conds.is_empty() {
+                    "1=1".to_string()
+                } else {
+                    conds.join(" AND ")
+                };
+                let sql = format!(
+                    "SELECT id, canonical_key, publisher_id, publisher_name, title, published_ts, capture_state, updated_ms
+                     FROM articles WHERE {where_sql} ORDER BY updated_ms DESC, id DESC LIMIT ?{}",
+                    binds.len()
+                );
+                let mut stmt = db.conn().prepare(&sql)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(binds.iter()))?;
+                let mut hits = Vec::new();
+                let mut has_more = false;
+                let mut last_pair: Option<(i64, i64)> = None;
+                while let Some(r) = rows.next()? {
+                    if hits.len() >= lim as usize {
+                        has_more = true;
+                        break;
+                    }
+                    let id: i64 = r.get(0)?;
+                    let upd: i64 = r.get(7)?;
+                    last_pair = Some((upd, id));
+                    hits.push(search::ArticleHit {
+                        id,
+                        canonical_key: r.get(1)?,
+                        publisher_id: r.get(2)?,
+                        publisher_name: r.get(3)?,
+                        title: r.get(4)?,
+                        published_ts: r.get(5)?,
+                        capture_state: r.get(6)?,
+                        snippets: vec![],
+                    });
+                }
+                let next_cursor = if has_more {
+                    last_pair.map(|(u, i)| format!("{u}:{i}"))
+                } else {
+                    None
+                };
+                Ok(search::ArticleSearchResponse {
+                    total,
+                    hits,
+                    next_cursor,
+                    state_counts,
+                })
+            })();
+            return match res {
+                Ok(v) => Json(v).into_response(),
+                Err(e) => err_resp(e),
             };
-            Ok(search::ArticleSearchResponse {
-                total,
-                hits,
-                next_cursor,
-                state_counts,
-            })
-        })();
-        return match res {
+        }
+
+        st.refresh_search();
+        let guard = st.search.lock().expect("search lock");
+        let Some(reader) = guard.as_ref() else {
+            return (StatusCode::SERVICE_UNAVAILABLE, "search index unavailable").into_response();
+        };
+        let q = ArticleSearchQuery {
+            text,
+            publisher: p.publisher,
+            state: p.state,
+            after: p.after,
+            before: p.before,
+            cursor: p.cursor,
+            limit: p.limit.unwrap_or(20),
+            relevance: p.relevance.unwrap_or(false),
+        };
+        match reader.search_articles(&db, &q) {
             Ok(v) => Json(v).into_response(),
             Err(e) => err_resp(e),
-        };
-    }
-
-    st.refresh_search();
-    let guard = st.search.lock().expect("search lock");
-    let Some(reader) = guard.as_ref() else {
-        return (StatusCode::SERVICE_UNAVAILABLE, "search index unavailable").into_response();
-    };
-    let q = ArticleSearchQuery {
-        text,
-        publisher: p.publisher,
-        state: p.state,
-        after: p.after,
-        before: p.before,
-        cursor: p.cursor,
-        limit: p.limit.unwrap_or(20),
-        relevance: p.relevance.unwrap_or(false),
-    };
-    match reader.search_articles(&db, &q) {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => err_resp(e),
-    }
+        }
+    })
+    .await
 }
 
 async fn api_article_read(
     State(st): State<Arc<WebState>>,
     AxumPath(id): AxumPath<i64>,
 ) -> Response {
-    match ArchiveDb::open_readonly(&st.root).and_then(|db| article_render::render_offline(&db, id))
-    {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => not_found_resp(e),
-    }
+    run_blocking(move || {
+        match ArchiveDb::open_readonly(&st.root).and_then(|db| article_render::render_offline(&db, id))
+        {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => not_found_resp(e),
+        }
+    })
+    .await
 }
 
 async fn api_article_refetch(
     State(st): State<Arc<WebState>>,
     AxumPath(id): AxumPath<i64>,
 ) -> Response {
-    let res = (|| -> Result<bool> {
-        let mut db = ArchiveDb::open(&st.root)?;
-        db.queue_article_refetch(id)
-    })();
-    match res {
-        Ok(queued) => Json(serde_json::json!({ "queued": queued })).into_response(),
-        Err(e) => err_resp(e),
-    }
+    run_blocking(move || {
+        let res = (|| -> Result<bool> {
+            let mut db = ArchiveDb::open(&st.root)?;
+            db.queue_article_refetch(id)
+        })();
+        match res {
+            Ok(queued) => Json(serde_json::json!({ "queued": queued })).into_response(),
+            Err(e) => err_resp(e),
+        }
+    })
+    .await
 }
 
 async fn api_article_import_mhtml(State(st): State<Arc<WebState>>, body: Bytes) -> Response {
-    let res = (|| -> Result<article_import::ArticleImportReport> {
-        let mut db = ArchiveDb::open(&st.root)?;
-        article_import::import_bytes(&mut db, &body, true, None, None, true)
-    })();
-    st.refresh_search();
-    match res {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => err_resp(e),
-    }
+    run_blocking(move || {
+        let res = (|| -> Result<article_import::ArticleImportReport> {
+            let mut db = ArchiveDb::open(&st.root)?;
+            article_import::import_bytes(&mut db, &body, true, None, None, true)
+        })();
+        st.refresh_search();
+        match res {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => err_resp(e),
+        }
+    })
+    .await
 }
 
 // ============================================================================
@@ -1407,24 +1459,27 @@ async fn api_message_get(
     State(st): State<Arc<WebState>>,
     AxumPath(id): AxumPath<i64>,
 ) -> Response {
-    match ArchiveDb::open_readonly(&st.root).and_then(|db| {
-        let Some(row) = db.get_message_by_id(id)? else {
-            anyhow::bail!("message {id} not found");
-        };
-        let rows = vec![row];
-        let cmap = db.contact_display_map()?;
-        let tmap = db.transfer_status_map().unwrap_or_default();
-        let smap = db.message_sticker_blobs(&rows).unwrap_or_default();
-        let rmap = db.message_reply_previews(&rows).unwrap_or_default();
-        let amap = db.message_article_refs(&rows).unwrap_or_default();
-        Ok(enrich_messages(rows, &cmap, &tmap, &smap, &rmap, &amap)
-            .into_iter()
-            .next()
-            .expect("one message"))
-    }) {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => not_found_resp(e),
-    }
+    run_blocking(move || {
+        match ArchiveDb::open_readonly(&st.root).and_then(|db| {
+            let Some(row) = db.get_message_by_id(id)? else {
+                anyhow::bail!("message {id} not found");
+            };
+            let rows = vec![row];
+            let cmap = db.contact_display_map()?;
+            let tmap = db.transfer_status_map().unwrap_or_default();
+            let smap = db.message_sticker_blobs(&rows).unwrap_or_default();
+            let rmap = db.message_reply_previews(&rows).unwrap_or_default();
+            let amap = db.message_article_refs(&rows).unwrap_or_default();
+            Ok(enrich_messages(rows, &cmap, &tmap, &smap, &rmap, &amap)
+                .into_iter()
+                .next()
+                .expect("one message"))
+        }) {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => not_found_resp(e),
+        }
+    })
+    .await
 }
 
 async fn api_message_context(
@@ -1432,18 +1487,21 @@ async fn api_message_context(
     AxumPath(id): AxumPath<i64>,
     AxumQuery(p): AxumQuery<ContextParams>,
 ) -> Response {
-    match ArchiveDb::open_readonly(&st.root).and_then(|db| {
-        let rows = db.message_context(id, p.before.unwrap_or(20), p.after.unwrap_or(20))?;
-        let cmap = db.contact_display_map()?;
-        let tmap = db.transfer_status_map().unwrap_or_default();
-        let smap = db.message_sticker_blobs(&rows).unwrap_or_default();
-        let rmap = db.message_reply_previews(&rows).unwrap_or_default();
-        let amap = db.message_article_refs(&rows).unwrap_or_default();
-        Ok(enrich_messages(rows, &cmap, &tmap, &smap, &rmap, &amap))
-    }) {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => not_found_resp(e),
-    }
+    run_blocking(move || {
+        match ArchiveDb::open_readonly(&st.root).and_then(|db| {
+            let rows = db.message_context(id, p.before.unwrap_or(20), p.after.unwrap_or(20))?;
+            let cmap = db.contact_display_map()?;
+            let tmap = db.transfer_status_map().unwrap_or_default();
+            let smap = db.message_sticker_blobs(&rows).unwrap_or_default();
+            let rmap = db.message_reply_previews(&rows).unwrap_or_default();
+            let amap = db.message_article_refs(&rows).unwrap_or_default();
+            Ok(enrich_messages(rows, &cmap, &tmap, &smap, &rmap, &amap))
+        }) {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => not_found_resp(e),
+        }
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1464,44 +1522,47 @@ async fn api_room_messages(
     AxumPath(room_id): AxumPath<String>,
     AxumQuery(p): AxumQuery<RoomMsgParams>,
 ) -> Response {
-    let lim = p.limit.unwrap_or(50).clamp(1, 200);
-    let before_cursor = match (p.before_ts, p.before_seq, p.before_id) {
-        (Some(ts), Some(seq), Some(id)) => Some((ts, seq, id)),
-        _ => None,
-    };
-    let after_cursor = match (p.after_ts, p.after_seq, p.after_id) {
-        (Some(ts), Some(seq), Some(id)) => Some((ts, seq, id)),
-        _ => None,
-    };
-    match ArchiveDb::open_readonly(&st.root).and_then(|db| {
-        let rows = if let Some(around_id) = p.around {
-            let half = (lim / 2).max(1);
-            let ctx = db.message_context(around_id, half, half)?;
-            ctx.into_iter()
-                .filter(|m| {
-                    m.room_id == room_id
-                        && p.sender
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .is_none_or(|s| m.sender == s)
-                })
-                .collect()
-        } else if let Some(ac) = after_cursor {
-            db.room_messages_after(&room_id, p.sender.as_deref(), ac, lim)?
-        } else {
-            db.room_messages_filtered(&room_id, p.sender.as_deref(), before_cursor, lim)?
+    run_blocking(move || {
+        let lim = p.limit.unwrap_or(50).clamp(1, 200);
+        let before_cursor = match (p.before_ts, p.before_seq, p.before_id) {
+            (Some(ts), Some(seq), Some(id)) => Some((ts, seq, id)),
+            _ => None,
         };
-        let cmap = db.contact_display_map()?;
-        let tmap = db.transfer_status_map().unwrap_or_default();
-        let smap = db.message_sticker_blobs(&rows).unwrap_or_default();
-        let rmap = db.message_reply_previews(&rows).unwrap_or_default();
-        let amap = db.message_article_refs(&rows).unwrap_or_default();
-        Ok(enrich_messages(rows, &cmap, &tmap, &smap, &rmap, &amap))
-    }) {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => err_resp(e),
-    }
+        let after_cursor = match (p.after_ts, p.after_seq, p.after_id) {
+            (Some(ts), Some(seq), Some(id)) => Some((ts, seq, id)),
+            _ => None,
+        };
+        match ArchiveDb::open_readonly(&st.root).and_then(|db| {
+            let rows = if let Some(around_id) = p.around {
+                let half = (lim / 2).max(1);
+                let ctx = db.message_context(around_id, half, half)?;
+                ctx.into_iter()
+                    .filter(|m| {
+                        m.room_id == room_id
+                            && p.sender
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .is_none_or(|s| m.sender == s)
+                    })
+                    .collect()
+            } else if let Some(ac) = after_cursor {
+                db.room_messages_after(&room_id, p.sender.as_deref(), ac, lim)?
+            } else {
+                db.room_messages_filtered(&room_id, p.sender.as_deref(), before_cursor, lim)?
+            };
+            let cmap = db.contact_display_map()?;
+            let tmap = db.transfer_status_map().unwrap_or_default();
+            let smap = db.message_sticker_blobs(&rows).unwrap_or_default();
+            let rmap = db.message_reply_previews(&rows).unwrap_or_default();
+            let amap = db.message_article_refs(&rows).unwrap_or_default();
+            Ok(enrich_messages(rows, &cmap, &tmap, &smap, &rmap, &amap))
+        }) {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => err_resp(e),
+        }
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1516,23 +1577,29 @@ async fn api_room_media(
     AxumPath(room_id): AxumPath<String>,
     AxumQuery(p): AxumQuery<RoomMediaParams>,
 ) -> Response {
-    let kind = p.kind.as_deref().unwrap_or("image");
-    match ArchiveDb::open_readonly(&st.root)
-        .and_then(|db| db.list_room_media(&room_id, kind, p.cursor.as_deref(), p.limit.unwrap_or(60)))
-    {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => err_resp(e),
-    }
+    run_blocking(move || {
+        let kind = p.kind.as_deref().unwrap_or("image");
+        match ArchiveDb::open_readonly(&st.root)
+            .and_then(|db| db.list_room_media(&room_id, kind, p.cursor.as_deref(), p.limit.unwrap_or(60)))
+        {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => err_resp(e),
+        }
+    })
+    .await
 }
 
 async fn api_blob_refs(
     State(st): State<Arc<WebState>>,
     AxumPath(sha256): AxumPath<String>,
 ) -> Response {
-    match ArchiveDb::open_readonly(&st.root).and_then(|db| db.blob_refs(&sha256)) {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => err_resp(e),
-    }
+    run_blocking(move || {
+        match ArchiveDb::open_readonly(&st.root).and_then(|db| db.blob_refs(&sha256)) {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => err_resp(e),
+        }
+    })
+    .await
 }
 
 #[derive(Serialize)]
@@ -1638,28 +1705,37 @@ async fn api_room_members(
     State(st): State<Arc<WebState>>,
     AxumPath(room_id): AxumPath<String>,
 ) -> Response {
-    match ArchiveDb::open_readonly(&st.root).and_then(|db| db.list_room_members(&room_id)) {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => err_resp(e),
-    }
+    run_blocking(move || {
+        match ArchiveDb::open_readonly(&st.root).and_then(|db| db.list_room_members(&room_id)) {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => err_resp(e),
+        }
+    })
+    .await
 }
 
 async fn api_contact_profile(
     State(st): State<Arc<WebState>>,
     AxumPath(handle): AxumPath<String>,
 ) -> Response {
-    match ArchiveDb::open_readonly(&st.root).and_then(|db| db.contact_profile(&handle)) {
-        Ok(Some(v)) => Json(v).into_response(),
-        Ok(None) => (StatusCode::NOT_FOUND, "contact not found").into_response(),
-        Err(e) => err_resp(e),
-    }
+    run_blocking(move || {
+        match ArchiveDb::open_readonly(&st.root).and_then(|db| db.contact_profile(&handle)) {
+            Ok(Some(v)) => Json(v).into_response(),
+            Ok(None) => (StatusCode::NOT_FOUND, "contact not found").into_response(),
+            Err(e) => err_resp(e),
+        }
+    })
+    .await
 }
 
 async fn api_emoticon_packages(State(st): State<Arc<WebState>>) -> Response {
-    match ArchiveDb::open_readonly(&st.root).and_then(|db| db.list_emoticon_packages()) {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => err_resp(e),
-    }
+    run_blocking(move || {
+        match ArchiveDb::open_readonly(&st.root).and_then(|db| db.list_emoticon_packages()) {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => err_resp(e),
+        }
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1672,12 +1748,15 @@ async fn api_emoticons(
     State(st): State<Arc<WebState>>,
     AxumQuery(p): AxumQuery<EmoticonParams>,
 ) -> Response {
-    match ArchiveDb::open_readonly(&st.root)
-        .and_then(|db| db.list_emoticons(p.package_id.as_deref(), p.limit.unwrap_or(200)))
-    {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => err_resp(e),
-    }
+    run_blocking(move || {
+        match ArchiveDb::open_readonly(&st.root)
+            .and_then(|db| db.list_emoticons(p.package_id.as_deref(), p.limit.unwrap_or(200)))
+        {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => err_resp(e),
+        }
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1690,12 +1769,15 @@ async fn api_solitaires(
     State(st): State<Arc<WebState>>,
     AxumQuery(p): AxumQuery<SolitaireParams>,
 ) -> Response {
-    match ArchiveDb::open_readonly(&st.root)
-        .and_then(|db| db.list_solitaires_filtered(p.room.as_deref(), p.limit.unwrap_or(100)))
-    {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => err_resp(e),
-    }
+    run_blocking(move || {
+        match ArchiveDb::open_readonly(&st.root)
+            .and_then(|db| db.list_solitaires_filtered(p.room.as_deref(), p.limit.unwrap_or(100)))
+        {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => err_resp(e),
+        }
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1709,43 +1791,46 @@ async fn api_friend_requests(
     State(st): State<Arc<WebState>>,
     AxumQuery(p): AxumQuery<FriendRequestParams>,
 ) -> Response {
-    let lim = p.limit.unwrap_or(500).clamp(1, 2_000);
-    let dir = p
-        .direction
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| matches!(*s, "in" | "out"));
-    let q_low = p
-        .q
-        .as_deref()
-        .map(|s| s.trim().to_lowercase())
-        .unwrap_or_default();
-    match ArchiveDb::open_readonly(&st.root).and_then(|db| {
-        let mut rows = db.list_friend_requests(lim)?;
-        if let Some(d) = dir {
-            rows.retain(|r| if d == "out" { r.is_sender } else { !r.is_sender });
+    run_blocking(move || {
+        let lim = p.limit.unwrap_or(500).clamp(1, 2_000);
+        let dir = p
+            .direction
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| matches!(*s, "in" | "out"));
+        let q_low = p
+            .q
+            .as_deref()
+            .map(|s| s.trim().to_lowercase())
+            .unwrap_or_default();
+        match ArchiveDb::open_readonly(&st.root).and_then(|db| {
+            let mut rows = db.list_friend_requests(lim)?;
+            if let Some(d) = dir {
+                rows.retain(|r| if d == "out" { r.is_sender } else { !r.is_sender });
+            }
+            if !q_low.is_empty() {
+                rows.retain(|r| {
+                    r.display_name.to_lowercase().contains(&q_low)
+                        || r.username.to_lowercase().contains(&q_low)
+                        || r.content
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_lowercase()
+                            .contains(&q_low)
+                        || r.remark
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_lowercase()
+                            .contains(&q_low)
+                });
+            }
+            Ok(rows)
+        }) {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => err_resp(e),
         }
-        if !q_low.is_empty() {
-            rows.retain(|r| {
-                r.display_name.to_lowercase().contains(&q_low)
-                    || r.username.to_lowercase().contains(&q_low)
-                    || r.content
-                        .as_deref()
-                        .unwrap_or("")
-                        .to_lowercase()
-                        .contains(&q_low)
-                    || r.remark
-                        .as_deref()
-                        .unwrap_or("")
-                        .to_lowercase()
-                        .contains(&q_low)
-            });
-        }
-        Ok(rows)
-    }) {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => err_resp(e),
-    }
+    })
+    .await
 }
 
 // ============================================================================
@@ -1762,12 +1847,15 @@ async fn api_moment_notifications(
     State(st): State<Arc<WebState>>,
     AxumQuery(p): AxumQuery<MomentNotifParams>,
 ) -> Response {
-    match ArchiveDb::open_readonly(&st.root)
-        .and_then(|db| db.list_moment_notifications_paged(p.cursor.as_deref(), p.limit.unwrap_or(50)))
-    {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => err_resp(e),
-    }
+    run_blocking(move || {
+        match ArchiveDb::open_readonly(&st.root)
+            .and_then(|db| db.list_moment_notifications_paged(p.cursor.as_deref(), p.limit.unwrap_or(50)))
+        {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => err_resp(e),
+        }
+    })
+    .await
 }
 
 fn enrich_moment(
@@ -1857,17 +1945,20 @@ async fn api_moments(
     State(st): State<Arc<WebState>>,
     AxumQuery(p): AxumQuery<MomentParams>,
 ) -> Response {
-    match ArchiveDb::open_readonly(&st.root).and_then(|db| {
-        let rows = db.list_moments(p.before_ts, p.limit.unwrap_or(40))?;
-        let cmap = db.contact_display_map()?;
-        Ok(rows
-            .into_iter()
-            .map(|m| enrich_moment(m, &cmap))
-            .collect::<Vec<_>>())
-    }) {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => err_resp(e),
-    }
+    run_blocking(move || {
+        match ArchiveDb::open_readonly(&st.root).and_then(|db| {
+            let rows = db.list_moments(p.before_ts, p.limit.unwrap_or(40))?;
+            let cmap = db.contact_display_map()?;
+            Ok(rows
+                .into_iter()
+                .map(|m| enrich_moment(m, &cmap))
+                .collect::<Vec<_>>())
+        }) {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => err_resp(e),
+        }
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1884,125 +1975,128 @@ async fn api_moments_search(
     State(st): State<Arc<WebState>>,
     AxumQuery(p): AxumQuery<MomentSearchParams>,
 ) -> Response {
-    let db = match ArchiveDb::open_readonly(&st.root) {
-        Ok(d) => d,
-        Err(e) => return err_resp(e),
-    };
-    let text = p.q.unwrap_or_default();
-    if text.trim().is_empty() {
-        // Filter-only moments browse when q is empty.
-        let lim = p.limit.unwrap_or(30).clamp(1, 200) as i64;
-        let res = (|| -> Result<serde_json::Value> {
-            let total: usize = db
-                .conn()
-                .query_row(
-                    "SELECT COUNT(*) FROM moments
-                     WHERE (?1 IS NULL OR author = ?1)
-                       AND (?2 IS NULL OR posted_ts >= ?2)
-                       AND (?3 IS NULL OR posted_ts < ?3)",
-                    rusqlite::params![p.author.as_deref(), p.after, p.before],
-                    |r| r.get::<_, i64>(0),
-                )?
-                .max(0) as usize;
-            let cur_ts = p
-                .cursor
-                .as_deref()
-                .and_then(|c| c.parse::<i64>().ok());
-            let mut stmt = db.conn().prepare(
-                "SELECT m.id, m.tid, m.author,
-                        COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author),
-                        c.avatar_sha256, m.posted_ts, m.text, m.location, m.link_title, m.link_url,
-                        m.media_json, m.likes_json, m.comments_json, m.note, m.tags_json
-                 FROM moments m
-                 LEFT JOIN contacts c ON c.handle = m.author
-                 WHERE (?1 IS NULL OR m.author = ?1)
-                   AND (?2 IS NULL OR m.posted_ts >= ?2)
-                   AND (?3 IS NULL OR m.posted_ts < ?3)
-                   AND (?4 IS NULL OR m.posted_ts < ?4)
-                 ORDER BY m.posted_ts DESC, m.id DESC
-                 LIMIT ?5",
-            )?;
-            let mut rows = stmt.query(rusqlite::params![
-                p.author.as_deref(),
-                p.after,
-                p.before,
-                cur_ts,
-                lim + 1
-            ])?;
-            let cmap = db.contact_display_map().unwrap_or_default();
-            let mut hits = Vec::new();
-            let mut has_more = false;
-            while let Some(r) = rows.next()? {
-                if hits.len() >= lim as usize {
-                    has_more = true;
-                    break;
-                }
-                let m = MomentRow {
-                    id: r.get(0)?,
-                    tid: r.get(1)?,
-                    author: r.get(2)?,
-                    author_name: r.get(3)?,
-                    author_avatar: r.get(4)?,
-                    posted_ts: r.get(5)?,
-                    text: r.get(6)?,
-                    location: r.get(7)?,
-                    link_title: r.get(8)?,
-                    link_url: r.get(9)?,
-                    media_json: r.get(10)?,
-                    likes_json: r.get(11)?,
-                    comments_json: r.get(12)?,
-                    note: r.get(13)?,
-                    tags_json: r.get(14)?,
-                };
-                hits.push(enrich_moment(m, &cmap));
-            }
-            let next_cursor = if has_more {
-                hits.last().map(|h| h.moment.posted_ts.to_string())
-            } else {
-                None
-            };
-            Ok(serde_json::json!({
-                "total": total,
-                "hits": hits,
-                "next_cursor": next_cursor,
-            }))
-        })();
-        return match res {
-            Ok(v) => Json(v).into_response(),
-            Err(e) => err_resp(e),
+    run_blocking(move || {
+        let db = match ArchiveDb::open_readonly(&st.root) {
+            Ok(d) => d,
+            Err(e) => return err_resp(e),
         };
-    }
-
-    st.refresh_search();
-    let guard = st.search.lock().expect("search lock");
-    let Some(reader) = guard.as_ref() else {
-        return (StatusCode::SERVICE_UNAVAILABLE, "search index unavailable").into_response();
-    };
-    let mq = MomentSearchQuery {
-        text,
-        author: p.author,
-        after: p.after,
-        before: p.before,
-        cursor: p.cursor,
-        limit: p.limit.unwrap_or(30),
-    };
-    match reader.search_moments_query(&db, &mq) {
-        Ok(v) => {
-            let cmap = db.contact_display_map().unwrap_or_default();
-            let hits: Vec<WebMomentRow> = v
-                .hits
-                .into_iter()
-                .map(|m| enrich_moment(m, &cmap))
-                .collect();
-            Json(serde_json::json!({
-                "total": v.total,
-                "hits": hits,
-                "next_cursor": v.next_cursor,
-            }))
-            .into_response()
+        let text = p.q.unwrap_or_default();
+        if text.trim().is_empty() {
+            // Filter-only moments browse when q is empty.
+            let lim = p.limit.unwrap_or(30).clamp(1, 200) as i64;
+            let res = (|| -> Result<serde_json::Value> {
+                let total: usize = db
+                    .conn()
+                    .query_row(
+                        "SELECT COUNT(*) FROM moments
+                         WHERE (?1 IS NULL OR author = ?1)
+                           AND (?2 IS NULL OR posted_ts >= ?2)
+                           AND (?3 IS NULL OR posted_ts < ?3)",
+                        rusqlite::params![p.author.as_deref(), p.after, p.before],
+                        |r| r.get::<_, i64>(0),
+                    )?
+                    .max(0) as usize;
+                let cur_ts = p
+                    .cursor
+                    .as_deref()
+                    .and_then(|c| c.parse::<i64>().ok());
+                let mut stmt = db.conn().prepare(
+                    "SELECT m.id, m.tid, m.author,
+                            COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author),
+                            c.avatar_sha256, m.posted_ts, m.text, m.location, m.link_title, m.link_url,
+                            m.media_json, m.likes_json, m.comments_json, m.note, m.tags_json
+                     FROM moments m
+                     LEFT JOIN contacts c ON c.handle = m.author
+                     WHERE (?1 IS NULL OR m.author = ?1)
+                       AND (?2 IS NULL OR m.posted_ts >= ?2)
+                       AND (?3 IS NULL OR m.posted_ts < ?3)
+                       AND (?4 IS NULL OR m.posted_ts < ?4)
+                     ORDER BY m.posted_ts DESC, m.id DESC
+                     LIMIT ?5",
+                )?;
+                let mut rows = stmt.query(rusqlite::params![
+                    p.author.as_deref(),
+                    p.after,
+                    p.before,
+                    cur_ts,
+                    lim + 1
+                ])?;
+                let cmap = db.contact_display_map().unwrap_or_default();
+                let mut hits = Vec::new();
+                let mut has_more = false;
+                while let Some(r) = rows.next()? {
+                    if hits.len() >= lim as usize {
+                        has_more = true;
+                        break;
+                    }
+                    let m = MomentRow {
+                        id: r.get(0)?,
+                        tid: r.get(1)?,
+                        author: r.get(2)?,
+                        author_name: r.get(3)?,
+                        author_avatar: r.get(4)?,
+                        posted_ts: r.get(5)?,
+                        text: r.get(6)?,
+                        location: r.get(7)?,
+                        link_title: r.get(8)?,
+                        link_url: r.get(9)?,
+                        media_json: r.get(10)?,
+                        likes_json: r.get(11)?,
+                        comments_json: r.get(12)?,
+                        note: r.get(13)?,
+                        tags_json: r.get(14)?,
+                    };
+                    hits.push(enrich_moment(m, &cmap));
+                }
+                let next_cursor = if has_more {
+                    hits.last().map(|h| h.moment.posted_ts.to_string())
+                } else {
+                    None
+                };
+                Ok(serde_json::json!({
+                    "total": total,
+                    "hits": hits,
+                    "next_cursor": next_cursor,
+                }))
+            })();
+            return match res {
+                Ok(v) => Json(v).into_response(),
+                Err(e) => err_resp(e),
+            };
         }
-        Err(e) => err_resp(e),
-    }
+
+        st.refresh_search();
+        let guard = st.search.lock().expect("search lock");
+        let Some(reader) = guard.as_ref() else {
+            return (StatusCode::SERVICE_UNAVAILABLE, "search index unavailable").into_response();
+        };
+        let mq = MomentSearchQuery {
+            text,
+            author: p.author,
+            after: p.after,
+            before: p.before,
+            cursor: p.cursor,
+            limit: p.limit.unwrap_or(30),
+        };
+        match reader.search_moments_query(&db, &mq) {
+            Ok(v) => {
+                let cmap = db.contact_display_map().unwrap_or_default();
+                let hits: Vec<WebMomentRow> = v
+                    .hits
+                    .into_iter()
+                    .map(|m| enrich_moment(m, &cmap))
+                    .collect();
+                Json(serde_json::json!({
+                    "total": v.total,
+                    "hits": hits,
+                    "next_cursor": v.next_cursor,
+                }))
+                .into_response()
+            }
+            Err(e) => err_resp(e),
+        }
+    })
+    .await
 }
 
 // ============================================================================
@@ -2076,133 +2170,136 @@ async fn api_transfers(
     State(st): State<Arc<WebState>>,
     AxumQuery(p): AxumQuery<TransferParams>,
 ) -> Response {
-    let kind_filter = p.kind.as_deref().map(str::trim).and_then(|k| match k {
-        "" | "all" => None,
-        "red_packet" | "red_envelope" => Some("red_envelope"),
-        other => Some(other),
-    });
-    let dir_filter = p
-        .direction
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| matches!(*s, "in" | "out"));
-    let q_low = p
-        .q
-        .as_deref()
-        .map(|s| s.trim().to_lowercase())
-        .unwrap_or_default();
+    run_blocking(move || {
+        let kind_filter = p.kind.as_deref().map(str::trim).and_then(|k| match k {
+            "" | "all" => None,
+            "red_packet" | "red_envelope" => Some("red_envelope"),
+            other => Some(other),
+        });
+        let dir_filter = p
+            .direction
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| matches!(*s, "in" | "out"));
+        let q_low = p
+            .q
+            .as_deref()
+            .map(|s| s.trim().to_lowercase())
+            .unwrap_or_default();
 
-    match ArchiveDb::open_readonly(&st.root).and_then(|db| {
-        let rows = db.list_transfers(10_000)?;
-        let cmap = db.contact_display_map().unwrap_or_default();
-        let account = db.meta().account.clone();
-        let mut filtered: Vec<WebTransferRow> = Vec::new();
-        let mut in_count = 0usize;
-        let mut in_sum_cents = 0i64;
-        let mut out_count = 0usize;
-        let mut out_sum_cents = 0i64;
+        match ArchiveDb::open_readonly(&st.root).and_then(|db| {
+            let rows = db.list_transfers(10_000)?;
+            let cmap = db.contact_display_map().unwrap_or_default();
+            let account = db.meta().account.clone();
+            let mut filtered: Vec<WebTransferRow> = Vec::new();
+            let mut in_count = 0usize;
+            let mut in_sum_cents = 0i64;
+            let mut out_count = 0usize;
+            let mut out_sum_cents = 0i64;
 
-        for t in rows {
-            if let Some(kf) = kind_filter {
-                if t.kind != kf {
-                    continue;
+            for t in rows {
+                if let Some(kf) = kind_filter {
+                    if t.kind != kf {
+                        continue;
+                    }
                 }
-            }
-            let ts = t.begin_ts.unwrap_or(0);
-            if let Some(a) = p.after {
-                if ts < a {
-                    continue;
+                let ts = t.begin_ts.unwrap_or(0);
+                if let Some(a) = p.after {
+                    if ts < a {
+                        continue;
+                    }
                 }
-            }
-            if let Some(b) = p.before {
-                if ts >= b {
-                    continue;
+                if let Some(b) = p.before {
+                    if ts >= b {
+                        continue;
+                    }
                 }
+                let room_title = t.room_id.as_deref().map(|r| resolve_contact(&cmap, r).0);
+                let payer_name = t.payer.as_deref().map(|u| resolve_contact(&cmap, u).0);
+                let receiver_name = t.receiver.as_deref().map(|u| resolve_contact(&cmap, u).0);
+                let status_text = format_transfer_status(&t.kind, t.status_code);
+                let is_mine = if t.payer.as_deref() == Some(account.as_str()) {
+                    true
+                } else if t.receiver.as_deref() == Some(account.as_str()) {
+                    false
+                } else {
+                    t.outgoing.unwrap_or(false)
+                };
+                let direction = if is_mine { "out" } else { "in" };
+                if let Some(df) = dir_filter {
+                    if direction != df {
+                        continue;
+                    }
+                }
+                let counterpart_name = if is_mine {
+                    receiver_name.clone().or_else(|| room_title.clone())
+                } else {
+                    payer_name.clone().or_else(|| room_title.clone())
+                };
+                let (amount_cents, currency) = parse_amount_cents(t.amount.as_deref());
+
+                if !q_low.is_empty() {
+                    let hay_memo = t.memo.as_deref().unwrap_or("").to_lowercase();
+                    let hay_amt = t.amount.as_deref().unwrap_or("").to_lowercase();
+                    let hay_cp = counterpart_name.as_deref().unwrap_or("").to_lowercase();
+                    let hay_room = room_title.as_deref().unwrap_or("").to_lowercase();
+                    if !(hay_memo.contains(&q_low)
+                        || hay_amt.contains(&q_low)
+                        || hay_cp.contains(&q_low)
+                        || hay_room.contains(&q_low))
+                    {
+                        continue;
+                    }
+                }
+
+                if direction == "in" {
+                    in_count += 1;
+                    in_sum_cents += amount_cents.unwrap_or(0);
+                } else {
+                    out_count += 1;
+                    out_sum_cents += amount_cents.unwrap_or(0);
+                }
+
+                filtered.push(WebTransferRow {
+                    transfer: t,
+                    amount_cents,
+                    currency,
+                    room_title,
+                    payer_name,
+                    receiver_name,
+                    counterpart_name,
+                    status_text,
+                    direction,
+                    is_mine,
+                });
             }
-            let room_title = t.room_id.as_deref().map(|r| resolve_contact(&cmap, r).0);
-            let payer_name = t.payer.as_deref().map(|u| resolve_contact(&cmap, u).0);
-            let receiver_name = t.receiver.as_deref().map(|u| resolve_contact(&cmap, u).0);
-            let status_text = format_transfer_status(&t.kind, t.status_code);
-            let is_mine = if t.payer.as_deref() == Some(account.as_str()) {
-                true
-            } else if t.receiver.as_deref() == Some(account.as_str()) {
-                false
+
+            let total = filtered.len();
+            let offset = p.cursor.unwrap_or(0);
+            let limit = p.limit.unwrap_or(100).clamp(1, 500);
+            let items: Vec<_> = filtered.into_iter().skip(offset).take(limit).collect();
+            let next_cursor = if offset + items.len() < total {
+                Some((offset + items.len()).to_string())
             } else {
-                t.outgoing.unwrap_or(false)
+                None
             };
-            let direction = if is_mine { "out" } else { "in" };
-            if let Some(df) = dir_filter {
-                if direction != df {
-                    continue;
-                }
-            }
-            let counterpart_name = if is_mine {
-                receiver_name.clone().or_else(|| room_title.clone())
-            } else {
-                payer_name.clone().or_else(|| room_title.clone())
-            };
-            let (amount_cents, currency) = parse_amount_cents(t.amount.as_deref());
-
-            if !q_low.is_empty() {
-                let hay_memo = t.memo.as_deref().unwrap_or("").to_lowercase();
-                let hay_amt = t.amount.as_deref().unwrap_or("").to_lowercase();
-                let hay_cp = counterpart_name.as_deref().unwrap_or("").to_lowercase();
-                let hay_room = room_title.as_deref().unwrap_or("").to_lowercase();
-                if !(hay_memo.contains(&q_low)
-                    || hay_amt.contains(&q_low)
-                    || hay_cp.contains(&q_low)
-                    || hay_room.contains(&q_low))
-                {
-                    continue;
-                }
-            }
-
-            if direction == "in" {
-                in_count += 1;
-                in_sum_cents += amount_cents.unwrap_or(0);
-            } else {
-                out_count += 1;
-                out_sum_cents += amount_cents.unwrap_or(0);
-            }
-
-            filtered.push(WebTransferRow {
-                transfer: t,
-                amount_cents,
-                currency,
-                room_title,
-                payer_name,
-                receiver_name,
-                counterpart_name,
-                status_text,
-                direction,
-                is_mine,
-            });
+            Ok(serde_json::json!({
+                "total": total,
+                "items": items,
+                "summary": {
+                    "in_count": in_count,
+                    "in_sum_cents": in_sum_cents,
+                    "out_count": out_count,
+                    "out_sum_cents": out_sum_cents,
+                },
+                "next_cursor": next_cursor,
+            }))
+        }) {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => err_resp(e),
         }
-
-        let total = filtered.len();
-        let offset = p.cursor.unwrap_or(0);
-        let limit = p.limit.unwrap_or(100).clamp(1, 500);
-        let items: Vec<_> = filtered.into_iter().skip(offset).take(limit).collect();
-        let next_cursor = if offset + items.len() < total {
-            Some((offset + items.len()).to_string())
-        } else {
-            None
-        };
-        Ok(serde_json::json!({
-            "total": total,
-            "items": items,
-            "summary": {
-                "in_count": in_count,
-                "in_sum_cents": in_sum_cents,
-                "out_count": out_count,
-                "out_sum_cents": out_sum_cents,
-            },
-            "next_cursor": next_cursor,
-        }))
-    }) {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => err_resp(e),
-    }
+    })
+    .await
 }
 
 // ============================================================================
@@ -2210,26 +2307,29 @@ async fn api_transfers(
 // ============================================================================
 
 async fn api_ledger(State(st): State<Arc<WebState>>) -> Response {
-    #[cfg(feature = "ledger")]
-    {
-        match ArchiveDb::open_readonly(&st.root).and_then(|db| {
-            let statements = db.list_statements()?;
-            let report = st.cached_ledger_report(&db)?;
-            Ok(serde_json::json!({
-                "enabled": true,
-                "report": report.as_ref(),
-                "statements": statements,
-            }))
-        }) {
-            Ok(v) => Json(v).into_response(),
-            Err(e) => err_resp(e),
+    run_blocking(move || {
+        #[cfg(feature = "ledger")]
+        {
+            match ArchiveDb::open_readonly(&st.root).and_then(|db| {
+                let statements = db.list_statements()?;
+                let report = st.cached_ledger_report(&db)?;
+                Ok(serde_json::json!({
+                    "enabled": true,
+                    "report": report.as_ref(),
+                    "statements": statements,
+                }))
+            }) {
+                Ok(v) => Json(v).into_response(),
+                Err(e) => err_resp(e),
+            }
         }
-    }
-    #[cfg(not(feature = "ledger"))]
-    {
-        let _ = st;
-        Json(serde_json::json!({ "enabled": false })).into_response()
-    }
+        #[cfg(not(feature = "ledger"))]
+        {
+            let _ = st;
+            Json(serde_json::json!({ "enabled": false })).into_response()
+        }
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -2245,146 +2345,59 @@ async fn api_ledger_summary(
     State(st): State<Arc<WebState>>,
     AxumQuery(p): AxumQuery<LedgerQueryParams>,
 ) -> Response {
-    #[cfg(feature = "ledger")]
-    {
-        match ArchiveDb::open_readonly(&st.root).and_then(|db| {
-            let report = st.cached_ledger_report(&db)?;
-            let transfers_count: i64 = db.conn().query_row(
-                "SELECT COUNT(*) FROM transfers WHERE kind = 'transfer'",
-                [],
-                |r| r.get(0),
-            )?;
-            let red_packets_count: i64 = db.conn().query_row(
-                "SELECT COUNT(*) FROM transfers WHERE kind = 'red_envelope'",
-                [],
-                |r| r.get(0),
-            )?;
+    run_blocking(move || {
+        #[cfg(feature = "ledger")]
+        {
+            match ArchiveDb::open_readonly(&st.root).and_then(|db| {
+                let report = st.cached_ledger_report(&db)?;
+                let transfers_count: i64 = db.conn().query_row(
+                    "SELECT COUNT(*) FROM transfers WHERE kind = 'transfer'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let red_packets_count: i64 = db.conn().query_row(
+                    "SELECT COUNT(*) FROM transfers WHERE kind = 'red_envelope'",
+                    [],
+                    |r| r.get(0),
+                )?;
 
-            let mut months_set: BTreeSet<String> = BTreeSet::new();
-            let mut currencies_set: BTreeSet<String> = BTreeSet::new();
-            for s in &report.confirmed_settlements {
-                if let Some(m) = s.occurred_at.and_then(lexical::unix_secs_to_month_string) {
-                    months_set.insert(m);
-                }
-                currencies_set.insert(s.amount.currency.clone());
-            }
-            let months: Vec<String> = months_set.into_iter().rev().collect();
-            let currencies: Vec<String> = if currencies_set.is_empty() {
-                vec!["CNY".to_string()]
-            } else {
-                currencies_set.into_iter().collect()
-            };
-
-            let target_currency = p
-                .currency
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_uppercase)
-                .unwrap_or_else(|| currencies[0].clone());
-            let target_month = p
-                .month
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && *s != "all");
-
-            let mut expense_minor = 0i64;
-            let mut income_minor = 0i64;
-            let mut refund_minor = 0i64;
-            let mut scale = 2u8;
-            let mut matched_count = 0usize;
-
-            for s in &report.confirmed_settlements {
-                if s.amount.currency != target_currency {
-                    continue;
-                }
-                if let Some(tm) = target_month {
-                    if s.occurred_at
-                        .and_then(lexical::unix_secs_to_month_string)
-                        .as_deref()
-                        != Some(tm)
-                    {
-                        continue;
+                let mut months_set: BTreeSet<String> = BTreeSet::new();
+                let mut currencies_set: BTreeSet<String> = BTreeSet::new();
+                for s in &report.confirmed_settlements {
+                    if let Some(m) = s.occurred_at.and_then(lexical::unix_secs_to_month_string) {
+                        months_set.insert(m);
                     }
+                    currencies_set.insert(s.amount.currency.clone());
                 }
-                scale = s.amount.scale;
-                matched_count += 1;
-                match s.tx_kind {
-                    wx_ledger::TxKind::Expense => expense_minor += s.amount.minor,
-                    wx_ledger::TxKind::Income => income_minor += s.amount.minor,
-                    wx_ledger::TxKind::Refund => refund_minor += s.amount.minor,
-                    _ => {}
-                }
-            }
+                let months: Vec<String> = months_set.into_iter().rev().collect();
+                let currencies: Vec<String> = if currencies_set.is_empty() {
+                    vec!["CNY".to_string()]
+                } else {
+                    currencies_set.into_iter().collect()
+                };
 
-            Ok(serde_json::json!({
-                "enabled": true,
-                "currency": target_currency,
-                "scale": scale,
-                "month": target_month,
-                "months": months,
-                "currencies": currencies,
-                "expense_minor": expense_minor,
-                "income_minor": income_minor,
-                "refund_minor": refund_minor,
-                "net_expense_minor": expense_minor - refund_minor,
-                "matched_count": matched_count,
-                "counts": {
-                    "entries": report.confirmed_settlements.len(),
-                    "transfers": transfers_count,
-                    "red_packets": red_packets_count,
-                    "issues": report.issues.len()
-                        + report.pending_refund_allocations.len()
-                        + report.match_candidates.len()
-                        + report.parse_issues.len(),
-                },
-                "balance_verified": report.balance_verified,
-            }))
-        }) {
-            Ok(v) => Json(v).into_response(),
-            Err(e) => err_resp(e),
-        }
-    }
-    #[cfg(not(feature = "ledger"))]
-    {
-        let _ = (&st, &p);
-        Json(serde_json::json!({ "enabled": false })).into_response()
-    }
-}
+                let target_currency = p
+                    .currency
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_uppercase)
+                    .unwrap_or_else(|| currencies[0].clone());
+                let target_month = p
+                    .month
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "all");
 
-async fn api_ledger_entries(
-    State(st): State<Arc<WebState>>,
-    AxumQuery(p): AxumQuery<LedgerQueryParams>,
-) -> Response {
-    #[cfg(feature = "ledger")]
-    {
-        match ArchiveDb::open_readonly(&st.root).and_then(|db| {
-            let report = st.cached_ledger_report(&db)?;
-            let target_month = p
-                .month
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && *s != "all");
-            let target_currency = p
-                .currency
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && *s != "all")
-                .map(str::to_uppercase);
-            let q_low = p
-                .q
-                .as_deref()
-                .map(|s| s.trim().to_lowercase())
-                .unwrap_or_default();
+                let mut expense_minor = 0i64;
+                let mut income_minor = 0i64;
+                let mut refund_minor = 0i64;
+                let mut scale = 2u8;
+                let mut matched_count = 0usize;
 
-            let mut matched: Vec<&wx_ledger::Settlement> = report
-                .confirmed_settlements
-                .iter()
-                .filter(|s| {
-                    if let Some(ref cur) = target_currency {
-                        if &s.amount.currency != cur {
-                            return false;
-                        }
+                for s in &report.confirmed_settlements {
+                    if s.amount.currency != target_currency {
+                        continue;
                     }
                     if let Some(tm) = target_month {
                         if s.occurred_at
@@ -2392,152 +2405,251 @@ async fn api_ledger_entries(
                             .as_deref()
                             != Some(tm)
                         {
-                            return false;
+                            continue;
                         }
                     }
-                    if !q_low.is_empty() {
-                        let amt = wx_ledger::format_minor_amount(s.amount.minor, s.amount.scale);
-                        let cp = s.counterparty.as_deref().unwrap_or("").to_lowercase();
-                        let cat = s.category.as_deref().unwrap_or("").to_lowercase();
-                        let kind = s.tx_kind.as_str();
-                        if !(cp.contains(&q_low)
-                            || cat.contains(&q_low)
-                            || amt.contains(&q_low)
-                            || kind.contains(&q_low))
-                        {
-                            return false;
-                        }
+                    scale = s.amount.scale;
+                    matched_count += 1;
+                    match s.tx_kind {
+                        wx_ledger::TxKind::Expense => expense_minor += s.amount.minor,
+                        wx_ledger::TxKind::Income => income_minor += s.amount.minor,
+                        wx_ledger::TxKind::Refund => refund_minor += s.amount.minor,
+                        _ => {}
                     }
-                    true
-                })
-                .collect();
-            matched.sort_by(|a, b| b.occurred_at.cmp(&a.occurred_at).then_with(|| a.id.cmp(&b.id)));
+                }
 
-            let total = matched.len();
-            let offset = p.cursor.unwrap_or(0);
-            let limit = p.limit.unwrap_or(100).clamp(1, 500);
-            let items: Vec<serde_json::Value> = matched
-                .into_iter()
-                .skip(offset)
-                .take(limit)
-                .map(|s| {
-                    let source = s
-                        .status_history
-                        .first()
-                        .map(|h| {
-                            if h.authoritative_source {
-                                "statement"
-                            } else {
-                                "wechat"
-                            }
-                        })
-                        .unwrap_or("statement");
-                    serde_json::json!({
-                        "id": s.id,
-                        "occurred_at": s.occurred_at,
-                        "tx_kind": s.tx_kind,
-                        "direction": s.direction,
-                        "status": s.status,
-                        "amount": s.amount,
-                        "amount_formatted": wx_ledger::format_minor_amount(s.amount.minor, s.amount.scale),
-                        "counterparty": s.counterparty,
-                        "category": s.category,
-                        "tags": s.tags,
-                        "source": source,
-                        "raw_status": s.status_history.last().and_then(|h| h.raw_status.as_deref()),
-                    })
-                })
-                .collect();
-            let next_cursor = if offset + items.len() < total {
-                Some((offset + items.len()).to_string())
-            } else {
-                None
-            };
-            Ok(serde_json::json!({
-                "total": total,
-                "items": items,
-                "next_cursor": next_cursor,
-            }))
-        }) {
-            Ok(v) => Json(v).into_response(),
-            Err(e) => err_resp(e),
+                Ok(serde_json::json!({
+                    "enabled": true,
+                    "currency": target_currency,
+                    "scale": scale,
+                    "month": target_month,
+                    "months": months,
+                    "currencies": currencies,
+                    "expense_minor": expense_minor,
+                    "income_minor": income_minor,
+                    "refund_minor": refund_minor,
+                    "net_expense_minor": expense_minor - refund_minor,
+                    "matched_count": matched_count,
+                    "counts": {
+                        "entries": report.confirmed_settlements.len(),
+                        "transfers": transfers_count,
+                        "red_packets": red_packets_count,
+                        "issues": report.issues.len()
+                            + report.pending_refund_allocations.len()
+                            + report.match_candidates.len()
+                            + report.parse_issues.len(),
+                    },
+                    "balance_verified": report.balance_verified,
+                }))
+            }) {
+                Ok(v) => Json(v).into_response(),
+                Err(e) => err_resp(e),
+            }
         }
-    }
-    #[cfg(not(feature = "ledger"))]
-    {
-        let _ = (&st, &p);
-        Json(serde_json::json!({ "total": 0, "items": [], "next_cursor": null })).into_response()
-    }
+        #[cfg(not(feature = "ledger"))]
+        {
+            let _ = (&st, &p);
+            Json(serde_json::json!({ "enabled": false })).into_response()
+        }
+    })
+    .await
+}
+
+async fn api_ledger_entries(
+    State(st): State<Arc<WebState>>,
+    AxumQuery(p): AxumQuery<LedgerQueryParams>,
+) -> Response {
+    run_blocking(move || {
+        #[cfg(feature = "ledger")]
+        {
+            match ArchiveDb::open_readonly(&st.root).and_then(|db| {
+                let report = st.cached_ledger_report(&db)?;
+                let target_month = p
+                    .month
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "all");
+                let target_currency = p
+                    .currency
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "all")
+                    .map(str::to_uppercase);
+                let q_low = p
+                    .q
+                    .as_deref()
+                    .map(|s| s.trim().to_lowercase())
+                    .unwrap_or_default();
+
+                let mut matched: Vec<&wx_ledger::Settlement> = report
+                    .confirmed_settlements
+                    .iter()
+                    .filter(|s| {
+                        if let Some(ref cur) = target_currency {
+                            if &s.amount.currency != cur {
+                                return false;
+                            }
+                        }
+                        if let Some(tm) = target_month {
+                            if s.occurred_at
+                                .and_then(lexical::unix_secs_to_month_string)
+                                .as_deref()
+                                != Some(tm)
+                            {
+                                return false;
+                            }
+                        }
+                        if !q_low.is_empty() {
+                            let amt = wx_ledger::format_minor_amount(s.amount.minor, s.amount.scale);
+                            let cp = s.counterparty.as_deref().unwrap_or("").to_lowercase();
+                            let cat = s.category.as_deref().unwrap_or("").to_lowercase();
+                            let kind = s.tx_kind.as_str();
+                            if !(cp.contains(&q_low)
+                                || cat.contains(&q_low)
+                                || amt.contains(&q_low)
+                                || kind.contains(&q_low))
+                            {
+                                return false;
+                            }
+                        }
+                        true
+                    })
+                    .collect();
+                matched.sort_by(|a, b| b.occurred_at.cmp(&a.occurred_at).then_with(|| a.id.cmp(&b.id)));
+
+                let total = matched.len();
+                let offset = p.cursor.unwrap_or(0);
+                let limit = p.limit.unwrap_or(100).clamp(1, 500);
+                let items: Vec<serde_json::Value> = matched
+                    .into_iter()
+                    .skip(offset)
+                    .take(limit)
+                    .map(|s| {
+                        let source = s
+                            .status_history
+                            .first()
+                            .map(|h| {
+                                if h.authoritative_source {
+                                    "statement"
+                                } else {
+                                    "wechat"
+                                }
+                            })
+                            .unwrap_or("statement");
+                        serde_json::json!({
+                            "id": s.id,
+                            "occurred_at": s.occurred_at,
+                            "tx_kind": s.tx_kind,
+                            "direction": s.direction,
+                            "status": s.status,
+                            "amount": s.amount,
+                            "amount_formatted": wx_ledger::format_minor_amount(s.amount.minor, s.amount.scale),
+                            "counterparty": s.counterparty,
+                            "category": s.category,
+                            "tags": s.tags,
+                            "source": source,
+                            "raw_status": s.status_history.last().and_then(|h| h.raw_status.as_deref()),
+                        })
+                    })
+                    .collect();
+                let next_cursor = if offset + items.len() < total {
+                    Some((offset + items.len()).to_string())
+                } else {
+                    None
+                };
+                Ok(serde_json::json!({
+                    "total": total,
+                    "items": items,
+                    "next_cursor": next_cursor,
+                }))
+            }) {
+                Ok(v) => Json(v).into_response(),
+                Err(e) => err_resp(e),
+            }
+        }
+        #[cfg(not(feature = "ledger"))]
+        {
+            let _ = (&st, &p);
+            Json(serde_json::json!({ "total": 0, "items": [], "next_cursor": null })).into_response()
+        }
+    })
+    .await
 }
 
 async fn api_ledger_issues(State(st): State<Arc<WebState>>) -> Response {
-    #[cfg(feature = "ledger")]
-    {
-        match ArchiveDb::open_readonly(&st.root).and_then(|db| {
-            let report = st.cached_ledger_report(&db)?;
-            Ok(serde_json::json!({
-                "issues": report.issues,
-                "pending_refunds": report.pending_refund_allocations,
-                "match_candidates": report.match_candidates,
-                "parse_issues": report.parse_issues,
-            }))
-        }) {
-            Ok(v) => Json(v).into_response(),
-            Err(e) => err_resp(e),
+    run_blocking(move || {
+        #[cfg(feature = "ledger")]
+        {
+            match ArchiveDb::open_readonly(&st.root).and_then(|db| {
+                let report = st.cached_ledger_report(&db)?;
+                Ok(serde_json::json!({
+                    "issues": report.issues,
+                    "pending_refunds": report.pending_refund_allocations,
+                    "match_candidates": report.match_candidates,
+                    "parse_issues": report.parse_issues,
+                }))
+            }) {
+                Ok(v) => Json(v).into_response(),
+                Err(e) => err_resp(e),
+            }
         }
-    }
-    #[cfg(not(feature = "ledger"))]
-    {
-        let _ = st;
-        Json(serde_json::json!({
-            "issues": [],
-            "pending_refunds": [],
-            "match_candidates": [],
-            "parse_issues": [],
-        }))
-        .into_response()
-    }
+        #[cfg(not(feature = "ledger"))]
+        {
+            let _ = st;
+            Json(serde_json::json!({
+                "issues": [],
+                "pending_refunds": [],
+                "match_candidates": [],
+                "parse_issues": [],
+            }))
+            .into_response()
+        }
+    })
+    .await
 }
 
 async fn api_ledger_statements(State(st): State<Arc<WebState>>) -> Response {
-    #[cfg(feature = "ledger")]
-    {
-        match ArchiveDb::open_readonly(&st.root).and_then(|db| {
-            let statements = db.list_statements()?;
-            let report = st.cached_ledger_report(&db)?;
-            let controls: HashMap<&str, &wx_ledger::StatementControlReport> = report
-                .statement_controls
-                .iter()
-                .map(|c| (c.file_id.as_str(), c))
-                .collect();
-            let out: Vec<serde_json::Value> = statements
-                .into_iter()
-                .map(|s| {
-                    let ctrl = controls.get(s.blob_sha256.as_str()).copied();
-                    serde_json::json!({
-                        "id": s.id,
-                        "blob_sha256": s.blob_sha256,
-                        "source": s.source,
-                        "period_start": s.period_start,
-                        "period_end": s.period_end,
-                        "filename": s.filename,
-                        "imported_ms": s.imported_ms,
-                        "note": s.note,
-                        "control": ctrl,
+    run_blocking(move || {
+        #[cfg(feature = "ledger")]
+        {
+            match ArchiveDb::open_readonly(&st.root).and_then(|db| {
+                let statements = db.list_statements()?;
+                let report = st.cached_ledger_report(&db)?;
+                let controls: HashMap<&str, &wx_ledger::StatementControlReport> = report
+                    .statement_controls
+                    .iter()
+                    .map(|c| (c.file_id.as_str(), c))
+                    .collect();
+                let out: Vec<serde_json::Value> = statements
+                    .into_iter()
+                    .map(|s| {
+                        let ctrl = controls.get(s.blob_sha256.as_str()).copied();
+                        serde_json::json!({
+                            "id": s.id,
+                            "blob_sha256": s.blob_sha256,
+                            "source": s.source,
+                            "period_start": s.period_start,
+                            "period_end": s.period_end,
+                            "filename": s.filename,
+                            "imported_ms": s.imported_ms,
+                            "note": s.note,
+                            "control": ctrl,
+                        })
                     })
-                })
-                .collect();
-            Ok(out)
-        }) {
-            Ok(v) => Json(v).into_response(),
-            Err(e) => err_resp(e),
+                    .collect();
+                Ok(out)
+            }) {
+                Ok(v) => Json(v).into_response(),
+                Err(e) => err_resp(e),
+            }
         }
-    }
-    #[cfg(not(feature = "ledger"))]
-    {
-        let _ = st;
-        Json(serde_json::json!([])).into_response()
-    }
+        #[cfg(not(feature = "ledger"))]
+        {
+            let _ = st;
+            Json(serde_json::json!([])).into_response()
+        }
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -2551,71 +2663,74 @@ async fn api_ledger_export(
     State(st): State<Arc<WebState>>,
     AxumQuery(p): AxumQuery<LedgerExportParams>,
 ) -> Response {
-    #[cfg(feature = "ledger")]
-    {
-        let fmt = p.format.as_deref().unwrap_or("beancount");
-        let res = (|| -> Result<(String, &'static str, &'static str)> {
-            let db = ArchiveDb::open_readonly(&st.root)?;
-            let cached = st.cached_ledger_report(&db)?;
-            let filtered_report: wx_ledger::Report;
-            let report_ref: &wx_ledger::Report = if p.from.is_some() || p.to.is_some() {
-                let mut r = (*cached).clone();
-                let mut keep_ids = BTreeSet::new();
-                r.confirmed_settlements.retain(|s| {
-                    let ok_from = p.from.is_none_or(|f| s.occurred_at.is_some_and(|ts| ts >= f));
-                    let ok_to = p.to.is_none_or(|t| s.occurred_at.is_some_and(|ts| ts < t));
-                    if ok_from && ok_to {
-                        keep_ids.insert(s.id.clone());
-                        true
-                    } else {
-                        false
+    run_blocking(move || {
+        #[cfg(feature = "ledger")]
+        {
+            let fmt = p.format.as_deref().unwrap_or("beancount");
+            let res = (|| -> Result<(String, &'static str, &'static str)> {
+                let db = ArchiveDb::open_readonly(&st.root)?;
+                let cached = st.cached_ledger_report(&db)?;
+                let filtered_report: wx_ledger::Report;
+                let report_ref: &wx_ledger::Report = if p.from.is_some() || p.to.is_some() {
+                    let mut r = (*cached).clone();
+                    let mut keep_ids = BTreeSet::new();
+                    r.confirmed_settlements.retain(|s| {
+                        let ok_from = p.from.is_none_or(|f| s.occurred_at.is_some_and(|ts| ts >= f));
+                        let ok_to = p.to.is_none_or(|t| s.occurred_at.is_some_and(|ts| ts < t));
+                        if ok_from && ok_to {
+                            keep_ids.insert(s.id.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    r.journal_entries.retain(|je| {
+                        je.settlement_id
+                            .as_deref()
+                            .is_some_and(|sid| keep_ids.contains(sid))
+                    });
+                    filtered_report = r;
+                    &filtered_report
+                } else {
+                    cached.as_ref()
+                };
+                let mut buf: Vec<u8> = Vec::new();
+                let (ct, fname) = match fmt {
+                    "csv" => {
+                        wx_ledger::export::write_csv(report_ref, &mut buf)?;
+                        ("text/csv; charset=utf-8", "wx-db-ledger.csv")
                     }
-                });
-                r.journal_entries.retain(|je| {
-                    je.settlement_id
-                        .as_deref()
-                        .is_some_and(|sid| keep_ids.contains(sid))
-                });
-                filtered_report = r;
-                &filtered_report
-            } else {
-                cached.as_ref()
-            };
-            let mut buf: Vec<u8> = Vec::new();
-            let (ct, fname) = match fmt {
-                "csv" => {
-                    wx_ledger::export::write_csv(report_ref, &mut buf)?;
-                    ("text/csv; charset=utf-8", "wx-db-ledger.csv")
+                    _ => {
+                        wx_ledger::export::write_beancount(report_ref, &mut buf)?;
+                        ("text/plain; charset=utf-8", "wx-db-ledger.beancount")
+                    }
+                };
+                let text = String::from_utf8(buf)?;
+                Ok((text, ct, fname))
+            })();
+            match res {
+                Ok((body, ct, fname)) => {
+                    let mut resp = (StatusCode::OK, body).into_response();
+                    if let Ok(v) = HeaderValue::from_str(ct) {
+                        resp.headers_mut().insert(header::CONTENT_TYPE, v);
+                    }
+                    if let Ok(v) =
+                        HeaderValue::from_str(&format!("attachment; filename=\"{fname}\""))
+                    {
+                        resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);
+                    }
+                    resp
                 }
-                _ => {
-                    wx_ledger::export::write_beancount(report_ref, &mut buf)?;
-                    ("text/plain; charset=utf-8", "wx-db-ledger.beancount")
-                }
-            };
-            let text = String::from_utf8(buf)?;
-            Ok((text, ct, fname))
-        })();
-        match res {
-            Ok((body, ct, fname)) => {
-                let mut resp = (StatusCode::OK, body).into_response();
-                if let Ok(v) = HeaderValue::from_str(ct) {
-                    resp.headers_mut().insert(header::CONTENT_TYPE, v);
-                }
-                if let Ok(v) =
-                    HeaderValue::from_str(&format!("attachment; filename=\"{fname}\""))
-                {
-                    resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);
-                }
-                resp
+                Err(e) => err_resp(e),
             }
-            Err(e) => err_resp(e),
         }
-    }
-    #[cfg(not(feature = "ledger"))]
-    {
-        let _ = (&st, &p);
-        (StatusCode::NOT_IMPLEMENTED, "ledger feature disabled").into_response()
-    }
+        #[cfg(not(feature = "ledger"))]
+        {
+            let _ = (&st, &p);
+            (StatusCode::NOT_IMPLEMENTED, "ledger feature disabled").into_response()
+        }
+    })
+    .await
 }
 
 // ============================================================================
@@ -2663,18 +2778,21 @@ struct AnnotateBody {
 }
 
 async fn api_annotate(State(st): State<Arc<WebState>>, Json(body): Json<AnnotateBody>) -> Response {
-    let res = (|| -> Result<()> {
-        let mut db = ArchiveDb::open(&st.root)?;
-        let note_arg = body.note.as_ref().map(|opt| opt.as_deref());
-        db.set_annotation(&body.kind, body.id, note_arg, body.tags.as_deref())?;
-        search::sync_dirty(&db)?;
-        Ok(())
-    })();
-    st.refresh_search();
-    match res {
-        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Err(e) => err_resp(e),
-    }
+    run_blocking(move || {
+        let res = (|| -> Result<()> {
+            let mut db = ArchiveDb::open(&st.root)?;
+            let note_arg = body.note.as_ref().map(|opt| opt.as_deref());
+            db.set_annotation(&body.kind, body.id, note_arg, body.tags.as_deref())?;
+            search::sync_dirty(&db)?;
+            Ok(())
+        })();
+        st.refresh_search();
+        match res {
+            Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+            Err(e) => err_resp(e),
+        }
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -2688,18 +2806,21 @@ async fn api_purge_blob(
     State(st): State<Arc<WebState>>,
     Json(body): Json<PurgeBlobBody>,
 ) -> Response {
-    let res = (|| -> Result<_> {
-        let mut db = ArchiveDb::open(&st.root)?;
-        db.purge_blob(
-            &body.sha256,
-            body.reason.as_deref().unwrap_or("owner purge"),
-            body.block_rescan.unwrap_or(true),
-        )
-    })();
-    match res {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => err_resp(e),
-    }
+    run_blocking(move || {
+        let res = (|| -> Result<_> {
+            let mut db = ArchiveDb::open(&st.root)?;
+            db.purge_blob(
+                &body.sha256,
+                body.reason.as_deref().unwrap_or("owner purge"),
+                body.block_rescan.unwrap_or(true),
+            )
+        })();
+        match res {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => err_resp(e),
+        }
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -2713,20 +2834,23 @@ async fn api_purge_record(
     State(st): State<Arc<WebState>>,
     Json(body): Json<PurgeRecordBody>,
 ) -> Response {
-    let res = (|| -> Result<_> {
-        let mut db = ArchiveDb::open(&st.root)?;
-        let rep = db.purge_record(
-            &body.kind,
-            body.id,
-            body.block_rescan.unwrap_or(true),
-            false,
-        )?;
-        search::sync_dirty(&db)?;
-        Ok(rep)
-    })();
-    st.refresh_search();
-    match res {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => err_resp(e),
-    }
+    run_blocking(move || {
+        let res = (|| -> Result<_> {
+            let mut db = ArchiveDb::open(&st.root)?;
+            let rep = db.purge_record(
+                &body.kind,
+                body.id,
+                body.block_rescan.unwrap_or(true),
+                false,
+            )?;
+            search::sync_dirty(&db)?;
+            Ok(rep)
+        })();
+        st.refresh_search();
+        match res {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => err_resp(e),
+        }
+    })
+    .await
 }
