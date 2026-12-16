@@ -28,6 +28,8 @@ pub struct EnrichOptions {
     pub room: Option<String>,
     pub limit: usize,
     pub force: bool,
+    /// Retry only previously failed (`err:...`) blobs recorded in `enrich_attempts`.
+    pub retry_errors: bool,
     pub min_bytes: u64,
     pub concurrency: usize,
     /// Skip enqueuing `index_dirty` and running Tantivy `sync_dirty` during bulk backfill
@@ -159,6 +161,10 @@ fn validate_options(opts: &EnrichOptions) -> Result<()> {
         opts.cmd.is_some() || opts.endpoint.is_some(),
         "specify either --cmd <command-template-with-{{file}}> or --endpoint <http-url>"
     );
+    ensure!(
+        !(opts.force && opts.retry_errors),
+        "--force and --retry-errors cannot be used together"
+    );
     Ok(())
 }
 
@@ -175,7 +181,71 @@ fn select_candidates(db: &ArchiveDb, opts: &EnrichOptions) -> Result<Vec<(String
         |r| r.get(0),
     )?;
 
-    let shas: Vec<String> = if opts.since.is_none() && opts.room.is_none() {
+    let shas: Vec<String> = if opts.retry_errors {
+        if !has_attempts_table {
+            return Ok(Vec::new());
+        }
+        if opts.since.is_none() && opts.room.is_none() {
+            let mut stmt = db.conn().prepare(
+                "SELECT ea.blob_sha256
+                 FROM enrich_attempts ea
+                 CROSS JOIN blobs b ON b.sha256 = ea.blob_sha256
+                 WHERE ea.kind = ?3
+                   AND ea.outcome LIKE 'err:%'
+                   AND b.status = 'present'
+                   AND b.bytes >= ?1
+                   AND EXISTS (
+                       SELECT 1 FROM message_attachments ma
+                       WHERE ma.blob_sha256 = ea.blob_sha256
+                         AND ma.blob_sha256 IS NOT NULL
+                         AND ma.role = ?2
+                   )
+                 ORDER BY ea.attempted_ms ASC, ea.blob_sha256 ASC
+                 LIMIT ?4",
+            )?;
+            let rows = stmt.query_map(
+                rusqlite::params![
+                    opts.min_bytes as i64,
+                    role_filter,
+                    opts.kind,
+                    opts.limit as i64,
+                ],
+                |r| r.get::<_, String>(0),
+            )?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        } else {
+            let mut stmt = db.conn().prepare(
+                "SELECT ea.blob_sha256
+                 FROM enrich_attempts ea
+                 CROSS JOIN blobs b ON b.sha256 = ea.blob_sha256
+                 JOIN message_attachments ma ON ma.blob_sha256 = ea.blob_sha256
+                 JOIN messages m ON m.id = ma.message_id
+                 WHERE ea.kind = ?5
+                   AND ea.outcome LIKE 'err:%'
+                   AND ma.blob_sha256 IS NOT NULL
+                   AND b.status = 'present'
+                   AND b.bytes >= ?1
+                   AND ma.role = ?2
+                   AND (?3 = 0 OR m.sent_ts >= ?3)
+                   AND (?4 = '' OR m.room_id = ?4)
+                 GROUP BY ea.blob_sha256
+                 ORDER BY ea.attempted_ms ASC, ea.blob_sha256 ASC
+                 LIMIT ?6",
+            )?;
+            let rows = stmt.query_map(
+                rusqlite::params![
+                    opts.min_bytes as i64,
+                    role_filter,
+                    opts.since.unwrap_or(0),
+                    opts.room.as_deref().unwrap_or(""),
+                    opts.kind,
+                    opts.limit as i64,
+                ],
+                |r| r.get::<_, String>(0),
+            )?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        }
+    } else if opts.since.is_none() && opts.room.is_none() {
         // Fast path: scan `message_attachments` in reverse PK (`message_id DESC`) order and probe
         // `blobs` by PK without touching the multi-million-row `messages` table or sorting all
         // un-enriched blobs.
@@ -733,6 +803,7 @@ mod tests {
             room: None,
             limit: 10,
             force: false,
+            retry_errors: false,
             min_bytes: 1,
             concurrency: 2,
             no_index: false,
@@ -792,6 +863,377 @@ mod tests {
             !local_raw.contains("enrich_attempts"),
             "enrich_attempts must live in SQLite, not local_state.json"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_coverage_model_tracking_and_retry_errors() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().to_path_buf();
+
+        let (sha_ok, sha_empty_png, sha_empty_hevc, sha_err_to_text, sha_err_to_empty, sha_untouched, sha_voice_empty) = {
+            let mut db = ArchiveDb::init(&root, "personal")?;
+            let mut add_att = |idx: i64, room: &str, role: &str, mime: &str, payload: &[u8]| -> Result<String> {
+                let (sha, len) = objects::put_bytes(db.paths(), payload)?;
+                db.ingest_batch(&[IngestRecord::Message(MessageInput {
+                    msg_key: format!("srv:{room}:{idx}"),
+                    source_key: None,
+                    room_id: room.into(),
+                    sender: "wxid_a".into(),
+                    server_id: Some(idx),
+                    msg_type: if role == "voice" { 34 } else { 3 },
+                    sub_type: 0,
+                    sent_ts: 1_700_000_000 + idx,
+                    sort_seq: idx,
+                    outgoing: false,
+                    recalled: false,
+                    text: String::new(),
+                    reply_to_key: None,
+                    forwarded_json: None,
+                    recall_target_server_id: None,
+                    raw_json: "{}".into(),
+                    attachments: vec![AttachmentInput {
+                        slot: "main".into(),
+                        role: role.into(),
+                        quality: "original".into(),
+                        blob_sha256: Some(sha.clone()),
+                        thumb_sha256: None,
+                        bytes: Some(len),
+                        mime: Some(mime.into()),
+                        filename: None,
+                        duration_ms: None,
+                        width: None,
+                        height: None,
+                    }],
+                })])?;
+                Ok(sha)
+            };
+
+            let sha_ok = add_att(1, "room_a", "image", "image/png", b"CASE:OK:1")?;
+            let sha_empty_png = add_att(2, "room_a", "image", "image/png", b"CASE:EMPTY:2")?;
+            // Simulate a WeChat WXGF image stored with `video/hevc` MIME (without Annex-B prefix so
+            // our test script handles it directly without invoking ffmpeg).
+            let sha_empty_hevc = add_att(3, "room_a", "image", "video/hevc", b"CASE:EMPTY:3")?;
+            let sha_err_to_text = add_att(4, "room_a", "image", "image/png", b"CASE:FLAKY_TEXT:4")?;
+            let sha_err_to_empty = add_att(5, "room_b", "image", "image/png", b"CASE:FLAKY_EMPTY:5")?;
+            let sha_untouched = add_att(6, "room_a", "image", "image/png", b"CASE:UNTOUCHED:6")?;
+            let sha_voice_empty = add_att(7, "room_a", "voice", "audio/wav", b"CASE:EMPTY:7")?;
+            (
+                sha_ok,
+                sha_empty_png,
+                sha_empty_hevc,
+                sha_err_to_text,
+                sha_err_to_empty,
+                sha_untouched,
+                sha_voice_empty,
+            )
+        };
+
+        // Helper script whose behavior is controlled by a state file (`fail` vs `recover`).
+        let mode_file = root.join("mode.txt");
+        fs::write(&mode_file, "fail")?;
+        let script = root.join("mock_engine.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 CONTENT=$(cat \"$1\")\n\
+                 MODE=$(cat \"{}\")\n\
+                 case \"$CONTENT\" in\n\
+                   CASE:OK:*) echo '{{\"text\":\"正常文字\"}}' ;;\n\
+                   CASE:EMPTY:*) echo '{{\"text\":\"\"}}' ;;\n\
+                   CASE:UNTOUCHED:*) echo '{{\"text\":\"不应被retry-errors触发\"}}' ;;\n\
+                   CASE:FLAKY_TEXT:*)\n\
+                     if [ \"$MODE\" = \"fail\" ]; then echo 'boom' >&2; exit 1; else echo '{{\"text\":\"重试恢复文字\"}}'; fi ;;\n\
+                   CASE:FLAKY_EMPTY:*)\n\
+                     if [ \"$MODE\" = \"fail\" ]; then echo 'boom' >&2; exit 1; else echo '{{\"text\":\"\"}}'; fi ;;\n\
+                   *) exit 1 ;;\n\
+                 esac\n",
+                mode_file.display()
+            ),
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+        }
+
+        // Reject conflicting flags.
+        let bad = EnrichOptions {
+            kind: "ocr".into(),
+            cmd: Some(format!("{} {{file}}", script.display())),
+            endpoint: None,
+            model: "ocr-v1".into(),
+            since: None,
+            room: None,
+            limit: 10,
+            force: true,
+            retry_errors: true,
+            min_bytes: 1,
+            concurrency: 1,
+            no_index: true,
+        };
+        assert!(run_enrich_lock_free(&root, &bad).await.is_err());
+
+        // Pass 1: run normal OCR across the initial 6 images.
+        let rep1 = run_enrich_lock_free(
+            &root,
+            &EnrichOptions {
+                kind: "ocr".into(),
+                cmd: Some(format!("{} {{file}}", script.display())),
+                endpoint: None,
+                model: "ocr-v1".into(),
+                since: None,
+                room: None,
+                limit: 10,
+                force: false,
+                retry_errors: false,
+                min_bytes: 1,
+                concurrency: 2,
+                no_index: true,
+            },
+        )
+        .await?;
+        // sha_ok + sha_untouched enriched (2), sha_empty_png + sha_empty_hevc empty (2),
+        // sha_err_to_text + sha_err_to_empty failed (2).
+        assert_eq!(rep1.scanned, 6);
+        assert_eq!(rep1.enriched, 2);
+        assert_eq!(rep1.skipped_empty, 2);
+        assert_eq!(rep1.failed, 2);
+
+        // Also run voice enrichment so sha_voice_empty becomes `empty`.
+        let rep_v = run_enrich_lock_free(
+            &root,
+            &EnrichOptions {
+                kind: "transcript".into(),
+                cmd: Some(format!("{} {{file}}", script.display())),
+                endpoint: None,
+                model: "whisper-v1".into(),
+                since: None,
+                room: None,
+                limit: 10,
+                force: false,
+                retry_errors: false,
+                min_bytes: 1,
+                concurrency: 1,
+                no_index: true,
+            },
+        )
+        .await?;
+        assert_eq!(rep_v.skipped_empty, 1);
+
+        // Verify `model` was persisted in `enrich_attempts` for both `empty` and `err:...` rows.
+        {
+            let ro = ArchiveDb::open_readonly(&root)?;
+            let get_attempt = |kind: &str, sha: &str| -> Result<(String, Option<String>)> {
+                ro.conn()
+                    .query_row(
+                        "SELECT outcome, model FROM enrich_attempts WHERE kind = ?1 AND blob_sha256 = ?2",
+                        rusqlite::params![kind, sha],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(Into::into)
+            };
+            let (out_ep, mod_ep) = get_attempt("ocr", &sha_empty_png)?;
+            assert_eq!(out_ep, "empty");
+            assert_eq!(mod_ep.as_deref(), Some("ocr-v1"));
+
+            let (out_eh, mod_eh) = get_attempt("ocr", &sha_empty_hevc)?;
+            assert_eq!(out_eh, "empty");
+            assert_eq!(mod_eh.as_deref(), Some("ocr-v1"));
+
+            let (out_err, mod_err) = get_attempt("ocr", &sha_err_to_text)?;
+            assert!(out_err.starts_with("err:"));
+            assert_eq!(mod_err.as_deref(), Some("ocr-v1"));
+
+            let (out_v, mod_v) = get_attempt("transcript", &sha_voice_empty)?;
+            assert_eq!(out_v, "empty");
+            assert_eq!(mod_v.as_deref(), Some("whisper-v1"));
+
+            // Coverage must include `empty` (both image/png and video/hevc WXGF) and NOT count `err:...` as done!
+            // Present image blobs: 5 image/png + 1 video/hevc (counted via empty ocr attempt) = 6 total;
+            // done = 2 text + 2 empty = 4; errors = 2 not done.
+            // Present voice blobs: 1 audio/wav, 1 empty -> done = 1, total = 1.
+            let cov = ro.enrich_coverage()?;
+            assert_eq!(cov, (4, 6, 1, 1));
+            let st = ro.status_summary()?;
+            assert_eq!((st.ocr_done, st.ocr_total, st.voice_done, st.voice_total), (4, 6, 1, 1));
+        }
+
+        // Ingest a brand-new untouched image BEFORE running `--retry-errors`.
+        let sha_new_untouched = {
+            let mut db = ArchiveDb::open(&root)?;
+            let (sha, len) = objects::put_bytes(db.paths(), b"CASE:UNTOUCHED:99")?;
+            db.ingest_batch(&[IngestRecord::Message(MessageInput {
+                msg_key: "srv:room_a:99".into(),
+                source_key: None,
+                room_id: "room_a".into(),
+                sender: "wxid_a".into(),
+                server_id: Some(99),
+                msg_type: 3,
+                sub_type: 0,
+                sent_ts: 1_700_000_099,
+                sort_seq: 99,
+                outgoing: false,
+                recalled: false,
+                text: String::new(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![AttachmentInput {
+                    slot: "main".into(),
+                    role: "image".into(),
+                    quality: "original".into(),
+                    blob_sha256: Some(sha.clone()),
+                    thumb_sha256: None,
+                    bytes: Some(len),
+                    mime: Some("image/png".into()),
+                    filename: None,
+                    duration_ms: None,
+                    width: None,
+                    height: None,
+                }],
+            })])?;
+            sha
+        };
+
+        // Switch mock engine to recover mode and run `--retry-errors` scoped to `room_a` first.
+        fs::write(&mode_file, "recover")?;
+        let rep_retry_room = run_enrich_lock_free(
+            &root,
+            &EnrichOptions {
+                kind: "ocr".into(),
+                cmd: Some(format!("{} {{file}}", script.display())),
+                endpoint: None,
+                model: "ocr-v2".into(),
+                since: None,
+                room: Some("room_a".into()),
+                limit: 10,
+                force: false,
+                retry_errors: true,
+                min_bytes: 1,
+                concurrency: 2,
+                no_index: true,
+            },
+        )
+        .await?;
+        // Only `sha_err_to_text` is in `room_a` with `err:...` (must NOT touch `sha_new_untouched`,
+        // `sha_empty_png`, `sha_empty_hevc`, `sha_ok`, or `sha_untouched`).
+        assert_eq!(rep_retry_room.scanned, 1);
+        assert_eq!(rep_retry_room.enriched, 1);
+
+        // Now run `--retry-errors` across all rooms -> only `sha_err_to_empty` remains!
+        let rep_retry_all = run_enrich_lock_free(
+            &root,
+            &EnrichOptions {
+                kind: "ocr".into(),
+                cmd: Some(format!("{} {{file}}", script.display())),
+                endpoint: None,
+                model: "ocr-v2".into(),
+                since: None,
+                room: None,
+                limit: 10,
+                force: false,
+                retry_errors: true,
+                min_bytes: 1,
+                concurrency: 2,
+                no_index: true,
+            },
+        )
+        .await?;
+        assert_eq!(rep_retry_all.scanned, 1);
+        assert_eq!(rep_retry_all.skipped_empty, 1);
+
+        // Running `--retry-errors` again now finds 0 candidates.
+        let rep_retry_none = run_enrich_lock_free(
+            &root,
+            &EnrichOptions {
+                kind: "ocr".into(),
+                cmd: Some(format!("{} {{file}}", script.display())),
+                endpoint: None,
+                model: "ocr-v2".into(),
+                since: None,
+                room: None,
+                limit: 10,
+                force: false,
+                retry_errors: true,
+                min_bytes: 1,
+                concurrency: 2,
+                no_index: true,
+            },
+        )
+        .await?;
+        assert_eq!(rep_retry_none.scanned, 0);
+
+        // Verify final DB state and coverage.
+        let ro = ArchiveDb::open_readonly(&root)?;
+        let recovered_text: Option<String> = ro.conn().query_row(
+            "SELECT ocr_text FROM blobs WHERE sha256 = ?1",
+            [&sha_err_to_text],
+            |r| r.get(0),
+        )?;
+        assert_eq!(recovered_text.as_deref(), Some("重试恢复文字"));
+        let err_row_gone: bool = ro.conn().query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM enrich_attempts WHERE kind = 'ocr' AND blob_sha256 = ?1)",
+            [&sha_err_to_text],
+            |r| r.get(0),
+        )?;
+        assert!(err_row_gone);
+
+        // `sha_err_to_empty` transitioned from `err:...` (ocr-v1) to `empty` (ocr-v2).
+        let (out_fe, mod_fe): (String, Option<String>) = ro.conn().query_row(
+            "SELECT outcome, model FROM enrich_attempts WHERE kind = 'ocr' AND blob_sha256 = ?1",
+            [&sha_err_to_empty],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(out_fe, "empty");
+        assert_eq!(mod_fe.as_deref(), Some("ocr-v2"));
+
+        // `sha_new_untouched` is still untouched (NULL ocr_text, no enrich_attempts row).
+        let untouched_text: Option<String> = ro.conn().query_row(
+            "SELECT ocr_text FROM blobs WHERE sha256 = ?1",
+            [&sha_new_untouched],
+            |r| r.get(0),
+        )?;
+        assert!(untouched_text.is_none());
+
+        // Coverage now: 7 total images (6 image/png + 1 video/hevc), 6 done (3 text + 3 empty), 1 untouched.
+        assert_eq!(ro.enrich_coverage()?, (6, 7, 1, 1));
+        let _ = (sha_ok, sha_untouched);
+        Ok(())
+    }
+
+    #[test]
+    fn migrate_adds_model_column_to_legacy_enrich_attempts() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().to_path_buf();
+        {
+            let db = ArchiveDb::init(&root, "personal")?;
+            // Recreate `enrich_attempts` without the `model` column to simulate an existing archive.
+            db.conn().execute_batch(
+                "DROP TABLE enrich_attempts;
+                 CREATE TABLE enrich_attempts (
+                     kind         TEXT NOT NULL,
+                     blob_sha256  TEXT NOT NULL,
+                     outcome      TEXT NOT NULL,
+                     attempted_ms INTEGER NOT NULL,
+                     PRIMARY KEY (kind, blob_sha256)
+                 ) STRICT, WITHOUT ROWID;
+                 INSERT INTO enrich_attempts (kind, blob_sha256, outcome, attempted_ms)
+                 VALUES ('ocr', 'deadbeef', 'empty', 1700000000000);",
+            )?;
+        }
+
+        // Re-opening read-write triggers migration and preserves existing rows with `model = NULL`.
+        let db = ArchiveDb::open(&root)?;
+        let (outcome, model): (String, Option<String>) = db.conn().query_row(
+            "SELECT outcome, model FROM enrich_attempts WHERE kind = 'ocr' AND blob_sha256 = 'deadbeef'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(outcome, "empty");
+        assert!(model.is_none());
         Ok(())
     }
 }

@@ -121,6 +121,9 @@ enum Cmd {
         limit: usize,
         #[arg(long)]
         force: bool,
+        /// Retry only previously failed (`err:...`) blobs from `enrich_attempts`.
+        #[arg(long, conflicts_with = "force")]
+        retry_errors: bool,
         #[arg(long, default_value_t = 10_240)]
         min_bytes: u64,
         /// Number of concurrent decode + inference requests (1..=32).
@@ -966,6 +969,7 @@ async fn main() -> Result<()> {
             room,
             limit,
             force,
+            retry_errors,
             min_bytes,
             concurrency,
             no_index,
@@ -979,6 +983,7 @@ async fn main() -> Result<()> {
                 room,
                 limit,
                 force,
+                retry_errors,
                 min_bytes,
                 concurrency,
                 no_index,

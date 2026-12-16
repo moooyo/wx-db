@@ -369,6 +369,7 @@ CREATE TABLE enrich_attempts (
     kind         TEXT NOT NULL,
     blob_sha256  TEXT NOT NULL,
     outcome      TEXT NOT NULL,
+    model        TEXT,
     attempted_ms INTEGER NOT NULL,
     PRIMARY KEY (kind, blob_sha256)
 ) STRICT, WITHOUT ROWID;
@@ -1238,15 +1239,15 @@ impl ArchiveDb {
         }
         if !kind.is_empty() && !non_ok_attempts.is_empty() {
             let mut stmt = tx.prepare(
-                "INSERT INTO enrich_attempts (kind, blob_sha256, outcome, attempted_ms)
-                 VALUES (?1, ?2, ?3, ?4)
+                "INSERT INTO enrich_attempts (kind, blob_sha256, outcome, model, attempted_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(kind, blob_sha256) DO UPDATE SET
                    outcome = excluded.outcome,
-                   attempted_ms = excluded.attempted_ms
-                 WHERE enrich_attempts.outcome IS NOT excluded.outcome",
+                   model = excluded.model,
+                   attempted_ms = excluded.attempted_ms",
             )?;
             for (sha, outcome) in non_ok_attempts {
-                stmt.execute(params![kind, sha, outcome, now])?;
+                stmt.execute(params![kind, sha, outcome, enrich_model, now])?;
             }
         }
         tx.commit()?;
@@ -3870,9 +3871,10 @@ impl ArchiveDb {
     }
 
     /// Coverage counts for OCR and voice transcription enrichment (honest status metrics for B-7).
+    /// Counts both non-null recognized texts and completed `empty` outcomes in `enrich_attempts`.
     pub fn enrich_coverage(&self) -> Result<(i64, i64, i64, i64)> {
         // Single linear pass over `blobs` (no multi-million-row attachment join / temp B-tree sort).
-        let (ocr_done, ocr_total, voice_done, voice_total): (i64, i64, i64, i64) =
+        let (mut ocr_done, mut ocr_total, mut voice_done, mut voice_total): (i64, i64, i64, i64) =
             self.conn.query_row(
                 "SELECT
                    COALESCE(SUM(CASE WHEN ocr_text IS NOT NULL THEN 1 ELSE 0 END), 0),
@@ -3884,6 +3886,12 @@ impl ArchiveDb {
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )?;
+        let (ocr_empty_done, ocr_empty_extra_total, voice_empty_done, voice_empty_extra_total) =
+            empty_enrich_coverage_adjustments(&self.conn)?;
+        ocr_done += ocr_empty_done;
+        ocr_total += ocr_empty_extra_total;
+        voice_done += voice_empty_done;
+        voice_total += voice_empty_extra_total;
         Ok((ocr_done, ocr_total, voice_done, voice_total))
     }
 
@@ -4574,6 +4582,12 @@ impl ArchiveDb {
                 }
             }
         }
+        let (ocr_empty_done, ocr_empty_extra_total, voice_empty_done, voice_empty_extra_total) =
+            empty_enrich_coverage_adjustments(&self.conn)?;
+        ocr_done += ocr_empty_done;
+        ocr_total += ocr_empty_extra_total;
+        voice_done += voice_empty_done;
+        voice_total += voice_empty_extra_total;
         let articles_total: i64 =
             self.conn
                 .query_row("SELECT COUNT(*) FROM articles", [], |r| r.get(0))?;
@@ -5926,6 +5940,59 @@ fn update_blob_enrichment_tx(
     Ok(ids.len())
 }
 
+/// Count completed `empty` outcomes in `enrich_attempts` for present blobs that still have NULL
+/// text columns, plus how many of those lack a matching `image/%` or `audio/%` MIME (e.g. raw
+/// Annex-B HEVC `video/hevc` WXGF images) so coverage totals stay consistent and `done <= total`.
+fn empty_enrich_coverage_adjustments(conn: &Connection) -> Result<(i64, i64, i64, i64)> {
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'enrich_attempts')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_table {
+        return Ok((0, 0, 0, 0));
+    }
+    let mut stmt = conn.prepare(
+        "SELECT
+           ea.kind,
+           COUNT(*),
+           COALESCE(SUM(CASE
+             WHEN ea.kind = 'ocr' AND COALESCE(b.mime, '') NOT LIKE 'image/%' THEN 1
+             WHEN ea.kind = 'transcript' AND COALESCE(b.mime, '') NOT LIKE 'audio/%' THEN 1
+             ELSE 0
+           END), 0)
+         FROM enrich_attempts ea
+         CROSS JOIN blobs b ON b.sha256 = ea.blob_sha256
+         WHERE ea.outcome = 'empty'
+           AND b.status = 'present'
+           AND ((ea.kind = 'ocr' AND b.ocr_text IS NULL)
+                OR (ea.kind = 'transcript' AND b.transcript_text IS NULL))
+         GROUP BY ea.kind",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut ocr_done = 0i64;
+    let mut ocr_extra_total = 0i64;
+    let mut voice_done = 0i64;
+    let mut voice_extra_total = 0i64;
+    while let Some(r) = rows.next()? {
+        let kind: String = r.get(0)?;
+        let done: i64 = r.get(1)?;
+        let extra_total: i64 = r.get(2)?;
+        match kind.as_str() {
+            "ocr" => {
+                ocr_done = done;
+                ocr_extra_total = extra_total;
+            }
+            "transcript" => {
+                voice_done = done;
+                voice_extra_total = extra_total;
+            }
+            _ => {}
+        }
+    }
+    Ok((ocr_done, ocr_extra_total, voice_done, voice_extra_total))
+}
+
 fn upsert_contact_tx(
     tx: &Transaction<'_>,
     c: &ContactInput,
@@ -6898,6 +6965,7 @@ fn ensure_extensions(conn: &Connection) -> Result<()> {
             kind         TEXT NOT NULL,
             blob_sha256  TEXT NOT NULL,
             outcome      TEXT NOT NULL,
+            model        TEXT,
             attempted_ms INTEGER NOT NULL,
             PRIMARY KEY (kind, blob_sha256)
          ) STRICT, WITHOUT ROWID;
@@ -6952,6 +7020,18 @@ fn ensure_extensions(conn: &Connection) -> Result<()> {
         if !cols.iter().any(|c| c == col) {
             conn.execute(ddl, [])?;
         }
+    }
+    let ea_cols: Vec<String> = {
+        let mut st = conn.prepare("PRAGMA table_info(enrich_attempts)")?;
+        let mut rows = st.query([])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(r.get::<_, String>(1)?);
+        }
+        out
+    };
+    if !ea_cols.iter().any(|c| c == "model") {
+        conn.execute("ALTER TABLE enrich_attempts ADD COLUMN model TEXT", [])?;
     }
     let ar_cols: Vec<String> = {
         let mut st = conn.prepare("PRAGMA table_info(article_refs)")?;
