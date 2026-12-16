@@ -8,7 +8,9 @@ use scraper::{node::Element, Html, Node};
 use serde::{Deserialize, Serialize};
 mod body;
 mod preflight;
-use body::{extract_gallery, flush_run, inventory_body, walk_body};
+use body::{
+    contains_ignore_ascii_case, extract_gallery, flush_run, inventory_body, walk_body,
+};
 use preflight::preflight_check;
 
 pub const PARSER_VERSION: &str = "wechat_static_html_v1";
@@ -277,7 +279,8 @@ struct State {
     nodes: Vec<ContentNode>,
     images: Vec<Illustration>,
     gaps: Vec<Gap>,
-    visited_dom: usize,
+    scan_visited_dom: usize,
+    body_visited_dom: usize,
     text_bytes: usize,
     truncated: bool,
     has_missing_image: bool,
@@ -285,12 +288,21 @@ struct State {
 }
 
 impl State {
-    fn step_dom(&mut self) -> bool {
-        if self.visited_dom >= MAX_DOM_NODES {
+    fn step_scan_dom(&mut self) -> bool {
+        if self.scan_visited_dom >= MAX_DOM_NODES {
             self.mark_cap(GapKind::DomNodeLimit, "DOM node cap reached");
             return false;
         }
-        self.visited_dom += 1;
+        self.scan_visited_dom += 1;
+        true
+    }
+
+    fn step_body_dom(&mut self) -> bool {
+        if self.body_visited_dom >= MAX_DOM_NODES {
+            self.mark_cap(GapKind::DomNodeLimit, "DOM node cap reached");
+            return false;
+        }
+        self.body_visited_dom += 1;
         true
     }
 
@@ -384,7 +396,7 @@ fn scan_document<'a>(root: TreeNode<'a>, state: &mut State) -> Scan<'a> {
 
     let mut stack = vec![(root, 0usize)];
     while let Some((node, depth)) = stack.pop() {
-        if !state.step_dom() {
+        if !state.step_scan_dom() {
             break;
         }
         if !state.check_depth(depth) {
@@ -396,6 +408,7 @@ fn scan_document<'a>(root: TreeNode<'a>, state: &mut State) -> Scan<'a> {
                 continue;
             }
             let id = el.id().unwrap_or("");
+            let classes = scan_classes(el);
             match tag {
                 "title" if state.hints.page_title.is_none() => {
                     state.hints.page_title = collect_plain_text(node, 1024);
@@ -413,29 +426,21 @@ fn scan_document<'a>(root: TreeNode<'a>, state: &mut State) -> Scan<'a> {
                 _ => {}
             }
 
-            if id == "js_article"
-                || has_class(
-                    el,
-                    &["rich_media_area_primary", "rich_media_wrp", "rich_media"],
-                )
-            {
+            if id == "js_article" || classes.wechat_shell {
                 scan.wechat_shell = true;
             }
-            if id == "activity-name" || has_class(el, &["rich_media_title"]) {
+            if id == "activity-name" || classes.title {
                 scan.wechat_shell = true;
                 if scan.dom_title.is_none() {
                     scan.dom_title = collect_plain_text(node, 1024);
                 }
             }
-            if (id == "js_author_name"
-                || (has_class(el, &["rich_media_meta_text"]) && id != "publish_time"))
+            if (id == "js_author_name" || (classes.meta_text && id != "publish_time"))
                 && scan.byline.author.is_none()
             {
                 scan.byline.author = collect_plain_text(node, 256);
             }
-            if (id == "js_name" || has_class(el, &["rich_media_meta_nickname"]))
-                && scan.byline.publisher.is_none()
-            {
+            if (id == "js_name" || classes.meta_nickname) && scan.byline.publisher.is_none() {
                 scan.byline.publisher = collect_plain_text(node, 256);
             }
             if id == "publish_time" && scan.byline.published_at.is_none() {
@@ -446,13 +451,13 @@ fn scan_document<'a>(root: TreeNode<'a>, state: &mut State) -> Scan<'a> {
                     state.hints.read_original_url = Some(u);
                 }
             }
-            if is_paywall_el(el, id) {
+            if is_paywall_el(el, id, classes.paywall) {
                 scan.paywall_detected = true;
             }
-            if is_challenge_el(el, id) {
+            if is_challenge_el(el, id, classes.challenge) {
                 scan.challenge_detected = true;
             }
-            if is_notice_el(el, id) && scan.notice_text.is_none() {
+            if is_notice_el(id, classes.notice) && scan.notice_text.is_none() {
                 let txt = collect_plain_text(node, 2048);
                 if txt.as_deref().is_some_and(looks_like_challenge_notice) {
                     scan.challenge_detected = true;
@@ -462,15 +467,12 @@ fn scan_document<'a>(root: TreeNode<'a>, state: &mut State) -> Scan<'a> {
             if matches!(
                 id,
                 "js_mp_video_container" | "js_video_page_title" | "js_audio_page"
-            ) || has_class(
-                el,
-                &["mp_video_box", "share_audio_context", "video_page_info"],
-            ) {
+            ) || classes.media_template
+            {
                 scan.wechat_shell = true;
                 scan.media_template = true;
             }
-            if (matches!(id, "js_text_desc" | "js_image_desc")
-                || has_class(el, &["share_notice", "image_desc"]))
+            if (matches!(id, "js_text_desc" | "js_image_desc") || classes.gallery_caption)
                 && scan.gallery_caption.is_none()
             {
                 scan.gallery_caption = collect_plain_text(node, 8192);
@@ -490,19 +492,11 @@ fn scan_document<'a>(root: TreeNode<'a>, state: &mut State) -> Scan<'a> {
                 }
                 scan.wechat_shell = true;
                 scan.body = Some((node, "#js_content", false));
-            } else if scan.body.is_none() && has_class(el, &["rich_media_content"]) {
+            } else if scan.body.is_none() && classes.rich_media_content {
                 scan.wechat_shell = true;
                 scan.body = Some((node, ".rich_media_content", false));
             } else if scan.body.is_none()
-                && (matches!(id, "js_image_content" | "js_share_content")
-                    || has_class(
-                        el,
-                        &[
-                            "image_content",
-                            "wx_img_swiper",
-                            "share_media_swiper_content",
-                        ],
-                    ))
+                && (matches!(id, "js_image_content" | "js_share_content") || classes.gallery_body)
             {
                 scan.wechat_shell = true;
                 let src = if id == "js_image_content" {
@@ -670,15 +664,22 @@ enum UrlVal {
     Missing,
 }
 
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    debug_assert!(prefix.is_ascii());
+    let sb = s.as_bytes();
+    let pb = prefix.as_bytes();
+    sb.len() >= pb.len() && sb[..pb.len()].eq_ignore_ascii_case(pb)
+}
+
 fn check_url(raw: Option<&str>) -> UrlVal {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return UrlVal::Missing;
     };
-    let prefix = s.chars().take(16).collect::<String>().to_ascii_lowercase();
-    if prefix.starts_with("data:")
-        || prefix.starts_with("javascript:")
-        || prefix.starts_with("about:")
-        || prefix.starts_with("blob:")
+    if starts_with_ignore_ascii_case(s, "data:")
+        || starts_with_ignore_ascii_case(s, "javascript:")
+        || starts_with_ignore_ascii_case(s, "vbscript:")
+        || starts_with_ignore_ascii_case(s, "about:")
+        || starts_with_ignore_ascii_case(s, "blob:")
     {
         return UrlVal::Placeholder;
     }
@@ -707,68 +708,108 @@ fn has_class(el: &Element, names: &[&str]) -> bool {
     el.classes().any(|c| names.contains(&c))
 }
 
+#[derive(Default)]
+struct ClassFlags {
+    wechat_shell: bool,
+    title: bool,
+    meta_text: bool,
+    meta_nickname: bool,
+    paywall: bool,
+    challenge: bool,
+    notice: bool,
+    media_template: bool,
+    gallery_caption: bool,
+    rich_media_content: bool,
+    gallery_body: bool,
+}
+
+fn scan_classes(el: &Element) -> ClassFlags {
+    let mut flags = ClassFlags::default();
+    for cls in el.classes() {
+        match cls {
+            "rich_media_area_primary" | "rich_media_wrp" | "rich_media" => {
+                flags.wechat_shell = true;
+            }
+            "rich_media_title" => flags.title = true,
+            "rich_media_meta_text" => flags.meta_text = true,
+            "rich_media_meta_nickname" => flags.meta_nickname = true,
+            "pay_area"
+            | "paid_content_preview"
+            | "pay_preview"
+            | "js_pay_btn"
+            | "read_more_pay"
+            | "pay_content_preview"
+            | "unpaid_area"
+            | "article_pay_area" => flags.paywall = true,
+            "verify_box" | "weui-captcha" | "anti_spam" | "verify_page" => {
+                flags.challenge = true;
+            }
+            "weui-msg" | "global_error_msg" | "tips_wrp" | "msg_content" => {
+                flags.notice = true;
+            }
+            "mp_video_box" | "share_audio_context" | "video_page_info" => {
+                flags.media_template = true;
+            }
+            "share_notice" | "image_desc" => flags.gallery_caption = true,
+            "rich_media_content" => flags.rich_media_content = true,
+            "image_content" | "wx_img_swiper" | "share_media_swiper_content" => {
+                flags.gallery_body = true;
+            }
+            _ => {}
+        }
+    }
+    flags
+}
+
 fn is_ignored_tag(tag: &str) -> bool {
     matches!(tag, "script" | "style" | "noscript" | "template" | "svg")
 }
 
-fn is_paywall_el(el: &Element, id: &str) -> bool {
-    matches!(
-        id,
-        "js_pay_area"
-            | "js_paywall"
-            | "js_unpaid_area"
-            | "js_preview_area"
-            | "js_pay_btn"
-            | "js_paid_preview"
-    ) || has_class(
-        el,
-        &[
-            "pay_area",
-            "paid_content_preview",
-            "pay_preview",
-            "js_pay_btn",
-            "read_more_pay",
-            "pay_content_preview",
-            "unpaid_area",
-            "article_pay_area",
-        ],
-    ) || el.attr("data-is-pay") == Some("1")
+fn is_paywall_el(el: &Element, id: &str, class_match: bool) -> bool {
+    class_match
+        || matches!(
+            id,
+            "js_pay_area"
+                | "js_paywall"
+                | "js_unpaid_area"
+                | "js_preview_area"
+                | "js_pay_btn"
+                | "js_paid_preview"
+        )
+        || el.attr("data-is-pay") == Some("1")
         || el.attr("data-preview") == Some("1")
         || el.attr("data-paywall") == Some("1")
 }
 
-fn is_challenge_el(el: &Element, id: &str) -> bool {
-    matches!(
-        id,
-        "js_verify" | "seccodeImage" | "js_anti_spam" | "verify_box" | "js_captcha"
-    ) || has_class(
-        el,
-        &["verify_box", "weui-captcha", "anti_spam", "verify_page"],
-    ) || (el.name() == "form"
-        && el.attr("action").is_some_and(|a| {
-            let l = a.to_ascii_lowercase();
-            l.contains("verify") || l.contains("captcha") || l.contains("antispam")
-        }))
+fn is_challenge_el(el: &Element, id: &str, class_match: bool) -> bool {
+    class_match
+        || matches!(
+            id,
+            "js_verify" | "seccodeImage" | "js_anti_spam" | "verify_box" | "js_captcha"
+        )
+        || (el.name() == "form"
+            && el.attr("action").is_some_and(|a| {
+                contains_ignore_ascii_case(a, "verify")
+                    || contains_ignore_ascii_case(a, "captcha")
+                    || contains_ignore_ascii_case(a, "antispam")
+            }))
 }
 
-fn is_notice_el(el: &Element, id: &str) -> bool {
-    matches!(
-        id,
-        "js_msg_content" | "js_deleted_content" | "page_error" | "js_error_msg"
-    ) || has_class(
-        el,
-        &["weui-msg", "global_error_msg", "tips_wrp", "msg_content"],
-    )
+fn is_notice_el(id: &str, class_match: bool) -> bool {
+    class_match
+        || matches!(
+            id,
+            "js_msg_content" | "js_deleted_content" | "page_error" | "js_error_msg"
+        )
 }
 
 fn looks_like_challenge_notice(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
     text.contains("环境异常")
         || text.contains("安全验证")
         || text.contains("完成验证")
         || text.contains("访问过于频繁")
-        || lower.contains("captcha")
-        || lower.contains("verification")
+        || contains_ignore_ascii_case(text, "captcha")
+        || contains_ignore_ascii_case(text, "verification")
 }
 
 fn collect_plain_text(root: TreeNode<'_>, max_bytes: usize) -> Option<String> {

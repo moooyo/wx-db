@@ -1,7 +1,7 @@
 //! Authoritative 11-table `archive.db`, single global `write.lock`, `local_state.json`,
 //! monotonic upserts, snapshot export, and true deletion (`purge`).
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -668,15 +668,25 @@ impl ArchiveDb {
         let mut blocked_blobs: BTreeSet<String> = BTreeSet::new();
         let mut candidate_shas: Vec<String> = Vec::with_capacity(referenced_blobs.len());
 
-        // Preload blocklisted blob key-hashes & purged blob hashes in 2 queries instead of 2*N queries.
-        let blocked_key_hashes: BTreeSet<String> = {
+        // Preload all purge_blocklist entries (by entity_kind) & purged blob hashes in 2 queries
+        // instead of per-record SHA-256 + SQLite point lookups inside the write transaction.
+        let blocklist_by_kind: HashMap<String, HashSet<String>> = {
             let mut st = self
                 .conn
-                .prepare("SELECT key_hash FROM purge_blocklist WHERE entity_kind = 'blob'")?;
-            let rows = st
-                .query_map([], |r| r.get::<_, String>(0))?
-                .collect::<std::result::Result<BTreeSet<_>, _>>()?;
-            rows
+                .prepare("SELECT entity_kind, key_hash FROM purge_blocklist")?;
+            let mut rows = st.query([])?;
+            let mut map: HashMap<String, HashSet<String>> = HashMap::new();
+            while let Some(r) = rows.next()? {
+                let kind: String = r.get(0)?;
+                let hash: String = r.get(1)?;
+                map.entry(kind).or_default().insert(hash);
+            }
+            map
+        };
+        let is_in_blocklist = |kind: &str, key: &str| -> bool {
+            blocklist_by_kind.get(kind).is_some_and(|set| {
+                !set.is_empty() && set.contains(&objects::sha256_bytes(key.as_bytes()))
+            })
         };
         let purged_shas: BTreeSet<String> = {
             let mut st = self
@@ -690,9 +700,7 @@ impl ArchiveDb {
 
         for sha in referenced_blobs.keys() {
             objects::validate_sha256(sha)?;
-            let is_blocked = (!blocked_key_hashes.is_empty()
-                && blocked_key_hashes.contains(&objects::sha256_bytes(sha.as_bytes())))
-                || purged_shas.contains(sha);
+            let is_blocked = is_in_blocklist("blob", sha) || purged_shas.contains(sha);
             if is_blocked {
                 objects::remove_incoming(&self.paths, sha);
                 blocked_blobs.insert(sha.clone());
@@ -758,7 +766,7 @@ impl ArchiveDb {
                     stats.contacts_upserted += 1;
                 }
                 IngestRecord::Message(m) => {
-                    if is_blocklisted_tx(&tx, "message", &m.msg_key)? {
+                    if is_in_blocklist("message", &m.msg_key) {
                         stats.skipped_blocklisted += 1;
                         continue;
                     }
@@ -774,7 +782,7 @@ impl ArchiveDb {
                     }
                 }
                 IngestRecord::Article(a) => {
-                    if is_blocklisted_tx(&tx, "article", &a.canonical_key)? {
+                    if is_in_blocklist("article", &a.canonical_key) {
                         stats.skipped_blocklisted += 1;
                         continue;
                     }
@@ -793,7 +801,7 @@ impl ArchiveDb {
                     stats.statements_upserted += 1;
                 }
                 IngestRecord::Moment(m) => {
-                    if is_blocklisted_tx(&tx, "moment", &m.tid)? {
+                    if is_in_blocklist("moment", &m.tid) {
                         stats.skipped_blocklisted += 1;
                         continue;
                     }
@@ -942,6 +950,9 @@ impl ArchiveDb {
             matches!(entity_kind, "message" | "article"),
             "entity_kind must be 'message' or 'article'"
         );
+        if note.is_none() && tags.is_none() {
+            return Ok(());
+        }
         let tx = self.conn.transaction()?;
         let now = now_ms();
         let tags_json = tags.map(serde_json::to_string).transpose()?;
@@ -950,21 +961,45 @@ impl ArchiveDb {
         } else {
             "articles"
         };
-        if let Some(note_opt) = note {
-            let changed = tx.execute(
-                &format!("UPDATE {table} SET note = ?1, updated_ms = ?2 WHERE id = ?3"),
+        let changed = match (note, tags_json) {
+            (Some(note_opt), Some(tj)) => tx.execute(
+                &format!(
+                    "UPDATE {table}
+                     SET note = ?1, tags_json = ?2, updated_ms = ?3
+                     WHERE id = ?4 AND (note IS NOT ?1 OR tags_json IS NOT ?2)"
+                ),
+                params![note_opt, tj, now, id],
+            )?,
+            (Some(note_opt), None) => tx.execute(
+                &format!(
+                    "UPDATE {table}
+                     SET note = ?1, updated_ms = ?2
+                     WHERE id = ?3 AND note IS NOT ?1"
+                ),
                 params![note_opt, now, id],
-            )?;
-            ensure!(changed == 1, "{entity_kind} {id} not found");
-        }
-        if let Some(tj) = tags_json {
-            let changed = tx.execute(
-                &format!("UPDATE {table} SET tags_json = ?1, updated_ms = ?2 WHERE id = ?3"),
+            )?,
+            (None, Some(tj)) => tx.execute(
+                &format!(
+                    "UPDATE {table}
+                     SET tags_json = ?1, updated_ms = ?2
+                     WHERE id = ?3 AND tags_json IS NOT ?1"
+                ),
                 params![tj, now, id],
-            )?;
-            ensure!(changed == 1, "{entity_kind} {id} not found");
+            )?,
+            (None, None) => unreachable!(),
+        };
+        if changed == 0 {
+            let exists: Option<i64> = tx
+                .query_row(
+                    &format!("SELECT 1 FROM {table} WHERE id = ?1"),
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            ensure!(exists.is_some(), "{entity_kind} {id} not found");
+        } else {
+            enqueue_dirty_tx(&tx, entity_kind, id, "upsert")?;
         }
-        enqueue_dirty_tx(&tx, entity_kind, id, "upsert")?;
         tx.commit()?;
         Ok(())
     }
@@ -2131,10 +2166,12 @@ impl ArchiveDb {
         let mut stmt = self.conn.prepare(sql)?;
         let mut rows = stmt.query(params![kind_filter, pinned_flag])?;
         let mut out = Vec::new();
+        let mut unnamed_indices: Vec<usize> = Vec::new();
         while let Some(r) = rows.next()? {
             let room_id: String = r.get(0)?;
             let mut title: String = r.get(1)?;
             let mut kind: String = r.get(2)?;
+            let mut needs_synth = false;
             if title == room_id {
                 if let Some((sys_name, sys_kind)) = known_system_contact(&room_id) {
                     title = sys_name.to_string();
@@ -2142,10 +2179,11 @@ impl ArchiveDb {
                         kind = sys_kind.to_string();
                     }
                 } else if room_id.ends_with("@chatroom") || room_id.ends_with("@im.chatroom") {
-                    if let Some(synth) = self.synthesize_group_title(&room_id) {
-                        title = synth;
-                    }
+                    needs_synth = true;
                 }
+            }
+            if needs_synth {
+                unnamed_indices.push(out.len());
             }
             out.push(RoomSearchCandidate {
                 room_id,
@@ -2154,6 +2192,20 @@ impl ArchiveDb {
                 pinned_ts: r.get(3)?,
                 last_ts: r.get(4)?,
             });
+        }
+        if !unnamed_indices.is_empty() {
+            let mut synth_titles = {
+                let unnamed_ids: Vec<&str> = unnamed_indices
+                    .iter()
+                    .map(|&idx| out[idx].room_id.as_str())
+                    .collect();
+                self.synthesize_group_titles_batch(&unnamed_ids)
+            };
+            for idx in unnamed_indices {
+                if let Some(synth) = synth_titles.remove(&out[idx].room_id) {
+                    out[idx].title = synth;
+                }
+            }
         }
         Ok(out)
     }
@@ -2725,9 +2777,26 @@ impl ArchiveDb {
              WHERE transfer_id = ?1
              LIMIT 1",
         )?;
-        let mut raw_stmt = self
-            .conn
-            .prepare("SELECT raw_json FROM messages WHERE id = ?1")?;
+
+        let sub2000_ids: Vec<i64> = candidates
+            .iter()
+            .filter(|m| m.sub_type == 2000)
+            .map(|m| m.id)
+            .collect();
+        let mut xml_by_id = HashMap::with_capacity(sub2000_ids.len());
+        for chunk in sub2000_ids.chunks(500) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!("SELECT id, raw_json FROM messages WHERE id IN ({placeholders})");
+            let mut raw_stmt = self.conn.prepare(&sql)?;
+            let mut qrows = raw_stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
+            while let Some(r) = qrows.next()? {
+                let id: i64 = r.get(0)?;
+                let raw: String = r.get(1)?;
+                if let Some(c) = extract_raw_json_content(&raw) {
+                    xml_by_id.insert(id, crate::wechat::rich::extract_transfer_details(&c));
+                }
+            }
+        }
 
         for m in candidates {
             let db_hit: Option<(String, Option<String>, Option<String>, Option<i64>)> = m
@@ -2756,11 +2825,7 @@ impl ArchiveDb {
                 continue;
             }
 
-            let xml_parsed = raw_stmt
-                .query_row([m.id], |r| r.get::<_, String>(0))
-                .ok()
-                .and_then(|raw| extract_raw_json_content(&raw))
-                .map(|c| crate::wechat::rich::extract_transfer_details(&c));
+            let xml_parsed = xml_by_id.remove(&m.id);
 
             let db_hit = db_hit.or_else(|| {
                 let tid = xml_parsed.as_ref().and_then(|p| p.transfer_id.as_deref())?;
@@ -2823,7 +2888,7 @@ impl ArchiveDb {
     }
 
     /// Resolve `<emoji md5="...">` -> archived `emoticons.blob_sha256` for a batch of sticker messages
-    /// using primary-key point lookups instead of scanning the full `emoticons` table.
+    /// using batched `WHERE id IN (...)` and primary-key `WHERE md5 IN (...)` lookups.
     pub fn message_sticker_blobs(&self, rows: &[MessageRow]) -> Result<HashMap<i64, String>> {
         let sticker_ids: Vec<i64> = rows
             .iter()
@@ -2834,11 +2899,16 @@ impl ArchiveDb {
             return Ok(HashMap::new());
         }
         let mut msg_md5s: Vec<(i64, String)> = Vec::with_capacity(sticker_ids.len());
-        let mut raw_stmt = self
-            .conn
-            .prepare("SELECT raw_json FROM messages WHERE id = ?1")?;
-        for id in sticker_ids {
-            if let Ok(raw) = raw_stmt.query_row([id], |r| r.get::<_, String>(0)) {
+        let mut unique_md5s: Vec<String> = Vec::with_capacity(sticker_ids.len());
+        let mut seen_md5s: HashSet<String> = HashSet::with_capacity(sticker_ids.len());
+        for chunk in sticker_ids.chunks(500) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!("SELECT id, raw_json FROM messages WHERE id IN ({placeholders})");
+            let mut raw_stmt = self.conn.prepare(&sql)?;
+            let mut qrows = raw_stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
+            while let Some(r) = qrows.next()? {
+                let id: i64 = r.get(0)?;
+                let raw: String = r.get(1)?;
                 let body = serde_json::from_str::<serde_json::Value>(&raw)
                     .ok()
                     .and_then(|v| {
@@ -2848,7 +2918,11 @@ impl ArchiveDb {
                     })
                     .unwrap_or(raw);
                 if let Some(md5) = crate::wechat::emoticons::extract_xml_attr(&body, "md5") {
-                    msg_md5s.push((id, md5));
+                    let low = md5.to_ascii_lowercase();
+                    if seen_md5s.insert(low.clone()) {
+                        unique_md5s.push(low.clone());
+                    }
+                    msg_md5s.push((id, low));
                 }
             }
         }
@@ -2856,18 +2930,24 @@ impl ArchiveDb {
             return Ok(HashMap::new());
         }
 
-        let mut em_stmt = self.conn.prepare(
-            "SELECT blob_sha256 FROM emoticons
-             WHERE (md5 = ?1 OR md5 = ?2 OR md5 = ?3) AND blob_sha256 IS NOT NULL
-             LIMIT 1",
-        )?;
-        let mut out = HashMap::new();
-        for (id, md5) in msg_md5s {
-            let low = md5.to_ascii_lowercase();
-            let up = md5.to_ascii_uppercase();
-            if let Ok(sha) = em_stmt.query_row(params![&md5, &low, &up], |r| r.get::<_, String>(0))
-            {
-                out.insert(id, sha);
+        let mut md5_to_sha: HashMap<String, String> = HashMap::with_capacity(unique_md5s.len());
+        for chunk in unique_md5s.chunks(500) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT md5, blob_sha256 FROM emoticons
+                 WHERE md5 IN ({placeholders}) AND blob_sha256 IS NOT NULL"
+            );
+            let mut em_stmt = self.conn.prepare(&sql)?;
+            let mut qrows = em_stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+            while let Some(r) = qrows.next()? {
+                md5_to_sha.insert(r.get::<_, String>(0)?, r.get::<_, String>(1)?);
+            }
+        }
+
+        let mut out = HashMap::with_capacity(msg_md5s.len());
+        for (id, low) in msg_md5s {
+            if let Some(sha) = md5_to_sha.get(&low) {
+                out.insert(id, sha.clone());
             }
         }
         Ok(out)
@@ -2966,44 +3046,94 @@ impl ArchiveDb {
         if reply_rows.is_empty() {
             return Ok(HashMap::new());
         }
-        let mut out = HashMap::new();
-        let mut raw_stmt = self
-            .conn
-            .prepare("SELECT raw_json FROM messages WHERE id = ?1")?;
-        let mut key_stmt = self.conn.prepare(
-            "SELECT m.id,
-                    COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.sender),
-                    m.text
-             FROM messages m
-             LEFT JOIN contacts c ON c.handle = m.sender
-             WHERE m.msg_key = ?1",
-        )?;
-        for m in reply_rows {
-            let linked: Option<(i64, String, String)> = m.reply_to_key.as_deref().and_then(|rk| {
-                key_stmt
-                    .query_row([rk], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                    .optional()
+
+        // 1. Batch-lookup all referenced messages by `msg_key IN (...)` in one query.
+        let mut ref_keys: Vec<&str> = Vec::new();
+        {
+            let mut seen: HashSet<&str> = HashSet::new();
+            for m in &reply_rows {
+                if let Some(rk) = m.reply_to_key.as_deref() {
+                    if seen.insert(rk) {
+                        ref_keys.push(rk);
+                    }
+                }
+            }
+        }
+        let mut linked_by_key: HashMap<String, (i64, String, String)> =
+            HashMap::with_capacity(ref_keys.len());
+        for chunk in ref_keys.chunks(500) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT m.msg_key,
+                        m.id,
+                        COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.sender),
+                        m.text
+                 FROM messages m
+                 LEFT JOIN contacts c ON c.handle = m.sender
+                 WHERE m.msg_key IN ({placeholders})"
+            );
+            let mut key_stmt = self.conn.prepare(&sql)?;
+            let mut qrows = key_stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
+            while let Some(r) = qrows.next()? {
+                let key: String = r.get(0)?;
+                linked_by_key.insert(key, (r.get(1)?, r.get(2)?, r.get(3)?));
+            }
+        }
+
+        // 2. Only fetch & parse `raw_json` for replies where the linked target was missing
+        //    or had an empty sender/text.
+        let need_raw_ids: Vec<i64> = reply_rows
+            .iter()
+            .filter(|m| {
+                match m
+                    .reply_to_key
+                    .as_deref()
+                    .and_then(|rk| linked_by_key.get(rk))
+                {
+                    Some((_, ref_sender, ref_text)) => {
+                        ref_sender.is_empty() || ref_text.is_empty()
+                    }
+                    None => true,
+                }
+            })
+            .map(|m| m.id)
+            .collect();
+
+        let mut xml_previews: HashMap<i64, (String, String)> =
+            HashMap::with_capacity(need_raw_ids.len());
+        for chunk in need_raw_ids.chunks(500) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!("SELECT id, raw_json FROM messages WHERE id IN ({placeholders})");
+            let mut raw_stmt = self.conn.prepare(&sql)?;
+            let mut qrows = raw_stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
+            while let Some(r) = qrows.next()? {
+                let id: i64 = r.get(0)?;
+                let raw: String = r.get(1)?;
+                let body = serde_json::from_str::<serde_json::Value>(&raw)
                     .ok()
-                    .flatten()
-            });
-            let xml_preview = raw_stmt
-                .query_row([m.id], |r| r.get::<_, String>(0))
-                .ok()
-                .and_then(|raw| {
-                    let body = serde_json::from_str::<serde_json::Value>(&raw)
-                        .ok()
-                        .and_then(|v| {
-                            v.get("content")
-                                .and_then(|c| c.as_str())
-                                .map(str::to_string)
-                        })
-                        .unwrap_or(raw);
-                    crate::wechat::rich::extract_reply_preview(&body)
-                });
+                    .and_then(|v| {
+                        v.get("content")
+                            .and_then(|c| c.as_str())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or(raw);
+                if let Some(preview) = crate::wechat::rich::extract_reply_preview(&body) {
+                    xml_previews.insert(id, preview);
+                }
+            }
+        }
+
+        let mut out = HashMap::with_capacity(reply_rows.len());
+        for m in reply_rows {
+            let linked = m
+                .reply_to_key
+                .as_deref()
+                .and_then(|rk| linked_by_key.get(rk));
+            let xml_preview = xml_previews.remove(&m.id);
             if let Some((ref_id, ref_sender, ref_text)) = linked {
                 let (xml_name, xml_text) = xml_preview.unwrap_or_default();
                 let sender_name = if !ref_sender.is_empty() {
-                    ref_sender
+                    ref_sender.clone()
                 } else {
                     xml_name
                 };
@@ -3015,7 +3145,7 @@ impl ArchiveDb {
                 out.insert(
                     m.id,
                     ReplyPreview {
-                        msg_id: Some(ref_id),
+                        msg_id: Some(*ref_id),
                         sender_name,
                         text,
                     },
@@ -4287,7 +4417,8 @@ impl ArchiveDb {
             map.entry(handle.to_string())
                 .or_insert_with(|| (sys_name.to_string(), None));
         }
-        // Synthesize readable display names for unnamed `@chatroom` groups from their member names.
+        // Synthesize readable display names for unnamed `@chatroom` groups from their member names
+        // in a single batched query instead of N+1 per-room lookups.
         let unnamed_rooms: Vec<String> = map
             .iter()
             .filter(|(h, (name, _))| {
@@ -4295,8 +4426,10 @@ impl ArchiveDb {
             })
             .map(|(h, _)| h.clone())
             .collect();
-        for room_id in unnamed_rooms {
-            if let Some(synth) = self.synthesize_group_title(&room_id) {
+        if !unnamed_rooms.is_empty() {
+            let room_refs: Vec<&str> = unnamed_rooms.iter().map(String::as_str).collect();
+            let synth_titles = self.synthesize_group_titles_batch(&room_refs);
+            for (room_id, synth) in synth_titles {
                 if let Some(entry) = map.get_mut(&room_id) {
                     entry.0 = synth;
                 }
@@ -4305,39 +4438,64 @@ impl ArchiveDb {
         Ok(map)
     }
 
-    fn synthesize_group_title(&self, room_id: &str) -> Option<String> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), NULLIF(rm.display_name,''), rm.member_id)
-                 FROM room_members rm
-                 LEFT JOIN contacts c ON c.handle = rm.member_id
-                 WHERE rm.room_id = ?1
-                 ORDER BY rm.member_id ASC
-                 LIMIT 5",
-            )
-            .ok()?;
-        let names: Vec<String> = stmt
-            .query_map([room_id], |r| r.get::<_, String>(0))
-            .ok()?
-            .filter_map(|r| r.ok())
-            .filter(|s| !s.trim().is_empty() && !s.ends_with("@chatroom"))
-            .collect();
-        if names.is_empty() {
-            return Some("未命名群聊".to_string());
+    fn synthesize_group_titles_batch(&self, room_ids: &[&str]) -> HashMap<String, String> {
+        let mut titles = HashMap::with_capacity(room_ids.len());
+        if room_ids.is_empty() {
+            return titles;
         }
-        let has_more = names.len() > 4;
-        let shown = &names[..names.len().min(4)];
-        let joined = shown.join("、");
-        if has_more {
-            Some(format!("{joined} 等"))
-        } else {
-            Some(joined)
+        for chunk in room_ids.chunks(500) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "WITH ranked AS (
+                     SELECT room_id, member_id, display_name,
+                            ROW_NUMBER() OVER (PARTITION BY room_id ORDER BY member_id ASC) AS rn
+                     FROM room_members
+                     WHERE room_id IN ({placeholders})
+                 )
+                 SELECT r.room_id,
+                        COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), NULLIF(r.display_name,''), r.member_id)
+                 FROM ranked r
+                 LEFT JOIN contacts c ON c.handle = r.member_id
+                 WHERE r.rn <= 5
+                 ORDER BY r.room_id ASC, r.rn ASC"
+            );
+            let Ok(mut stmt) = self.conn.prepare(&sql) else {
+                return titles;
+            };
+            let Ok(mut qrows) = stmt.query(rusqlite::params_from_iter(chunk.iter().copied())) else {
+                return titles;
+            };
+            let mut names_by_room: HashMap<String, Vec<String>> = HashMap::with_capacity(chunk.len());
+            while let Ok(Some(r)) = qrows.next() {
+                if let (Ok(rid), Ok(name)) = (r.get::<_, String>(0), r.get::<_, String>(1)) {
+                    if !name.trim().is_empty() && !name.ends_with("@chatroom") {
+                        names_by_room.entry(rid).or_default().push(name);
+                    }
+                }
+            }
+            for &room_id in chunk {
+                let title = match names_by_room.remove(room_id) {
+                    Some(names) if !names.is_empty() => {
+                        let has_more = names.len() > 4;
+                        let shown = &names[..names.len().min(4)];
+                        let joined = shown.join("、");
+                        if has_more {
+                            format!("{joined} 等")
+                        } else {
+                            joined
+                        }
+                    }
+                    _ => "未命名群聊".to_string(),
+                };
+                titles.insert(room_id.to_string(), title);
+            }
         }
+        titles
     }
 
     fn enrich_room_display_titles(&self, rooms: &mut [RoomSummary]) {
-        for r in rooms.iter_mut() {
+        let mut unnamed_indices: Vec<usize> = Vec::new();
+        for (idx, r) in rooms.iter_mut().enumerate() {
             if r.title == r.room_id {
                 if let Some((sys_name, sys_kind)) = known_system_contact(&r.room_id) {
                     r.title = sys_name.to_string();
@@ -4345,9 +4503,21 @@ impl ArchiveDb {
                         r.kind = sys_kind.to_string();
                     }
                 } else if r.room_id.ends_with("@chatroom") || r.room_id.ends_with("@im.chatroom") {
-                    if let Some(synth) = self.synthesize_group_title(&r.room_id) {
-                        r.title = synth;
-                    }
+                    unnamed_indices.push(idx);
+                }
+            }
+        }
+        if !unnamed_indices.is_empty() {
+            let mut synth_titles = {
+                let unnamed_ids: Vec<&str> = unnamed_indices
+                    .iter()
+                    .map(|&idx| rooms[idx].room_id.as_str())
+                    .collect();
+                self.synthesize_group_titles_batch(&unnamed_ids)
+            };
+            for idx in unnamed_indices {
+                if let Some(synth) = synth_titles.remove(&rooms[idx].room_id) {
+                    rooms[idx].title = synth;
                 }
             }
         }
@@ -4743,8 +4913,8 @@ impl ArchiveDb {
             out
         };
 
-        let tx = self.conn.transaction()?;
-        let mut repaired = 0usize;
+        // Perform all disk file opens and magic-header reads outside the SQLite write transaction.
+        let mut updates: Vec<(String, String, &'static str)> = Vec::new();
         for (sha, old_mime) in rows {
             let Ok(path) = objects::object_path(&self.paths, &sha) else {
                 continue;
@@ -4769,19 +4939,29 @@ impl ArchiveDb {
                 None
             };
             if let Some(img_mime) = detected_img {
+                updates.push((sha, old_mime, img_mime));
+            }
+        }
+
+        if updates.is_empty() {
+            return Ok(0);
+        }
+
+        let tx = self.conn.transaction()?;
+        let mut repaired = 0usize;
+        {
+            let mut mime_stmt = tx.prepare("UPDATE blobs SET mime = ?1 WHERE sha256 = ?2")?;
+            let mut att_stmt = tx.prepare(
+                "UPDATE message_attachments
+                 SET quality = 'thumb', thumb_sha256 = COALESCE(thumb_sha256, blob_sha256)
+                 WHERE role = 'video' AND quality = 'original' AND blob_sha256 = ?1",
+            )?;
+            for (sha, old_mime, img_mime) in updates {
                 if old_mime != img_mime {
-                    tx.execute(
-                        "UPDATE blobs SET mime = ?1 WHERE sha256 = ?2",
-                        params![img_mime, sha],
-                    )?;
+                    mime_stmt.execute(params![img_mime, sha])?;
                     repaired += 1;
                 }
-                let downgraded = tx.execute(
-                    "UPDATE message_attachments
-                     SET quality = 'thumb', thumb_sha256 = COALESCE(thumb_sha256, blob_sha256)
-                     WHERE role = 'video' AND quality = 'original' AND blob_sha256 = ?1",
-                    [&sha],
-                )?;
+                let downgraded = att_stmt.execute([&sha])?;
                 repaired += downgraded;
             }
         }
@@ -6169,11 +6349,12 @@ fn insert_blocklist_tx(tx: &Transaction<'_>, entity_kind: &str, key: &str, now: 
 }
 
 fn enqueue_dirty_tx(tx: &Transaction<'_>, entity_kind: &str, id: i64, op: &str) -> Result<()> {
-    tx.execute(
+    let mut stmt = tx.prepare_cached(
         "INSERT INTO index_dirty (entity_kind, entity_id, op) VALUES (?1, ?2, ?3)
-         ON CONFLICT(entity_kind, entity_id) DO UPDATE SET op = excluded.op",
-        params![entity_kind, id, op],
+         ON CONFLICT(entity_kind, entity_id) DO UPDATE SET op = excluded.op
+         WHERE index_dirty.op IS NOT excluded.op",
     )?;
+    stmt.execute(params![entity_kind, id, op])?;
     Ok(())
 }
 
@@ -6186,7 +6367,7 @@ fn upsert_blob_tx(
     status: &str,
     now: i64,
 ) -> Result<()> {
-    tx.execute(
+    let mut stmt = tx.prepare_cached(
         "INSERT INTO blobs (sha256, bytes, mime, media_kind, status, first_seen_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(sha256) DO UPDATE SET
@@ -6207,8 +6388,8 @@ fn upsert_blob_tx(
            OR blobs.status IS NOT (CASE WHEN blobs.status = 'purged' THEN 'purged'
                                         WHEN blobs.status = 'present' OR excluded.status = 'present' THEN 'present'
                                         ELSE 'missing' END)",
-        params![sha256, bytes, mime, media_kind, status, now],
     )?;
+    stmt.execute(params![sha256, bytes, mime, media_kind, status, now])?;
     Ok(())
 }
 
@@ -6221,31 +6402,42 @@ fn update_blob_enrichment_tx(
     enrich_model: Option<&str>,
     enqueue_dirty: bool,
 ) -> Result<usize> {
-    tx.execute(
-        "UPDATE blobs SET
-           ocr_text = COALESCE(?2, ocr_text),
-           transcript_text = COALESCE(?3, transcript_text),
-           transcript_segments_json = COALESCE(?4, transcript_segments_json),
-           enrich_model = COALESCE(?5, enrich_model)
-         WHERE sha256 = ?1",
-        params![
+    let changes = {
+        let mut stmt = tx.prepare_cached(
+            "UPDATE blobs SET
+               ocr_text = COALESCE(?2, ocr_text),
+               transcript_text = COALESCE(?3, transcript_text),
+               transcript_segments_json = COALESCE(?4, transcript_segments_json),
+               enrich_model = COALESCE(?5, enrich_model)
+             WHERE sha256 = ?1
+               AND (
+                 ocr_text IS NOT COALESCE(?2, ocr_text)
+                 OR transcript_text IS NOT COALESCE(?3, transcript_text)
+                 OR transcript_segments_json IS NOT COALESCE(?4, transcript_segments_json)
+                 OR enrich_model IS NOT COALESCE(?5, enrich_model)
+               )",
+        )?;
+        stmt.execute(params![
             sha256,
             ocr_text,
             transcript_text,
             transcript_segments_json,
             enrich_model
-        ],
-    )?;
-    if !enqueue_dirty {
+        ])?
+    };
+    if !enqueue_dirty || changes == 0 {
         return Ok(0);
     }
     // Mark every message referencing this blob dirty so Tantivy picks up OCR/transcript.
-    let mut stmt =
-        tx.prepare("SELECT DISTINCT message_id FROM message_attachments WHERE blob_sha256 = ?1")?;
-    let ids: Vec<i64> = stmt
-        .query_map([sha256], |r| r.get(0))?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    drop(stmt);
+    let ids: Vec<i64> = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT DISTINCT message_id FROM message_attachments WHERE blob_sha256 = ?1",
+        )?;
+        let rows = stmt
+            .query_map([sha256], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows
+    };
     for id in &ids {
         enqueue_dirty_tx(tx, "message", *id, "upsert")?;
     }
@@ -6315,48 +6507,50 @@ fn upsert_contact_tx(
         "person" | "group" | "biz" | "service" => c.kind.as_str(),
         _ => "person",
     };
-    tx.execute(
-        "INSERT INTO contacts (
-           handle, kind, alias_id, nickname, remark, avatar_sha256,
-           announcement, announcement_editor, announcement_ts, owner,
-           signature, region, labels_json, extra_json, raw_json, updated_ms
-         ) VALUES (
-           ?1, ?2, NULLIF(?3, ''), NULLIF(?4, ''), NULLIF(?5, ''), ?6,
-           NULLIF(?7, ''), NULLIF(?8, ''), ?9, NULLIF(?10, ''),
-           NULLIF(?11, ''), NULLIF(?12, ''), ?13, ?14, ?15, ?16
-         )
-         ON CONFLICT(handle) DO UPDATE SET
-           kind = excluded.kind,
-           alias_id = COALESCE(excluded.alias_id, contacts.alias_id),
-           nickname = COALESCE(excluded.nickname, contacts.nickname),
-           remark = COALESCE(excluded.remark, contacts.remark),
-           avatar_sha256 = COALESCE(excluded.avatar_sha256, contacts.avatar_sha256),
-           announcement = COALESCE(excluded.announcement, contacts.announcement),
-           announcement_editor = COALESCE(excluded.announcement_editor, contacts.announcement_editor),
-           announcement_ts = COALESCE(excluded.announcement_ts, contacts.announcement_ts),
-           owner = COALESCE(excluded.owner, contacts.owner),
-           signature = COALESCE(excluded.signature, contacts.signature),
-           region = COALESCE(excluded.region, contacts.region),
-           labels_json = COALESCE(excluded.labels_json, contacts.labels_json),
-           extra_json = COALESCE(excluded.extra_json, contacts.extra_json),
-           raw_json = COALESCE(excluded.raw_json, contacts.raw_json),
-           updated_ms = excluded.updated_ms
-         WHERE
-           contacts.kind IS NOT excluded.kind
-           OR contacts.alias_id IS NOT COALESCE(excluded.alias_id, contacts.alias_id)
-           OR contacts.nickname IS NOT COALESCE(excluded.nickname, contacts.nickname)
-           OR contacts.remark IS NOT COALESCE(excluded.remark, contacts.remark)
-           OR contacts.avatar_sha256 IS NOT COALESCE(excluded.avatar_sha256, contacts.avatar_sha256)
-           OR contacts.announcement IS NOT COALESCE(excluded.announcement, contacts.announcement)
-           OR contacts.announcement_editor IS NOT COALESCE(excluded.announcement_editor, contacts.announcement_editor)
-           OR contacts.announcement_ts IS NOT COALESCE(excluded.announcement_ts, contacts.announcement_ts)
-           OR contacts.owner IS NOT COALESCE(excluded.owner, contacts.owner)
-           OR contacts.signature IS NOT COALESCE(excluded.signature, contacts.signature)
-           OR contacts.region IS NOT COALESCE(excluded.region, contacts.region)
-           OR contacts.labels_json IS NOT COALESCE(excluded.labels_json, contacts.labels_json)
-           OR contacts.extra_json IS NOT COALESCE(excluded.extra_json, contacts.extra_json)
-           OR contacts.raw_json IS NOT COALESCE(excluded.raw_json, contacts.raw_json)",
-        params![
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO contacts (
+               handle, kind, alias_id, nickname, remark, avatar_sha256,
+               announcement, announcement_editor, announcement_ts, owner,
+               signature, region, labels_json, extra_json, raw_json, updated_ms
+             ) VALUES (
+               ?1, ?2, NULLIF(?3, ''), NULLIF(?4, ''), NULLIF(?5, ''), ?6,
+               NULLIF(?7, ''), NULLIF(?8, ''), ?9, NULLIF(?10, ''),
+               NULLIF(?11, ''), NULLIF(?12, ''), ?13, ?14, ?15, ?16
+             )
+             ON CONFLICT(handle) DO UPDATE SET
+               kind = excluded.kind,
+               alias_id = COALESCE(excluded.alias_id, contacts.alias_id),
+               nickname = COALESCE(excluded.nickname, contacts.nickname),
+               remark = COALESCE(excluded.remark, contacts.remark),
+               avatar_sha256 = COALESCE(excluded.avatar_sha256, contacts.avatar_sha256),
+               announcement = COALESCE(excluded.announcement, contacts.announcement),
+               announcement_editor = COALESCE(excluded.announcement_editor, contacts.announcement_editor),
+               announcement_ts = COALESCE(excluded.announcement_ts, contacts.announcement_ts),
+               owner = COALESCE(excluded.owner, contacts.owner),
+               signature = COALESCE(excluded.signature, contacts.signature),
+               region = COALESCE(excluded.region, contacts.region),
+               labels_json = COALESCE(excluded.labels_json, contacts.labels_json),
+               extra_json = COALESCE(excluded.extra_json, contacts.extra_json),
+               raw_json = COALESCE(excluded.raw_json, contacts.raw_json),
+               updated_ms = excluded.updated_ms
+             WHERE
+               contacts.kind IS NOT excluded.kind
+               OR contacts.alias_id IS NOT COALESCE(excluded.alias_id, contacts.alias_id)
+               OR contacts.nickname IS NOT COALESCE(excluded.nickname, contacts.nickname)
+               OR contacts.remark IS NOT COALESCE(excluded.remark, contacts.remark)
+               OR contacts.avatar_sha256 IS NOT COALESCE(excluded.avatar_sha256, contacts.avatar_sha256)
+               OR contacts.announcement IS NOT COALESCE(excluded.announcement, contacts.announcement)
+               OR contacts.announcement_editor IS NOT COALESCE(excluded.announcement_editor, contacts.announcement_editor)
+               OR contacts.announcement_ts IS NOT COALESCE(excluded.announcement_ts, contacts.announcement_ts)
+               OR contacts.owner IS NOT COALESCE(excluded.owner, contacts.owner)
+               OR contacts.signature IS NOT COALESCE(excluded.signature, contacts.signature)
+               OR contacts.region IS NOT COALESCE(excluded.region, contacts.region)
+               OR contacts.labels_json IS NOT COALESCE(excluded.labels_json, contacts.labels_json)
+               OR contacts.extra_json IS NOT COALESCE(excluded.extra_json, contacts.extra_json)
+               OR contacts.raw_json IS NOT COALESCE(excluded.raw_json, contacts.raw_json)",
+        )?;
+        stmt.execute(params![
             c.handle,
             kind,
             c.alias_id.as_deref().unwrap_or(""),
@@ -6373,8 +6567,8 @@ fn upsert_contact_tx(
             c.extra_json,
             c.raw_json,
             now
-        ],
-    )?;
+        ])?;
+    }
 
     for name in [
         c.nickname.as_deref(),
@@ -6403,23 +6597,20 @@ fn record_alias_tx(
     name: &str,
     now: i64,
 ) -> Result<()> {
-    tx.execute(
-        "INSERT INTO contact_aliases (handle, room_id, name, first_seen_ms, last_seen_ms)
-         VALUES (?1, ?2, ?3, ?4, ?4)
-         ON CONFLICT(handle, room_id, name) DO UPDATE SET
-           last_seen_ms = MAX(contact_aliases.last_seen_ms, excluded.last_seen_ms)
-         WHERE excluded.last_seen_ms - contact_aliases.last_seen_ms >= 86400000",
-        params![handle, room_id, name, now],
+    let mut stmt = tx.prepare_cached(
+        "INSERT OR IGNORE INTO contact_aliases (handle, room_id, name, first_seen_ms, last_seen_ms)
+         VALUES (?1, ?2, ?3, ?4, ?4)",
     )?;
+    stmt.execute(params![handle, room_id, name, now])?;
     Ok(())
 }
 
 fn lookup_contact_display_tx(tx: &Transaction<'_>, handle: &str) -> Option<String> {
-    tx.query_row(
+    tx.prepare_cached(
         "SELECT COALESCE(NULLIF(remark, ''), NULLIF(nickname, '')) FROM contacts WHERE handle = ?1",
-        [handle],
-        |r| r.get::<_, Option<String>>(0),
     )
+    .ok()?
+    .query_row([handle], |r| r.get::<_, Option<String>>(0))
     .ok()
     .flatten()
     .filter(|s| !s.trim().is_empty())
@@ -6448,7 +6639,8 @@ fn fetch_existing_message_tx(
     sql: &str,
     key: &str,
 ) -> Result<Option<ExistingMessageRow>> {
-    tx.query_row(sql, [key], |r| {
+    let mut stmt = tx.prepare_cached(sql)?;
+    stmt.query_row([key], |r| {
         Ok(ExistingMessageRow {
             id: r.get(0)?,
             msg_key: r.get(1)?,
@@ -6476,13 +6668,8 @@ fn source_key_owned_by_other_tx(
     source_key: &str,
     exclude_id: Option<i64>,
 ) -> Result<bool> {
-    let owner: Option<i64> = tx
-        .query_row(
-            "SELECT id FROM messages WHERE source_key = ?1",
-            [source_key],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let mut stmt = tx.prepare_cached("SELECT id FROM messages WHERE source_key = ?1")?;
+    let owner: Option<i64> = stmt.query_row([source_key], |r| r.get(0)).optional()?;
     Ok(owner.is_some_and(|oid| Some(oid) != exclude_id))
 }
 
@@ -6631,25 +6818,27 @@ fn upsert_message_tx(
             || merged_sort_seq != old.sort_seq;
 
         if row_changed {
-            tx.execute(
-                "UPDATE messages SET
-                   msg_key = ?2,
-                   source_key = ?3,
-                   server_id = ?4,
-                   sender = ?5,
-                   outgoing = ?6,
-                   msg_type = ?7,
-                   sub_type = ?8,
-                   sent_ts = ?9,
-                   sort_seq = ?10,
-                   recalled = ?11,
-                   text = ?12,
-                   reply_to_key = ?13,
-                   forwarded_json = ?14,
-                   raw_json = ?15,
-                   updated_ms = ?16
-                 WHERE id = ?1",
-                params![
+            {
+                let mut stmt = tx.prepare_cached(
+                    "UPDATE messages SET
+                       msg_key = ?2,
+                       source_key = ?3,
+                       server_id = ?4,
+                       sender = ?5,
+                       outgoing = ?6,
+                       msg_type = ?7,
+                       sub_type = ?8,
+                       sent_ts = ?9,
+                       sort_seq = ?10,
+                       recalled = ?11,
+                       text = ?12,
+                       reply_to_key = ?13,
+                       forwarded_json = ?14,
+                       raw_json = ?15,
+                       updated_ms = ?16
+                     WHERE id = ?1",
+                )?;
+                stmt.execute(params![
                     old.id,
                     merged_msg_key,
                     merged_source_key,
@@ -6666,24 +6855,26 @@ fn upsert_message_tx(
                     merged_fwd,
                     merged_raw,
                     now
-                ],
-            )?;
+                ])?;
+            }
             if backfill_shell {
-                tx.execute(
+                let mut stmt = tx.prepare_cached(
                     "UPDATE room_stats SET last_ts = MAX(last_ts, ?2) WHERE room_id = ?1",
-                    params![m.room_id, merged_sent_ts],
                 )?;
+                stmt.execute(params![m.room_id, merged_sent_ts])?;
             }
         }
         (old.id, search_changed)
     } else {
-        tx.execute(
-            "INSERT INTO messages (
-               msg_key, source_key, room_id, sender, server_id, msg_type, sub_type,
-               sent_ts, sort_seq, outgoing, recalled, text, reply_to_key, forwarded_json,
-               raw_json, updated_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-            params![
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO messages (
+                   msg_key, source_key, room_id, sender, server_id, msg_type, sub_type,
+                   sent_ts, sort_seq, outgoing, recalled, text, reply_to_key, forwarded_json,
+                   raw_json, updated_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            )?;
+            stmt.execute(params![
                 m.msg_key,
                 insert_source_key,
                 m.room_id,
@@ -6700,8 +6891,8 @@ fn upsert_message_tx(
                 m.forwarded_json,
                 m.raw_json,
                 now
-            ],
-        )?;
+            ])?;
+        }
         (tx.last_insert_rowid(), true)
     };
 
@@ -6730,20 +6921,19 @@ fn mark_recalled_by_server_id_tx(
     now: i64,
 ) -> Result<bool> {
     let msg_key = format!("srv:{room_id}:{server_id}");
-    let target: Option<i64> = tx
-        .query_row(
-            "SELECT id FROM messages WHERE msg_key = ?1",
-            params![msg_key],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let target: Option<i64> = {
+        let mut stmt = tx.prepare_cached("SELECT id FROM messages WHERE msg_key = ?1")?;
+        stmt.query_row(params![msg_key], |r| r.get(0)).optional()?
+    };
     let Some(id) = target else {
         return Ok(false);
     };
-    let changed = tx.execute(
-        "UPDATE messages SET recalled = 1, updated_ms = ?1 WHERE id = ?2 AND recalled = 0",
-        params![now, id],
-    )?;
+    let changed = {
+        let mut stmt = tx.prepare_cached(
+            "UPDATE messages SET recalled = 1, updated_ms = ?1 WHERE id = ?2 AND recalled = 0",
+        )?;
+        stmt.execute(params![now, id])?
+    };
     if changed > 0 {
         enqueue_dirty_tx(tx, "message", id, "upsert")?;
     }
@@ -6811,24 +7001,24 @@ fn upsert_attachment_tx(
         Option<i64>,
         Option<i64>,
     );
-    let existing: Option<ExistingAtt> = tx
-        .query_row(
+    let existing: Option<ExistingAtt> = {
+        let mut stmt = tx.prepare_cached(
             "SELECT quality, blob_sha256, thumb_sha256, filename, duration_ms, width, height
              FROM message_attachments WHERE message_id = ?1 AND slot = ?2",
-            params![message_id, att.slot],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                ))
-            },
-        )
-        .optional()?;
+        )?;
+        stmt.query_row(params![message_id, att.slot], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })
+        .optional()?
+    };
 
     if let Some((old_q, old_blob, old_thumb, old_fname, old_dur, old_w, old_h)) = existing {
         let upgrade = quality_rank(new_q) >= quality_rank(&old_q);
@@ -6853,7 +7043,7 @@ fn upsert_attachment_tx(
             || final_h != old_h;
 
         if changed {
-            tx.execute(
+            let mut stmt = tx.prepare_cached(
                 "UPDATE message_attachments SET
                    quality = ?3,
                    blob_sha256 = ?4,
@@ -6863,39 +7053,39 @@ fn upsert_attachment_tx(
                    width = ?8,
                    height = ?9
                  WHERE message_id = ?1 AND slot = ?2",
-                params![
-                    message_id,
-                    att.slot,
-                    final_q,
-                    final_blob,
-                    final_thumb,
-                    final_fname,
-                    final_dur,
-                    final_w,
-                    final_h
-                ],
             )?;
+            stmt.execute(params![
+                message_id,
+                att.slot,
+                final_q,
+                final_blob,
+                final_thumb,
+                final_fname,
+                final_dur,
+                final_w,
+                final_h
+            ])?;
         }
         Ok(changed)
     } else {
-        tx.execute(
+        let mut stmt = tx.prepare_cached(
             "INSERT INTO message_attachments (
                message_id, slot, role, quality, blob_sha256, thumb_sha256,
                filename, duration_ms, width, height
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![
-                message_id,
-                att.slot,
-                att.role,
-                new_q,
-                blob_sha,
-                thumb_sha,
-                att.filename,
-                att.duration_ms,
-                att.width,
-                att.height
-            ],
         )?;
+        stmt.execute(params![
+            message_id,
+            att.slot,
+            att.role,
+            new_q,
+            blob_sha,
+            thumb_sha,
+            att.filename,
+            att.duration_ms,
+            att.width,
+            att.height
+        ])?;
         Ok(true)
     }
 }
@@ -7617,29 +7807,29 @@ fn upsert_moment_tx(tx: &Transaction<'_>, m: &MomentInput, now: i64) -> Result<i
         Option<String>,
         String,
     );
-    let existing: Option<ExistingMoment> = tx
-        .query_row(
+    let existing: Option<ExistingMoment> = {
+        let mut stmt = tx.prepare_cached(
             "SELECT id, author, posted_ts, text, location, link_title, link_url,
                     media_json, likes_json, comments_json, raw_xml
              FROM moments WHERE tid = ?1",
-            [&m.tid],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    r.get(8)?,
-                    r.get(9)?,
-                    r.get(10)?,
-                ))
-            },
-        )
-        .optional()?;
+        )?;
+        stmt.query_row([&m.tid], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+                r.get(10)?,
+            ))
+        })
+        .optional()?
+    };
     let (id, changed) = if let Some((
         id,
         old_author,
@@ -7689,7 +7879,7 @@ fn upsert_moment_tx(tx: &Transaction<'_>, m: &MomentInput, now: i64) -> Result<i
             || new_raw_xml != old_raw_xml;
 
         if row_changed {
-            tx.execute(
+            let mut stmt = tx.prepare_cached(
                 "UPDATE moments SET
                    author = ?2,
                    posted_ts = ?3,
@@ -7703,30 +7893,32 @@ fn upsert_moment_tx(tx: &Transaction<'_>, m: &MomentInput, now: i64) -> Result<i
                    raw_xml = ?11,
                    updated_ms = ?12
                  WHERE id = ?1",
-                params![
-                    id,
-                    new_author,
-                    new_ts,
-                    new_text,
-                    new_loc,
-                    new_link_title,
-                    new_link_url,
-                    new_media,
-                    new_likes,
-                    new_comments,
-                    new_raw_xml,
-                    now
-                ],
             )?;
+            stmt.execute(params![
+                id,
+                new_author,
+                new_ts,
+                new_text,
+                new_loc,
+                new_link_title,
+                new_link_url,
+                new_media,
+                new_likes,
+                new_comments,
+                new_raw_xml,
+                now
+            ])?;
         }
         (id, row_changed)
     } else {
-        tx.execute(
-            "INSERT INTO moments (
-               tid, author, posted_ts, text, location, link_title, link_url,
-               media_json, likes_json, comments_json, raw_xml, updated_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO moments (
+                   tid, author, posted_ts, text, location, link_title, link_url,
+                   media_json, likes_json, comments_json, raw_xml, updated_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            )?;
+            stmt.execute(params![
                 m.tid,
                 m.author,
                 m.posted_ts,
@@ -7739,8 +7931,8 @@ fn upsert_moment_tx(tx: &Transaction<'_>, m: &MomentInput, now: i64) -> Result<i
                 m.comments_json,
                 m.raw_xml,
                 now
-            ],
-        )?;
+            ])?;
+        }
         (tx.last_insert_rowid(), true)
     };
     if changed {
@@ -7750,7 +7942,7 @@ fn upsert_moment_tx(tx: &Transaction<'_>, m: &MomentInput, now: i64) -> Result<i
 }
 
 fn upsert_transfer_tx(tx: &Transaction<'_>, t: &TransferInput, now: i64) -> Result<()> {
-    tx.execute(
+    let mut stmt = tx.prepare_cached(
         "INSERT INTO transfers (
            transfer_id, kind, room_id, payer, receiver, server_id,
            status_code, begin_ts, modified_ts, raw_json, updated_ms
@@ -7762,7 +7954,11 @@ fn upsert_transfer_tx(tx: &Transaction<'_>, t: &TransferInput, now: i64) -> Resu
            server_id = COALESCE(excluded.server_id, transfers.server_id),
            status_code = COALESCE(excluded.status_code, transfers.status_code),
            begin_ts = COALESCE(excluded.begin_ts, transfers.begin_ts),
-           modified_ts = MAX(COALESCE(transfers.modified_ts, 0), COALESCE(excluded.modified_ts, 0)),
+           modified_ts = CASE
+             WHEN transfers.modified_ts IS NULL THEN excluded.modified_ts
+             WHEN excluded.modified_ts IS NULL THEN transfers.modified_ts
+             ELSE MAX(transfers.modified_ts, excluded.modified_ts)
+           END,
            raw_json = COALESCE(excluded.raw_json, transfers.raw_json),
            updated_ms = excluded.updated_ms
          WHERE
@@ -7772,39 +7968,51 @@ fn upsert_transfer_tx(tx: &Transaction<'_>, t: &TransferInput, now: i64) -> Resu
            OR transfers.server_id IS NOT COALESCE(excluded.server_id, transfers.server_id)
            OR transfers.status_code IS NOT COALESCE(excluded.status_code, transfers.status_code)
            OR transfers.begin_ts IS NOT COALESCE(excluded.begin_ts, transfers.begin_ts)
-           OR transfers.modified_ts IS NOT MAX(COALESCE(transfers.modified_ts, 0), COALESCE(excluded.modified_ts, 0))
+           OR transfers.modified_ts IS NOT (CASE
+             WHEN transfers.modified_ts IS NULL THEN excluded.modified_ts
+             WHEN excluded.modified_ts IS NULL THEN transfers.modified_ts
+             ELSE MAX(transfers.modified_ts, excluded.modified_ts)
+           END)
            OR transfers.raw_json IS NOT COALESCE(excluded.raw_json, transfers.raw_json)",
-        params![
-            t.transfer_id,
-            t.kind,
-            t.room_id,
-            t.payer,
-            t.receiver,
-            t.server_id,
-            t.status_code,
-            t.begin_ts,
-            t.modified_ts,
-            t.raw_json,
-            now
-        ],
     )?;
+    stmt.execute(params![
+        t.transfer_id,
+        t.kind,
+        t.room_id,
+        t.payer,
+        t.receiver,
+        t.server_id,
+        t.status_code,
+        t.begin_ts,
+        t.modified_ts,
+        t.raw_json,
+        now
+    ])?;
     Ok(())
 }
 
 fn upsert_room_members_tx(tx: &Transaction<'_>, rm: &RoomMembersInput, now: i64) -> Result<()> {
+    if rm.members.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO room_members (room_id, member_id, display_name, updated_ms)
+         VALUES (?1, ?2, NULLIF(?3, ''), ?4)
+         ON CONFLICT(room_id, member_id) DO UPDATE SET
+           display_name = COALESCE(excluded.display_name, room_members.display_name),
+           updated_ms = excluded.updated_ms
+         WHERE room_members.display_name IS NOT COALESCE(excluded.display_name, room_members.display_name)",
+    )?;
     for (member_id, disp) in &rm.members {
         if member_id.is_empty() {
             continue;
         }
-        tx.execute(
-            "INSERT INTO room_members (room_id, member_id, display_name, updated_ms)
-             VALUES (?1, ?2, NULLIF(?3, ''), ?4)
-             ON CONFLICT(room_id, member_id) DO UPDATE SET
-               display_name = COALESCE(excluded.display_name, room_members.display_name),
-               updated_ms = excluded.updated_ms
-             WHERE room_members.display_name IS NOT COALESCE(excluded.display_name, room_members.display_name)",
-            params![rm.room_id, member_id, disp.as_deref().unwrap_or(""), now],
-        )?;
+        stmt.execute(params![
+            rm.room_id,
+            member_id,
+            disp.as_deref().unwrap_or(""),
+            now
+        ])?;
     }
     Ok(())
 }
@@ -7898,7 +8106,7 @@ fn upsert_moment_notification_tx(
 }
 
 fn upsert_solitaire_tx(tx: &Transaction<'_>, s: &SolitaireInput, now: i64) -> Result<()> {
-    tx.execute(
+    let mut stmt = tx.prepare_cached(
         "INSERT INTO solitaires (sid, room_id, title, header, footer, content, active_ts, updated_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(sid) DO UPDATE SET
@@ -7907,7 +8115,11 @@ fn upsert_solitaire_tx(tx: &Transaction<'_>, s: &SolitaireInput, now: i64) -> Re
            header = COALESCE(excluded.header, solitaires.header),
            footer = COALESCE(excluded.footer, solitaires.footer),
            content = CASE WHEN length(excluded.content) >= length(solitaires.content) THEN excluded.content ELSE solitaires.content END,
-           active_ts = MAX(COALESCE(solitaires.active_ts, 0), COALESCE(excluded.active_ts, 0)),
+           active_ts = CASE
+             WHEN solitaires.active_ts IS NULL THEN excluded.active_ts
+             WHEN excluded.active_ts IS NULL THEN solitaires.active_ts
+             ELSE MAX(solitaires.active_ts, excluded.active_ts)
+           END,
            updated_ms = excluded.updated_ms
          WHERE
            solitaires.room_id IS NOT COALESCE(excluded.room_id, solitaires.room_id)
@@ -7915,18 +8127,22 @@ fn upsert_solitaire_tx(tx: &Transaction<'_>, s: &SolitaireInput, now: i64) -> Re
            OR solitaires.header IS NOT COALESCE(excluded.header, solitaires.header)
            OR solitaires.footer IS NOT COALESCE(excluded.footer, solitaires.footer)
            OR solitaires.content IS NOT (CASE WHEN length(excluded.content) >= length(solitaires.content) THEN excluded.content ELSE solitaires.content END)
-           OR solitaires.active_ts IS NOT MAX(COALESCE(solitaires.active_ts, 0), COALESCE(excluded.active_ts, 0))",
-        params![
-            s.sid,
-            s.room_id,
-            s.title,
-            s.header,
-            s.footer,
-            s.content,
-            s.active_ts,
-            now
-        ],
+           OR solitaires.active_ts IS NOT (CASE
+             WHEN solitaires.active_ts IS NULL THEN excluded.active_ts
+             WHEN excluded.active_ts IS NULL THEN solitaires.active_ts
+             ELSE MAX(solitaires.active_ts, excluded.active_ts)
+           END)",
     )?;
+    stmt.execute(params![
+        s.sid,
+        s.room_id,
+        s.title,
+        s.header,
+        s.footer,
+        s.content,
+        s.active_ts,
+        now
+    ])?;
     Ok(())
 }
 

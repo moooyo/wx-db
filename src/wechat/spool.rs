@@ -653,7 +653,7 @@ pub fn parse_and_stage_ingest_stream<R: BufRead>(
     paths: &ArchivePaths,
 ) -> Result<(usize, Vec<IngestRecord>)> {
     let mut blobs_received = 0usize;
-    let mut touched_shards: HashSet<String> = HashSet::new();
+    let mut tracker = objects::BatchSyncTracker::new();
     let mut records: Vec<IngestRecord> = Vec::new();
     let mut line = String::new();
     let mut saw_end = false;
@@ -698,10 +698,7 @@ pub fn parse_and_stage_ingest_stream<R: BufRead>(
                 actual.eq_ignore_ascii_case(sha),
                 "blob sha256 mismatch (header={sha}, actual={actual})"
             );
-            let (_, _, shard) = objects::put_bytes_deferred_dir_sync(paths, &buf)?;
-            if let Some(s) = shard {
-                touched_shards.insert(s);
-            }
+            tracker.put_bytes_with_verified_sha_staged(paths, &actual, &buf)?;
             blobs_received += 1;
         } else if let Some(rest) = trimmed.strip_prefix("R ") {
             let len: usize = rest.trim().parse().context("invalid R length")?;
@@ -725,9 +722,7 @@ pub fn parse_and_stage_ingest_stream<R: BufRead>(
         "ingest-stream ended prematurely without terminating E marker (refusing partial commit)"
     );
 
-    if !touched_shards.is_empty() {
-        objects::sync_shard_dirs(paths, &touched_shards)?;
-    }
+    tracker.flush(paths)?;
 
     Ok((blobs_received, records))
 }

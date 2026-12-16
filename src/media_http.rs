@@ -88,25 +88,24 @@ pub async fn stream_with_etag(
         return unsatisfiable_response(total_len);
     }
 
-    let media = if total_len == 0 {
-        MediaType::attachment()
+    let mut prefix = [0u8; SNIFF_LEN];
+    let (media, sniffed_len) = if total_len == 0 {
+        (MediaType::attachment(), 0)
     } else {
         if file.seek(SeekFrom::Start(0)).await.is_err() {
             return internal_error();
         }
-        let mut prefix = [0u8; SNIFF_LEN];
-        let sniffed_len = match read_prefix(&mut file, &mut prefix).await {
+        let n = match read_prefix(&mut file, &mut prefix).await {
             Ok(n) => n,
             Err(_) => return internal_error(),
         };
-        sniff_media(&prefix[..sniffed_len])
+        (sniff_media(&prefix[..n]), n)
     };
 
-    let (status, start, content_len, content_range) = match range {
-        RangeOutcome::Full => (StatusCode::OK, 0, total_len, None),
+    let (status, content_len, content_range) = match range {
+        RangeOutcome::Full => (StatusCode::OK, total_len, None),
         RangeOutcome::Partial { start, end } => (
             StatusCode::PARTIAL_CONTENT,
-            start,
             (end - start) + 1,
             Some(format!("bytes {start}-{end}/{total_len}")),
         ),
@@ -116,11 +115,35 @@ pub async fn stream_with_etag(
     let body = if content_len == 0 {
         Body::empty()
     } else {
-        if file.seek(SeekFrom::Start(start)).await.is_err() {
-            return internal_error();
+        match range {
+            RangeOutcome::Full => {
+                // Reuse the already-read sniff buffer without seeking back to offset 0.
+                if total_len <= sniffed_len as u64 {
+                    Body::from(prefix[..total_len as usize].to_vec())
+                } else {
+                    let remaining = total_len - sniffed_len as u64;
+                    let chained = AsyncReadExt::chain(
+                        io::Cursor::new(prefix[..sniffed_len].to_vec()),
+                        file.take(remaining),
+                    );
+                    Body::from_stream(ReaderStream::with_capacity(chained, STREAM_CHUNK_SIZE))
+                }
+            }
+            RangeOutcome::Partial { start, end } => {
+                if end < sniffed_len as u64 {
+                    Body::from(prefix[start as usize..=(end as usize)].to_vec())
+                } else {
+                    if start != sniffed_len as u64
+                        && file.seek(SeekFrom::Start(start)).await.is_err()
+                    {
+                        return internal_error();
+                    }
+                    let limited = file.take(content_len);
+                    Body::from_stream(ReaderStream::with_capacity(limited, STREAM_CHUNK_SIZE))
+                }
+            }
+            RangeOutcome::Unsatisfiable => unreachable!(),
         }
-        let limited = file.take(content_len);
-        Body::from_stream(ReaderStream::with_capacity(limited, STREAM_CHUNK_SIZE))
     };
 
     let mut builder = Response::builder()
@@ -157,7 +180,7 @@ pub async fn stream_with_etag(
     builder.body(body).unwrap_or_else(|_| internal_error())
 }
 
-fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
+pub(crate) fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
     let Some(raw) = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
@@ -170,7 +193,7 @@ fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
     })
 }
 
-fn not_modified_response(etag: &str) -> Response {
+pub(crate) fn not_modified_response(etag: &str) -> Response {
     let mut builder = Response::builder()
         .status(StatusCode::NOT_MODIFIED)
         .header(
@@ -761,5 +784,25 @@ mod tests {
 
         let body = to_bytes(resp.into_body(), total).await.unwrap();
         assert_eq!(body.as_ref(), expected);
+    }
+
+    #[tokio::test]
+    async fn full_200_multi_chunk_reuses_sniff_prefix_without_corruption() {
+        let total = STREAM_CHUNK_SIZE * 2 + 321;
+        let mut payload = vec![0u8; total];
+        payload[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        for (i, byte) in payload.iter_mut().enumerate().skip(8) {
+            *byte = ((i * 13) % 251) as u8;
+        }
+
+        let resp = stream(temp_file_with(&payload), HeaderMap::new()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "image/png");
+        assert_eq!(
+            resp.headers()[header::CONTENT_LENGTH],
+            total.to_string().as_str()
+        );
+        let body = to_bytes(resp.into_body(), total).await.unwrap();
+        assert_eq!(body.as_ref(), payload.as_slice());
     }
 }

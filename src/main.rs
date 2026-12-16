@@ -444,25 +444,81 @@ fn print_json<T: Serialize>(v: &T) -> Result<()> {
     Ok(())
 }
 
-fn read_ingest_records(input: Option<PathBuf>) -> Result<Vec<IngestRecord>> {
-    let reader: Box<dyn BufRead> = match input {
-        Some(p) if p.as_os_str() != "-" => Box::new(BufReader::new(
-            File::open(&p).with_context(|| format!("failed to open {}", p.display()))?,
-        )),
-        _ => Box::new(BufReader::new(io::stdin().lock())),
+const INGEST_CHUNK_SIZE: usize = 5_000;
+
+fn accumulate_ingest_stats(total: &mut wx_db::db::IngestStats, delta: wx_db::db::IngestStats) {
+    let wx_db::db::IngestStats {
+        blobs_installed,
+        contacts_upserted,
+        messages_upserted,
+        recalls_applied,
+        articles_upserted,
+        statements_upserted,
+        moments_upserted,
+        transfers_upserted,
+        room_members_upserted,
+        sessions_upserted,
+        friend_requests_upserted,
+        moment_notifications_upserted,
+        solitaires_upserted,
+        emoticon_packages_upserted,
+        emoticons_upserted,
+        skipped_blocklisted,
+    } = delta;
+    total.blobs_installed += blobs_installed;
+    total.contacts_upserted += contacts_upserted;
+    total.messages_upserted += messages_upserted;
+    total.recalls_applied += recalls_applied;
+    total.articles_upserted += articles_upserted;
+    total.statements_upserted += statements_upserted;
+    total.moments_upserted += moments_upserted;
+    total.transfers_upserted += transfers_upserted;
+    total.room_members_upserted += room_members_upserted;
+    total.sessions_upserted += sessions_upserted;
+    total.friend_requests_upserted += friend_requests_upserted;
+    total.moment_notifications_upserted += moment_notifications_upserted;
+    total.solitaires_upserted += solitaires_upserted;
+    total.emoticon_packages_upserted += emoticon_packages_upserted;
+    total.emoticons_upserted += emoticons_upserted;
+    total.skipped_blocklisted += skipped_blocklisted;
+}
+
+fn ingest_jsonl_stream(
+    db: &mut ArchiveDb,
+    file: Option<File>,
+) -> Result<wx_db::db::IngestStats> {
+    let mut reader: Box<dyn BufRead> = match file {
+        Some(f) => Box::new(BufReader::new(f)),
+        None => Box::new(BufReader::new(io::stdin().lock())),
     };
-    let mut records = Vec::new();
-    for (idx, line) in reader.lines().enumerate() {
-        let line = line?;
+    let mut total = wx_db::db::IngestStats::default();
+    let mut chunk: Vec<IngestRecord> = Vec::with_capacity(INGEST_CHUNK_SIZE);
+    let mut line = String::new();
+    let mut line_no = 0usize;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        line_no += 1;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         let rec: IngestRecord = serde_json::from_str(trimmed)
-            .with_context(|| format!("invalid JSONL ingest record on line {}", idx + 1))?;
-        records.push(rec);
+            .with_context(|| format!("invalid JSONL ingest record on line {line_no}"))?;
+        chunk.push(rec);
+        if chunk.len() >= INGEST_CHUNK_SIZE {
+            let stats = db.ingest_batch(&chunk)?;
+            accumulate_ingest_stats(&mut total, stats);
+            chunk.clear();
+        }
     }
-    Ok(records)
+    if !chunk.is_empty() {
+        let stats = db.ingest_batch(&chunk)?;
+        accumulate_ingest_stats(&mut total, stats);
+    }
+    Ok(total)
 }
 
 #[tokio::main]
@@ -475,9 +531,14 @@ async fn main() -> Result<()> {
             print_json(db.meta())
         }
         Cmd::Ingest { input, no_index } => {
-            let records = read_ingest_records(input)?;
+            let file = match input {
+                Some(p) if p.as_os_str() != "-" => Some(
+                    File::open(&p).with_context(|| format!("failed to open {}", p.display()))?,
+                ),
+                _ => None,
+            };
             let mut db = ArchiveDb::open(&cli.root)?;
-            let stats = db.ingest_batch(&records)?;
+            let stats = ingest_jsonl_stream(&mut db, file)?;
             let indexed = if no_index {
                 0
             } else {

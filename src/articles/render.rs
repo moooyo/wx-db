@@ -1,5 +1,5 @@
 //! Safe, 100%-offline HTML renderer for archived articles (zero external requests).
-use std::{collections::BTreeMap, fs};
+use std::{collections::BTreeMap, fmt::Write as _, fs};
 
 use anyhow::{anyhow, Result};
 use rusqlite::OptionalExtension;
@@ -204,29 +204,48 @@ fn render_document_with_stats(
         .map(|im| (im.slot.as_str(), im.url.as_deref()))
         .collect();
 
-    let mut out = String::new();
+    let estimated_cap: usize = doc
+        .nodes
+        .iter()
+        .map(|n| {
+            let overhead = if n.kind == NodeKind::Figure { 160 } else { 32 };
+            n.text.len().saturating_add(overhead)
+        })
+        .sum();
+    let mut out = String::with_capacity(estimated_cap);
     let mut missing = 0usize;
     for node in &doc.nodes {
-        let txt = escape_html(&node.text);
         match node.kind {
             NodeKind::Heading => {
                 let lvl = node.level.unwrap_or(2).clamp(1, 6);
-                out.push_str(&format!("<h{lvl}>{txt}</h{lvl}>\n"));
+                let _ = write!(out, "<h{lvl}>");
+                write_escaped_html(&mut out, &node.text);
+                let _ = writeln!(out, "</h{lvl}>");
             }
             NodeKind::Paragraph => {
-                out.push_str(&format!("<p>{txt}</p>\n"));
+                out.push_str("<p>");
+                write_escaped_html(&mut out, &node.text);
+                out.push_str("</p>\n");
             }
             NodeKind::Quote => {
-                out.push_str(&format!("<blockquote>{txt}</blockquote>\n"));
+                out.push_str("<blockquote>");
+                write_escaped_html(&mut out, &node.text);
+                out.push_str("</blockquote>\n");
             }
             NodeKind::ListItem => {
-                out.push_str(&format!("<li>{txt}</li>\n"));
+                out.push_str("<li>");
+                write_escaped_html(&mut out, &node.text);
+                out.push_str("</li>\n");
             }
             NodeKind::Code => {
-                out.push_str(&format!("<pre><code>{txt}</code></pre>\n"));
+                out.push_str("<pre><code>");
+                write_escaped_html(&mut out, &node.text);
+                out.push_str("</code></pre>\n");
             }
             NodeKind::Table => {
-                out.push_str(&format!("<pre class=\"table\">{txt}</pre>\n"));
+                out.push_str("<pre class=\"table\">");
+                write_escaped_html(&mut out, &node.text);
+                out.push_str("</pre>\n");
             }
             NodeKind::Figure => {
                 let sha = node
@@ -237,21 +256,26 @@ fn render_document_with_stats(
                     .filter(|h| objects::validate_sha256(h).is_ok());
                 out.push_str("<figure>");
                 if let Some(hash) = sha {
-                    out.push_str(&format!(
+                    let _ = write!(
+                        out,
                         "<img src=\"/blob/{hash}\" loading=\"lazy\" alt=\"illustration\">"
-                    ));
+                    );
                 } else {
                     missing += 1;
                     out.push_str("<div class=\"missing-img\">[Image unavailable offline]</div>");
                 }
                 if !node.text.trim().is_empty() {
-                    out.push_str(&format!("<figcaption>{txt}</figcaption>"));
+                    out.push_str("<figcaption>");
+                    write_escaped_html(&mut out, &node.text);
+                    out.push_str("</figcaption>");
                 }
                 out.push_str("</figure>\n");
             }
             NodeKind::Media | NodeKind::Unknown => {
                 if !node.text.trim().is_empty() {
-                    out.push_str(&format!("<p class=\"muted\">{txt}</p>\n"));
+                    out.push_str("<p class=\"muted\">");
+                    write_escaped_html(&mut out, &node.text);
+                    out.push_str("</p>\n");
                 }
             }
         }
@@ -260,27 +284,42 @@ fn render_document_with_stats(
 }
 
 fn render_fallback_text(body: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(body.len().saturating_add(64));
     for line in body.lines() {
         if !line.trim().is_empty() {
-            out.push_str(&format!("<p>{}</p>\n", escape_html(line)));
+            out.push_str("<p>");
+            write_escaped_html(&mut out, line);
+            out.push_str("</p>\n");
         }
     }
     out
 }
 
+fn write_escaped_html(out: &mut String, s: &str) {
+    let mut last = 0;
+    for (idx, ch) in s.char_indices() {
+        let escaped = match ch {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&#39;",
+            _ => continue,
+        };
+        if idx > last {
+            out.push_str(&s[last..idx]);
+        }
+        out.push_str(escaped);
+        last = idx + ch.len_utf8();
+    }
+    if last < s.len() {
+        out.push_str(&s[last..]);
+    }
+}
+
 pub fn escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            other => out.push(other),
-        }
-    }
+    write_escaped_html(&mut out, s);
     out
 }
 

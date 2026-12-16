@@ -48,6 +48,9 @@ pub struct DerivativeCache {
 impl DerivativeCache {
     fn lock_for(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut map = self.locks.lock().expect("derivative lock map");
+        if map.len() > 512 {
+            map.retain(|_, v| Arc::strong_count(v) > 1);
+        }
         map.entry(key.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
@@ -112,14 +115,6 @@ impl DerivativeCache {
             return (StatusCode::BAD_REQUEST, "invalid sha256").into_response();
         };
 
-        let etag = if raw {
-            format!("\"{sha256}-raw\"")
-        } else if let Some(px) = thumb {
-            format!("\"{sha256}-t{px}-v2\"")
-        } else {
-            format!("\"{sha256}\"")
-        };
-
         if let Some(px) = thumb {
             if !ALLOWED_THUMB_SIZES.contains(&px) {
                 return (
@@ -128,6 +123,27 @@ impl DerivativeCache {
                 )
                     .into_response();
             }
+        }
+
+        let etag = if raw {
+            format!("\"{sha256}-raw\"")
+        } else if let Some(px) = thumb {
+            format!("\"{sha256}-t{px}-v2\"")
+        } else {
+            format!("\"{sha256}\"")
+        };
+
+        if !tokio::fs::try_exists(&orig_path).await.unwrap_or(false) {
+            return (StatusCode::NOT_FOUND, "blob not found").into_response();
+        }
+
+        // Short-circuit 304 Not Modified before opening the file, sniffing magic bytes, or
+        // running any thumbnail/derivative lookups or transcoding.
+        if media_http::if_none_match_matches(headers, &etag) {
+            return media_http::not_modified_response(&etag);
+        }
+
+        if let Some(px) = thumb {
             if !raw {
                 // Fast path: check cached thumbnail BEFORE sniffing/opening the original object.
                 if let Some(cached) = find_cached_thumbnail(paths, sha256, px).await {
@@ -140,15 +156,6 @@ impl DerivativeCache {
                         .await;
                     }
                 }
-            }
-        }
-
-        if !tokio::fs::try_exists(&orig_path).await.unwrap_or(false) {
-            return (StatusCode::NOT_FOUND, "blob not found").into_response();
-        }
-
-        if let Some(px) = thumb {
-            if !raw {
                 let needs = detect_needs_transcode_async(&orig_path).await;
                 let src_for_thumb = match needs {
                     Some(TranscodeKind::HevcOrHeicToWebp) => self
@@ -225,41 +232,51 @@ impl DerivativeCache {
         let dst_webp = shard.join(format!("{sha256}.thumb-{max_edge}.v2.webp"));
         let src = src_path.to_path_buf();
         let (result_path, passthrough) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, bool)> {
-            let orig_len = fs::metadata(&src)?.len();
-            let reader = image::ImageReader::open(&src)?.with_guessed_format()?;
+            let file = File::open(&src)?;
+            let orig_len = file.metadata()?.len();
+            let reader =
+                image::ImageReader::new(std::io::BufReader::new(file)).with_guessed_format()?;
             let orig_fmt = reader.format();
             let is_web_static = matches!(
                 orig_fmt,
                 Some(image::ImageFormat::Jpeg | image::ImageFormat::Png | image::ImageFormat::WebP)
             );
-            let (orig_w, orig_h) = reader.into_dimensions()?;
-            let fits_bounds = orig_w <= max_edge && orig_h <= max_edge;
 
-            // Avoid inflating already-compact web-safe static images that fit within `max_edge`.
-            if is_web_static && fits_bounds && orig_len <= 48 * 1024 {
-                return Ok((src, true));
-            }
-
-            let img = image::ImageReader::open(&src)?
-                .with_guessed_format()?
-                .decode()?;
+            // Reuse the single opened BufReader<File> without reopening or re-sniffing:
+            // inspect header dimensions via `into_decoder()` only when the compact short-circuit
+            // can trigger, then decode directly from the same decoder if resizing is still needed.
+            let img = if is_web_static && orig_len <= 48 * 1024 {
+                let decoder = reader.into_decoder()?;
+                let (orig_w, orig_h) = image::ImageDecoder::dimensions(&decoder);
+                if orig_w <= max_edge && orig_h <= max_edge {
+                    return Ok((src, true));
+                }
+                let mut limits = image::Limits::default();
+                limits.reserve(image::ImageDecoder::total_bytes(&decoder))?;
+                image::DynamicImage::from_decoder(decoder)?
+            } else {
+                reader.decode()?
+            };
+            let fits_bounds = img.width() <= max_edge && img.height() <= max_edge;
             let resized = if fits_bounds {
                 img
             } else {
                 img.resize(max_edge, max_edge, image::imageops::FilterType::Triangle)
             };
 
-            fs::create_dir_all(&shard)?;
             if has_transparency(&resized) {
-                let tmp = tempfile::Builder::new()
+                let mut cursor = std::io::Cursor::new(Vec::with_capacity(16 * 1024));
+                resized.write_to(&mut cursor, image::ImageFormat::WebP)?;
+                let encoded = cursor.into_inner();
+                if is_web_static && fits_bounds && encoded.len() as u64 >= orig_len {
+                    return Ok((src, true));
+                }
+                fs::create_dir_all(&shard)?;
+                let mut tmp = tempfile::Builder::new()
                     .prefix(".tmp-thumb-")
                     .suffix(".webp")
                     .tempfile_in(&shard)?;
-                resized.save_with_format(tmp.path(), image::ImageFormat::WebP)?;
-                let new_len = fs::metadata(tmp.path())?.len();
-                if is_web_static && fits_bounds && new_len >= orig_len {
-                    return Ok((src, true));
-                }
+                std::io::Write::write_all(&mut tmp, &encoded)?;
                 tmp.persist(&dst_webp).map_err(|e| e.error)?;
                 Ok((dst_webp, false))
             } else {
@@ -276,6 +293,7 @@ impl DerivativeCache {
                 if is_web_static && fits_bounds && buf.len() as u64 >= orig_len {
                     return Ok((src, true));
                 }
+                fs::create_dir_all(&shard)?;
                 let mut tmp = tempfile::Builder::new()
                     .prefix(".tmp-thumb-")
                     .suffix(".jpg")
@@ -305,7 +323,7 @@ impl DerivativeCache {
         };
         let shard = paths.derivatives_dir().join(&sha256[..2]);
         let dst = shard.join(format!("{sha256}.{ext}"));
-        if dst.is_file() {
+        if tokio::fs::try_exists(&dst).await.unwrap_or(false) {
             return Ok(dst);
         }
         let fail_key = format!("{sha256}:{ext}");
@@ -315,7 +333,7 @@ impl DerivativeCache {
 
         let gate = self.lock_for(sha256);
         let _guard = gate.lock().await;
-        if dst.is_file() {
+        if tokio::fs::try_exists(&dst).await.unwrap_or(false) {
             return Ok(dst);
         }
         if self.is_recent_failed_transcode(&fail_key) {

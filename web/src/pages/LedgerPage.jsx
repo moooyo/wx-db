@@ -43,68 +43,92 @@ export function LedgerPage({ subroute = 'entries', showToast }) {
 
   // Load summary once per (month, currency) instead of re-fetching on every subroute switch
   useEffect(() => {
-    let alive = true;
+    const ctrl = new AbortController();
     const mParam = month && month !== 'all' ? `&month=${encodeURIComponent(month)}` : '';
     const cParam = currency ? `&currency=${encodeURIComponent(currency)}` : '';
-    apiJson(`/api/ledger/summary?${cParam}${mParam}`)
+    apiJson(`/api/ledger/summary?${cParam}${mParam}`, { signal: ctrl.signal })
       .then((sum) => {
-        if (!alive) return;
+        if (ctrl.signal.aborted) return;
         setSummary(sum);
         if (sum?.currencies?.length && !sum.currencies.includes(currency)) {
           setCurrency(sum.currencies[0]);
         }
       })
       .catch(() => {});
-    return () => {
-      alive = false;
-    };
+    return () => ctrl.abort();
   }, [month, currency]);
 
+  // Load read-only reconciliation issues and statement files once on mount
   useEffect(() => {
-    let alive = true;
+    const ctrl = new AbortController();
+    Promise.all([
+      apiJson('/api/ledger/issues', { signal: ctrl.signal }),
+      apiJson('/api/ledger/statements', { signal: ctrl.signal }),
+    ])
+      .then(([iss, stmts]) => {
+        if (ctrl.signal.aborted) return;
+        setIssues(iss);
+        setStatements(stmts || []);
+      })
+      .catch(() => {});
+    return () => ctrl.abort();
+  }, []);
+
+  // Load ledger entries when viewing the entries subroute or changing month/currency
+  useEffect(() => {
+    if (subroute !== 'entries') return;
+    const ctrl = new AbortController();
     const reqSeq = ++listReqSeqRef.current;
     loadingMoreEntriesRef.current = false;
-    loadingMoreTrRef.current = false;
     setLoadingMoreEntries(false);
-    setLoadingMoreTr(false);
     setEntriesError(false);
+    setLoading(true);
+    const mParam = month && month !== 'all' ? `&month=${encodeURIComponent(month)}` : '';
+    const cParam = currency ? `&currency=${encodeURIComponent(currency)}` : '';
+    apiJson(`/api/ledger/entries?limit=100${cParam}${mParam}`, { signal: ctrl.signal })
+      .then((ent) => {
+        if (ctrl.signal.aborted || reqSeq !== listReqSeqRef.current) return;
+        setEntries(ent?.items || []);
+        setEntriesCursor(ent?.next_cursor || null);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!ctrl.signal.aborted && reqSeq === listReqSeqRef.current) {
+          setLoading(false);
+        }
+      });
+    return () => ctrl.abort();
+  }, [subroute, month, currency]);
+
+  // Load transfers or red packets when viewing those subroutes or changing transfer filters
+  useEffect(() => {
+    if (subroute === 'entries') return;
+    const ctrl = new AbortController();
+    const reqSeq = ++listReqSeqRef.current;
+    loadingMoreTrRef.current = false;
+    setLoadingMoreTr(false);
     setTransferError(false);
     setLoading(true);
-    if (subroute === 'entries') {
-      const mParam = month && month !== 'all' ? `&month=${encodeURIComponent(month)}` : '';
-      const cParam = currency ? `&currency=${encodeURIComponent(currency)}` : '';
-      Promise.all([
-        apiJson(`/api/ledger/entries?limit=100${cParam}${mParam}`),
-        apiJson('/api/ledger/issues'),
-        apiJson('/api/ledger/statements'),
-      ])
-        .then(([ent, iss, stmts]) => {
-          if (!alive || reqSeq !== listReqSeqRef.current) return;
-          setEntries(ent?.items || []);
-          setEntriesCursor(ent?.next_cursor || null);
-          setIssues(iss);
-          setStatements(stmts || []);
-        })
-        .catch(() => {})
-        .finally(() => alive && reqSeq === listReqSeqRef.current && setLoading(false));
-    } else {
-      const kind = subroute === 'transfers' ? 'transfer' : 'red_envelope';
-      const dirQ = direction === 'all' ? '' : `&direction=${direction}`;
-      const afterQ = dateRange.after ? `&after=${dateRange.after}` : '';
-      const beforeQ = dateRange.before ? `&before=${dateRange.before}` : '';
-      const qParam = debouncedQ ? `&q=${encodeURIComponent(debouncedQ)}` : '';
-      apiJson(`/api/transfers?kind=${kind}${dirQ}${afterQ}${beforeQ}${qParam}&limit=120`)
-        .then((tr) => {
-          if (!alive || reqSeq !== listReqSeqRef.current) return;
-          setTransferData(tr);
-        })
-        .catch(() => {})
-        .finally(() => alive && reqSeq === listReqSeqRef.current && setLoading(false));
-    }
-    return () => {
-      alive = false;
-    };
-  }, [subroute, month, currency, direction, dateRange.after, dateRange.before, debouncedQ]);
+    const kind = subroute === 'transfers' ? 'transfer' : 'red_envelope';
+    const dirQ = direction === 'all' ? '' : `&direction=${direction}`;
+    const afterQ = dateRange.after ? `&after=${dateRange.after}` : '';
+    const beforeQ = dateRange.before ? `&before=${dateRange.before}` : '';
+    const qParam = debouncedQ ? `&q=${encodeURIComponent(debouncedQ)}` : '';
+    apiJson(`/api/transfers?kind=${kind}${dirQ}${afterQ}${beforeQ}${qParam}&limit=120`, {
+      signal: ctrl.signal,
+    })
+      .then((tr) => {
+        if (ctrl.signal.aborted || reqSeq !== listReqSeqRef.current) return;
+        setTransferData(tr);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!ctrl.signal.aborted && reqSeq === listReqSeqRef.current) {
+          setLoading(false);
+        }
+      });
+    return () => ctrl.abort();
+  }, [subroute, direction, dateRange.after, dateRange.before, debouncedQ]);
 
   const loadMoreTransfers = async () => {
     if (!transferData?.next_cursor || loadingMoreTrRef.current || loading) return;

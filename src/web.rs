@@ -71,6 +71,8 @@ const MAX_BLOB_REFS_BATCH: usize = 64;
 const SEARCH_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(5);
 const COMPRESS_MIN_BYTES: usize = 512;
 const COMPRESS_MAX_BYTES: usize = 16 * 1024 * 1024;
+const COMPRESS_OFFLOAD_MIN_BYTES: usize = 32 * 1024;
+const STATIC_COMPRESS_CACHE_CAP: usize = 64;
 const FACET_TITLES_TOP_N: usize = 64;
 const WRITE_ACTOR_IDLE_RELEASE: Duration = Duration::from_millis(200);
 const MAX_SYNC_BLOB_BYTES: u64 = 256 * 1024 * 1024;
@@ -1052,9 +1054,31 @@ async fn spa_fallback(req: Request) -> Response {
     serve_index().await
 }
 
+fn static_compressed_cache() -> &'static RwLock<HashMap<(String, &'static str), Bytes>> {
+    static CACHE: OnceLock<RwLock<HashMap<(String, &'static str), Bytes>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn compress_bytes(bytes: &[u8], encoding: &'static str) -> Option<Vec<u8>> {
+    match encoding {
+        "zstd" => zstd::bulk::compress(bytes, 3).ok(),
+        "gzip" => {
+            let mut enc =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            if enc.write_all(bytes).is_ok() {
+                enc.finish().ok()
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 async fn compression_middleware(req: Request, next: Next) -> Response {
     let path = req.uri().path();
     let skip = path.starts_with("/blob/");
+    let static_cache_path = path.starts_with("/ui/").then(|| path.to_string());
     let accept_enc = if skip {
         None
     } else {
@@ -1085,6 +1109,26 @@ async fn compression_middleware(req: Request, next: Next) -> Response {
         return resp;
     }
 
+    let static_cache_key = static_cache_path.map(|p| (p, encoding));
+    if let Some(ref key) = static_cache_key {
+        if let Some(cached) = static_compressed_cache()
+            .read()
+            .expect("static_compressed_cache read")
+            .get(key)
+            .cloned()
+        {
+            let (mut parts, _body) = resp.into_parts();
+            parts
+                .headers
+                .insert(header::CONTENT_ENCODING, HeaderValue::from_static(encoding));
+            parts
+                .headers
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(cached.len()));
+            append_vary_accept_encoding(&mut parts.headers);
+            return Response::from_parts(parts, Body::from(cached));
+        }
+    }
+
     let (mut parts, body) = resp.into_parts();
     let Ok(bytes) = body::to_bytes(body, COMPRESS_MAX_BYTES).await else {
         return Response::from_parts(parts, Body::empty());
@@ -1096,22 +1140,28 @@ async fn compression_middleware(req: Request, next: Next) -> Response {
         return Response::from_parts(parts, Body::from(bytes));
     }
 
-    let compressed = match encoding {
-        "zstd" => zstd::bulk::compress(&bytes, 3).ok(),
-        "gzip" => {
-            let mut enc =
-                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-            if enc.write_all(&bytes).is_ok() {
-                enc.finish().ok()
-            } else {
-                None
-            }
-        }
-        _ => None,
+    let compressed = if bytes.len() > COMPRESS_OFFLOAD_MIN_BYTES {
+        let to_compress = bytes.clone();
+        tokio::task::spawn_blocking(move || compress_bytes(&to_compress, encoding))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        compress_bytes(&bytes, encoding)
     };
 
     match compressed {
         Some(out) if out.len() < bytes.len() => {
+            let out = Bytes::from(out);
+            if let Some(key) = static_cache_key {
+                let mut guard = static_compressed_cache()
+                    .write()
+                    .expect("static_compressed_cache write");
+                if guard.len() >= STATIC_COMPRESS_CACHE_CAP && !guard.contains_key(&key) {
+                    guard.clear();
+                }
+                guard.insert(key, out.clone());
+            }
             parts
                 .headers
                 .insert(header::CONTENT_ENCODING, HeaderValue::from_static(encoding));
@@ -4220,6 +4270,32 @@ async fn api_sync_blobs_missing(
     .await
 }
 
+struct TempPathGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempPathGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        self.path.as_deref().expect("temp path active")
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
 async fn api_sync_blob_put(
     State(st): State<Arc<WebState>>,
     AxumPath(raw_sha): AxumPath<String>,
@@ -4230,8 +4306,11 @@ async fn api_sync_blob_put(
         Ok(p) => p,
         Err(e) => return (StatusCode::BAD_REQUEST, format!("{e}")).into_response(),
     };
-    if dst.exists() {
-        let len = fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+    if tokio::fs::try_exists(&dst).await.unwrap_or(false) {
+        let len = tokio::fs::metadata(&dst)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
         return Json(serde_json::json!({
             "sha256": sha,
             "bytes": len,
@@ -4241,13 +4320,20 @@ async fn api_sync_blob_put(
     }
 
     let parent = dst.parent().expect("object shard dir").to_path_buf();
-    if let Err(e) = fs::create_dir_all(&parent) {
+    if let Err(e) = tokio::fs::create_dir_all(&parent).await {
         return err_resp(e.into());
     }
-    let mut tmp = match tempfile::NamedTempFile::new_in(&parent) {
-        Ok(t) => t,
+    let tmp_path = parent.join(format!(".put-{}.tmp", uuid::Uuid::new_v4()));
+    let mut tmp_file = match tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .await
+    {
+        Ok(f) => f,
         Err(e) => return err_resp(e.into()),
     };
+    let mut tmp_guard = TempPathGuard::new(tmp_path);
 
     let mut hasher = Sha256::new();
     let mut total: u64 = 0;
@@ -4256,6 +4342,7 @@ async fn api_sync_blob_put(
         let chunk = match chunk_res {
             Ok(c) => c,
             Err(e) => {
+                drop(tmp_file);
                 return (
                     StatusCode::BAD_REQUEST,
                     format!("stream read error: {e}"),
@@ -4265,6 +4352,7 @@ async fn api_sync_blob_put(
         };
         total = total.saturating_add(chunk.len() as u64);
         if total > MAX_SYNC_BLOB_BYTES {
+            drop(tmp_file);
             return (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 format!("blob exceeds max single-PUT size ({MAX_SYNC_BLOB_BYTES} bytes); use chunked upload"),
@@ -4272,13 +4360,15 @@ async fn api_sync_blob_put(
                 .into_response();
         }
         hasher.update(&chunk);
-        if let Err(e) = tmp.write_all(&chunk) {
+        if let Err(e) = tokio::io::AsyncWriteExt::write_all(&mut tmp_file, chunk.as_ref()).await {
+            drop(tmp_file);
             return err_resp(e.into());
         }
     }
 
     let actual = hex::encode(hasher.finalize());
     if actual != sha {
+        drop(tmp_file);
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             format!("blob SHA-256 mismatch (expected {sha}, got {actual})"),
@@ -4286,17 +4376,27 @@ async fn api_sync_blob_put(
             .into_response();
     }
 
+    if let Err(e) = tokio::io::AsyncWriteExt::flush(&mut tmp_file).await {
+        drop(tmp_file);
+        return err_resp(e.into());
+    }
+    let std_file = tmp_file.into_std().await;
     let install_res = tokio::task::spawn_blocking(move || -> Result<bool> {
-        tmp.as_file().sync_all()?;
-        match tmp.persist_noclobber(&dst) {
-            Ok(_) => {
+        std_file.sync_all()?;
+        drop(std_file);
+        if dst.exists() {
+            return Ok(true);
+        }
+        match fs::rename(tmp_guard.path(), &dst) {
+            Ok(()) => {
+                tmp_guard.disarm();
                 if let Ok(dir_f) = File::open(&parent) {
                     let _ = dir_f.sync_all();
                 }
                 Ok(false)
             }
-            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(true),
-            Err(e) => Err(e.error.into()),
+            Err(_) if dst.exists() => Ok(true),
+            Err(e) => Err(e.into()),
         }
     })
     .await;
@@ -4346,7 +4446,7 @@ async fn api_sync_upload_init(
     let lock = st.upload_lock(&sha);
     let _guard = lock.lock().await;
 
-    if dst.exists() {
+    if tokio::fs::try_exists(&dst).await.unwrap_or(false) {
         return Json(serde_json::json!({
             "status": "complete",
             "sha256": sha,

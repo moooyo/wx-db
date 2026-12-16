@@ -1041,7 +1041,18 @@ pub fn load_ord_maps_full(db: &ArchiveDb) -> Result<OrdMaps> {
         }
     }
     {
-        let mut stmt = db.conn().prepare("SELECT DISTINCT sender FROM messages")?;
+        // Loose index scan over `idx_messages_sender_ts(sender, sent_ts)` so distinct sender
+        // lookup runs in O(distinct_senders * log N) instead of scanning every message row.
+        let mut stmt = db.conn().prepare(
+            "WITH RECURSIVE senders(sender) AS (
+                 SELECT MIN(sender) FROM messages
+                 UNION ALL
+                 SELECT (SELECT MIN(sender) FROM messages WHERE sender > senders.sender)
+                 FROM senders
+                 WHERE senders.sender IS NOT NULL
+             )
+             SELECT sender FROM senders WHERE sender IS NOT NULL",
+        )?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let sender: String = r.get(0)?;

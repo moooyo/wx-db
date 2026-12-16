@@ -9,6 +9,25 @@ pub(super) struct Resources {
     pub limit: bool,
 }
 
+/// Returns the byte offset of the first ASCII case-insensitive match of an ASCII `needle`.
+pub(super) fn find_ignore_ascii_case(haystack: &str, needle: &str) -> Option<usize> {
+    debug_assert!(needle.is_ascii());
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return Some(0);
+    }
+    if nb.len() > hb.len() {
+        return None;
+    }
+    hb.windows(nb.len())
+        .position(|w| w.eq_ignore_ascii_case(nb))
+}
+
+pub(super) fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    find_ignore_ascii_case(haystack, needle).is_some()
+}
+
 pub(super) fn inventory_body(root: TreeNode<'_>) -> Resources {
     let mut out = Resources::default();
     let mut stack = vec![(root, 0)];
@@ -43,9 +62,12 @@ pub(super) fn inventory_body(root: TreeNode<'_>) -> Resources {
                 out.embedded = true;
             }
             if let Some(style) = el.attr("style") {
-                let css = style.to_ascii_lowercase();
-                if css.contains("background") {
-                    out.backgrounds += css.matches("url(").count();
+                if contains_ignore_ascii_case(style, "background") {
+                    let mut rest = style;
+                    while let Some(idx) = find_ignore_ascii_case(rest, "url(") {
+                        out.backgrounds += 1;
+                        rest = &rest[idx + 4..];
+                    }
                 }
             }
         }
@@ -57,7 +79,7 @@ pub(super) fn inventory_body(root: TreeNode<'_>) -> Resources {
 pub(super) fn extract_gallery(root: TreeNode<'_>, caption: Option<String>, state: &mut State) {
     let mut stack = vec![(root, 0usize)];
     while let Some((node, depth)) = stack.pop() {
-        if !state.step_dom() {
+        if !state.step_body_dom() {
             break;
         }
         if !state.check_depth(depth) {
@@ -112,7 +134,7 @@ pub(super) fn walk_body(
     run: &mut InlineRun,
     state: &mut State,
 ) {
-    if !state.step_dom() || !state.check_depth(depth) {
+    if !state.step_body_dom() || !state.check_depth(depth) {
         return;
     }
     for child in node.children() {
@@ -264,7 +286,7 @@ pub(super) fn flush_run(run: &mut InlineRun, quote_depth: u8, state: &mut State)
 }
 
 fn collect_cell(node: TreeNode<'_>, depth: usize, run: &mut InlineRun, state: &mut State) {
-    if !state.step_dom() || !state.check_depth(depth) {
+    if !state.step_body_dom() || !state.check_depth(depth) {
         return;
     }
     for c in node.children() {
@@ -300,7 +322,7 @@ fn collect_cell_child(child: TreeNode<'_>, depth: usize, run: &mut InlineRun, st
 fn collect_code(node: TreeNode<'_>, depth: usize, state: &mut State) -> String {
     let (mut out, mut stack) = (String::new(), vec![(node, depth)]);
     while let Some((cur, d)) = stack.pop() {
-        if !state.step_dom() || !state.check_depth(d) {
+        if !state.step_body_dom() || !state.check_depth(d) {
             break;
         }
         match cur.value() {
@@ -317,7 +339,7 @@ fn collect_code(node: TreeNode<'_>, depth: usize, state: &mut State) -> String {
 fn extract_table(table: TreeNode<'_>, depth: usize, state: &mut State) {
     let (mut rows, mut stack) = (Vec::new(), vec![(table, depth)]);
     while let Some((cur, d)) = stack.pop() {
-        if !state.step_dom() || !state.check_depth(d) {
+        if !state.step_body_dom() || !state.check_depth(d) {
             break;
         }
         if let Some(el) = as_el(cur) {
@@ -356,7 +378,7 @@ fn extract_table(table: TreeNode<'_>, depth: usize, state: &mut State) {
 fn extract_figure(fig: TreeNode<'_>, depth: usize, state: &mut State) {
     let (mut caption, mut imgs, mut stack) = (None, Vec::new(), vec![(fig, depth)]);
     while let Some((cur, d)) = stack.pop() {
-        if !state.step_dom() || !state.check_depth(d) {
+        if !state.step_body_dom() || !state.check_depth(d) {
             break;
         }
         if let Some(el) = as_el(cur) {
@@ -530,9 +552,8 @@ fn extract_bg_or_attr_image(el: &Element) -> Option<(String, &'static str)> {
 
 fn extract_css_bg_url(el: &Element) -> Option<String> {
     let style = el.attr("style")?;
-    let lower = style.to_ascii_lowercase();
-    let bg_idx = lower.find("background")?;
-    let rel_url = lower[bg_idx..].find("url(")?;
+    let bg_idx = find_ignore_ascii_case(style, "background")?;
+    let rel_url = find_ignore_ascii_case(&style[bg_idx..], "url(")?;
     let rest = &style[bg_idx + rel_url + 4..];
     let inner = rest[..rest.find(')')?]
         .trim()

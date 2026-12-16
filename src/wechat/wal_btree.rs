@@ -163,9 +163,9 @@ pub struct WalDbReader {
     /// Compact index of latest committed WAL frames (`1-based pgno -> 0-based frame_idx`).
     /// Keeps memory tiny (8B/page) instead of caching every 4 KiB WAL page in RAM.
     wal_frame_index: HashMap<u32, usize>,
-    /// Unified bounded cache for decrypted pages (covering both WAL & base `.db`, <= 1 MiB).
-    page_cache: HashMap<u32, Arc<[u8; PAGE_SIZE]>>,
-    page_cache_order: VecDeque<u32>,
+    /// Unified bounded LRU cache for decrypted pages (covering both WAL & base `.db`, <= 1 MiB).
+    page_cache: HashMap<u32, (u64, Arc<[u8; PAGE_SIZE]>)>,
+    page_cache_clock: u64,
     /// Cached `sqlite_master` table schemas keyed by table name.
     schemas: HashMap<String, TableSchema>,
     /// All 1-based page numbers belonging to the `sqlite_master` B-tree (root page 1 plus
@@ -249,7 +249,7 @@ impl WalDbReader {
             last_committed_frame: 0,
             wal_frame_index: HashMap::new(),
             page_cache: HashMap::new(),
-            page_cache_order: VecDeque::new(),
+            page_cache_clock: 0,
             schemas: HashMap::new(),
             master_pages: BTreeSet::from([1]),
             table_names: Vec::new(),
@@ -308,7 +308,7 @@ impl WalDbReader {
         if commit.checkpoint_reset {
             self.wal_frame_index.clear();
             self.page_cache.clear();
-            self.page_cache_order.clear();
+            self.page_cache_clock = 0;
         }
         for (&pgno, (frame_idx, page)) in &commit.pages {
             self.wal_frame_index.insert(pgno, *frame_idx);
@@ -607,7 +607,9 @@ impl WalDbReader {
     /// frame, or on-demand from the kept-open base `.db` file.
     pub fn read_page(&mut self, pgno: u32) -> Result<Arc<[u8; PAGE_SIZE]>> {
         ensure!(pgno >= 1, "SQLite page numbers are 1-based");
-        if let Some(p) = self.page_cache.get(&pgno) {
+        if let Some((tick, p)) = self.page_cache.get_mut(&pgno) {
+            self.page_cache_clock = self.page_cache_clock.wrapping_add(1);
+            *tick = self.page_cache_clock;
             return Ok(Arc::clone(p));
         }
 
@@ -878,17 +880,23 @@ impl WalDbReader {
     }
 
     fn insert_page_cache(&mut self, pgno: u32, page: Arc<[u8; PAGE_SIZE]>) {
+        self.page_cache_clock = self.page_cache_clock.wrapping_add(1);
+        let tick = self.page_cache_clock;
         if let std::collections::hash_map::Entry::Occupied(mut e) = self.page_cache.entry(pgno) {
-            e.insert(page);
+            e.insert((tick, page));
             return;
         }
-        if self.page_cache_order.len() >= PAGE_CACHE_CAPACITY {
-            if let Some(evict) = self.page_cache_order.pop_front() {
+        if self.page_cache.len() >= PAGE_CACHE_CAPACITY {
+            let evict = self
+                .page_cache
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(&k, _)| k);
+            if let Some(evict) = evict {
                 self.page_cache.remove(&evict);
             }
         }
-        self.page_cache.insert(pgno, page);
-        self.page_cache_order.push_back(pgno);
+        self.page_cache.insert(pgno, (tick, page));
     }
 
     fn reload_schemas(&mut self) -> Result<()> {
