@@ -1286,6 +1286,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
               <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
                 {g.list.map((it, idx) => {
                   const key = `${it.message_id}-${it.filename || it.link_title || idx}`;
+                  const isArticleLink = infoTab === 'link' && Boolean(it.article_id);
                   const isExternalLink = infoTab === 'link' && !it.article_id && Boolean(it.link_url);
                   const rawTitle = it.filename || stripLinkCardPrefix(it.link_title) || '链接';
                   const displayTitle =
@@ -1317,19 +1318,38 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
                       )}
                     </>
                   );
-                  if (isExternalLink) {
+                  if (isExternalLink || isArticleLink) {
                     return (
-                      <a
-                        key={key}
-                        href={it.link_url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        title={it.link_url}
-                        class="room-item"
-                        style={{ padding: '8px 10px', background: 'var(--card)', boxShadow: 'var(--ring-soft)' }}
-                      >
-                        {inner}
-                      </a>
+                      <div key={key} class="info-link-row">
+                        {isExternalLink ? (
+                          <a
+                            href={it.link_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title={it.link_url}
+                            class="info-link-main"
+                          >
+                            {inner}
+                          </a>
+                        ) : (
+                          <button
+                            type="button"
+                            class="info-link-main"
+                            onClick={() => navigate(`/articles/${it.article_id}`)}
+                          >
+                            {inner}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          class="info-link-locate"
+                          title="定位到原消息"
+                          aria-label="定位到原消息"
+                          onClick={() => openRoom(roomId, it.message_id)}
+                        >
+                          <MessageSquare size={14} aria-hidden="true" />
+                        </button>
+                      </div>
                     );
                   }
                   return (
@@ -1338,10 +1358,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
                       type="button"
                       class="room-item"
                       style={{ padding: '8px 10px', background: 'var(--card)', boxShadow: 'var(--ring-soft)' }}
-                      onClick={() => {
-                        if (it.article_id) navigate(`/articles/${it.article_id}`);
-                        else openRoom(roomId, it.message_id);
-                      }}
+                      onClick={() => openRoom(roomId, it.message_id)}
                     >
                       {inner}
                     </button>
