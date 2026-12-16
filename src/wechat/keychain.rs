@@ -9,6 +9,8 @@ use std::{
 use anyhow::{bail, ensure, Context, Result};
 
 const KEYCHAIN_SERVICE: &str = "wx-db.wechat-key";
+const SYNC_TOKEN_SERVICE: &str = "wx-db.sync-token";
+const SYNC_TOKEN_ACCOUNT: &str = "default";
 
 /// Parse a 64-character hexadecimal string into a 32-byte WeChat SQLCipher raw key.
 pub fn parse_raw_key(hex_str: &str) -> Result<[u8; 32]> {
@@ -116,4 +118,90 @@ pub fn load_key(account: &str) -> Result<[u8; 32]> {
         let _ = (KEYCHAIN_SERVICE, acct);
         bail!("set WX_DB_WECHAT_KEY environment variable on non-macOS hosts");
     }
+}
+
+/// Store the HTTP sync bearer token (`WX_DB_SYNC_TOKEN`) in macOS Keychain via `security -i`
+/// so the secret never appears in process `argv`.
+pub fn store_sync_token(token: &str) -> Result<()> {
+    let trimmed = token.trim();
+    ensure!(!trimmed.is_empty(), "sync token must not be empty");
+    ensure!(
+        !trimmed.contains(['\r', '\n']),
+        "sync token must not contain newlines"
+    );
+    #[cfg(target_os = "macos")]
+    {
+        let mut child = Command::new("security")
+            .arg("-i")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("failed to invoke macOS `security` CLI")?;
+        {
+            let mut stdin = child
+                .stdin
+                .take()
+                .context("failed to open stdin for `security -i`")?;
+            writeln!(
+                stdin,
+                "add-generic-password -U -s {SYNC_TOKEN_SERVICE} -a {SYNC_TOKEN_ACCOUNT} -w {trimmed}"
+            )?;
+        }
+        let out = child
+            .wait_with_output()
+            .context("failed to wait for macOS `security` CLI")?;
+        ensure!(
+            out.status.success(),
+            "macOS Keychain `security -i` exited with {}",
+            out.status
+        );
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (SYNC_TOKEN_SERVICE, SYNC_TOKEN_ACCOUNT);
+        bail!("Keychain storage is only supported on macOS; set WX_DB_SYNC_TOKEN env var instead");
+    }
+}
+
+/// Resolve the HTTP sync token from explicit CLI arg, `WX_DB_SYNC_TOKEN` env var, or macOS
+/// Keychain (`wx-db.sync-token`). Returns `Ok(String::new())` if none is configured (allowed
+/// for local `--no-auth` servers; authenticated servers will return 401).
+pub fn resolve_sync_token(cli_token: Option<&str>) -> String {
+    if let Some(t) = cli_token.map(str::trim).filter(|t| !t.is_empty()) {
+        return t.to_string();
+    }
+    if let Ok(t) = env::var("WX_DB_SYNC_TOKEN") {
+        let trimmed = t.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("security")
+            .args([
+                "find-generic-password",
+                "-w",
+                "-s",
+                SYNC_TOKEN_SERVICE,
+                "-a",
+                SYNC_TOKEN_ACCOUNT,
+            ])
+            .output()
+        {
+            if out.status.success() {
+                if let Ok(s) = String::from_utf8(out.stdout) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        return trimmed.to_string();
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (SYNC_TOKEN_SERVICE, SYNC_TOKEN_ACCOUNT);
+    String::new()
 }

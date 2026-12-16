@@ -4,9 +4,6 @@ import Security
 /// Persisted non-secret collector & remote settings stored in `gui-config.json`.
 struct AppConfig: Codable, Equatable, Sendable {
     var apiBaseURL: String
-    var sshHost: String
-    var remoteRoot: String
-    var remoteBin: String
     var wechatDir: String
     var wxid: String
     var account: String
@@ -19,16 +16,13 @@ struct AppConfig: Codable, Equatable, Sendable {
     var flushIntervalSeconds: Int
 
     enum CodingKeys: String, CodingKey {
-        case apiBaseURL, sshHost, remoteRoot, remoteBin, wechatDir, wxid, account, spoolDir
+        case apiBaseURL, wechatDir, wxid, account, spoolDir
         case syncIntervalSeconds, autoSyncEnabled
         case realtimeEnabled, maxMemorySpoolMiB, spillAfterSeconds, flushIntervalSeconds
     }
 
     init(
         apiBaseURL: String,
-        sshHost: String,
-        remoteRoot: String,
-        remoteBin: String,
         wechatDir: String,
         wxid: String,
         account: String,
@@ -41,9 +35,6 @@ struct AppConfig: Codable, Equatable, Sendable {
         flushIntervalSeconds: Int = 5
     ) {
         self.apiBaseURL = apiBaseURL
-        self.sshHost = sshHost
-        self.remoteRoot = remoteRoot
-        self.remoteBin = remoteBin
         self.wechatDir = wechatDir
         self.wxid = wxid
         self.account = account
@@ -60,9 +51,6 @@ struct AppConfig: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = AppConfig.defaultConfig()
         apiBaseURL = try c.decodeIfPresent(String.self, forKey: .apiBaseURL) ?? d.apiBaseURL
-        sshHost = try c.decodeIfPresent(String.self, forKey: .sshHost) ?? d.sshHost
-        remoteRoot = try c.decodeIfPresent(String.self, forKey: .remoteRoot) ?? d.remoteRoot
-        remoteBin = try c.decodeIfPresent(String.self, forKey: .remoteBin) ?? d.remoteBin
         wechatDir = try c.decodeIfPresent(String.self, forKey: .wechatDir) ?? d.wechatDir
         wxid = try c.decodeIfPresent(String.self, forKey: .wxid) ?? d.wxid
         account = try c.decodeIfPresent(String.self, forKey: .account) ?? d.account
@@ -80,10 +68,7 @@ struct AppConfig: Codable, Equatable, Sendable {
         let env = ProcessInfo.processInfo.environment
         let detected = discoverWeChatAccount(home: home)
         return AppConfig(
-            apiBaseURL: env["WX_DB_API_URL"] ?? "http://127.0.0.1:8787",
-            sshHost: env["WX_DB_SSH_HOST"] ?? "",
-            remoteRoot: env["WX_DB_REMOTE_ROOT"] ?? "/data/wx-db",
-            remoteBin: env["WX_DB_REMOTE_BIN"] ?? "/usr/local/bin/wx-db",
+            apiBaseURL: env["WX_DB_SERVER_URL"] ?? env["WX_DB_API_URL"] ?? "http://127.0.0.1:8787",
             wechatDir: env["WX_DB_WECHAT_DIR"] ?? detected.dir,
             wxid: env["WX_DB_WXID"] ?? detected.wxid,
             account: env["WX_DB_ACCOUNT"] ?? "personal",
@@ -142,9 +127,9 @@ struct AppConfig: Codable, Equatable, Sendable {
     }
 }
 
-/// Keychain storage for the remote HTTP API Bearer token (never persisted in plaintext JSON).
+/// Keychain storage for the least-privilege HTTPS sync Bearer token (`WX_DB_SYNC_TOKEN`).
 enum KeychainStore {
-    private static let service = "wx-db.api-token"
+    private static let service = "wx-db.sync-token"
     private static let account = "default"
 
     static func loadToken() -> String {

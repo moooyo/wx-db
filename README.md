@@ -7,7 +7,7 @@ A local-first, single-owner personal WeChat archive built in Rust (`#![forbid(un
 ## Highlights
 
 - **Single-file normalized SQLite + immutable `objects/`**: 18 `STRICT` tables, WAL mode, zero always-on write daemons, single POSIX `write.lock`.
-- **Read-only macOS WeChat 4.2.1 collector**: APFS copy-on-write cloning, pure-Rust SQLCipher 4.x decryption + WAL patching, V1/V2/XOR `.dat` & WXGF HEVC media decoding, and crash-safe two-step sync (`rsync` + `ssh wx-db ingest`).
+- **Read-only macOS WeChat 4.2.1 collector**: Pure-RAM SQLCipher 4.x decryption & commit-ordered WAL B-tree tailing (zero temp DB writes), V1/V2/XOR `.dat` & WXGF HEVC media decoding, and crash-safe HTTPS/2 sync (`POST /api/sync/ingest-stream` + blob deduplication + resumable 8 MiB chunked uploads).
 - **Complete display & social context**: Contact/group avatars, group owners & full member lists (with shared-group lookup), group announcements, friend labels, contact signatures/regions, pinned sessions, transfer/red-envelope status badges, offline emoticon packs/originals, group solitaires, friend requests, and Moments timeline + likes/comments/notifications.
 - **Offline official-account reader**: Polite allowlisted article solidification (`chksm`-preserving URLs, local `/blob/<sha256>` image rewriting) plus drag-and-drop `.mhtml` import for captcha-blocked posts.
 - **Playable media & local AI search**: Built-in `silk-v3-decoder` + `ffmpeg` lazy transcoding (WeChat SILK voice -> Ogg Opus, WXGF HEVC -> WebP) and an internal Docker sidecar (`wx-db-enrich`) providing offline `whisper.cpp` voice transcription and `RapidOCR` image OCR.
@@ -47,8 +47,9 @@ exec docker exec -i wx-db wx-db "$@"
 cargo build --release --locked
 install -m 755 target/release/wx-db ~/.local/bin/wx-db
 
-# Store your 64-hex WeChat 4.2.1 database raw key in macOS Keychain
+# Store your 64-hex WeChat 4.2.1 database raw key and HTTPS sync token in macOS Keychain
 wx-db wechat key-set --account personal
+wx-db wechat sync-token-set
 
 # Run read-only diagnostics (verifies DB decryption and V2 media key discovery)
 wx-db wechat doctor \
@@ -56,15 +57,13 @@ wx-db wechat doctor \
   --account personal \
   --wxid <your_wxid>
 
-# Run an incremental sync to your Linux archive host
+# Run an incremental HTTPS/2 sync to your Linux archive server
 wx-db wechat sync \
   --wechat-dir "$HOME/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/<account_dir>" \
   --account personal \
   --wxid <your_wxid> \
   --spool "$HOME/Library/Application Support/wx-db" \
-  --ssh-host <ssh-host> \
-  --remote-root /data/wx-db \
-  --remote-bin /usr/local/bin/wx-db
+  --server https://wx.example.com
 ```
 
 For automatic background sync on login, customize [ops/launchd/com.wx-db.sync.plist](ops/launchd/com.wx-db.sync.plist), copy it to `~/Library/LaunchAgents/com.wx-db.sync.plist`, grant **Full Disk Access** to `~/.local/bin/wx-db` in macOS *System Settings -> Privacy & Security -> Full Disk Access* (required by macOS TCC to read `~/Library/Containers/com.tencent.xinWeChat/`), and load it with:
@@ -84,9 +83,11 @@ All commands accept `--root <dir>` (default `.`; inside Docker, `ENTRYPOINT` set
 - `wx-db ingest [file|-]` — monotonically ingest JSONL records from a file or stdin and sync Tantivy.
 - `wx-db status` — print archive health, counts, and verify/backup timestamps as JSON.
 - `wx-db wechat key-set --account <name>` — store the 64-hex WeChat DB key in macOS Keychain.
+- `wx-db wechat sync-token-set` — store `WX_DB_SYNC_TOKEN` in macOS Keychain for HTTPS sync.
 - `wx-db wechat doctor --wechat-dir <dir> --account <name> --wxid <wxid>` — read-only decryption & media-key check.
 - `wx-db wechat collect --wechat-dir <dir> --account <name> --wxid <wxid> --state <json> [--since <ts>]` — standalone single-Mac collect directly into `--root`.
-- `wx-db wechat sync --wechat-dir <dir> --account <name> --wxid <wxid> --spool <dir> --ssh-host <host> --remote-root <dir> [--remote-bin <path>] [--since <ts>]` — two-step Mac -> Linux sync.
+- `wx-db wechat sync --wechat-dir <dir> --account <name> --wxid <wxid> --spool <dir> --server <url> [--sync-token <tok>] [--since <ts>]` — pure-RAM HTTPS/2 incremental sync (with disk spillover recovery).
+- `wx-db wechat watch --wechat-dir <dir> --account <name> --wxid <wxid> [--spool <dir>] [--server <url>] [--sync-token <tok>]` — sub-second WAL B-tree realtime watcher with memory-first HTTPS/2 delivery.
 
 ### Articles, Emoticons & Local AI Enrichment
 - `wx-db fetch-articles [--limit 20] [--min-delay-ms 2000] [--max-delay-ms 5000]` — politely download pending/partial official-account articles and images.
@@ -96,7 +97,7 @@ All commands accept `--root <dir>` (default `.`; inside Docker, `ENTRYPOINT` set
 - `wx-db reparse-messages` — re-parse rich XML message text and backfill missing `chksm` signatures on existing article URLs.
 
 ### Search, Reading & Annotations
-- `wx-db web [--bind 127.0.0.1:8787] [--token <secret>] [--no-auth]` — start the local read-only-first Web UI and HTTP JSON API (requires `--token` / `WX_DB_API_TOKEN` by default unless `--no-auth` is passed).
+- `wx-db web [--bind 127.0.0.1:8787] [--token <secret>] [--sync-token <secret>] [--no-auth]` — start the HTTP/2 backend server: Web UI, read API (`WX_DB_API_TOKEN`), and `/api/sync/*` ingestion API (`WX_DB_SYNC_TOKEN`) backed by an in-process Single-Writer Actor.
 - `wx-db search <query> [--room <id>] [--sender <handle>] [--after <ts>] [--before <ts>] [--kind <body|ocr|voice|forward>] [--has-image] [--same-image] [--exclude <terms>] [--limit 30] [--relevance]` — search messages via Tantivy.
 - `wx-db article-search <query> [--publisher <id>] [--limit 20] [--relevance]` — search captured articles.
 - `wx-db context <message_id> [--before 20] [--after 20]` — print surrounding conversation rows.

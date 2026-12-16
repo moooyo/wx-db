@@ -1,5 +1,6 @@
-//! macOS WeChat 4.2.1 collector: plain-file spool (`state.json` + transient `outbox/` + `staged/`),
-//! read-only `doctor`, standalone `collect`, and `rsync` + `ssh wx-db ingest` two-step `sync`.
+//! macOS WeChat 4.2.1 collector: memory-first spool with disk spillover (`state.json` +
+//! transient `outbox/` + `staged/`), read-only `doctor`, standalone `collect`, and
+//! HTTPS/2 backend `sync` / `watch`.
 pub mod crypto;
 pub mod emoticons;
 pub mod extract;
@@ -17,10 +18,9 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use fs4::FileExt;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -95,8 +95,8 @@ impl Default for CollectorState {
     }
 }
 
-/// Maximum total blob payload size streamed directly over SSH (`ingest-stream`) in `sync_to_remote`
-/// without touching local `staged/` or `outbox/` on disk. Larger backfills spill to disk + `rsync`.
+/// Maximum total blob payload size delivered straight from RAM in `sync_to_remote` without
+/// touching local `staged/` or `outbox/` on disk. Larger backfills spill to disk spool first.
 const DIRECT_STREAM_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Serialize)]
@@ -403,119 +403,33 @@ pub struct SyncReport {
     pub batches_delivered: usize,
 }
 
-fn drain_disk_outbox_locked(
-    spool_dir: &Path,
-    ssh_host: &str,
-    remote_root: &str,
-    remote_bin: &str,
-) -> Result<usize> {
-    let outbox_dir = spool_dir.join("outbox");
-    let staged_dir = spool_dir.join("staged");
-    if !outbox_dir.is_dir() {
-        return Ok(0);
-    }
-
-    let mut batches: Vec<PathBuf> = fs::read_dir(&outbox_dir)?
-        .filter_map(|e| e.ok().map(|x| x.path()))
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
-        .collect();
-    batches.sort();
-    if batches.is_empty() {
-        return Ok(0);
-    }
-
-    // Step 1: rsync staged blobs using --size-only --partial-dir=.rsync-partial --compare-dest=../objects/.
-    if staged_dir.is_dir() && dir_has_files(&staged_dir) {
-        let src_arg = format!("{}/", staged_dir.display());
-        let dst_arg = format!("{ssh_host}:{}/incoming/", remote_root.trim_end_matches('/'));
-        let out = Command::new("rsync")
-            .args([
-                "-a",
-                "--size-only",
-                "--partial-dir=.rsync-partial",
-                "--compare-dest=../objects/",
-                "--",
-            ])
-            .arg(&src_arg)
-            .arg(&dst_arg)
-            .output()
-            .context("failed to execute `rsync`")?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let detail = stderr.trim();
-            bail!(
-                "rsync exited with {} ({}); keeping local spool untouched for next retry",
-                out.status,
-                detail.chars().take(400).collect::<String>()
-            );
-        }
-    }
-
-    // Step 2: pipe each outbox JSONL batch into `ssh <host> wx-db --root <remote_root> ingest`.
-    let remote_cmd = format!(
-        "{} --root {} ingest",
-        shell_single_quote(remote_bin),
-        shell_single_quote(remote_root)
-    );
-    let mut delivered = 0usize;
-    for batch in &batches {
-        let input = File::open(batch)?;
-        let out = Command::new("ssh")
-            .args(["-T", "-o", "BatchMode=yes", "--", ssh_host, &remote_cmd])
-            .stdin(Stdio::from(input))
-            .output()
-            .context("failed to execute `ssh`")?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let detail = stderr.trim();
-            bail!(
-                "remote ingest failed for {} ({}: {}); keeping remaining spool for retry",
-                batch.display(),
-                out.status,
-                detail.chars().take(400).collect::<String>()
-            );
-        }
-        fs::remove_file(batch)?;
-        delivered += 1;
-    }
-
-    // Step 3: all outbox batches committed cleanly on Linux -> empty transient staged/ directory.
-    if staged_dir.is_dir() {
-        let _ = fs::remove_dir_all(&staged_dir);
-        let _ = fs::create_dir_all(&staged_dir);
-    }
-
-    Ok(delivered)
-}
-
-/// Mac -> Linux incremental sync with zero-disk-write fast path:
+/// Mac -> Linux incremental sync over HTTPS/2 with zero-disk-write fast path:
 /// 1. Drains any prior disk-spilled `outbox/*.jsonl` batches first (strict chronological order).
-/// 2. Extracts changed shards strictly in RAM via `sqlite3_deserialize`.
-/// 3. Streams `(staged_blobs, records)` directly over SSH (`wx-db ingest-stream`, zero local
+/// 2. Extracts changed shards strictly in RAM via `WalDbReader` / in-memory SQLite.
+/// 3. Delivers `(staged_blobs, records)` directly over HTTPS (`HttpSyncTransport`, zero local
 ///    `staged/` or `outbox/` writes) whenever total blobs <= 64 MiB and remote is reachable;
-///    automatically falls back to durable disk `staged/` + `outbox/` + `rsync` on offline error
-///    or oversized backfill batches.
+///    automatically spills to durable disk `staged/` + `outbox/` on offline error or oversized
+///    backfill batches (> 64 MiB).
 #[allow(clippy::too_many_arguments)]
 pub fn sync_to_remote(
     wechat_dir: &Path,
     wxid: &str,
     raw_key: &[u8; 32],
     spool_dir: &Path,
-    ssh_host: &str,
-    remote_root: &str,
-    remote_bin: &str,
+    server_url: &str,
+    sync_token: &str,
     since_ts: Option<i64>,
 ) -> Result<SyncReport> {
-    let ssh_host = validate_ssh_host(ssh_host)?;
-    let remote_root = validate_remote_path(remote_root, "remote_root")?;
-    let remote_bin = validate_remote_path(remote_bin, "remote_bin")?;
+    use spool::SpoolTransport as _;
 
+    let mut transport = spool::HttpSyncTransport::new(server_url, sync_token)?;
     fs::create_dir_all(spool_dir)?;
-    let _lock = lock_spool(spool_dir)?;
 
     // Drain any previously spilled disk batches first to preserve chronological ordering.
-    let mut delivered = drain_disk_outbox_locked(spool_dir, ssh_host, remote_root, remote_bin)?;
+    // (`deliver_disk_spool` acquires `collect.lock` internally.)
+    let mut delivered = transport.deliver_disk_spool(spool_dir)?;
 
+    let _lock = lock_spool(spool_dir)?;
     let state_path = spool_dir.join("state.json");
     let state_existed = state_path.exists();
     let mut state = CollectorState::load(&state_path)?;
@@ -539,15 +453,12 @@ pub fn sync_to_remote(
         });
     }
 
-    // Fast path: stream directly over SSH ControlMaster -> `wx-db ingest-stream` with ZERO local
-    // `staged/` or `outbox/` writes on SSD!
+    // Fast path: deliver directly over HTTPS/2 without writing local `staged/` or `outbox/`.
     if total_blob_bytes <= DIRECT_STREAM_MAX_BYTES {
         let mut records_json = Vec::with_capacity(extracted.records.len());
         for rec in &extracted.records {
             records_json.push(serde_json::to_vec(rec)?);
         }
-        let mut transport = spool::SshStreamTransport::new(ssh_host, remote_root, remote_bin)?;
-        use spool::SpoolTransport as _;
         match transport.deliver_memory_batch_raw(&extracted.staged_blobs, &records_json) {
             Ok(()) => {
                 state.save_if_dirty(&state_path, Some(&prev_state), state_existed)?;
@@ -562,21 +473,22 @@ pub fn sync_to_remote(
                     batches_delivered: delivered + 1,
                 });
             }
-            Err(stream_err) => {
+            Err(http_err) => {
                 // Offline / transient network error: spill durably to disk spool so nothing is lost.
                 let _ = write_extracted_to_disk_spool(spool_dir, &extracted)?;
                 state.save_if_dirty(&state_path, Some(&prev_state), state_existed)?;
-                return Err(stream_err.context(
-                    "direct SSH stream failed; persisted batch to local disk spool for retry",
+                return Err(http_err.context(
+                    "HTTPS sync failed; persisted batch to local disk spool for retry",
                 ));
             }
         }
     }
 
-    // Large backfill (> 64 MiB of blobs): spill to disk spool and deliver via `rsync --compare-dest`.
+    // Large backfill (> 64 MiB of blobs): spill to disk spool and upload via blob-dedup + chunked API.
     let (blobs_staged, batch_file) = write_extracted_to_disk_spool(spool_dir, &extracted)?;
     state.save_if_dirty(&state_path, Some(&prev_state), state_existed)?;
-    delivered += drain_disk_outbox_locked(spool_dir, ssh_host, remote_root, remote_bin)?;
+    drop(_lock);
+    delivered += transport.deliver_disk_spool(spool_dir)?;
 
     Ok(SyncReport {
         collected: CollectReport {
@@ -602,36 +514,6 @@ pub(crate) fn lock_spool(spool_dir: &Path) -> Result<File> {
     Ok(f)
 }
 
-pub(crate) fn validate_ssh_host(host: &str) -> Result<&str> {
-    let h = host.trim();
-    ensure!(!h.is_empty(), "ssh_host must not be empty");
-    ensure!(
-        !h.starts_with('-'),
-        "ssh_host must not start with '-' (option injection)"
-    );
-    ensure!(
-        h.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@' | ':')),
-        "ssh_host contains disallowed characters"
-    );
-    Ok(h)
-}
-
-pub(crate) fn validate_remote_path<'a>(path: &'a str, field: &str) -> Result<&'a str> {
-    let p = path.trim();
-    ensure!(!p.is_empty(), "{field} must not be empty");
-    ensure!(
-        p.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | '~')),
-        "{field} contains disallowed characters"
-    );
-    Ok(p)
-}
-
-pub(crate) fn shell_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
 pub(crate) fn dir_has_files(dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
@@ -650,15 +532,18 @@ mod sync_validation_tests {
     use super::*;
 
     #[test]
-    fn rejects_ssh_option_and_shell_injection() {
-        assert!(validate_ssh_host("-oProxyCommand=id").is_err());
-        assert!(validate_ssh_host("host;id").is_err());
-        assert!(validate_ssh_host("user@archive-host.local").is_ok());
-
-        assert!(validate_remote_path("/data/wx-db; rm -rf /", "remote_root").is_err());
-        assert!(validate_remote_path("/data/wx-db$(id)", "remote_root").is_err());
-        assert!(validate_remote_path("/data/wx-db", "remote_root").is_ok());
-        assert_eq!(shell_single_quote("/data/wx'db"), "'/data/wx'\\''db'");
+    fn validates_http_and_https_server_urls() {
+        assert!(spool::validate_server_url("").is_err());
+        assert!(spool::validate_server_url("ssh://archive.local").is_err());
+        assert!(spool::validate_server_url("ftp://archive.local").is_err());
+        assert_eq!(
+            spool::validate_server_url("https://wx.example.com/").unwrap(),
+            "https://wx.example.com"
+        );
+        assert_eq!(
+            spool::validate_server_url("http://127.0.0.1:8787").unwrap(),
+            "http://127.0.0.1:8787"
+        );
     }
 
     #[test]

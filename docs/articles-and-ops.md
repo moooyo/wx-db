@@ -111,7 +111,7 @@ Because `wx-db` supports genuine owner deletion across both primary storage and 
 
 | Host | Scheduler | Job | Cadence | Alert Condition |
 |---|---|---|---|---|
-| **Mac** | `launchd` (`StartInterval`) | `wx-db wechat sync` (`collect` + `rsync` + `ssh ingest`) | Every 2–5 min | Consecutive failures > 24 h, or WeChat schema change |
+| **Mac** | `WxDbSync.app` / `launchd` | `wx-db wechat watch` (250ms WAL) + `wx-db wechat sync` (HTTPS/2) | Realtime + every 30 min | Consecutive failures > 24 h, or WeChat schema change |
 | **Linux** | `systemd timer` | `wx-db fetch-articles` | Every 5–10 min | Sustained captcha block or disk headroom low |
 | **Linux** | `systemd timer` | Restic daily backup script | Daily | Backup exit != 0 or `degraded` tag (corrupt blob) |
 | **Linux** | `systemd timer` | `ionice -c3 wx-db verify` | Monthly | Any missing or corrupt original detected |

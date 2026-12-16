@@ -1,38 +1,44 @@
-//! Lightweight local read-only-first HTTP server (`wx-db web`).
+//! Local & self-hosted HTTP/2 backend server (`wx-db web`).
 //!
-//! Opens `archive.db` read-only in WAL mode and holds `SearchReader` (reloading every 60s
-//! and watching symlink swaps). Owner mutations (notes/tags, saved searches, purge, MHTML
-//! upload, article refetch queue) briefly acquire `write.lock` via `ArchiveDb::open`.
-//! Ledger endpoints are strictly read-only (CSV statements are imported via CLI).
+//! Reads use read-only SQLite WAL connections + in-memory `SearchReader` / `ContactIndex`.
+//! All writes — both HTTPS sync ingestion (`/api/sync/*`, protected by least-privilege
+//! `WX_DB_SYNC_TOKEN`) and owner Web UI mutations (annotations, room pinning, saved searches,
+//! MHTML import, purge, protected by `WX_DB_API_TOKEN`) — are serialized through an in-process
+//! Single-Writer Actor (`WriteActor`) that holds a warm `ArchiveDb` connection across bursts and
+//! releases `write.lock` after brief idleness so offline CLI tools never stall.
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
-    io::Write as _,
+    fs::{self, File, OpenOptions},
+    io::{BufReader, Write as _},
     net::SocketAddr,
     path::PathBuf,
     sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 
-use anyhow::Result;
+use anyhow::{bail, ensure, Context, Result};
 use axum::{
     body::{self, Body, Bytes},
-    extract::{Path as AxumPath, Query as AxumQuery, Request, State},
+    extract::{DefaultBodyLimit, Path as AxumPath, Query as AxumQuery, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Json, Response},
-    routing::{get, patch, post},
+    routing::{get, patch, post, put},
     Router,
 };
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
     articles::{import as article_import, render as article_render},
     contacts::ContactIndex,
-    db::{ArchiveDb, ArchivePaths, MessageRow, MomentRow, RoomMatchInfo},
+    db::{ArchiveDb, ArchivePaths, IngestRecord, IngestStats, MessageRow, MomentRow, RoomMatchInfo},
     lexical,
     media::{self, DerivativeCache},
+    objects,
     search::{self, ArticleSearchQuery, MessageSearchQuery, MomentSearchQuery, SearchReader},
+    wechat::spool,
 };
 
 mod embedded_assets {
@@ -55,13 +61,98 @@ const SEARCH_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(5);
 const COMPRESS_MIN_BYTES: usize = 512;
 const COMPRESS_MAX_BYTES: usize = 16 * 1024 * 1024;
 const FACET_TITLES_TOP_N: usize = 64;
+const WRITE_ACTOR_IDLE_RELEASE: Duration = Duration::from_millis(200);
+const MAX_SYNC_BLOB_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_CHUNKED_UPLOAD_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_UPLOAD_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SYNC_STREAM_BYTES: usize = 128 * 1024 * 1024;
+const MAX_SYNC_BATCH_BYTES: usize = 64 * 1024 * 1024;
+const MAX_MISSING_CHECK_SHAS: usize = 10_000;
 
 type ContactDisplayMap = HashMap<String, (String, Option<String>)>;
 type CachedTransfers = ((i64, i64), Arc<Vec<crate::db::TransferRow>>);
+type WriteJob = Box<dyn FnOnce(std::result::Result<&mut ArchiveDb, &str>) + Send + 'static>;
+
+/// Dedicated single-writer OS thread serializing all HTTP mutations and sync commits.
+/// Keeps `ArchiveDb` + `write.lock` warm across back-to-back writes (200ms idle grace), then
+/// releases `write.lock` so offline CLI jobs (`enrich`, `fetch-articles`, `rebuild`, `snapshot`)
+/// can run without blocking.
+#[derive(Clone)]
+struct WriteActor {
+    tx: std::sync::mpsc::SyncSender<WriteJob>,
+}
+
+impl WriteActor {
+    fn spawn(root: PathBuf) -> Result<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<WriteJob>(64);
+        std::thread::Builder::new()
+            .name("wx-db-writer".into())
+            .spawn(move || {
+                let mut db: Option<ArchiveDb> = None;
+                loop {
+                    let job = if db.is_some() {
+                        match rx.recv_timeout(WRITE_ACTOR_IDLE_RELEASE) {
+                            Ok(j) => j,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                db = None;
+                                continue;
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else {
+                        match rx.recv() {
+                            Ok(j) => j,
+                            Err(_) => break,
+                        }
+                    };
+                    if db.is_none() {
+                        match ArchiveDb::open(&root) {
+                            Ok(opened) => db = Some(opened),
+                            Err(e) => {
+                                let msg = format!("{e:#}");
+                                job(Err(&msg));
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(conn) = db.as_mut() {
+                        job(Ok(conn));
+                    }
+                }
+            })
+            .context("failed to spawn wx-db Single-Writer Actor thread")?;
+        Ok(Self { tx })
+    }
+
+    async fn run<T, F>(&self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut ArchiveDb) -> Result<T> + Send + 'static,
+    {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<Result<T>>();
+        let job: WriteJob = Box::new(move |db_res| {
+            let out = match db_res {
+                Ok(db) => f(db),
+                Err(msg) => Err(anyhow::anyhow!("failed to open archive for write: {msg}")),
+            };
+            let _ = reply_tx.send(out);
+        });
+        let tx = self.tx.clone();
+        tokio::task::spawn_blocking(move || tx.send(job))
+            .await
+            .context("write enqueue task panicked")?
+            .map_err(|_| anyhow::anyhow!("Single-Writer Actor thread exited unexpectedly"))?;
+        reply_rx
+            .await
+            .context("Single-Writer Actor dropped reply channel")?
+    }
+}
 
 struct WebState {
     root: PathBuf,
     paths: ArchivePaths,
+    write_actor: WriteActor,
+    upload_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     search: RwLock<Option<SearchReader>>,
     search_refreshed_at: Mutex<Instant>,
     contacts: Mutex<ContactIndex>,
@@ -74,13 +165,19 @@ struct WebState {
     ledger_cache: Mutex<Option<CachedLedger>>,
     derivatives: DerivativeCache,
     api_token: Option<String>,
+    sync_token: Option<String>,
+    no_auth: bool,
     login_failures: Mutex<VecDeque<Instant>>,
     ffmpeg_available: bool,
     silk_decoder_available: bool,
 }
 
 impl WebState {
-    fn open(root: PathBuf, api_token: Option<String>) -> Result<Arc<Self>> {
+    fn open(
+        root: PathBuf,
+        api_token: Option<String>,
+        sync_token: Option<String>,
+    ) -> Result<Arc<Self>> {
         ArchiveDb::ensure_web_read_indexes(&root);
         let paths = ArchivePaths::new(&root);
         // Drain any orphaned `index_dirty` rows left behind by a prior crash between SQLite
@@ -100,6 +197,7 @@ impl WebState {
                 let _ = search::sync_dirty(&mut rw);
             }
         }
+        let write_actor = WriteActor::spawn(root.clone())?;
         let db = ArchiveDb::open_readonly(&root)?;
         let search = SearchReader::open(&paths, &db.meta().archive_uid).ok();
         let contacts = ContactIndex::load(db.conn())?;
@@ -107,14 +205,20 @@ impl WebState {
         let cmap = Arc::new(db.contact_display_map().unwrap_or_default());
         let ord_maps = Arc::new(search::load_ord_maps_fast(&db).unwrap_or_default());
         let self_wxid = db.self_wxid();
-        let cleaned_token = api_token
+        let cleaned_api = api_token
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
+        let cleaned_sync = sync_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        let no_auth = cleaned_api.is_none() && cleaned_sync.is_none();
         let ffmpeg_available = media::tool_available("ffmpeg");
         let silk_decoder_available = media::tool_available("silk-v3-decoder");
         Ok(Arc::new(Self {
             root,
             paths,
+            write_actor,
+            upload_locks: Mutex::new(HashMap::new()),
             search: RwLock::new(search),
             search_refreshed_at: Mutex::new(Instant::now()),
             contacts: Mutex::new(contacts),
@@ -126,11 +230,33 @@ impl WebState {
             #[cfg(feature = "ledger")]
             ledger_cache: Mutex::new(None),
             derivatives: DerivativeCache::default(),
-            api_token: cleaned_token,
+            api_token: cleaned_api,
+            sync_token: cleaned_sync,
+            no_auth,
             login_failures: Mutex::new(VecDeque::new()),
             ffmpeg_available,
             silk_decoder_available,
         }))
+    }
+
+    fn upload_lock(&self, sha256: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.upload_locks.lock().expect("upload_locks lock");
+        if guard.len() > 512 {
+            guard.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        guard
+            .entry(sha256.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    async fn after_write(self: &Arc<Self>, refresh_search: bool) {
+        *self.status_cache.lock().await = None;
+        *self.transfers_cache.write().expect("transfers_cache write") = None;
+        if refresh_search {
+            let st = Arc::clone(self);
+            let _ = tokio::task::spawn_blocking(move || st.force_refresh_search()).await;
+        }
     }
 
     fn refresh_search(&self) {
@@ -316,12 +442,22 @@ impl WebState {
 
 /// Build the Axum router without authentication (convenience helper for tests and local loopback).
 pub fn build_router(root: PathBuf) -> Result<Router> {
-    build_router_with_token(root, None)
+    build_router_with_tokens(root, None, None)
 }
 
-/// Build the Axum router with optional bearer/cookie API token authentication.
+/// Build the Axum router with optional bearer/cookie Web API token authentication.
 pub fn build_router_with_token(root: PathBuf, api_token: Option<String>) -> Result<Router> {
-    let state = WebState::open(root, api_token)?;
+    build_router_with_tokens(root, api_token, None)
+}
+
+/// Build the Axum router with independent Web API token (`WX_DB_API_TOKEN`) and least-privilege
+/// sync ingestion token (`WX_DB_SYNC_TOKEN`).
+pub fn build_router_with_tokens(
+    root: PathBuf,
+    api_token: Option<String>,
+    sync_token: Option<String>,
+) -> Result<Router> {
+    let state = WebState::open(root, api_token, sync_token)?;
 
     // Warm complete sender/room ordinal lookup map and transfers cache once in the background
     // so faceted searches and transfer queries stay sub-second even on the first request.
@@ -397,6 +533,34 @@ pub fn build_router_with_token(root: PathBuf, api_token: Option<String>) -> Resu
         .route("/api/annotate", post(api_annotate))
         .route("/api/purge-blob", post(api_purge_blob))
         .route("/api/purge-record", post(api_purge_record))
+        // Sync ingestion API (protected exclusively by `WX_DB_SYNC_TOKEN`; explicit streaming
+        // byte limits enforced per handler instead of Axum's 2 MiB default limit).
+        .route("/api/sync/status", get(api_sync_status))
+        .route(
+            "/api/sync/blobs/missing",
+            post(api_sync_blobs_missing).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route(
+            "/api/sync/blobs/{sha256}",
+            put(api_sync_blob_put).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/api/sync/uploads", post(api_sync_upload_init))
+        .route(
+            "/api/sync/uploads/{sha256}",
+            patch(api_sync_upload_patch).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/api/sync/uploads/{sha256}/complete",
+            post(api_sync_upload_complete),
+        )
+        .route(
+            "/api/sync/ingest-stream",
+            post(api_sync_ingest_stream).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/api/sync/batch",
+            post(api_sync_batch).layer(DefaultBodyLimit::disable()),
+        )
         .fallback(get(spa_fallback))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -599,14 +763,27 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
 }
 
 /// Start `wx-db web` on a local loopback or LAN address (default `127.0.0.1:8787`).
-pub async fn serve(root: PathBuf, bind: SocketAddr, api_token: Option<String>) -> Result<()> {
-    let auth_on = api_token.as_deref().is_some_and(|t| !t.trim().is_empty());
-    let app = build_router_with_token(root, api_token)?;
+pub async fn serve(
+    root: PathBuf,
+    bind: SocketAddr,
+    api_token: Option<String>,
+    sync_token: Option<String>,
+) -> Result<()> {
+    let api_auth_on = api_token.as_deref().is_some_and(|t| !t.trim().is_empty());
+    let sync_auth_on = sync_token.as_deref().is_some_and(|t| !t.trim().is_empty());
+    let app = build_router_with_tokens(root, api_token, sync_token)?;
     let listener = tokio::net::TcpListener::bind(bind).await?;
     eprintln!(
-        "wx-db web listening on http://{} (token auth: {})",
+        "wx-db web listening on http://{} (web token auth: {}, sync API: {})",
         listener.local_addr()?,
-        if auth_on { "enabled" } else { "disabled" }
+        if api_auth_on { "enabled" } else { "disabled" },
+        if sync_auth_on {
+            "enabled (WX_DB_SYNC_TOKEN)"
+        } else if !api_auth_on {
+            "enabled (--no-auth)"
+        } else {
+            "disabled (set WX_DB_SYNC_TOKEN)"
+        }
     );
     axum::serve(listener, app).await?;
     Ok(())
@@ -682,11 +859,66 @@ fn extract_request_token(headers: &HeaderMap) -> Option<&str> {
     None
 }
 
+fn extract_sync_token(headers: &HeaderMap) -> Option<&str> {
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        let trimmed = auth.trim();
+        if let Some(tok) = trimmed
+            .strip_prefix("Bearer ")
+            .or_else(|| trimmed.strip_prefix("bearer "))
+        {
+            let tok = tok.trim();
+            if !tok.is_empty() {
+                return Some(tok);
+            }
+        }
+    }
+    if let Some(tok) = headers.get("x-sync-token").and_then(|v| v.to_str().ok()) {
+        let tok = tok.trim();
+        if !tok.is_empty() {
+            return Some(tok);
+        }
+    }
+    None
+}
+
 async fn auth_middleware(State(st): State<Arc<WebState>>, req: Request, next: Next) -> Response {
+    if st.no_auth {
+        return next.run(req).await;
+    }
+    let path = req.uri().path();
+
+    // Least-privilege isolation: `/api/sync/*` ONLY accepts `WX_DB_SYNC_TOKEN` (never browser
+    // cookies or `WX_DB_API_TOKEN`), and fails closed with 503 if `WX_DB_SYNC_TOKEN` is unset.
+    if path.starts_with("/api/sync/") {
+        let Some(expected_sync) = st.sync_token.as_deref() else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sync API disabled: set WX_DB_SYNC_TOKEN",
+            )
+                .into_response();
+        };
+        if let Some(provided) = extract_sync_token(req.headers()) {
+            if constant_time_eq(expected_sync.as_bytes(), provided.as_bytes()) {
+                return next.run(req).await;
+            }
+        }
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static("Bearer realm=\"wx-db-sync\""),
+            )],
+            "unauthorized",
+        )
+            .into_response();
+    }
+
     let Some(expected) = st.api_token.as_deref() else {
         return next.run(req).await;
     };
-    let path = req.uri().path();
     let is_protected = path.starts_with("/api/") || path.starts_with("/blob/");
     if !is_protected
         || path == "/api/auth/status"
@@ -1031,22 +1263,21 @@ async fn api_room_pin(
     AxumPath(room_id): AxumPath<String>,
     Json(body): Json<RoomPinBody>,
 ) -> Response {
-    run_blocking(move || {
-        let res = (|| -> Result<Option<i64>> {
-            let mut db = ArchiveDb::open(&st.root)?;
-            db.set_room_pinned(&room_id, body.pinned)
-        })();
-        match res {
-            Ok(pinned_ts) => Json(serde_json::json!({
-                "ok": true,
-                "room_id": room_id,
-                "pinned_ts": pinned_ts,
-            }))
-            .into_response(),
-            Err(e) => err_resp(e),
-        }
-    })
-    .await
+    let rid = room_id.clone();
+    let pinned = body.pinned;
+    let res = st
+        .write_actor
+        .run(move |db| db.set_room_pinned(&rid, pinned))
+        .await;
+    match res {
+        Ok(pinned_ts) => Json(serde_json::json!({
+            "ok": true,
+            "room_id": room_id,
+            "pinned_ts": pinned_ts,
+        }))
+        .into_response(),
+        Err(e) => err_resp(e),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1575,9 +1806,9 @@ async fn api_saved_searches_create(
     State(st): State<Arc<WebState>>,
     Json(body): Json<SavedSearchCreateBody>,
 ) -> Response {
-    run_blocking(move || {
-        let res = (|| -> Result<serde_json::Value> {
-            let mut db = ArchiveDb::open(&st.root)?;
+    let res = st
+        .write_actor
+        .run(move |db| {
             let fjson = serde_json::to_string(&body.filters)?;
             let row = db.create_saved_search(&body.name, &body.q, &fjson)?;
             Ok(serde_json::json!({
@@ -1588,13 +1819,12 @@ async fn api_saved_searches_create(
                 "last_seen_ts": row.last_seen_ts,
                 "new_count": 0,
             }))
-        })();
-        match res {
-            Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
-            Err(e) => err_resp(e),
-        }
-    })
-    .await
+        })
+        .await;
+    match res {
+        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Err(e) => err_resp(e),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1608,9 +1838,9 @@ async fn api_saved_searches_update(
     AxumPath(id): AxumPath<i64>,
     Json(body): Json<SavedSearchUpdateBody>,
 ) -> Response {
-    run_blocking(move || {
-        let res = (|| -> Result<serde_json::Value> {
-            let mut db = ArchiveDb::open(&st.root)?;
+    let res = st
+        .write_actor
+        .run(move |db| {
             let row = db.update_saved_search(id, body.name.as_deref(), body.last_seen_ts)?;
             let filters: SavedSearchFilters =
                 serde_json::from_str(&row.filters_json).unwrap_or_default();
@@ -1622,31 +1852,27 @@ async fn api_saved_searches_update(
                 "last_seen_ts": row.last_seen_ts,
                 "new_count": 0,
             }))
-        })();
-        match res {
-            Ok(v) => Json(v).into_response(),
-            Err(e) => not_found_resp(e),
-        }
-    })
-    .await
+        })
+        .await;
+    match res {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => not_found_resp(e),
+    }
 }
 
 async fn api_saved_searches_delete(
     State(st): State<Arc<WebState>>,
     AxumPath(id): AxumPath<i64>,
 ) -> Response {
-    run_blocking(move || {
-        let res = (|| -> Result<bool> {
-            let mut db = ArchiveDb::open(&st.root)?;
-            db.delete_saved_search(id)
-        })();
-        match res {
-            Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
-            Ok(false) => (StatusCode::NOT_FOUND, "saved search not found").into_response(),
-            Err(e) => err_resp(e),
-        }
-    })
-    .await
+    let res = st
+        .write_actor
+        .run(move |db| db.delete_saved_search(id))
+        .await;
+    match res {
+        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, "saved search not found").into_response(),
+        Err(e) => err_resp(e),
+    }
 }
 
 async fn api_tags(State(st): State<Arc<WebState>>) -> Response {
@@ -1881,32 +2107,26 @@ async fn api_article_refetch(
     State(st): State<Arc<WebState>>,
     AxumPath(id): AxumPath<i64>,
 ) -> Response {
-    run_blocking(move || {
-        let res = (|| -> Result<bool> {
-            let mut db = ArchiveDb::open(&st.root)?;
-            db.queue_article_refetch(id)
-        })();
-        match res {
-            Ok(queued) => Json(serde_json::json!({ "queued": queued })).into_response(),
-            Err(e) => err_resp(e),
-        }
-    })
-    .await
+    let res = st
+        .write_actor
+        .run(move |db| db.queue_article_refetch(id))
+        .await;
+    match res {
+        Ok(queued) => Json(serde_json::json!({ "queued": queued })).into_response(),
+        Err(e) => err_resp(e),
+    }
 }
 
 async fn api_article_import_mhtml(State(st): State<Arc<WebState>>, body: Bytes) -> Response {
-    run_blocking(move || {
-        let res = (|| -> Result<article_import::ArticleImportReport> {
-            let mut db = ArchiveDb::open(&st.root)?;
-            article_import::import_bytes(&mut db, &body, true, None, None, true)
-        })();
-        st.force_refresh_search();
-        match res {
-            Ok(v) => Json(v).into_response(),
-            Err(e) => err_resp(e),
-        }
-    })
-    .await
+    let res = st
+        .write_actor
+        .run(move |db| article_import::import_bytes(db, &body, true, None, None, true))
+        .await;
+    st.after_write(true).await;
+    match res {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err_resp(e),
+    }
 }
 
 // ============================================================================
@@ -3415,21 +3635,20 @@ struct AnnotateBody {
 }
 
 async fn api_annotate(State(st): State<Arc<WebState>>, Json(body): Json<AnnotateBody>) -> Response {
-    run_blocking(move || {
-        let res = (|| -> Result<()> {
-            let mut db = ArchiveDb::open(&st.root)?;
+    let res = st
+        .write_actor
+        .run(move |db| {
             let note_arg = body.note.as_ref().map(|opt| opt.as_deref());
             db.set_annotation(&body.kind, body.id, note_arg, body.tags.as_deref())?;
-            search::sync_dirty(&db)?;
+            search::sync_dirty(db)?;
             Ok(())
-        })();
-        st.force_refresh_search();
-        match res {
-            Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
-            Err(e) => err_resp(e),
-        }
-    })
-    .await
+        })
+        .await;
+    st.after_write(true).await;
+    match res {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => err_resp(e),
+    }
 }
 
 #[derive(Deserialize)]
@@ -3443,21 +3662,21 @@ async fn api_purge_blob(
     State(st): State<Arc<WebState>>,
     Json(body): Json<PurgeBlobBody>,
 ) -> Response {
-    run_blocking(move || {
-        let res = (|| -> Result<_> {
-            let mut db = ArchiveDb::open(&st.root)?;
+    let res = st
+        .write_actor
+        .run(move |db| {
             db.purge_blob(
                 &body.sha256,
                 body.reason.as_deref().unwrap_or("owner purge"),
                 body.block_rescan.unwrap_or(true),
             )
-        })();
-        match res {
-            Ok(v) => Json(v).into_response(),
-            Err(e) => err_resp(e),
-        }
-    })
-    .await
+        })
+        .await;
+    st.after_write(false).await;
+    match res {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err_resp(e),
+    }
 }
 
 #[derive(Deserialize)]
@@ -3471,23 +3690,584 @@ async fn api_purge_record(
     State(st): State<Arc<WebState>>,
     Json(body): Json<PurgeRecordBody>,
 ) -> Response {
-    run_blocking(move || {
-        let res = (|| -> Result<_> {
-            let mut db = ArchiveDb::open(&st.root)?;
+    let res = st
+        .write_actor
+        .run(move |db| {
             let rep = db.purge_record(
                 &body.kind,
                 body.id,
                 body.block_rescan.unwrap_or(true),
                 false,
             )?;
-            search::sync_dirty(&db)?;
+            search::sync_dirty(db)?;
             Ok(rep)
-        })();
-        st.force_refresh_search();
-        match res {
-            Ok(v) => Json(v).into_response(),
-            Err(e) => err_resp(e),
+        })
+        .await;
+    st.after_write(true).await;
+    match res {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err_resp(e),
+    }
+}
+
+// ============================================================================
+// HTTPS Sync Ingestion API (`/api/sync/*`, protected by `WX_DB_SYNC_TOKEN`)
+// ============================================================================
+
+async fn api_sync_status(State(st): State<Arc<WebState>>) -> Response {
+    api_status(State(st)).await
+}
+
+#[derive(Deserialize)]
+struct SyncBlobsMissingBody {
+    sha256: Vec<String>,
+}
+
+async fn api_sync_blobs_missing(
+    State(st): State<Arc<WebState>>,
+    Json(body): Json<SyncBlobsMissingBody>,
+) -> Response {
+    if body.sha256.len() > MAX_MISSING_CHECK_SHAS {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("too many hashes in single request (max {MAX_MISSING_CHECK_SHAS})"),
+        )
+            .into_response();
+    }
+    let paths = st.paths.clone();
+    run_blocking(move || {
+        let mut missing = Vec::new();
+        for sha in &body.sha256 {
+            let lower = sha.trim().to_ascii_lowercase();
+            let Ok(dst) = objects::object_path(&paths, &lower) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid SHA-256 digest: {sha:?}"),
+                )
+                    .into_response();
+            };
+            if !dst.exists() {
+                missing.push(lower);
+            }
         }
+        Json(serde_json::json!({ "missing": missing })).into_response()
     })
     .await
+}
+
+async fn api_sync_blob_put(
+    State(st): State<Arc<WebState>>,
+    AxumPath(raw_sha): AxumPath<String>,
+    body: Body,
+) -> Response {
+    let sha = raw_sha.trim().to_ascii_lowercase();
+    let dst = match objects::object_path(&st.paths, &sha) {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::BAD_REQUEST, format!("{e}")).into_response(),
+    };
+    if dst.exists() {
+        let len = fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+        return Json(serde_json::json!({
+            "sha256": sha,
+            "bytes": len,
+            "existed": true,
+        }))
+        .into_response();
+    }
+
+    let parent = dst.parent().expect("object shard dir").to_path_buf();
+    if let Err(e) = fs::create_dir_all(&parent) {
+        return err_resp(e.into());
+    }
+    let mut tmp = match tempfile::NamedTempFile::new_in(&parent) {
+        Ok(t) => t,
+        Err(e) => return err_resp(e.into()),
+    };
+
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    let mut stream = body.into_data_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!("stream read error: {e}"),
+                )
+                    .into_response();
+            }
+        };
+        total = total.saturating_add(chunk.len() as u64);
+        if total > MAX_SYNC_BLOB_BYTES {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("blob exceeds max single-PUT size ({MAX_SYNC_BLOB_BYTES} bytes); use chunked upload"),
+            )
+                .into_response();
+        }
+        hasher.update(&chunk);
+        if let Err(e) = tmp.write_all(&chunk) {
+            return err_resp(e.into());
+        }
+    }
+
+    let actual = hex::encode(hasher.finalize());
+    if actual != sha {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("blob SHA-256 mismatch (expected {sha}, got {actual})"),
+        )
+            .into_response();
+    }
+
+    let install_res = tokio::task::spawn_blocking(move || -> Result<bool> {
+        tmp.as_file().sync_all()?;
+        match tmp.persist_noclobber(&dst) {
+            Ok(_) => {
+                if let Ok(dir_f) = File::open(&parent) {
+                    let _ = dir_f.sync_all();
+                }
+                Ok(false)
+            }
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(true),
+            Err(e) => Err(e.error.into()),
+        }
+    })
+    .await;
+
+    match install_res {
+        Ok(Ok(existed)) => Json(serde_json::json!({
+            "sha256": sha,
+            "bytes": total,
+            "existed": existed,
+        }))
+        .into_response(),
+        Ok(Err(e)) => err_resp(e),
+        Err(e) => err_resp(anyhow::anyhow!("blocking task panicked: {e}")),
+    }
+}
+
+fn upload_part_path(paths: &ArchivePaths, sha256: &str) -> PathBuf {
+    paths
+        .incoming_dir()
+        .join("uploads")
+        .join(format!("{sha256}.part"))
+}
+
+#[derive(Deserialize)]
+struct SyncUploadInitBody {
+    sha256: String,
+    total_bytes: u64,
+}
+
+async fn api_sync_upload_init(
+    State(st): State<Arc<WebState>>,
+    Json(body): Json<SyncUploadInitBody>,
+) -> Response {
+    let sha = body.sha256.trim().to_ascii_lowercase();
+    let dst = match objects::object_path(&st.paths, &sha) {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::BAD_REQUEST, format!("{e}")).into_response(),
+    };
+    if body.total_bytes == 0 || body.total_bytes > MAX_CHUNKED_UPLOAD_TOTAL_BYTES {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("invalid total_bytes (must be 1..={MAX_CHUNKED_UPLOAD_TOTAL_BYTES})"),
+        )
+            .into_response();
+    }
+
+    let lock = st.upload_lock(&sha);
+    let _guard = lock.lock().await;
+
+    if dst.exists() {
+        return Json(serde_json::json!({
+            "status": "complete",
+            "sha256": sha,
+            "offset": body.total_bytes,
+            "chunk_size": spool::UPLOAD_CHUNK_BYTES,
+        }))
+        .into_response();
+    }
+
+    let part_path = upload_part_path(&st.paths, &sha);
+    let total_bytes = body.total_bytes;
+    let init_res = tokio::task::spawn_blocking(move || -> Result<u64> {
+        if let Some(parent) = part_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if part_path.exists() {
+            let cur_len = fs::metadata(&part_path)?.len();
+            if cur_len <= total_bytes {
+                return Ok(cur_len);
+            }
+            let _ = fs::remove_file(&part_path);
+        }
+        File::create(&part_path)?;
+        Ok(0)
+    })
+    .await;
+
+    match init_res {
+        Ok(Ok(offset)) => Json(serde_json::json!({
+            "status": "uploading",
+            "sha256": sha,
+            "offset": offset,
+            "chunk_size": spool::UPLOAD_CHUNK_BYTES,
+        }))
+        .into_response(),
+        Ok(Err(e)) => err_resp(e),
+        Err(e) => err_resp(anyhow::anyhow!("blocking task panicked: {e}")),
+    }
+}
+
+async fn api_sync_upload_patch(
+    State(st): State<Arc<WebState>>,
+    AxumPath(raw_sha): AxumPath<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let sha = raw_sha.trim().to_ascii_lowercase();
+    if let Err(e) = objects::validate_sha256(&sha) {
+        return (StatusCode::BAD_REQUEST, format!("{e}")).into_response();
+    }
+    let Some(offset) = headers
+        .get("x-upload-offset")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "missing or invalid X-Upload-Offset header",
+        )
+            .into_response();
+    };
+    let expected_chunk_sha = headers
+        .get("x-chunk-sha256")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let bytes = match body::to_bytes(body, MAX_UPLOAD_CHUNK_BYTES).await {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("chunk read failed or exceeds {MAX_UPLOAD_CHUNK_BYTES} bytes: {e}"),
+            )
+                .into_response();
+        }
+    };
+    if let Some(ref want) = expected_chunk_sha {
+        let actual = objects::sha256_bytes(&bytes);
+        if actual != *want {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("chunk SHA-256 mismatch (expected {want}, got {actual})"),
+            )
+                .into_response();
+        }
+    }
+
+    let lock = st.upload_lock(&sha);
+    let _guard = lock.lock().await;
+    let part_path = upload_part_path(&st.paths, &sha);
+
+    let sha_bg = sha.clone();
+    let patch_res =
+        tokio::task::spawn_blocking(move || -> Result<std::result::Result<u64, u64>> {
+            if !part_path.exists() {
+                bail!("upload session not initialized for {sha_bg}");
+            }
+            let cur_len = fs::metadata(&part_path)?.len();
+            if cur_len != offset {
+                return Ok(Err(cur_len));
+            }
+            ensure!(
+                cur_len.saturating_add(bytes.len() as u64) <= MAX_CHUNKED_UPLOAD_TOTAL_BYTES,
+                "upload exceeds maximum allowed size"
+            );
+            let mut f = OpenOptions::new().append(true).open(&part_path)?;
+            f.write_all(&bytes)?;
+            f.flush()?;
+            Ok(Ok(cur_len + bytes.len() as u64))
+        })
+        .await;
+
+    match patch_res {
+        Ok(Ok(Ok(new_offset))) => Json(serde_json::json!({
+            "sha256": sha,
+            "offset": new_offset,
+        }))
+        .into_response(),
+        Ok(Ok(Err(expected_offset))) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "offset mismatch",
+                "expected_offset": expected_offset,
+            })),
+        )
+            .into_response(),
+        Ok(Err(e)) => (StatusCode::NOT_FOUND, format!("{e}")).into_response(),
+        Err(e) => err_resp(anyhow::anyhow!("blocking task panicked: {e}")),
+    }
+}
+
+async fn api_sync_upload_complete(
+    State(st): State<Arc<WebState>>,
+    AxumPath(raw_sha): AxumPath<String>,
+) -> Response {
+    let sha = raw_sha.trim().to_ascii_lowercase();
+    let dst = match objects::object_path(&st.paths, &sha) {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::BAD_REQUEST, format!("{e}")).into_response(),
+    };
+
+    let lock = st.upload_lock(&sha);
+    let _guard = lock.lock().await;
+    let part_path = upload_part_path(&st.paths, &sha);
+
+    let sha_bg = sha.clone();
+    let complete_res = tokio::task::spawn_blocking(
+        move || -> std::result::Result<u64, (StatusCode, String)> {
+            if dst.exists() {
+                let _ = fs::remove_file(&part_path);
+                let len = fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+                return Ok(len);
+            }
+            if !part_path.exists() {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    format!("upload part not found for {sha_bg}"),
+                ));
+            }
+            let (actual, len) = objects::sha256_file(&part_path)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+            if actual != sha_bg {
+                let _ = fs::remove_file(&part_path);
+                return Err((
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("completed upload SHA-256 mismatch (expected {sha_bg}, got {actual})"),
+                ));
+            }
+            let parent = dst.parent().expect("object shard dir");
+            fs::create_dir_all(parent)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+            File::open(&part_path)
+                .and_then(|f| f.sync_all())
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+            if let Err(e) = fs::rename(&part_path, &dst) {
+                if dst.exists() {
+                    let _ = fs::remove_file(&part_path);
+                } else {
+                    return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")));
+                }
+            }
+            if let Ok(dir_f) = File::open(parent) {
+                let _ = dir_f.sync_all();
+            }
+            Ok(len)
+        },
+    )
+    .await;
+
+    match complete_res {
+        Ok(Ok(bytes)) => Json(serde_json::json!({
+            "sha256": sha,
+            "bytes": bytes,
+            "status": "complete",
+        }))
+        .into_response(),
+        Ok(Err((status, msg))) => (status, msg).into_response(),
+        Err(e) => err_resp(anyhow::anyhow!("blocking task panicked: {e}")),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct SyncIngestParams {
+    #[serde(default)]
+    no_index: Option<String>,
+}
+
+impl SyncIngestParams {
+    fn skip_index(&self) -> bool {
+        self.no_index
+            .as_deref()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    }
+}
+
+async fn api_sync_ingest_stream(
+    State(st): State<Arc<WebState>>,
+    AxumQuery(params): AxumQuery<SyncIngestParams>,
+    body: Body,
+) -> Response {
+    let raw = match body::to_bytes(body, MAX_SYNC_STREAM_BYTES).await {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("ingest-stream body failed or exceeds {MAX_SYNC_STREAM_BYTES} bytes: {e}"),
+            )
+                .into_response();
+        }
+    };
+
+    // Phase 1 (outside Single-Writer Actor): parse stream frames, verify SHA-256 of every B
+    // blob, install immutable blobs into `objects/`, and enforce mandatory `E\n` terminator.
+    let paths = st.paths.clone();
+    let staged = tokio::task::spawn_blocking(move || {
+        spool::parse_and_stage_ingest_stream(BufReader::new(raw.as_ref()), &paths)
+    })
+    .await;
+
+    let (blobs_received, records) = match staged {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
+        Err(e) => return err_resp(anyhow::anyhow!("blocking task panicked: {e}")),
+    };
+
+    let records_received = records.len();
+    let no_index = params.skip_index();
+
+    // Phase 2 (inside Single-Writer Actor): atomic SQLite upsert + incremental Tantivy sync.
+    let commit_res = st
+        .write_actor
+        .run(move |db| {
+            let stats = if records.is_empty() {
+                IngestStats::default()
+            } else {
+                db.ingest_batch(&records)?
+            };
+            let indexed = if !no_index && !records.is_empty() {
+                search::sync_dirty(db)?
+            } else {
+                0
+            };
+            Ok(spool::IngestStreamReport {
+                blobs_received,
+                records_received,
+                stats,
+                indexed,
+            })
+        })
+        .await;
+
+    match commit_res {
+        Ok(report) => {
+            if report.records_received > 0 {
+                st.after_write(!no_index).await;
+            }
+            Json(report).into_response()
+        }
+        Err(e) => err_resp(e),
+    }
+}
+
+async fn api_sync_batch(
+    State(st): State<Arc<WebState>>,
+    AxumQuery(params): AxumQuery<SyncIngestParams>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let raw = match body::to_bytes(body, MAX_SYNC_BATCH_BYTES).await {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("batch body failed or exceeds {MAX_SYNC_BATCH_BYTES} bytes: {e}"),
+            )
+                .into_response();
+        }
+    };
+
+    let is_zstd = headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("zstd"));
+    let is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().starts_with("application/json"));
+
+    let parsed = tokio::task::spawn_blocking(move || -> Result<Vec<IngestRecord>> {
+        let payload: Vec<u8> = if is_zstd {
+            use std::io::Read as _;
+            let decoder =
+                zstd::stream::read::Decoder::new(raw.as_ref()).context("invalid zstd header")?;
+            let mut limited = decoder.take((MAX_SYNC_BATCH_BYTES + 1) as u64);
+            let mut out = Vec::new();
+            limited
+                .read_to_end(&mut out)
+                .context("invalid zstd batch payload")?;
+            ensure!(
+                out.len() <= MAX_SYNC_BATCH_BYTES,
+                "decompressed batch exceeds maximum allowed size ({MAX_SYNC_BATCH_BYTES} bytes)"
+            );
+            out
+        } else {
+            raw.to_vec()
+        };
+        if is_json {
+            #[derive(Deserialize)]
+            struct JsonBatch {
+                records: Vec<IngestRecord>,
+            }
+            let b: JsonBatch =
+                serde_json::from_slice(&payload).context("invalid JSON batch payload")?;
+            return Ok(b.records);
+        }
+        let mut records = Vec::new();
+        for (idx, line) in payload.split(|&b| b == b'\n').enumerate() {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line.iter().all(|b| b.is_ascii_whitespace()) {
+                continue;
+            }
+            let rec: IngestRecord = serde_json::from_slice(line)
+                .with_context(|| format!("invalid JSONL ingest record on line {}", idx + 1))?;
+            records.push(rec);
+        }
+        Ok(records)
+    })
+    .await;
+
+    let records = match parsed {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
+        Err(e) => return err_resp(anyhow::anyhow!("blocking task panicked: {e}")),
+    };
+
+    let no_index = params.skip_index();
+    let records_len = records.len();
+    let commit_res = st
+        .write_actor
+        .run(move |db| {
+            let stats = if records.is_empty() {
+                IngestStats::default()
+            } else {
+                db.ingest_batch(&records)?
+            };
+            let indexed = if !no_index && !records.is_empty() {
+                search::sync_dirty(db)?
+            } else {
+                0
+            };
+            Ok((stats, indexed))
+        })
+        .await;
+
+    match commit_res {
+        Ok((stats, indexed)) => {
+            if records_len > 0 {
+                st.after_write(!no_index).await;
+            }
+            Json(serde_json::json!({
+                "stats": stats,
+                "indexed_dirty": indexed,
+            }))
+            .into_response()
+        }
+        Err(e) => err_resp(e),
+    }
 }

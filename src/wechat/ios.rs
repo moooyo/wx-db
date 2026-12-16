@@ -42,9 +42,9 @@ use crate::{
         extract::md5_hex,
         lock_spool,
         media::decode_dat,
-        rich, shell_single_quote,
+        rich,
         sns::{MomentComment, MomentLike, MomentMedia},
-        validate_remote_path, validate_ssh_host,
+        spool::HttpSyncTransport,
     },
 };
 
@@ -587,17 +587,17 @@ pub fn ios_collect_standalone(
 
 /// Streaming, resumable Mac -> Linux import from an unencrypted iOS Finder backup.
 ///
-/// Stages blobs to `<spool>/staged/` and flushes `rsync` + `ssh wx-db ingest` whenever
-/// staged bytes reach `batch_mb` MiB or records reach 20,000, saving `<spool>/ios-state.json`
+/// Stages blobs to `<spool>/staged/` and delivers over HTTPS/2 (`HttpSyncTransport`: missing-blob
+/// dedup + streaming PUT / resumable chunked upload + `POST /api/sync/batch`) whenever staged
+/// bytes reach `batch_mb` MiB or records reach `batch_records`, saving `<spool>/ios-state.json`
 /// after every committed remote batch.
 #[allow(clippy::too_many_arguments)]
 pub fn ios_sync_to_remote(
     backup_dir: &Path,
     wxid: &str,
     spool_dir: &Path,
-    ssh_host: &str,
-    remote_root: &str,
-    remote_bin: &str,
+    server_url: &str,
+    sync_token: &str,
     dict_dir: Option<&Path>,
     since_ts: Option<i64>,
     batch_mb: u64,
@@ -605,9 +605,7 @@ pub fn ios_sync_to_remote(
     no_index: bool,
     force: bool,
 ) -> Result<IosImportReport> {
-    let ssh_host = validate_ssh_host(ssh_host)?;
-    let remote_root = validate_remote_path(remote_root, "remote_root")?;
-    let remote_bin = validate_remote_path(remote_bin, "remote_bin")?;
+    let transport = HttpSyncTransport::new(server_url, sync_token)?.with_no_index(no_index);
     let batch_byte_limit = batch_mb.max(32) * 1024 * 1024;
     let batch_record_limit = batch_records.max(1_000);
     let dict_pool = ZstdDictPool::load(dict_dir)?;
@@ -653,17 +651,10 @@ pub fn ios_sync_to_remote(
     // Deliver any leftover outbox batches + staged blobs from an earlier interrupted run.
     for leftover_stage in [&staged_dir, &staged_slots[0], &staged_slots[1]] {
         if leftover_stage.is_dir() && dir_has_files(leftover_stage) {
-            rsync_staged_dir(leftover_stage, ssh_host, remote_root)?;
+            transport.upload_staged_dir(leftover_stage)?;
         }
     }
-    report.batches_delivered += deliver_spool_batches(
-        &outbox_dir,
-        &staged_dir,
-        ssh_host,
-        remote_root,
-        remote_bin,
-        no_index,
-    )?;
+    report.batches_delivered += deliver_spool_batches(&outbox_dir, &staged_dir, &transport)?;
     for s in &staged_slots {
         let _ = fs::remove_dir_all(s);
         let _ = fs::create_dir_all(s);
@@ -678,14 +669,8 @@ pub fn ios_sync_to_remote(
         if !contact_records.is_empty() {
             report.contacts_extracted = contact_records.len();
             write_outbox_batch(&outbox_dir, &contact_records)?;
-            report.batches_delivered += deliver_spool_batches(
-                &outbox_dir,
-                &staged_dir,
-                ssh_host,
-                remote_root,
-                remote_bin,
-                no_index,
-            )?;
+            report.batches_delivered +=
+                deliver_spool_batches(&outbox_dir, &staged_dir, &transport)?;
             eprintln!(
                 "[ios-sync] synced {} contact/group records",
                 contact_records.len()
@@ -701,14 +686,8 @@ pub fn ios_sync_to_remote(
         report.emoticons_extracted = emoticons_cnt;
         if !extra_records.is_empty() {
             write_outbox_batch(&outbox_dir, &extra_records)?;
-            report.batches_delivered += deliver_spool_batches(
-                &outbox_dir,
-                &staged_dir,
-                ssh_host,
-                remote_root,
-                remote_bin,
-                no_index,
-            )?;
+            report.batches_delivered +=
+                deliver_spool_batches(&outbox_dir, &staged_dir, &transport)?;
             eprintln!(
                 "[ios-sync] synced extras: {} moments, {} emoticons",
                 moments_cnt, emoticons_cnt
@@ -740,14 +719,8 @@ pub fn ios_sync_to_remote(
         sup_bytes = sup_sink.total_bytes;
         if !sup.records.is_empty() {
             write_outbox_batch(&outbox_dir, &sup.records)?;
-            report.batches_delivered += deliver_spool_batches(
-                &outbox_dir,
-                &staged_dir,
-                ssh_host,
-                remote_root,
-                remote_bin,
-                no_index,
-            )?;
+            report.batches_delivered +=
+                deliver_spool_batches(&outbox_dir, &staged_dir, &transport)?;
             eprintln!(
                 "[ios-sync] synced supplemental: {} brand_timeline, {} transfers, {} friend_requests, {} live_videos ({} blobs, {:.1} MiB)",
                 sup.brand_timeline,
@@ -773,7 +746,7 @@ pub fn ios_sync_to_remote(
 
     // Double-buffered Mac -> Linux pipeline:
     // Producer extracts & stages into `staged-<slot>` while the delivery thread concurrently
-    // runs `rsync` + `ssh wx-db ingest` on the other slot and updates `ios-state.json` on commit.
+    // uploads blobs and commits JSONL batches over HTTPS/2 on the other slot.
     struct DeliveryJob {
         slot: usize,
         batch_path: Option<PathBuf>,
@@ -796,6 +769,7 @@ pub fn ios_sync_to_remote(
     let delivered_in_pipeline: usize = std::thread::scope(|scope| -> Result<usize> {
         let state_path_ref = &state_path;
         let staged_slots_ref = &staged_slots;
+        let transport_ref = &transport;
         let mut consumer_state = state.clone();
 
         let consumer = scope.spawn(move || -> Result<usize> {
@@ -805,10 +779,7 @@ pub fn ios_sync_to_remote(
                     deliver_single_batch(
                         &batch_path,
                         &staged_slots_ref[job.slot],
-                        ssh_host,
-                        remote_root,
-                        remote_bin,
-                        no_index,
+                        transport_ref,
                     )?;
                     delivered += 1;
                 }
@@ -1021,82 +992,13 @@ fn write_outbox_batch_seq(
     Ok(batch_path)
 }
 
-fn rsync_staged_dir(staged_dir: &Path, ssh_host: &str, remote_root: &str) -> Result<()> {
-    if staged_dir.is_dir() && dir_has_files(staged_dir) {
-        let src_arg = format!("{}/", staged_dir.display());
-        let dst_arg = format!("{ssh_host}:{}/incoming/", remote_root.trim_end_matches('/'));
-        let status = Command::new("rsync")
-            .args([
-                "-a",
-                "--size-only",
-                "--partial-dir=.rsync-partial",
-                "--compare-dest=../objects/",
-                "--",
-            ])
-            .arg(&src_arg)
-            .arg(&dst_arg)
-            .status()
-            .context("failed to execute `rsync`")?;
-        if !status.success() {
-            bail!("rsync exited with {status}; keeping local spool untouched for next retry");
-        }
-    }
-    Ok(())
-}
-
 fn deliver_single_batch(
     batch_path: &Path,
     staged_dir: &Path,
-    ssh_host: &str,
-    remote_root: &str,
-    remote_bin: &str,
-    no_index: bool,
+    transport: &HttpSyncTransport,
 ) -> Result<()> {
-    rsync_staged_dir(staged_dir, ssh_host, remote_root)?;
-
-    // Upload JSONL batch via `rsync -az` to `<remote_root>/incoming/_ios_batch.jsonl` so
-    // `wx-db ingest <file>` reads it straight from local disk instead of going through the
-    // slow `docker exec -i` stdin proxy.
-    let remote_batch = format!(
-        "{}/incoming/_ios_batch.jsonl",
-        remote_root.trim_end_matches('/')
-    );
-    let remote_batch_dst = format!("{ssh_host}:{remote_batch}");
-    let rstatus = Command::new("rsync")
-        .args(["-az", "--"])
-        .arg(batch_path)
-        .arg(&remote_batch_dst)
-        .status()
-        .context("failed to execute `rsync` for JSONL batch")?;
-    if !rstatus.success() {
-        bail!(
-            "rsync of JSONL batch {} exited with {rstatus}; keeping spool for retry",
-            batch_path.display()
-        );
-    }
-
-    let ingest_args = if no_index {
-        "ingest --no-index"
-    } else {
-        "ingest"
-    };
-    let remote_cmd = format!(
-        "{} --root {} {ingest_args} {} && rm -f {}",
-        shell_single_quote(remote_bin),
-        shell_single_quote(remote_root),
-        shell_single_quote(&remote_batch),
-        shell_single_quote(&remote_batch),
-    );
-    let status = Command::new("ssh")
-        .args(["-T", "-o", "BatchMode=yes", "--", ssh_host, &remote_cmd])
-        .status()
-        .context("failed to execute `ssh`")?;
-    if !status.success() {
-        bail!(
-            "remote ingest failed for {} ({status}); keeping remaining spool for retry",
-            batch_path.display()
-        );
-    }
+    transport.upload_staged_dir(staged_dir)?;
+    transport.deliver_jsonl_batch_file(batch_path)?;
     fs::remove_file(batch_path)?;
     if staged_dir.is_dir() {
         let _ = fs::remove_dir_all(staged_dir);
@@ -1108,10 +1010,7 @@ fn deliver_single_batch(
 fn deliver_spool_batches(
     outbox_dir: &Path,
     staged_dir: &Path,
-    ssh_host: &str,
-    remote_root: &str,
-    remote_bin: &str,
-    no_index: bool,
+    transport: &HttpSyncTransport,
 ) -> Result<usize> {
     let mut batches: Vec<PathBuf> = fs::read_dir(outbox_dir)?
         .filter_map(|e| e.ok().map(|x| x.path()))
@@ -1122,19 +1021,12 @@ fn deliver_spool_batches(
         return Ok(0);
     }
 
-    rsync_staged_dir(staged_dir, ssh_host, remote_root)?;
+    transport.upload_staged_dir(staged_dir)?;
 
     let mut delivered = 0usize;
     let empty_stage = staged_dir.join(".empty-noop");
     for batch in &batches {
-        deliver_single_batch(
-            batch,
-            &empty_stage,
-            ssh_host,
-            remote_root,
-            remote_bin,
-            no_index,
-        )?;
+        deliver_single_batch(batch, &empty_stage, transport)?;
         delivered += 1;
     }
 

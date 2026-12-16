@@ -4709,7 +4709,7 @@ pub struct EmoticonInput {
     pub aes_key: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IngestStats {
     pub blobs_installed: usize,
     pub contacts_upserted: usize,

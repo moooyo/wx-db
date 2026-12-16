@@ -52,12 +52,6 @@ enum Cmd {
         #[arg(long)]
         no_index: bool,
     },
-    /// Atomically ingest a single-pipe framed stream of blobs and IngestRecords from stdin.
-    IngestStream {
-        /// Skip incremental Tantivy indexing after SQLite commit.
-        #[arg(long)]
-        no_index: bool,
-    },
     /// Archive an original billing CSV into `objects/` and `statements`.
     ImportCsv {
         input: PathBuf,
@@ -136,14 +130,17 @@ enum Cmd {
         #[arg(long)]
         no_index: bool,
     },
-    /// Start the lightweight local read-only Web UI and HTTP JSON API (Token auth enabled by default).
+    /// Start the HTTP/2 backend server: Web UI, read API, and `/api/sync/*` ingestion API.
     Web {
         #[arg(long, default_value = "127.0.0.1:8787")]
         bind: SocketAddr,
-        /// API token (or set `WX_DB_API_TOKEN`) required on all `/api/*` and `/blob/*` routes.
+        /// Web API token (or set `WX_DB_API_TOKEN`) required on `/api/*` and `/blob/*` routes.
         #[arg(long)]
         token: Option<String>,
-        /// Explicitly disable API token authentication (for local loopback debugging only).
+        /// Independent least-privilege sync token (or set `WX_DB_SYNC_TOKEN`) required on `/api/sync/*` routes.
+        #[arg(long)]
+        sync_token: Option<String>,
+        /// Explicitly disable token authentication (for local loopback debugging only).
         #[arg(long)]
         no_auth: bool,
     },
@@ -274,6 +271,12 @@ enum WechatCmd {
         #[arg(long)]
         hex: Option<String>,
     },
+    /// Save the HTTPS sync bearer token (`WX_DB_SYNC_TOKEN`) into macOS Keychain.
+    SyncTokenSet {
+        /// Read token from stdin if omitted.
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// Read-only diagnostic verifying key validity, shard decryption, and media keys.
     Doctor {
         #[arg(long)]
@@ -296,7 +299,7 @@ enum WechatCmd {
         #[arg(long)]
         since: Option<i64>,
     },
-    /// Two-host Mac -> Linux sync (`collect` -> `rsync` -> `ssh wx-db ingest`).
+    /// Mac -> Linux HTTPS/2 incremental sync (pure in-memory fast path + disk spillover recovery).
     Sync {
         #[arg(long)]
         wechat_dir: PathBuf,
@@ -306,16 +309,16 @@ enum WechatCmd {
         wxid: String,
         #[arg(long)]
         spool: PathBuf,
+        /// Remote `wx-db` server base URL (or set `WX_DB_SERVER_URL`, e.g. `https://wx.example.com`).
         #[arg(long)]
-        ssh_host: String,
+        server: Option<String>,
+        /// Sync bearer token (defaults to `WX_DB_SYNC_TOKEN` env var or macOS Keychain).
         #[arg(long)]
-        remote_root: String,
-        #[arg(long, default_value = "wx-db")]
-        remote_bin: String,
+        sync_token: Option<String>,
         #[arg(long)]
         since: Option<i64>,
     },
-    /// Zero-temp-file real-time WAL + media watcher (streams JSONL, or delivers via memory-first spool when `--ssh-host` is set).
+    /// Zero-temp-file real-time WAL + media watcher (streams JSONL, or delivers over HTTPS/2 via memory-first spool when `--server` is set).
     Watch {
         #[arg(long)]
         wechat_dir: PathBuf,
@@ -326,15 +329,12 @@ enum WechatCmd {
         /// Optional local spool dir used for reading `source_batch` and disk spillover on outage/budget.
         #[arg(long)]
         spool: Option<PathBuf>,
-        /// Optional SSH host alias to enable direct memory-spool streaming delivery (`ingest-stream`).
+        /// Optional remote `wx-db` server base URL (or set `WX_DB_SERVER_URL`) to enable HTTPS/2 streaming delivery.
         #[arg(long)]
-        ssh_host: Option<String>,
-        /// Remote archive root (used with `--ssh-host`).
-        #[arg(long, default_value = "/data/wx-db")]
-        remote_root: String,
-        /// Remote `wx-db` binary path (used with `--ssh-host`).
-        #[arg(long, default_value = "/usr/local/bin/wx-db")]
-        remote_bin: String,
+        server: Option<String>,
+        /// Sync bearer token (defaults to `WX_DB_SYNC_TOKEN` env var or macOS Keychain).
+        #[arg(long)]
+        sync_token: Option<String>,
         /// Maximum in-memory spool budget in MiB before spilling to disk (default 64 MiB).
         #[arg(long, default_value_t = 64)]
         max_mem_mb: usize,
@@ -382,7 +382,7 @@ enum WechatCmd {
         #[arg(long)]
         force: bool,
     },
-    /// Streaming, resumable Mac -> Linux import from an unencrypted iOS Finder backup.
+    /// Streaming, resumable Mac -> Linux HTTPS/2 import from an unencrypted iOS Finder backup.
     IosSync {
         /// Path to the iOS UDID backup folder containing `Manifest.db`.
         #[arg(long)]
@@ -391,24 +391,24 @@ enum WechatCmd {
         wxid: String,
         #[arg(long)]
         spool: PathBuf,
+        /// Remote `wx-db` server base URL (or set `WX_DB_SERVER_URL`, e.g. `https://wx.example.com`).
         #[arg(long)]
-        ssh_host: String,
+        server: Option<String>,
+        /// Sync bearer token (defaults to `WX_DB_SYNC_TOKEN` env var or macOS Keychain).
         #[arg(long)]
-        remote_root: String,
-        #[arg(long, default_value = "wx-db")]
-        remote_bin: String,
+        sync_token: Option<String>,
         /// Optional directory containing WCDB Zstd dictionaries (`*.bin` or encrypted `*.zstd`).
         #[arg(long)]
         dict_dir: Option<PathBuf>,
         #[arg(long)]
         since: Option<i64>,
-        /// Flush staged blobs to remote host once batch size reaches this many MiB.
+        /// Flush staged blobs to remote server once batch size reaches this many MiB.
         #[arg(long, default_value_t = 512)]
         batch_mb: u64,
-        /// Flush staged records to remote host once batch reaches this many records.
+        /// Flush staged records to remote server once batch reaches this many records.
         #[arg(long, default_value_t = 20_000)]
         batch_records: usize,
-        /// Pass `--no-index` to remote `wx-db ingest` (much faster for bulk imports; run `wx-db rebuild` afterward).
+        /// Pass `no_index=1` to `/api/sync/batch` (much faster for bulk imports; run `wx-db rebuild` afterward).
         #[arg(long)]
         no_index: bool,
         /// Ignore previous `ios-state.json` checkpoints and re-import all chat tables.
@@ -475,11 +475,6 @@ async fn main() -> Result<()> {
                 "stats": stats,
                 "indexed_dirty": indexed,
             }))
-        }
-        Cmd::IngestStream { no_index } => {
-            let mut db = ArchiveDb::open(&cli.root)?;
-            let rep = wechat::spool::ingest_stream_from_reader(io::stdin(), &mut db, no_index)?;
-            print_json(&rep)
         }
         Cmd::ImportCsv {
             input,
@@ -558,6 +553,18 @@ async fn main() -> Result<()> {
                 wechat::keychain::store_key(&account, &key_hex)?;
                 print_json(&serde_json::json!({ "ok": true, "account": account }))
             }
+            WechatCmd::SyncTokenSet { token } => {
+                let tok = match token {
+                    Some(t) => t,
+                    None => {
+                        let mut line = String::new();
+                        io::stdin().read_line(&mut line)?;
+                        line
+                    }
+                };
+                wechat::keychain::store_sync_token(&tok)?;
+                print_json(&serde_json::json!({ "ok": true }))
+            }
             WechatCmd::Doctor {
                 wechat_dir,
                 account,
@@ -591,22 +598,33 @@ async fn main() -> Result<()> {
                 account,
                 wxid,
                 spool,
-                ssh_host,
-                remote_root,
-                remote_bin,
+                server,
+                sync_token,
                 since,
             } => {
                 let raw_key = wechat::keychain::load_key(&account)?;
-                let rep = wechat::sync_to_remote(
-                    &wechat_dir,
-                    &wxid,
-                    &raw_key,
-                    &spool,
-                    &ssh_host,
-                    &remote_root,
-                    &remote_bin,
-                    since,
-                )?;
+                let server = server
+                    .or_else(|| std::env::var("WX_DB_SERVER_URL").ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "missing server URL: pass --server <URL> or set WX_DB_SERVER_URL"
+                        )
+                    })?;
+                let resolved_token = wechat::keychain::resolve_sync_token(sync_token.as_deref());
+                let rep = tokio::task::spawn_blocking(move || {
+                    wechat::sync_to_remote(
+                        &wechat_dir,
+                        &wxid,
+                        &raw_key,
+                        &spool,
+                        &server,
+                        &resolved_token,
+                        since,
+                    )
+                })
+                .await??;
                 print_json(&rep)
             }
             WechatCmd::Watch {
@@ -614,9 +632,8 @@ async fn main() -> Result<()> {
                 account,
                 wxid,
                 spool,
-                ssh_host,
-                remote_root,
-                remote_bin,
+                server,
+                sync_token,
                 max_mem_mb,
                 spill_after_secs,
                 flush_secs,
@@ -644,18 +661,22 @@ async fn main() -> Result<()> {
                     tokio::signal::unix::SignalKind::terminate(),
                 )?;
 
-                if let Some(host) = ssh_host {
+                let server = server
+                    .or_else(|| std::env::var("WX_DB_SERVER_URL").ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+
+                if let Some(server_url) = server {
                     let spool_dir = spool.unwrap_or_else(|| std::env::temp_dir().join("wx-db-spool"));
                     let mut cfg = wechat::spool::MemorySpoolConfig::new(spool_dir);
                     cfg.max_mem_bytes = max_mem_mb.max(4) * 1024 * 1024;
                     cfg.spill_after_ms = (spill_after_secs.max(5) as i64) * 1000;
                     cfg.flush_interval_ms = (flush_secs.max(1) as i64) * 1000;
                     let mut mem_spool = wechat::spool::MemorySpool::new(cfg);
-                    let mut transport = wechat::spool::SshStreamTransport::new(
-                        &host,
-                        &remote_root,
-                        &remote_bin,
-                    )?;
+                    let resolved_token =
+                        wechat::keychain::resolve_sync_token(sync_token.as_deref());
+                    let mut transport =
+                        wechat::spool::HttpSyncTransport::new(&server_url, &resolved_token)?;
 
                     let emit_status = |kind: &str,
                                        spool: &wechat::spool::MemorySpool,
@@ -898,9 +919,8 @@ async fn main() -> Result<()> {
                 backup_dir,
                 wxid,
                 spool,
-                ssh_host,
-                remote_root,
-                remote_bin,
+                server,
+                sync_token,
                 dict_dir,
                 since,
                 batch_mb,
@@ -908,20 +928,32 @@ async fn main() -> Result<()> {
                 no_index,
                 force,
             } => {
-                let rep = wechat::ios::ios_sync_to_remote(
-                    &backup_dir,
-                    &wxid,
-                    &spool,
-                    &ssh_host,
-                    &remote_root,
-                    &remote_bin,
-                    dict_dir.as_deref(),
-                    since,
-                    batch_mb,
-                    batch_records,
-                    no_index,
-                    force,
-                )?;
+                let server = server
+                    .or_else(|| std::env::var("WX_DB_SERVER_URL").ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "missing server URL: pass --server <URL> or set WX_DB_SERVER_URL"
+                        )
+                    })?;
+                let resolved_token = wechat::keychain::resolve_sync_token(sync_token.as_deref());
+                let rep = tokio::task::spawn_blocking(move || {
+                    wechat::ios::ios_sync_to_remote(
+                        &backup_dir,
+                        &wxid,
+                        &spool,
+                        &server,
+                        &resolved_token,
+                        dict_dir.as_deref(),
+                        since,
+                        batch_mb,
+                        batch_records,
+                        no_index,
+                        force,
+                    )
+                })
+                .await??;
                 print_json(&rep)
             }
         },
@@ -957,10 +989,15 @@ async fn main() -> Result<()> {
         Cmd::Web {
             bind,
             token,
+            sync_token,
             no_auth,
         } => {
-            let resolved = token
+            let resolved_api = token
                 .or_else(|| std::env::var("WX_DB_API_TOKEN").ok())
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty());
+            let resolved_sync = sync_token
+                .or_else(|| std::env::var("WX_DB_SYNC_TOKEN").ok())
                 .map(|t| t.trim().to_string())
                 .filter(|t| !t.is_empty());
             if no_auth {
@@ -969,14 +1006,14 @@ async fn main() -> Result<()> {
                         "WARNING: running wx-db web on non-loopback address {bind} with --no-auth"
                     );
                 }
-                web::serve(cli.root, bind, None).await
+                web::serve(cli.root, bind, None, None).await
             } else {
-                let Some(tok) = resolved else {
+                let Some(tok) = resolved_api else {
                     anyhow::bail!(
                         "API token authentication is enabled by default; set WX_DB_API_TOKEN or pass --token <TOKEN> (or pass --no-auth for local loopback debugging only)"
                     );
                 };
-                web::serve(cli.root, bind, Some(tok)).await
+                web::serve(cli.root, bind, Some(tok), resolved_sync).await
             }
         }
         Cmd::Search {

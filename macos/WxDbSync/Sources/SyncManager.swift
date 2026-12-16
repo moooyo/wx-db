@@ -167,10 +167,10 @@ final class SyncManager {
             realtimeError = "缺少完全磁盘访问权限，实时监听未启动"
             return
         }
-        let sshHost = config.sshHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let serverURL = config.apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let wechatDir = config.wechatDir.trimmingCharacters(in: .whitespacesAndNewlines)
         let wxid = config.wxid.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !sshHost.isEmpty, !wechatDir.isEmpty, !wxid.isEmpty else {
+        guard !serverURL.isEmpty, !wechatDir.isEmpty, !wxid.isEmpty else {
             realtimeError = "配置不完整，实时监听未启动"
             return
         }
@@ -183,15 +183,17 @@ final class SyncManager {
             "--account", config.account,
             "--wxid", wxid,
             "--spool", config.spoolDir,
-            "--ssh-host", sshHost,
-            "--remote-root", config.remoteRoot,
-            "--remote-bin", config.remoteBin,
+            "--server", serverURL,
             "--max-mem-mb", String(max(4, config.maxMemorySpoolMiB)),
             "--spill-after-secs", String(max(5, config.spillAfterSeconds)),
             "--flush-secs", String(max(1, config.flushIntervalSeconds)),
         ]
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        let tok = apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tok.isEmpty {
+            env["WX_DB_SYNC_TOKEN"] = tok
+        }
         proc.environment = env
 
         let outPipe = Pipe()
@@ -432,8 +434,8 @@ final class SyncManager {
 
     func refreshRemoteStatus() async {
         let base = config.apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: "\(base)/api/status") else {
-            remoteError = "无效的 API 地址"
+        guard let url = URL(string: "\(base)/api/sync/status") else {
+            remoteError = "无效的服务器地址"
             return
         }
         isTestingAPI = true
@@ -453,8 +455,13 @@ final class SyncManager {
                 remoteError = "非 HTTP 响应"
                 return
             }
+            if http.statusCode == 503 {
+                remoteError = "503 同步接口未启用：请在服务端设置 WX_DB_SYNC_TOKEN"
+                remoteLatencyMs = elapsed
+                return
+            }
             if http.statusCode == 401 {
-                remoteError = "401 未授权：请填写有效的 API Token"
+                remoteError = "401 未授权：请填写有效的 Sync Token"
                 remoteLatencyMs = elapsed
                 return
             }
@@ -644,11 +651,11 @@ final class SyncManager {
             appendLog(msg)
             return
         }
-        let sshHost = config.sshHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let serverURL = config.apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let wechatDir = config.wechatDir.trimmingCharacters(in: .whitespacesAndNewlines)
         let wxid = config.wxid.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !sshHost.isEmpty, !wechatDir.isEmpty, !wxid.isEmpty else {
-            let msg = "请先在「配置」页填写 SSH 主机别名、微信账号目录和 WXID"
+        guard !serverURL.isEmpty, !wechatDir.isEmpty, !wxid.isEmpty else {
+            let msg = "请先在「配置」页填写同步服务器地址、微信账号目录和 WXID"
             phase = .failed(msg)
             appendLog(msg)
             return
@@ -658,7 +665,7 @@ final class SyncManager {
         phase = .syncing
         secondsUntilNextSync = max(30, config.syncIntervalSeconds)
         let started = Date()
-        appendLog("开始增量同步 -> \(sshHost):\(config.remoteRoot)")
+        appendLog("开始 HTTPS 增量同步 -> \(serverURL)")
 
         let bin = wxDbBinaryPath
         let args = [
@@ -667,12 +674,15 @@ final class SyncManager {
             "--account", config.account,
             "--wxid", wxid,
             "--spool", config.spoolDir,
-            "--ssh-host", sshHost,
-            "--remote-root", config.remoteRoot,
-            "--remote-bin", config.remoteBin,
+            "--server", serverURL,
         ]
+        var extraEnv: [String: String] = [:]
+        let tok = apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tok.isEmpty {
+            extraEnv["WX_DB_SYNC_TOKEN"] = tok
+        }
 
-        let res = await Self.runSubprocess(executable: bin, arguments: args)
+        let res = await Self.runSubprocess(executable: bin, arguments: args, extraEnv: extraEnv)
         let elapsed = Date().timeIntervalSince(started)
         isSyncing = false
         lastSyncDate = Date()
@@ -802,7 +812,11 @@ final class SyncManager {
         let stderr: String
     }
 
-    private static func runSubprocess(executable: String, arguments: [String]) async -> SubprocessResult {
+    private static func runSubprocess(
+        executable: String,
+        arguments: [String],
+        extraEnv: [String: String] = [:]
+    ) async -> SubprocessResult {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let proc = Process()
@@ -810,6 +824,9 @@ final class SyncManager {
                 proc.arguments = arguments
                 var env = ProcessInfo.processInfo.environment
                 env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+                for (k, v) in extraEnv {
+                    env[k] = v
+                }
                 proc.environment = env
 
                 let outPipe = Pipe()

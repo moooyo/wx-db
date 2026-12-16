@@ -1,10 +1,13 @@
 //! Memory-first spool with automatic disk spillover (`outbox/*.jsonl` + `staged/<xx>/<sha256>`)
-//! and atomic single-pipe SSH streaming ingest (`wx-db ingest-stream`).
+//! and atomic HTTPS/2 streaming ingest (`POST /api/sync/ingest-stream` + deduplicated blob API).
 //!
 //! Normal steady-state operation performs **zero local disk writes**:
 //! - Captured records and decoded media blobs accumulate in RAM (deduplicated by SHA-256).
 //! - Every `flush_interval_ms` (default 5s), or immediately on recall / batch threshold, the RAM
-//!   batch streams directly over a reused SSH ControlMaster session into remote `wx-db ingest-stream`.
+//!   batch checks missing blobs and streams directly over a pooled HTTPS/2 connection into the
+//!   remote `wx-db` backend (`POST /api/sync/ingest-stream`).
+//! - Large media blobs (> 16 MiB) automatically use resumable 8 MiB chunked uploads
+//!   (`POST /api/sync/uploads` -> `PATCH` -> `POST .../complete`).
 //! - Local disk spillover occurs ONLY when:
 //!   1. In-memory spool exceeds `max_mem_bytes` (default 64 MiB),
 //!   2. Remote delivery has been failing for `>= spill_after_ms` (default 60s),
@@ -12,28 +15,38 @@
 //!   4. The process is shutting down with undelivered RAM items.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{BufRead, BufReader, BufWriter, Read, Write},
+    future::Future,
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    time::Duration,
 };
 
 use anyhow::{bail, ensure, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
-    db::{ArchiveDb, IngestRecord, IngestStats},
+    db::{ArchiveDb, ArchivePaths, IngestRecord, IngestStats},
     objects, search,
     wechat::{
-        dir_has_files, lock_spool,
+        lock_spool,
         realtime::{RealtimeEvent, RealtimeEventKind},
-        shell_single_quote, validate_remote_path, validate_ssh_host,
     },
 };
 
 const MAX_STREAM_BLOB_BYTES: usize = 256 * 1024 * 1024;
 const MAX_STREAM_RECORD_BYTES: usize = 32 * 1024 * 1024;
+
+/// Blobs strictly larger than 16 MiB automatically switch from single-shot `PUT` to resumable
+/// chunked uploads (`POST /api/sync/uploads` -> `PATCH` -> `complete`).
+pub const CHUNKED_UPLOAD_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
+/// Default chunk size (8 MiB) for resumable large-blob uploads.
+pub const UPLOAD_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum combined small-blob payload inlined directly inside `POST /api/sync/ingest-stream`.
+pub const INLINE_STREAM_MAX_BLOB_BYTES: usize = 16 * 1024 * 1024;
+const MISSING_QUERY_CHUNK: usize = 2_000;
+const ZSTD_BATCH_COMPRESS_MIN_BYTES: usize = 4 * 1024;
 
 /// Configuration for [`MemorySpool`].
 #[derive(Debug, Clone)]
@@ -82,8 +95,8 @@ pub struct MemorySpoolStats {
     pub last_error: Option<String>,
 }
 
-/// Summary returned by remote `wx-db ingest-stream`.
-#[derive(Debug, Clone, Default, Serialize)]
+/// Summary returned by remote `POST /api/sync/ingest-stream`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IngestStreamReport {
     pub blobs_received: usize,
     pub records_received: usize,
@@ -596,16 +609,15 @@ pub fn write_ingest_stream<W: Write>(
     write_ingest_stream_raw(w, blobs, &encoded)
 }
 
-/// Read an `ingest-stream` framed payload, verify SHA-256 of every blob, stage into `objects/`,
-/// and atomically commit all records into `archive.db` (+ optional Tantivy sync) ONLY if the
-/// terminating `E\n` marker was cleanly received.
-pub fn read_and_ingest_stream<R: BufRead>(
+/// Parse an `ingest-stream` framed payload, verify SHA-256 of every blob, and atomically stage
+/// them into `objects/` WITHOUT acquiring `write.lock`. Returns `(blobs_received, records)` ONLY
+/// if the terminating `E\n` marker was cleanly received.
+pub fn parse_and_stage_ingest_stream<R: BufRead>(
     mut r: R,
-    db: &mut ArchiveDb,
-    no_index: bool,
-) -> Result<IngestStreamReport> {
+    paths: &ArchivePaths,
+) -> Result<(usize, Vec<IngestRecord>)> {
     let mut blobs_received = 0usize;
-    let mut touched_shards: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut touched_shards: HashSet<String> = HashSet::new();
     let mut records: Vec<IngestRecord> = Vec::new();
     let mut line = String::new();
     let mut saw_end = false;
@@ -650,7 +662,7 @@ pub fn read_and_ingest_stream<R: BufRead>(
                 actual.eq_ignore_ascii_case(sha),
                 "blob sha256 mismatch (header={sha}, actual={actual})"
             );
-            let (_, _, shard) = objects::put_bytes_deferred_dir_sync(db.paths(), &buf)?;
+            let (_, _, shard) = objects::put_bytes_deferred_dir_sync(paths, &buf)?;
             if let Some(s) = shard {
                 touched_shards.insert(s);
             }
@@ -678,9 +690,21 @@ pub fn read_and_ingest_stream<R: BufRead>(
     );
 
     if !touched_shards.is_empty() {
-        objects::sync_shard_dirs(db.paths(), &touched_shards)?;
+        objects::sync_shard_dirs(paths, &touched_shards)?;
     }
 
+    Ok((blobs_received, records))
+}
+
+/// Read an `ingest-stream` framed payload, verify SHA-256 of every blob, stage into `objects/`,
+/// and atomically commit all records into `archive.db` (+ optional Tantivy sync) ONLY if the
+/// terminating `E\n` marker was cleanly received.
+pub fn read_and_ingest_stream<R: BufRead>(
+    r: R,
+    db: &mut ArchiveDb,
+    no_index: bool,
+) -> Result<IngestStreamReport> {
+    let (blobs_received, records) = parse_and_stage_ingest_stream(r, db.paths())?;
     let records_received = records.len();
     let stats = if records.is_empty() {
         IngestStats::default()
@@ -709,103 +733,501 @@ fn consume_trailing_newline<R: BufRead>(r: &mut R) -> Result<()> {
     Ok(())
 }
 
-/// SSH transport using ControlMaster session reuse + `wx-db ingest-stream` for zero-write RAM
-/// batches, falling back to `rsync` + `ssh wx-db ingest` when draining spilled disk batches.
-#[derive(Debug, Clone)]
-pub struct SshStreamTransport {
-    ssh_host: String,
-    remote_root: String,
-    remote_bin: String,
-    control_path: PathBuf,
+/// Validate and normalize a remote `wx-db` server base URL (`http://` or `https://`).
+pub fn validate_server_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    ensure!(!trimmed.is_empty(), "server URL must not be empty");
+    let parsed = url::Url::parse(trimmed)
+        .with_context(|| format!("invalid server URL: {raw:?}"))?;
+    ensure!(
+        matches!(parsed.scheme(), "http" | "https"),
+        "server URL must use http:// or https:// (got {:?})",
+        parsed.scheme()
+    );
+    ensure!(parsed.has_host(), "server URL must include a host");
+    Ok(trimmed.to_string())
 }
 
-impl SshStreamTransport {
-    pub fn new(ssh_host: &str, remote_root: &str, remote_bin: &str) -> Result<Self> {
-        let ssh_host = validate_ssh_host(ssh_host)?.to_string();
-        let remote_root = validate_remote_path(remote_root, "remote_root")?.to_string();
-        let remote_bin = validate_remote_path(remote_bin, "remote_bin")?.to_string();
-        let hash = &crate::wechat::extract::md5_hex(&format!("{ssh_host}:{remote_root}"))[..12];
-        let control_path = std::env::temp_dir().join(format!("wx-db-ctl-{hash}.sock"));
+#[derive(Deserialize)]
+struct MissingBlobsResp {
+    missing: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct UploadInitResp {
+    status: String,
+    offset: u64,
+    #[serde(default)]
+    chunk_size: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct UploadPatchResp {
+    offset: u64,
+}
+
+#[derive(Deserialize)]
+struct UploadConflictResp {
+    expected_offset: u64,
+}
+
+/// Pooled HTTPS/2 transport delivering RAM batches via `POST /api/sync/ingest-stream` (after
+/// deduplicating blobs via `POST /api/sync/blobs/missing`) and automatically switching blobs
+/// larger than 16 MiB to resumable 8 MiB chunked uploads (`POST /api/sync/uploads` -> `PATCH`
+/// -> `complete`).
+#[derive(Debug, Clone)]
+pub struct HttpSyncTransport {
+    base_url: String,
+    sync_token: String,
+    client: reqwest::Client,
+    no_index: bool,
+    chunked_threshold: u64,
+    chunk_size: usize,
+}
+
+impl HttpSyncTransport {
+    pub fn new(server_url: &str, sync_token: &str) -> Result<Self> {
+        let base_url = validate_server_url(server_url)?;
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(300))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30))
+            .build()
+            .context("failed to initialize HTTP sync client")?;
         Ok(Self {
-            ssh_host,
-            remote_root,
-            remote_bin,
-            control_path,
+            base_url,
+            sync_token: sync_token.trim().to_string(),
+            client,
+            no_index: false,
+            chunked_threshold: CHUNKED_UPLOAD_THRESHOLD_BYTES,
+            chunk_size: UPLOAD_CHUNK_BYTES,
         })
     }
 
-    fn ssh_control_args(&self) -> Vec<String> {
-        vec![
-            "-T".into(),
-            "-o".into(),
-            "BatchMode=yes".into(),
-            "-o".into(),
-            "ConnectTimeout=10".into(),
-            "-o".into(),
-            "ServerAliveInterval=15".into(),
-            "-o".into(),
-            "ServerAliveCountMax=2".into(),
-            "-o".into(),
-            "ControlMaster=auto".into(),
-            "-o".into(),
-            "ControlPersist=300".into(),
-            "-o".into(),
-            format!("ControlPath={}", self.control_path.display()),
-        ]
+    pub fn with_no_index(mut self, no_index: bool) -> Self {
+        self.no_index = no_index;
+        self
+    }
+
+    pub fn with_chunk_config(mut self, threshold: u64, chunk_size: usize) -> Self {
+        self.chunked_threshold = threshold.max(1);
+        self.chunk_size = chunk_size.max(1024);
+        self
+    }
+
+    fn run_async<F, T>(&self, fut: F) -> Result<T>
+    where
+        F: Future<Output = Result<T>> + Send,
+        T: Send,
+    {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => match handle.runtime_flavor() {
+                tokio::runtime::RuntimeFlavor::MultiThread => {
+                    tokio::task::block_in_place(|| handle.block_on(fut))
+                }
+                _ => std::thread::scope(|s| {
+                    s.spawn(move || {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .context("failed to build temporary Tokio runtime")?;
+                        rt.block_on(fut)
+                    })
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("HTTP sync worker thread panicked"))?
+                }),
+            },
+            Err(_) => {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .context("failed to build Tokio runtime for HTTP sync")?;
+                rt.block_on(fut)
+            }
+        }
+    }
+
+    fn auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if self.sync_token.is_empty() {
+            req
+        } else {
+            req.bearer_auth(&self.sync_token)
+        }
+    }
+
+    async fn check_status(resp: reqwest::Response, label: &str) -> Result<reqwest::Response> {
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp);
+        }
+        let body = resp.text().await.unwrap_or_default();
+        let snippet: String = body.trim().chars().take(400).collect();
+        bail!("{label} failed with HTTP {status}: {snippet}");
+    }
+
+    async fn check_missing_blobs_async(&self, shas: &[String]) -> Result<HashSet<String>> {
+        if shas.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut missing = HashSet::new();
+        let url = format!("{}/api/sync/blobs/missing", self.base_url);
+        for chunk in shas.chunks(MISSING_QUERY_CHUNK) {
+            let resp = self
+                .auth(self.client.post(&url))
+                .json(&serde_json::json!({ "sha256": chunk }))
+                .send()
+                .await
+                .with_context(|| format!("POST {url} failed"))?;
+            let resp = Self::check_status(resp, "POST /api/sync/blobs/missing").await?;
+            let parsed: MissingBlobsResp = resp
+                .json()
+                .await
+                .context("invalid JSON from /api/sync/blobs/missing")?;
+            missing.extend(parsed.missing);
+        }
+        Ok(missing)
+    }
+
+    async fn upload_blob_put_bytes_async(&self, sha256: &str, data: Vec<u8>) -> Result<()> {
+        let url = format!("{}/api/sync/blobs/{sha256}", self.base_url);
+        let resp = self
+            .auth(self.client.put(&url))
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(data)
+            .send()
+            .await
+            .with_context(|| format!("PUT {url} failed"))?;
+        Self::check_status(resp, "PUT /api/sync/blobs/{sha256}").await?;
+        Ok(())
+    }
+
+    async fn upload_blob_put_file_async(
+        &self,
+        sha256: &str,
+        path: &Path,
+        size: u64,
+    ) -> Result<()> {
+        let url = format!("{}/api/sync/blobs/{sha256}", self.base_url);
+        let file = tokio::fs::File::open(path)
+            .await
+            .with_context(|| format!("failed to open staged blob {}", path.display()))?;
+        let stream = tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024);
+        let body = reqwest::Body::wrap_stream(stream);
+        let resp = self
+            .auth(self.client.put(&url))
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .header(reqwest::header::CONTENT_LENGTH, size)
+            .body(body)
+            .send()
+            .await
+            .with_context(|| format!("PUT {url} failed"))?;
+        Self::check_status(resp, "PUT /api/sync/blobs/{sha256}").await?;
+        Ok(())
+    }
+
+    async fn init_chunked_upload_async(
+        &self,
+        sha256: &str,
+        total_bytes: u64,
+    ) -> Result<UploadInitResp> {
+        let url = format!("{}/api/sync/uploads", self.base_url);
+        let resp = self
+            .auth(self.client.post(&url))
+            .json(&serde_json::json!({
+                "sha256": sha256,
+                "total_bytes": total_bytes,
+            }))
+            .send()
+            .await
+            .with_context(|| format!("POST {url} failed"))?;
+        let resp = Self::check_status(resp, "POST /api/sync/uploads").await?;
+        resp.json()
+            .await
+            .context("invalid JSON from POST /api/sync/uploads")
+    }
+
+    async fn patch_chunk_async(
+        &self,
+        sha256: &str,
+        offset: u64,
+        chunk: Vec<u8>,
+    ) -> Result<std::result::Result<u64, u64>> {
+        let url = format!("{}/api/sync/uploads/{sha256}", self.base_url);
+        let chunk_sha = objects::sha256_bytes(&chunk);
+        let resp = self
+            .auth(self.client.patch(&url))
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .header("X-Upload-Offset", offset.to_string())
+            .header("X-Chunk-Sha256", chunk_sha)
+            .body(chunk)
+            .send()
+            .await
+            .with_context(|| format!("PATCH {url} failed"))?;
+        if resp.status() == reqwest::StatusCode::CONFLICT {
+            let parsed: UploadConflictResp = resp
+                .json()
+                .await
+                .context("invalid 409 Conflict body from PATCH /api/sync/uploads/{sha256}")?;
+            return Ok(Err(parsed.expected_offset));
+        }
+        let resp = Self::check_status(resp, "PATCH /api/sync/uploads/{sha256}").await?;
+        let parsed: UploadPatchResp = resp
+            .json()
+            .await
+            .context("invalid JSON from PATCH /api/sync/uploads/{sha256}")?;
+        Ok(Ok(parsed.offset))
+    }
+
+    async fn complete_chunked_upload_async(&self, sha256: &str) -> Result<()> {
+        let url = format!("{}/api/sync/uploads/{sha256}/complete", self.base_url);
+        let resp = self
+            .auth(self.client.post(&url))
+            .send()
+            .await
+            .with_context(|| format!("POST {url} failed"))?;
+        Self::check_status(resp, "POST /api/sync/uploads/{sha256}/complete").await?;
+        Ok(())
+    }
+
+    async fn upload_blob_chunked_bytes_async(&self, sha256: &str, data: &[u8]) -> Result<()> {
+        let total_bytes = data.len() as u64;
+        let init = self.init_chunked_upload_async(sha256, total_bytes).await?;
+        if init.status == "complete" {
+            return Ok(());
+        }
+        let chunk_sz = init
+            .chunk_size
+            .map(|s| s.min(self.chunk_size).max(1024))
+            .unwrap_or(self.chunk_size);
+        let mut offset = init.offset;
+        let mut conflicts = 0u8;
+        while offset < total_bytes {
+            let start = offset as usize;
+            let end = (start + chunk_sz).min(data.len());
+            match self
+                .patch_chunk_async(sha256, offset, data[start..end].to_vec())
+                .await?
+            {
+                Ok(new_offset) => {
+                    offset = new_offset;
+                    conflicts = 0;
+                }
+                Err(expected) => {
+                    conflicts += 1;
+                    ensure!(
+                        conflicts <= 3 && expected <= total_bytes,
+                        "chunked upload offset conflict did not converge for {sha256}"
+                    );
+                    offset = expected;
+                }
+            }
+        }
+        self.complete_chunked_upload_async(sha256).await
+    }
+
+    async fn upload_blob_chunked_file_async(
+        &self,
+        sha256: &str,
+        path: &Path,
+        total_bytes: u64,
+    ) -> Result<()> {
+        let init = self.init_chunked_upload_async(sha256, total_bytes).await?;
+        if init.status == "complete" {
+            return Ok(());
+        }
+        let chunk_sz = init
+            .chunk_size
+            .map(|s| s.min(self.chunk_size).max(1024))
+            .unwrap_or(self.chunk_size);
+        let mut offset = init.offset;
+        let mut conflicts = 0u8;
+        let mut file = File::open(path)
+            .with_context(|| format!("failed to open staged blob {}", path.display()))?;
+        let mut buf = vec![0u8; chunk_sz];
+        while offset < total_bytes {
+            file.seek(SeekFrom::Start(offset))?;
+            let to_read = (total_bytes - offset).min(chunk_sz as u64) as usize;
+            file.read_exact(&mut buf[..to_read])?;
+            match self
+                .patch_chunk_async(sha256, offset, buf[..to_read].to_vec())
+                .await?
+            {
+                Ok(new_offset) => {
+                    offset = new_offset;
+                    conflicts = 0;
+                }
+                Err(expected) => {
+                    conflicts += 1;
+                    ensure!(
+                        conflicts <= 3 && expected <= total_bytes,
+                        "chunked upload offset conflict did not converge for {sha256}"
+                    );
+                    offset = expected;
+                }
+            }
+        }
+        self.complete_chunked_upload_async(sha256).await
+    }
+
+    async fn post_ingest_stream_async(
+        &self,
+        blobs: &HashMap<String, Vec<u8>>,
+        records_json: &[Vec<u8>],
+    ) -> Result<IngestStreamReport> {
+        let mut wire = Vec::new();
+        write_ingest_stream_raw(&mut wire, blobs, records_json)?;
+        let mut url = format!("{}/api/sync/ingest-stream", self.base_url);
+        if self.no_index {
+            url.push_str("?no_index=1");
+        }
+        let resp = self
+            .auth(self.client.post(&url))
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/vnd.wx-db.ingest-stream",
+            )
+            .body(wire)
+            .send()
+            .await
+            .with_context(|| format!("POST {url} failed"))?;
+        let resp = Self::check_status(resp, "POST /api/sync/ingest-stream").await?;
+        resp.json()
+            .await
+            .context("invalid JSON from POST /api/sync/ingest-stream")
+    }
+
+    async fn post_jsonl_batch_file_async(&self, batch_path: &Path) -> Result<()> {
+        let raw = fs::read(batch_path)
+            .with_context(|| format!("failed to read outbox batch {}", batch_path.display()))?;
+        let mut url = format!("{}/api/sync/batch", self.base_url);
+        if self.no_index {
+            url.push_str("?no_index=1");
+        }
+        let mut req = self
+            .auth(self.client.post(&url))
+            .header(reqwest::header::CONTENT_TYPE, "application/x-ndjson");
+        if raw.len() >= ZSTD_BATCH_COMPRESS_MIN_BYTES {
+            if let Ok(compressed) = zstd::bulk::compress(&raw, 3) {
+                if compressed.len() < raw.len() {
+                    req = req
+                        .header(reqwest::header::CONTENT_ENCODING, "zstd")
+                        .body(compressed);
+                } else {
+                    req = req.body(raw);
+                }
+            } else {
+                req = req.body(raw);
+            }
+        } else {
+            req = req.body(raw);
+        }
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("POST {url} failed"))?;
+        Self::check_status(resp, "POST /api/sync/batch").await?;
+        Ok(())
+    }
+
+    /// Scan `staged/<xx>/<sha256>`, query `POST /api/sync/blobs/missing`, and upload only blobs
+    /// not yet present on the server (using streaming `PUT` for <= 16 MiB and resumable 8 MiB
+    /// chunked uploads for > 16 MiB). Returns number of blobs uploaded.
+    pub fn upload_staged_dir(&self, staged_dir: &Path) -> Result<usize> {
+        if !staged_dir.is_dir() {
+            return Ok(0);
+        }
+        let mut staged_files: Vec<(String, PathBuf, u64)> = Vec::new();
+        for shard_ent in fs::read_dir(staged_dir)?.flatten() {
+            if !shard_ent.path().is_dir() {
+                continue;
+            }
+            for ent in fs::read_dir(shard_ent.path())?.flatten() {
+                let p = ent.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let Some(sha) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if objects::validate_sha256(sha).is_err() {
+                    continue;
+                }
+                let size = ent.metadata()?.len();
+                staged_files.push((sha.to_string(), p, size));
+            }
+        }
+        if staged_files.is_empty() {
+            return Ok(0);
+        }
+        self.run_async(async {
+            let all_shas: Vec<String> = staged_files.iter().map(|(s, _, _)| s.clone()).collect();
+            let missing = self.check_missing_blobs_async(&all_shas).await?;
+            let mut uploaded = 0usize;
+            for (sha, path, size) in &staged_files {
+                if !missing.contains(sha) {
+                    continue;
+                }
+                if *size > self.chunked_threshold {
+                    self.upload_blob_chunked_file_async(sha, path, *size).await?;
+                } else {
+                    self.upload_blob_put_file_async(sha, path, *size).await?;
+                }
+                uploaded += 1;
+            }
+            Ok(uploaded)
+        })
+    }
+
+    /// Deliver one JSONL batch file to `POST /api/sync/batch`.
+    pub fn deliver_jsonl_batch_file(&self, batch_path: &Path) -> Result<()> {
+        self.run_async(self.post_jsonl_batch_file_async(batch_path))
     }
 }
 
-impl SpoolTransport for SshStreamTransport {
+impl SpoolTransport for HttpSyncTransport {
     fn deliver_memory_batch_raw(
         &mut self,
         blobs: &HashMap<String, Vec<u8>>,
         records_json: &[Vec<u8>],
     ) -> Result<()> {
-        let remote_cmd = format!(
-            "{} --root {} ingest-stream",
-            shell_single_quote(&self.remote_bin),
-            shell_single_quote(&self.remote_root)
-        );
-        let mut cmd = Command::new("ssh");
-        for arg in self.ssh_control_args() {
-            cmd.arg(arg);
-        }
-        cmd.args(["--", &self.ssh_host, &remote_cmd])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        self.run_async(async {
+            let mut inline_blobs: HashMap<String, Vec<u8>> = HashMap::new();
+            if !blobs.is_empty() {
+                let all_shas: Vec<String> = blobs.keys().cloned().collect();
+                let missing = self.check_missing_blobs_async(&all_shas).await?;
 
-        let mut child = cmd.spawn().context("failed to spawn ssh ingest-stream")?;
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("missing ssh stdin pipe"))?;
+                let mut small_missing: Vec<(&String, &Vec<u8>)> = Vec::new();
+                let mut small_total = 0usize;
+                for sha in &missing {
+                    let Some(bytes) = blobs.get(sha) else {
+                        continue;
+                    };
+                    if (bytes.len() as u64) > self.chunked_threshold {
+                        self.upload_blob_chunked_bytes_async(sha, bytes).await?;
+                    } else {
+                        small_total = small_total.saturating_add(bytes.len());
+                        small_missing.push((sha, bytes));
+                    }
+                }
 
-        let write_res = {
-            let mut writer = BufWriter::new(&mut stdin);
-            write_ingest_stream_raw(&mut writer, blobs, records_json)
-        };
-        drop(stdin);
+                if small_total <= INLINE_STREAM_MAX_BLOB_BYTES {
+                    for (sha, bytes) in small_missing {
+                        inline_blobs.insert(sha.clone(), bytes.clone());
+                    }
+                } else {
+                    for (sha, bytes) in small_missing {
+                        self.upload_blob_put_bytes_async(sha, bytes.clone()).await?;
+                    }
+                }
+            }
 
-        let output = child
-            .wait_with_output()
-            .context("failed waiting for ssh ingest-stream")?;
-        if let Err(e) = write_res {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!(
-                "failed writing ingest-stream: {e} (stderr: {})",
-                stderr.trim()
-            );
-        }
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!(
-                "remote ingest-stream failed ({}): {}",
-                output.status,
-                stderr.trim()
-            );
-        }
-        Ok(())
+            if !inline_blobs.is_empty() || !records_json.is_empty() {
+                self.post_ingest_stream_async(&inline_blobs, records_json)
+                    .await?;
+            }
+            Ok(())
+        })
     }
 
     fn deliver_disk_spool(&mut self, spool_dir: &Path) -> Result<usize> {
@@ -824,63 +1246,11 @@ impl SpoolTransport for SshStreamTransport {
             return Ok(0);
         }
 
-        if staged_dir.is_dir() && dir_has_files(&staged_dir) {
-            let src_arg = format!("{}/", staged_dir.display());
-            let dst_arg = format!(
-                "{}:{}/incoming/",
-                self.ssh_host,
-                self.remote_root.trim_end_matches('/')
-            );
-            let out = Command::new("rsync")
-                .args([
-                    "-a",
-                    "--size-only",
-                    "--partial-dir=.rsync-partial",
-                    "--compare-dest=../objects/",
-                    "--",
-                ])
-                .arg(&src_arg)
-                .arg(&dst_arg)
-                .output()
-                .context("failed to execute rsync for disk spillover")?;
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                let detail = stderr.trim();
-                bail!(
-                    "rsync exited with {} ({}) while draining disk spillover",
-                    out.status,
-                    detail.chars().take(400).collect::<String>()
-                );
-            }
-        }
+        self.upload_staged_dir(&staged_dir)?;
 
-        let remote_cmd = format!(
-            "{} --root {} ingest",
-            shell_single_quote(&self.remote_bin),
-            shell_single_quote(&self.remote_root)
-        );
         let mut delivered = 0usize;
         for batch in &batches {
-            let input = File::open(batch)?;
-            let mut cmd = Command::new("ssh");
-            for arg in self.ssh_control_args() {
-                cmd.arg(arg);
-            }
-            let out = cmd
-                .args(["--", &self.ssh_host, &remote_cmd])
-                .stdin(Stdio::from(input))
-                .output()
-                .context("failed to execute ssh ingest for disk spillover")?;
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                let detail = stderr.trim();
-                bail!(
-                    "remote ingest failed for {} ({}: {})",
-                    batch.display(),
-                    out.status,
-                    detail.chars().take(400).collect::<String>()
-                );
-            }
+            self.deliver_jsonl_batch_file(batch)?;
             fs::remove_file(batch)?;
             delivered += 1;
         }
@@ -894,7 +1264,7 @@ impl SpoolTransport for SshStreamTransport {
     }
 }
 
-/// Convenience wrapper for draining stdin in `wx-db ingest-stream`.
+/// Convenience wrapper for draining a framed ingest stream into a local `ArchiveDb`.
 pub fn ingest_stream_from_reader<R: Read>(
     r: R,
     db: &mut ArchiveDb,

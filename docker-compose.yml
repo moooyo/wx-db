@@ -15,6 +15,9 @@ services:
       - /tmp:size=512m,mode=1777
     environment:
       - WX_DB_API_TOKEN=${WX_DB_API_TOKEN:?set WX_DB_API_TOKEN before starting wx-db}
+      # Least-privilege token exclusively protecting `/api/sync/*` HTTPS ingestion endpoints.
+      # Leave unset to keep `/api/sync/*` disabled (503 Service Unavailable).
+      - WX_DB_SYNC_TOKEN=${WX_DB_SYNC_TOKEN:-}
     # Optional: run as non-root UID:GID matching /data/wx-db ownership:
     # user: "${WX_DB_UID:-1000}:${WX_DB_GID:-1000}"
     command: ["web", "--bind", "0.0.0.0:8787"]

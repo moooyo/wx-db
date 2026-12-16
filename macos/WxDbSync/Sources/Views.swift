@@ -288,7 +288,7 @@ struct OverviewScreen: View {
                     }
                 }
                 HStack(spacing: 14) {
-                    Text("目标：\(manager.config.sshHost) (\(manager.config.apiBaseURL))")
+                    Text("目标：\(manager.config.apiBaseURL)")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                     if let dt = manager.lastSyncDate {
@@ -644,24 +644,24 @@ struct SettingsScreen: View {
                 .tint(.green)
             }
 
-            // Card 1: HTTP API & Token
+            // Card 1: HTTPS Sync Server & Sync Token
             VStack(alignment: .leading, spacing: 12) {
-                Label("HTTP API 与 Token 鉴权", systemImage: "key.fill")
+                Label("HTTPS 同步服务器与 Sync Token", systemImage: "key.fill")
                     .font(.headline)
 
-                LabeledField("API 地址") {
+                LabeledField("服务器地址") {
                     TextField("https://wx.example.com", text: $manager.config.apiBaseURL)
                         .textFieldStyle(.roundedBorder)
                 }
 
-                LabeledField("API Token") {
+                LabeledField("Sync Token") {
                     HStack(spacing: 8) {
                         if revealToken {
-                            TextField("输入 WX_DB_API_TOKEN", text: $manager.apiToken)
+                            TextField("输入 WX_DB_SYNC_TOKEN", text: $manager.apiToken)
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(.body, design: .monospaced))
                         } else {
-                            SecureField("输入 WX_DB_API_TOKEN（存入 macOS 钥匙串）", text: $manager.apiToken)
+                            SecureField("输入 WX_DB_SYNC_TOKEN（存入 macOS 钥匙串）", text: $manager.apiToken)
                                 .textFieldStyle(.roundedBorder)
                         }
                         Button {
@@ -698,23 +698,11 @@ struct SettingsScreen: View {
             .padding(18)
             .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
 
-            // Card 2: SSH & Sync Interval
+            // Card 2: Sync Schedule & Realtime WAL
             VStack(alignment: .leading, spacing: 12) {
-                Label("SSH 同步目标与计划", systemImage: "network")
+                Label("同步计划与实时采集", systemImage: "network")
                     .font(.headline)
 
-                LabeledField("SSH 主机别名") {
-                    TextField("linux-archive", text: $manager.config.sshHost)
-                        .textFieldStyle(.roundedBorder)
-                }
-                LabeledField("远端归档根目录") {
-                    TextField("/data/wx-db", text: $manager.config.remoteRoot)
-                        .textFieldStyle(.roundedBorder)
-                }
-                LabeledField("远端命令路径") {
-                    TextField("/usr/local/bin/wx-db", text: $manager.config.remoteBin)
-                        .textFieldStyle(.roundedBorder)
-                }
                 LabeledField("定期兜底同步间隔") {
                     Picker("", selection: $manager.config.syncIntervalSeconds) {
                         Text("3 分钟").tag(180)

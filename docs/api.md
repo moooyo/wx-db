@@ -19,14 +19,22 @@ This document describes the HTTP JSON & media streaming API exposed by `wx-db we
 
 The Vite + Preact SPA is embedded directly into the `wx-db` binary at compile time (`web/dist/`), served at `/` (with History API fallback for client routes) and `/ui/assets/*` (`Cache-Control: public, max-age=31536000, immutable`). All fonts and icons are self-hosted with a strict zero-CDN Content Security Policy (`script-src 'self'; font-src 'self'`).
 
-`wx-db web` enforces constant-time API token authentication **by default** via `--token <TOKEN>` or the `WX_DB_API_TOKEN` environment variable. Starting `wx-db web` without a token fails closed unless `--no-auth` is explicitly passed (intended strictly for `127.0.0.1` loopback debugging).
+`wx-db web` enforces constant-time token authentication **by default** with strict least-privilege separation:
 
-**All `/api/*` and `/blob/*` routes** (except `/api/auth/login` and `/api/auth/logout`) require one of:
-- `Authorization: Bearer <token>`
-- `X-API-Token: <token>`
-- `Cookie: wx_db_token=<token>` (set via `POST /api/auth/login`)
+- **Web UI & Owner API (`/api/*` except `/api/sync/*`, and `/blob/*`)**: protected by `--token <TOKEN>` or `WX_DB_API_TOKEN`. Accepts `Authorization: Bearer <token>`, `X-API-Token: <token>`, or `Cookie: wx_db_token=<token>` (set via `POST /api/auth/login`). Missing/invalid credentials return `401 Unauthorized` with `WWW-Authenticate: Bearer realm="wx-db"`.
+- **Sync Ingestion API (`/api/sync/*`)**: exclusively protected by `--sync-token <TOKEN>` or `WX_DB_SYNC_TOKEN` via `Authorization: Bearer <token>` or `X-Sync-Token: <token>` (never accepts browser cookies or `WX_DB_API_TOKEN`; fails closed with `503 Service Unavailable` if `WX_DB_SYNC_TOKEN` is unset). A sync token cannot read chats, export ledger data, or purge records.
+- Starting `wx-db web` without `WX_DB_API_TOKEN` fails closed unless `--no-auth` is explicitly passed (intended strictly for `127.0.0.1` loopback debugging).
 
-Missing or invalid credentials return `401 Unauthorized` with `WWW-Authenticate: Bearer realm="wx-db"`.
+### Sync Ingestion Endpoints (`/api/sync/*`)
+
+- **`GET /api/sync/status`** — Archive summary counts (same schema as `GET /api/status`) for collector health checks.
+- **`POST /api/sync/blobs/missing`** — Body: `{"sha256": ["<64-hex>", ...]}` (up to 10,000 hashes). Returns `{"missing": [...]}` listing digests absent from `objects/`.
+- **`PUT /api/sync/blobs/{sha256}`** — Streaming single-blob upload (up to 256 MiB; clients use it for blobs `<= 16 MiB`). Verifies SHA-256 on the fly (`422` on mismatch) and atomically installs into `objects/<xx>/<sha256>`.
+- **`POST /api/sync/uploads`** — Init/resume a chunked upload (`{"sha256": "<64-hex>", "total_bytes": 123456789}`). Returns `{"status": "uploading"|"complete", "offset": <bytes>, "chunk_size": 8388608}`.
+- **`PATCH /api/sync/uploads/{sha256}`** — Append the next chunk (`X-Upload-Offset: <u64>`, optional `X-Chunk-Sha256: <64-hex>`). Returns `409 Conflict` with `{"expected_offset": <u64>}` if the offset is stale.
+- **`POST /api/sync/uploads/{sha256}/complete`** — Verifies full SHA-256 of the reassembled `.part` file and atomically renames it into `objects/<xx>/<sha256>`.
+- **`POST /api/sync/ingest-stream`** (optional `?no_index=1`) — Framed binary stream (`B <sha256> <len>\n<bytes>\n`, `R <len>\n<json>\n`, mandatory terminator `E\n`). Refuses partial commit (`400`) if `E\n` is missing; commits atomically via the Single-Writer Actor.
+- **`POST /api/sync/batch`** (optional `?no_index=1`) — Commits JSONL (`application/x-ndjson`, optional `Content-Encoding: zstd`) or JSON (`{"records": [...]}`) records via the Single-Writer Actor after blobs are uploaded.
 
 - **`POST /api/auth/login`** — Body: `{"token": "<token>"}`. Verifies the token and sets an `HttpOnly; SameSite=Strict` `wx_db_token` cookie (30 days; rate-limited after 10 failures/min).
 - **`POST /api/auth/logout`** — Clears the `wx_db_token` cookie.

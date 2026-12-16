@@ -13,7 +13,7 @@ It archives three personal domains under a single normalized SQLite database (`a
 ## 1. Design Principles & Invariants
 
 - **Single authoritative SQLite database**: `archive.db` runs in `WAL` mode with `PRAGMA foreign_keys = ON`, `PRAGMA synchronous = FULL`, and `STRICT` tables. There is no event log, no version-chain table, and no dual-database catalog to drift out of sync.
-- **Zero always-on write daemons**: All mutations are short-lived CLI invocations serialized by one POSIX exclusive file lock (`write.lock`). `wx-db web` opens `archive.db` strictly read-only (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`) and only briefly acquires `write.lock` for explicit owner actions (annotations, `.mhtml` import, purge).
+- **Single-Writer Actor + global `write.lock`**: `wx-db web` runs an in-process Single-Writer Actor thread that serializes all HTTPS sync commits and Web UI mutations on a warm `ArchiveDb` connection across bursts, releasing POSIX `write.lock` after brief idleness (200 ms) so offline maintenance CLIs (`enrich`, `fetch-articles`, `rebuild`, `verify`, `snapshot`, local `ingest`) never stall. All read endpoints use `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`.
 - **Monotonic idempotent merge**: Re-running collection or re-delivering an outbox batch never duplicates records, never erases recalled message text, never downgrades an original attachment to a thumbnail, and never overwrites a `complete` article with a later 404/deleted/captcha page.
 - **First-class true deletion**: `purge-blob` and `purge-record` physically erase bytes and search entries, verify all reference sites before unlinking shared blobs, and optionally record one-way SHA-256 hashes in `purge_blocklist` so deleted items cannot resurrect on future scans.
 - **Strictly offline reading**: `wx-db web` serves every image, avatar, sticker, voice clip, video, and article illustration from local `/blob/<sha256>` with MIME allowlisting and `X-Content-Type-Options: nosniff`. No external image hotlinking is performed during reading.
@@ -27,47 +27,55 @@ It archives three personal domains under a single normalized SQLite database (`a
 flowchart LR
     subgraph Mac["macOS Workstation (WeChat 4.2.1)"]
         WX["WeChat db_storage/ + msg/ + cache/"]
-        KC["macOS Keychain (64-hex DB key)"]
-        COL["launchd (180s) -> wx-db wechat sync"]
-        SP["Plain-File Spool (state.json, outbox/, staged/)"]
-        WX -->|APFS cp -c + RAM decrypt| COL
-        KC --> COL
-        COL --> SP
+        KC["macOS Keychain (DB key + WX_DB_SYNC_TOKEN)"]
+        WATCH["wx-db wechat watch (250ms WAL B-tree)"]
+        SYNC["wx-db wechat sync (30m / startup / wake)"]
+        MEM["MemorySpool (64 MiB RAM, zero steady-state disk writes)"]
+        DISK["Disk Spool (outbox/*.jsonl + staged/, outage/overflow only)"]
+        WX -->|Pure-RAM SQLCipher decrypt| WATCH
+        WX -->|Pure-RAM incremental scan| SYNC
+        KC --> WATCH
+        KC --> SYNC
+        WATCH --> MEM
+        MEM -.->|>=64MiB / 60s outage / offline recall / SIGTERM| DISK
+        SYNC -.->|>64MiB backfill or offline| DISK
     end
 
     subgraph Linux["Linux Archive Host (Docker)"]
-        INC["/data/wx-db/incoming/"]
-        ING["wx-db ingest (write.lock)"]
+        API["wx-db web (:8787, HTTP/2 Axum)<br/>/api/sync/* (WX_DB_SYNC_TOKEN)<br/>/api/* & /blob/* (WX_DB_API_TOKEN)"]
+        UP["incoming/uploads/*.part<br/>(Resumable 8 MiB chunks)"]
+        WA["Single-Writer Actor<br/>(warm write.lock, 200ms idle release)"]
         DB["archive.db (SQLite STRICT WAL)"]
         OBJ["objects/<xx>/<sha256>"]
         IDX["views/tantivy -> tantivy-<ts>/"]
         DER["views/derivatives/ (Opus, WebP)"]
-        WEB["wx-db web (:8787, read-only)"]
-        AI["wx-db-enrich sidecar (:8788, internal)\nwhisper.cpp + RapidOCR"]
+        AI["wx-db-enrich sidecar (:8788, internal)<br/>whisper.cpp + RapidOCR"]
         BAK["Restic Encrypted Backup"]
 
-        INC --> ING
-        ING --> DB
-        ING --> OBJ
-        ING --> IDX
-        DB --> WEB
-        OBJ --> WEB
-        IDX --> WEB
-        DER --> WEB
+        API -->|missing check / PUT / chunked| UP
+        UP -->|SHA-256 verified rename| OBJ
+        API -->|atomic batch commit| WA
+        WA --> DB
+        WA --> IDX
+        DB --> API
+        OBJ --> API
+        IDX --> API
+        DER --> API
         OBJ -->|silk-v3-decoder / ffmpeg| DER
         DB -.->|wx-db enrich| AI
         DB --> BAK
         OBJ --> BAK
     end
 
-    SP -->|1. rsync --compare-dest=../objects/| INC
-    SP -->|2. ssh wx-db ingest (JSONL stdin)| ING
+    MEM -->|"HTTPS/2: /blobs/missing + /ingest-stream"| API
+    SYNC -->|"HTTPS/2: /blobs/missing + /ingest-stream"| API
+    DISK -->|"HTTPS/2: /blobs/missing + PUT / chunked + /batch"| API
 ```
 
-Two-step Mac-to-Linux delivery guarantees crash safety without a network daemon:
+Mac-to-Linux HTTPS/2 delivery guarantees crash safety and zero steady-state disk writes on Mac:
 
-1. `rsync -a --size-only --partial-dir=.rsync-partial --compare-dest=../objects/` uploads only blobs not already present in `objects/` into `incoming/`.
-2. Each `outbox/batch-*.jsonl` is streamed over `ssh -T -o BatchMode=yes` into `wx-db ingest`, which installs referenced blobs from `incoming/` into `objects/`, commits the SQLite transaction, syncs dirty Tantivy documents, and exits `0`. Local spool files are deleted only after exit code `0`.
+1. **Deduplication & Blob Upload**: Clients query `POST /api/sync/blobs/missing` with candidate SHA-256 digests so already-archived blobs are never retransmitted. Small missing blobs (`<= 16 MiB` total) inline directly into `POST /api/sync/ingest-stream`; larger blobs (`> 16 MiB`) automatically switch to resumable 8 MiB chunked uploads (`POST /api/sync/uploads` -> `PATCH` with `X-Upload-Offset` & `X-Chunk-Sha256` -> `POST .../complete`).
+2. **Atomic Record Commit**: `POST /api/sync/ingest-stream` (framed `B / R / E` binary stream) and `POST /api/sync/batch` (JSONL with optional Zstd compression) stage and verify blobs outside the writer lock, refuse partial commits if the stream truncates before `E\n`, and hand validated records to the Single-Writer Actor, which commits SQLite, syncs dirty Tantivy documents, and immediately refreshes Web read caches. Local disk spool batches are deleted only after HTTP `200 OK`.
 
 ---
 
@@ -79,7 +87,7 @@ Two-step Mac-to-Linux delivery guarantees crash safety without a network daemon:
 ├── local_state.json           # Host-local verify/backup timestamps, corrupt_blobs, enrich_attempts
 ├── write.lock                 # Single POSIX exclusive lock for all write CLIs
 ├── objects/<xx>/<sha256>      # Immutable content-addressed original blobs (mode 0444)
-├── incoming/<xx>/<sha256>     # Transient rsync landing zone (orphans > 7d swept automatically)
+├── incoming/uploads/<sha256>.part # Transient resumable chunked uploads (orphans > 7d swept automatically)
 ├── models/                    # Persisted local AI weights (e.g. ggml-small-q5_1.bin)
 └── views/
     ├── tantivy -> tantivy-<ts>/   # Active symlink swapped atomically on offline rebuild
@@ -176,4 +184,4 @@ The collector never modifies WeChat files, never requires disabling SIP, and nev
 - **Restic backups**: `wx-db snapshot <dest> --corrupt-exclude <file>` creates an atomic SQLite Online Backup copy and writes a Restic exclude list for any known corrupt blobs. `ops/backup-restic.sh` snapshots the DB and runs `restic backup` (tagging `degraded` if exclusions are non-empty so one bad blob never blocks ongoing backups).
 - **Security model**:
   - `wx-db` is designed for a single owner on loopback (`127.0.0.1:8787`) or behind an authenticating TLS reverse proxy (e.g., Caddy + Tinyauth).
-  - `wx-db web` enforces constant-time API token authentication **by default** (`--token` / `WX_DB_API_TOKEN`, fail-closed unless `--no-auth` is explicitly passed for loopback debugging), protecting all `/api/*` and `/blob/*` routes via `Authorization: Bearer`, `X-API-Token`, or an `HttpOnly` cookie (`POST /api/auth/login`). TLS termination is delegated to a reverse proxy such as Caddy.
+  - `wx-db web` enforces constant-time token authentication **by default** with strict least-privilege separation: `WX_DB_API_TOKEN` (`--token`) protects Web UI `/api/*` and `/blob/*` routes (via `Authorization: Bearer`, `X-API-Token`, or `HttpOnly` cookie), while an independent `WX_DB_SYNC_TOKEN` (`--sync-token`) exclusively authorizes `/api/sync/*` ingestion endpoints (failing closed with `503` when unset). `--no-auth` is reserved for local loopback debugging only; TLS termination is delegated to a reverse proxy such as Caddy.
