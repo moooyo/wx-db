@@ -2121,7 +2121,7 @@ impl ArchiveDb {
                 )?
                 .max(0) as usize;
 
-            let sql = "WITH page AS (
+            let sql = "WITH page AS MATERIALIZED (
                 SELECT rs.room_id, rs.msg_count, rs.last_ts,
                        c.remark, c.nickname,
                        COALESCE(c.kind,
@@ -2134,11 +2134,7 @@ impl ArchiveDb {
                        c.avatar_sha256,
                        c.announcement, c.announcement_editor, c.announcement_ts,
                        c.owner, c.signature, c.region, c.labels_json,
-                       c.pinned_ts, COALESCE(c.is_hidden, 0) AS is_hidden, c.draft,
-                       (SELECT lm.id FROM messages lm
-                        WHERE lm.room_id = rs.room_id
-                        ORDER BY lm.sent_ts DESC, lm.sort_seq DESC, lm.id DESC
-                        LIMIT 1) AS last_msg_id
+                       c.pinned_ts, COALESCE(c.is_hidden, 0) AS is_hidden, c.draft
                 FROM room_stats rs
                 LEFT JOIN contacts c ON c.handle = rs.room_id
                 WHERE rs.msg_count > 0
@@ -2154,25 +2150,33 @@ impl ArchiveDb {
                          rs.last_ts DESC,
                          rs.room_id ASC
                 LIMIT ?3 OFFSET ?4
+            ),
+            hydrated AS (
+                SELECT p.*,
+                       (SELECT lm.id FROM messages lm
+                        WHERE lm.room_id = p.room_id
+                        ORDER BY lm.sent_ts DESC, lm.sort_seq DESC, lm.id DESC
+                        LIMIT 1) AS last_msg_id
+                FROM page p
             )
-            SELECT p.room_id,
-                   COALESCE(NULLIF(p.remark,''), NULLIF(p.nickname,''), p.room_id) AS title,
-                   p.kind,
-                   p.avatar_sha256,
-                   p.announcement,
-                   p.announcement_editor,
-                   p.announcement_ts,
-                   p.owner,
-                   p.signature,
-                   p.region,
-                   p.labels_json,
-                   p.pinned_ts,
-                   p.is_hidden,
-                   p.draft,
-                   (SELECT COUNT(*) FROM room_members rm WHERE rm.room_id = p.room_id) AS member_count,
-                   p.msg_count,
-                   (SELECT MIN(fm.sent_ts) FROM messages fm WHERE fm.room_id = p.room_id) AS first_ts,
-                   p.last_ts,
+            SELECT h.room_id,
+                   COALESCE(NULLIF(h.remark,''), NULLIF(h.nickname,''), h.room_id) AS title,
+                   h.kind,
+                   h.avatar_sha256,
+                   h.announcement,
+                   h.announcement_editor,
+                   h.announcement_ts,
+                   h.owner,
+                   h.signature,
+                   h.region,
+                   h.labels_json,
+                   h.pinned_ts,
+                   h.is_hidden,
+                   h.draft,
+                   (SELECT COUNT(*) FROM room_members rm WHERE rm.room_id = h.room_id) AS member_count,
+                   h.msg_count,
+                   (SELECT MIN(fm.sent_ts) FROM messages fm WHERE fm.room_id = h.room_id) AS first_ts,
+                   h.last_ts,
                    CASE
                      WHEN lm.id IS NULL THEN NULL
                      WHEN lm.text != '' THEN lm.text
@@ -2192,12 +2196,12 @@ impl ArchiveDb {
                      ELSE COALESCE(NULLIF(sc.remark,''), NULLIF(sc.nickname,''), lm.sender)
                    END AS last_sender_name,
                    lm.msg_type AS last_msg_type
-            FROM page p
-            LEFT JOIN messages lm ON lm.id = p.last_msg_id
+            FROM hydrated h
+            LEFT JOIN messages lm ON lm.id = h.last_msg_id
             LEFT JOIN contacts sc ON sc.handle = lm.sender
-            ORDER BY (CASE WHEN p.pinned_ts IS NOT NULL AND p.pinned_ts > 0 THEN 1 ELSE 0 END) DESC,
-                     p.last_ts DESC,
-                     p.room_id ASC";
+            ORDER BY (CASE WHEN h.pinned_ts IS NOT NULL AND h.pinned_ts > 0 THEN 1 ELSE 0 END) DESC,
+                     h.last_ts DESC,
+                     h.room_id ASC";
             let mut stmt = self.conn.prepare(sql)?;
             let mut rows = stmt.query(params![
                 kind_filter,
