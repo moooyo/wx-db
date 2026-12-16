@@ -15,7 +15,6 @@ import {
   Filter,
   ZoomIn,
   ZoomOut,
-  Maximize2,
   CircleDot,
   ChevronLeft,
   ChevronRight,
@@ -383,6 +382,17 @@ export function Lightbox({ media, onClose, onLocate }) {
         if (e.target === e.currentTarget) onClose();
       }}
     >
+      {/* Detached circular Apple Liquid Glass Close Button (top-right) */}
+      <button
+        type="button"
+        class="lb-close press"
+        aria-label="关闭预览"
+        title="关闭 (Esc)"
+        onClick={onClose}
+      >
+        <X size={18} strokeWidth={2} aria-hidden="true" />
+      </button>
+
       <div
         class="lb-stage"
         onClick={(e) => {
@@ -454,7 +464,7 @@ export function Lightbox({ media, onClose, onLocate }) {
         )}
       </div>
 
-      {/* Floating dark liquid-glass zoom & action pill */}
+      {/* Floating light-mode Apple Liquid Glass zoom & action pill */}
       <div class="lb-pill pop-in" role="toolbar" aria-label="媒体工具条">
         {hasLive && (
           <>
@@ -469,7 +479,7 @@ export function Lightbox({ media, onClose, onLocate }) {
               }}
             >
               <CircleDot size={14} aria-hidden="true" />
-              <span>{liveMode ? '切换静态图' : '播放实况'}</span>
+              <span>{liveMode ? '静态图' : '实况'}</span>
             </button>
             <span class="lb-sep" aria-hidden="true" />
           </>
@@ -487,9 +497,9 @@ export function Lightbox({ media, onClose, onLocate }) {
             </button>
             <button
               type="button"
-              class="lb-btn lb-pct mono press"
+              class={`lb-btn lb-pct mono press ${zoom > 1.01 ? 'zoomed' : ''}`}
               aria-label="重置缩放"
-              title="点击恢复 100%"
+              title="点击恢复 100% (0)"
               onClick={() => applyZoom(1)}
             >
               {Math.round(zoom * 100)}%
@@ -502,15 +512,6 @@ export function Lightbox({ media, onClose, onLocate }) {
               onClick={() => applyZoom(zoom + 0.5)}
             >
               <ZoomIn size={15} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              class="lb-btn icon-only press"
-              aria-label="适应屏幕"
-              title="适应屏幕 (0)"
-              onClick={() => applyZoom(1)}
-            >
-              <Maximize2 size={14} aria-hidden="true" />
             </button>
             <span class="lb-sep" aria-hidden="true" />
           </>
@@ -537,15 +538,6 @@ export function Lightbox({ media, onClose, onLocate }) {
           <ExternalLink size={14} aria-hidden="true" />
           原文件
         </a>
-        <span class="lb-sep" aria-hidden="true" />
-        <button
-          type="button"
-          class="lb-btn icon-only primary press"
-          aria-label="关闭预览"
-          onClick={onClose}
-        >
-          <X size={15} aria-hidden="true" />
-        </button>
       </div>
     </div>
   );

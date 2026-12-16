@@ -1,82 +1,88 @@
 /*
- * wx-db Web · Pure White & Apple Liquid Glass design tokens
+ * wx-db Web · Apple WWDC Liquid Glass HIG Palette (Light Mode)
  * Self-hosted Latin fonts (Inter + JetBrains Mono); system CJK sans & Songti serif.
- * Follows Apple WWDC Liquid Glass hierarchy: luminous pure-white content canvas
- * with translucent floating glass exclusively on navigation & interactive controls.
+ * Pure luminous white content canvas (#FFFFFF), Apple system neutral fills,
+ * Apple System Blue (#007AFF) primary tint, and translucent Liquid Glass
+ * reserved strictly for floating navigation & interactive controls.
  */
 :root {
-  /* Pure White Surfaces */
+  /* Pure Luminous Neutral Surfaces */
   --paper: #FFFFFF;
-  --paper-2: #FAFAFC;
+  --paper-2: #FBFBFD;
   --card: #FFFFFF;
-  --sunken: #F4F5F7;
-  --hover: #F5F6F8;
-  --hover-2: #F8F9FB;
-  --chip: #F2F3F6;
+  --sunken: #F5F5F7;
+  --hover: rgba(120, 120, 128, .08);
+  --hover-2: rgba(120, 120, 128, .05);
+  --chip: rgba(120, 120, 128, .10);
 
-  /* Ink */
-  --ink: #0F1115;
-  --ink-2: #1D2026;
-  --ink-3: #3C4049;
-  --muted: #5C616B;
-  --subtle: #747A86;
-  --faint: #989EA9;
+  /* Apple HIG Labels */
+  --ink: #1D1D1F;
+  --ink-2: #2C2C2E;
+  --ink-3: #48484A;
+  --muted: rgba(60, 60, 67, .74);
+  --subtle: rgba(60, 60, 67, .54);
+  --faint: rgba(60, 60, 67, .34);
 
-  /* Hairlines */
-  --line: rgba(15, 23, 42, .09);
-  --line-pane: rgba(15, 23, 42, .065);
-  --line-inner: rgba(15, 23, 42, .055);
-  --line-soft: rgba(15, 23, 42, .065);
+  /* Apple Hairline Separators */
+  --line: rgba(60, 60, 67, .11);
+  --line-pane: rgba(60, 60, 67, .08);
+  --line-inner: rgba(60, 60, 67, .065);
+  --line-soft: rgba(60, 60, 67, .075);
 
   /* Liquid Glass Materials (floating controls & navigation layer only) */
-  --glass-bg: rgba(255, 255, 255, .72);
-  --glass-bg-elevated: rgba(255, 255, 255, .82);
-  --glass-blur: blur(30px) saturate(195%) brightness(1.03);
+  --glass-bg: rgba(255, 255, 255, .74);
+  --glass-bg-elevated: rgba(255, 255, 255, .84);
+  --glass-blur: blur(32px) saturate(195%) brightness(1.03);
   --glass-rim:
     inset 0 1.5px 0 rgba(255, 255, 255, .98),
     inset 0 -0.5px 0 rgba(255, 255, 255, .55),
-    0 0 0 0.5px rgba(15, 23, 42, .08);
+    0 0 0 0.5px rgba(60, 60, 67, .10);
   --glass-shadow:
-    0 14px 36px -14px rgba(15, 23, 42, .14),
-    0 2px 8px -2px rgba(15, 23, 42, .05);
+    0 14px 36px -14px rgba(0, 0, 0, .12),
+    0 2px 8px -2px rgba(0, 0, 0, .04);
   --glass-pill-shadow:
     inset 0 1.5px 0 rgba(255, 255, 255, 1),
-    inset 0 -0.5px 0 rgba(15, 23, 42, .03),
-    0 0 0 0.5px rgba(15, 23, 42, .055),
-    0 4px 14px -4px rgba(15, 23, 42, .11);
+    inset 0 -0.5px 0 rgba(60, 60, 67, .04),
+    0 0 0 0.5px rgba(60, 60, 67, .07),
+    0 4px 14px -4px rgba(0, 0, 0, .09);
 
-  /* Accent: Jade */
-  --jade: #0A7D4F;
-  --jade-strong: #086942;
-  --jade-ink: #0B4F33;
-  --jade-soft: #E6F4EC;
-  --jade-tint: #EEF8F2;
-  --mark: #D5EEDF;
+  /* Primary Interactive Accent: Apple System Blue */
+  --accent-rgb: 0, 122, 255;
+  --jade: #007AFF;
+  --jade-strong: #0066D6;
+  --jade-ink: #0051A8;
+  --jade-soft: rgba(0, 122, 255, .11);
+  --jade-tint: rgba(0, 122, 255, .075);
+  --mark: rgba(0, 122, 255, .17);
+
+  /* Semantic Apple System Green (positive / synced / income) */
+  --sys-green: #248A3D;
+  --sys-green-soft: rgba(52, 199, 89, .14);
 
   /* Accent: Vermilion (red packets only) */
-  --vermilion: #B4442B;
-  --vermilion-soft: #FBEAE8;
+  --vermilion: #D93829;
+  --vermilion-soft: rgba(255, 59, 48, .10);
 
-  /* Status */
-  --warn-ink: #7A4A00;
-  --warn-soft: #FBF1DF;
-  --danger: #B42318;
-  --danger-ink: #8F1D12;
-  --danger-soft: #FDECEB;
+  /* Apple HIG Semantic Status */
+  --warn-ink: #B25000;
+  --warn-soft: rgba(255, 149, 0, .13);
+  --danger: #FF3B30;
+  --danger-ink: #C92A2A;
+  --danger-soft: rgba(255, 59, 48, .11);
 
-  /* Search kind chips */
-  --kind-ocr-bg: #E8F0FA;     --kind-ocr-fg: #24507A;
-  --kind-voice-bg: #FAF2E4;   --kind-voice-fg: #7A5418;
-  --kind-forward-bg: #F0ECF8; --kind-forward-fg: #4A3D73;
-  --kind-file-bg: #F2F3F6;    --kind-file-fg: #3C4049;
-  --kind-recalled-bg: #F8ECEA;--kind-recalled-fg: #7A3B2E;
+  /* Search kind chips (Apple System Blue / Orange / Indigo / Gray / Red) */
+  --kind-ocr-bg: rgba(0, 122, 255, .11);     --kind-ocr-fg: #0051A8;
+  --kind-voice-bg: rgba(255, 149, 0, .13);   --kind-voice-fg: #B25000;
+  --kind-forward-bg: rgba(88, 86, 214, .11); --kind-forward-fg: #4644B5;
+  --kind-file-bg: rgba(120, 120, 128, .11);  --kind-file-fg: #3A3A3C;
+  --kind-recalled-bg: rgba(255, 59, 48, .10);--kind-recalled-fg: #C92A2A;
 
   /* Fallback avatar tones (0..4) */
-  --tone-0-bg: #111318; --tone-0-fg: #FFFFFF;
-  --tone-1-bg: #ECEEF2; --tone-1-fg: #2C3038;
-  --tone-2-bg: #D9EFE2; --tone-2-fg: #0B4F33;
-  --tone-3-bg: #E2E5EB; --tone-3-fg: #1D2026;
-  --tone-4-bg: #F2F3F7; --tone-4-fg: #3C4049;
+  --tone-0-bg: #1D1D1F; --tone-0-fg: #FFFFFF;
+  --tone-1-bg: #EAEAEF; --tone-1-fg: #3A3A3C;
+  --tone-2-bg: rgba(0, 122, 255, .14); --tone-2-fg: #0051A8;
+  --tone-3-bg: rgba(88, 86, 214, .13); --tone-3-fg: #4644B5;
+  --tone-4-bg: rgba(52, 199, 89, .15); --tone-4-fg: #1F7A35;
 
   /* Night (login only) */
   --night: #0E0E0D;
@@ -111,17 +117,17 @@
   --r-float: 24px;
   --r-pill: 9999px;
 
-  /* Airy Shadows */
+  /* Airy Apple Elevation */
   --ring: inset 0 0 0 1px var(--line);
   --ring-soft: inset 0 0 0 1px var(--line-soft);
-  --lift: 0 14px 32px -20px rgba(15, 23, 42, .16);
-  --selected: inset 0 0 0 1px rgba(15, 23, 42, .06), 0 6px 18px -10px rgba(15, 23, 42, .14);
+  --lift: 0 14px 32px -20px rgba(0, 0, 0, .14);
+  --selected: inset 0 0 0 1px rgba(60, 60, 67, .07), 0 6px 18px -10px rgba(0, 0, 0, .12);
   --float:
-    inset 0 1px 0 rgba(255, 255, 255, .95),
-    0 0 0 0.5px rgba(15, 23, 42, .08),
-    0 24px 52px -20px rgba(15, 23, 42, .18),
-    0 4px 14px -4px rgba(15, 23, 42, .06);
-  --focus: inset 0 0 0 1.5px rgba(10, 125, 79, .48), 0 0 0 4px rgba(10, 125, 79, .10);
+    inset 0 1px 0 rgba(255, 255, 255, .96),
+    0 0 0 0.5px rgba(60, 60, 67, .10),
+    0 24px 52px -20px rgba(0, 0, 0, .16),
+    0 4px 14px -4px rgba(0, 0, 0, .05);
+  --focus: inset 0 0 0 1.5px rgba(var(--accent-rgb), .52), 0 0 0 4px rgba(var(--accent-rgb), .12);
 
   /* Layout */
   --rail-w: 72px;

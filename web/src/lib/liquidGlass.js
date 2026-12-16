@@ -188,7 +188,7 @@ void main() {
   float rimSheen = rimBand * (0.28 + 0.42 * topArc + 0.25 * fresnel * prism.g);
   vec3 glassCol = vec3(1.0)
                 + dispersionEdge * 0.65
-                + vec3(0.04, 0.49, 0.31) * (0.03 * u_swell * rimBand);
+                + vec3(0.0, 0.48, 1.0) * (0.03 * u_swell * rimBand);
   glassCol = clamp(glassCol, vec3(0.92), vec3(1.0));
 
   // Keep center optically clear; brighten edge specular smoothly on hover, press, and glide
