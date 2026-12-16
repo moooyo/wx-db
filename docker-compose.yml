@@ -11,6 +11,8 @@ services:
       - "${WX_DB_BIND_ADDR:-127.0.0.1}:8787:8787"
     volumes:
       - /data/wx-db:/data/wx-db
+    tmpfs:
+      - /tmp:size=512m,mode=1777
     environment:
       - WX_DB_API_TOKEN=${WX_DB_API_TOKEN:?set WX_DB_API_TOKEN before starting wx-db}
     # Optional: run as non-root UID:GID matching /data/wx-db ownership:

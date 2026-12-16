@@ -119,6 +119,17 @@ pub fn extract_moments(
     staged_blobs: &mut HashMap<String, Vec<u8>>,
 ) -> Result<usize> {
     let conn = Connection::open_with_flags(sns_plain_db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    extract_moments_from_conn(&conn, sns_cache, records, staged_blobs)
+}
+
+/// Extract all Moments directly from an already-open (including in-memory deserialized) `sns.db`
+/// SQLite connection with zero temporary disk I/O.
+pub fn extract_moments_from_conn(
+    conn: &Connection,
+    sns_cache: &HashMap<String, (String, Vec<u8>)>,
+    records: &mut Vec<IngestRecord>,
+    staged_blobs: &mut HashMap<String, Vec<u8>>,
+) -> Result<usize> {
     let has_tbl: Option<i64> = conn
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='SnsTimeLine'",

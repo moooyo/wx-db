@@ -95,23 +95,86 @@ impl Default for CollectorState {
     }
 }
 
+/// Maximum total blob payload size streamed directly over SSH (`ingest-stream`) in `sync_to_remote`
+/// without touching local `staged/` or `outbox/` on disk. Larger backfills spill to disk + `rsync`.
+const DIRECT_STREAM_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Serialize)]
+struct CompactCoreState<'a> {
+    source_batch: &'a str,
+    shard_stamps: &'a BTreeMap<String, ShardStamp>,
+    cursors: &'a BTreeMap<String, TableCursor>,
+}
+
 impl CollectorState {
+    pub fn pending_upgrades_path(state_path: &Path) -> PathBuf {
+        state_path.with_file_name("pending_upgrades.json")
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
-        if !path.exists() {
-            return Ok(Self::default());
+        let mut state = if path.exists() {
+            let raw = fs::read_to_string(path)?;
+            serde_json::from_str(&raw)?
+        } else {
+            Self::default()
+        };
+        let pu_path = Self::pending_upgrades_path(path);
+        if pu_path.exists() {
+            let raw = fs::read_to_string(&pu_path)?;
+            state.pending_upgrades = serde_json::from_str(&raw)?;
         }
-        let raw = fs::read_to_string(path)?;
-        Ok(serde_json::from_str(&raw)?)
+        Ok(state)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(p) = path.parent() {
-            fs::create_dir_all(p)?;
+        self.save_if_dirty(path, None, false)
+    }
+
+    /// Persist `state.json` (compact, ~45 KiB without `pending_upgrades`) and sibling
+    /// `pending_upgrades.json` (compact) independently, writing ONLY the file(s) that changed.
+    pub fn save_if_dirty(
+        &self,
+        path: &Path,
+        prev: Option<&CollectorState>,
+        state_existed: bool,
+    ) -> Result<()> {
+        let parent = path.parent().unwrap_or(Path::new("."));
+        let pu_path = Self::pending_upgrades_path(path);
+        let pu_existed = pu_path.exists();
+        let needs_split_migration = !pu_existed && !self.pending_upgrades.is_empty();
+
+        let core_changed = !state_existed
+            || needs_split_migration
+            || prev.is_none_or(|p| {
+                p.source_batch != self.source_batch
+                    || p.shard_stamps != self.shard_stamps
+                    || p.cursors != self.cursors
+            });
+        let pu_changed = needs_split_migration
+            || prev.is_none_or(|p| p.pending_upgrades != self.pending_upgrades);
+
+        if !core_changed && !pu_changed {
+            return Ok(());
         }
-        let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
-        tmp.write_all(&serde_json::to_vec_pretty(self)?)?;
-        tmp.as_file().sync_all()?;
-        tmp.persist(path)?;
+        fs::create_dir_all(parent)?;
+
+        if pu_changed {
+            let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+            tmp.write_all(&serde_json::to_vec(&self.pending_upgrades)?)?;
+            tmp.as_file().sync_all()?;
+            tmp.persist(&pu_path)?;
+        }
+        if core_changed {
+            let core = CompactCoreState {
+                source_batch: &self.source_batch,
+                shard_stamps: &self.shard_stamps,
+                cursors: &self.cursors,
+            };
+            let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+            tmp.write_all(&serde_json::to_vec(&core)?)?;
+            tmp.as_file().sync_all()?;
+            tmp.persist(path)?;
+        }
         Ok(())
     }
 }
@@ -241,9 +304,7 @@ pub fn collect_to_spool(
         None
     };
 
-    if !state_existed || state != prev_state {
-        state.save(&state_path)?;
-    }
+    state.save_if_dirty(&state_path, Some(&prev_state), state_existed)?;
     Ok(CollectReport {
         records_extracted: extracted.records.len(),
         blobs_staged,
@@ -251,6 +312,58 @@ pub fn collect_to_spool(
         shards_skipped: extracted.shards_skipped,
         batch_file,
     })
+}
+
+/// Write extracted blobs and records into the plain-file disk spool (`staged/` + `outbox/`).
+fn write_extracted_to_disk_spool(
+    spool_dir: &Path,
+    extracted: &extract::ExtractOutput,
+) -> Result<(usize, Option<String>)> {
+    let outbox_dir = spool_dir.join("outbox");
+    let staged_dir = spool_dir.join("staged");
+    fs::create_dir_all(&outbox_dir)?;
+    fs::create_dir_all(&staged_dir)?;
+
+    let mut blobs_staged = 0usize;
+    for (sha, bytes) in &extracted.staged_blobs {
+        let shard = staged_dir.join(&sha[..2]);
+        fs::create_dir_all(&shard)?;
+        let dst = shard.join(sha);
+        if !dst.exists() {
+            let mut tmp = tempfile::NamedTempFile::new_in(&shard)?;
+            tmp.write_all(bytes)?;
+            match tmp.persist_noclobber(&dst) {
+                Ok(_) => {}
+                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    return Err(e.error)
+                        .with_context(|| format!("failed to stage blob {}", dst.display()));
+                }
+            }
+            blobs_staged += 1;
+        }
+    }
+
+    let batch_file = if !extracted.records.is_empty() {
+        let batch_path =
+            outbox_dir.join(format!("batch-{}-{}.jsonl", now_ms(), std::process::id()));
+        let mut tmp = tempfile::NamedTempFile::new_in(&outbox_dir)?;
+        {
+            let mut writer = std::io::BufWriter::new(&mut tmp);
+            for rec in &extracted.records {
+                serde_json::to_writer(&mut writer, rec)?;
+                writeln!(writer)?;
+            }
+            writer.flush()?;
+        }
+        tmp.as_file().sync_all()?;
+        tmp.persist(&batch_path)?;
+        Some(batch_path.display().to_string())
+    } else {
+        None
+    };
+
+    Ok((blobs_staged, batch_file))
 }
 
 /// Standalone single-Mac collect: extract directly into local `archive.db` + `objects/`.
@@ -274,9 +387,7 @@ pub fn collect_standalone(
         db.ingest_batch(&extracted.records)?;
         search::sync_dirty(db)?;
     }
-    if !state_existed || state != prev_state {
-        state.save(state_path)?;
-    }
+    state.save_if_dirty(state_path, Some(&prev_state), state_existed)?;
     Ok(CollectReport {
         records_extracted: count,
         blobs_staged: extracted.staged_blobs.len(),
@@ -292,40 +403,25 @@ pub struct SyncReport {
     pub batches_delivered: usize,
 }
 
-/// Two-step Mac -> Linux sync: collect to spool, `rsync` blobs to `incoming/`, pipe each
-/// `outbox/*.jsonl` batch to `ssh <host> <remote_bin> --root <remote_root> ingest`, and delete
-/// transmitted local files on exit code `0`.
-#[allow(clippy::too_many_arguments)]
-pub fn sync_to_remote(
-    wechat_dir: &Path,
-    wxid: &str,
-    raw_key: &[u8; 32],
+fn drain_disk_outbox_locked(
     spool_dir: &Path,
     ssh_host: &str,
     remote_root: &str,
     remote_bin: &str,
-    since_ts: Option<i64>,
-) -> Result<SyncReport> {
-    let ssh_host = validate_ssh_host(ssh_host)?;
-    let remote_root = validate_remote_path(remote_root, "remote_root")?;
-    let remote_bin = validate_remote_path(remote_bin, "remote_bin")?;
-
-    let collected = collect_to_spool(wechat_dir, wxid, raw_key, spool_dir, since_ts)?;
-    let _lock = lock_spool(spool_dir)?;
+) -> Result<usize> {
     let outbox_dir = spool_dir.join("outbox");
     let staged_dir = spool_dir.join("staged");
+    if !outbox_dir.is_dir() {
+        return Ok(0);
+    }
 
     let mut batches: Vec<PathBuf> = fs::read_dir(&outbox_dir)?
         .filter_map(|e| e.ok().map(|x| x.path()))
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
         .collect();
     batches.sort();
-
     if batches.is_empty() {
-        return Ok(SyncReport {
-            collected,
-            batches_delivered: 0,
-        });
+        return Ok(0);
     }
 
     // Step 1: rsync staged blobs using --size-only --partial-dir=.rsync-partial --compare-dest=../objects/.
@@ -356,7 +452,6 @@ pub fn sync_to_remote(
     }
 
     // Step 2: pipe each outbox JSONL batch into `ssh <host> wx-db --root <remote_root> ingest`.
-    // Single-quote the remote binary and root path so the remote login shell cannot interpret metacharacters.
     let remote_cmd = format!(
         "{} --root {} ingest",
         shell_single_quote(remote_bin),
@@ -390,8 +485,107 @@ pub fn sync_to_remote(
         let _ = fs::create_dir_all(&staged_dir);
     }
 
+    Ok(delivered)
+}
+
+/// Mac -> Linux incremental sync with zero-disk-write fast path:
+/// 1. Drains any prior disk-spilled `outbox/*.jsonl` batches first (strict chronological order).
+/// 2. Extracts changed shards strictly in RAM via `sqlite3_deserialize`.
+/// 3. Streams `(staged_blobs, records)` directly over SSH (`wx-db ingest-stream`, zero local
+///    `staged/` or `outbox/` writes) whenever total blobs <= 64 MiB and remote is reachable;
+///    automatically falls back to durable disk `staged/` + `outbox/` + `rsync` on offline error
+///    or oversized backfill batches.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_to_remote(
+    wechat_dir: &Path,
+    wxid: &str,
+    raw_key: &[u8; 32],
+    spool_dir: &Path,
+    ssh_host: &str,
+    remote_root: &str,
+    remote_bin: &str,
+    since_ts: Option<i64>,
+) -> Result<SyncReport> {
+    let ssh_host = validate_ssh_host(ssh_host)?;
+    let remote_root = validate_remote_path(remote_root, "remote_root")?;
+    let remote_bin = validate_remote_path(remote_bin, "remote_bin")?;
+
+    fs::create_dir_all(spool_dir)?;
+    let _lock = lock_spool(spool_dir)?;
+
+    // Drain any previously spilled disk batches first to preserve chronological ordering.
+    let mut delivered = drain_disk_outbox_locked(spool_dir, ssh_host, remote_root, remote_bin)?;
+
+    let state_path = spool_dir.join("state.json");
+    let state_existed = state_path.exists();
+    let mut state = CollectorState::load(&state_path)?;
+    let prev_state = state.clone();
+
+    let extracted = extract::extract_incremental(wechat_dir, wxid, raw_key, &mut state, since_ts)?;
+    let records_extracted = extracted.records.len();
+    let total_blob_bytes: usize = extracted.staged_blobs.values().map(Vec::len).sum();
+
+    if extracted.records.is_empty() {
+        state.save_if_dirty(&state_path, Some(&prev_state), state_existed)?;
+        return Ok(SyncReport {
+            collected: CollectReport {
+                records_extracted: 0,
+                blobs_staged: 0,
+                shards_scanned: extracted.shards_scanned,
+                shards_skipped: extracted.shards_skipped,
+                batch_file: None,
+            },
+            batches_delivered: delivered,
+        });
+    }
+
+    // Fast path: stream directly over SSH ControlMaster -> `wx-db ingest-stream` with ZERO local
+    // `staged/` or `outbox/` writes on SSD!
+    if total_blob_bytes <= DIRECT_STREAM_MAX_BYTES {
+        let mut records_json = Vec::with_capacity(extracted.records.len());
+        for rec in &extracted.records {
+            records_json.push(serde_json::to_vec(rec)?);
+        }
+        let mut transport = spool::SshStreamTransport::new(ssh_host, remote_root, remote_bin)?;
+        use spool::SpoolTransport as _;
+        match transport.deliver_memory_batch_raw(&extracted.staged_blobs, &records_json) {
+            Ok(()) => {
+                state.save_if_dirty(&state_path, Some(&prev_state), state_existed)?;
+                return Ok(SyncReport {
+                    collected: CollectReport {
+                        records_extracted,
+                        blobs_staged: extracted.staged_blobs.len(),
+                        shards_scanned: extracted.shards_scanned,
+                        shards_skipped: extracted.shards_skipped,
+                        batch_file: None,
+                    },
+                    batches_delivered: delivered + 1,
+                });
+            }
+            Err(stream_err) => {
+                // Offline / transient network error: spill durably to disk spool so nothing is lost.
+                let _ = write_extracted_to_disk_spool(spool_dir, &extracted)?;
+                state.save_if_dirty(&state_path, Some(&prev_state), state_existed)?;
+                return Err(stream_err.context(
+                    "direct SSH stream failed; persisted batch to local disk spool for retry",
+                ));
+            }
+        }
+    }
+
+    // Large backfill (> 64 MiB of blobs): spill to disk spool and deliver via `rsync --compare-dest`.
+    let (blobs_staged, batch_file) = write_extracted_to_disk_spool(spool_dir, &extracted)?;
+    state.save_if_dirty(&state_path, Some(&prev_state), state_existed)?;
+    delivered += drain_disk_outbox_locked(spool_dir, ssh_host, remote_root, remote_bin)?;
+
     Ok(SyncReport {
-        collected,
+        collected: CollectReport {
+            records_extracted,
+            blobs_staged,
+            shards_scanned: extracted.shards_scanned,
+            shards_skipped: extracted.shards_skipped,
+            batch_file,
+        },
         batches_delivered: delivered,
     })
 }
@@ -465,5 +659,61 @@ mod sync_validation_tests {
         assert!(validate_remote_path("/data/wx-db$(id)", "remote_root").is_err());
         assert!(validate_remote_path("/data/wx-db", "remote_root").is_ok());
         assert_eq!(shell_single_quote("/data/wx'db"), "'/data/wx'\\''db'");
+    }
+
+    #[test]
+    fn split_collector_state_avoids_rewriting_pending_upgrades_when_only_stamps_change() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let state_path = dir.path().join("state.json");
+        let pu_path = CollectorState::pending_upgrades_path(&state_path);
+
+        let mut st = CollectorState::default();
+        st.shard_stamps.insert(
+            "message_0.db".into(),
+            ShardStamp {
+                db_mtime: 100,
+                db_size: 4096,
+                ..Default::default()
+            },
+        );
+        st.pending_upgrades.push(PendingUpgrade {
+            msg_key: "srv:r1:1".into(),
+            source_key: "b1:message_0.db:r1:1".into(),
+            room_id: "r1".into(),
+            slot: "main".into(),
+            role: "image".into(),
+            media_md5: "deadbeef".into(),
+            current_quality: "none".into(),
+            expires_ms: 9_999_999,
+            server_id: None,
+            filename: None,
+        });
+        st.save_if_dirty(&state_path, None, false)?;
+        assert!(pu_path.exists());
+        assert!(
+            !fs::read_to_string(&state_path)?.contains("deadbeef"),
+            "state.json must stay compact without inline pending_upgrades"
+        );
+
+        let pu_meta_before = fs::metadata(&pu_path)?;
+        let prev = st.clone();
+        // Mutate ONLY shard_stamps; pending_upgrades is unchanged -> must NOT rewrite pending_upgrades.json.
+        st.shard_stamps.get_mut("message_0.db").unwrap().db_mtime = 200;
+        st.save_if_dirty(&state_path, Some(&prev), true)?;
+        let pu_meta_after = fs::metadata(&pu_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                pu_meta_before.ino(),
+                pu_meta_after.ino(),
+                "unchanged pending_upgrades.json must not be rewritten on stamp-only updates"
+            );
+        }
+
+        let reloaded = CollectorState::load(&state_path)?;
+        assert_eq!(reloaded, st);
+        Ok(())
     }
 }

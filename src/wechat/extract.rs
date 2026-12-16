@@ -9,10 +9,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{bail, ensure, Result};
 use md5::{Digest as _, Md5};
 use quick_xml::{events::Event, Reader};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension};
 
 use crate::{
     articles::push::extract_push_articles,
@@ -23,8 +23,9 @@ use crate::{
     },
     objects,
     wechat::{
-        crypto::{decrypt_db_with_wal, DerivedKeyCache},
+        crypto::{open_decrypted_db_ro, open_wal_reader_retry, DerivedKeyCache},
         media::{decode_dat, detect_xor_tail_key, discover_v2_aes_key},
+        wal_btree::{SqlValue, TableRow, TableSchema, WalDbReader},
         CollectorState, PendingUpgrade, ShardStamp, TableCursor,
     },
 };
@@ -36,13 +37,12 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 const LARGE_FILE_STABILITY_BYTES: u64 = 1024 * 1024;
 const FILE_STABILITY_RECENCY_SECS: u64 = 2;
 
-/// Lazy voice loader: avoids decrypting 500 MB–1.5 GB of `media_*.db` to disk on sync ticks that
-/// contain zero voice messages or pending voice upgrades.
+/// Lazy voice loader: avoids decrypting `media_*.db` at all on sync ticks that contain zero voice
+/// messages or pending voice upgrades, and decrypts strictly in RAM when needed.
 struct LazyVoiceStore<'a> {
     media_dbs: Vec<PathBuf>,
     raw_key: &'a [u8; 32],
     key_cache: &'a mut DerivedKeyCache,
-    temp_dir: &'a Path,
     loaded: bool,
     voices: HashMap<i64, Vec<u8>>,
 }
@@ -52,13 +52,11 @@ impl<'a> LazyVoiceStore<'a> {
         media_dbs: Vec<PathBuf>,
         raw_key: &'a [u8; 32],
         key_cache: &'a mut DerivedKeyCache,
-        temp_dir: &'a Path,
     ) -> Self {
         Self {
             media_dbs,
             raw_key,
             key_cache,
-            temp_dir,
             loaded: false,
             voices: HashMap::new(),
         }
@@ -69,13 +67,11 @@ impl<'a> LazyVoiceStore<'a> {
         voices: HashMap<i64, Vec<u8>>,
         raw_key: &'a [u8; 32],
         key_cache: &'a mut DerivedKeyCache,
-        temp_dir: &'a Path,
     ) -> Self {
         Self {
             media_dbs: Vec::new(),
             raw_key,
             key_cache,
-            temp_dir,
             loaded: true,
             voices,
         }
@@ -84,10 +80,22 @@ impl<'a> LazyVoiceStore<'a> {
     fn get(&mut self, server_id: i64) -> Result<Option<&Vec<u8>>> {
         if !self.loaded {
             for media_db in &self.media_dbs {
-                let plain =
-                    decrypt_db_with_wal(media_db, self.raw_key, self.key_cache, self.temp_dir)?;
-                let conn = open_plain_ro(&plain)?;
-                load_voices(&conn, &mut self.voices)?;
+                let mut reader =
+                    open_wal_reader_retry(media_db, self.raw_key, self.key_cache, &["VoiceInfo"])?;
+                if let Some(schema) = reader.schema("VoiceInfo").cloned() {
+                    let svr_col = schema.col_index("svr_id");
+                    let data_col = schema.col_index("voice_data");
+                    for row in reader.read_table_rows("VoiceInfo")? {
+                        if let (Some(svrid), Some(bytes)) = (
+                            row.get(svr_col).and_then(SqlValue::as_i64),
+                            row.get(data_col).and_then(SqlValue::as_bytes),
+                        ) {
+                            if svrid > 0 && !bytes.is_empty() {
+                                self.voices.insert(svrid, bytes.to_vec());
+                            }
+                        }
+                    }
+                }
             }
             self.loaded = true;
         }
@@ -268,8 +276,8 @@ pub struct ExtractOutput {
 
 /// Extract incremental records & decoded media bytes from a macOS WeChat 4.2.1 account directory.
 ///
-/// Decrypted SQLite working copies exist ONLY inside an ephemeral `TempDir` and are deleted
-/// automatically when this function returns.
+/// Decrypted SQLite databases are opened strictly in RAM via `sqlite3_deserialize` (zero SSD
+/// temp writes for databases up to 512 MiB) and dropped immediately after each shard is scanned.
 pub fn extract_incremental(
     wechat_dir: &Path,
     wxid: &str,
@@ -284,7 +292,6 @@ pub fn extract_incremental(
         db_storage.display()
     );
 
-    let temp_dir = tempfile::tempdir()?;
     let mut key_cache = DerivedKeyCache::default();
     let v2_key = discover_v2_aes_key(wechat_dir, wxid);
     let xor_tail = detect_xor_tail_key(&wechat_dir.join("msg/attach"));
@@ -416,26 +423,22 @@ pub fn extract_incremental(
         return Ok(out);
     }
 
-    // 0. Avatars from head_image.db (2,200+ contact/group avatars, ~12 MB total).
+    // 0. Avatars from head_image.db (2,200+ contact/group avatars, ~12 MB total) — decrypted in RAM.
     let mut avatars_by_user: HashMap<String, String> = HashMap::new();
     if head_img_db.exists() && head_img_changed {
-        let plain = decrypt_db_with_wal(&head_img_db, raw_key, &mut key_cache, temp_dir.path())?;
-        let conn = open_plain_ro(&plain)?;
+        let conn = open_decrypted_db_ro(&head_img_db, raw_key, &mut key_cache)?;
         extract_head_images(&conn, &mut avatars_by_user, &mut out.staged_blobs)?;
         if let Some(st) = head_img_stamp {
             state.shard_stamps.insert("head_image.db".into(), st);
         }
     }
 
-    // 1. Contacts & md5(talker) reverse map: only decrypt contact.db to disk when changed;
-    //    otherwise read `md5_to_room` strictly in RAM via WalDbReader (zero disk write).
+    // 1. Contacts & md5(talker) reverse map — strictly in RAM (zero disk write).
     let mut md5_to_room: HashMap<String, String> = HashMap::new();
     let mut label_names: HashMap<String, String> = HashMap::new();
     if contact_db.exists() {
         if contact_changed || head_img_changed {
-            let plain =
-                decrypt_db_with_wal(&contact_db, raw_key, &mut key_cache, temp_dir.path())?;
-            let conn = open_plain_ro(&plain)?;
+            let conn = open_decrypted_db_ro(&contact_db, raw_key, &mut key_cache)?;
             extract_contacts(
                 &conn,
                 &avatars_by_user,
@@ -458,9 +461,7 @@ pub fn extract_incremental(
     }
     if session_db.exists() {
         if session_changed {
-            let plain =
-                decrypt_db_with_wal(&session_db, raw_key, &mut key_cache, temp_dir.path())?;
-            let conn = open_plain_ro(&plain)?;
+            let conn = open_decrypted_db_ro(&session_db, raw_key, &mut key_cache)?;
             extract_sessions(&conn, &mut md5_to_room, &mut out.records)?;
             if let Some(st) = session_stamp {
                 state.shard_stamps.insert("session.db".into(), st);
@@ -481,13 +482,11 @@ pub fn extract_incremental(
     let mut emoticon_captions: HashMap<String, String> = HashMap::new();
     if emoticon_db.exists() {
         if emoticon_changed {
-            let ok = decrypt_db_with_wal(&emoticon_db, raw_key, &mut key_cache, temp_dir.path())
-                .and_then(|plain| open_plain_ro(&plain))
-                .and_then(|conn| {
-                    load_emoticon_captions(&conn, &mut emoticon_captions)?;
-                    extract_emoticons(&conn, &emoticon_captions, &mut out.records)?;
-                    Ok(())
-                });
+            let ok = open_decrypted_db_ro(&emoticon_db, raw_key, &mut key_cache).and_then(|conn| {
+                load_emoticon_captions(&conn, &mut emoticon_captions)?;
+                extract_emoticons(&conn, &emoticon_captions, &mut out.records)?;
+                Ok(())
+            });
             match ok {
                 Ok(()) => {
                     if let Some(st) = emoticon_stamp {
@@ -511,13 +510,11 @@ pub fn extract_incremental(
     // 1c. Transfers, red envelopes, and friend requests from general.db.
     //     Only advance shard_stamp when decrypt + extract succeed!
     if general_db.exists() && general_changed {
-        let ok = decrypt_db_with_wal(&general_db, raw_key, &mut key_cache, temp_dir.path())
-            .and_then(|plain| open_plain_ro(&plain))
-            .and_then(|conn| {
-                extract_transfers(&conn, &mut out.records)?;
-                extract_friend_requests(&conn, &label_names, &mut out.records)?;
-                Ok(())
-            });
+        let ok = open_decrypted_db_ro(&general_db, raw_key, &mut key_cache).and_then(|conn| {
+            extract_transfers(&conn, &mut out.records)?;
+            extract_friend_requests(&conn, &label_names, &mut out.records)?;
+            Ok(())
+        });
         match ok {
             Ok(()) => {
                 if let Some(st) = general_stamp {
@@ -532,17 +529,15 @@ pub fn extract_incremental(
 
     // 1d. Moments & Moment interaction notifications from sns/sns.db + decoded cache/*/Sns media.
     if sns_db.exists() && sns_changed {
-        let plain = decrypt_db_with_wal(&sns_db, raw_key, &mut key_cache, temp_dir.path())?;
+        let conn = open_decrypted_db_ro(&sns_db, raw_key, &mut key_cache)?;
         let sns_cache = crate::wechat::sns::index_sns_cache_by_md5(wechat_dir, v2_key, xor_tail);
-        let _ = crate::wechat::sns::extract_moments(
-            &plain,
+        let _ = crate::wechat::sns::extract_moments_from_conn(
+            &conn,
             &sns_cache,
             &mut out.records,
             &mut out.staged_blobs,
         )?;
-        let notif_ok = open_plain_ro(&plain)
-            .and_then(|conn| extract_moment_notifications(&conn, &mut out.records));
-        match notif_ok {
+        match extract_moment_notifications(&conn, &mut out.records) {
             Ok(()) => {
                 if let Some(st) = sns_stamp {
                     state.shard_stamps.insert("sns.db".into(), st);
@@ -559,8 +554,7 @@ pub fn extract_incremental(
     // 1e. Group Solitaires from solitaire/solitaire.db.
     //     Only advance shard_stamp when decrypt + extract succeed!
     if solitaire_db.exists() && solitaire_changed {
-        let ok = decrypt_db_with_wal(&solitaire_db, raw_key, &mut key_cache, temp_dir.path())
-            .and_then(|plain| open_plain_ro(&plain))
+        let ok = open_decrypted_db_ro(&solitaire_db, raw_key, &mut key_cache)
             .and_then(|conn| extract_solitaires(&conn, &md5_to_room, &mut out.records));
         match ok {
             Ok(()) => {
@@ -574,8 +568,8 @@ pub fn extract_incremental(
         }
     }
 
-    // 2. Physical media lookup: only walk msg/ dirs and decrypt hardlink.db when message shards
-    //    changed or disk-backed media upgrades (image/video/file) are pending.
+    // 2. Physical media lookup: only walk msg/ dirs and decrypt hardlink.db (in RAM) when message
+    //    shards changed or disk-backed media upgrades (image/video/file) are pending.
     let mut hardlink_map: HashMap<String, Vec<PathBuf>> = HashMap::new();
     let mut files_by_name: HashMap<String, PathBuf> = HashMap::new();
     let mut msg_thumbs: HashMap<(String, i64), PathBuf> = HashMap::new();
@@ -590,16 +584,14 @@ pub fn extract_incremental(
         );
         let hardlink_db = db_storage.join("hardlink/hardlink.db");
         if hardlink_db.exists() {
-            let plain =
-                decrypt_db_with_wal(&hardlink_db, raw_key, &mut key_cache, temp_dir.path())?;
-            let conn = open_plain_ro(&plain)?;
+            let conn = open_decrypted_db_ro(&hardlink_db, raw_key, &mut key_cache)?;
             load_hardlinks(&conn, wechat_dir, &mut hardlink_map)?;
         }
     }
 
-    // 3. Embedded SILK voices from media_*.db (loaded lazily ONLY when a voice row or pending
-    //    voice upgrade is actually encountered, avoiding GB-scale temp decryption on text ticks).
-    let mut voice_store = LazyVoiceStore::new(media_dbs, raw_key, &mut key_cache, temp_dir.path());
+    // 3. Embedded SILK voices from media_*.db (loaded lazily in RAM ONLY when a voice row or
+    //    pending voice upgrade is actually encountered).
+    let mut voice_store = LazyVoiceStore::new(media_dbs, raw_key, &mut key_cache);
 
     // 4. Re-check 30-day pending `none`/`thumb` media, voice, and chat file upgrades.
     check_pending_upgrades(
@@ -613,29 +605,42 @@ pub fn extract_incremental(
         &mut out,
     )?;
 
-    // 5. Scan changed message_*.db and biz_message_*.db shards incrementally.
+    // 5. Scan changed message_*.db and biz_message_*.db shards incrementally directly via pure-safe
+    //    `WalDbReader` (O(log N) on-demand page decrypt, ~1 MiB RAM, ZERO temp disk writes!).
     for (shard_path, shard_name, stamp) in changed_shards {
         out.shards_scanned += 1;
 
-        let plain =
-            decrypt_db_with_wal(&shard_path, raw_key, voice_store.key_cache, temp_dir.path())?;
-        let conn = open_plain_ro(&plain)?;
-        validate_sqlite_integrity(&conn, &shard_name)?;
+        let mut reader = open_wal_reader_retry(
+            &shard_path,
+            raw_key,
+            voice_store.key_cache,
+            &["Msg_", "Name2Id"],
+        )?;
 
         // Load Name2Id inside shard for both md5(user_name) -> room_id and rowid -> real_sender.
-        let id_to_name = populate_name2id(&conn, &mut md5_to_room);
+        let id_to_name = populate_name2id_from_wal(&mut reader, &mut md5_to_room);
 
-        let tables = list_msg_tables(&conn)?;
+        let mut tables: Vec<String> = reader
+            .schemas()
+            .keys()
+            .filter(|k| k.starts_with("Msg_"))
+            .cloned()
+            .collect();
+        tables.sort();
         let mut shard_had_deferred = false;
         for tbl in tables {
-            verify_msg_table_schema(&conn, &tbl)?;
+            let Some(schema) = reader.schema(&tbl).cloned() else {
+                continue;
+            };
+            verify_msg_table_schema_from_wal(&schema, &tbl)?;
             let room_id = resolve_room_id(&tbl, &md5_to_room);
             let is_biz = shard_name.starts_with("biz_message_");
             let cursor_key = format!("{shard_name}:{tbl}");
             let cur = state.cursors.get(&cursor_key).cloned().unwrap_or_default();
 
-            let (new_cur, table_had_deferred) = extract_msg_table(
-                &conn,
+            let (new_cur, table_had_deferred) = extract_msg_table_from_wal(
+                &mut reader,
+                &schema,
                 &shard_name,
                 &tbl,
                 &room_id,
@@ -680,28 +685,7 @@ pub fn extract_incremental(
     Ok(out)
 }
 
-fn open_plain_ro(path: &Path) -> Result<Connection> {
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let _ = conn.execute_batch("PRAGMA temp_store = MEMORY;");
-    Ok(conn)
-}
-
-fn validate_sqlite_integrity(conn: &Connection, name: &str) -> Result<()> {
-    let res: String = conn
-        .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
-        .with_context(|| format!("PRAGMA quick_check failed on {name}"))?;
-    ensure!(
-        res.eq_ignore_ascii_case("ok"),
-        "decrypted shard {name} failed quick_check: {res}"
-    );
-    Ok(())
-}
-
-fn verify_msg_table_schema(conn: &Connection, table: &str) -> Result<()> {
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info(\"{table}\")"))?;
-    let cols: Vec<String> = stmt
-        .query_map([], |r| r.get::<_, String>(1))?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+fn verify_msg_table_schema_from_wal(schema: &TableSchema, table: &str) -> Result<()> {
     for required in [
         "local_id",
         "sort_seq",
@@ -710,13 +694,220 @@ fn verify_msg_table_schema(conn: &Connection, table: &str) -> Result<()> {
         "create_time",
         "message_content",
     ] {
-        if !cols.iter().any(|c| c == required) {
+        if schema.col_index(required).is_none() {
             bail!(
                 "WeChat schema changed: table {table} missing required column {required:?} (aborting without advancing cursor)"
             );
         }
     }
     Ok(())
+}
+
+fn populate_name2id_from_wal(
+    reader: &mut WalDbReader,
+    md5_to_room: &mut HashMap<String, String>,
+) -> HashMap<i64, String> {
+    let mut id_to_name = HashMap::new();
+    let Some(schema) = reader.schema("Name2Id").cloned() else {
+        return id_to_name;
+    };
+    let Some(name_col) = schema.col_index("user_name") else {
+        return id_to_name;
+    };
+    if let Ok(rows) = reader.read_table_rows("Name2Id") {
+        for r in rows {
+            if let Some(uname) = r.values.get(name_col).and_then(SqlValue::as_str) {
+                if !uname.is_empty() {
+                    md5_to_room.insert(md5_hex(uname), uname.to_string());
+                    id_to_name.insert(r.rowid, uname.to_string());
+                }
+            }
+        }
+    }
+    id_to_name
+}
+
+struct RawMsgRow {
+    local_id: i64,
+    sort_seq: i64,
+    server_id: i64,
+    local_type: i64,
+    create_time: i64,
+    content_raw: String,
+    packed_info: Option<Vec<u8>>,
+    status: i64,
+    real_sender_id: Option<i64>,
+}
+
+fn decode_wal_msg_row(row: &TableRow, schema: &TableSchema) -> Result<Option<RawMsgRow>> {
+    let local_id = row
+        .get(schema.col_index("local_id"))
+        .and_then(SqlValue::as_i64)
+        .unwrap_or(row.rowid);
+    let Some(sort_seq) = row.get(schema.col_index("sort_seq")).and_then(SqlValue::as_i64) else {
+        return Ok(None);
+    };
+    let server_id = row
+        .get(schema.col_index("server_id"))
+        .and_then(SqlValue::as_i64)
+        .unwrap_or(0);
+    let Some(local_type) = row
+        .get(schema.col_index("local_type"))
+        .and_then(SqlValue::as_i64)
+    else {
+        return Ok(None);
+    };
+    let Some(create_time) = row
+        .get(schema.col_index("create_time"))
+        .and_then(SqlValue::as_i64)
+    else {
+        return Ok(None);
+    };
+    let wcdb_ct = row
+        .get(schema.col_index("WCDB_CT_message_content"))
+        .and_then(SqlValue::as_i64)
+        .unwrap_or(0);
+    let content_raw = match row.get(schema.col_index("message_content")) {
+        Some(SqlValue::Text(s)) => s.clone(),
+        Some(SqlValue::Blob(b)) => decode_content_bytes(b, wcdb_ct == 4)?,
+        _ => String::new(),
+    };
+    let packed_info = row
+        .get(schema.col_index("packed_info_data"))
+        .and_then(SqlValue::as_bytes)
+        .map(|b| b.to_vec());
+    let status = row
+        .get(schema.col_index("status"))
+        .and_then(SqlValue::as_i64)
+        .unwrap_or(0);
+    let real_sender_id = row
+        .get(schema.col_index("real_sender_id"))
+        .and_then(SqlValue::as_i64);
+
+    Ok(Some(RawMsgRow {
+        local_id,
+        sort_seq,
+        server_id,
+        local_type,
+        create_time,
+        content_raw,
+        packed_info,
+        status,
+        real_sender_id,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_msg_table_from_wal(
+    reader: &mut WalDbReader,
+    schema: &TableSchema,
+    shard_name: &str,
+    table: &str,
+    room_id: &str,
+    self_wxid: &str,
+    id_to_name: &HashMap<i64, String>,
+    is_biz: bool,
+    source_batch: &str,
+    cursor: &TableCursor,
+    since_ts: Option<i64>,
+    now_secs: i64,
+    now_ms: i64,
+    voices: &mut LazyVoiceStore<'_>,
+    hardlinks: &HashMap<String, Vec<PathBuf>>,
+    files_by_name: &HashMap<String, PathBuf>,
+    msg_thumbs: &HashMap<(String, i64), PathBuf>,
+    emoticon_captions: &HashMap<String, String>,
+    v2_key: Option<[u8; 16]>,
+    xor_tail: Option<u8>,
+    pending_upgrades: &mut Vec<PendingUpgrade>,
+    out: &mut ExtractOutput,
+) -> Result<(TableCursor, bool)> {
+    let lookback_ts = now_secs - HOT_LOOKBACK_SECS;
+    let mut effective_max_local_id = cursor.max_local_id;
+
+    let raw_wal_rows: Vec<TableRow> = if since_ts.is_some()
+        || (cursor.max_local_id == 0 && cursor.last_sort_seq == 0)
+    {
+        reader.read_table_rows(table)?
+    } else {
+        // Fast O(log N) rightmost leaf check: skip dormant rooms in 1–3 page decrypts (~12 KiB)!
+        let tail_rows = reader.read_rightmost_leaf_rows(table)?;
+        if tail_rows.is_empty() {
+            return Ok((cursor.clone(), false));
+        }
+        let max_rowid_in_tbl = tail_rows.iter().map(|r| r.rowid).max().unwrap_or(0);
+        if effective_max_local_id == 0 && cursor.last_sort_seq > 0 {
+            effective_max_local_id = max_rowid_in_tbl;
+        }
+        let ts_col = schema.col_index("create_time");
+        let max_tail_ts = tail_rows
+            .iter()
+            .filter_map(|r| r.get(ts_col).and_then(SqlValue::as_i64))
+            .max()
+            .unwrap_or(0);
+        if max_rowid_in_tbl <= effective_max_local_id && max_tail_ts < lookback_ts {
+            let mut next_cur = cursor.clone();
+            next_cur.max_local_id = effective_max_local_id;
+            return Ok((next_cur, false));
+        }
+
+        // Active room: scan recent tail + all rows > effective_max_local_id; widen if the 4h
+        // recall window spans more than 256 messages.
+        let min_probe = effective_max_local_id.saturating_sub(256);
+        let rows = reader.read_rows_after_rowid(table, min_probe)?;
+        let earliest_ts = rows
+            .first()
+            .and_then(|r| r.get(ts_col).and_then(SqlValue::as_i64))
+            .unwrap_or(0);
+        if min_probe > 0 && earliest_ts >= lookback_ts {
+            reader.read_table_rows(table)?
+        } else {
+            rows
+        }
+    };
+
+    let mut filtered: Vec<RawMsgRow> = Vec::new();
+    for tr in &raw_wal_rows {
+        let Some(row) = decode_wal_msg_row(tr, schema)? else {
+            continue;
+        };
+        let keep = if let Some(since) = since_ts {
+            row.create_time >= since
+        } else {
+            row.sort_seq > cursor.last_sort_seq
+                || (row.sort_seq == cursor.last_sort_seq && row.local_id > cursor.last_local_id)
+                || row.local_id > effective_max_local_id
+                || row.create_time >= lookback_ts
+        };
+        if keep {
+            filtered.push(row);
+        }
+    }
+    filtered.sort_by_key(|r| (r.sort_seq, r.local_id));
+
+    process_msg_rows(
+        filtered,
+        shard_name,
+        table,
+        room_id,
+        self_wxid,
+        id_to_name,
+        is_biz,
+        source_batch,
+        cursor,
+        effective_max_local_id,
+        now_secs,
+        now_ms,
+        voices,
+        hardlinks,
+        files_by_name,
+        msg_thumbs,
+        emoticon_captions,
+        v2_key,
+        xor_tail,
+        pending_upgrades,
+        out,
+    )
 }
 
 fn extract_contacts(
@@ -1496,6 +1687,7 @@ fn extract_sessions(
     Ok(())
 }
 
+#[cfg(test)]
 fn populate_name2id(
     conn: &Connection,
     md5_to_room: &mut HashMap<String, String>,
@@ -1734,23 +1926,7 @@ fn lookup_chat_file<'a>(
     files_by_name.get(fname)
 }
 
-fn load_voices(conn: &Connection, voices: &mut HashMap<i64, Vec<u8>>) -> Result<()> {
-    if !table_exists(conn, "VoiceInfo")? {
-        return Ok(());
-    }
-    let mut stmt =
-        conn.prepare("SELECT svr_id, voice_data FROM VoiceInfo WHERE voice_data IS NOT NULL")?;
-    let mut rows = stmt.query([])?;
-    while let Some(r) = rows.next()? {
-        if let (Ok(svr_id), Ok(data)) = (r.get::<_, i64>(0), r.get::<_, Vec<u8>>(1)) {
-            if !data.is_empty() {
-                voices.insert(svr_id, data);
-            }
-        }
-    }
-    Ok(())
-}
-
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn extract_msg_table(
     conn: &Connection,
@@ -1796,8 +1972,6 @@ fn extract_msg_table(
         "NULL"
     };
 
-    // Seed max_local_id for cursors upgraded from older state.json so we don't trigger a surprise
-    // full historical rescan while still capturing all future out-of-order inserts (`local_id > ?3`).
     let mut effective_max_local_id = cursor.max_local_id;
     if since_ts.is_none() && effective_max_local_id == 0 && cursor.last_sort_seq > 0 {
         effective_max_local_id = conn
@@ -1809,8 +1983,6 @@ fn extract_msg_table(
             .unwrap_or(cursor.last_local_id);
     }
 
-    // Incremental scan + out-of-order `local_id > ?3` + bounded 4-hour recall lookback window
-    // (avoids re-decoding 50 ancient videos/images from every dormant room in the shard).
     let sql = if let Some(since) = since_ts {
         format!(
             "SELECT local_id, sort_seq, server_id, local_type, create_time, message_content,
@@ -1844,18 +2016,83 @@ fn extract_msg_table(
         ])?
     };
 
+    let mut raw_rows = Vec::new();
+    while let Some(r) = rows.next()? {
+        let wcdb_ct: i64 = r.get::<_, Option<i64>>(8)?.unwrap_or(0);
+        raw_rows.push(RawMsgRow {
+            local_id: r.get(0)?,
+            sort_seq: r.get(1)?,
+            server_id: r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+            local_type: r.get(3)?,
+            create_time: r.get(4)?,
+            content_raw: read_content_string(r.get_ref(5)?, wcdb_ct == 4)?,
+            packed_info: r.get(6).ok().flatten(),
+            status: r.get::<_, Option<i64>>(7)?.unwrap_or(0),
+            real_sender_id: r.get(9).ok().flatten(),
+        });
+    }
+
+    process_msg_rows(
+        raw_rows,
+        shard_name,
+        table,
+        room_id,
+        self_wxid,
+        id_to_name,
+        is_biz,
+        source_batch,
+        cursor,
+        effective_max_local_id,
+        now_secs,
+        now_ms,
+        voices,
+        hardlinks,
+        files_by_name,
+        msg_thumbs,
+        emoticon_captions,
+        v2_key,
+        xor_tail,
+        pending_upgrades,
+        out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_msg_rows(
+    raw_rows: Vec<RawMsgRow>,
+    shard_name: &str,
+    table: &str,
+    room_id: &str,
+    self_wxid: &str,
+    id_to_name: &HashMap<i64, String>,
+    is_biz: bool,
+    source_batch: &str,
+    cursor: &TableCursor,
+    effective_max_local_id: i64,
+    now_secs: i64,
+    now_ms: i64,
+    voices: &mut LazyVoiceStore<'_>,
+    hardlinks: &HashMap<String, Vec<PathBuf>>,
+    files_by_name: &HashMap<String, PathBuf>,
+    msg_thumbs: &HashMap<(String, i64), PathBuf>,
+    emoticon_captions: &HashMap<String, String>,
+    v2_key: Option<[u8; 16]>,
+    xor_tail: Option<u8>,
+    pending_upgrades: &mut Vec<PendingUpgrade>,
+    out: &mut ExtractOutput,
+) -> Result<(TableCursor, bool)> {
     let mut next_cur = TableCursor {
         last_sort_seq: cursor.last_sort_seq,
         last_local_id: cursor.last_local_id,
         max_local_id: effective_max_local_id,
     };
     let mut had_deferred = false;
-    while let Some(r) = rows.next()? {
-        let local_id: i64 = r.get(0)?;
-        let sort_seq: i64 = r.get(1)?;
-        let server_id: i64 = r.get::<_, Option<i64>>(2)?.unwrap_or(0);
-        let local_type: i64 = r.get(3)?;
-        let create_time: i64 = r.get(4)?;
+    for raw in raw_rows {
+        let local_id = raw.local_id;
+        let sort_seq = raw.sort_seq;
+        let server_id = raw.server_id;
+        let local_type = raw.local_type;
+        let create_time = raw.create_time;
 
         // Defer brand-new messages without server_id (< 60s old) by one tick so they arrive with
         // server_id. Never advance the cursor or shard_stamp past a deferred row!
@@ -1864,11 +2101,10 @@ fn extract_msg_table(
             continue;
         }
 
-        let wcdb_ct: i64 = r.get::<_, Option<i64>>(8)?.unwrap_or(0);
-        let content_raw = read_content_string(r.get_ref(5)?, wcdb_ct == 4)?;
-        let packed_info: Option<Vec<u8>> = r.get(6).ok().flatten();
-        let status: i64 = r.get::<_, Option<i64>>(7)?.unwrap_or(0);
-        let real_sender_id: Option<i64> = r.get(9).ok().flatten();
+        let content_raw = raw.content_raw;
+        let packed_info = raw.packed_info;
+        let status = raw.status;
+        let real_sender_id = raw.real_sender_id;
 
         let msg_type = local_type & 0xFFFF_FFFF;
         let sub_type = (local_type >> 32) & 0xFFFF_FFFF;
@@ -2817,6 +3053,7 @@ pub(crate) fn decode_content_bytes(b: &[u8], is_zstd: bool) -> Result<String> {
     }
 }
 
+#[cfg(test)]
 fn read_content_string(val: rusqlite::types::ValueRef<'_>, is_zstd: bool) -> Result<String> {
     match val {
         rusqlite::types::ValueRef::Null => Ok(String::new()),
@@ -3032,16 +3269,6 @@ fn column_exists(conn: &Connection, table: &str, col: &str) -> Result<bool> {
     Ok(false)
 }
 
-fn list_msg_tables(conn: &Connection) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'Msg_%' ORDER BY name",
-    )?;
-    let rows = stmt
-        .query_map([], |r| r.get::<_, String>(0))?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(rows)
-}
-
 pub(crate) fn resolve_room_id(table_name: &str, map: &HashMap<String, String>) -> String {
     let md5 = table_name
         .strip_prefix("Msg_")
@@ -3154,7 +3381,7 @@ mod tests {
         let id_to_name = populate_name2id(&conn, &mut md5_to_room);
         let raw_key = [0u8; 32];
         let mut kc = DerivedKeyCache::default();
-        let mut empty_voices = LazyVoiceStore::from_map(HashMap::new(), &raw_key, &mut kc, Path::new("."));
+        let mut empty_voices = LazyVoiceStore::from_map(HashMap::new(), &raw_key, &mut kc);
         let empty_hl = HashMap::new();
         let empty_files = HashMap::new();
         let empty_thumbs = HashMap::new();
@@ -3359,8 +3586,7 @@ mod tests {
         let id_to_name = populate_name2id(&conn, &mut md5_to_room);
         let raw_key = [0u8; 32];
         let mut kc = DerivedKeyCache::default();
-        let mut empty_voices =
-            LazyVoiceStore::from_map(HashMap::new(), &raw_key, &mut kc, Path::new("."));
+        let mut empty_voices = LazyVoiceStore::from_map(HashMap::new(), &raw_key, &mut kc);
         let empty_hl = HashMap::new();
         let empty_files = HashMap::new();
         let empty_thumbs = HashMap::new();
@@ -3458,7 +3684,7 @@ mod tests {
         )?;
         let raw_key = [0u8; 32];
         let mut kc = DerivedKeyCache::default();
-        let mut voices = LazyVoiceStore::from_map(HashMap::new(), &raw_key, &mut kc, Path::new("."));
+        let mut voices = LazyVoiceStore::from_map(HashMap::new(), &raw_key, &mut kc);
         let id_to_name = HashMap::new();
         let empty_hl = HashMap::new();
         let empty_files = HashMap::new();

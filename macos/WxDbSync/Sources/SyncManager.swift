@@ -43,6 +43,8 @@ final class SyncManager {
     private var lastStatusRefreshDate: Date = .distantPast
     private var cachedStateMtime: Date?
     private var cachedStateSize: Int64 = -1
+    private var cachedUpgradesMtime: Date?
+    private var cachedUpgradesSize: Int64 = -1
     private var cachedShardStampCount: Int = 0
     private var cachedCursorCount: Int = 0
     private var cachedPendingUpgrades: [PendingUpgradeItem] = []
@@ -474,6 +476,8 @@ final class SyncManager {
         let spoolPath = config.spoolDir
         let prevMtime = cachedStateMtime
         let prevSize = cachedStateSize
+        let prevUpgradesMtime = cachedUpgradesMtime
+        let prevUpgradesSize = cachedUpgradesSize
         let prevShards = cachedShardStampCount
         let prevCursors = cachedCursorCount
         let prevUpgrades = cachedPendingUpgrades
@@ -517,9 +521,14 @@ final class SyncManager {
 
             var nextMtime = prevMtime
             var nextSize = prevSize
+            var nextUpgradesMtime = prevUpgradesMtime
+            var nextUpgradesSize = prevUpgradesSize
             var nextShards = prevShards
             var nextCursors = prevCursors
             var nextUpgrades = prevUpgrades
+
+            let upgradesURL = spool.appendingPathComponent("pending_upgrades.json")
+            let hasSplitUpgrades = FileManager.default.fileExists(atPath: upgradesURL.path)
 
             let stateURL = spool.appendingPathComponent("state.json")
             if let vals = try? stateURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]) {
@@ -533,7 +542,25 @@ final class SyncManager {
                         nextSize = size
                         nextShards = state.shard_stamps?.count ?? 0
                         nextCursors = state.cursors?.count ?? 0
-                        nextUpgrades = state.pending_upgrades ?? []
+                        if !hasSplitUpgrades {
+                            nextUpgrades = state.pending_upgrades ?? []
+                        }
+                    }
+                }
+            }
+
+            if hasSplitUpgrades,
+               let vals = try? upgradesURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+            {
+                let mtime = vals.contentModificationDate
+                let size = Int64(vals.fileSize ?? 0)
+                if mtime != prevUpgradesMtime || size != prevUpgradesSize {
+                    if let data = try? Data(contentsOf: upgradesURL),
+                       let list = try? JSONDecoder().decode([PendingUpgradeItem].self, from: data)
+                    {
+                        nextUpgradesMtime = mtime
+                        nextUpgradesSize = size
+                        nextUpgrades = list
                     }
                 }
             }
@@ -545,6 +572,8 @@ final class SyncManager {
             let finalSnap = snap
             let finalMtime = nextMtime
             let finalSize = nextSize
+            let finalUpgradesMtime = nextUpgradesMtime
+            let finalUpgradesSize = nextUpgradesSize
             let finalShards = nextShards
             let finalCursors = nextCursors
             let finalUpgrades = nextUpgrades
@@ -552,6 +581,8 @@ final class SyncManager {
                 guard let self else { return }
                 self.cachedStateMtime = finalMtime
                 self.cachedStateSize = finalSize
+                self.cachedUpgradesMtime = finalUpgradesMtime
+                self.cachedUpgradesSize = finalUpgradesSize
                 self.cachedShardStampCount = finalShards
                 self.cachedCursorCount = finalCursors
                 self.cachedPendingUpgrades = finalUpgrades

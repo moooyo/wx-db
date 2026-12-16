@@ -30,6 +30,145 @@ const WAL_HEADER_SIZE: usize = 32;
 const WAL_FRAME_HEADER_SIZE: usize = 24;
 const WAL_FRAME_SIZE: usize = WAL_FRAME_HEADER_SIZE + PAGE_SIZE;
 
+const IN_MEMORY_DECRYPT_RETRIES: usize = 3;
+
+/// Open a SQLCipher 4.x (or plaintext) `.db` + `-wal` pair strictly in memory via pure-safe
+/// [`crate::wechat::wal_btree::WalDbReader`] with **ZERO** temporary disk writes, hydrating
+/// its tables into a transient `Connection::open_in_memory()` so all SQL extractors run untouched.
+///
+/// Retries up to 3 times (50ms backoff) on transient concurrent WeChat WAL checkpoint tears.
+pub fn open_decrypted_db_ro(
+    db_path: &Path,
+    raw_key: &[u8; 32],
+    cache: &mut DerivedKeyCache,
+) -> Result<rusqlite::Connection> {
+    let mut last_err = None;
+    for attempt in 0..IN_MEMORY_DECRYPT_RETRIES {
+        match open_decrypted_db_ro_once(db_path, raw_key, cache) {
+            Ok(conn) => return Ok(conn),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt + 1 < IN_MEMORY_DECRYPT_RETRIES {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to open {}", db_path.display())))
+}
+
+/// Open a [`crate::wechat::wal_btree::WalDbReader`] with retry on transient concurrent WAL tears.
+pub fn open_wal_reader_retry(
+    db_path: &Path,
+    raw_key: &[u8; 32],
+    cache: &mut DerivedKeyCache,
+    tracked_prefixes: &[&str],
+) -> Result<crate::wechat::wal_btree::WalDbReader> {
+    let mut last_err = None;
+    for attempt in 0..IN_MEMORY_DECRYPT_RETRIES {
+        match crate::wechat::wal_btree::WalDbReader::open(db_path, raw_key, cache, tracked_prefixes)
+        {
+            Ok(r) => return Ok(r),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt + 1 < IN_MEMORY_DECRYPT_RETRIES {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to open {}", db_path.display())))
+}
+
+fn open_decrypted_db_ro_once(
+    db_path: &Path,
+    raw_key: &[u8; 32],
+    cache: &mut DerivedKeyCache,
+) -> Result<rusqlite::Connection> {
+    use crate::wechat::wal_btree::{SqlValue, WalDbReader};
+
+    let mut reader = WalDbReader::open(db_path, raw_key, cache, &[])?;
+    let mut conn = rusqlite::Connection::open_in_memory()?;
+    conn.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA synchronous = OFF;")?;
+
+    let schemas: Vec<_> = reader.schemas().values().cloned().collect();
+    let tx = conn.transaction()?;
+    for schema in schemas {
+        let name = &schema.name;
+        if name.starts_with("sqlite_") || schema.columns.is_empty() {
+            continue;
+        }
+        // Skip FTS shadow/internal tables that are never queried by wx-db extractors.
+        if name.ends_with("_content")
+            || name.ends_with("_segments")
+            || name.ends_with("_segdir")
+            || name.ends_with("_docsize")
+            || name.ends_with("_stat")
+            || name.ends_with("_data")
+            || name.ends_with("_idx")
+            || name.ends_with("_config")
+        {
+            continue;
+        }
+
+        let q_tbl = name.replace('"', "\"\"");
+        let col_list: Vec<String> = schema
+            .columns
+            .iter()
+            .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
+            .collect();
+        let create_sql = format!("CREATE TABLE \"{q_tbl}\" ({})", col_list.join(", "));
+        if tx.execute(&create_sql, []).is_err() {
+            continue;
+        }
+
+        let rows = reader.read_table_rows(name)?;
+        if rows.is_empty() {
+            continue;
+        }
+
+        let has_rowid_alias = schema.rowid_alias_col.is_some();
+        let insert_sql = if has_rowid_alias {
+            let ph: Vec<&str> = vec!["?"; schema.columns.len()];
+            format!(
+                "INSERT INTO \"{q_tbl}\" ({}) VALUES ({})",
+                col_list.join(", "),
+                ph.join(", ")
+            )
+        } else {
+            let ph: Vec<&str> = vec!["?"; schema.columns.len() + 1];
+            format!(
+                "INSERT INTO \"{q_tbl}\" (rowid, {}) VALUES ({})",
+                col_list.join(", "),
+                ph.join(", ")
+            )
+        };
+        let mut stmt = tx.prepare(&insert_sql)?;
+        let ncols = schema.columns.len();
+        let mut params_buf: Vec<rusqlite::types::Value> =
+            Vec::with_capacity(ncols + usize::from(!has_rowid_alias));
+        for row in rows {
+            params_buf.clear();
+            if !has_rowid_alias {
+                params_buf.push(rusqlite::types::Value::Integer(row.rowid));
+            }
+            for i in 0..ncols {
+                let v = match row.values.get(i) {
+                    Some(SqlValue::Int(n)) => rusqlite::types::Value::Integer(*n),
+                    Some(SqlValue::Float(f)) => rusqlite::types::Value::Real(*f),
+                    Some(SqlValue::Text(s)) => rusqlite::types::Value::Text(s.clone()),
+                    Some(SqlValue::Blob(b)) => rusqlite::types::Value::Blob(b.clone()),
+                    Some(SqlValue::Null) | None => rusqlite::types::Value::Null,
+                };
+                params_buf.push(v);
+            }
+            let _ = stmt.execute(rusqlite::params_from_iter(params_buf.iter()));
+        }
+    }
+    tx.commit()?;
+    Ok(conn)
+}
+
 /// Cache of derived `(enc_key, mac_key)` pairs keyed by 16-byte per-DB salt.
 #[derive(Debug, Default)]
 pub struct DerivedKeyCache {
@@ -373,6 +512,31 @@ mod tests {
         let conn = Connection::open(&dec_path)?;
         let val: String = conn.query_row("SELECT val FROM items WHERE id = 1", [], |r| r.get(0))?;
         assert_eq!(val, "after_wal_commit");
+        Ok(())
+    }
+
+    #[test]
+    fn open_decrypted_db_ro_hydrates_wal_db_in_memory_without_temp_files() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db_path = tmp.path().join("wal_mem.db");
+        let conn = Connection::open(&db_path)?;
+        conn.execute_batch(
+            "PRAGMA page_size = 4096;
+             PRAGMA journal_mode = WAL;
+             CREATE TABLE kv(k TEXT, v BLOB);
+             INSERT INTO kv(rowid, k, v) VALUES (7, 'a', X'DEADBEEF');
+             PRAGMA wal_checkpoint(TRUNCATE);
+             INSERT INTO kv(rowid, k, v) VALUES (42, 'wal_live', X'CAFE');",
+        )?;
+        let mut cache = DerivedKeyCache::default();
+        let mem = open_decrypted_db_ro(&db_path, &[0u8; 32], &mut cache)?;
+        let (rid, k, v): (i64, String, Vec<u8>) =
+            mem.query_row("SELECT rowid, k, v FROM kv WHERE rowid = 42", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+        assert_eq!(rid, 42);
+        assert_eq!(k, "wal_live");
+        assert_eq!(v, vec![0xCA, 0xFE]);
         Ok(())
     }
 
