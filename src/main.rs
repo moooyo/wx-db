@@ -679,29 +679,50 @@ async fn main() -> Result<()> {
                     emit_status("ready", &mem_spool, &collector, None)?;
                     let mut last_heartbeat_ms = wx_db::db::now_ms();
                     let mut captured = 0usize;
-                    let mut inflight: Option<
-                        tokio::task::JoinHandle<(
-                            wechat::spool::PendingDelivery,
-                            wechat::spool::DeliveryResult,
-                        )>,
-                    > = None;
+                    let mut inflight: Option<(
+                        std::sync::Arc<wechat::spool::PendingDelivery>,
+                        tokio::task::JoinHandle<wechat::spool::DeliveryResult>,
+                    )> = None;
 
                     loop {
                         let now = wx_db::db::now_ms();
                         let mut flushed_this_tick = false;
-                        if inflight.as_ref().is_some_and(|h| h.is_finished()) {
-                            if let Some(handle) = inflight.take() {
-                                if let Ok((delivery, res)) = handle.await {
-                                    let outcome =
-                                        mem_spool.complete_delivery(delivery, res, now)?;
-                                    emit_status("flush", &mem_spool, &collector, Some(&outcome))?;
-                                    last_heartbeat_ms = now;
-                                    flushed_this_tick = true;
+                        if inflight.as_ref().is_some_and(|(_, h)| h.is_finished()) {
+                            if let Some((arc_delivery, handle)) = inflight.take() {
+                                match handle.await {
+                                    Ok(res) => {
+                                        let delivery = std::sync::Arc::try_unwrap(arc_delivery)
+                                            .unwrap_or_else(|a| (*a).clone());
+                                        let outcome =
+                                            mem_spool.complete_delivery(delivery, res, now)?;
+                                        emit_status(
+                                            "flush",
+                                            &mem_spool,
+                                            &collector,
+                                            Some(&outcome),
+                                        )?;
+                                        last_heartbeat_ms = now;
+                                        flushed_this_tick = true;
+                                    }
+                                    Err(err) => {
+                                        eprintln!(
+                                            "wx-db watch delivery worker panicked (requeuing): {err}"
+                                        );
+                                        mem_spool.requeue_delivery_ref(&arc_delivery, now);
+                                    }
                                 }
                             }
                         }
 
-                        let events = collector.poll_once()?;
+                        let events = match collector.poll_once() {
+                            Ok(ev) => ev,
+                            Err(err) => {
+                                // Never crash out of `watch` on transient concurrent WeChat WAL/DB
+                                // checkpoint errors — keep RAM spool intact and retry next tick.
+                                eprintln!("wx-db watch poll warning (retrying): {err:#}");
+                                Vec::new()
+                            }
+                        };
                         let now = wx_db::db::now_ms();
                         let mut spilled_in_push = false;
                         let captured_this_tick = events.len();
@@ -714,11 +735,13 @@ async fn main() -> Result<()> {
 
                         if inflight.is_none() {
                             if let Some(delivery) = mem_spool.take_delivery(now, false) {
+                                let arc_delivery = std::sync::Arc::new(delivery);
+                                let worker_delivery = std::sync::Arc::clone(&arc_delivery);
                                 let mut tx = transport.clone();
-                                inflight = Some(tokio::task::spawn_blocking(move || {
-                                    let res = wechat::spool::execute_delivery(&mut tx, &delivery);
-                                    (delivery, res)
-                                }));
+                                let handle = tokio::task::spawn_blocking(move || {
+                                    wechat::spool::execute_delivery(&mut tx, &worker_delivery)
+                                });
+                                inflight = Some((arc_delivery, handle));
                             }
                         }
 
@@ -733,8 +756,8 @@ async fn main() -> Result<()> {
                         }
 
                         let hit_max = max_events.is_some_and(|lim| captured >= lim);
-                        let stop = if hit_max {
-                            true
+                        let stop_by_signal = if hit_max {
+                            false
                         } else {
                             #[cfg(unix)]
                             {
@@ -753,23 +776,38 @@ async fn main() -> Result<()> {
                             }
                         };
 
-                        if stop {
-                            if let Some(handle) = inflight.take() {
-                                if let Ok(Ok((delivery, res))) = tokio::time::timeout(
-                                    std::time::Duration::from_secs(2),
+                        if hit_max || stop_by_signal {
+                            if let Some((arc_delivery, handle)) = inflight.take() {
+                                let shutdown_now = wx_db::db::now_ms();
+                                match tokio::time::timeout(
+                                    std::time::Duration::from_millis(1500),
                                     handle,
                                 )
                                 .await
                                 {
-                                    let _ = mem_spool.complete_delivery(
-                                        delivery,
-                                        res,
-                                        wx_db::db::now_ms(),
-                                    );
+                                    Ok(Ok(res)) => {
+                                        let delivery = std::sync::Arc::try_unwrap(arc_delivery)
+                                            .unwrap_or_else(|a| (*a).clone());
+                                        let _ = mem_spool.complete_delivery(
+                                            delivery,
+                                            res,
+                                            shutdown_now,
+                                        );
+                                    }
+                                    _ => {
+                                        // In-flight SSH/rsync did not finish within shutdown grace:
+                                        // requeue it so `spill_to_disk` persists it idempotently.
+                                        mem_spool.requeue_delivery_ref(&arc_delivery, shutdown_now);
+                                    }
                                 }
                             }
-                            let outcome =
-                                mem_spool.shutdown(&mut transport, wx_db::db::now_ms())?;
+                            let outcome = if stop_by_signal {
+                                // Fast disk spill on SIGTERM/Ctrl-C so short OS/GUI grace windows
+                                // never SIGKILL before RAM recalls and media are persisted.
+                                mem_spool.shutdown_spill_only(wx_db::db::now_ms())?
+                            } else {
+                                mem_spool.shutdown(&mut transport, wx_db::db::now_ms())?
+                            };
                             let _ = emit_status("shutdown", &mem_spool, &collector, Some(&outcome));
                             break;
                         }
@@ -785,7 +823,13 @@ async fn main() -> Result<()> {
                 );
                 let mut emitted = 0usize;
                 loop {
-                    let events = collector.poll_once()?;
+                    let events = match collector.poll_once() {
+                        Ok(ev) => ev,
+                        Err(err) => {
+                            eprintln!("wx-db watch poll warning (retrying): {err:#}");
+                            Vec::new()
+                        }
+                    };
                     if !events.is_empty() {
                         let mut out = stdout.lock();
                         for ev in events {

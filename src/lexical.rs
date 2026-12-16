@@ -41,14 +41,49 @@ use self::schema::{
 const DEFAULT_WRITER_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_WRITER_THREADS: usize = 2;
 
-/// Bounded synchronous compaction tiers for short-lived CLI writers running with `NoMergePolicy`.
+/// Disjoint size-tiered synchronous compaction bands for short-lived CLI writers running with
+/// `NoMergePolicy`.
 ///
-/// Only small/medium incremental segments are ever merged synchronously; large base segments
-/// (e.g. from `wx-db rebuild`) are never rewritten on incremental commits.
-const SMALL_SEGMENT_MAX_DOCS: u32 = 20_000;
-const MEDIUM_SEGMENT_MAX_DOCS: u32 = 200_000;
+/// Each band `[min_docs, max_docs)` with `min_docs > 0` satisfies `threshold * min_docs >= max_docs`,
+/// so merging `threshold..=max_merge` segments from a band graduates the result directly to the
+/// next band in a single merge instead of repeatedly rewriting a growing segment alongside tiny
+/// 1-doc realtime commits. Large base segments (`>= 200_000` docs, e.g. from `wx-db rebuild`) are
+/// never rewritten on incremental commits.
+#[derive(Debug, Clone, Copy)]
+struct CompactionBand {
+    min_docs: u32,
+    max_docs: u32,
+    threshold: usize,
+    max_merge: usize,
+}
+
 const COMPACT_SEGMENT_THRESHOLD: usize = 32;
-const COMPACT_MAX_SEGMENTS_PER_MERGE: usize = 64;
+const COMPACTION_BANDS: [CompactionBand; 4] = [
+    CompactionBand {
+        min_docs: 0,
+        max_docs: 64,
+        threshold: COMPACT_SEGMENT_THRESHOLD,
+        max_merge: 64,
+    },
+    CompactionBand {
+        min_docs: 64,
+        max_docs: 1_024,
+        threshold: 16,
+        max_merge: 32,
+    },
+    CompactionBand {
+        min_docs: 1_024,
+        max_docs: 16_384,
+        threshold: 16,
+        max_merge: 32,
+    },
+    CompactionBand {
+        min_docs: 16_384,
+        max_docs: 200_000,
+        threshold: 13,
+        max_merge: 16,
+    },
+];
 
 /// One logical root message document to index.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -410,21 +445,24 @@ impl Lexical {
     /// Returns the number of segments merged (0 when below threshold).
     pub fn compact_small_segments(&mut self) -> Result<usize> {
         let mut total_merged = 0usize;
-        for max_docs in [SMALL_SEGMENT_MAX_DOCS, MEDIUM_SEGMENT_MAX_DOCS] {
+        for band in COMPACTION_BANDS {
             let mut candidates: Vec<(u32, SegmentId)> = self
                 .index
                 .searchable_segment_metas()?
                 .into_iter()
-                .filter(|m| m.num_docs() < max_docs)
+                .filter(|m| {
+                    let docs = m.num_docs();
+                    docs >= band.min_docs && docs < band.max_docs
+                })
                 .map(|m| (m.num_docs(), m.id()))
                 .collect();
-            if candidates.len() < COMPACT_SEGMENT_THRESHOLD {
+            if candidates.len() < band.threshold {
                 continue;
             }
             candidates.sort_by_key(|(docs, _)| *docs);
             let ids: Vec<SegmentId> = candidates
                 .into_iter()
-                .take(COMPACT_MAX_SEGMENTS_PER_MERGE)
+                .take(band.max_merge)
                 .map(|(_, id)| id)
                 .collect();
             let count = ids.len();
@@ -1940,5 +1978,106 @@ mod tests {
             })
             .unwrap();
         assert_eq!(hits.total, n as usize);
+    }
+
+    #[test]
+    fn compact_small_segments_does_not_snowball_larger_band_with_tiny_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lex = Lexical::open(dir.path(), "no-snowball-epoch").unwrap();
+
+        // Create 1 Band-1 segment (160 docs -> merge initial per-thread segments into a single
+        // 160-doc Band-1 segment in [64, 1_024)).
+        let batch: Vec<Document> = (1..=160u64)
+            .map(|i| Document {
+                key: i,
+                version: 1,
+                room: 1,
+                sender: 1,
+                time: 1_700_000_000 + i as i64,
+                order: i as i64,
+                has_image: false,
+                passages: vec![Passage {
+                    kind: "body".into(),
+                    text: format!("中段批量文档 {i}"),
+                }],
+            })
+            .collect();
+        lex.apply(&batch, &[], 160).unwrap();
+        let initial_ids: Vec<SegmentId> = lex
+            .index
+            .searchable_segment_metas()
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id())
+            .collect();
+        if initial_ids.len() > 1 {
+            let w = lex.writer.get_mut().unwrap();
+            let _ = w.merge(&initial_ids).wait().unwrap();
+            let _ = w.garbage_collect_files().wait().unwrap();
+            lex.reader.reload().unwrap();
+            lex.published.searcher = lex.reader.searcher();
+        }
+        assert_eq!(lex.num_segments(), 1);
+        let band1_seg_id = lex.index.searchable_segment_metas().unwrap()[0].id();
+
+        // Add 31 tiny 1-doc Band-0 segments (total segments = 32, but Band-0 has only 31 < 32).
+        for i in 161..=191u64 {
+            let doc = Document {
+                key: i,
+                version: 1,
+                room: 1,
+                sender: 1,
+                time: 1_700_000_000 + i as i64,
+                order: i as i64,
+                has_image: false,
+                passages: vec![Passage {
+                    kind: "body".into(),
+                    text: format!("实时小段 {i}"),
+                }],
+            };
+            lex.apply(&[doc], &[], i).unwrap();
+        }
+        assert_eq!(lex.num_segments(), 32);
+
+        // Disjoint bands must NOT drag the 160-doc Band-1 segment into a merge with 31 tiny segments.
+        let merged = lex.compact_small_segments().unwrap();
+        assert_eq!(merged, 0);
+        assert_eq!(lex.num_segments(), 32);
+        assert!(
+            lex.index
+                .searchable_segment_metas()
+                .unwrap()
+                .iter()
+                .any(|m| m.id() == band1_seg_id),
+            "Band-1 segment must remain untouched"
+        );
+
+        // One more tiny commit brings Band-0 to 32 -> merges ONLY the 32 tiny segments, still
+        // leaving the 160-doc Band-1 segment completely untouched.
+        let doc = Document {
+            key: 192,
+            version: 1,
+            room: 1,
+            sender: 1,
+            time: 1_700_000_192,
+            order: 192,
+            has_image: false,
+            passages: vec![Passage {
+                kind: "body".into(),
+                text: "实时小段 192".into(),
+            }],
+        };
+        lex.apply(&[doc], &[], 192).unwrap();
+        let merged2 = lex.compact_small_segments().unwrap();
+        assert_eq!(merged2, 32);
+        assert_eq!(lex.num_segments(), 2);
+        assert!(
+            lex.index
+                .searchable_segment_metas()
+                .unwrap()
+                .iter()
+                .any(|m| m.id() == band1_seg_id),
+            "Band-1 segment must not be rewritten when Band-0 compacts"
+        );
     }
 }

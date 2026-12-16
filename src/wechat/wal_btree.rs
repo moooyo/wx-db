@@ -167,6 +167,9 @@ pub struct WalDbReader {
     page_cache_order: VecDeque<u32>,
     /// Cached `sqlite_master` table schemas keyed by table name.
     schemas: HashMap<String, TableSchema>,
+    /// All 1-based page numbers belonging to the `sqlite_master` B-tree (root page 1 plus
+    /// any interior/leaf pages) so multi-page schema updates are always detected.
+    master_pages: BTreeSet<u32>,
     /// Interned table names so `page_to_table` stores compact `u32` IDs instead of heap `String`s.
     table_names: Vec<String>,
     table_ids: HashMap<String, u32>,
@@ -242,6 +245,7 @@ impl WalDbReader {
             page_cache: HashMap::new(),
             page_cache_order: VecDeque::new(),
             schemas: HashMap::new(),
+            master_pages: BTreeSet::from([1]),
             table_names: Vec::new(),
             table_ids: HashMap::new(),
             page_to_table: HashMap::new(),
@@ -277,6 +281,10 @@ impl WalDbReader {
             .and_then(|&id| self.table_names.get(id as usize).map(String::as_str))
     }
 
+    pub fn is_master_page(&self, pgno: u32) -> bool {
+        self.master_pages.contains(&pgno)
+    }
+
     fn intern_table(&mut self, name: &str) -> u32 {
         if let Some(&id) = self.table_ids.get(name) {
             return id;
@@ -299,9 +307,23 @@ impl WalDbReader {
             self.wal_frame_index.insert(pgno, *frame_idx);
             self.insert_page_cache(pgno, Arc::clone(page));
         }
-        if commit.checkpoint_reset || commit.changed_pages.contains(&1) {
-            self.reload_schemas()?;
-            self.rebuild_tracked_page_map()?;
+        let master_touched = commit.checkpoint_reset
+            || commit
+                .changed_pages
+                .iter()
+                .any(|p| self.master_pages.contains(p));
+        if master_touched {
+            if let Err(err) = self
+                .reload_schemas()
+                .and_then(|_| self.rebuild_tracked_page_map())
+            {
+                // Transient torn base `.db` page during concurrent WeChat checkpoint: invalidate
+                // stamps so the next poll retries cleanly with a checkpoint reset.
+                self.db_stamp = None;
+                self.wal_stamp = None;
+                self.reset_wal_cursor();
+                return Err(err);
+            }
             return Ok(());
         }
         // Propagate page_to_table across all modified interior B-tree pages (handling freelist
@@ -871,11 +893,13 @@ impl WalDbReader {
             rowid_alias_col: None,
         };
         let mut rows = Vec::new();
+        let mut master_pages = BTreeSet::from([1u32]);
         let mut stack = vec![(1u32, 0usize)];
         while let Some((pgno, depth)) = stack.pop() {
             if depth >= MAX_BTREE_DEPTH || pgno == 0 {
                 continue;
             }
+            master_pages.insert(pgno);
             let page = self.read_page(pgno)?;
             let hdr_off = if pgno == 1 { 100 } else { 0 };
             match page[hdr_off] {
@@ -916,6 +940,7 @@ impl WalDbReader {
             );
         }
         self.schemas = schemas;
+        self.master_pages = master_pages;
         Ok(())
     }
 
@@ -1632,6 +1657,77 @@ mod tests {
         let tail_ids: Vec<i64> = tail.iter().map(|r| r.rowid).collect();
         assert!(tail_ids.contains(&121));
         assert!(tail_ids.contains(&122));
+        Ok(())
+    }
+
+    #[test]
+    fn tracks_new_table_created_on_non_page1_multipage_sqlite_master() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("multipage_master.db");
+        let conn = rusqlite::Connection::open(&db_path)?;
+        conn.execute_batch("PRAGMA page_size = 4096; PRAGMA journal_mode = WAL;")?;
+
+        // Create 60 Msg_* tables with realistic column lists so sqlite_master spans multiple pages
+        // (Page 1 becomes an interior 0x05 page with separate leaf pages).
+        for i in 0..60 {
+            conn.execute_batch(&format!(
+                "CREATE TABLE Msg_{i:032x} (
+                    local_id INTEGER PRIMARY KEY,
+                    server_id INTEGER,
+                    local_type INTEGER,
+                    sort_seq INTEGER,
+                    real_sender_id INTEGER,
+                    create_time INTEGER,
+                    status INTEGER,
+                    upload_status INTEGER,
+                    download_status INTEGER,
+                    server_seq INTEGER,
+                    origin_source INTEGER,
+                    source TEXT,
+                    message_content BLOB,
+                    compress_content BLOB,
+                    packed_info_data BLOB,
+                    WCDB_CT_message_content INTEGER,
+                    WCDB_CT_source INTEGER
+                );"
+            ))?;
+        }
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+
+        let mut cache = DerivedKeyCache::default();
+        let mut reader = WalDbReader::open(&db_path, &[0u8; 32], &mut cache, &["Msg_"])?;
+        assert!(
+            reader.master_pages.len() > 1,
+            "expected multi-page sqlite_master, got {} page(s)",
+            reader.master_pages.len()
+        );
+
+        // Now create a brand-new Msg_* table AND insert a message in WAL without touching Page 1.
+        let new_tbl = "Msg_ffffffffffffffffffffffffffffffff";
+        conn.execute_batch(&format!(
+            "CREATE TABLE {new_tbl} (
+                local_id INTEGER PRIMARY KEY,
+                sort_seq INTEGER,
+                server_id INTEGER,
+                local_type INTEGER,
+                create_time INTEGER,
+                message_content TEXT
+            );
+            INSERT INTO {new_tbl} VALUES (1, 100, 99999, 1, 1700000123, 'brand new room msg');"
+        ))?;
+
+        let commits = reader.poll_commits()?;
+        assert!(!commits.is_empty());
+        for c in &commits {
+            reader.apply_commit(c)?;
+        }
+        assert!(
+            reader.schema(new_tbl).is_some(),
+            "WalDbReader must detect newly created table on multi-page sqlite_master"
+        );
+        let rows = reader.read_rightmost_leaf_rows(new_tbl)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].rowid, 1);
         Ok(())
     }
 }

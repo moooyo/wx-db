@@ -33,18 +33,26 @@ use crate::{
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShardStamp {
     pub db_mtime: u64,
+    #[serde(default)]
+    pub db_mtime_ns: u32,
     pub db_size: u64,
     pub wal_mtime: u64,
+    #[serde(default)]
+    pub wal_mtime_ns: u32,
     pub wal_size: u64,
+    #[serde(default)]
+    pub wal_salt: Option<[u8; 8]>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableCursor {
     pub last_sort_seq: i64,
     pub last_local_id: i64,
+    #[serde(default)]
+    pub max_local_id: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingUpgrade {
     pub msg_key: String,
     pub source_key: String,
@@ -55,13 +63,17 @@ pub struct PendingUpgrade {
     #[serde(default = "default_none_q")]
     pub current_quality: String,
     pub expires_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
 }
 
 fn default_none_q() -> String {
     "none".to_string()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollectorState {
     pub source_batch: String,
     #[serde(default)]
@@ -132,22 +144,20 @@ pub fn doctor(wechat_dir: &Path, wxid: &str, raw_key: &[u8; 32]) -> Result<Docto
         shards.push(contact);
     }
 
-    let tmp = tempfile::tempdir()?;
     let mut cache = crypto::DerivedKeyCache::default();
     let mut decrypted = 0usize;
     let mut errors = Vec::new();
     for s in &shards {
-        match crypto::decrypt_db_with_wal(s, raw_key, &mut cache, tmp.path()) {
-            Ok(plain) => match rusqlite::Connection::open_with_flags(
-                &plain,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )
-            .and_then(|c| c.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0)))
-            {
-                Ok(ok) if ok.eq_ignore_ascii_case("ok") => decrypted += 1,
-                Ok(other) => errors.push(format!("{}: quick_check={other}", s.display())),
-                Err(e) => errors.push(format!("{}: {e}", s.display())),
-            },
+        // Pure-in-memory WalDbReader verifies SQLCipher key, page-0 HMAC, SQLite header,
+        // committed WAL frames, and sqlite_master B-tree with ZERO temp disk writes!
+        match wal_btree::WalDbReader::open(s, raw_key, &mut cache, &[]) {
+            Ok(reader) => {
+                if reader.schemas().is_empty() {
+                    errors.push(format!("{}: sqlite_master returned 0 tables", s.display()));
+                } else {
+                    decrypted += 1;
+                }
+            }
             Err(e) => errors.push(format!("{}: {e}", s.display())),
         }
     }
@@ -182,7 +192,9 @@ pub fn collect_to_spool(
     fs::create_dir_all(spool_dir)?;
     let _lock = lock_spool(spool_dir)?;
     let state_path = spool_dir.join("state.json");
+    let state_existed = state_path.exists();
     let mut state = CollectorState::load(&state_path)?;
+    let prev_state = state.clone();
 
     let extracted = extract::extract_incremental(wechat_dir, wxid, raw_key, &mut state, since_ts)?;
     let outbox_dir = spool_dir.join("outbox");
@@ -199,7 +211,14 @@ pub fn collect_to_spool(
             let mut tmp = tempfile::NamedTempFile::new_in(&shard)?;
             tmp.write_all(bytes)?;
             tmp.as_file().sync_all()?;
-            let _ = tmp.persist_noclobber(&dst);
+            match tmp.persist_noclobber(&dst) {
+                Ok(_) => {}
+                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    return Err(e.error)
+                        .with_context(|| format!("failed to stage blob {}", dst.display()));
+                }
+            }
             blobs_staged += 1;
         }
     }
@@ -208,9 +227,13 @@ pub fn collect_to_spool(
         let batch_path =
             outbox_dir.join(format!("batch-{}-{}.jsonl", now_ms(), std::process::id()));
         let mut tmp = tempfile::NamedTempFile::new_in(&outbox_dir)?;
-        for rec in &extracted.records {
-            serde_json::to_writer(&mut tmp, rec)?;
-            writeln!(tmp)?;
+        {
+            let mut writer = std::io::BufWriter::new(&mut tmp);
+            for rec in &extracted.records {
+                serde_json::to_writer(&mut writer, rec)?;
+                writeln!(writer)?;
+            }
+            writer.flush()?;
         }
         tmp.as_file().sync_all()?;
         tmp.persist(&batch_path)?;
@@ -219,7 +242,9 @@ pub fn collect_to_spool(
         None
     };
 
-    state.save(&state_path)?;
+    if !state_existed || state != prev_state {
+        state.save(&state_path)?;
+    }
     Ok(CollectReport {
         records_extracted: extracted.records.len(),
         blobs_staged,
@@ -238,7 +263,9 @@ pub fn collect_standalone(
     db: &mut ArchiveDb,
     since_ts: Option<i64>,
 ) -> Result<CollectReport> {
+    let state_existed = state_path.exists();
     let mut state = CollectorState::load(state_path)?;
+    let prev_state = state.clone();
     let extracted = extract::extract_incremental(wechat_dir, wxid, raw_key, &mut state, since_ts)?;
     for bytes in extracted.staged_blobs.values() {
         let _ = objects::put_bytes(db.paths(), bytes)?;
@@ -248,7 +275,9 @@ pub fn collect_standalone(
         db.ingest_batch(&extracted.records)?;
         search::sync_dirty(db)?;
     }
-    state.save(state_path)?;
+    if !state_existed || state != prev_state {
+        state.save(state_path)?;
+    }
     Ok(CollectReport {
         records_extracted: count,
         blobs_staged: extracted.staged_blobs.len(),
@@ -304,7 +333,7 @@ pub fn sync_to_remote(
     if staged_dir.is_dir() && dir_has_files(&staged_dir) {
         let src_arg = format!("{}/", staged_dir.display());
         let dst_arg = format!("{ssh_host}:{}/incoming/", remote_root.trim_end_matches('/'));
-        let status = Command::new("rsync")
+        let out = Command::new("rsync")
             .args([
                 "-a",
                 "--size-only",
@@ -314,10 +343,16 @@ pub fn sync_to_remote(
             ])
             .arg(&src_arg)
             .arg(&dst_arg)
-            .status()
+            .output()
             .context("failed to execute `rsync`")?;
-        if !status.success() {
-            bail!("rsync exited with {status}; keeping local spool untouched for next retry");
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let detail = stderr.trim();
+            bail!(
+                "rsync exited with {} ({}); keeping local spool untouched for next retry",
+                out.status,
+                detail.chars().take(400).collect::<String>()
+            );
         }
     }
 
@@ -331,15 +366,19 @@ pub fn sync_to_remote(
     let mut delivered = 0usize;
     for batch in &batches {
         let input = File::open(batch)?;
-        let status = Command::new("ssh")
+        let out = Command::new("ssh")
             .args(["-T", "-o", "BatchMode=yes", "--", ssh_host, &remote_cmd])
             .stdin(Stdio::from(input))
-            .status()
+            .output()
             .context("failed to execute `ssh`")?;
-        if !status.success() {
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let detail = stderr.trim();
             bail!(
-                "remote ingest failed for {} ({status}); keeping remaining spool for retry",
-                batch.display()
+                "remote ingest failed for {} ({}: {}); keeping remaining spool for retry",
+                batch.display(),
+                out.status,
+                detail.chars().take(400).collect::<String>()
             );
         }
         fs::remove_file(batch)?;

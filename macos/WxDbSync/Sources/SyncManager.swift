@@ -188,6 +188,51 @@ final class SyncManager {
         realtimeError = nil
         appendLog("已启动实时 WAL + 内存 Spool 监听（上限 \(config.maxMemorySpoolMiB) MiB，断网 \(config.spillAfterSeconds)s 落盘）")
 
+        // Concurrently drain stderr so pipe buffer saturation (16–64 KiB) can never deadlock watch.
+        let errGroup = DispatchGroup()
+        let errLock = NSLock()
+        var errTail = Data()
+        let maxErrTailBytes = 32 * 1024
+        errGroup.enter()
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            defer { errGroup.leave() }
+            let errHandle = errPipe.fileHandleForReading
+            var lineBuf = Data()
+            while true {
+                let chunk = errHandle.availableData
+                if chunk.isEmpty { break }
+                errLock.lock()
+                errTail.append(chunk)
+                if errTail.count > maxErrTailBytes {
+                    errTail.removeFirst(errTail.count - maxErrTailBytes)
+                }
+                errLock.unlock()
+
+                lineBuf.append(chunk)
+                while let nl = lineBuf.firstIndex(of: 0x0A) {
+                    let lineData = lineBuf.subdata(in: 0 ..< nl)
+                    lineBuf.removeSubrange(0 ... nl)
+                    if let line = String(data: lineData, encoding: .utf8)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines),
+                       !line.isEmpty
+                    {
+                        Task { @MainActor [weak self] in
+                            self?.appendLog("[watch stderr] \(line)")
+                        }
+                    }
+                }
+            }
+            if !lineBuf.isEmpty,
+               let line = String(data: lineBuf, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !line.isEmpty
+            {
+                Task { @MainActor [weak self] in
+                    self?.appendLog("[watch stderr] \(line)")
+                }
+            }
+        }
+
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let handle = outPipe.fileHandleForReading
             var buffer = Data()
@@ -207,7 +252,10 @@ final class SyncManager {
                     }
                 }
             }
-            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            errGroup.wait()
+            errLock.lock()
+            let errData = errTail
+            errLock.unlock()
             let errStr = String(data: errData, encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             proc.waitUntilExit()
@@ -218,9 +266,6 @@ final class SyncManager {
                     self.watchProcess = nil
                 }
                 self.realtimeRunning = false
-                if !errStr.isEmpty {
-                    self.appendLog("[watch stderr] \(errStr)")
-                }
                 if !self.isTerminating && self.config.realtimeEnabled {
                     self.realtimeError = errStr.isEmpty ? "实时监听退出（码 \(code)），5 秒后自动重启" : errStr
                     self.appendLog("实时监听意外退出（码 \(code)），5 秒后重试")
@@ -244,9 +289,9 @@ final class SyncManager {
         watchProcess = nil
         realtimeRunning = false
         if proc.isRunning {
-            proc.terminate() // Sends SIGTERM so MemorySpool::shutdown flushes/spills safely.
+            proc.terminate() // Sends SIGTERM so MemorySpool spills safely to disk.
             if waitForExit {
-                let deadline = Date().addingTimeInterval(2.5)
+                let deadline = Date().addingTimeInterval(4.0)
                 while proc.isRunning && Date() < deadline {
                     Thread.sleep(forTimeInterval: 0.05)
                 }
@@ -732,8 +777,16 @@ final class SyncManager {
                     return
                 }
 
+                // Concurrently drain stdout and stderr so large output on either pipe never deadlocks.
+                let group = DispatchGroup()
+                var errData = Data()
+                group.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    group.leave()
+                }
                 let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                group.wait()
                 proc.waitUntilExit()
 
                 continuation.resume(

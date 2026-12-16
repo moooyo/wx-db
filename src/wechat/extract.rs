@@ -29,11 +29,235 @@ use crate::{
     },
 };
 
-const HOT_LOOKBACK_SECS: i64 = 600;
-const HOT_LOOKBACK_ROWS: i64 = 50;
+const HOT_LOOKBACK_SECS: i64 = 14_400;
 const DEFER_NO_SERVER_ID_SECS: i64 = 60;
 const UPGRADE_WINDOW_MS: i64 = 30 * 24 * 3600 * 1000;
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+const LARGE_FILE_STABILITY_BYTES: u64 = 1024 * 1024;
+const FILE_STABILITY_RECENCY_SECS: u64 = 2;
+
+/// Lazy voice loader: avoids decrypting 500 MB–1.5 GB of `media_*.db` to disk on sync ticks that
+/// contain zero voice messages or pending voice upgrades.
+struct LazyVoiceStore<'a> {
+    media_dbs: Vec<PathBuf>,
+    raw_key: &'a [u8; 32],
+    key_cache: &'a mut DerivedKeyCache,
+    temp_dir: &'a Path,
+    loaded: bool,
+    voices: HashMap<i64, Vec<u8>>,
+}
+
+impl<'a> LazyVoiceStore<'a> {
+    fn new(
+        media_dbs: Vec<PathBuf>,
+        raw_key: &'a [u8; 32],
+        key_cache: &'a mut DerivedKeyCache,
+        temp_dir: &'a Path,
+    ) -> Self {
+        Self {
+            media_dbs,
+            raw_key,
+            key_cache,
+            temp_dir,
+            loaded: false,
+            voices: HashMap::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn from_map(
+        voices: HashMap<i64, Vec<u8>>,
+        raw_key: &'a [u8; 32],
+        key_cache: &'a mut DerivedKeyCache,
+        temp_dir: &'a Path,
+    ) -> Self {
+        Self {
+            media_dbs: Vec::new(),
+            raw_key,
+            key_cache,
+            temp_dir,
+            loaded: true,
+            voices,
+        }
+    }
+
+    fn get(&mut self, server_id: i64) -> Result<Option<&Vec<u8>>> {
+        if !self.loaded {
+            for media_db in &self.media_dbs {
+                let plain =
+                    decrypt_db_with_wal(media_db, self.raw_key, self.key_cache, self.temp_dir)?;
+                let conn = open_plain_ro(&plain)?;
+                load_voices(&conn, &mut self.voices)?;
+            }
+            self.loaded = true;
+        }
+        Ok(self.voices.get(&server_id))
+    }
+}
+
+/// Pure-in-memory `md5(username) -> username` reader via `WalDbReader` (zero temp disk writes)
+/// used when `contact.db` / `session.db` have not changed since the previous sync.
+fn load_md5_map_in_memory(
+    db_path: &Path,
+    tables_and_cols: &[(&str, &str)],
+    raw_key: &[u8; 32],
+    key_cache: &mut DerivedKeyCache,
+    md5_to_room: &mut HashMap<String, String>,
+) {
+    let prefixes: Vec<&str> = tables_and_cols.iter().map(|(t, _)| *t).collect();
+    let Ok(mut reader) =
+        crate::wechat::wal_btree::WalDbReader::open(db_path, raw_key, key_cache, &prefixes)
+    else {
+        return;
+    };
+    for &(tbl, col) in tables_and_cols {
+        let Some(col_idx) = reader
+            .schema(tbl)
+            .and_then(|s| s.columns.iter().position(|c| c.eq_ignore_ascii_case(col)))
+        else {
+            continue;
+        };
+        if let Ok(rows) = reader.read_table_rows(tbl) {
+            for r in rows {
+                if let Some(name) = r.values.get(col_idx).and_then(|v| v.as_str()) {
+                    if !name.is_empty() {
+                        md5_to_room.insert(md5_hex(name), name.to_string());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Pure-in-memory emoticon caption reader via `WalDbReader` (zero temp disk writes)
+/// used when `emoticon.db` has not changed since the previous sync.
+fn load_emoticon_captions_in_memory(
+    db_path: &Path,
+    raw_key: &[u8; 32],
+    key_cache: &mut DerivedKeyCache,
+    captions: &mut HashMap<String, String>,
+) {
+    let Ok(mut reader) = crate::wechat::wal_btree::WalDbReader::open(
+        db_path,
+        raw_key,
+        key_cache,
+        &["kNonStoreEmoticonTable"],
+    ) else {
+        return;
+    };
+    let Some(schema) = reader.schema("kNonStoreEmoticonTable").cloned() else {
+        return;
+    };
+    let Some(md5_idx) = schema
+        .columns
+        .iter()
+        .position(|c| c.eq_ignore_ascii_case("md5"))
+    else {
+        return;
+    };
+    let Some(cap_idx) = schema
+        .columns
+        .iter()
+        .position(|c| c.eq_ignore_ascii_case("caption"))
+    else {
+        return;
+    };
+    if let Ok(rows) = reader.read_table_rows("kNonStoreEmoticonTable") {
+        for r in rows {
+            if let (Some(md5), Some(cap)) = (
+                r.values.get(md5_idx).and_then(|v| v.as_str()),
+                r.values.get(cap_idx).and_then(|v| v.as_str()),
+            ) {
+                let cap = cap.trim();
+                if !md5.is_empty() && !cap.is_empty() {
+                    captions.insert(md5.to_ascii_lowercase(), cap.to_string());
+                }
+            }
+        }
+    }
+}
+
+/// Basic ISO BMFF / MP4 box integrity check: rejects truncated mid-download `.mp4` files where a
+/// top-level box extends beyond EOF or no `moov`/`moof` metadata box is present yet.
+pub(crate) fn is_complete_mp4(bytes: &[u8]) -> bool {
+    if bytes.len() < 24 {
+        return false;
+    }
+    let mut offset = 0usize;
+    let mut saw_ftyp = false;
+    let mut saw_movie = false;
+    let mut boxes = 0usize;
+    while offset + 8 <= bytes.len() {
+        boxes += 1;
+        if boxes > 1024 {
+            break;
+        }
+        let size32 = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as u64;
+        let kind = &bytes[offset + 4..offset + 8];
+        let (box_len, hdr_len) = if size32 == 0 {
+            ((bytes.len() - offset) as u64, 8usize)
+        } else if size32 == 1 {
+            if offset + 16 > bytes.len() {
+                return false;
+            }
+            let size64 = u64::from_be_bytes(bytes[offset + 8..offset + 16].try_into().unwrap());
+            (size64, 16usize)
+        } else {
+            (size32, 8usize)
+        };
+        if box_len < hdr_len as u64 {
+            return false;
+        }
+        let Some(next) = (offset as u64).checked_add(box_len) else {
+            return false;
+        };
+        if next > bytes.len() as u64 {
+            // Declared box extends beyond EOF -> file is still downloading / truncated!
+            return false;
+        }
+        if kind == b"ftyp" {
+            saw_ftyp = true;
+        } else if kind == b"moov" || kind == b"moof" {
+            saw_movie = true;
+        }
+        offset = next as usize;
+    }
+    saw_ftyp && saw_movie && offset == bytes.len()
+}
+
+/// Rejects 0-byte files, temporary download extensions, and large (>1 MiB) files modified within
+/// the last 2 seconds so mid-download chat files are deferred to `pending_upgrades` instead of
+/// being archived truncated.
+pub(crate) fn is_file_stable_for_ingest(path: &Path) -> bool {
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if fname.ends_with(".downloading")
+        || fname.ends_with(".tmp")
+        || fname.ends_with(".part")
+        || fname.ends_with(".crdownload")
+    {
+        return false;
+    }
+    let Ok(md) = fs::metadata(path) else {
+        return false;
+    };
+    if md.len() == 0 {
+        return false;
+    }
+    if md.len() >= LARGE_FILE_STABILITY_BYTES {
+        if let Ok(modified) = md.modified() {
+            if let Ok(age) = std::time::SystemTime::now().duration_since(modified) {
+                if age.as_secs() < FILE_STABILITY_RECENCY_SECS {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
 
 pub struct ExtractOutput {
     pub records: Vec<IngestRecord>,
@@ -158,6 +382,25 @@ pub fn extract_incremental(
     let solitaire_changed =
         since_ts.is_some() || solitaire_stamp.as_ref() != state.shard_stamps.get("solitaire.db");
 
+    let media_dbs = find_matching_dbs(&db_storage.join("message"), "media_")?;
+    let mut media_stamps: Vec<(String, ShardStamp)> = Vec::new();
+    let mut media_changed = since_ts.is_some();
+    for mdb in &media_dbs {
+        let mname = mdb
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("media.db")
+            .to_string();
+        let st = shard_stamp(mdb)?;
+        if state.shard_stamps.get(&mname) != Some(&st) {
+            media_changed = true;
+        }
+        media_stamps.push((mname, st));
+    }
+
+    let has_pending_voice = state.pending_upgrades.iter().any(|u| u.role == "voice");
+    let has_pending_disk_media = state.pending_upgrades.iter().any(|u| u.role != "voice");
+
     // Fast path: nothing changed and no pending media upgrades -> zero decryption I/O!
     if changed_shards.is_empty()
         && !contact_changed
@@ -167,7 +410,8 @@ pub fn extract_incremental(
         && !session_changed
         && !emoticon_changed
         && !solitaire_changed
-        && state.pending_upgrades.is_empty()
+        && !(media_changed && has_pending_voice)
+        && !has_pending_disk_media
     {
         return Ok(out);
     }
@@ -183,78 +427,106 @@ pub fn extract_incremental(
         }
     }
 
-    // 1. Contacts (avatars, announcements, owner, full room_members, labels, extra_buffer, biz_info)
-    //    & md5(talker) reverse map.
+    // 1. Contacts & md5(talker) reverse map: only decrypt contact.db to disk when changed;
+    //    otherwise read `md5_to_room` strictly in RAM via WalDbReader (zero disk write).
     let mut md5_to_room: HashMap<String, String> = HashMap::new();
     let mut label_names: HashMap<String, String> = HashMap::new();
-    if contact_db.exists()
-        && (contact_changed || head_img_changed || solitaire_changed || !changed_shards.is_empty())
-    {
-        let plain = decrypt_db_with_wal(&contact_db, raw_key, &mut key_cache, temp_dir.path())?;
-        let conn = open_plain_ro(&plain)?;
-        let mut sink = Vec::new();
-        let emit = contact_changed || head_img_changed;
-        extract_contacts(
-            &conn,
-            &avatars_by_user,
-            &mut md5_to_room,
-            &mut label_names,
-            if emit { &mut out.records } else { &mut sink },
-        )?;
-        if let Some(st) = contact_stamp {
-            state.shard_stamps.insert("contact.db".into(), st);
+    if contact_db.exists() {
+        if contact_changed || head_img_changed {
+            let plain =
+                decrypt_db_with_wal(&contact_db, raw_key, &mut key_cache, temp_dir.path())?;
+            let conn = open_plain_ro(&plain)?;
+            extract_contacts(
+                &conn,
+                &avatars_by_user,
+                &mut md5_to_room,
+                &mut label_names,
+                &mut out.records,
+            )?;
+            if let Some(st) = contact_stamp {
+                state.shard_stamps.insert("contact.db".into(), st);
+            }
+        } else if solitaire_changed || !changed_shards.is_empty() {
+            load_md5_map_in_memory(
+                &contact_db,
+                &[("contact", "username"), ("chat_room", "username")],
+                raw_key,
+                &mut key_cache,
+                &mut md5_to_room,
+            );
         }
     }
-    if session_db.exists() && (session_changed || !changed_shards.is_empty()) {
-        let plain = decrypt_db_with_wal(&session_db, raw_key, &mut key_cache, temp_dir.path())?;
-        let conn = open_plain_ro(&plain)?;
-        let mut sink = Vec::new();
-        extract_sessions(
-            &conn,
-            &mut md5_to_room,
-            if session_changed {
-                &mut out.records
-            } else {
-                &mut sink
-            },
-        )?;
-        if let Some(st) = session_stamp {
-            state.shard_stamps.insert("session.db".into(), st);
+    if session_db.exists() {
+        if session_changed {
+            let plain =
+                decrypt_db_with_wal(&session_db, raw_key, &mut key_cache, temp_dir.path())?;
+            let conn = open_plain_ro(&plain)?;
+            extract_sessions(&conn, &mut md5_to_room, &mut out.records)?;
+            if let Some(st) = session_stamp {
+                state.shard_stamps.insert("session.db".into(), st);
+            }
+        } else if !changed_shards.is_empty() {
+            load_md5_map_in_memory(
+                &session_db,
+                &[("SessionTable", "username")],
+                raw_key,
+                &mut key_cache,
+                &mut md5_to_room,
+            );
         }
     }
 
     // 1b. Emoticon captions, store packages, and custom sticker metadata from emoticon.db.
+    //     Only advance shard_stamp when decrypt + extract succeed!
     let mut emoticon_captions: HashMap<String, String> = HashMap::new();
-    if emoticon_db.exists() && (emoticon_changed || !changed_shards.is_empty()) {
-        if let Ok(plain) =
-            decrypt_db_with_wal(&emoticon_db, raw_key, &mut key_cache, temp_dir.path())
-        {
-            if let Ok(conn) = open_plain_ro(&plain) {
-                let _ = load_emoticon_captions(&conn, &mut emoticon_captions);
-                if emoticon_changed {
-                    let _ = extract_emoticons(&conn, &emoticon_captions, &mut out.records);
+    if emoticon_db.exists() {
+        if emoticon_changed {
+            let ok = decrypt_db_with_wal(&emoticon_db, raw_key, &mut key_cache, temp_dir.path())
+                .and_then(|plain| open_plain_ro(&plain))
+                .and_then(|conn| {
+                    load_emoticon_captions(&conn, &mut emoticon_captions)?;
+                    extract_emoticons(&conn, &emoticon_captions, &mut out.records)?;
+                    Ok(())
+                });
+            match ok {
+                Ok(()) => {
+                    if let Some(st) = emoticon_stamp {
+                        state.shard_stamps.insert("emoticon.db".into(), st);
+                    }
+                }
+                Err(err) => {
+                    eprintln!("wx-db sync warning: emoticon.db extract failed (will retry): {err:#}");
                 }
             }
-        }
-        if emoticon_changed {
-            if let Some(st) = emoticon_stamp {
-                state.shard_stamps.insert("emoticon.db".into(), st);
-            }
+        } else if !changed_shards.is_empty() {
+            load_emoticon_captions_in_memory(
+                &emoticon_db,
+                raw_key,
+                &mut key_cache,
+                &mut emoticon_captions,
+            );
         }
     }
 
     // 1c. Transfers, red envelopes, and friend requests from general.db.
+    //     Only advance shard_stamp when decrypt + extract succeed!
     if general_db.exists() && general_changed {
-        if let Ok(plain) =
-            decrypt_db_with_wal(&general_db, raw_key, &mut key_cache, temp_dir.path())
-        {
-            if let Ok(conn) = open_plain_ro(&plain) {
-                let _ = extract_transfers(&conn, &mut out.records);
-                let _ = extract_friend_requests(&conn, &label_names, &mut out.records);
+        let ok = decrypt_db_with_wal(&general_db, raw_key, &mut key_cache, temp_dir.path())
+            .and_then(|plain| open_plain_ro(&plain))
+            .and_then(|conn| {
+                extract_transfers(&conn, &mut out.records)?;
+                extract_friend_requests(&conn, &label_names, &mut out.records)?;
+                Ok(())
+            });
+        match ok {
+            Ok(()) => {
+                if let Some(st) = general_stamp {
+                    state.shard_stamps.insert("general.db".into(), st);
+                }
             }
-        }
-        if let Some(st) = general_stamp {
-            state.shard_stamps.insert("general.db".into(), st);
+            Err(err) => {
+                eprintln!("wx-db sync warning: general.db extract failed (will retry): {err:#}");
+            }
         }
     }
 
@@ -268,63 +540,85 @@ pub fn extract_incremental(
             &mut out.records,
             &mut out.staged_blobs,
         )?;
-        if let Ok(conn) = open_plain_ro(&plain) {
-            let _ = extract_moment_notifications(&conn, &mut out.records);
-        }
-        if let Some(st) = sns_stamp {
-            state.shard_stamps.insert("sns.db".into(), st);
+        let notif_ok = open_plain_ro(&plain)
+            .and_then(|conn| extract_moment_notifications(&conn, &mut out.records));
+        match notif_ok {
+            Ok(()) => {
+                if let Some(st) = sns_stamp {
+                    state.shard_stamps.insert("sns.db".into(), st);
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "wx-db sync warning: sns.db notification extract failed (will retry): {err:#}"
+                );
+            }
         }
     }
 
     // 1e. Group Solitaires from solitaire/solitaire.db.
+    //     Only advance shard_stamp when decrypt + extract succeed!
     if solitaire_db.exists() && solitaire_changed {
-        if let Ok(plain) =
-            decrypt_db_with_wal(&solitaire_db, raw_key, &mut key_cache, temp_dir.path())
-        {
-            if let Ok(conn) = open_plain_ro(&plain) {
-                let _ = extract_solitaires(&conn, &md5_to_room, &mut out.records);
+        let ok = decrypt_db_with_wal(&solitaire_db, raw_key, &mut key_cache, temp_dir.path())
+            .and_then(|plain| open_plain_ro(&plain))
+            .and_then(|conn| extract_solitaires(&conn, &md5_to_room, &mut out.records));
+        match ok {
+            Ok(()) => {
+                if let Some(st) = solitaire_stamp {
+                    state.shard_stamps.insert("solitaire.db".into(), st);
+                }
             }
-        }
-        if let Some(st) = solitaire_stamp {
-            state.shard_stamps.insert("solitaire.db".into(), st);
+            Err(err) => {
+                eprintln!("wx-db sync warning: solitaire.db extract failed (will retry): {err:#}");
+            }
         }
     }
 
-    // 2. Physical media lookup: msg/attach + msg/video + cache/*/Message/{Bubble,Thumb} + hardlink.db + msg/file.
+    // 2. Physical media lookup: only walk msg/ dirs and decrypt hardlink.db when message shards
+    //    changed or disk-backed media upgrades (image/video/file) are pending.
     let mut hardlink_map: HashMap<String, Vec<PathBuf>> = HashMap::new();
     let mut files_by_name: HashMap<String, PathBuf> = HashMap::new();
     let mut msg_thumbs: HashMap<(String, i64), PathBuf> = HashMap::new();
-    index_msg_media_dirs(
-        wechat_dir,
-        &mut hardlink_map,
-        &mut files_by_name,
-        &mut msg_thumbs,
-    );
-    let hardlink_db = db_storage.join("hardlink/hardlink.db");
-    if hardlink_db.exists() {
-        let plain = decrypt_db_with_wal(&hardlink_db, raw_key, &mut key_cache, temp_dir.path())?;
-        let conn = open_plain_ro(&plain)?;
-        load_hardlinks(&conn, wechat_dir, &mut hardlink_map)?;
-    }
-
-    // 3. Embedded SILK voices from media_*.db.
-    let mut voice_by_svrid: HashMap<i64, Vec<u8>> = HashMap::new();
-    if !changed_shards.is_empty() {
-        for media_db in find_matching_dbs(&db_storage.join("message"), "media_")? {
-            let plain = decrypt_db_with_wal(&media_db, raw_key, &mut key_cache, temp_dir.path())?;
+    let need_disk_media =
+        since_ts.is_some() || !changed_shards.is_empty() || has_pending_disk_media;
+    if need_disk_media {
+        index_msg_media_dirs(
+            wechat_dir,
+            &mut hardlink_map,
+            &mut files_by_name,
+            &mut msg_thumbs,
+        );
+        let hardlink_db = db_storage.join("hardlink/hardlink.db");
+        if hardlink_db.exists() {
+            let plain =
+                decrypt_db_with_wal(&hardlink_db, raw_key, &mut key_cache, temp_dir.path())?;
             let conn = open_plain_ro(&plain)?;
-            load_voices(&conn, &mut voice_by_svrid)?;
+            load_hardlinks(&conn, wechat_dir, &mut hardlink_map)?;
         }
     }
 
-    // 4. Re-check 30-day pending `none`/`thumb` media upgrades on disk.
-    check_pending_upgrades(state, &hardlink_map, v2_key, xor_tail, now_ms, &mut out);
+    // 3. Embedded SILK voices from media_*.db (loaded lazily ONLY when a voice row or pending
+    //    voice upgrade is actually encountered, avoiding GB-scale temp decryption on text ticks).
+    let mut voice_store = LazyVoiceStore::new(media_dbs, raw_key, &mut key_cache, temp_dir.path());
+
+    // 4. Re-check 30-day pending `none`/`thumb` media, voice, and chat file upgrades.
+    check_pending_upgrades(
+        state,
+        &hardlink_map,
+        &files_by_name,
+        &mut voice_store,
+        v2_key,
+        xor_tail,
+        now_ms,
+        &mut out,
+    )?;
 
     // 5. Scan changed message_*.db and biz_message_*.db shards incrementally.
     for (shard_path, shard_name, stamp) in changed_shards {
         out.shards_scanned += 1;
 
-        let plain = decrypt_db_with_wal(&shard_path, raw_key, &mut key_cache, temp_dir.path())?;
+        let plain =
+            decrypt_db_with_wal(&shard_path, raw_key, voice_store.key_cache, temp_dir.path())?;
         let conn = open_plain_ro(&plain)?;
         validate_sqlite_integrity(&conn, &shard_name)?;
 
@@ -332,6 +626,7 @@ pub fn extract_incremental(
         let id_to_name = populate_name2id(&conn, &mut md5_to_room);
 
         let tables = list_msg_tables(&conn)?;
+        let mut shard_had_deferred = false;
         for tbl in tables {
             verify_msg_table_schema(&conn, &tbl)?;
             let room_id = resolve_room_id(&tbl, &md5_to_room);
@@ -339,8 +634,9 @@ pub fn extract_incremental(
             let cursor_key = format!("{shard_name}:{tbl}");
             let cur = state.cursors.get(&cursor_key).cloned().unwrap_or_default();
 
-            let new_cur = extract_msg_table(
+            let (new_cur, table_had_deferred) = extract_msg_table(
                 &conn,
+                &shard_name,
                 &tbl,
                 &room_id,
                 wxid,
@@ -351,7 +647,7 @@ pub fn extract_incremental(
                 since_ts,
                 now_secs,
                 now_ms,
-                &voice_by_svrid,
+                &mut voice_store,
                 &hardlink_map,
                 &files_by_name,
                 &msg_thumbs,
@@ -361,11 +657,24 @@ pub fn extract_incremental(
                 &mut state.pending_upgrades,
                 &mut out,
             )?;
+            if table_had_deferred {
+                shard_had_deferred = true;
+            }
             if new_cur != cur {
                 state.cursors.insert(cursor_key, new_cur);
             }
         }
-        state.shard_stamps.insert(shard_name, stamp);
+        // Only save shard_stamp if no recent `server_id <= 0` row was deferred for 60s; otherwise
+        // keep stamp old so the next tick revisits the shard and captures the deferred row.
+        if !shard_had_deferred {
+            state.shard_stamps.insert(shard_name, stamp);
+        }
+    }
+
+    if media_changed {
+        for (mname, st) in media_stamps {
+            state.shard_stamps.insert(mname, st);
+        }
     }
 
     Ok(out)
@@ -373,6 +682,7 @@ pub fn extract_incremental(
 
 fn open_plain_ro(path: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let _ = conn.execute_batch("PRAGMA temp_store = MEMORY;");
     Ok(conn)
 }
 
@@ -1408,6 +1718,7 @@ fn load_voices(conn: &Connection, voices: &mut HashMap<i64, Vec<u8>>) -> Result<
 #[allow(clippy::too_many_arguments)]
 fn extract_msg_table(
     conn: &Connection,
+    shard_name: &str,
     table: &str,
     room_id: &str,
     self_wxid: &str,
@@ -1418,7 +1729,7 @@ fn extract_msg_table(
     since_ts: Option<i64>,
     now_secs: i64,
     now_ms: i64,
-    voices: &HashMap<i64, Vec<u8>>,
+    voices: &mut LazyVoiceStore<'_>,
     hardlinks: &HashMap<String, Vec<PathBuf>>,
     files_by_name: &HashMap<String, PathBuf>,
     msg_thumbs: &HashMap<(String, i64), PathBuf>,
@@ -1427,7 +1738,7 @@ fn extract_msg_table(
     xor_tail: Option<u8>,
     pending_upgrades: &mut Vec<PendingUpgrade>,
     out: &mut ExtractOutput,
-) -> Result<TableCursor> {
+) -> Result<(TableCursor, bool)> {
     let has_packed = column_exists(conn, table, "packed_info_data")?;
     let has_status = column_exists(conn, table, "status")?;
     let has_wcdb_ct = column_exists(conn, table, "WCDB_CT_message_content")?;
@@ -1449,7 +1760,21 @@ fn extract_msg_table(
         "NULL"
     };
 
-    // Incremental scan + 10-minute / 50-row hot lookback window (or --since override).
+    // Seed max_local_id for cursors upgraded from older state.json so we don't trigger a surprise
+    // full historical rescan while still capturing all future out-of-order inserts (`local_id > ?3`).
+    let mut effective_max_local_id = cursor.max_local_id;
+    if since_ts.is_none() && effective_max_local_id == 0 && cursor.last_sort_seq > 0 {
+        effective_max_local_id = conn
+            .query_row(
+                &format!("SELECT COALESCE(MAX(local_id), 0) FROM \"{table}\""),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(cursor.last_local_id);
+    }
+
+    // Incremental scan + out-of-order `local_id > ?3` + bounded 4-hour recall lookback window
+    // (avoids re-decoding 50 ancient videos/images from every dormant room in the shard).
     let sql = if let Some(since) = since_ts {
         format!(
             "SELECT local_id, sort_seq, server_id, local_type, create_time, message_content,
@@ -1466,8 +1791,8 @@ fn extract_msg_table(
              FROM \"{table}\"
              WHERE sort_seq > ?1
                 OR (sort_seq = ?1 AND local_id > ?2)
+                OR local_id > ?3
                 OR create_time >= {lookback_ts}
-                OR local_id IN (SELECT local_id FROM \"{table}\" ORDER BY sort_seq DESC, local_id DESC LIMIT {HOT_LOOKBACK_ROWS})
              ORDER BY sort_seq ASC, local_id ASC"
         )
     };
@@ -1478,11 +1803,17 @@ fn extract_msg_table(
     } else {
         stmt.query(rusqlite::params![
             cursor.last_sort_seq,
-            cursor.last_local_id
+            cursor.last_local_id,
+            effective_max_local_id
         ])?
     };
 
-    let mut next_cur = cursor.clone();
+    let mut next_cur = TableCursor {
+        last_sort_seq: cursor.last_sort_seq,
+        last_local_id: cursor.last_local_id,
+        max_local_id: effective_max_local_id,
+    };
+    let mut had_deferred = false;
     while let Some(r) = rows.next()? {
         let local_id: i64 = r.get(0)?;
         let sort_seq: i64 = r.get(1)?;
@@ -1490,8 +1821,10 @@ fn extract_msg_table(
         let local_type: i64 = r.get(3)?;
         let create_time: i64 = r.get(4)?;
 
-        // Defer brand-new messages without server_id (< 60s old) by one tick so they arrive with server_id.
+        // Defer brand-new messages without server_id (< 60s old) by one tick so they arrive with
+        // server_id. Never advance the cursor or shard_stamp past a deferred row!
         if server_id <= 0 && (now_secs - create_time).abs() < DEFER_NO_SERVER_ID_SECS {
+            had_deferred = true;
             continue;
         }
 
@@ -1534,7 +1867,7 @@ fn extract_msg_table(
                 }
             }
         }
-        let source_key = format!("{source_batch}:{room_id}:{local_id}");
+        let source_key = format!("{source_batch}:{shard_name}:{room_id}:{local_id}");
         let msg_key = if server_id > 0 {
             format!("srv:{room_id}:{server_id}")
         } else {
@@ -1553,10 +1886,10 @@ fn extract_msg_table(
         let recalled = matches!(msg_type, 10000 | 10002)
             && recall_target_server_id.is_some_and(|target| server_id <= 0 || target == server_id);
 
-        // Voice attachment from media_*.db.
+        // Voice attachment from media_*.db (loaded lazily; late arrivals tracked in pending_upgrades).
         if msg_type == 34 {
             clean_text.clear();
-            if let Some(silk) = voices.get(&server_id) {
+            if let Some(silk) = voices.get(server_id)? {
                 let sha = objects::sha256_bytes(silk);
                 let len = silk.len() as u64;
                 out.staged_blobs
@@ -1575,6 +1908,22 @@ fn extract_msg_table(
                     width: None,
                     height: None,
                 });
+            } else if server_id > 0 && (now_secs - create_time) <= (UPGRADE_WINDOW_MS / 1000) {
+                upsert_pending_upgrade(
+                    pending_upgrades,
+                    PendingUpgrade {
+                        msg_key: msg_key.clone(),
+                        source_key: source_key.clone(),
+                        room_id: room_id.to_string(),
+                        slot: "main".into(),
+                        role: "voice".into(),
+                        media_md5: String::new(),
+                        current_quality: "none".into(),
+                        expires_ms: now_ms + UPGRADE_WINDOW_MS,
+                        server_id: Some(server_id),
+                        filename: None,
+                    },
+                );
             }
         }
 
@@ -1598,16 +1947,21 @@ fn extract_msg_table(
                     &mut out.staged_blobs,
                 );
                 if track_upgrade && (now_secs - create_time) <= (UPGRADE_WINDOW_MS / 1000) {
-                    pending_upgrades.push(PendingUpgrade {
-                        msg_key: msg_key.clone(),
-                        source_key: source_key.clone(),
-                        room_id: room_id.to_string(),
-                        slot: "main".into(),
-                        role: role.into(),
-                        media_md5: md5,
-                        current_quality: att.quality.clone(),
-                        expires_ms: now_ms + UPGRADE_WINDOW_MS,
-                    });
+                    upsert_pending_upgrade(
+                        pending_upgrades,
+                        PendingUpgrade {
+                            msg_key: msg_key.clone(),
+                            source_key: source_key.clone(),
+                            room_id: room_id.to_string(),
+                            slot: "main".into(),
+                            role: role.into(),
+                            media_md5: md5,
+                            current_quality: att.quality.clone(),
+                            expires_ms: now_ms + UPGRADE_WINDOW_MS,
+                            server_id: None,
+                            filename: None,
+                        },
+                    );
                 }
                 resolved_att = Some(att);
             }
@@ -1650,29 +2004,58 @@ fn extract_msg_table(
         }
 
         // Composite appmsg (type 49): quote (57), forwarded record (19), file (6), article push/share (5).
+        let mut deferred_articles: Vec<IngestRecord> = Vec::new();
         if msg_type == 49 {
             if sub_type == 6 {
                 if let Some(fname) = extract_appmsg_title(&body_raw) {
                     clean_text = fname.clone();
+                    let mut staged_file = false;
                     if let Some(fp) = files_by_name.get(&fname) {
-                        if let Ok(bytes) = fs::read(fp) {
-                            let sha = objects::sha256_bytes(&bytes);
-                            let len = bytes.len() as u64;
-                            out.staged_blobs.entry(sha.clone()).or_insert(bytes);
-                            attachments.push(AttachmentInput {
+                        if is_file_stable_for_ingest(fp) {
+                            if let Ok(bytes) = fs::read(fp) {
+                                let mp4_ok = !fp
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+                                    || is_complete_mp4(&bytes);
+                                if mp4_ok {
+                                    let sha = objects::sha256_bytes(&bytes);
+                                    let len = bytes.len() as u64;
+                                    out.staged_blobs.entry(sha.clone()).or_insert(bytes);
+                                    attachments.push(AttachmentInput {
+                                        slot: "main".into(),
+                                        role: "file".into(),
+                                        quality: "original".into(),
+                                        blob_sha256: Some(sha),
+                                        thumb_sha256: None,
+                                        bytes: Some(len),
+                                        mime: None,
+                                        filename: Some(fname.clone()),
+                                        duration_ms: None,
+                                        width: None,
+                                        height: None,
+                                    });
+                                    staged_file = true;
+                                }
+                            }
+                        }
+                    }
+                    if !staged_file && (now_secs - create_time) <= (UPGRADE_WINDOW_MS / 1000) {
+                        upsert_pending_upgrade(
+                            pending_upgrades,
+                            PendingUpgrade {
+                                msg_key: msg_key.clone(),
+                                source_key: source_key.clone(),
+                                room_id: room_id.to_string(),
                                 slot: "main".into(),
                                 role: "file".into(),
-                                quality: "original".into(),
-                                blob_sha256: Some(sha),
-                                thumb_sha256: None,
-                                bytes: Some(len),
-                                mime: None,
+                                media_md5: String::new(),
+                                current_quality: "none".into(),
+                                expires_ms: now_ms + UPGRADE_WINDOW_MS,
+                                server_id: None,
                                 filename: Some(fname),
-                                duration_ms: None,
-                                width: None,
-                                height: None,
-                            });
-                        }
+                            },
+                        );
                     }
                 }
             } else if sub_type == 57 {
@@ -1704,9 +2087,10 @@ fn extract_msg_table(
             }
 
             // Collect official-account pushes (biz_message_*) and chat-shared articles (sub_type == 5).
+            // Emit AFTER the referencing Message so `article_refs` always resolves on first ingest!
             if is_biz || sub_type == 5 {
                 for item in extract_push_articles(&body_raw) {
-                    out.records.push(IngestRecord::Article(ArticleInput {
+                    deferred_articles.push(IngestRecord::Article(ArticleInput {
                         canonical_key: item.canonical_key,
                         publisher_id: room_id.to_string(),
                         publisher_name: None,
@@ -1768,14 +2152,20 @@ fn extract_msg_table(
             raw_json,
             attachments,
         }));
+        out.records.extend(deferred_articles);
 
-        if (sort_seq, local_id) > (next_cur.last_sort_seq, next_cur.last_local_id) {
-            next_cur.last_sort_seq = sort_seq;
-            next_cur.last_local_id = local_id;
+        if !had_deferred {
+            if (sort_seq, local_id) > (next_cur.last_sort_seq, next_cur.last_local_id) {
+                next_cur.last_sort_seq = sort_seq;
+                next_cur.last_local_id = local_id;
+            }
+            if local_id > next_cur.max_local_id {
+                next_cur.max_local_id = local_id;
+            }
         }
     }
 
-    Ok(next_cur)
+    Ok((next_cur, had_deferred))
 }
 
 pub(crate) fn extract_recall_newmsgid(xml: &str) -> Option<i64> {
@@ -1847,19 +2237,149 @@ fn best_available_quality(md5: &str, hardlinks: &HashMap<String, Vec<PathBuf>>) 
     best
 }
 
+fn upsert_pending_upgrade(pending: &mut Vec<PendingUpgrade>, item: PendingUpgrade) {
+    if let Some(existing) = pending.iter_mut().find(|p| {
+        p.slot == item.slot && (p.msg_key == item.msg_key || p.source_key == item.source_key)
+    }) {
+        if item.msg_key.starts_with("srv:") && !existing.msg_key.starts_with("srv:") {
+            existing.msg_key = item.msg_key;
+        }
+        if media_quality_rank(&item.current_quality) > media_quality_rank(&existing.current_quality)
+        {
+            existing.current_quality = item.current_quality;
+        }
+        // Keep the earliest expiry so repeated hot-lookback scans never extend TTL indefinitely.
+        existing.expires_ms = existing.expires_ms.min(item.expires_ms);
+    } else {
+        pending.push(item);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn check_pending_upgrades(
     state: &mut CollectorState,
     hardlinks: &HashMap<String, Vec<PathBuf>>,
+    files_by_name: &HashMap<String, PathBuf>,
+    voices: &mut LazyVoiceStore<'_>,
     v2_key: Option<[u8; 16]>,
     xor_tail: Option<u8>,
     now_ms: i64,
     out: &mut ExtractOutput,
-) {
-    let mut keep = Vec::new();
-    for mut up in state.pending_upgrades.drain(..) {
+) -> Result<()> {
+    // Collapse any pre-existing duplicates before probing disk so bloated state.json heals in place.
+    let mut deduped: Vec<PendingUpgrade> = Vec::with_capacity(state.pending_upgrades.len());
+    for up in state.pending_upgrades.drain(..) {
         if up.expires_ms < now_ms {
             continue;
         }
+        upsert_pending_upgrade(&mut deduped, up);
+    }
+    let mut keep = Vec::new();
+    for mut up in deduped {
+        if up.role == "voice" {
+            if let Some(svrid) = up.server_id {
+                if let Some(silk) = voices.get(svrid)? {
+                    let sha = objects::sha256_bytes(silk);
+                    let len = silk.len() as u64;
+                    out.staged_blobs
+                        .entry(sha.clone())
+                        .or_insert_with(|| silk.clone());
+                    out.records.push(IngestRecord::Message(MessageInput {
+                        msg_key: up.msg_key.clone(),
+                        source_key: Some(up.source_key.clone()),
+                        room_id: up.room_id.clone(),
+                        sender: String::new(),
+                        server_id: Some(svrid),
+                        msg_type: 34,
+                        sub_type: 0,
+                        sent_ts: 0,
+                        sort_seq: 0,
+                        outgoing: false,
+                        recalled: false,
+                        text: String::new(),
+                        reply_to_key: None,
+                        forwarded_json: None,
+                        recall_target_server_id: None,
+                        raw_json: "{}".into(),
+                        attachments: vec![AttachmentInput {
+                            slot: up.slot.clone(),
+                            role: "voice".into(),
+                            quality: "original".into(),
+                            blob_sha256: Some(sha),
+                            thumb_sha256: None,
+                            bytes: Some(len),
+                            mime: Some("audio/silk".into()),
+                            filename: None,
+                            duration_ms: None,
+                            width: None,
+                            height: None,
+                        }],
+                    }));
+                    continue;
+                }
+            }
+            keep.push(up);
+            continue;
+        }
+
+        if up.role == "file" {
+            let mut resolved = false;
+            if let Some(fname) = up.filename.as_deref() {
+                if let Some(fp) = files_by_name.get(fname) {
+                    if is_file_stable_for_ingest(fp) {
+                        if let Ok(bytes) = fs::read(fp) {
+                            let mp4_ok = !fp
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+                                || is_complete_mp4(&bytes);
+                            if mp4_ok {
+                                let sha = objects::sha256_bytes(&bytes);
+                                let len = bytes.len() as u64;
+                                out.staged_blobs.entry(sha.clone()).or_insert(bytes);
+                                out.records.push(IngestRecord::Message(MessageInput {
+                                    msg_key: up.msg_key.clone(),
+                                    source_key: Some(up.source_key.clone()),
+                                    room_id: up.room_id.clone(),
+                                    sender: String::new(),
+                                    server_id: None,
+                                    msg_type: 49,
+                                    sub_type: 6,
+                                    sent_ts: 0,
+                                    sort_seq: 0,
+                                    outgoing: false,
+                                    recalled: false,
+                                    text: String::new(),
+                                    reply_to_key: None,
+                                    forwarded_json: None,
+                                    recall_target_server_id: None,
+                                    raw_json: "{}".into(),
+                                    attachments: vec![AttachmentInput {
+                                        slot: up.slot.clone(),
+                                        role: "file".into(),
+                                        quality: "original".into(),
+                                        blob_sha256: Some(sha),
+                                        thumb_sha256: None,
+                                        bytes: Some(len),
+                                        mime: None,
+                                        filename: Some(fname.to_string()),
+                                        duration_ms: None,
+                                        width: None,
+                                        height: None,
+                                    }],
+                                }));
+                                resolved = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !resolved {
+                keep.push(up);
+            }
+            continue;
+        }
+
         let cur_rank = media_quality_rank(&up.current_quality);
         let avail_rank = best_available_quality(&up.media_md5, hardlinks);
         if avail_rank <= cur_rank {
@@ -1902,6 +2422,7 @@ fn check_pending_upgrades(
         }
     }
     state.pending_upgrades = keep;
+    Ok(())
 }
 
 /// Resolve and stage embedded media/file attachments referenced by a `(49, 19)` merged-forward XML
@@ -2141,6 +2662,9 @@ pub(crate) fn resolve_media_attachment(
     }
 
     let load = |p: &Path, staged: &mut HashMap<String, Vec<u8>>| -> Option<(String, u64, String)> {
+        if !is_file_stable_for_ingest(p) {
+            return None;
+        }
         let raw = fs::read(p).ok()?;
         let fname_lower = p
             .file_name()
@@ -2159,6 +2683,9 @@ pub(crate) fn resolve_media_attachment(
         let (bytes, mime) = if is_img_file {
             decode_dat(&raw, v2_key, xor_tail).ok()?
         } else {
+            if fname_lower.ends_with(".mp4") && !is_complete_mp4(&raw) {
+                return None;
+            }
             (raw, "video/mp4")
         };
         let sha = objects::sha256_bytes(&bytes);
@@ -2513,32 +3040,46 @@ pub fn find_matching_dbs(dir: &Path, prefix: &str) -> Result<Vec<PathBuf>> {
 }
 
 fn shard_stamp(db_path: &Path) -> Result<ShardStamp> {
+    use std::io::Read as _;
     let m = fs::metadata(db_path)?;
-    let db_mtime = m
+    let (db_mtime, db_mtime_ns) = m
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
     let db_size = m.len();
 
     let wal = PathBuf::from(format!("{}-wal", db_path.display()));
-    let (wal_mtime, wal_size) = if let Ok(wm) = fs::metadata(&wal) {
-        let mt = wm
+    let (wal_mtime, wal_mtime_ns, wal_size, wal_salt) = if let Ok(wm) = fs::metadata(&wal) {
+        let (mt, ns) = wm
             .modified()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        (mt, wm.len())
+            .map(|d| (d.as_secs(), d.subsec_nanos()))
+            .unwrap_or((0, 0));
+        let salt = if wm.len() >= 24 {
+            fs::File::open(&wal).ok().and_then(|mut f| {
+                let mut hdr = [0u8; 24];
+                f.read_exact(&mut hdr).ok()?;
+                let s: [u8; 8] = hdr[16..24].try_into().ok()?;
+                Some(s)
+            })
+        } else {
+            None
+        };
+        (mt, ns, wm.len(), salt)
     } else {
-        (0, 0)
+        (0, 0, 0, None)
     };
     Ok(ShardStamp {
         db_mtime,
+        db_mtime_ns,
         db_size,
         wal_mtime,
+        wal_mtime_ns,
         wal_size,
+        wal_salt,
     })
 }
 
@@ -2575,7 +3116,9 @@ mod tests {
 
         let mut md5_to_room = HashMap::new();
         let id_to_name = populate_name2id(&conn, &mut md5_to_room);
-        let empty_voices = HashMap::new();
+        let raw_key = [0u8; 32];
+        let mut kc = DerivedKeyCache::default();
+        let mut empty_voices = LazyVoiceStore::from_map(HashMap::new(), &raw_key, &mut kc, Path::new("."));
         let empty_hl = HashMap::new();
         let empty_files = HashMap::new();
         let empty_thumbs = HashMap::new();
@@ -2590,6 +3133,7 @@ mod tests {
 
         extract_msg_table(
             &conn,
+            "message_0.db",
             "Msg_dm",
             "friend_a",
             "wxid_me",
@@ -2600,7 +3144,7 @@ mod tests {
             Some(0),
             1_800_000_000,
             1_800_000_000_000,
-            &empty_voices,
+            &mut empty_voices,
             &empty_hl,
             &empty_files,
             &empty_thumbs,
@@ -2612,6 +3156,7 @@ mod tests {
         )?;
         extract_msg_table(
             &conn,
+            "message_0.db",
             "Msg_grp",
             "123@chatroom",
             "wxid_me",
@@ -2622,7 +3167,7 @@ mod tests {
             Some(0),
             1_800_000_000,
             1_800_000_000_000,
-            &empty_voices,
+            &mut empty_voices,
             &empty_hl,
             &empty_files,
             &empty_thumbs,
@@ -2776,7 +3321,10 @@ mod tests {
 
         let mut md5_to_room = HashMap::new();
         let id_to_name = populate_name2id(&conn, &mut md5_to_room);
-        let empty_voices = HashMap::new();
+        let raw_key = [0u8; 32];
+        let mut kc = DerivedKeyCache::default();
+        let mut empty_voices =
+            LazyVoiceStore::from_map(HashMap::new(), &raw_key, &mut kc, Path::new("."));
         let empty_hl = HashMap::new();
         let empty_files = HashMap::new();
         let empty_thumbs = HashMap::new();
@@ -2791,6 +3339,7 @@ mod tests {
 
         extract_msg_table(
             &conn,
+            "message_0.db",
             "Msg_dm",
             "friend_a",
             "wxid_me",
@@ -2801,7 +3350,7 @@ mod tests {
             Some(0),
             1_800_000_000,
             1_800_000_000_000,
-            &empty_voices,
+            &mut empty_voices,
             &empty_hl,
             &empty_files,
             &empty_thumbs,
@@ -2828,5 +3377,160 @@ mod tests {
         assert!(!msgs[1].recalled);
         assert_eq!(msgs[1].recall_target_server_id, Some(5000));
         Ok(())
+    }
+
+    #[test]
+    fn upsert_pending_upgrade_deduplicates_and_keeps_earliest_expiry() {
+        let mut pending = Vec::new();
+        let mk = |q: &str, exp: i64, msg_key: &str| PendingUpgrade {
+            msg_key: msg_key.into(),
+            source_key: "b1:message_0.db:room1:7".into(),
+            room_id: "room1".into(),
+            slot: "main".into(),
+            role: "image".into(),
+            media_md5: "aabbcc".into(),
+            current_quality: q.into(),
+            expires_ms: exp,
+            server_id: None,
+            filename: None,
+        };
+        upsert_pending_upgrade(&mut pending, mk("none", 1_000_000, "loc:b1:message_0.db:room1:7"));
+        upsert_pending_upgrade(&mut pending, mk("none", 2_000_000, "srv:room1:99"));
+        upsert_pending_upgrade(&mut pending, mk("thumb", 3_000_000, "srv:room1:99"));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].msg_key, "srv:room1:99");
+        assert_eq!(pending[0].current_quality, "thumb");
+        assert_eq!(
+            pending[0].expires_ms, 1_000_000,
+            "expiry must not extend on repeated rescans"
+        );
+    }
+
+    #[test]
+    fn incremental_cursor_captures_out_of_order_history_and_holds_on_deferred_rows() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE Msg_dm(
+               local_id INTEGER PRIMARY KEY, sort_seq INTEGER, server_id INTEGER,
+               local_type INTEGER, create_time INTEGER, message_content TEXT,
+               packed_info_data BLOB, status INTEGER, WCDB_CT_message_content INTEGER,
+               real_sender_id INTEGER
+             );
+             INSERT INTO Msg_dm VALUES (1, 1000, 1001, 1, 1700000001, 'initial', NULL, 3, 0, NULL);
+             -- Out-of-order backfilled history row: older sort_seq & create_time, higher local_id!
+             INSERT INTO Msg_dm VALUES (2, 500, 1002, 1, 1690000000, 'migrated history', NULL, 3, 0, NULL);",
+        )?;
+        let raw_key = [0u8; 32];
+        let mut kc = DerivedKeyCache::default();
+        let mut voices = LazyVoiceStore::from_map(HashMap::new(), &raw_key, &mut kc, Path::new("."));
+        let id_to_name = HashMap::new();
+        let empty_hl = HashMap::new();
+        let empty_files = HashMap::new();
+        let empty_thumbs = HashMap::new();
+        let empty_emos = HashMap::new();
+        let mut pending = Vec::new();
+        let mut out = ExtractOutput {
+            records: Vec::new(),
+            staged_blobs: HashMap::new(),
+            shards_scanned: 0,
+            shards_skipped: 0,
+        };
+
+        let cur0 = TableCursor {
+            last_sort_seq: 1000,
+            last_local_id: 1,
+            max_local_id: 1,
+        };
+        let (cur1, deferred1) = extract_msg_table(
+            &conn,
+            "message_0.db",
+            "Msg_dm",
+            "friend_a",
+            "wxid_me",
+            &id_to_name,
+            false,
+            "b1",
+            &cur0,
+            None,
+            1_800_000_000,
+            1_800_000_000_000,
+            &mut voices,
+            &empty_hl,
+            &empty_files,
+            &empty_thumbs,
+            &empty_emos,
+            None,
+            None,
+            &mut pending,
+            &mut out,
+        )?;
+        assert!(!deferred1);
+        assert_eq!(cur1.max_local_id, 2);
+        assert_eq!(out.records.len(), 1, "must capture out-of-order local_id=2");
+
+        // Now insert a brand-new server_id=0 row (<60s old) + a subsequent server_id>0 row:
+        // cursor must NOT advance past the deferred row and had_deferred must be true.
+        conn.execute(
+            "INSERT INTO Msg_dm VALUES (3, 1001, 0, 1, 1799999990, 'pending send', NULL, 2, 0, NULL)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO Msg_dm VALUES (4, 1002, 1004, 1, 1799999995, 'after pending', NULL, 3, 0, NULL)",
+            [],
+        )?;
+        out.records.clear();
+        let (cur2, deferred2) = extract_msg_table(
+            &conn,
+            "message_0.db",
+            "Msg_dm",
+            "friend_a",
+            "wxid_me",
+            &id_to_name,
+            false,
+            "b1",
+            &cur1,
+            None,
+            1_800_000_000,
+            1_800_000_000_000,
+            &mut voices,
+            &empty_hl,
+            &empty_files,
+            &empty_thumbs,
+            &empty_emos,
+            None,
+            None,
+            &mut pending,
+            &mut out,
+        )?;
+        assert!(deferred2);
+        assert_eq!(cur2, cur1, "cursor must not advance past deferred server_id=0 row");
+        Ok(())
+    }
+
+    #[test]
+    fn mp4_completeness_rejects_truncated_download_and_accepts_valid_boxes() {
+        // Complete minimal MP4: 16B ftyp + 16B moov + 12B mdat = 44B
+        let mut valid = Vec::new();
+        valid.extend_from_slice(&16u32.to_be_bytes());
+        valid.extend_from_slice(b"ftypisom\0\0\0\0");
+        valid.extend_from_slice(&16u32.to_be_bytes());
+        valid.extend_from_slice(b"moov\0\0\0\0\0\0\0\0");
+        valid.extend_from_slice(&12u32.to_be_bytes());
+        valid.extend_from_slice(b"mdat1234");
+        assert!(is_complete_mp4(&valid));
+
+        // Truncated MP4: mdat claims 5000 bytes but only 4 bytes are on disk
+        let mut truncated = valid[..32].to_vec();
+        truncated.extend_from_slice(&5000u32.to_be_bytes());
+        truncated.extend_from_slice(b"mdat1234");
+        assert!(!is_complete_mp4(&truncated));
+
+        // Missing moov/moof (typical progressive download before tail moov arrives)
+        let mut no_moov = Vec::new();
+        no_moov.extend_from_slice(&16u32.to_be_bytes());
+        no_moov.extend_from_slice(b"ftypisom\0\0\0\0");
+        no_moov.extend_from_slice(&12u32.to_be_bytes());
+        no_moov.extend_from_slice(b"mdat1234");
+        assert!(!is_complete_mp4(&no_moov));
     }
 }

@@ -169,8 +169,12 @@ fn select_candidates(db: &ArchiveDb, opts: &EnrichOptions) -> Result<Vec<(String
     } else {
         "b.transcript_text"
     };
+    let has_attempts_table: bool = db.conn().query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'enrich_attempts')",
+        [],
+        |r| r.get(0),
+    )?;
 
-    let state = db.load_local_state()?;
     let shas: Vec<String> = if opts.since.is_none() && opts.room.is_none() {
         // Fast path: scan `message_attachments` in reverse PK (`message_id DESC`) order and probe
         // `blobs` by PK without touching the multi-million-row `messages` table or sorting all
@@ -185,20 +189,30 @@ fn select_candidates(db: &ArchiveDb, opts: &EnrichOptions) -> Result<Vec<(String
             .to_string();
         if !opts.force {
             sql.push_str(&format!(" AND {null_col} IS NULL"));
+            if has_attempts_table {
+                sql.push_str(
+                    " AND NOT EXISTS (SELECT 1 FROM enrich_attempts ea \
+                       WHERE ea.kind = ?3 AND ea.blob_sha256 = b.sha256)",
+                );
+            }
         }
         sql.push_str(" ORDER BY ma.message_id DESC");
 
         let mut stmt = db.conn().prepare(&sql)?;
-        let mut rows = stmt.query(rusqlite::params![opts.min_bytes as i64, role_filter])?;
+        let mut rows = if !opts.force && has_attempts_table {
+            stmt.query(rusqlite::params![
+                opts.min_bytes as i64,
+                role_filter,
+                opts.kind
+            ])?
+        } else {
+            stmt.query(rusqlite::params![opts.min_bytes as i64, role_filter])?
+        };
         let mut seen = HashSet::with_capacity(opts.limit.min(1024));
         let mut out = Vec::with_capacity(opts.limit.min(1024));
         while let Some(r) = rows.next()? {
             let sha: String = r.get(0)?;
             if !seen.insert(sha.clone()) {
-                continue;
-            }
-            let attempt_key = format!("{}:{sha}", opts.kind);
-            if !opts.force && state.enrich_attempts.contains_key(&attempt_key) {
                 continue;
             }
             out.push(sha);
@@ -220,23 +234,35 @@ fn select_candidates(db: &ArchiveDb, opts: &EnrichOptions) -> Result<Vec<(String
             .to_string();
         if !opts.force {
             sql.push_str(&format!(" AND {null_col} IS NULL"));
+            if has_attempts_table {
+                sql.push_str(
+                    " AND NOT EXISTS (SELECT 1 FROM enrich_attempts ea \
+                       WHERE ea.kind = ?5 AND ea.blob_sha256 = b.sha256)",
+                );
+            }
         }
         sql.push_str(" GROUP BY b.sha256 ORDER BY MAX(m.sent_ts) DESC");
 
         let mut stmt = db.conn().prepare(&sql)?;
-        let mut rows = stmt.query(rusqlite::params![
-            opts.min_bytes as i64,
-            role_filter,
-            opts.since.unwrap_or(0),
-            opts.room.as_deref().unwrap_or(""),
-        ])?;
+        let mut rows = if !opts.force && has_attempts_table {
+            stmt.query(rusqlite::params![
+                opts.min_bytes as i64,
+                role_filter,
+                opts.since.unwrap_or(0),
+                opts.room.as_deref().unwrap_or(""),
+                opts.kind,
+            ])?
+        } else {
+            stmt.query(rusqlite::params![
+                opts.min_bytes as i64,
+                role_filter,
+                opts.since.unwrap_or(0),
+                opts.room.as_deref().unwrap_or(""),
+            ])?
+        };
         let mut out = Vec::with_capacity(opts.limit.min(1024));
         while let Some(r) = rows.next()? {
             let sha: String = r.get(0)?;
-            let attempt_key = format!("{}:{sha}", opts.kind);
-            if !opts.force && state.enrich_attempts.contains_key(&attempt_key) {
-                continue;
-            }
             out.push(sha);
             if out.len() >= opts.limit {
                 break;
@@ -366,22 +392,22 @@ fn commit_enrich_batch(
     batch: Vec<CompletedWork>,
     report: &mut EnrichReport,
 ) -> Result<()> {
-    let mut state = db.load_local_state()?;
     let mut db_updates: Vec<crate::db::BlobEnrichBatchItem> = Vec::with_capacity(batch.len());
+    let mut non_ok_attempts: Vec<(String, String)> = Vec::new();
 
-    for (sha, attempt_key, outcome) in batch {
+    for (sha, _attempt_key, outcome) in batch {
         match outcome {
             WorkerResult::MissingFile => {
                 report.failed += 1;
             }
             WorkerResult::DecodeErr(msg) | WorkerResult::EngineErr(msg) => {
-                state.enrich_attempts.insert(attempt_key, msg);
+                non_ok_attempts.push((sha, msg));
                 report.failed += 1;
             }
             WorkerResult::EngineOk(text, segments_json) => {
                 let clean = text.trim();
                 if clean.is_empty() {
-                    state.enrich_attempts.insert(attempt_key, "empty".into());
+                    non_ok_attempts.push((sha, "empty".into()));
                     report.skipped_empty += 1;
                     continue;
                 }
@@ -400,22 +426,22 @@ fn commit_enrich_batch(
                         transcript_segments_json: segments_json,
                     });
                 }
-                state.enrich_attempts.insert(attempt_key, "ok".into());
                 report.enriched += 1;
             }
         }
     }
 
-    if !db_updates.is_empty() {
-        let affected = db.update_blob_enrichments_batch_opts(
+    if !db_updates.is_empty() || !non_ok_attempts.is_empty() {
+        let affected = db.commit_enrich_batch_opts(
             &db_updates,
+            &opts.kind,
+            &non_ok_attempts,
             Some(&opts.model),
             !opts.no_index,
         )?;
         report.messages_reindexed += affected;
     }
 
-    db.save_local_state(&state)?;
     if !opts.no_index && !db_updates.is_empty() {
         let _ = search::sync_dirty(db)?;
     }
@@ -733,6 +759,13 @@ mod tests {
             |r| r.get(0),
         )?;
         assert_eq!(ocr_text.as_deref(), Some("锁外识别结果"));
+
+        // Verify local_state.json stayed tiny (no enrich_attempts map stored in JSON).
+        let local_raw = fs::read_to_string(ro.paths().local_state_path())?;
+        assert!(
+            !local_raw.contains("enrich_attempts"),
+            "enrich_attempts must live in SQLite, not local_state.json"
+        );
         Ok(())
     }
 }

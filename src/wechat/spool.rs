@@ -118,6 +118,7 @@ pub trait SpoolTransport {
 
 /// Detached delivery unit executed asynchronously (e.g. inside `tokio::task::spawn_blocking`)
 /// so slow SSH/rsync pushes never pause real-time 250ms WAL polling or `SIGTERM` handling.
+#[derive(Clone)]
 pub struct PendingDelivery {
     pub drain_disk: bool,
     pub spool_dir: PathBuf,
@@ -408,6 +409,38 @@ impl MemorySpool {
         self.complete_delivery(delivery, res, now_ms)
     }
 
+    /// Requeue an uncompleted (e.g., timed-out on SIGTERM) [`PendingDelivery`] ahead of newer
+    /// RAM arrivals so subsequent `spill_to_disk` persists it durably without losing recalls/media.
+    pub fn requeue_delivery_ref(&mut self, delivery: &PendingDelivery, now_ms: i64) {
+        if delivery.records_json.is_empty() && delivery.blobs.is_empty() {
+            return;
+        }
+        let mut combined = delivery.records_json.clone();
+        combined.append(&mut self.records);
+        self.records = combined;
+        for (sha, bytes) in &delivery.blobs {
+            if !self.blobs.contains_key(sha) {
+                self.blobs.insert(sha.clone(), bytes.clone());
+            }
+        }
+        let rec_sum: usize = self.records.iter().map(Vec::len).sum();
+        let blob_sum: usize = self.blobs.values().map(Vec::len).sum();
+        self.mem_bytes = rec_sum.saturating_add(blob_sum);
+        self.oldest_pending_ms = Some(self.oldest_pending_ms.unwrap_or(now_ms));
+        self.has_urgent_recall |= delivery.had_urgent_recall;
+    }
+
+    /// Fast signal-safe shutdown: spill any buffered RAM records/blobs directly to local disk
+    /// without blocking on a fresh SSH round-trip so short SIGTERM grace periods always complete.
+    pub fn shutdown_spill_only(&mut self, now_ms: i64) -> Result<FlushOutcome> {
+        let mut out = FlushOutcome::default();
+        if !self.records.is_empty() || !self.blobs.is_empty() {
+            self.spill_to_disk(now_ms)?;
+            out.spilled_to_disk = true;
+        }
+        Ok(out)
+    }
+
     /// Graceful shutdown: attempt one final direct RAM flush, spilling any remaining items to
     /// disk if remote delivery fails so zero captured messages or recalls are lost.
     pub fn shutdown<T: SpoolTransport + ?Sized>(
@@ -447,7 +480,14 @@ impl MemorySpool {
                 let mut tmp = tempfile::NamedTempFile::new_in(&shard)?;
                 tmp.write_all(bytes)?;
                 tmp.as_file().sync_all()?;
-                let _ = tmp.persist_noclobber(&dst);
+                match tmp.persist_noclobber(&dst) {
+                    Ok(_) => {}
+                    Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => {
+                        return Err(e.error)
+                            .with_context(|| format!("failed to spill blob {}", dst.display()));
+                    }
+                }
             }
         }
 
@@ -459,9 +499,13 @@ impl MemorySpool {
                 self.spills_total
             ));
             let mut tmp = tempfile::NamedTempFile::new_in(&outbox_dir)?;
-            for rec_json in &self.records {
-                tmp.write_all(rec_json)?;
-                tmp.write_all(b"\n")?;
+            {
+                let mut writer = std::io::BufWriter::new(&mut tmp);
+                for rec_json in &self.records {
+                    writer.write_all(rec_json)?;
+                    writer.write_all(b"\n")?;
+                }
+                writer.flush()?;
             }
             tmp.as_file().sync_all()?;
             tmp.persist(&batch_path)?;
@@ -777,7 +821,7 @@ impl SpoolTransport for SshStreamTransport {
                 self.ssh_host,
                 self.remote_root.trim_end_matches('/')
             );
-            let status = Command::new("rsync")
+            let out = Command::new("rsync")
                 .args([
                     "-a",
                     "--size-only",
@@ -787,10 +831,16 @@ impl SpoolTransport for SshStreamTransport {
                 ])
                 .arg(&src_arg)
                 .arg(&dst_arg)
-                .status()
+                .output()
                 .context("failed to execute rsync for disk spillover")?;
-            if !status.success() {
-                bail!("rsync exited with {status} while draining disk spillover");
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let detail = stderr.trim();
+                bail!(
+                    "rsync exited with {} ({}) while draining disk spillover",
+                    out.status,
+                    detail.chars().take(400).collect::<String>()
+                );
             }
         }
 
@@ -806,13 +856,20 @@ impl SpoolTransport for SshStreamTransport {
             for arg in self.ssh_control_args() {
                 cmd.arg(arg);
             }
-            let status = cmd
+            let out = cmd
                 .args(["--", &self.ssh_host, &remote_cmd])
                 .stdin(Stdio::from(input))
-                .status()
+                .output()
                 .context("failed to execute ssh ingest for disk spillover")?;
-            if !status.success() {
-                bail!("remote ingest failed for {} ({status})", batch.display());
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let detail = stderr.trim();
+                bail!(
+                    "remote ingest failed for {} ({}: {})",
+                    batch.display(),
+                    out.status,
+                    detail.chars().take(400).collect::<String>()
+                );
             }
             fs::remove_file(batch)?;
             delivered += 1;
@@ -1064,6 +1121,54 @@ mod tests {
             .conn()
             .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
         assert_eq!(count, 0, "truncated stream must not commit any messages");
+        Ok(())
+    }
+
+    #[test]
+    fn requeue_delivery_ref_and_shutdown_spill_only_preserve_inflight_recalls() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let spool_dir = tmp.path().join("spool");
+        let archive_dir = tmp.path().join("archive");
+        let mut transport = LocalDbTransport {
+            db: ArchiveDb::init(&archive_dir, "personal")?,
+            offline: true,
+            log: Vec::new(),
+        };
+
+        let mut cfg = MemorySpoolConfig::new(&spool_dir);
+        cfg.flush_interval_ms = 0;
+        let mut spool = MemorySpool::new(cfg);
+
+        spool.push_event(
+            sample_event(10, RealtimeEventKind::Message, Some(b"img-bytes")),
+            1_000,
+        )?;
+        spool.push_event(sample_event(10, RealtimeEventKind::Recall, None), 1_050)?;
+        let inflight = spool.take_delivery(1_050, true).expect("inflight batch");
+        // Newer event arrives in RAM while inflight is stuck in SSH.
+        spool.push_event(sample_event(11, RealtimeEventKind::Message, None), 1_100)?;
+
+        // Simulate SIGTERM timeout: requeue inflight ref and spill directly without SSH.
+        spool.requeue_delivery_ref(&inflight, 2_000);
+        let outcome = spool.shutdown_spill_only(2_000)?;
+        assert!(outcome.spilled_to_disk);
+        assert!(spool.stats().pending_records == 0);
+
+        // Next startup drains disk spool cleanly and delivers all records + blob.
+        transport.offline = false;
+        let drained = transport.deliver_disk_spool(&spool_dir)?;
+        assert_eq!(drained, 1);
+        let count: i64 = transport
+            .db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+        assert_eq!(count, 2);
+        let recalled: i64 = transport.db.conn().query_row(
+            "SELECT recalled FROM messages WHERE msg_key = 'srv:room_a:10'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(recalled, 1);
         Ok(())
     }
 }

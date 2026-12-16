@@ -64,7 +64,25 @@ pub struct FetchReport {
     pub failed: usize,
 }
 
+const MAX_ARTICLE_FETCH_ATTEMPTS: i64 = 6;
+
+fn next_backoff_ms(state: &str, attempts: i64) -> i64 {
+    if state == "partial" && attempts <= 1 {
+        // Allow one prompt retry for transient image CDN errors before exponential backoff.
+        return 0;
+    }
+    match attempts {
+        0 | 1 => 60 * 60 * 1000,      // 1 hour
+        2 => 6 * 60 * 60 * 1000,      // 6 hours
+        3 => 24 * 60 * 60 * 1000,     // 24 hours
+        4 => 72 * 60 * 60 * 1000,     // 3 days
+        _ => 7 * 24 * 60 * 60 * 1000, // 7 days
+    }
+}
+
 struct PendingRow {
+    id: i64,
+    attempts: i64,
     canonical_key: String,
     publisher_id: String,
     publisher_name: Option<String>,
@@ -80,39 +98,62 @@ pub async fn fetch_pending(
     policy: &FetchPolicy,
     limit: usize,
 ) -> Result<FetchReport> {
+    let now_ms = crate::db::now_ms();
     let rows: Vec<PendingRow> = {
         let mut stmt = db.conn().prepare(
-            "SELECT canonical_key, publisher_id, publisher_name, canonical_url,
-                    capture_state, html_sha256, assets_json
-             FROM articles
-             WHERE capture_state IN ('pending', 'partial', 'failed', 'blocked')
-             ORDER BY CASE capture_state
+            "SELECT a.id, COALESCE(fs.attempts, 0), a.canonical_key, a.publisher_id,
+                    a.publisher_name, a.canonical_url, a.capture_state, a.html_sha256,
+                    a.assets_json
+             FROM articles a
+             LEFT JOIN article_fetch_state fs ON fs.article_id = a.id
+             WHERE a.capture_state IN ('pending', 'partial', 'failed', 'blocked')
+               AND (
+                 a.capture_state = 'pending'
+                 OR (
+                   COALESCE(fs.attempts, 0) < ?1
+                   AND COALESCE(fs.next_retry_ms, 0) <= ?2
+                 )
+               )
+             ORDER BY CASE a.capture_state
                         WHEN 'pending' THEN 0
                         WHEN 'partial' THEN 1
                         WHEN 'failed'  THEN 2
                         ELSE 3
                       END ASC,
-                      updated_ms ASC
-             LIMIT ?1",
+                      COALESCE(fs.attempts, 0) ASC,
+                      a.updated_ms ASC
+             LIMIT ?3",
         )?;
         let collected = stmt
-            .query_map([limit as i64], |r| {
-                Ok(PendingRow {
-                    canonical_key: r.get(0)?,
-                    publisher_id: r.get(1)?,
-                    publisher_name: r.get(2)?,
-                    canonical_url: r.get(3)?,
-                    capture_state: r.get(4)?,
-                    html_sha256: r.get(5)?,
-                    assets_json: r.get(6)?,
-                })
-            })?
+            .query_map(
+                rusqlite::params![MAX_ARTICLE_FETCH_ATTEMPTS, now_ms, limit as i64],
+                |r| {
+                    Ok(PendingRow {
+                        id: r.get(0)?,
+                        attempts: r.get(1)?,
+                        canonical_key: r.get(2)?,
+                        publisher_id: r.get(3)?,
+                        publisher_name: r.get(4)?,
+                        canonical_url: r.get(5)?,
+                        capture_state: r.get(6)?,
+                        html_sha256: r.get(7)?,
+                        assets_json: r.get(8)?,
+                    })
+                },
+            )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         collected
     };
 
+    if rows.is_empty() {
+        return Ok(FetchReport::default());
+    }
+
     let client = build_client(policy)?;
     let mut report = FetchReport::default();
+    let mut batch_records: Vec<IngestRecord> = Vec::with_capacity(rows.len());
+    // (article_id, Some((capture_state, new_attempts)) to backoff, or None to clear)
+    let mut backoff_updates: Vec<(i64, Option<(String, i64)>)> = Vec::with_capacity(rows.len());
 
     for (idx, row) in rows.into_iter().enumerate() {
         if idx > 0 && policy.max_delay_ms > 0 {
@@ -126,17 +167,34 @@ pub async fn fetch_pending(
         }
         report.attempted += 1;
 
-        let outcome = fetch_one(db, &client, policy, &row).await;
-        match outcome {
-            Ok(state) => match state.as_str() {
-                "complete" => report.completed += 1,
-                "partial" => report.partial += 1,
-                "blocked" => report.blocked += 1,
-                "deleted" => report.deleted += 1,
-                _ => report.failed += 1,
-            },
+        match fetch_one(db.paths(), &client, policy, &row).await {
+            Ok((state, record)) => {
+                match state.as_str() {
+                    "complete" => {
+                        report.completed += 1;
+                        backoff_updates.push((row.id, None));
+                    }
+                    "deleted" => {
+                        report.deleted += 1;
+                        backoff_updates.push((row.id, None));
+                    }
+                    "partial" => {
+                        report.partial += 1;
+                        backoff_updates.push((row.id, Some((state, row.attempts + 1))));
+                    }
+                    "blocked" => {
+                        report.blocked += 1;
+                        backoff_updates.push((row.id, Some((state, row.attempts + 1))));
+                    }
+                    _ => {
+                        report.failed += 1;
+                        backoff_updates.push((row.id, Some((state, row.attempts + 1))));
+                    }
+                }
+                batch_records.push(record);
+            }
             Err(_) => {
-                let _ = db.ingest_batch(&[IngestRecord::Article(ArticleInput {
+                batch_records.push(IngestRecord::Article(ArticleInput {
                     canonical_key: row.canonical_key,
                     publisher_id: row.publisher_id,
                     publisher_name: row.publisher_name,
@@ -151,28 +209,74 @@ pub async fn fetch_pending(
                     force: false,
                     ref_msg_key: None,
                     ref_item_index: 0,
-                })]);
+                }));
+                backoff_updates.push((row.id, Some(("failed".into(), row.attempts + 1))));
                 report.failed += 1;
             }
         }
     }
 
-    let _ = search::sync_dirty(db)?;
+    if !batch_records.is_empty() {
+        db.ingest_batch(&batch_records)?;
+    }
+
+    if !backoff_updates.is_empty() {
+        let done_ms = crate::db::now_ms();
+        let conn = db.conn();
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<()> {
+            for (art_id, next_state) in backoff_updates {
+                if let Some((st, att)) = next_state {
+                    let retry_at = done_ms.saturating_add(next_backoff_ms(&st, att));
+                    conn.execute(
+                        "INSERT INTO article_fetch_state (article_id, attempts, next_retry_ms)
+                         VALUES (?1, ?2, ?3)
+                         ON CONFLICT(article_id) DO UPDATE SET
+                           attempts = excluded.attempts,
+                           next_retry_ms = excluded.next_retry_ms",
+                        rusqlite::params![art_id, att, retry_at],
+                    )?;
+                } else {
+                    conn.execute(
+                        "DELETE FROM article_fetch_state WHERE article_id = ?1",
+                        [art_id],
+                    )?;
+                }
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => conn.execute_batch("COMMIT;")?,
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(e);
+            }
+        }
+    }
+
+    let has_dirty: bool = db.conn().query_row(
+        "SELECT EXISTS(SELECT 1 FROM index_dirty LIMIT 1)",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_dirty {
+        let _ = search::sync_dirty(db)?;
+    }
     Ok(report)
 }
 
 async fn fetch_one(
-    db: &mut ArchiveDb,
+    paths: &crate::db::ArchivePaths,
     client: &Client,
     policy: &FetchPolicy,
     row: &PendingRow,
-) -> Result<String> {
+) -> Result<(String, IngestRecord)> {
     // If partial and HTML already exists on disk, reuse saved HTML and retry only missing images!
-    let (html_bytes, html_sha) = if row.capture_state == "partial" {
+    let (html_bytes, existing_html_sha) = if row.capture_state == "partial" {
         if let Some(sha) = &row.html_sha256 {
-            let path = objects::object_path(db.paths(), sha)?;
+            let path = objects::object_path(paths, sha)?;
             if path.exists() {
-                (fs::read(&path)?, sha.clone())
+                (fs::read(&path)?, Some(sha.clone()))
             } else {
                 let bytes = fetch_bounded(
                     client,
@@ -182,8 +286,7 @@ async fn fetch_one(
                     policy.page_timeout,
                 )
                 .await?;
-                let (s, _) = objects::put_bytes(db.paths(), &bytes)?;
-                (bytes, s)
+                (bytes, None)
             }
         } else {
             let bytes = fetch_bounded(
@@ -194,8 +297,7 @@ async fn fetch_one(
                 policy.page_timeout,
             )
             .await?;
-            let (s, _) = objects::put_bytes(db.paths(), &bytes)?;
-            (bytes, s)
+            (bytes, None)
         }
     } else {
         let bytes = fetch_bounded(
@@ -206,10 +308,10 @@ async fn fetch_one(
             policy.page_timeout,
         )
         .await?;
-        let (s, _) = objects::put_bytes(db.paths(), &bytes)?;
-        (bytes, s)
+        (bytes, None)
     };
 
+    // Classify HTML BEFORE writing to objects/ so dynamic captcha/error pages never leak orphan blobs.
     let doc = article::extract(&html_bytes)?;
     let mut assets: BTreeMap<String, String> = row
         .assets_json
@@ -217,20 +319,26 @@ async fn fetch_one(
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
 
-    let (capture_state, body_text) = match doc.kind {
-        DocumentKind::Challenge => ("blocked".to_string(), String::new()),
-        DocumentKind::Notice => ("deleted".to_string(), String::new()),
+    let (capture_state, body_text, html_sha) = match doc.kind {
+        DocumentKind::Challenge => ("blocked".to_string(), String::new(), row.html_sha256.clone()),
+        DocumentKind::Notice => ("deleted".to_string(), String::new(), row.html_sha256.clone()),
         DocumentKind::PaywallPreview
         | DocumentKind::UnsupportedTemplate
         | DocumentKind::Unrelated => {
             let html_str = String::from_utf8_lossy(&html_bytes);
-            if html_str.contains("wappoc_appmsgcaptcha") || html_str.contains("环境异常") {
-                ("blocked".to_string(), String::new())
+            let st = if html_str.contains("wappoc_appmsgcaptcha") || html_str.contains("环境异常")
+            {
+                "blocked"
             } else {
-                ("failed".to_string(), String::new())
-            }
+                "failed"
+            };
+            (st.to_string(), String::new(), row.html_sha256.clone())
         }
         DocumentKind::RichText | DocumentKind::ShortText | DocumentKind::Gallery => {
+            let saved_sha = match existing_html_sha {
+                Some(s) => s,
+                None => objects::put_bytes(paths, &html_bytes)?.0,
+            };
             let mut missing_any = false;
             for img in &doc.images {
                 let Some(url) = img.url.as_deref() else {
@@ -243,7 +351,7 @@ async fn fetch_one(
                     .await
                 {
                     Ok(img_bytes) if is_valid_image(&img_bytes) => {
-                        let (sha, _) = objects::put_bytes(db.paths(), &img_bytes)?;
+                        let (sha, _) = objects::put_bytes(paths, &img_bytes)?;
                         assets.insert(url.to_string(), sha);
                     }
                     _ => {
@@ -252,11 +360,11 @@ async fn fetch_one(
                 }
             }
             let st = if missing_any { "partial" } else { "complete" };
-            (st.to_string(), extract_plain_text(&doc))
+            (st.to_string(), extract_plain_text(&doc), Some(saved_sha))
         }
     };
 
-    db.ingest_batch(&[IngestRecord::Article(ArticleInput {
+    let record = IngestRecord::Article(ArticleInput {
         canonical_key: row.canonical_key.clone(),
         publisher_id: row.publisher_id.clone(),
         publisher_name: doc
@@ -269,15 +377,15 @@ async fn fetch_one(
         published_ts: None,
         canonical_url: row.canonical_url.clone(),
         capture_state: capture_state.clone(),
-        html_sha256: Some(html_sha),
+        html_sha256: html_sha,
         body_text,
         assets,
         force: false,
         ref_msg_key: None,
         ref_item_index: 0,
-    })])?;
+    });
 
-    Ok(capture_state)
+    Ok((capture_state, record))
 }
 
 pub fn extract_plain_text(doc: &Document) -> String {

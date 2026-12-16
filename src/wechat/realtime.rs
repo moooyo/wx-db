@@ -752,13 +752,15 @@ impl RealtimeCollector {
                 is_biz = st.is_biz;
                 st.reader.apply_commit(&commit)?;
 
-                // Refresh Name2Id if page 1, Name2Id, or a checkpoint reset occurred.
+                // Refresh Name2Id if any sqlite_master page, Name2Id, or a checkpoint reset occurred.
                 let name2id_touched = commit.checkpoint_reset
-                    || commit.changed_pages.contains(&1)
                     || commit
                         .changed_pages
                         .iter()
-                        .any(|&p| st.reader.table_for_page(p) == Some("Name2Id"));
+                        .any(|&p| {
+                            st.reader.is_master_page(p)
+                                || st.reader.table_for_page(p) == Some("Name2Id")
+                        });
                 if name2id_touched {
                     st.id_to_name = load_name2id_from_reader(&mut st.reader, &mut self.md5_to_room);
                 }
@@ -940,7 +942,10 @@ impl RealtimeCollector {
             }
         }
 
-        let source_key = format!("{}:{}:{}", self.source_batch, room_id, row.local_id);
+        let source_key = format!(
+            "{}:{shard_name}:{room_id}:{}",
+            self.source_batch, row.local_id
+        );
         let msg_key = if row.server_id > 0 {
             format!("srv:{room_id}:{}", row.server_id)
         } else {
@@ -1080,6 +1085,7 @@ impl RealtimeCollector {
         }
 
         // Composite appmsg (type 49): file (6), quote (57), merged forward (19), article (5 / biz).
+        let mut deferred_articles: Vec<RealtimeEvent> = Vec::new();
         if row.msg_type == 49 {
             if row.sub_type == 6 {
                 if let Some(fname) = extract_appmsg_title(&body_raw) {
@@ -1149,7 +1155,7 @@ impl RealtimeCollector {
 
             if is_biz || row.sub_type == 5 {
                 for item in extract_push_articles(&body_raw) {
-                    events.push(RealtimeEvent {
+                    deferred_articles.push(RealtimeEvent {
                         kind: RealtimeEventKind::Article,
                         observed_ms: now,
                         shard: shard_name.to_string(),
@@ -1244,6 +1250,7 @@ impl RealtimeCollector {
             }),
             blobs,
         });
+        events.extend(deferred_articles);
 
         if let Some(new_name) = group_rename_name {
             let entry = self.contact_names.entry(room_id.clone()).or_default();
@@ -1575,11 +1582,21 @@ impl RealtimeCollector {
 
     fn probe_chat_file(&self, filename: &str, create_time: i64) -> Option<(String, u64, Vec<u8>)> {
         let p = self.find_chat_file_path(filename, create_time)?;
+        if !crate::wechat::extract::is_file_stable_for_ingest(&p) {
+            return None;
+        }
         let md = fs::metadata(&p).ok()?;
         if md.len() == 0 || md.len() > MAX_REALTIME_FILE_BYTES {
             return None;
         }
         let bytes = fs::read(&p).ok()?;
+        if p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+            && !crate::wechat::extract::is_complete_mp4(&bytes)
+        {
+            return None;
+        }
         let sha = objects::sha256_bytes(&bytes);
         let len = bytes.len() as u64;
         Some((sha, len, bytes))

@@ -204,6 +204,9 @@ pub fn install_batch_from_incoming(
                     }
                     let (actual, len) = sha256_file(&src)?;
                     if actual != *sha {
+                        // Remove corrupt landing file so `rsync --size-only` re-uploads on retry
+                        // instead of deadlocking forever on a same-size corrupted file.
+                        let _ = fs::remove_file(&src);
                         bail!(
                             "incoming blob {} failed SHA-256 check (got {})",
                             sha,
@@ -434,4 +437,31 @@ fn sync_dir(dir: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_batch_removes_corrupt_incoming_blob_to_unblock_rsync_retry() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = ArchivePaths::new(tmp.path());
+        fs::create_dir_all(paths.objects_dir())?;
+        fs::create_dir_all(paths.incoming_dir())?;
+
+        let expected_sha = sha256_bytes(b"good-payload");
+        let bad_path = incoming_path(&paths, &expected_sha)?;
+        fs::create_dir_all(bad_path.parent().unwrap())?;
+        // Same-size corrupted payload (would be skipped by `rsync --size-only` if left behind!)
+        fs::write(&bad_path, b"xxxx-payload")?;
+
+        let res = install_batch_from_incoming(&paths, &[expected_sha]);
+        assert!(res.is_err());
+        assert!(
+            !bad_path.exists(),
+            "corrupt incoming file must be removed so rsync --size-only re-uploads on retry"
+        );
+        Ok(())
+    }
 }
