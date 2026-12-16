@@ -3,7 +3,6 @@ import { Loader2, Inbox } from 'lucide-preact';
 import { avatarTone, blobUrl, utf8SpansToCharSpans } from '../lib/api';
 import {
   createCapsuleWebGLRenderer,
-  ensureLiquidGlassFilter,
   prefersReducedMotion,
 } from '../lib/liquidGlass';
 
@@ -29,7 +28,9 @@ export function SegmentedControl({
   const glRendererRef = useRef(null);
   const btnRefs = useRef([]);
   const animRef = useRef(null);
-  const pointerRef = useRef({ mx: 0, my: 0 });
+  const specRafRef = useRef(null);
+  const cachedTrackRectRef = useRef(null);
+  const pointerRef = useRef({ mx: 0, my: 0, clientX: 0, clientY: 0 });
   const dragRef = useRef({ active: false, pointerId: null, startX: 0, startY: 0, moved: false });
   const physRef = useRef({
     pos: 0,
@@ -48,19 +49,20 @@ export function SegmentedControl({
     0,
     items.findIndex((it) => it.value === value)
   );
+  const useWebGL = pill && !vertical;
 
   useEffect(() => {
-    ensureLiquidGlassFilter();
-    if (glCanvasRef.current) {
+    if (useWebGL && glCanvasRef.current) {
       glRendererRef.current = createCapsuleWebGLRenderer(glCanvasRef.current);
     }
     return () => {
+      if (specRafRef.current) cancelAnimationFrame(specRafRef.current);
       if (glRendererRef.current) {
         glRendererRef.current.destroy();
         glRendererRef.current = null;
       }
     };
-  }, []);
+  }, [useWebGL]);
 
   const paintWebGL = (stretch = 1, squash = 1) => {
     const renderer = glRendererRef.current;
@@ -228,22 +230,38 @@ export function SegmentedControl({
     };
   }, []);
 
-  const updateSpecular = (clientX, clientY) => {
+  const flushSpecular = () => {
+    specRafRef.current = null;
     const lens = lensRef.current;
     const track = trackRef.current;
-    if (track) {
-      const tr = track.getBoundingClientRect();
-      pointerRef.current.mx = clientX - tr.left;
-      pointerRef.current.my = clientY - tr.top;
+    if (!track || !lens) return;
+    const tr = cachedTrackRectRef.current || track.getBoundingClientRect();
+    cachedTrackRectRef.current = tr;
+    const { clientX, clientY } = pointerRef.current;
+    pointerRef.current.mx = clientX - tr.left;
+    pointerRef.current.my = clientY - tr.top;
+
+    // Derive lens-relative coordinates mathematically without a second getBoundingClientRect()
+    const st = physRef.current;
+    const lx = vertical ? st.crossStart : st.pos;
+    const ly = vertical ? st.pos : st.crossStart;
+    const lw = vertical ? st.crossSize : st.size;
+    const lh = vertical ? st.size : st.crossSize;
+    if (lw > 0 && lh > 0) {
+      const px = ((pointerRef.current.mx - lx) / lw) * 100;
+      const py = ((pointerRef.current.my - ly) / lh) * 100;
+      lens.style.setProperty('--lens-px', `${Math.max(0, Math.min(100, px)).toFixed(1)}%`);
+      lens.style.setProperty('--lens-py', `${Math.max(0, Math.min(100, py)).toFixed(1)}%`);
     }
-    if (!lens) return;
-    const rect = lens.getBoundingClientRect();
-    if (!rect.width || !rect.height) return;
-    const px = ((clientX - rect.left) / rect.width) * 100;
-    const py = ((clientY - rect.top) / rect.height) * 100;
-    lens.style.setProperty('--lens-px', `${Math.max(0, Math.min(100, px)).toFixed(1)}%`);
-    lens.style.setProperty('--lens-py', `${Math.max(0, Math.min(100, py)).toFixed(1)}%`);
-    if (!animRef.current) paintWebGL(1, 1);
+    if (useWebGL && !animRef.current) paintWebGL(1, 1);
+  };
+
+  const updateSpecular = (clientX, clientY) => {
+    pointerRef.current.clientX = clientX;
+    pointerRef.current.clientY = clientY;
+    if (!specRafRef.current) {
+      specRafRef.current = requestAnimationFrame(flushSpecular);
+    }
   };
 
   const findNearestIndex = (clientX, clientY) => {
@@ -300,6 +318,7 @@ export function SegmentedControl({
   };
 
   const finishDrag = (e) => {
+    cachedTrackRectRef.current = null;
     const dg = dragRef.current;
     if (!dg.active) return;
     dg.active = false;
@@ -335,7 +354,7 @@ export function SegmentedControl({
       class={`seg-track ${vertical ? 'vertical' : ''} ${isCapsule ? 'capsule' : ''} ${className}`}
     >
       <span ref={lensRef} class="lens" aria-hidden="true" />
-      <canvas ref={glCanvasRef} class="lens-gl" aria-hidden="true" />
+      {useWebGL && <canvas ref={glCanvasRef} class="lens-gl" aria-hidden="true" />}
       {items.map((it, i) => {
         const selected = it.value === value;
         const ariaProp =
@@ -373,27 +392,58 @@ export function SegmentedControl({
  */
 export function SheenCard({ as = 'button', className = '', onClick, children, style, ...rest }) {
   const Tag = as;
-  const handleMove = (e) => {
-    const el = e.currentTarget;
-    const rect = el.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
-    el.style.setProperty('--sheen-x', `${x.toFixed(1)}px`);
-    el.style.setProperty('--sheen-y', `${y.toFixed(1)}px`);
-    if (!prefersReducedMotion() && rect.width > 0 && rect.height > 0) {
-      const rx = ((0.5 - y / rect.height) * 4.2).toFixed(2);
-      const ry = ((x / rect.width - 0.5) * 4.2).toFixed(2);
-      el.style.transform = `perspective(700px) translateY(-2px) rotateX(${rx}deg) rotateY(${ry}deg)`;
-    }
+  const rectRef = useRef(null);
+  const rafRef = useRef(null);
+  const ptRef = useRef({ el: null, x: 0, y: 0 });
+
+  useEffect(() => {
+    return () => {
+      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    };
+  }, []);
+
+  const handleEnter = (e) => {
+    rectRef.current = e.currentTarget.getBoundingClientRect();
   };
+
+  const handleMove = (e) => {
+    ptRef.current.el = e.currentTarget;
+    ptRef.current.x = e.clientX;
+    ptRef.current.y = e.clientY;
+    if (rafRef.current) return;
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      const { el, x: cx, y: cy } = ptRef.current;
+      if (!el) return;
+      const rect = rectRef.current || el.getBoundingClientRect();
+      rectRef.current = rect;
+      const x = cx - rect.left;
+      const y = cy - rect.top;
+      el.style.setProperty('--sheen-x', `${x.toFixed(1)}px`);
+      el.style.setProperty('--sheen-y', `${y.toFixed(1)}px`);
+      if (!prefersReducedMotion() && rect.width > 0 && rect.height > 0) {
+        const rx = ((0.5 - y / rect.height) * 3.8).toFixed(2);
+        const ry = ((x / rect.width - 0.5) * 3.8).toFixed(2);
+        el.style.transform = `perspective(700px) translateY(-2px) rotateX(${rx}deg) rotateY(${ry}deg)`;
+      }
+    });
+  };
+
   const handleLeave = (e) => {
+    rectRef.current = null;
+    if (rafRef.current) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
     e.currentTarget.style.transform = '';
   };
+
   return (
     <Tag
       type={as === 'button' ? 'button' : undefined}
       class={`sheen ${className}`}
       style={style}
+      onPointerEnter={handleEnter}
       onPointerMove={handleMove}
       onPointerLeave={handleLeave}
       onClick={onClick}

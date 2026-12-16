@@ -330,7 +330,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   text-align: left;
   cursor: pointer;
   margin-bottom: 2px;
-  transition: background-color 140ms ease, box-shadow 160ms ease;
+  contain: layout style;
+  transition: background-color 140ms ease;
 }
 .room-item:hover { background: var(--hover); }
 .room-item.active {
@@ -370,9 +371,9 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   height: 64px;
   padding: 0 20px;
   border-bottom: 1px solid var(--line-pane);
-  background: rgba(255, 255, 255, .78);
-  backdrop-filter: blur(26px) saturate(185%);
-  -webkit-backdrop-filter: blur(26px) saturate(185%);
+  background: rgba(255, 255, 255, .86);
+  backdrop-filter: blur(14px) saturate(150%);
+  -webkit-backdrop-filter: blur(14px) saturate(150%);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -445,6 +446,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   gap: 12px;
   padding: 10px 14px;
   border-radius: var(--r-msg);
+  contain: layout style;
   transition: background-color 140ms ease;
 }
 .msg-row:hover { background: var(--hover-2); box-shadow: none; }
@@ -487,6 +489,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   font-size: var(--fs-meta);
   color: var(--subtle);
 }
+/* Avoid backdrop-filter on per-row hidden toolbars (prevents 50+ blur passes per scroll frame) */
 .msg-tools {
   position: absolute;
   top: 6px;
@@ -496,14 +499,12 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   gap: 2px;
   padding: 3px 4px;
   border-radius: 9999px;
-  background: var(--glass-bg-elevated);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: rgba(255, 255, 255, .96);
   box-shadow: var(--glass-rim), var(--glass-shadow);
   opacity: 0;
   pointer-events: none;
   transform: translateY(-2px) scale(.96);
-  transition: opacity 160ms ease, transform 220ms var(--ease-press);
+  transition: opacity 150ms ease, transform 200ms var(--ease-press);
 }
 .msg-row:hover .msg-tools,
 .msg-row:focus-within .msg-tools,
@@ -1073,18 +1074,18 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   padding-top: 0;
 }
 
-/* Luminous Apple Photos Liquid Glass Lightbox (light-mode frosted vibrancy) */
+/* Luminous Apple Photos Liquid Glass Lightbox (tuned 18px blur for high-FPS Retina) */
 .lightbox {
   position: fixed;
   inset: 0;
   z-index: 50;
   background: radial-gradient(
     ellipse at 50% 42%,
-    rgba(255, 255, 255, .86) 0%,
-    rgba(244, 246, 250, .82) 100%
+    rgba(255, 255, 255, .90) 0%,
+    rgba(244, 246, 250, .86) 100%
   );
-  backdrop-filter: blur(48px) saturate(190%) brightness(1.03);
-  -webkit-backdrop-filter: blur(48px) saturate(190%) brightness(1.03);
+  backdrop-filter: blur(18px) saturate(150%);
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1244,7 +1245,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   height: 20px;
   border-radius: 999px;
   background: linear-gradient(180deg, rgba(255, 255, 255, .98), rgba(246, 246, 243, .88));
-  backdrop-filter: url(#wx-liquid-glass) blur(6px);
+  background: #FFFFFF;
   box-shadow: inset 0 1px 0 #fff, 0 2px 6px rgba(17, 17, 16, .24);
   transition: transform 420ms var(--ease-spring), width 260ms var(--ease-press);
 }

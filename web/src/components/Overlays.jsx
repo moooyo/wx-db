@@ -34,7 +34,7 @@ import {
 } from '../lib/api';
 import { Avatar, KindChip } from './Motion';
 import { TagAutocomplete } from './Controls';
-import { ensureLiquidGlassFilter, prefersReducedMotion } from '../lib/liquidGlass';
+import { prefersReducedMotion } from '../lib/liquidGlass';
 
 // ---- Primary Navigation Rail (with spring-physics Liquid Glass Lens) ----
 
@@ -58,10 +58,6 @@ export function Rail({ active, onLogout }) {
     0,
     NAV_ITEMS.findIndex((it) => it.key === active)
   );
-
-  useEffect(() => {
-    ensureLiquidGlassFilter();
-  }, []);
 
   useLayoutEffect(() => {
     const lens = lensRef.current;
@@ -328,10 +324,13 @@ export function Lightbox({ media, onClose, onLocate }) {
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
   const [liveMode, setLiveMode] = useState(false);
+  const imgRef = useRef(null);
+  const panRef = useRef({ x: 0, y: 0 });
   const dragRef = useRef({ active: false, startX: 0, startY: 0, baseX: 0, baseY: 0, moved: false });
 
   useEffect(() => {
     setZoom(1);
+    panRef.current = { x: 0, y: 0 };
     setPan({ x: 0, y: 0 });
     setLiveMode(false);
   }, [media?.sha256, media?.liveVideoSha256]);
@@ -339,7 +338,10 @@ export function Lightbox({ media, onClose, onLocate }) {
   const applyZoom = (next) => {
     const clamped = Math.max(1, Math.min(4, Number(next.toFixed(2))));
     setZoom(clamped);
-    if (clamped <= 1.01) setPan({ x: 0, y: 0 });
+    if (clamped <= 1.01) {
+      panRef.current = { x: 0, y: 0 };
+      setPan({ x: 0, y: 0 });
+    }
   };
 
   useEffect(() => {
@@ -409,6 +411,7 @@ export function Lightbox({ media, onClose, onLocate }) {
           <video key={videoSrc} src={videoSrc} controls autoPlay loop={hasLive && liveMode} playsInline />
         ) : (
           <img
+            ref={imgRef}
             src={src}
             alt={media.alt || '原图预览'}
             draggable={false}
@@ -432,8 +435,8 @@ export function Lightbox({ media, onClose, onLocate }) {
                 active: true,
                 startX: e.clientX,
                 startY: e.clientY,
-                baseX: pan.x,
-                baseY: pan.y,
+                baseX: panRef.current.x,
+                baseY: panRef.current.y,
                 moved: false,
               };
               setDragging(true);
@@ -445,20 +448,24 @@ export function Lightbox({ media, onClose, onLocate }) {
               const dy = e.clientY - dg.startY;
               if (Math.abs(dx) > 3 || Math.abs(dy) > 3) dg.moved = true;
               const maxPan = (zoom - 1) * 460;
-              setPan({
-                x: Math.max(-maxPan, Math.min(maxPan, dg.baseX + dx)),
-                y: Math.max(-maxPan, Math.min(maxPan, dg.baseY + dy)),
-              });
+              const nx = Math.max(-maxPan, Math.min(maxPan, dg.baseX + dx));
+              const ny = Math.max(-maxPan, Math.min(maxPan, dg.baseY + dy));
+              panRef.current = { x: nx, y: ny };
+              if (imgRef.current) {
+                imgRef.current.style.transform = `translate3d(${nx.toFixed(1)}px, ${ny.toFixed(1)}px, 0) scale(${zoom})`;
+              }
             }}
             onPointerUp={(e) => {
               if (!dragRef.current.active) return;
               dragRef.current.active = false;
               setDragging(false);
+              setPan({ ...panRef.current });
               e.currentTarget.releasePointerCapture?.(e.pointerId);
             }}
             onPointerCancel={() => {
               dragRef.current.active = false;
               setDragging(false);
+              setPan({ ...panRef.current });
             }}
           />
         )}

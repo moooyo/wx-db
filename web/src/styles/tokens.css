@@ -29,10 +29,10 @@
   --line-inner: rgba(60, 60, 67, .065);
   --line-soft: rgba(60, 60, 67, .075);
 
-  /* Liquid Glass Materials (floating controls & navigation layer only) */
-  --glass-bg: rgba(255, 255, 255, .74);
-  --glass-bg-elevated: rgba(255, 255, 255, .84);
-  --glass-blur: blur(32px) saturate(195%) brightness(1.03);
+  /* Liquid Glass Materials (floating controls & navigation layer only; tuned 18px blur for 60/120fps) */
+  --glass-bg: rgba(255, 255, 255, .78);
+  --glass-bg-elevated: rgba(255, 255, 255, .86);
+  --glass-blur: blur(18px) saturate(165%);
   --glass-rim:
     inset 0 1.5px 0 rgba(255, 255, 255, .98),
     inset 0 -0.5px 0 rgba(255, 255, 255, .55),

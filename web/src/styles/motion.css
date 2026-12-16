@@ -15,9 +15,7 @@
   display: flex;
   padding: 4px;
   border-radius: var(--r-ctl);
-  background: rgba(242, 244, 247, .82);
-  backdrop-filter: blur(22px) saturate(160%);
-  -webkit-backdrop-filter: blur(22px) saturate(160%);
+  background: rgba(242, 244, 247, .88);
   box-shadow:
     inset 0 1px 1.5px rgba(15, 23, 42, .04),
     inset 0 0 0 0.5px rgba(15, 23, 42, .06);
@@ -47,18 +45,15 @@
 .lens {
   position: absolute;
   border-radius: var(--r-tok);
-  /* Clean luminous Apple Liquid Glass droplet without muddy dark rim */
+  /* Clean luminous Apple Liquid Glass droplet (no nested backdrop-filter pass) */
   background: linear-gradient(
     180deg,
-    rgba(255, 255, 255, .96) 0%,
-    rgba(255, 255, 255, .86) 60%,
-    rgba(255, 255, 255, .94) 100%
+    rgba(255, 255, 255, .98) 0%,
+    rgba(255, 255, 255, .92) 60%,
+    rgba(255, 255, 255, .96) 100%
   );
-  backdrop-filter: blur(18px) saturate(180%) brightness(1.03);
-  -webkit-backdrop-filter: blur(18px) saturate(180%) brightness(1.03);
   box-shadow: var(--glass-pill-shadow);
   pointer-events: none;
-  will-change: transform;
   transform-origin: center center;
   overflow: hidden;
   z-index: 2;
@@ -158,12 +153,9 @@
   width: 52px;
   height: 54px;
   border-radius: 18px;
-  background: var(--glass-bg-elevated);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: #FFFFFF;
   box-shadow: var(--glass-pill-shadow);
   pointer-events: none;
-  will-change: transform;
   z-index: 0;
 }
 .rail-item {
@@ -223,10 +215,9 @@
 .sheen {
   position: relative;
   overflow: hidden;
-  will-change: transform;
   transition:
-    transform 360ms var(--ease-spring),
-    box-shadow 320ms var(--ease-glide);
+    transform 300ms var(--ease-spring),
+    box-shadow 260ms var(--ease-glide);
 }
 /* Cursor-tracked optical surface & rim reflection */
 .sheen::before {
@@ -237,12 +228,12 @@
   pointer-events: none;
   opacity: 0;
   background: radial-gradient(
-    260px circle at var(--sheen-x, 50%) var(--sheen-y, 50%),
-    rgba(255, 255, 255, .58) 0%,
-    rgba(213, 235, 221, .22) 32%,
+    240px circle at var(--sheen-x, 50%) var(--sheen-y, 50%),
+    rgba(255, 255, 255, .56) 0%,
+    rgba(var(--accent-rgb), .12) 34%,
     transparent 68%
   );
-  transition: opacity 280ms var(--ease-glide);
+  transition: opacity 240ms var(--ease-glide);
   z-index: 2;
 }
 /* Dual-band narrow optical beam sweep */
@@ -264,11 +255,12 @@
   z-index: 3;
 }
 .sheen:hover {
+  will-change: transform;
   transform: translateY(-2px);
   box-shadow:
-    inset 0 0 0 1px rgba(17, 17, 16, .22),
-    inset 0 1px 0 rgba(255, 255, 255, .9),
-    0 20px 38px -22px rgba(17, 17, 16, .38);
+    inset 0 0 0 1px rgba(60, 60, 67, .14),
+    inset 0 1px 0 rgba(255, 255, 255, .95),
+    0 16px 32px -18px rgba(0, 0, 0, .18);
 }
 .sheen:hover::before {
   opacity: 1;

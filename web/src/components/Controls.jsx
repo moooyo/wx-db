@@ -18,7 +18,7 @@ import {
   FileCode2,
 } from 'lucide-preact';
 import { apiJson } from '../lib/api';
-import { ensureLiquidGlassFilter, prefersReducedMotion } from '../lib/liquidGlass';
+import { prefersReducedMotion } from '../lib/liquidGlass';
 
 // ============================================================================
 // 1. PillCombobox (clean-room, ref: motion-pill-combobox)
@@ -416,7 +416,9 @@ export function GlassLoupeBars({
 }) {
   const stageRef = useRef(null);
   const loupeRef = useRef(null);
-  const [lensPos, setLensPos] = useState(null); // normalized 0..1 across stage, or null
+  const barRefs = useRef([]);
+  const rectRef = useRef(null);
+  const [loupeVisible, setLoupeVisible] = useState(false);
   const [hoverIdx, setHoverIdx] = useState(-1);
   const targetXRef = useRef(0.5);
   const curXRef = useRef(0.5);
@@ -428,11 +430,32 @@ export function GlassLoupeBars({
   const maxCount = Math.max(1, ...months.map((m) => m.count || 0));
 
   useEffect(() => {
-    ensureLiquidGlassFilter();
     return () => {
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
     };
   }, []);
+
+  // Direct DOM Gaussian magnification (zero React re-renders per animation frame)
+  const paintBars = (normOrNull) => {
+    const n = months.length;
+    for (let i = 0; i < n; i++) {
+      const bar = barRefs.current[i];
+      if (!bar) continue;
+      const cnt = months[i]?.count || 0;
+      if (normOrNull == null) {
+        bar.style.transform = 'scale(1, 1)';
+        bar.style.opacity = cnt === 0 ? '0.45' : '0.72';
+      } else {
+        const centerNorm = (i + 0.5) / n;
+        const dist = Math.abs(centerNorm - normOrNull);
+        const mag = Math.exp(-(dist * dist) / (2 * 0.085 * 0.085));
+        const scaleY = 1 + mag * (cnt > 0 ? 0.34 : 0.15);
+        const scaleX = 1 + mag * 0.16;
+        bar.style.transform = `scale(${scaleX.toFixed(3)}, ${scaleY.toFixed(3)})`;
+        bar.style.opacity = cnt === 0 ? '0.45' : (0.68 + mag * 0.32).toFixed(3);
+      }
+    }
+  };
 
   const driveSpring = () => {
     if (rafRef.current) return;
@@ -453,9 +476,9 @@ export function GlassLoupeBars({
       }
 
       const norm = Math.max(0, Math.min(1, curXRef.current));
-      setLensPos(activeRef.current ? norm : null);
+      paintBars(activeRef.current ? norm : null);
       if (loupeRef.current && stageRef.current) {
-        const w = stageRef.current.clientWidth;
+        const w = rectRef.current?.width || stageRef.current.clientWidth;
         const px = norm * w;
         const stretch = 1 + Math.min(0.14, Math.abs(velXRef.current) * 0.045);
         loupeRef.current.style.transform = `translate3d(${px.toFixed(1)}px, 0, 0) translateX(-50%) scaleX(${stretch.toFixed(3)})`;
@@ -479,18 +502,28 @@ export function GlassLoupeBars({
   const updatePointer = (clientX) => {
     const el = stageRef.current;
     if (!el || months.length === 0) return -1;
-    const rect = el.getBoundingClientRect();
+    const rect = rectRef.current || el.getBoundingClientRect();
+    rectRef.current = rect;
     const norm = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
     const idx = Math.min(months.length - 1, Math.max(0, Math.floor(norm * months.length)));
     if (!activeRef.current) {
       curXRef.current = norm;
       velXRef.current = 0;
+      setLoupeVisible(true);
     }
     activeRef.current = true;
     targetXRef.current = norm;
-    setHoverIdx(idx);
+    setHoverIdx((prev) => (prev === idx ? prev : idx));
     driveSpring();
     return idx;
+  };
+
+  const resetLoupe = () => {
+    activeRef.current = false;
+    rectRef.current = null;
+    setLoupeVisible(false);
+    setHoverIdx(-1);
+    paintBars(null);
   };
 
   const focusedItem = hoverIdx >= 0 ? months[hoverIdx] : null;
@@ -498,8 +531,11 @@ export function GlassLoupeBars({
   return (
     <div
       ref={stageRef}
-      class={`glb-stage ${lensPos != null ? 'loupe-on' : ''}`}
-      onPointerEnter={(e) => updatePointer(e.clientX)}
+      class={`glb-stage ${loupeVisible ? 'loupe-on' : ''}`}
+      onPointerEnter={(e) => {
+        rectRef.current = e.currentTarget.getBoundingClientRect();
+        updatePointer(e.clientX);
+      }}
       onPointerMove={(e) => {
         if (dragRef.current.down && Math.abs(e.clientX - dragRef.current.startX) > 6) {
           dragRef.current.moved = true;
@@ -508,13 +544,12 @@ export function GlassLoupeBars({
       }}
       onPointerLeave={() => {
         if (dragRef.current.down) return;
-        activeRef.current = false;
-        setLensPos(null);
-        setHoverIdx(-1);
+        resetLoupe();
       }}
       onPointerDown={(e) => {
         if (e.button !== 0) return;
         e.currentTarget.setPointerCapture?.(e.pointerId);
+        rectRef.current = e.currentTarget.getBoundingClientRect();
         dragRef.current = { down: true, startX: e.clientX, moved: false };
         updatePointer(e.clientX);
       }}
@@ -531,15 +566,13 @@ export function GlassLoupeBars({
       }}
       onPointerCancel={() => {
         dragRef.current.down = false;
-        activeRef.current = false;
-        setLensPos(null);
-        setHoverIdx(-1);
+        resetLoupe();
       }}
     >
       {/* Floating frosted optical loupe & readout */}
       <div
         ref={loupeRef}
-        class={`glb-loupe ${lensPos != null ? 'visible' : ''}`}
+        class={`glb-loupe ${loupeVisible ? 'visible' : ''}`}
         aria-hidden="true"
       >
         {focusedItem && (
@@ -555,15 +588,6 @@ export function GlassLoupeBars({
       <div class="glb-bars">
         {months.map((m, idx) => {
           const baseH = m.count > 0 ? Math.max(10, Math.round((m.count / maxCount) * 64)) : 3;
-          const centerNorm = (idx + 0.5) / months.length;
-          // Gaussian optical magnification centered on the loupe lens
-          let mag = 0;
-          if (lensPos != null) {
-            const dist = Math.abs(centerNorm - lensPos);
-            mag = Math.exp(-(dist * dist) / (2 * 0.085 * 0.085));
-          }
-          const scaleY = 1 + mag * (m.count > 0 ? 0.34 : 0.15);
-          const scaleX = 1 + mag * 0.16;
           const active = activeMonth === m.ym;
           const isHot = idx === hoverIdx;
 
@@ -583,11 +607,13 @@ export function GlassLoupeBars({
               }}
             >
               <span
+                ref={(el) => {
+                  barRefs.current[idx] = el;
+                }}
                 class="glb-bar"
                 style={{
                   height: `${baseH}px`,
-                  transform: `scale(${scaleX.toFixed(3)}, ${scaleY.toFixed(3)})`,
-                  opacity: m.count === 0 ? 0.45 : 0.68 + mag * 0.32,
+                  opacity: m.count === 0 ? 0.45 : 0.72,
                 }}
               />
               <span class="glb-label mono">{m.label}</span>
@@ -800,31 +826,53 @@ function estimateReadingMinutes(html) {
 }
 
 export function ReadingTimeBar({ scrollRef, title, publisher, html }) {
-  const [progress, setProgress] = useState(0);
   const [visible, setVisible] = useState(false);
+  const ringRef = useRef(null);
+  const timeRef = useRef(null);
+  const pctRef = useRef(null);
 
   const totalMins = useMemo(() => estimateReadingMinutes(html), [html]);
+  const r = 9;
+  const circ = 2 * Math.PI * r;
 
+  // RAF-coalesced direct DOM updates (zero React re-renders while scrolling!)
   useEffect(() => {
     const el = scrollRef?.current;
     if (!el) return;
-    const onScroll = () => {
+    let rafId = null;
+
+    const update = () => {
+      rafId = null;
       const top = el.scrollTop;
       const max = Math.max(1, el.scrollHeight - el.clientHeight);
       const pct = Math.max(0, Math.min(1, top / max));
-      setProgress(pct);
-      setVisible(top > 96 && el.scrollHeight > el.clientHeight + 120);
-    };
-    onScroll();
-    el.addEventListener('scroll', onScroll, { passive: true });
-    return () => el.removeEventListener('scroll', onScroll);
-  }, [scrollRef, html, title]);
+      const pctInt = Math.round(pct * 100);
+      const remainMins = Math.max(0, Math.ceil(totalMins * (1 - pct)));
+      const show = top > 96 && el.scrollHeight > el.clientHeight + 120;
 
-  const remainMins = Math.max(0, Math.ceil(totalMins * (1 - progress)));
-  const pctInt = Math.round(progress * 100);
-  const r = 9;
-  const circ = 2 * Math.PI * r;
-  const dashOffset = circ * (1 - progress);
+      if (ringRef.current) {
+        ringRef.current.style.strokeDashoffset = (circ * (1 - pct)).toFixed(2);
+      }
+      if (timeRef.current) {
+        timeRef.current.textContent = pctInt >= 98 ? '已读完' : `余 ${Math.max(1, remainMins)} 分钟`;
+      }
+      if (pctRef.current) {
+        pctRef.current.textContent = `${pctInt}%`;
+      }
+      setVisible((prev) => (prev === show ? prev : show));
+    };
+
+    const onScroll = () => {
+      if (!rafId) rafId = requestAnimationFrame(update);
+    };
+
+    update();
+    el.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      el.removeEventListener('scroll', onScroll);
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [scrollRef, html, title, totalMins, circ]);
 
   return (
     <div class={`rtb-wrap ${visible ? 'visible' : ''}`} aria-hidden={!visible}>
@@ -832,12 +880,13 @@ export function ReadingTimeBar({ scrollRef, title, publisher, html }) {
         <svg class="rtb-ring" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">
           <circle class="rtb-ring-bg" cx="12" cy="12" r={r} />
           <circle
+            ref={ringRef}
             class="rtb-ring-fg"
             cx="12"
             cy="12"
             r={r}
             strokeDasharray={circ.toFixed(2)}
-            strokeDashoffset={dashOffset.toFixed(2)}
+            strokeDashoffset={circ.toFixed(2)}
           />
         </svg>
 
@@ -850,10 +899,10 @@ export function ReadingTimeBar({ scrollRef, title, publisher, html }) {
 
         <span class="rtb-time mono">
           <Clock size={12} aria-hidden="true" />
-          {pctInt >= 98 ? '已读完' : `余 ${Math.max(1, remainMins)} 分钟`}
+          <span ref={timeRef}>{`余 ${totalMins} 分钟`}</span>
         </span>
 
-        <span class="rtb-pct mono">{pctInt}%</span>
+        <span ref={pctRef} class="rtb-pct mono">0%</span>
 
         <button
           type="button"
