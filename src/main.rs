@@ -356,6 +356,12 @@ enum WechatCmd {
         /// Stop cleanly after emitting this many events (omit to run until Ctrl-C / SIGTERM).
         #[arg(long)]
         max_events: Option<usize>,
+        /// Merged periodic catch-up sync interval in seconds (`0` disables, default 1800s).
+        #[arg(long, default_value_t = 1800)]
+        sync_interval_secs: u64,
+        /// Fallback safety poll interval in milliseconds when FSEvents/inotify watcher is active (default 5000ms).
+        #[arg(long, default_value_t = 5000)]
+        idle_poll_ms: u64,
     },
     /// Read-only diagnostic inspecting an unencrypted iOS Finder backup for WeChat data.
     IosDoctor {
@@ -644,251 +650,35 @@ async fn main() -> Result<()> {
                 flush_secs,
                 poll_ms,
                 max_events,
+                sync_interval_secs,
+                idle_poll_ms,
             } => {
                 let raw_key = wechat::keychain::load_key(&account)?;
-                let source_batch = spool
-                    .as_deref()
-                    .and_then(wechat::realtime::RealtimeCollector::load_source_batch_readonly);
-                let mut collector = wechat::realtime::RealtimeCollector::open(
-                    wechat::realtime::RealtimeOptions {
-                        wechat_dir,
-                        wxid,
-                        source_batch,
-                        replay_since_ts: None,
-                    },
-                    raw_key,
-                )?;
-                let interval = std::time::Duration::from_millis(poll_ms.max(50));
-                let stdout = io::stdout();
-
-                #[cfg(unix)]
-                let mut sigterm = tokio::signal::unix::signal(
-                    tokio::signal::unix::SignalKind::terminate(),
-                )?;
-
-                let server = server
+                let server_url = server
                     .or_else(|| std::env::var("WX_DB_SERVER_URL").ok())
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
-
-                if let Some(server_url) = server {
-                    let spool_dir = spool.unwrap_or_else(|| std::env::temp_dir().join("wx-db-spool"));
-                    let mut cfg = wechat::spool::MemorySpoolConfig::new(spool_dir);
-                    cfg.max_mem_bytes = max_mem_mb.max(4) * 1024 * 1024;
-                    cfg.spill_after_ms = (spill_after_secs.max(5) as i64) * 1000;
-                    cfg.flush_interval_ms = (flush_secs.max(1) as i64) * 1000;
-                    let mut mem_spool = wechat::spool::MemorySpool::new(cfg);
-                    let resolved_token =
-                        wechat::keychain::resolve_sync_token(sync_token.as_deref());
-                    let mut transport =
-                        wechat::spool::HttpSyncTransport::new(&server_url, &resolved_token)?;
-
-                    let emit_status = |kind: &str,
-                                       spool: &wechat::spool::MemorySpool,
-                                       col: &wechat::realtime::RealtimeCollector,
-                                       flush: Option<&wechat::spool::FlushOutcome>|
-                     -> Result<()> {
-                        let line = serde_json::json!({
-                            "type": kind,
-                            "ts_ms": wx_db::db::now_ms(),
-                            "message_shards": col.message_shard_count(),
-                            "media_shards": col.media_shard_count(),
-                            "pending_media": col.pending_media_count(),
-                            "pending_voices": col.pending_voice_count(),
-                            "spool": spool.stats(),
-                            "flush": flush,
-                        });
-                        let mut out = stdout.lock();
-                        serde_json::to_writer(&mut out, &line)?;
-                        writeln!(out)?;
-                        out.flush()?;
-                        Ok(())
-                    };
-
-                    emit_status("ready", &mem_spool, &collector, None)?;
-                    let mut last_heartbeat_ms = wx_db::db::now_ms();
-                    let mut captured = 0usize;
-                    let mut inflight: Option<(
-                        std::sync::Arc<wechat::spool::PendingDelivery>,
-                        tokio::task::JoinHandle<wechat::spool::DeliveryResult>,
-                    )> = None;
-
-                    loop {
-                        let now = wx_db::db::now_ms();
-                        let mut flushed_this_tick = false;
-                        if inflight.as_ref().is_some_and(|(_, h)| h.is_finished()) {
-                            if let Some((arc_delivery, handle)) = inflight.take() {
-                                match handle.await {
-                                    Ok(res) => {
-                                        let delivery = std::sync::Arc::try_unwrap(arc_delivery)
-                                            .unwrap_or_else(|a| (*a).clone());
-                                        let outcome =
-                                            mem_spool.complete_delivery(delivery, res, now)?;
-                                        emit_status(
-                                            "flush",
-                                            &mem_spool,
-                                            &collector,
-                                            Some(&outcome),
-                                        )?;
-                                        last_heartbeat_ms = now;
-                                        flushed_this_tick = true;
-                                    }
-                                    Err(err) => {
-                                        eprintln!(
-                                            "wx-db watch delivery worker panicked (requeuing): {err}"
-                                        );
-                                        mem_spool.requeue_delivery_ref(&arc_delivery, now);
-                                    }
-                                }
-                            }
-                        }
-
-                        let events = match collector.poll_once() {
-                            Ok(ev) => ev,
-                            Err(err) => {
-                                // Never crash out of `watch` on transient concurrent WeChat WAL/DB
-                                // checkpoint errors — keep RAM spool intact and retry next tick.
-                                eprintln!("wx-db watch poll warning (retrying): {err:#}");
-                                Vec::new()
-                            }
-                        };
-                        let now = wx_db::db::now_ms();
-                        let mut spilled_in_push = false;
-                        let captured_this_tick = events.len();
-                        for ev in events {
-                            if mem_spool.push_event(ev, now)? {
-                                spilled_in_push = true;
-                            }
-                            captured += 1;
-                        }
-
-                        if inflight.is_none() {
-                            if let Some(delivery) = mem_spool.take_delivery(now, false) {
-                                let arc_delivery = std::sync::Arc::new(delivery);
-                                let worker_delivery = std::sync::Arc::clone(&arc_delivery);
-                                let mut tx = transport.clone();
-                                let handle = tokio::task::spawn_blocking(move || {
-                                    wechat::spool::execute_delivery(&mut tx, &worker_delivery)
-                                });
-                                inflight = Some((arc_delivery, handle));
-                            }
-                        }
-
-                        if !flushed_this_tick {
-                            if spilled_in_push || captured_this_tick > 0 {
-                                emit_status("capture", &mem_spool, &collector, None)?;
-                                last_heartbeat_ms = now;
-                            } else if now - last_heartbeat_ms >= 15_000 {
-                                emit_status("heartbeat", &mem_spool, &collector, None)?;
-                                last_heartbeat_ms = now;
-                            }
-                        }
-
-                        let hit_max = max_events.is_some_and(|lim| captured >= lim);
-                        let stop_by_signal = if hit_max {
-                            false
-                        } else {
-                            #[cfg(unix)]
-                            {
-                                tokio::select! {
-                                    _ = tokio::signal::ctrl_c() => true,
-                                    _ = sigterm.recv() => true,
-                                    _ = tokio::time::sleep(interval) => false,
-                                }
-                            }
-                            #[cfg(not(unix))]
-                            {
-                                tokio::select! {
-                                    _ = tokio::signal::ctrl_c() => true,
-                                    _ = tokio::time::sleep(interval) => false,
-                                }
-                            }
-                        };
-
-                        if hit_max || stop_by_signal {
-                            if let Some((arc_delivery, handle)) = inflight.take() {
-                                let shutdown_now = wx_db::db::now_ms();
-                                match tokio::time::timeout(
-                                    std::time::Duration::from_millis(1500),
-                                    handle,
-                                )
-                                .await
-                                {
-                                    Ok(Ok(res)) => {
-                                        let delivery = std::sync::Arc::try_unwrap(arc_delivery)
-                                            .unwrap_or_else(|a| (*a).clone());
-                                        let _ = mem_spool.complete_delivery(
-                                            delivery,
-                                            res,
-                                            shutdown_now,
-                                        );
-                                    }
-                                    _ => {
-                                        // In-flight SSH/rsync did not finish within shutdown grace:
-                                        // requeue it so `spill_to_disk` persists it idempotently.
-                                        mem_spool.requeue_delivery_ref(&arc_delivery, shutdown_now);
-                                    }
-                                }
-                            }
-                            let outcome = if stop_by_signal {
-                                // Fast disk spill on SIGTERM/Ctrl-C so short OS/GUI grace windows
-                                // never SIGKILL before RAM recalls and media are persisted.
-                                mem_spool.shutdown_spill_only(wx_db::db::now_ms())?
-                            } else {
-                                mem_spool.shutdown(&mut transport, wx_db::db::now_ms())?
-                            };
-                            let _ = emit_status("shutdown", &mem_spool, &collector, Some(&outcome));
-                            break;
-                        }
-                    }
-                    return Ok(());
-                }
-
-                eprintln!(
-                    "wx-db watch ready: {} message shard(s), {} media shard(s), poll={}ms",
-                    collector.message_shard_count(),
-                    collector.media_shard_count(),
-                    poll_ms.max(50),
-                );
-                let mut emitted = 0usize;
-                loop {
-                    let events = match collector.poll_once() {
-                        Ok(ev) => ev,
-                        Err(err) => {
-                            eprintln!("wx-db watch poll warning (retrying): {err:#}");
-                            Vec::new()
-                        }
-                    };
-                    if !events.is_empty() {
-                        let mut out = stdout.lock();
-                        for ev in events {
-                            serde_json::to_writer(&mut out, &ev)?;
-                            writeln!(out)?;
-                            emitted += 1;
-                            if max_events.is_some_and(|lim| emitted >= lim) {
-                                out.flush()?;
-                                return Ok(());
-                            }
-                        }
-                        out.flush()?;
-                    }
-                    #[cfg(unix)]
-                    let stop = tokio::select! {
-                        _ = tokio::signal::ctrl_c() => true,
-                        _ = sigterm.recv() => true,
-                        _ = tokio::time::sleep(interval) => false,
-                    };
-                    #[cfg(not(unix))]
-                    let stop = tokio::select! {
-                        _ = tokio::signal::ctrl_c() => true,
-                        _ = tokio::time::sleep(interval) => false,
-                    };
-                    if stop {
-                        eprintln!("wx-db watch stopped after {emitted} event(s)");
-                        break;
-                    }
-                }
-                Ok(())
+                let resolved_token = if server_url.is_some() {
+                    wechat::keychain::resolve_sync_token(sync_token.as_deref())
+                } else {
+                    String::new()
+                };
+                wechat::realtime::run_watch(wechat::realtime::WatchConfig {
+                    wechat_dir,
+                    wxid,
+                    raw_key,
+                    spool_dir: spool,
+                    server_url,
+                    sync_token: resolved_token,
+                    max_mem_mb,
+                    spill_after_secs,
+                    flush_secs,
+                    poll_ms,
+                    max_events,
+                    sync_interval_secs,
+                    idle_poll_ms,
+                })
+                .await
             }
             WechatCmd::IosDoctor {
                 backup_dir,

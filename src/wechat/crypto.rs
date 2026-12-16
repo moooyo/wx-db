@@ -62,7 +62,7 @@ pub fn open_wal_reader_retry(
     db_path: &Path,
     raw_key: &[u8; 32],
     cache: &mut DerivedKeyCache,
-    tracked_prefixes: &[&str],
+    tracked_prefixes: Option<&[&str]>,
 ) -> Result<crate::wechat::wal_btree::WalDbReader> {
     let mut last_err = None;
     for attempt in 0..IN_MEMORY_DECRYPT_RETRIES {
@@ -87,7 +87,7 @@ fn open_decrypted_db_ro_once(
 ) -> Result<rusqlite::Connection> {
     use crate::wechat::wal_btree::{SqlValue, WalDbReader};
 
-    let mut reader = WalDbReader::open(db_path, raw_key, cache, &[])?;
+    let mut reader = WalDbReader::open(db_path, raw_key, cache, None)?;
     let mut conn = rusqlite::Connection::open_in_memory()?;
     conn.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA synchronous = OFF;")?;
 
@@ -170,12 +170,18 @@ fn open_decrypted_db_ro_once(
 }
 
 /// Cache of derived `(enc_key, mac_key)` pairs keyed by 16-byte per-DB salt.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct DerivedKeyCache {
     by_salt: HashMap<[u8; SALT_SIZE], ([u8; 32], [u8; 32])>,
 }
 
 impl DerivedKeyCache {
+    pub fn merge_from(&mut self, other: DerivedKeyCache) {
+        for (salt, keys) in other.by_salt {
+            self.by_salt.entry(salt).or_insert(keys);
+        }
+    }
+
     pub fn get_or_derive(
         &mut self,
         raw_key: &[u8; 32],

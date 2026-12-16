@@ -238,6 +238,10 @@ struct WatchStatusLine: Decodable, Equatable, Sendable {
     let pending_voices: Int
     let spool: MemorySpoolStatus
     let flush: WatchFlushOutcome?
+    let last_catchup_sync_ms: Int64?
+    let catchup_syncs: UInt64?
+    let catchup_error: String?
+    let watch_mode: String?
 }
 
 struct PendingUpgradeItem: Decodable, Identifiable, Equatable, Sendable {

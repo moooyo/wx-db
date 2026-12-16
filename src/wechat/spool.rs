@@ -295,6 +295,28 @@ impl MemorySpool {
             .is_some_and(|t| now_ms.saturating_sub(t) >= self.cfg.flush_interval_ms)
     }
 
+    /// Return the earliest timestamp (ms) at which `should_flush` will become true, or `None`
+    /// if the spool is completely idle (no pending RAM items and no disk spillover).
+    pub fn next_flush_deadline_ms(&self, now_ms: i64) -> Option<i64> {
+        if self.should_flush(now_ms) {
+            return Some(now_ms);
+        }
+        if self.has_disk_spillover {
+            return Some(self.next_retry_ms);
+        }
+        if self.records.is_empty() && self.blobs.is_empty() {
+            return None;
+        }
+        if self.has_urgent_recall
+            || self.records.len() >= self.cfg.flush_max_records
+            || self.mem_bytes >= self.cfg.flush_max_bytes
+        {
+            return Some(self.next_retry_ms);
+        }
+        self.oldest_pending_ms
+            .map(|t| t.saturating_add(self.cfg.flush_interval_ms).max(self.next_retry_ms))
+    }
+
     /// Detach the current delivery batch so it can be sent asynchronously while new WAL events
     /// keep accumulating in RAM without blocking.
     pub fn take_delivery(&mut self, now_ms: i64, force: bool) -> Option<PendingDelivery> {
@@ -572,16 +594,14 @@ impl MemorySpool {
     }
 }
 
-/// Encode `(blobs, pre-serialized JSON records)` into the framed `wx-db ingest-stream` wire format:
-/// - `B <sha256> <len>\n<raw bytes>\n`
-/// - `R <len>\n<json bytes>\n`
-/// - `E\n` (mandatory atomic commit marker)
-pub fn write_ingest_stream_raw<W: Write>(
+/// Encode borrowed `(blobs, pre-serialized JSON records)` into the framed `wx-db ingest-stream`
+/// wire format without cloning blob byte buffers.
+fn write_ingest_stream_refs<W: Write>(
     mut w: W,
-    blobs: &HashMap<String, Vec<u8>>,
+    blobs: &[(&str, &[u8])],
     records_json: &[Vec<u8>],
 ) -> Result<()> {
-    for (sha, bytes) in blobs {
+    for &(sha, bytes) in blobs {
         writeln!(w, "B {sha} {}", bytes.len())?;
         w.write_all(bytes)?;
         w.write_all(b"\n")?;
@@ -594,6 +614,22 @@ pub fn write_ingest_stream_raw<W: Write>(
     w.write_all(b"E\n")?;
     w.flush()?;
     Ok(())
+}
+
+/// Encode `(blobs, pre-serialized JSON records)` into the framed `wx-db ingest-stream` wire format:
+/// - `B <sha256> <len>\n<raw bytes>\n`
+/// - `R <len>\n<json bytes>\n`
+/// - `E\n` (mandatory atomic commit marker)
+pub fn write_ingest_stream_raw<W: Write>(
+    w: W,
+    blobs: &HashMap<String, Vec<u8>>,
+    records_json: &[Vec<u8>],
+) -> Result<()> {
+    let refs: Vec<(&str, &[u8])> = blobs
+        .iter()
+        .map(|(sha, bytes)| (sha.as_str(), bytes.as_slice()))
+        .collect();
+    write_ingest_stream_refs(w, &refs, records_json)
 }
 
 /// Convenience encoder for typed [`IngestRecord`] slices.
@@ -1070,13 +1106,26 @@ impl HttpSyncTransport {
         self.complete_chunked_upload_async(sha256).await
     }
 
-    async fn post_ingest_stream_async(
+    async fn post_ingest_stream_refs_async(
         &self,
-        blobs: &HashMap<String, Vec<u8>>,
+        blobs: &[(&str, &[u8])],
         records_json: &[Vec<u8>],
     ) -> Result<IngestStreamReport> {
-        let mut wire = Vec::new();
-        write_ingest_stream_raw(&mut wire, blobs, records_json)?;
+        let mut wire_cap = 2usize; // "E\n"
+        for &(sha, bytes) in blobs {
+            wire_cap = wire_cap
+                .saturating_add(2 + sha.len() + 1 + 20 + 1)
+                .saturating_add(bytes.len())
+                .saturating_add(1);
+        }
+        for json in records_json {
+            wire_cap = wire_cap
+                .saturating_add(2 + 20 + 1)
+                .saturating_add(json.len())
+                .saturating_add(1);
+        }
+        let mut wire = Vec::with_capacity(wire_cap);
+        write_ingest_stream_refs(&mut wire, blobs, records_json)?;
         let mut url = format!("{}/api/sync/ingest-stream", self.base_url);
         if self.no_index {
             url.push_str("?no_index=1");
@@ -1192,38 +1241,36 @@ impl SpoolTransport for HttpSyncTransport {
         records_json: &[Vec<u8>],
     ) -> Result<()> {
         self.run_async(async {
-            let mut inline_blobs: HashMap<String, Vec<u8>> = HashMap::new();
+            let mut inline_blobs: Vec<(&str, &[u8])> = Vec::new();
             if !blobs.is_empty() {
                 let all_shas: Vec<String> = blobs.keys().cloned().collect();
                 let missing = self.check_missing_blobs_async(&all_shas).await?;
 
-                let mut small_missing: Vec<(&String, &Vec<u8>)> = Vec::new();
+                let mut small_missing: Vec<(&str, &[u8])> = Vec::new();
                 let mut small_total = 0usize;
                 for sha in &missing {
-                    let Some(bytes) = blobs.get(sha) else {
+                    let Some((key, bytes)) = blobs.get_key_value(sha) else {
                         continue;
                     };
                     if (bytes.len() as u64) > self.chunked_threshold {
-                        self.upload_blob_chunked_bytes_async(sha, bytes).await?;
+                        self.upload_blob_chunked_bytes_async(key, bytes).await?;
                     } else {
                         small_total = small_total.saturating_add(bytes.len());
-                        small_missing.push((sha, bytes));
+                        small_missing.push((key.as_str(), bytes.as_slice()));
                     }
                 }
 
                 if small_total <= INLINE_STREAM_MAX_BLOB_BYTES {
-                    for (sha, bytes) in small_missing {
-                        inline_blobs.insert(sha.clone(), bytes.clone());
-                    }
+                    inline_blobs = small_missing;
                 } else {
                     for (sha, bytes) in small_missing {
-                        self.upload_blob_put_bytes_async(sha, bytes.clone()).await?;
+                        self.upload_blob_put_bytes_async(sha, bytes.to_vec()).await?;
                     }
                 }
             }
 
             if !inline_blobs.is_empty() || !records_json.is_empty() {
-                self.post_ingest_stream_async(&inline_blobs, records_json)
+                self.post_ingest_stream_refs_async(&inline_blobs, records_json)
                     .await?;
             }
             Ok(())

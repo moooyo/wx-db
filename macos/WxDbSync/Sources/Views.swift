@@ -104,15 +104,20 @@ struct MainContentView: View {
                 Text(manager.realtimeRunning ? "实时 WAL 监听中" : manager.phase.label)
                     .font(.caption.weight(.semibold))
                 if manager.realtimeRunning, let sp = manager.realtimeSpool {
-                    Text("内存 \(formatBytes(sp.mem_bytes)) · 已推 \(sp.delivered_records_total)")
+                    let modeTag = manager.realtimeWatchMode.map { " · \($0)" } ?? ""
+                    Text("内存 \(formatBytes(sp.mem_bytes)) · 已推 \(sp.delivered_records_total)\(modeTag)")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
-                } else if manager.config.autoSyncEnabled && !manager.isSyncing {
-                    Text("\(manager.secondsUntilNextSync)s 后兜底同步")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
+                } else if let nextDate = manager.nextSyncDate, manager.config.autoSyncEnabled && !manager.isSyncing {
+                    // Only ticks while this view is visible on screen; zero background wakeups.
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        let remaining = max(0, Int(nextDate.timeIntervalSince(context.date).rounded(.up)))
+                        Text("\(remaining)s 后兜底同步")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
                 } else if !manager.config.autoSyncEnabled {
                     Text("自动同步已暂停")
                         .font(.caption2)
@@ -214,7 +219,8 @@ struct OverviewScreen: View {
                         title: "实时直推 / 防撤回",
                         value: manager.realtimeSpool.map { formatInt($0.delivered_records_total) } ?? "0",
                         subtitle: manager.realtimeSpool.map {
-                            "防撤回 \($0.recalls_captured_total) · 待升阶 \(manager.queue.pendingUpgrades.count)"
+                            let catchupPart = manager.realtimeCatchupSyncs > 0 ? " · 补同步 \(manager.realtimeCatchupSyncs)" : ""
+                            return "防撤回 \($0.recalls_captured_total) · 待升阶 \(manager.queue.pendingUpgrades.count)\(catchupPart)"
                         } ?? "实时监听未启动",
                         icon: "bolt.shield.fill",
                         tint: manager.realtimeRunning ? .purple : .secondary
@@ -310,8 +316,7 @@ struct OverviewScreen: View {
             Toggle("自动同步", isOn: Binding(
                 get: { manager.config.autoSyncEnabled },
                 set: { val in
-                    manager.config.autoSyncEnabled = val
-                    manager.config.save()
+                    manager.toggleAutoSync(val)
                 }
             ))
             .toggleStyle(.switch)

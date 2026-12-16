@@ -13,11 +13,13 @@
 //! in-memory [`RealtimeBlob`]s).
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
     hash::{Hash, Hasher},
+    io::{self, Write},
     path::{Path, PathBuf},
-    time::UNIX_EPOCH,
+    sync::Arc,
+    time::{Duration, UNIX_EPOCH},
 };
 
 use anyhow::{ensure, Result};
@@ -31,10 +33,11 @@ use crate::{
     wechat::{
         crypto::DerivedKeyCache,
         extract::{
-            classify_contact_kind, decode_content_bytes, extract_appmsg_title,
-            extract_media_md5_from_packed, extract_recall_newmsgid, extract_xml_attr_md5,
-            find_matching_dbs, md5_hex, media_quality_rank, resolve_media_attachment,
-            resolve_room_id, split_group_sender, stage_macos_forwarded_media,
+            best_available_quality_for_role, classify_contact_kind, decode_content_bytes,
+            extract_appmsg_title, extract_media_md5_from_packed, extract_recall_newmsgid,
+            extract_xml_attr_md5, find_matching_dbs, md5_hex, media_quality_rank,
+            resolve_media_attachment, resolve_room_id, split_group_sender,
+            stage_macos_forwarded_media, targeted_media_candidates,
         },
         media::{decode_dat, detect_xor_tail_key, discover_v2_aes_key},
         wal_btree::{SqlValue, TableRow, TableSchema, WalDbReader},
@@ -45,8 +48,11 @@ const PENDING_MEDIA_TTL_MS: i64 = 10 * 60 * 1000;
 const PENDING_VOICE_TTL_MS: i64 = 5 * 60 * 1000;
 const MAX_RECENT_VOICES: usize = 256;
 const MAX_SEEN_FINGERPRINTS_PER_TABLE: usize = 2048;
+const MAX_HARDLINK_PATHS: usize = 4096;
+const MAX_THUMB_DIR_CACHE: usize = 256;
 const MAX_REALTIME_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const SHARD_DISCOVERY_INTERVAL_MS: i64 = 30_000;
+const FS_EVENT_COALESCE_MS: u64 = 40;
 
 /// Decoded media blob held in memory (zero temp-file writes on the collector host).
 #[derive(Debug, Clone, Serialize)]
@@ -102,13 +108,13 @@ struct RowFingerprint {
 #[derive(Debug, Default)]
 struct TableTrackState {
     high_water_local_id: i64,
-    fingerprints: HashMap<i64, RowFingerprint>,
+    fingerprints: BTreeMap<i64, RowFingerprint>,
 }
 
 struct MessageShardState {
     is_biz: bool,
     reader: WalDbReader,
-    id_to_name: HashMap<i64, String>,
+    id_to_name: Arc<HashMap<i64, String>>,
     tables: HashMap<String, TableTrackState>,
 }
 
@@ -139,7 +145,22 @@ struct PendingMedia {
     filename: Option<String>,
     current_quality: String,
     last_seen_path: Option<(PathBuf, FileSizeStamp)>,
+    added_ms: i64,
+    added_tick: u64,
+    next_probe_ms: i64,
+    probe_count: u32,
     expires_ms: i64,
+}
+
+fn next_media_backoff_ms(now: i64, added_ms: i64) -> i64 {
+    let age = now.saturating_sub(added_ms);
+    if age < 10_000 {
+        1_000
+    } else if age < 60_000 {
+        5_000
+    } else {
+        15_000
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -172,13 +193,16 @@ pub struct RealtimeCollector {
     hardlink_reader: Option<WalDbReader>,
     hardlink_dirs: HashMap<i64, String>,
     hardlink_paths: HashMap<String, Vec<PathBuf>>,
+    hardlink_path_order: VecDeque<String>,
+    thumb_dir_cache: HashMap<PathBuf, (u128, Vec<PathBuf>)>,
     media_readers: HashMap<String, WalDbReader>,
     recent_voices: HashMap<i64, Vec<u8>>,
-    recent_voice_order: std::collections::VecDeque<i64>,
+    recent_voice_order: VecDeque<i64>,
     msg_shards: HashMap<String, MessageShardState>,
     pending_voices: HashMap<i64, PendingVoice>,
     pending_media: Vec<PendingMedia>,
     last_shard_discovery_ms: i64,
+    poll_tick: u64,
 }
 
 impl RealtimeCollector {
@@ -216,13 +240,16 @@ impl RealtimeCollector {
             hardlink_reader: None,
             hardlink_dirs: HashMap::new(),
             hardlink_paths: HashMap::new(),
+            hardlink_path_order: VecDeque::new(),
+            thumb_dir_cache: HashMap::new(),
             media_readers: HashMap::new(),
             recent_voices: HashMap::new(),
-            recent_voice_order: std::collections::VecDeque::new(),
+            recent_voice_order: VecDeque::new(),
             msg_shards: HashMap::new(),
             pending_voices: HashMap::new(),
             pending_media: Vec::new(),
             last_shard_discovery_ms: started_ms,
+            poll_tick: 0,
         };
 
         collector.init_aux_readers()?;
@@ -240,6 +267,23 @@ impl RealtimeCollector {
             .and_then(|s| s.as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_string)
+    }
+
+    /// Snapshot the warm PBKDF2 derived-key cache for reuse by merged periodic catch-up sync.
+    pub fn clone_key_cache(&self) -> DerivedKeyCache {
+        self.key_cache.clone()
+    }
+
+    /// Merge newly derived PBKDF2 keys (e.g. from catch-up sync of `sns.db` / `head_image.db`)
+    /// back into the long-lived watcher cache.
+    pub fn merge_key_cache(&mut self, other: DerivedKeyCache) {
+        self.key_cache.merge_from(other);
+    }
+
+    /// Return the earliest timestamp (ms) at which any pending media item is scheduled to be
+    /// probed next, or `None` if no media items are pending.
+    pub fn next_pending_media_probe_ms(&self) -> Option<i64> {
+        self.pending_media.iter().map(|p| p.next_probe_ms).min()
     }
 
     pub fn message_shard_count(&self) -> usize {
@@ -260,6 +304,7 @@ impl RealtimeCollector {
 
     /// Perform one non-blocking incremental poll of all WAL files and targeted pending media paths.
     pub fn poll_once(&mut self) -> Result<Vec<RealtimeEvent>> {
+        self.poll_tick = self.poll_tick.wrapping_add(1);
         let now = now_ms();
         let mut events = Vec::new();
 
@@ -304,7 +349,7 @@ impl RealtimeCollector {
                 &contact_db,
                 &self.raw_key,
                 &mut self.key_cache,
-                &["contact", "chat_room"],
+                Some(&["contact", "chat_room"]),
             ) {
                 load_contacts_from_reader(&mut r, &mut self.md5_to_room, &mut self.contact_names);
                 load_md5_names_from_reader(&mut r, "chat_room", "username", &mut self.md5_to_room);
@@ -318,7 +363,7 @@ impl RealtimeCollector {
                 &session_db,
                 &self.raw_key,
                 &mut self.key_cache,
-                &["SessionTable"],
+                Some(&["SessionTable"]),
             ) {
                 load_md5_names_from_reader(
                     &mut r,
@@ -336,12 +381,12 @@ impl RealtimeCollector {
                 &hardlink_db,
                 &self.raw_key,
                 &mut self.key_cache,
-                &[
+                Some(&[
                     "dir2id",
                     "image_hardlink_info_",
                     "video_hardlink_info_",
                     "file_hardlink_info_",
-                ],
+                ]),
             ) {
                 load_dir2id_from_reader(&mut r, &mut self.hardlink_dirs);
                 self.hardlink_reader = Some(r);
@@ -373,7 +418,7 @@ impl RealtimeCollector {
                 &media_path,
                 &self.raw_key,
                 &mut self.key_cache,
-                &["VoiceInfo"],
+                Some(&["VoiceInfo"]),
             ) {
                 // On live rollover (new media_N.db created while watch is running), scan any
                 // VoiceInfo rows already written before discovery so they aren't skipped!
@@ -419,7 +464,7 @@ impl RealtimeCollector {
                 &shard_path,
                 &self.raw_key,
                 &mut self.key_cache,
-                &["Msg_", "Name2Id"],
+                Some(&["Msg_", "Name2Id"]),
             ) {
                 Ok(r) => r,
                 Err(err) if !initial => {
@@ -432,7 +477,7 @@ impl RealtimeCollector {
                 }
                 Err(err) => return Err(err),
             };
-            let id_to_name = load_name2id_from_reader(&mut reader, &mut self.md5_to_room);
+            let id_to_name = Arc::new(load_name2id_from_reader(&mut reader, &mut self.md5_to_room));
             let msg_tables: Vec<String> = reader
                 .schemas()
                 .keys()
@@ -481,7 +526,7 @@ impl RealtimeCollector {
                 tables.insert(tbl, track);
             }
 
-            let id_to_name_snap = id_to_name.clone();
+            let id_to_name_snap = Arc::clone(&id_to_name);
             self.msg_shards.insert(
                 name.clone(),
                 MessageShardState {
@@ -579,83 +624,108 @@ impl RealtimeCollector {
     }
 
     fn poll_hardlinks(&mut self) {
-        let Some(r) = self.hardlink_reader.as_mut() else {
-            return;
-        };
-        let Ok(commits) = r.poll_commits() else {
-            return;
-        };
-        for commit in commits {
-            if r.apply_commit(&commit).is_err() {
-                continue;
-            }
-            if commit.checkpoint_reset {
-                load_dir2id_from_reader(r, &mut self.hardlink_dirs);
-            }
-            for &pgno in &commit.changed_pages {
-                let Some(tbl) = r.table_for_page(pgno).map(str::to_string) else {
+        let mut new_entries: Vec<(String, PathBuf)> = Vec::new();
+        {
+            let Some(r) = self.hardlink_reader.as_mut() else {
+                return;
+            };
+            let Ok(commits) = r.poll_commits() else {
+                return;
+            };
+            for commit in commits {
+                if r.apply_commit(&commit).is_err() {
                     continue;
-                };
-                if tbl.eq_ignore_ascii_case("dir2id") {
+                }
+                if commit.checkpoint_reset {
                     load_dir2id_from_reader(r, &mut self.hardlink_dirs);
-                    continue;
                 }
-                if !(tbl.starts_with("image_hardlink_info_")
-                    || tbl.starts_with("video_hardlink_info_")
-                    || tbl.starts_with("file_hardlink_info_"))
-                {
-                    continue;
-                }
-                let Some(schema) = r.schema(&tbl).cloned() else {
-                    continue;
-                };
-                let Ok(rows) = r.read_leaf_page_rows(pgno, &schema) else {
-                    continue;
-                };
-                let md5_col = schema.col_index("md5");
-                let fname_col = schema.col_index("file_name");
-                let d1_col = schema.col_index("dir1");
-                let d2_col = schema.col_index("dir2");
-                for row in rows {
-                    let Some(md5) = row.get(md5_col).and_then(SqlValue::as_str) else {
+                for &pgno in &commit.changed_pages {
+                    let Some(tbl) = r.table_for_page(pgno).map(str::to_string) else {
                         continue;
                     };
-                    let Some(fname) = row.get(fname_col).and_then(SqlValue::as_str) else {
+                    if tbl.eq_ignore_ascii_case("dir2id") {
+                        load_dir2id_from_reader(r, &mut self.hardlink_dirs);
+                        continue;
+                    }
+                    if !(tbl.starts_with("image_hardlink_info_")
+                        || tbl.starts_with("video_hardlink_info_")
+                        || tbl.starts_with("file_hardlink_info_"))
+                    {
+                        continue;
+                    }
+                    let Some(schema) = r.schema(&tbl).cloned() else {
                         continue;
                     };
-                    let d1 = row
-                        .get(d1_col)
-                        .and_then(SqlValue::as_i64)
-                        .and_then(|id| self.hardlink_dirs.get(&id));
-                    let d2 = row
-                        .get(d2_col)
-                        .and_then(SqlValue::as_i64)
-                        .and_then(|id| self.hardlink_dirs.get(&id));
-                    let mut rel = self.wechat_dir.join("msg");
-                    if tbl.starts_with("image_") {
-                        rel = rel.join("attach");
-                    } else if tbl.starts_with("video_") {
-                        rel = rel.join("video");
-                    } else {
-                        rel = rel.join("file");
-                    }
-                    if let Some(s) = d1 {
-                        rel = rel.join(s);
-                    }
-                    if let Some(s) = d2 {
-                        rel = rel.join(s);
-                    }
-                    let key = md5.to_ascii_lowercase();
-                    let entry = self.hardlink_paths.entry(key).or_default();
-                    if tbl.starts_with("image_") {
-                        let p = rel.join("Img").join(fname);
-                        if !entry.contains(&p) {
-                            entry.push(p);
+                    let Ok(rows) = r.read_leaf_page_rows(pgno, &schema) else {
+                        continue;
+                    };
+                    let md5_col = schema.col_index("md5");
+                    let fname_col = schema.col_index("file_name");
+                    let d1_col = schema.col_index("dir1");
+                    let d2_col = schema.col_index("dir2");
+                    for row in rows {
+                        let Some(md5) = row.get(md5_col).and_then(SqlValue::as_str) else {
+                            continue;
+                        };
+                        let Some(fname) = row.get(fname_col).and_then(SqlValue::as_str) else {
+                            continue;
+                        };
+                        let d1 = row
+                            .get(d1_col)
+                            .and_then(SqlValue::as_i64)
+                            .and_then(|id| self.hardlink_dirs.get(&id));
+                        let d2 = row
+                            .get(d2_col)
+                            .and_then(SqlValue::as_i64)
+                            .and_then(|id| self.hardlink_dirs.get(&id));
+                        let mut rel = self.wechat_dir.join("msg");
+                        if tbl.starts_with("image_") {
+                            rel = rel.join("attach");
+                        } else if tbl.starts_with("video_") {
+                            rel = rel.join("video");
+                        } else {
+                            rel = rel.join("file");
                         }
+                        if let Some(s) = d1 {
+                            rel = rel.join(s);
+                        }
+                        if let Some(s) = d2 {
+                            rel = rel.join(s);
+                        }
+                        let key = md5.to_ascii_lowercase();
+                        if tbl.starts_with("image_") {
+                            new_entries.push((key.clone(), rel.join("Img").join(fname)));
+                        }
+                        new_entries.push((key, rel.join(fname)));
                     }
-                    let p = rel.join(fname);
-                    if !entry.contains(&p) {
-                        entry.push(p);
+                }
+            }
+        }
+
+        let mut touched_md5s: HashSet<String> = HashSet::new();
+        for (key, path) in new_entries {
+            if !self.hardlink_paths.contains_key(&key) {
+                while self.hardlink_paths.len() >= MAX_HARDLINK_PATHS {
+                    if let Some(evict) = self.hardlink_path_order.pop_front() {
+                        self.hardlink_paths.remove(&evict);
+                    } else {
+                        break;
+                    }
+                }
+                self.hardlink_path_order.push_back(key.clone());
+            }
+            let entry = self.hardlink_paths.entry(key.clone()).or_default();
+            if !entry.contains(&path) {
+                entry.push(path);
+                touched_md5s.insert(key);
+            }
+        }
+        // Immediately wake any pending media items whose MD5 just appeared in hardlink.db-wal.
+        if !touched_md5s.is_empty() {
+            for pm in &mut self.pending_media {
+                if let Some(ref md5) = pm.media_md5 {
+                    if touched_md5s.contains(&md5.to_ascii_lowercase()) {
+                        pm.next_probe_ms = 0;
                     }
                 }
             }
@@ -831,7 +901,8 @@ impl RealtimeCollector {
                                 || st.reader.table_for_page(p) == Some("Name2Id")
                         });
                 if name2id_touched {
-                    st.id_to_name = load_name2id_from_reader(&mut st.reader, &mut self.md5_to_room);
+                    st.id_to_name =
+                        Arc::new(load_name2id_from_reader(&mut st.reader, &mut self.md5_to_room));
                 }
 
                 // Register any brand-new Msg_* tables created after startup.
@@ -902,7 +973,7 @@ impl RealtimeCollector {
                     }
                 }
 
-                id_to_name_snapshot = st.id_to_name.clone();
+                id_to_name_snapshot = Arc::clone(&st.id_to_name);
             }
 
             // Sort rows in chronological order within the commit.
@@ -930,9 +1001,7 @@ impl RealtimeCollector {
                     if track.fingerprints.len() >= MAX_SEEN_FINGERPRINTS_PER_TABLE
                         && !track.fingerprints.contains_key(&parsed.local_id)
                     {
-                        if let Some(&min_k) = track.fingerprints.keys().min() {
-                            track.fingerprints.remove(&min_k);
-                        }
+                        track.fingerprints.pop_first();
                     }
                     track.fingerprints.insert(parsed.local_id, fp);
 
@@ -1117,6 +1186,10 @@ impl RealtimeCollector {
                         filename: None,
                         current_quality: att.quality.clone(),
                         last_seen_path: None,
+                        added_ms: now,
+                        added_tick: self.poll_tick,
+                        next_probe_ms: 0,
+                        probe_count: 0,
                         expires_ms: now + PENDING_MEDIA_TTL_MS,
                     });
                 }
@@ -1188,6 +1261,10 @@ impl RealtimeCollector {
                             filename: Some(fname),
                             current_quality: "none".into(),
                             last_seen_path: None,
+                            added_ms: now,
+                            added_tick: self.poll_tick,
+                            next_probe_ms: 0,
+                            probe_count: 0,
                             expires_ms: now + PENDING_MEDIA_TTL_MS,
                         });
                     }
@@ -1373,8 +1450,19 @@ impl RealtimeCollector {
             if cur_rank >= 2 {
                 continue;
             }
+            // Items registered earlier in this exact tick were already probed in emit_parsed_row;
+            // keep next_probe_ms = 0 so the very next poll tick probes them immediately.
+            if item.added_tick == self.poll_tick {
+                keep.push(item);
+                continue;
+            }
+            if now < item.next_probe_ms {
+                keep.push(item);
+                continue;
+            }
 
             if item.role == "file" {
+                let mut observed_new_stamp = false;
                 if let Some(ref fname) = item.filename {
                     if let Some(path) = self.find_chat_file_path(fname, item.create_time) {
                         if let Some(stamp) = file_size_stamp(&path) {
@@ -1432,10 +1520,18 @@ impl RealtimeCollector {
                                     }
                                 } else {
                                     item.last_seen_path = Some((path, stamp));
+                                    observed_new_stamp = true;
                                 }
                             }
                         }
                     }
+                }
+                if observed_new_stamp {
+                    // File just appeared/changed: probe promptly on next tick for stability confirmation.
+                    item.next_probe_ms = 0;
+                } else {
+                    item.probe_count = item.probe_count.saturating_add(1);
+                    item.next_probe_ms = now + next_media_backoff_ms(now, item.added_ms);
                 }
                 keep.push(item);
                 continue;
@@ -1446,35 +1542,59 @@ impl RealtimeCollector {
             };
             let candidates =
                 self.candidate_media_paths(&item.room_md5, item.create_time, &item.role, md5);
-            // For videos (.mp4), require size/mtime stability on the original mp4 candidate.
-            if item.role == "video" {
-                if let Some(mp4) = candidates.iter().find(|p| {
-                    p.is_file()
-                        && p.extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
-                }) {
-                    if let Some(stamp) = file_size_stamp(mp4) {
-                        if item.last_seen_path.as_ref() != Some(&(mp4.clone(), stamp)) {
-                            item.last_seen_path = Some((mp4.clone(), stamp));
-                            keep.push(item);
-                            continue;
+            // Pre-check available quality via cheap stat() calls BEFORE reading/decrypting any
+            // .dat file so waiting thumbnails never trigger a 250ms AES-128-ECB re-decrypt storm!
+            let avail_rank = best_available_quality_for_role(&candidates, &item.role);
+
+            let mut blobs_map: HashMap<String, Vec<u8>> = HashMap::new();
+            let (mut att, still_pending) = if avail_rank > cur_rank {
+                // For videos (.mp4), require size/mtime stability on the original mp4 candidate.
+                if item.role == "video" && avail_rank >= 2 {
+                    if let Some(mp4) = candidates.iter().find(|p| {
+                        p.is_file()
+                            && p.extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+                    }) {
+                        if let Some(stamp) = file_size_stamp(mp4) {
+                            if item.last_seen_path.as_ref() != Some(&(mp4.clone(), stamp)) {
+                                item.last_seen_path = Some((mp4.clone(), stamp));
+                                item.next_probe_ms = 0;
+                                keep.push(item);
+                                continue;
+                            }
                         }
                     }
                 }
-            }
+                let mut local_hl: HashMap<String, Vec<PathBuf>> = HashMap::new();
+                local_hl.insert(md5.to_ascii_lowercase(), candidates);
+                resolve_media_attachment(
+                    md5,
+                    &item.role,
+                    &local_hl,
+                    self.v2_key,
+                    self.xor_tail,
+                    &mut blobs_map,
+                )
+            } else {
+                (
+                    AttachmentInput {
+                        slot: "main".into(),
+                        role: item.role.clone(),
+                        quality: item.current_quality.clone(),
+                        blob_sha256: None,
+                        thumb_sha256: None,
+                        bytes: None,
+                        mime: None,
+                        filename: None,
+                        duration_ms: None,
+                        width: None,
+                        height: None,
+                    },
+                    true,
+                )
+            };
 
-            let mut local_hl: HashMap<String, Vec<PathBuf>> = HashMap::new();
-            local_hl.insert(md5.to_ascii_lowercase(), candidates);
-            let mut blobs_map: HashMap<String, Vec<u8>> = HashMap::new();
-            let (mut att, still_pending) = resolve_media_attachment(
-                md5,
-                &item.role,
-                &local_hl,
-                self.v2_key,
-                self.xor_tail,
-                &mut blobs_map,
-            );
             if att.blob_sha256.is_none() && cur_rank == 0 {
                 if let Some((sha, len, bytes)) =
                     self.probe_cache_thumb(&item.room_md5, item.local_id, item.create_time)
@@ -1498,6 +1618,8 @@ impl RealtimeCollector {
 
             if media_quality_rank(&att.quality) > cur_rank {
                 item.current_quality = att.quality.clone();
+                item.next_probe_ms = 0;
+                item.probe_count = 0;
                 let mime_hint = att.mime.clone();
                 let blobs: Vec<RealtimeBlob> = blobs_map
                     .into_iter()
@@ -1533,6 +1655,9 @@ impl RealtimeCollector {
                     }),
                     blobs,
                 });
+            } else {
+                item.probe_count = item.probe_count.saturating_add(1);
+                item.next_probe_ms = now + next_media_backoff_ms(now, item.added_ms);
             }
 
             if still_pending && media_quality_rank(&item.current_quality) < 2 {
@@ -1552,48 +1677,24 @@ impl RealtimeCollector {
         md5: &str,
     ) -> Vec<PathBuf> {
         let key = md5.to_ascii_lowercase();
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        let mut push = |p: PathBuf| {
-            if seen.insert(p.clone()) {
-                out.push(p);
-            }
-        };
-
-        if let Some(hl) = self.hardlink_paths.get(&key) {
-            for p in hl {
-                push(p.clone());
-            }
-        }
-
-        let months = candidate_months(create_time, now_ms() / 1000);
-        if role == "image" {
-            for ym in &months {
-                let img_dir = self
-                    .wechat_dir
-                    .join("msg/attach")
-                    .join(room_md5)
-                    .join(ym)
-                    .join("Img");
-                push(img_dir.join(format!("{key}_h.dat")));
-                push(img_dir.join(format!("{key}.dat")));
-                push(img_dir.join(format!("{key}_t.dat")));
-                push(img_dir.join(format!("{key}_b.dat")));
-            }
-        } else {
-            for ym in &months {
-                let vid_dir = self.wechat_dir.join("msg/video").join(ym);
-                push(vid_dir.join(format!("{key}.mp4")));
-                push(vid_dir.join(format!("{key}_raw.mp4")));
-                push(vid_dir.join(format!("{key}_thumb.jpg")));
-                push(vid_dir.join(format!("{key}.jpg")));
-            }
-        }
-        out
+        let extra = self
+            .hardlink_paths
+            .get(&key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        targeted_media_candidates(
+            &self.wechat_dir,
+            room_md5,
+            create_time,
+            now_ms() / 1000,
+            role,
+            md5,
+            extra,
+        )
     }
 
     fn probe_cache_thumb(
-        &self,
+        &mut self,
         room_md5: &str,
         local_id: i64,
         create_time: i64,
@@ -1608,21 +1709,50 @@ impl RealtimeCollector {
                 .join("Message")
                 .join(room_md5)
                 .join("Thumb");
-            let Ok(entries) = fs::read_dir(&dir) else {
+            let Ok(md) = fs::metadata(&dir) else {
                 continue;
             };
-            for ent in entries.flatten() {
-                let p = ent.path();
-                let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if fname.starts_with(&prefix) && p.is_file() {
-                    if let Ok(raw) = fs::read(&p) {
-                        if raw.len() >= 16 {
-                            let bytes = decode_dat(&raw, self.v2_key, self.xor_tail)
-                                .map(|(b, _)| b)
-                                .unwrap_or(raw);
-                            let sha = objects::sha256_bytes(&bytes);
-                            let len = bytes.len() as u64;
-                            return Some((sha, len, bytes));
+            let mtime_ns = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let needs_refresh = self
+                .thumb_dir_cache
+                .get(&dir)
+                .is_none_or(|(cached_mt, _)| *cached_mt != mtime_ns);
+            if needs_refresh {
+                let Ok(entries) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                let mut files = Vec::new();
+                for ent in entries.flatten() {
+                    let p = ent.path();
+                    if p.is_file() {
+                        files.push(p);
+                    }
+                }
+                if self.thumb_dir_cache.len() >= MAX_THUMB_DIR_CACHE
+                    && !self.thumb_dir_cache.contains_key(&dir)
+                {
+                    self.thumb_dir_cache.clear();
+                }
+                self.thumb_dir_cache.insert(dir.clone(), (mtime_ns, files));
+            }
+            if let Some((_, files)) = self.thumb_dir_cache.get(&dir) {
+                for p in files {
+                    let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if fname.starts_with(&prefix) {
+                        if let Ok(raw) = fs::read(p) {
+                            if raw.len() >= 16 {
+                                let bytes = decode_dat(&raw, self.v2_key, self.xor_tail)
+                                    .map(|(b, _)| b)
+                                    .unwrap_or(raw);
+                                let sha = objects::sha256_bytes(&bytes);
+                                let len = bytes.len() as u64;
+                                return Some((sha, len, bytes));
+                            }
                         }
                     }
                 }
@@ -2109,6 +2239,642 @@ fn unix_ts_to_yyyy_mm(ts: i64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
     format!("{year:04}-{m:02}")
+}
+
+/// Configuration for [`run_watch`].
+#[derive(Debug, Clone)]
+pub struct WatchConfig {
+    pub wechat_dir: PathBuf,
+    pub wxid: String,
+    pub raw_key: [u8; 32],
+    pub spool_dir: Option<PathBuf>,
+    pub server_url: Option<String>,
+    pub sync_token: String,
+    pub max_mem_mb: usize,
+    pub spill_after_secs: u64,
+    pub flush_secs: u64,
+    pub poll_ms: u64,
+    pub max_events: Option<usize>,
+    /// Periodic catch-up sync interval in seconds (`0` disables merged catch-up sync).
+    pub sync_interval_secs: u64,
+    /// Fallback safety poll interval in ms when FSEvents/inotify watcher is active.
+    pub idle_poll_ms: u64,
+}
+
+/// JSON status line emitted to stdout by `wx-db wechat watch --server ...`.
+#[derive(Debug, Clone, Serialize)]
+pub struct WatchStatus {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub ts_ms: i64,
+    pub message_shards: usize,
+    pub media_shards: usize,
+    pub pending_media: usize,
+    pub pending_voices: usize,
+    pub spool: crate::wechat::spool::MemorySpoolStats,
+    pub flush: Option<crate::wechat::spool::FlushOutcome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_catchup_sync_ms: Option<i64>,
+    pub catchup_syncs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catchup_error: Option<String>,
+    pub watch_mode: String,
+}
+
+fn start_fs_watcher(
+    wechat_dir: &Path,
+) -> Option<(notify::RecommendedWatcher, Arc<tokio::sync::Notify>, String)> {
+    use notify::{RecursiveMode, Watcher as _};
+
+    let db_storage = wechat_dir.join("db_storage");
+    if !db_storage.is_dir() {
+        return None;
+    }
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let wake_cb = Arc::clone(&wake);
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if res.is_ok() {
+            wake_cb.notify_one();
+        }
+    })
+    .ok()?;
+    watcher.watch(&db_storage, RecursiveMode::Recursive).ok()?;
+
+    #[cfg(target_os = "macos")]
+    let mode = "fsevents".to_string();
+    #[cfg(target_os = "linux")]
+    let mode = "inotify".to_string();
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let mode = "native".to_string();
+
+    Some((watcher, wake, mode))
+}
+
+#[cfg(unix)]
+async fn coalesce_fs_event(sigterm: &mut tokio::signal::unix::Signal) -> bool {
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => true,
+        _ = sigterm.recv() => true,
+        _ = tokio::time::sleep(Duration::from_millis(FS_EVENT_COALESCE_MS)) => false,
+    }
+}
+
+#[cfg(not(unix))]
+async fn coalesce_fs_event() -> bool {
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => true,
+        _ = tokio::time::sleep(Duration::from_millis(FS_EVENT_COALESCE_MS)) => false,
+    }
+}
+
+enum WatchWake {
+    Stop,
+    FsEvent,
+    DeliveryDone(
+        std::result::Result<crate::wechat::spool::DeliveryResult, tokio::task::JoinError>,
+    ),
+    CatchupDone(
+        std::result::Result<
+            (Result<crate::wechat::SyncReport>, DerivedKeyCache),
+            tokio::task::JoinError,
+        >,
+    ),
+    Timer,
+}
+
+/// Run the event-driven (`FSEvents` / `inotify` with polling fallback) real-time WeChat watcher,
+/// optionally streaming via HTTPS/2 `MemorySpool` and executing merged periodic catch-up syncs
+/// reusing the warm PBKDF2 derived-key cache.
+pub async fn run_watch(cfg: WatchConfig) -> Result<()> {
+    let source_batch = cfg
+        .spool_dir
+        .as_deref()
+        .and_then(RealtimeCollector::load_source_batch_readonly);
+    let mut collector = RealtimeCollector::open(
+        RealtimeOptions {
+            wechat_dir: cfg.wechat_dir.clone(),
+            wxid: cfg.wxid.clone(),
+            source_batch,
+            replay_since_ts: None,
+        },
+        cfg.raw_key,
+    )?;
+
+    let poll_fallback_ms = cfg.poll_ms.max(50);
+    let (_fs_watcher_guard, fs_wake, watch_mode) = match start_fs_watcher(&cfg.wechat_dir) {
+        Some((w, n, mode)) => (Some(w), Some(n), mode),
+        None => (None, None, "poll".to_string()),
+    };
+    let base_idle_ms = if fs_wake.is_some() && cfg.max_events.is_none() {
+        cfg.idle_poll_ms.max(poll_fallback_ms)
+    } else {
+        poll_fallback_ms
+    };
+    let stdout = io::stdout();
+
+    #[cfg(unix)]
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+
+    if let Some(server_url) = cfg.server_url {
+        let has_persistent_spool = cfg.spool_dir.is_some();
+        let spool_dir = cfg
+            .spool_dir
+            .unwrap_or_else(|| std::env::temp_dir().join("wx-db-spool"));
+        let mut spool_cfg = crate::wechat::spool::MemorySpoolConfig::new(spool_dir.clone());
+        spool_cfg.max_mem_bytes = cfg.max_mem_mb.max(4) * 1024 * 1024;
+        spool_cfg.spill_after_ms = (cfg.spill_after_secs.max(5) as i64) * 1000;
+        spool_cfg.flush_interval_ms = (cfg.flush_secs.max(1) as i64) * 1000;
+        let mut mem_spool = crate::wechat::spool::MemorySpool::new(spool_cfg);
+        let mut transport =
+            crate::wechat::spool::HttpSyncTransport::new(&server_url, &cfg.sync_token)?;
+
+        let mut last_catchup_sync_ms: Option<i64> = None;
+        let mut catchup_syncs: u64 = 0;
+        let mut catchup_error: Option<String> = None;
+        let catchup_interval_ms = (cfg.sync_interval_secs as i64).saturating_mul(1000);
+        let mut next_catchup_ms: Option<i64> =
+            if cfg.sync_interval_secs > 0 && has_persistent_spool {
+                Some(now_ms().saturating_add(catchup_interval_ms))
+            } else {
+                None
+            };
+
+        let emit_status = |kind: &str,
+                           spool: &crate::wechat::spool::MemorySpool,
+                           col: &RealtimeCollector,
+                           flush: Option<crate::wechat::spool::FlushOutcome>,
+                           last_catchup_sync_ms: Option<i64>,
+                           catchup_syncs: u64,
+                           catchup_error: Option<&str>,
+                           watch_mode: &str|
+         -> Result<()> {
+            let line = WatchStatus {
+                kind: kind.to_string(),
+                ts_ms: now_ms(),
+                message_shards: col.message_shard_count(),
+                media_shards: col.media_shard_count(),
+                pending_media: col.pending_media_count(),
+                pending_voices: col.pending_voice_count(),
+                spool: spool.stats(),
+                flush,
+                last_catchup_sync_ms,
+                catchup_syncs,
+                catchup_error: catchup_error.map(str::to_string),
+                watch_mode: watch_mode.to_string(),
+            };
+            let mut out = stdout.lock();
+            serde_json::to_writer(&mut out, &line)?;
+            writeln!(out)?;
+            out.flush()?;
+            Ok(())
+        };
+
+        emit_status(
+            "ready",
+            &mem_spool,
+            &collector,
+            None,
+            last_catchup_sync_ms,
+            catchup_syncs,
+            catchup_error.as_deref(),
+            &watch_mode,
+        )?;
+        let mut last_heartbeat_ms = now_ms();
+        let mut captured = 0usize;
+        let mut inflight: Option<(
+            Arc<crate::wechat::spool::PendingDelivery>,
+            tokio::task::JoinHandle<crate::wechat::spool::DeliveryResult>,
+        )> = None;
+        let mut catchup_inflight: Option<
+            tokio::task::JoinHandle<(Result<crate::wechat::SyncReport>, DerivedKeyCache)>,
+        > = None;
+
+        loop {
+            let now = now_ms();
+            let mut emitted_status_this_tick = false;
+
+            if inflight.as_ref().is_some_and(|(_, h)| h.is_finished()) {
+                if let Some((arc_delivery, handle)) = inflight.take() {
+                    match handle.await {
+                        Ok(res) => {
+                            let delivery =
+                                Arc::try_unwrap(arc_delivery).unwrap_or_else(|a| (*a).clone());
+                            let outcome = mem_spool.complete_delivery(delivery, res, now)?;
+                            emit_status(
+                                "flush",
+                                &mem_spool,
+                                &collector,
+                                Some(outcome),
+                                last_catchup_sync_ms,
+                                catchup_syncs,
+                                catchup_error.as_deref(),
+                                &watch_mode,
+                            )?;
+                            last_heartbeat_ms = now;
+                            emitted_status_this_tick = true;
+                        }
+                        Err(err) => {
+                            eprintln!("wx-db watch delivery worker panicked (requeuing): {err}");
+                            mem_spool.requeue_delivery_ref(&arc_delivery, now);
+                        }
+                    }
+                }
+            }
+
+            if catchup_inflight.as_ref().is_some_and(|h| h.is_finished()) {
+                if let Some(handle) = catchup_inflight.take() {
+                    match handle.await {
+                        Ok((res, warm_kc)) => {
+                            collector.merge_key_cache(warm_kc);
+                            match res {
+                                Ok(_) => {
+                                    last_catchup_sync_ms = Some(now);
+                                    catchup_syncs = catchup_syncs.saturating_add(1);
+                                    catchup_error = None;
+                                }
+                                Err(err) => {
+                                    catchup_error = Some(err.to_string());
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            catchup_error = Some(format!("catchup worker panicked: {err}"));
+                        }
+                    }
+                    if cfg.sync_interval_secs > 0 && has_persistent_spool {
+                        next_catchup_ms = Some(now.saturating_add(catchup_interval_ms));
+                    }
+                    emit_status(
+                        "catchup",
+                        &mem_spool,
+                        &collector,
+                        None,
+                        last_catchup_sync_ms,
+                        catchup_syncs,
+                        catchup_error.as_deref(),
+                        &watch_mode,
+                    )?;
+                    last_heartbeat_ms = now;
+                    emitted_status_this_tick = true;
+                }
+            }
+
+            let events = match collector.poll_once() {
+                Ok(ev) => ev,
+                Err(err) => {
+                    // Never crash out of `watch` on transient concurrent WeChat WAL/DB
+                    // checkpoint errors — keep RAM spool intact and retry next tick.
+                    eprintln!("wx-db watch poll warning (retrying): {err:#}");
+                    Vec::new()
+                }
+            };
+            let now = now_ms();
+            let mut spilled_in_push = false;
+            let captured_this_tick = events.len();
+            for ev in events {
+                if mem_spool.push_event(ev, now)? {
+                    spilled_in_push = true;
+                }
+                captured += 1;
+            }
+
+            if inflight.is_none() && catchup_inflight.is_none() {
+                if let Some(delivery) = mem_spool.take_delivery(now, false) {
+                    let arc_delivery = Arc::new(delivery);
+                    let worker_delivery = Arc::clone(&arc_delivery);
+                    let mut tx = transport.clone();
+                    let handle = tokio::task::spawn_blocking(move || {
+                        crate::wechat::spool::execute_delivery(&mut tx, &worker_delivery)
+                    });
+                    inflight = Some((arc_delivery, handle));
+                } else if next_catchup_ms.is_some_and(|t| now >= t) {
+                    let wd = cfg.wechat_dir.clone();
+                    let wxid = cfg.wxid.clone();
+                    let raw_key = cfg.raw_key;
+                    let sd = spool_dir.clone();
+                    let srv = server_url.clone();
+                    let tok = cfg.sync_token.clone();
+                    let mut kc = collector.clone_key_cache();
+                    let handle = tokio::task::spawn_blocking(move || {
+                        let res = crate::wechat::sync_to_remote_with_key_cache(
+                            &wd, &wxid, &raw_key, &sd, &srv, &tok, None, &mut kc,
+                        );
+                        (res, kc)
+                    });
+                    catchup_inflight = Some(handle);
+                }
+            }
+
+            if !emitted_status_this_tick {
+                if spilled_in_push || captured_this_tick > 0 {
+                    emit_status(
+                        "capture",
+                        &mem_spool,
+                        &collector,
+                        None,
+                        last_catchup_sync_ms,
+                        catchup_syncs,
+                        catchup_error.as_deref(),
+                        &watch_mode,
+                    )?;
+                    last_heartbeat_ms = now;
+                } else if now - last_heartbeat_ms >= 15_000 {
+                    emit_status(
+                        "heartbeat",
+                        &mem_spool,
+                        &collector,
+                        None,
+                        last_catchup_sync_ms,
+                        catchup_syncs,
+                        catchup_error.as_deref(),
+                        &watch_mode,
+                    )?;
+                    last_heartbeat_ms = now;
+                }
+            }
+
+            let hit_max = cfg.max_events.is_some_and(|lim| captured >= lim);
+            let mut stop_by_signal = false;
+
+            if !hit_max {
+                let sleep_now = now_ms();
+                let mut wait_ms = base_idle_ms;
+                if inflight.is_none() && catchup_inflight.is_none() {
+                    if let Some(flush_at) = mem_spool.next_flush_deadline_ms(sleep_now) {
+                        wait_ms = wait_ms.min(flush_at.saturating_sub(sleep_now).max(10) as u64);
+                    }
+                    if let Some(catchup_at) = next_catchup_ms {
+                        wait_ms =
+                            wait_ms.min(catchup_at.saturating_sub(sleep_now).max(10) as u64);
+                    }
+                }
+                if let Some(media_at) = collector.next_pending_media_probe_ms() {
+                    let media_wait = if media_at <= sleep_now {
+                        poll_fallback_ms
+                    } else {
+                        (media_at - sleep_now) as u64
+                    };
+                    wait_ms = wait_ms.min(media_wait);
+                }
+                let hb_rem = last_heartbeat_ms
+                    .saturating_add(15_000)
+                    .saturating_sub(sleep_now)
+                    .max(50) as u64;
+                wait_ms = wait_ms.min(hb_rem);
+
+                let wake = {
+                    let delivery_fut = async {
+                        match inflight.as_mut() {
+                            Some((_, h)) => h.await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    let catchup_fut = async {
+                        match catchup_inflight.as_mut() {
+                            Some(h) => h.await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    let fs_fut = async {
+                        match fs_wake.as_ref() {
+                            Some(n) => n.notified().await,
+                            None => std::future::pending().await,
+                        }
+                    };
+
+                    #[cfg(unix)]
+                    {
+                        tokio::select! {
+                            _ = tokio::signal::ctrl_c() => WatchWake::Stop,
+                            _ = sigterm.recv() => WatchWake::Stop,
+                            res = delivery_fut => WatchWake::DeliveryDone(res),
+                            res = catchup_fut => WatchWake::CatchupDone(res),
+                            _ = fs_fut => WatchWake::FsEvent,
+                            _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => WatchWake::Timer,
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        tokio::select! {
+                            _ = tokio::signal::ctrl_c() => WatchWake::Stop,
+                            res = delivery_fut => WatchWake::DeliveryDone(res),
+                            res = catchup_fut => WatchWake::CatchupDone(res),
+                            _ = fs_fut => WatchWake::FsEvent,
+                            _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => WatchWake::Timer,
+                        }
+                    }
+                };
+
+                match wake {
+                    WatchWake::Stop => stop_by_signal = true,
+                    WatchWake::FsEvent => {
+                        #[cfg(unix)]
+                        {
+                            stop_by_signal = coalesce_fs_event(&mut sigterm).await;
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            stop_by_signal = coalesce_fs_event().await;
+                        }
+                    }
+                    WatchWake::DeliveryDone(res) => {
+                        if let Some((arc_delivery, _)) = inflight.take() {
+                            let done_now = now_ms();
+                            match res {
+                                Ok(dres) => {
+                                    let delivery = Arc::try_unwrap(arc_delivery)
+                                        .unwrap_or_else(|a| (*a).clone());
+                                    let outcome =
+                                        mem_spool.complete_delivery(delivery, dres, done_now)?;
+                                    emit_status(
+                                        "flush",
+                                        &mem_spool,
+                                        &collector,
+                                        Some(outcome),
+                                        last_catchup_sync_ms,
+                                        catchup_syncs,
+                                        catchup_error.as_deref(),
+                                        &watch_mode,
+                                    )?;
+                                    last_heartbeat_ms = done_now;
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "wx-db watch delivery worker panicked (requeuing): {err}"
+                                    );
+                                    mem_spool.requeue_delivery_ref(&arc_delivery, done_now);
+                                }
+                            }
+                        }
+                    }
+                    WatchWake::CatchupDone(res) => {
+                        let _ = catchup_inflight.take();
+                        let done_now = now_ms();
+                        match res {
+                            Ok((sres, warm_kc)) => {
+                                collector.merge_key_cache(warm_kc);
+                                match sres {
+                                    Ok(_) => {
+                                        last_catchup_sync_ms = Some(done_now);
+                                        catchup_syncs = catchup_syncs.saturating_add(1);
+                                        catchup_error = None;
+                                    }
+                                    Err(err) => {
+                                        catchup_error = Some(err.to_string());
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                catchup_error = Some(format!("catchup worker panicked: {err}"));
+                            }
+                        }
+                        if cfg.sync_interval_secs > 0 && has_persistent_spool {
+                            next_catchup_ms = Some(done_now.saturating_add(catchup_interval_ms));
+                        }
+                        emit_status(
+                            "catchup",
+                            &mem_spool,
+                            &collector,
+                            None,
+                            last_catchup_sync_ms,
+                            catchup_syncs,
+                            catchup_error.as_deref(),
+                            &watch_mode,
+                        )?;
+                        last_heartbeat_ms = done_now;
+                    }
+                    WatchWake::Timer => {}
+                }
+            }
+
+            if hit_max || stop_by_signal {
+                if let Some((arc_delivery, handle)) = inflight.take() {
+                    let shutdown_now = now_ms();
+                    match tokio::time::timeout(Duration::from_millis(1500), handle).await {
+                        Ok(Ok(res)) => {
+                            let delivery =
+                                Arc::try_unwrap(arc_delivery).unwrap_or_else(|a| (*a).clone());
+                            let _ = mem_spool.complete_delivery(delivery, res, shutdown_now);
+                        }
+                        _ => {
+                            // In-flight delivery did not finish within shutdown grace:
+                            // requeue it so `spill_to_disk` persists it idempotently.
+                            mem_spool.requeue_delivery_ref(&arc_delivery, shutdown_now);
+                        }
+                    }
+                }
+                if let Some(handle) = catchup_inflight.take() {
+                    handle.abort();
+                }
+                let outcome = if stop_by_signal {
+                    // Fast disk spill on SIGTERM/Ctrl-C so short OS/GUI grace windows
+                    // never SIGKILL before RAM recalls and media are persisted.
+                    mem_spool.shutdown_spill_only(now_ms())?
+                } else {
+                    mem_spool.shutdown(&mut transport, now_ms())?
+                };
+                let _ = emit_status(
+                    "shutdown",
+                    &mem_spool,
+                    &collector,
+                    Some(outcome),
+                    last_catchup_sync_ms,
+                    catchup_syncs,
+                    catchup_error.as_deref(),
+                    &watch_mode,
+                );
+                break;
+            }
+        }
+        return Ok(());
+    }
+
+    eprintln!(
+        "wx-db watch ready: {} message shard(s), {} media shard(s), mode={}, idle_poll={}ms",
+        collector.message_shard_count(),
+        collector.media_shard_count(),
+        watch_mode,
+        base_idle_ms,
+    );
+    let mut emitted = 0usize;
+    loop {
+        let events = match collector.poll_once() {
+            Ok(ev) => ev,
+            Err(err) => {
+                eprintln!("wx-db watch poll warning (retrying): {err:#}");
+                Vec::new()
+            }
+        };
+        if !events.is_empty() {
+            let mut out = stdout.lock();
+            for ev in events {
+                serde_json::to_writer(&mut out, &ev)?;
+                writeln!(out)?;
+                emitted += 1;
+                if cfg.max_events.is_some_and(|lim| emitted >= lim) {
+                    out.flush()?;
+                    return Ok(());
+                }
+            }
+            out.flush()?;
+        }
+
+        let sleep_now = now_ms();
+        let mut wait_ms = base_idle_ms;
+        if let Some(media_at) = collector.next_pending_media_probe_ms() {
+            let media_wait = if media_at <= sleep_now {
+                poll_fallback_ms
+            } else {
+                (media_at - sleep_now) as u64
+            };
+            wait_ms = wait_ms.min(media_wait);
+        }
+
+        enum StreamWake {
+            Stop,
+            FsEvent,
+            Timer,
+        }
+        let fs_fut = async {
+            match fs_wake.as_ref() {
+                Some(n) => n.notified().await,
+                None => std::future::pending().await,
+            }
+        };
+        #[cfg(unix)]
+        let wake = tokio::select! {
+            _ = tokio::signal::ctrl_c() => StreamWake::Stop,
+            _ = sigterm.recv() => StreamWake::Stop,
+            _ = fs_fut => StreamWake::FsEvent,
+            _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => StreamWake::Timer,
+        };
+        #[cfg(not(unix))]
+        let wake = tokio::select! {
+            _ = tokio::signal::ctrl_c() => StreamWake::Stop,
+            _ = fs_fut => StreamWake::FsEvent,
+            _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => StreamWake::Timer,
+        };
+        let stop = match wake {
+            StreamWake::Stop => true,
+            StreamWake::FsEvent => {
+                #[cfg(unix)]
+                {
+                    coalesce_fs_event(&mut sigterm).await
+                }
+                #[cfg(not(unix))]
+                {
+                    coalesce_fs_event().await
+                }
+            }
+            StreamWake::Timer => false,
+        };
+        if stop {
+            eprintln!("wx-db watch stopped after {emitted} event(s)");
+            break;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

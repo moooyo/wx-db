@@ -1,6 +1,11 @@
 //! Pure-Rust WeChat 4.2.1 media decoders: `.dat` (plain XOR, V1, V2), `WXGF`,
 //! and Channels encrypted video (`ISAAC64`).
-use std::{collections::HashMap, fs, path::Path};
+use std::{
+    collections::HashMap,
+    fs::{self, File},
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+};
 
 use aes::{
     cipher::{generic_array::GenericArray, BlockDecrypt, KeyInit},
@@ -109,14 +114,17 @@ fn collect_thumb_votes(dir: &Path, votes: &mut HashMap<u8, usize>, inspected: &m
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.ends_with("_t.dat"))
         {
-            if let Ok(data) = fs::read(&p) {
-                if data.len() >= 2 {
-                    let k1 = data[data.len() - 2] ^ 0xFF;
-                    let k2 = data[data.len() - 1] ^ 0xD9;
-                    if k1 == k2 {
-                        *votes.entry(k1).or_default() += 1;
+            if let Ok(mut f) = File::open(&p) {
+                if f.seek(SeekFrom::End(-2)).is_ok() {
+                    let mut tail = [0u8; 2];
+                    if f.read_exact(&mut tail).is_ok() {
+                        let k1 = tail[0] ^ 0xFF;
+                        let k2 = tail[1] ^ 0xD9;
+                        if k1 == k2 {
+                            *votes.entry(k1).or_default() += 1;
+                        }
+                        *inspected += 1;
                     }
-                    *inspected += 1;
                 }
             }
         }

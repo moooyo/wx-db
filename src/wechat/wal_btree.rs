@@ -11,7 +11,7 @@
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    io::{BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Instant, UNIX_EPOCH},
@@ -25,6 +25,7 @@ const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
 const WAL_HEADER_SIZE: usize = 32;
 const WAL_FRAME_HEADER_SIZE: usize = 24;
 const WAL_FRAME_SIZE: usize = WAL_FRAME_HEADER_SIZE + PAGE_SIZE;
+const WAL_READ_BUF_BYTES: usize = 64 * 1024;
 const PAGE_CACHE_CAPACITY: usize = 256;
 const IDLE_REUSE_PEEK_MS: u128 = 2_000;
 const MAX_OVERFLOW_HOPS: usize = 4096;
@@ -175,17 +176,22 @@ pub struct WalDbReader {
     table_ids: HashMap<String, u32>,
     /// Ownership map from 1-based page number -> interned table ID.
     page_to_table: HashMap<u32, u32>,
-    tracked_prefixes: Vec<String>,
+    /// `None` skips building `page_to_table` entirely (for one-shot readers);
+    /// `Some([])` tracks all tables; `Some(prefixes)` tracks tables matching those prefixes.
+    tracked_prefixes: Option<Vec<String>>,
 }
 
 impl WalDbReader {
     /// Open `db_path` for read-only on-demand page decryption, loading `sqlite_master`
     /// and any currently committed WAL frames strictly in memory.
+    ///
+    /// Pass `tracked_prefixes = None` for one-shot reads that never call `poll_commits()` /
+    /// `table_for_page()`, avoiding interior B-tree traversal on open.
     pub fn open(
         db_path: impl Into<PathBuf>,
         raw_key: &[u8; 32],
         key_cache: &mut DerivedKeyCache,
-        tracked_prefixes: &[&str],
+        tracked_prefixes: Option<&[&str]>,
     ) -> Result<Self> {
         let db_path = db_path.into();
         let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
@@ -249,7 +255,8 @@ impl WalDbReader {
             table_names: Vec::new(),
             table_ids: HashMap::new(),
             page_to_table: HashMap::new(),
-            tracked_prefixes: tracked_prefixes.iter().map(|s| (*s).to_string()).collect(),
+            tracked_prefixes: tracked_prefixes
+                .map(|ps| ps.iter().map(|s| (*s).to_string()).collect()),
         };
         reader.insert_page_cache(1, Arc::new(plain0));
         // Index existing WAL frames without decrypting historical pages (lazy on-demand decrypt).
@@ -324,6 +331,9 @@ impl WalDbReader {
                 self.reset_wal_cursor();
                 return Err(err);
             }
+            return Ok(());
+        }
+        if self.tracked_prefixes.is_none() {
             return Ok(());
         }
         // Propagate page_to_table across all modified interior B-tree pages (handling freelist
@@ -517,8 +527,9 @@ impl WalDbReader {
             if wf.seek(SeekFrom::Start(seek_pos)).is_err() {
                 return Ok(Vec::new());
             }
+            let mut buffered = BufReader::with_capacity(WAL_READ_BUF_BYTES, wf);
             for frame_idx in start_frame..total_frames {
-                if wf.read_exact(&mut frame_buf).is_err() {
+                if buffered.read_exact(&mut frame_buf).is_err() {
                     clear_stamp_for_retry = true;
                     break;
                 }
@@ -817,9 +828,10 @@ impl WalDbReader {
         let mut pending: Vec<(u32, usize)> = Vec::new();
         let mut committed_index: HashMap<u32, usize> = HashMap::new();
         let mut frame_buf = vec![0u8; WAL_FRAME_SIZE];
+        let mut buffered = BufReader::with_capacity(WAL_READ_BUF_BYTES, wf);
 
         for frame_idx in 0..total_frames {
-            if wf.read_exact(&mut frame_buf).is_err() {
+            if buffered.read_exact(&mut frame_buf).is_err() {
                 break;
             }
             if frame_buf[8..12] != salt1 || frame_buf[12..16] != salt2 {
@@ -950,13 +962,15 @@ impl WalDbReader {
         self.page_to_table.clear();
         self.table_names.clear();
         self.table_ids.clear();
+        let Some(prefixes) = self.tracked_prefixes.as_ref() else {
+            return Ok(());
+        };
         let tracked: Vec<(String, u32)> = self
             .schemas
             .values()
             .filter(|s| {
-                self.tracked_prefixes.is_empty()
-                    || self
-                        .tracked_prefixes
+                prefixes.is_empty()
+                    || prefixes
                         .iter()
                         .any(|p| s.name.starts_with(p) || s.name.eq_ignore_ascii_case(p))
             })
@@ -1414,7 +1428,8 @@ mod tests {
         )?;
 
         let mut cache = DerivedKeyCache::default();
-        let mut reader = WalDbReader::open(&db_path, &[0u8; 32], &mut cache, &["Msg_", "Name2Id"])?;
+        let mut reader =
+            WalDbReader::open(&db_path, &[0u8; 32], &mut cache, Some(&["Msg_", "Name2Id"]))?;
         let init_rows = reader.read_rightmost_leaf_rows("Msg_abc")?;
         assert_eq!(init_rows.len(), 1);
         assert_eq!(init_rows[0].rowid, 1);
@@ -1526,7 +1541,7 @@ mod tests {
         std::fs::write(&enc_db_path, &enc_out)?;
 
         // Open encrypted DB directly in memory (zero temp files).
-        let mut reader = WalDbReader::open(&enc_db_path, &raw_key, &mut cache, &["Msg_"])?;
+        let mut reader = WalDbReader::open(&enc_db_path, &raw_key, &mut cache, Some(&["Msg_"]))?;
         let base_rows = reader.read_rightmost_leaf_rows("Msg_enc")?;
         assert_eq!(base_rows.len(), 1);
         assert_eq!(
@@ -1608,7 +1623,7 @@ mod tests {
         )?;
 
         let mut cache = DerivedKeyCache::default();
-        let mut reader = WalDbReader::open(&db_path, &[0u8; 32], &mut cache, &["Msg_"])?;
+        let mut reader = WalDbReader::open(&db_path, &[0u8; 32], &mut cache, Some(&["Msg_"]))?;
 
         // Force multiple leaf splits inside a single transaction.
         let tx = conn.unchecked_transaction()?;
@@ -1695,7 +1710,7 @@ mod tests {
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
 
         let mut cache = DerivedKeyCache::default();
-        let mut reader = WalDbReader::open(&db_path, &[0u8; 32], &mut cache, &["Msg_"])?;
+        let mut reader = WalDbReader::open(&db_path, &[0u8; 32], &mut cache, Some(&["Msg_"]))?;
         assert!(
             reader.master_pages.len() > 1,
             "expected multi-page sqlite_master, got {} page(s)",

@@ -16,7 +16,7 @@ final class SyncManager {
     var phase: SyncPhase = .idle
     var isSyncing: Bool = false
     var lastSyncDate: Date?
-    var secondsUntilNextSync: Int = 180
+    var nextSyncDate: Date?
 
     var hasFullDiskAccess: Bool = false
     var loginItemEnabled: Bool = false
@@ -35,12 +35,17 @@ final class SyncManager {
     var realtimePendingVoices: Int = 0
     var realtimeSpool: MemorySpoolStatus?
     var realtimeError: String?
+    var realtimeWatchMode: String?
+    var realtimeCatchupSyncs: UInt64 = 0
+    var realtimeLastCatchupDate: Date?
+    var realtimeCatchupError: String?
 
-    private var tickerTask: Task<Void, Never>?
+    private var scheduledSyncTask: Task<Void, Never>?
     private var watchProcess: Process?
     private var watchRestartTask: Task<Void, Never>?
     private var isTerminating: Bool = false
     private var lastStatusRefreshDate: Date = .distantPast
+    private var lastCatchupSyncMs: Int64 = 0
     private var cachedStateMtime: Date?
     private var cachedStateSize: Int64 = -1
     private var cachedUpgradesMtime: Date?
@@ -59,12 +64,10 @@ final class SyncManager {
         let cfg = AppConfig.load()
         self.config = cfg
         self.apiToken = KeychainStore.loadToken()
-        self.secondsUntilNextSync = max(30, cfg.syncIntervalSeconds)
         self.loginItemEnabled = Self.isLaunchAgentInstalled()
 
         refreshPermissions()
         refreshQueue()
-        startTicker()
 
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
@@ -73,6 +76,8 @@ final class SyncManager {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.isTerminating = true
+                self?.scheduledSyncTask?.cancel()
+                self?.scheduledSyncTask = nil
                 self?.stopRealtimeWatcher(waitForExit: true)
             }
         }
@@ -84,16 +89,18 @@ final class SyncManager {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, !self.isTerminating, self.hasFullDiskAccess else { return }
-                self.appendLog("检测到系统从休眠唤醒，5 秒后执行补同步")
+                self.appendLog("检测到系统从休眠唤醒，5 秒后检查同步状态")
                 Task { [weak self] in
                     try? await Task.sleep(for: .seconds(5))
                     guard let self, !self.isTerminating else { return }
                     if self.config.realtimeEnabled && !self.realtimeRunning {
                         self.startRealtimeWatcher()
                     }
-                    if self.config.autoSyncEnabled && !self.isSyncing {
-                        self.secondsUntilNextSync = max(30, self.config.syncIntervalSeconds)
+                    // Only spawn a standalone wake catch-up subprocess when `watch` is not active.
+                    if !self.realtimeRunning && self.config.autoSyncEnabled && !self.isSyncing {
                         await self.performSync()
+                    } else {
+                        self.scheduleNextSync()
                     }
                 }
             }
@@ -102,10 +109,13 @@ final class SyncManager {
         Task {
             await refreshRemoteStatus()
             if self.config.realtimeEnabled && self.hasFullDiskAccess {
-                // Run one catch-up sync on startup so offline/sleep gaps are closed,
-                // then keep real-time WAL watcher running continuously.
                 self.startRealtimeWatcher()
+            }
+            // Run one startup catch-up subprocess when `watch` is not running to close offline gaps.
+            if !self.realtimeRunning && self.config.autoSyncEnabled && self.hasFullDiskAccess {
                 await self.performSync()
+            } else {
+                self.scheduleNextSync()
             }
         }
     }
@@ -129,7 +139,6 @@ final class SyncManager {
     func saveConfiguration() {
         config.save()
         KeychainStore.saveToken(apiToken)
-        secondsUntilNextSync = max(30, config.syncIntervalSeconds)
         refreshPermissions()
         refreshQueue()
         appendLog("已保存配置并更新钥匙串 Token")
@@ -137,6 +146,19 @@ final class SyncManager {
             restartRealtimeWatcher()
         } else {
             stopRealtimeWatcher(waitForExit: false)
+        }
+        scheduleNextSync()
+    }
+
+    func toggleAutoSync(_ enabled: Bool) {
+        guard config.autoSyncEnabled != enabled else { return }
+        config.autoSyncEnabled = enabled
+        config.save()
+        appendLog(enabled ? "已开启定期自动补同步" : "已暂停定期自动补同步")
+        if config.realtimeEnabled && watchProcess != nil {
+            restartRealtimeWatcher()
+        } else {
+            scheduleNextSync()
         }
     }
 
@@ -148,6 +170,7 @@ final class SyncManager {
         } else {
             stopRealtimeWatcher(waitForExit: false)
         }
+        scheduleNextSync()
     }
 
     func restartRealtimeWatcher() {
@@ -158,13 +181,18 @@ final class SyncManager {
     func startRealtimeWatcher() {
         watchRestartTask?.cancel()
         watchRestartTask = nil
-        guard !isTerminating, config.realtimeEnabled else { return }
+        guard !isTerminating, config.realtimeEnabled else {
+            scheduleNextSync()
+            return
+        }
         if let existing = watchProcess, existing.isRunning {
+            scheduleNextSync()
             return
         }
         refreshPermissions()
         guard hasFullDiskAccess else {
             realtimeError = "缺少完全磁盘访问权限，实时监听未启动"
+            scheduleNextSync()
             return
         }
         let serverURL = config.apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -172,9 +200,11 @@ final class SyncManager {
         let wxid = config.wxid.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !serverURL.isEmpty, !wechatDir.isEmpty, !wxid.isEmpty else {
             realtimeError = "配置不完整，实时监听未启动"
+            scheduleNextSync()
             return
         }
 
+        let catchupIntervalSecs = config.autoSyncEnabled ? max(30, config.syncIntervalSeconds) : 0
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: wxDbBinaryPath)
         proc.arguments = [
@@ -187,6 +217,7 @@ final class SyncManager {
             "--max-mem-mb", String(max(4, config.maxMemorySpoolMiB)),
             "--spill-after-secs", String(max(5, config.spillAfterSeconds)),
             "--flush-secs", String(max(1, config.flushIntervalSeconds)),
+            "--sync-interval-secs", String(catchupIntervalSecs),
         ]
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
@@ -206,13 +237,19 @@ final class SyncManager {
         } catch {
             realtimeError = "启动实时监听失败：\(error.localizedDescription)"
             appendLog(realtimeError ?? "")
+            scheduleNextSync()
             return
         }
 
         watchProcess = proc
-        realtimeRunning = true
-        realtimeError = nil
-        appendLog("已启动实时 WAL + 内存 Spool 监听（上限 \(config.maxMemorySpoolMiB) MiB，断网 \(config.spillAfterSeconds)s 落盘）")
+        if !realtimeRunning { realtimeRunning = true }
+        if realtimeError != nil { realtimeError = nil }
+        if realtimeCatchupError != nil { realtimeCatchupError = nil }
+        lastCatchupSyncMs = 0
+        // Cancel any standalone periodic `wechat sync` timer while `watch` handles catch-up in-process.
+        scheduleNextSync()
+        let catchupNote = catchupIntervalSecs > 0 ? "，进程内补同步 \(catchupIntervalSecs)s" : "，已关闭定期补同步"
+        appendLog("已启动实时 WAL + 内存 Spool 监听（上限 \(config.maxMemorySpoolMiB) MiB，断网 \(config.spillAfterSeconds)s 落盘\(catchupNote)）")
 
         // Concurrently drain stderr so pipe buffer saturation (16–64 KiB) can never deadlock watch.
         let errGroup = DispatchGroup()
@@ -290,9 +327,12 @@ final class SyncManager {
                 guard let self else { return }
                 if self.watchProcess === proc {
                     self.watchProcess = nil
+                    if self.realtimeRunning { self.realtimeRunning = false }
+                    if self.realtimeWatchMode != nil { self.realtimeWatchMode = nil }
+                    self.lastCatchupSyncMs = 0
+                    self.scheduleNextSync()
                 }
-                self.realtimeRunning = false
-                if !self.isTerminating && self.config.realtimeEnabled {
+                if !self.isTerminating && self.config.realtimeEnabled && self.watchProcess == nil {
                     self.realtimeError = errStr.isEmpty ? "实时监听退出（码 \(code)），5 秒后自动重启" : errStr
                     self.appendLog("实时监听意外退出（码 \(code)），5 秒后重试")
                     self.watchRestartTask = Task { [weak self] in
@@ -309,11 +349,16 @@ final class SyncManager {
         watchRestartTask?.cancel()
         watchRestartTask = nil
         guard let proc = watchProcess else {
-            realtimeRunning = false
+            if realtimeRunning { realtimeRunning = false }
+            if realtimeWatchMode != nil { realtimeWatchMode = nil }
+            lastCatchupSyncMs = 0
+            scheduleNextSync()
             return
         }
         watchProcess = nil
-        realtimeRunning = false
+        if realtimeRunning { realtimeRunning = false }
+        if realtimeWatchMode != nil { realtimeWatchMode = nil }
+        lastCatchupSyncMs = 0
         if proc.isRunning {
             proc.terminate() // Sends SIGTERM so MemorySpool spills safely to disk.
             if waitForExit {
@@ -324,15 +369,70 @@ final class SyncManager {
             }
         }
         appendLog("已停止实时 WAL 监听")
+        scheduleNextSync()
     }
 
     private func handleWatchStatus(_ st: WatchStatusLine) {
-        realtimeMessageShards = st.message_shards
-        realtimeMediaShards = st.media_shards
-        realtimePendingMedia = st.pending_media
-        realtimePendingVoices = st.pending_voices
-        realtimeSpool = st.spool
-        realtimeError = st.spool.last_error
+        // Deduplicate every @Observable write so 15s heartbeats do not invalidate SwiftUI views.
+        if realtimeMessageShards != st.message_shards {
+            realtimeMessageShards = st.message_shards
+        }
+        if realtimeMediaShards != st.media_shards {
+            realtimeMediaShards = st.media_shards
+        }
+        if realtimePendingMedia != st.pending_media {
+            realtimePendingMedia = st.pending_media
+        }
+        if realtimePendingVoices != st.pending_voices {
+            realtimePendingVoices = st.pending_voices
+        }
+        if realtimeSpool != st.spool {
+            realtimeSpool = st.spool
+        }
+        if realtimeWatchMode != st.watch_mode {
+            realtimeWatchMode = st.watch_mode
+        }
+        let nextCatchupCount = st.catchup_syncs ?? 0
+        if realtimeCatchupSyncs != nextCatchupCount {
+            realtimeCatchupSyncs = nextCatchupCount
+        }
+        let prevCatchupError = realtimeCatchupError
+        if realtimeCatchupError != st.catchup_error {
+            realtimeCatchupError = st.catchup_error
+            if let err = st.catchup_error, err != prevCatchupError {
+                appendLog("[实时] 定期补同步异常：\(err)")
+            }
+        }
+        let combinedError = st.catchup_error ?? st.spool.last_error
+        if realtimeError != combinedError {
+            realtimeError = combinedError
+        }
+
+        if let catchupMs = st.last_catchup_sync_ms, catchupMs > lastCatchupSyncMs {
+            lastCatchupSyncMs = catchupMs
+            let catchupDate = Date(timeIntervalSince1970: TimeInterval(catchupMs) / 1000.0)
+            if realtimeLastCatchupDate != catchupDate {
+                realtimeLastCatchupDate = catchupDate
+            }
+            if let prev = lastSyncDate {
+                if catchupDate > prev {
+                    lastSyncDate = catchupDate
+                }
+            } else {
+                lastSyncDate = catchupDate
+            }
+            if phase == .idle {
+                phase = .succeeded
+            }
+            if st.catchup_error == nil {
+                appendLog("[实时] 进程内定期补同步完成（累计第 \(nextCatchupCount) 次）")
+                refreshQueue()
+                if Date().timeIntervalSince(lastStatusRefreshDate) >= 15 {
+                    lastStatusRefreshDate = Date()
+                    Task { await refreshRemoteStatus() }
+                }
+            }
+        }
 
         if st.type == "flush", let fl = st.flush {
             if let err = fl.error {
@@ -356,7 +456,8 @@ final class SyncManager {
                 }
             }
         } else if st.type == "ready" {
-            appendLog("[实时] 就绪：监听 \(st.message_shards) 个消息分片、\(st.media_shards) 个语音分片")
+            let modeSuffix = st.watch_mode.map { "，监听模式=\($0)" } ?? ""
+            appendLog("[实时] 就绪：监听 \(st.message_shards) 个消息分片、\(st.media_shards) 个语音分片\(modeSuffix)")
         }
     }
 
@@ -649,6 +750,7 @@ final class SyncManager {
             let msg = "缺少 macOS 完全磁盘访问权限，请先在系统设置中勾选 WxDbSync"
             phase = .failed(msg)
             appendLog(msg)
+            scheduleNextSync()
             return
         }
         let serverURL = config.apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -658,12 +760,19 @@ final class SyncManager {
             let msg = "请先在「配置」页填写同步服务器地址、微信账号目录和 WXID"
             phase = .failed(msg)
             appendLog(msg)
+            scheduleNextSync()
             return
+        }
+
+        // Cancel any pending fallback sleep while a sync is actively executing.
+        scheduledSyncTask?.cancel()
+        scheduledSyncTask = nil
+        if nextSyncDate != nil {
+            nextSyncDate = nil
         }
 
         isSyncing = true
         phase = .syncing
-        secondsUntilNextSync = max(30, config.syncIntervalSeconds)
         let started = Date()
         appendLog("开始 HTTPS 增量同步 -> \(serverURL)")
 
@@ -736,22 +845,39 @@ final class SyncManager {
             )
             if history.count > 30 { history.removeLast() }
         }
+        scheduleNextSync()
     }
 
-    private func startTicker() {
-        tickerTask?.cancel()
-        tickerTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
-                guard let self else { break }
-                if self.config.autoSyncEnabled && !self.isSyncing {
-                    if self.secondsUntilNextSync > 1 {
-                        self.secondsUntilNextSync -= 1
-                    } else {
-                        self.secondsUntilNextSync = max(30, self.config.syncIntervalSeconds)
-                        await self.performSync()
-                    }
-                }
+    /// Schedules a single sleep directly to `nextSyncDate` instead of a 1-second polling loop,
+    /// allowing macOS App Nap to engage cleanly. Skipped when `wechat watch` is active and
+    /// handling periodic catch-up sync in-process.
+    private func scheduleNextSync() {
+        scheduledSyncTask?.cancel()
+        scheduledSyncTask = nil
+        guard !isTerminating, config.autoSyncEnabled, !realtimeRunning, !isSyncing else {
+            if nextSyncDate != nil {
+                nextSyncDate = nil
+            }
+            return
+        }
+        let interval = max(30, config.syncIntervalSeconds)
+        let target = Date().addingTimeInterval(TimeInterval(interval))
+        nextSyncDate = target
+        scheduledSyncTask = Task { [weak self] in
+            let delay = max(0, target.timeIntervalSinceNow)
+            if delay > 0 {
+                try? await Task.sleep(for: .seconds(delay))
+            }
+            guard let self, !Task.isCancelled, !self.isTerminating else { return }
+            self.scheduledSyncTask = nil
+            if self.nextSyncDate != nil {
+                self.nextSyncDate = nil
+            }
+            guard self.config.autoSyncEnabled, !self.realtimeRunning else { return }
+            if !self.isSyncing {
+                await self.performSync()
+            } else {
+                self.scheduleNextSync()
             }
         }
     }

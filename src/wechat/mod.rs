@@ -67,6 +67,10 @@ pub struct PendingUpgrade {
     pub server_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_time: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidate_paths: Vec<PathBuf>,
 }
 
 fn default_none_q() -> String {
@@ -82,6 +86,12 @@ pub struct CollectorState {
     pub cursors: BTreeMap<String, TableCursor>,
     #[serde(default)]
     pub pending_upgrades: Vec<PendingUpgrade>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_xor_tail: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sns_last_tid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sns_last_notif_local_id: Option<i64>,
 }
 
 impl Default for CollectorState {
@@ -91,19 +101,24 @@ impl Default for CollectorState {
             shard_stamps: BTreeMap::new(),
             cursors: BTreeMap::new(),
             pending_upgrades: Vec::new(),
+            cached_xor_tail: None,
+            sns_last_tid: None,
+            sns_last_notif_local_id: None,
         }
     }
 }
-
-/// Maximum total blob payload size delivered straight from RAM in `sync_to_remote` without
-/// touching local `staged/` or `outbox/` on disk. Larger backfills spill to disk spool first.
-const DIRECT_STREAM_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Serialize)]
 struct CompactCoreState<'a> {
     source_batch: &'a str,
     shard_stamps: &'a BTreeMap<String, ShardStamp>,
     cursors: &'a BTreeMap<String, TableCursor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cached_xor_tail: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sns_last_tid: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sns_last_notif_local_id: Option<i64>,
 }
 
 impl CollectorState {
@@ -149,6 +164,9 @@ impl CollectorState {
                 p.source_batch != self.source_batch
                     || p.shard_stamps != self.shard_stamps
                     || p.cursors != self.cursors
+                    || p.cached_xor_tail != self.cached_xor_tail
+                    || p.sns_last_tid != self.sns_last_tid
+                    || p.sns_last_notif_local_id != self.sns_last_notif_local_id
             });
         let pu_changed = needs_split_migration
             || prev.is_none_or(|p| p.pending_upgrades != self.pending_upgrades);
@@ -158,10 +176,13 @@ impl CollectorState {
         }
         fs::create_dir_all(parent)?;
 
+        // `state.json` and `pending_upgrades.json` are idempotent local checkpoints (server
+        // ingest is strictly idempotent). Atomic rename via NamedTempFile::persist without
+        // F_FULLFSYNC (`sync_all`) avoids unnecessary SSD flush barriers on every checkpoint.
         if pu_changed {
             let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
             tmp.write_all(&serde_json::to_vec(&self.pending_upgrades)?)?;
-            tmp.as_file().sync_all()?;
+            tmp.flush()?;
             tmp.persist(&pu_path)?;
         }
         if core_changed {
@@ -169,10 +190,13 @@ impl CollectorState {
                 source_batch: &self.source_batch,
                 shard_stamps: &self.shard_stamps,
                 cursors: &self.cursors,
+                cached_xor_tail: self.cached_xor_tail,
+                sns_last_tid: self.sns_last_tid.as_deref(),
+                sns_last_notif_local_id: self.sns_last_notif_local_id,
             };
             let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
             tmp.write_all(&serde_json::to_vec(&core)?)?;
-            tmp.as_file().sync_all()?;
+            tmp.flush()?;
             tmp.persist(path)?;
         }
         Ok(())
@@ -213,7 +237,7 @@ pub fn doctor(wechat_dir: &Path, wxid: &str, raw_key: &[u8; 32]) -> Result<Docto
     for s in &shards {
         // Pure-in-memory WalDbReader verifies SQLCipher key, page-0 HMAC, SQLite header,
         // committed WAL frames, and sqlite_master B-tree with ZERO temp disk writes!
-        match wal_btree::WalDbReader::open(s, raw_key, &mut cache, &[]) {
+        match wal_btree::WalDbReader::open(s, raw_key, &mut cache, None) {
             Ok(reader) => {
                 if reader.schemas().is_empty() {
                     errors.push(format!("{}: sqlite_master returned 0 tables", s.display()));
@@ -403,13 +427,13 @@ pub struct SyncReport {
     pub batches_delivered: usize,
 }
 
-/// Mac -> Linux incremental sync over HTTPS/2 with zero-disk-write fast path:
+/// Mac -> Linux incremental sync over HTTPS/2 with zero-disk-write online delivery:
 /// 1. Drains any prior disk-spilled `outbox/*.jsonl` batches first (strict chronological order).
 /// 2. Extracts changed shards strictly in RAM via `WalDbReader` / in-memory SQLite.
-/// 3. Delivers `(staged_blobs, records)` directly over HTTPS (`HttpSyncTransport`, zero local
-///    `staged/` or `outbox/` writes) whenever total blobs <= 64 MiB and remote is reachable;
-///    automatically spills to durable disk `staged/` + `outbox/` on offline error or oversized
-///    backfill batches (> 64 MiB).
+/// 3. Always delivers `(staged_blobs, records)` directly over HTTPS (`HttpSyncTransport`, which
+///    deduplicates via `/api/sync/blobs/missing`, streams large blobs via resumable chunked
+///    uploads, and inlines small missing blobs into `ingest-stream` with zero local `staged/` or
+///    `outbox/` writes). Spills to durable local disk spool ONLY on offline / network failure.
 #[allow(clippy::too_many_arguments)]
 pub fn sync_to_remote(
     wechat_dir: &Path,
@@ -420,6 +444,32 @@ pub fn sync_to_remote(
     sync_token: &str,
     since_ts: Option<i64>,
 ) -> Result<SyncReport> {
+    let mut key_cache = crypto::DerivedKeyCache::default();
+    sync_to_remote_with_key_cache(
+        wechat_dir,
+        wxid,
+        raw_key,
+        spool_dir,
+        server_url,
+        sync_token,
+        since_ts,
+        &mut key_cache,
+    )
+}
+
+/// Same as [`sync_to_remote`], reusing a caller-provided warm [`crypto::DerivedKeyCache`]
+/// (e.g. from the long-lived `watch` process) so PBKDF2-HMAC-SHA512 keys are never re-derived.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_to_remote_with_key_cache(
+    wechat_dir: &Path,
+    wxid: &str,
+    raw_key: &[u8; 32],
+    spool_dir: &Path,
+    server_url: &str,
+    sync_token: &str,
+    since_ts: Option<i64>,
+    key_cache: &mut crypto::DerivedKeyCache,
+) -> Result<SyncReport> {
     use spool::SpoolTransport as _;
 
     let mut transport = spool::HttpSyncTransport::new(server_url, sync_token)?;
@@ -427,7 +477,7 @@ pub fn sync_to_remote(
 
     // Drain any previously spilled disk batches first to preserve chronological ordering.
     // (`deliver_disk_spool` acquires `collect.lock` internally.)
-    let mut delivered = transport.deliver_disk_spool(spool_dir)?;
+    let delivered = transport.deliver_disk_spool(spool_dir)?;
 
     let _lock = lock_spool(spool_dir)?;
     let state_path = spool_dir.join("state.json");
@@ -435,9 +485,10 @@ pub fn sync_to_remote(
     let mut state = CollectorState::load(&state_path)?;
     let prev_state = state.clone();
 
-    let extracted = extract::extract_incremental(wechat_dir, wxid, raw_key, &mut state, since_ts)?;
+    let extracted = extract::extract_incremental_with_key_cache(
+        wechat_dir, wxid, raw_key, &mut state, since_ts, key_cache,
+    )?;
     let records_extracted = extracted.records.len();
-    let total_blob_bytes: usize = extracted.staged_blobs.values().map(Vec::len).sum();
 
     if extracted.records.is_empty() {
         state.save_if_dirty(&state_path, Some(&prev_state), state_existed)?;
@@ -453,53 +504,36 @@ pub fn sync_to_remote(
         });
     }
 
-    // Fast path: deliver directly over HTTPS/2 without writing local `staged/` or `outbox/`.
-    if total_blob_bytes <= DIRECT_STREAM_MAX_BYTES {
-        let mut records_json = Vec::with_capacity(extracted.records.len());
-        for rec in &extracted.records {
-            records_json.push(serde_json::to_vec(rec)?);
+    // Online path: always deliver directly from RAM over HTTPS/2 (deduplicating blobs via
+    // `/api/sync/blobs/missing` and chunked-uploading any missing >16 MiB blobs directly from RAM).
+    // Only spill to local disk spool if remote delivery fails (offline / transient network error).
+    let mut records_json = Vec::with_capacity(extracted.records.len());
+    for rec in &extracted.records {
+        records_json.push(serde_json::to_vec(rec)?);
+    }
+    match transport.deliver_memory_batch_raw(&extracted.staged_blobs, &records_json) {
+        Ok(()) => {
+            state.save_if_dirty(&state_path, Some(&prev_state), state_existed)?;
+            Ok(SyncReport {
+                collected: CollectReport {
+                    records_extracted,
+                    blobs_staged: extracted.staged_blobs.len(),
+                    shards_scanned: extracted.shards_scanned,
+                    shards_skipped: extracted.shards_skipped,
+                    batch_file: None,
+                },
+                batches_delivered: delivered + 1,
+            })
         }
-        match transport.deliver_memory_batch_raw(&extracted.staged_blobs, &records_json) {
-            Ok(()) => {
-                state.save_if_dirty(&state_path, Some(&prev_state), state_existed)?;
-                return Ok(SyncReport {
-                    collected: CollectReport {
-                        records_extracted,
-                        blobs_staged: extracted.staged_blobs.len(),
-                        shards_scanned: extracted.shards_scanned,
-                        shards_skipped: extracted.shards_skipped,
-                        batch_file: None,
-                    },
-                    batches_delivered: delivered + 1,
-                });
-            }
-            Err(http_err) => {
-                // Offline / transient network error: spill durably to disk spool so nothing is lost.
-                let _ = write_extracted_to_disk_spool(spool_dir, &extracted)?;
-                state.save_if_dirty(&state_path, Some(&prev_state), state_existed)?;
-                return Err(http_err.context(
-                    "HTTPS sync failed; persisted batch to local disk spool for retry",
-                ));
-            }
+        Err(http_err) => {
+            // Offline / transient network error: spill durably to disk spool so nothing is lost.
+            let _ = write_extracted_to_disk_spool(spool_dir, &extracted)?;
+            state.save_if_dirty(&state_path, Some(&prev_state), state_existed)?;
+            Err(http_err.context(
+                "HTTPS sync failed; persisted batch to local disk spool for retry",
+            ))
         }
     }
-
-    // Large backfill (> 64 MiB of blobs): spill to disk spool and upload via blob-dedup + chunked API.
-    let (blobs_staged, batch_file) = write_extracted_to_disk_spool(spool_dir, &extracted)?;
-    state.save_if_dirty(&state_path, Some(&prev_state), state_existed)?;
-    drop(_lock);
-    delivered += transport.deliver_disk_spool(spool_dir)?;
-
-    Ok(SyncReport {
-        collected: CollectReport {
-            records_extracted,
-            blobs_staged,
-            shards_scanned: extracted.shards_scanned,
-            shards_skipped: extracted.shards_skipped,
-            batch_file,
-        },
-        batches_delivered: delivered,
-    })
 }
 
 pub(crate) fn lock_spool(spool_dir: &Path) -> Result<File> {
@@ -573,6 +607,8 @@ mod sync_validation_tests {
             expires_ms: 9_999_999,
             server_id: None,
             filename: None,
+            create_time: None,
+            candidate_paths: Vec::new(),
         });
         st.save_if_dirty(&state_path, None, false)?;
         assert!(pu_path.exists());

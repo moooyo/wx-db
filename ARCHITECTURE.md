@@ -12,8 +12,8 @@ It archives three personal domains under a single normalized SQLite database (`a
 
 ## 1. Design Principles & Invariants
 
-- **Single authoritative SQLite database**: `archive.db` runs in `WAL` mode with `PRAGMA foreign_keys = ON`, `PRAGMA synchronous = FULL`, and `STRICT` tables. There is no event log, no version-chain table, and no dual-database catalog to drift out of sync.
-- **Single-Writer Actor + global `write.lock`**: `wx-db web` runs an in-process Single-Writer Actor thread that serializes all HTTPS sync commits and Web UI mutations on a warm `ArchiveDb` connection across bursts, releasing POSIX `write.lock` after brief idleness (200 ms) so offline maintenance CLIs (`enrich`, `fetch-articles`, `rebuild`, `verify`, `snapshot`, local `ingest`) never stall. All read endpoints use `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`.
+- **Single authoritative SQLite database**: `archive.db` runs in `WAL` mode with `PRAGMA foreign_keys = ON`, `PRAGMA synchronous = FULL`, `PRAGMA wal_autocheckpoint = 4000` (coalescing WAL checkpoints to curb write amplification), and `STRICT` tables. There is no event log, no version-chain table, and no dual-database catalog to drift out of sync.
+- **Single-Writer Actor, read pool & global `write.lock`**: `wx-db web` runs an in-process Single-Writer Actor thread that serializes all HTTPS sync commits and Web UI mutations on a warm `ArchiveDb` connection across bursts, releasing POSIX `write.lock` after brief idleness (200 ms). All read endpoints share a bounded SQLite read connection pool (`READ_POOL_SIZE = 6`, `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`) so connections stay warm without open/close churn or forcing premature WAL checkpoints. Offline maintenance CLIs (`verify`, `fetch-articles`, `fetch-emoticons`, `enrich`) use a lock-free three-phase pattern (short read-only snapshot -> lock-free I/O & batched object sync -> brief `write.lock` commit) so background jobs never stall live sync or Web reads.
 - **Monotonic idempotent merge**: Re-running collection or re-delivering an outbox batch never duplicates records, never erases recalled message text, never downgrades an original attachment to a thumbnail, and never overwrites a `complete` article with a later 404/deleted/captcha page.
 - **First-class true deletion**: `purge-blob` and `purge-record` physically erase bytes and search entries, verify all reference sites before unlinking shared blobs, and optionally record one-way SHA-256 hashes in `purge_blocklist` so deleted items cannot resurrect on future scans.
 - **Strictly offline reading**: `wx-db web` serves every image, avatar, sticker, voice clip, video, and article illustration from local `/blob/<sha256>` with MIME allowlisting and `X-Content-Type-Options: nosniff`. No external image hotlinking is performed during reading.
@@ -28,11 +28,11 @@ flowchart LR
     subgraph Mac["macOS Workstation (WeChat 4.2.1)"]
         WX["WeChat db_storage/ + msg/ + cache/"]
         KC["macOS Keychain (DB key + WX_DB_SYNC_TOKEN)"]
-        WATCH["wx-db wechat watch (250ms WAL B-tree)"]
-        SYNC["wx-db wechat sync (30m / startup / wake)"]
-        MEM["MemorySpool (64 MiB RAM, zero steady-state disk writes)"]
+        WATCH["wx-db wechat watch (FSEvents WAL + merged catch-up sync)"]
+        SYNC["wx-db wechat sync (on-demand / fallback)"]
+        MEM["MemorySpool (64 MiB RAM, dedup before spillover)"]
         DISK["Disk Spool (outbox/*.jsonl + staged/, outage/overflow only)"]
-        WX -->|Pure-RAM SQLCipher decrypt| WATCH
+        WX -->|Pure-RAM WalDbReader decrypt| WATCH
         WX -->|Pure-RAM incremental scan| SYNC
         KC --> WATCH
         KC --> SYNC
@@ -42,29 +42,29 @@ flowchart LR
     end
 
     subgraph Linux["Linux Archive Host (Docker)"]
-        API["wx-db web (:8787, HTTP/2 Axum)<br/>/api/sync/* (WX_DB_SYNC_TOKEN)<br/>/api/* & /blob/* (WX_DB_API_TOKEN)"]
+        API["wx-db web (:8787, HTTP/2 Axum)<br/>/api/sync/* (WX_DB_SYNC_TOKEN)<br/>/api/* & /blob/* (WX_DB_API_TOKEN)<br/>SQLite ReadPool (6 RO conns)"]
         UP["incoming/uploads/*.part<br/>(Resumable 8 MiB chunks)"]
-        WA["Single-Writer Actor<br/>(warm write.lock, 200ms idle release)"]
-        DB["archive.db (SQLite STRICT WAL)"]
-        OBJ["objects/<xx>/<sha256>"]
+        WA["Single-Writer Actor<br/>(warm write.lock, 200ms idle release)<br/>Coalesced Tantivy flush (45s / 200 dirty)"]
+        DB["archive.db (SQLite STRICT WAL<br/>wal_autocheckpoint=4000)"]
+        OBJ["objects/<xx>/<sha256><br/>(Batched syncfs durability)"]
         IDX["views/tantivy -> tantivy-<ts>/"]
         DER["views/derivatives/ (Opus, WebP)"]
-        AI["wx-db-enrich sidecar (:8788, internal)<br/>whisper.cpp + RapidOCR"]
-        BAK["Restic Encrypted Backup"]
+        AI["wx-db-enrich sidecar (:8788, internal)<br/>HTTP/1.1 keep-alive · whisper.cpp + RapidOCR"]
+        BAK["Restic Encrypted Backup<br/>(stdin DB stream + stable objects/)"]
 
         API -->|missing check / PUT / chunked| UP
-        UP -->|SHA-256 verified rename| OBJ
+        UP -->|SHA-256 verified batch install| OBJ
         API -->|atomic batch commit| WA
         WA --> DB
-        WA --> IDX
+        WA -.->|coalesced 1-thread 15MiB writer| IDX
         DB --> API
         OBJ --> API
         IDX --> API
         DER --> API
         OBJ -->|silk-v3-decoder / ffmpeg| DER
-        DB -.->|wx-db enrich| AI
-        DB --> BAK
-        OBJ --> BAK
+        DB -.->|lock-free 3-phase wx-db enrich| AI
+        DB -->|wx-db snapshot - --stdin| BAK
+        OBJ -->|stable path stat() parent match| BAK
     end
 
     MEM -->|"HTTPS/2: /blobs/missing + /ingest-stream"| API
@@ -74,8 +74,8 @@ flowchart LR
 
 Mac-to-Linux HTTPS/2 delivery guarantees crash safety and zero steady-state disk writes on Mac:
 
-1. **Deduplication & Blob Upload**: Clients query `POST /api/sync/blobs/missing` with candidate SHA-256 digests so already-archived blobs are never retransmitted. Small missing blobs (`<= 16 MiB` total) inline directly into `POST /api/sync/ingest-stream`; larger blobs (`> 16 MiB`) automatically switch to resumable 8 MiB chunked uploads (`POST /api/sync/uploads` -> `PATCH` with `X-Upload-Offset` & `X-Chunk-Sha256` -> `POST .../complete`).
-2. **Atomic Record Commit**: `POST /api/sync/ingest-stream` (framed `B / R / E` binary stream) and `POST /api/sync/batch` (JSONL with optional Zstd compression) stage and verify blobs outside the writer lock, refuse partial commits if the stream truncates before `E\n`, and hand validated records to the Single-Writer Actor, which commits SQLite, syncs dirty Tantivy documents, and immediately refreshes Web read caches. Local disk spool batches are deleted only after HTTP `200 OK`.
+1. **Deduplication-Before-Spillover & Blob Upload**: Clients query `POST /api/sync/blobs/missing` with candidate SHA-256 digests before uploading or spilling to disk so already-archived blobs are dropped in RAM and never retransmitted or written locally. Small missing blobs (`<= 16 MiB` total) inline directly into `POST /api/sync/ingest-stream`; larger blobs (`> 16 MiB`) automatically switch to resumable 8 MiB chunked uploads (`POST /api/sync/uploads` -> `PATCH` with `X-Upload-Offset` & `X-Chunk-Sha256` -> `POST .../complete`).
+2. **Batched Object Persistence & Atomic Record Commit**: `POST /api/sync/ingest-stream` (framed `B / R / E` binary stream) and `POST /api/sync/batch` (JSONL with optional Zstd compression) stage and verify blobs outside `write.lock`, install newly arrived objects through `BatchSyncTracker` (using a single `syncfs(2)` durability barrier on Linux for multi-file batches instead of `2 * N` serial `fsync`s), refuse partial commits if a stream truncates before `E\n`, and hand validated records to the Single-Writer Actor. The actor commits SQLite, queues `index_dirty` rows for coalesced Tantivy flushing, and refreshes Web read caches. Local disk spool batches are deleted only after HTTP `200 OK`.
 
 ---
 
@@ -152,18 +152,21 @@ All tables use SQLite `STRICT` typing and foreign keys referencing `blobs(sha256
 The collector never modifies WeChat files, never requires disabling SIP, and never injects into the WeChat process:
 
 1. **Key management**: The user-supplied 64-hex SQLCipher raw key is stored in macOS Keychain (`wx-db.wechat-key`) or `WX_DB_WECHAT_KEY`. The per-account V2 image AES key is auto-discovered from WeChat's `config.ini` (overrideable via `WX_DB_WECHAT_V2_KEY`), and the V2 XOR tail byte is detected by majority vote on JPEG `FF D9` endings in `msg/attach/`.
-2. **Ephemeral CoW decryption**: Changed `.db` + `-wal` pairs are cloned via APFS `cp -c` into a temporary directory, decrypted in pure Rust (SQLCipher 4.x: `PBKDF2-HMAC-SHA512` 256,000 rounds with salt cache, `HMAC-SHA512` verification, `AES-256-CBC` 4096-byte pages with 80-byte reserve, and two-phase WAL frame patching), validated with `PRAGMA quick_check(1)`, and deleted automatically on drop.
-3. **Fail-closed schema guard**: Every `Msg_<md5>` table is verified for required columns before scanning; unexpected schema changes abort without advancing cursors.
-4. **Media & rich extraction**: Decodes legacy XOR, V1, and V2 `.dat` images, unwraps WXGF containers to HEVC VPS/SPS NAL bitstreams (or embedded JPG/PNG), indexes `msg/{attach,video,file}` + `cache/*/Message/{Bubble,Thumb}` + `hardlink.db` + `media_*.db` SILK voices, and parses rich XML message types (stickers, video channels, mini-programs, links, transfers, red envelopes, locations, contact cards, VoIP, system/pat notices) into readable display text.
+2. **Pure-RAM SQLCipher decryption**: Production collection performs 100% in-memory SQLCipher 4.x decryption (`PBKDF2-HMAC-SHA512` 256,000 rounds cached per salt in `DerivedKeyCache`, `HMAC-SHA512` page verification, `AES-256-CBC` 4096-byte pages with 80-byte reserve, and in-memory WAL frame overlay) via `WalDbReader` directly or hydrated into a transient in-memory SQLite connection (`Connection::open_in_memory()`). There are zero APFS clones and zero temporary plaintext decryption files written to disk; transient concurrent WAL checkpoint tears are retried automatically.
+3. **Event-driven `wechat watch` & merged catch-up sync**: On macOS, `wechat watch` uses FSEvents via `notify` (with `inotify` on Linux and polling fallback) to wake on `-wal` and media writes instead of busy-polling. When `--sync-interval-secs > 0` (default `1800`, configured by `WxDbSync`), the long-lived `watch` daemon executes periodic catch-up sync in-process — reusing its warm `DerivedKeyCache` without spawning redundant `wechat sync` subprocesses — and reports `watch_mode`, `last_catchup_sync_ms`, `catchup_syncs`, and `catchup_error` in JSON status lines. `WxDbSync` schedules fallback syncs via a single sleep directly to `nextSyncDate` (no 1-second background wakeups, preserving macOS App Nap) and deduplicates `@Observable` writes on heartbeats.
+4. **Zero steady-state Mac disk writes**: `MemorySpool` holds live records and decoded media blobs in bounded RAM (default 64 MiB) and deduplicates blobs against `/api/sync/blobs/missing` before spillover so steady-state collection performs zero local disk writes; local `outbox/` and `staged/` files are created only on outage timeout, memory cap, offline recall capture, or `SIGTERM`.
+5. **Fail-closed schema guard**: Every `Msg_<md5>` table is verified for required columns before scanning; unexpected schema changes abort without advancing cursors.
+6. **Media & rich extraction**: Decodes legacy XOR, V1, and V2 `.dat` images, unwraps WXGF containers to HEVC VPS/SPS NAL bitstreams (or embedded JPG/PNG), indexes `msg/{attach,video,file}` + `cache/*/Message/{Bubble,Thumb}` + `hardlink.db` + `media_*.db` SILK voices, and parses rich XML message types (stickers, video channels, mini-programs, links, transfers, red envelopes, locations, contact cards, VoIP, system/pat notices) into readable display text.
 
 ---
 
-## 7. Search, Playable Derivatives & Local AI Enrichment
+## 7. Search, Playable Derivatives & Lock-Free Maintenance
 
-### Unified Tantivy Search & Contacts
+### Unified Tantivy Search, Coalesced Flushing & Contacts
 - `views/tantivy` is a symlink to `tantivy-<timestamp>/`, containing `messages/`, `articles/`, and `moments/` sub-indexes built on the `mixed-clause-v1` Chinese/mixed-script analyzer (`src/lexical.rs`).
-- Supports chronological or relevance ranking, room/sender/date/kind filters, room facets, `--same-image` OCR matching, and exclusion clauses.
-- `wx-db web` holds a read-only `SearchReader` that refreshes every 60 seconds and transparently detects atomic symlink swaps after `wx-db rebuild`.
+- Supports chronological or relevance ranking, room/sender/date/kind filters, room facets, `--same-image` OCR matching, and exclusion clauses. Search result hydration batches SQLite lookups (`SQL_IN_CHUNK_SIZE = 500`) over the bounded read connection pool.
+- **Coalesced incremental flushing**: Instead of committing Tantivy on every HTTP ingest request, `wx-db web`'s Single-Writer Actor coalesces `index_dirty` rows and flushes every `WX_DB_SEARCH_FLUSH_SECS` (default 45s) or immediately once pending dirty rows reach 200 (and on shutdown). Incremental flushes use a lightweight single-thread 15 MiB `IndexWriter` (`sync_dirty_opts`) with single-pass Band 0 (`[0, 32)` docs) micro-segment promotion so live ingestion avoids segment explosion and write amplification while deferring heavy multi-band compaction to offline `rebuild` / maintenance.
+- `wx-db web` holds a read-only `SearchReader` that refreshes periodically and transparently detects atomic symlink swaps after `wx-db rebuild`.
 - Contact lookup (`src/contacts.rs`) loads current and historical aliases into an in-memory index supporting literal, full pinyin, and pinyin-initial queries.
 
 ### Lazy Media Derivatives
@@ -172,16 +175,19 @@ The collector never modifies WeChat files, never requires disabling SIP, and nev
   - Raw Annex-B HEVC (from WXGF) or HEIC -> decodes via `ffmpeg` (with `-f hevc` for raw HEVC) to WebP.
 - `?raw=1` always streams the untouched original blob with full HTTP `Range` (`206 Partial Content`) support.
 
-### Decoupled Local AI Enrichment (`wx-db enrich` + `wx-db-enrich`)
-- `wx-db enrich` scans eligible present blobs (`min_bytes`, optional `--room` / `--since`), skips hashes already recorded in `local_state.json`, normalizes SILK to 16 kHz mono WAV for `--kind transcript` and raw HEVC/HEIC to PNG for `--kind ocr`, invokes `--cmd` or `--endpoint`, writes results into `blobs`, and marks every referencing message dirty for immediate Tantivy re-indexing.
-- The companion Docker sidecar (`ops/enrich-sidecar/`) provides `POST /ocr` via `rapidocr-onnxruntime` (PP-OCRv4 ONNX on CPU, using `cv2.imdecode` to tolerate padded image tails) and `POST /transcribe` via `whisper.cpp` (`whisper-cli` + persisted `ggml-small-q5_1.bin`), exposed only on the internal Docker network.
+### Lock-Free Three-Phase Maintenance CLIs & Local AI Enrichment
+- `wx-db enrich`, `wx-db fetch-articles`, `wx-db fetch-emoticons`, and `wx-db verify` follow a **lock-free three-phase** execution model so long-running network, hashing, or AI inference jobs never hold `write.lock`:
+  1. **Snapshot**: Open `archive.db` read-only (`SQLITE_OPEN_READ_ONLY`) to collect eligible work items and release immediately.
+  2. **Lock-free I/O & batched object persistence**: Perform HTTP fetches, SHA-256 verification, or AI sidecar inference without holding `write.lock`. New blobs are staged via `BatchSyncTracker` and made durable in one batch barrier (`syncfs(2)` on Linux for multi-file batches). In `wx-db enrich`, SILK/Ogg audio and raw HEVC/HEIC images are decoded in-memory through `ffmpeg` stdin/stdout pipes (zero temp files) and sent over HTTP/1.1 persistent keep-alive connections.
+  3. **Brief commit**: Acquire `write.lock` solely for the final SQLite upsert and `index_dirty` marking.
+- The companion Docker sidecar (`ops/enrich-sidecar/`) speaks HTTP/1.1 keep-alive and provides `POST /ocr` via `rapidocr-onnxruntime` (PP-OCRv4 ONNX on CPU, using `cv2.imdecode` to tolerate padded image tails) and `POST /transcribe` via `whisper.cpp` (`whisper-cli` + persisted `ggml-small-q5_1.bin`), exposed only on the internal Docker network.
 
 ---
 
 ## 8. Integrity, Backups & Security Model
 
-- **Integrity**: `wx-db verify` hashes every `status = 'present'` blob against its SHA-256 filename and records any corrupt hash in `local_state.json`. `wx-db repair <file>` parks damaged bytes under `objects/.suspect/` and restores the verified copy.
-- **Restic backups**: `wx-db snapshot <dest> --corrupt-exclude <file>` creates an atomic SQLite Online Backup copy and writes a Restic exclude list for any known corrupt blobs. `ops/backup-restic.sh` snapshots the DB and runs `restic backup` (tagging `degraded` if exclusions are non-empty so one bad blob never blocks ongoing backups).
+- **Integrity**: `wx-db verify` hashes every `status = 'present'` blob against its SHA-256 filename lock-free (read-only DB scan, no `write.lock` held during hashing) and records any corrupt hash in `local_state.json`. `wx-db repair <file>` parks damaged bytes under `objects/.suspect/` and restores the verified copy.
+- **Streaming Restic backups**: `ops/backup-restic.sh` pipes `wx-db snapshot - --corrupt-exclude <file>` directly into `restic backup --stdin --stdin-filename archive.db`. `snapshot_to_writer` briefly truncates/pins the WAL to isolate concurrent writes and streams a consistent SQLite copy directly to stdout with **zero temporary DB disk writes** while writing any known corrupt object paths to the exclude file. It then backs up immutable `$ROOT/objects` at its stable path (tagging `degraded` if exclusions are non-empty) so Restic matches its parent snapshot and skips unchanged blobs via `stat()` instead of re-hashing the entire object store daily.
 - **Security model**:
   - `wx-db` is designed for a single owner on loopback (`127.0.0.1:8787`) or behind an authenticating TLS reverse proxy (e.g., Caddy + Tinyauth).
   - `wx-db web` enforces constant-time token authentication **by default** with strict least-privilege separation: `WX_DB_API_TOKEN` (`--token`) protects Web UI `/api/*` and `/blob/*` routes (via `Authorization: Bearer`, `X-API-Token`, or `HttpOnly` cookie), while an independent `WX_DB_SYNC_TOKEN` (`--sync-token`) exclusively authorizes `/api/sync/*` ingestion endpoints (failing closed with `503` when unset). `--no-auth` is reserved for local loopback debugging only; TLS termination is delegated to a reverse proxy such as Caddy.
