@@ -533,6 +533,33 @@ impl ArchiveDb {
         &self.meta
     }
 
+    /// Resolve the archive owner's real WeChat handle (e.g. `wxid_...`).
+    /// `meta.account` often stores a logical archive label such as `"personal"`,
+    /// so prefer the first outgoing non-group message's `sender` and fall back to `meta.account`.
+    pub fn self_wxid(&self) -> Option<String> {
+        if let Ok(sender) = self.conn.query_row(
+            "SELECT sender FROM messages
+             WHERE outgoing = 1
+               AND length(sender) > 0
+               AND sender NOT LIKE '%@chatroom'
+               AND sender NOT LIKE '%@im.chatroom'
+             LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0),
+        ) {
+            let trimmed = sender.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        let acct = self.meta.account.trim();
+        if !acct.is_empty() {
+            Some(acct.to_string())
+        } else {
+            None
+        }
+    }
+
     pub fn load_local_state(&self) -> Result<LocalState> {
         let p = self.paths.local_state_path();
         if !p.exists() {
@@ -2166,6 +2193,119 @@ impl ArchiveDb {
         Ok(out)
     }
 
+    /// Targeted rich transfer / red-envelope metadata lookup for a page of messages,
+    /// combining `transfers` table state with `<wcpayinfo>` XML tags (`payer_username`,
+    /// `receiver_username`, `paysubtype`, `transferid`) so group transfers and receipt
+    /// confirmation bubbles always carry accurate parties and settlement status.
+    pub fn transfer_info_for_messages(
+        &self,
+        rows: &[MessageRow],
+    ) -> Result<HashMap<i64, MessageTransferInfo>> {
+        let mut out = HashMap::new();
+        let candidates: Vec<&MessageRow> = rows
+            .iter()
+            .filter(|m| m.msg_type == 49 && matches!(m.sub_type, 2000 | 2001 | 2003))
+            .collect();
+        if candidates.is_empty() {
+            return Ok(out);
+        }
+        let mut by_room_srv = self.conn.prepare(
+            "SELECT kind, payer, receiver, status_code
+             FROM transfers
+             WHERE room_id = ?1 AND server_id = ?2
+             LIMIT 1",
+        )?;
+        let mut by_tid = self.conn.prepare(
+            "SELECT kind, payer, receiver, status_code
+             FROM transfers
+             WHERE transfer_id = ?1
+             LIMIT 1",
+        )?;
+        let mut raw_stmt = self
+            .conn
+            .prepare("SELECT raw_json FROM messages WHERE id = ?1")?;
+
+        for m in candidates {
+            let db_hit: Option<(String, Option<String>, Option<String>, Option<i64>)> = m
+                .server_id
+                .and_then(|sid| {
+                    by_room_srv
+                        .query_row(params![&m.room_id, sid], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                        })
+                        .ok()
+                });
+
+            if m.sub_type != 2000 {
+                if let Some((kind, payer, receiver, status_code)) = db_hit {
+                    out.insert(
+                        m.id,
+                        MessageTransferInfo {
+                            kind,
+                            status_code,
+                            payer: non_empty_opt(payer),
+                            receiver: non_empty_opt(receiver),
+                            pay_subtype: None,
+                        },
+                    );
+                }
+                continue;
+            }
+
+            let xml_parsed = raw_stmt
+                .query_row([m.id], |r| r.get::<_, String>(0))
+                .ok()
+                .and_then(|raw| extract_raw_json_content(&raw))
+                .map(|c| crate::wechat::rich::extract_transfer_details(&c));
+
+            let db_hit = db_hit.or_else(|| {
+                let tid = xml_parsed.as_ref().and_then(|p| p.transfer_id.as_deref())?;
+                by_tid
+                    .query_row([tid], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    })
+                    .ok()
+            });
+
+            let pay_subtype = xml_parsed.as_ref().and_then(|p| p.pay_subtype.clone());
+            let is_receipt = matches!(pay_subtype.as_deref(), Some("3" | "4"));
+            let xml_status =
+                crate::wechat::rich::transfer_status_code_from_subtype(pay_subtype.as_deref());
+
+            let (db_payer, db_receiver, db_status) = match db_hit {
+                Some((_, p, r, sc)) => (non_empty_opt(p), non_empty_opt(r), sc),
+                None => (None, None, None),
+            };
+
+            let sender_person = (!m.sender.trim().is_empty() && !is_group_room_id(&m.sender))
+                .then(|| m.sender.clone());
+            let payer = db_payer
+                .or_else(|| xml_parsed.as_ref().and_then(|p| p.payer.clone()))
+                .or_else(|| (!is_receipt).then_some(sender_person.clone()).flatten());
+            let receiver = db_receiver
+                .or_else(|| xml_parsed.as_ref().and_then(|p| p.receiver.clone()))
+                .or_else(|| is_receipt.then_some(sender_person).flatten());
+
+            let status_code = if is_receipt {
+                xml_status.or(db_status)
+            } else {
+                refine_transfer_status_code("transfer", db_status, xml_status)
+            };
+
+            out.insert(
+                m.id,
+                MessageTransferInfo {
+                    kind: "transfer".to_string(),
+                    status_code,
+                    payer,
+                    receiver,
+                    pay_subtype,
+                },
+            );
+        }
+        Ok(out)
+    }
+
     pub fn emoticon_blob_map(&self) -> Result<HashMap<String, String>> {
         let mut stmt = self
             .conn
@@ -3210,7 +3350,7 @@ impl ArchiveDb {
         let sql = format!(
             "SELECT t.transfer_id, t.kind, t.room_id, t.payer, t.receiver, t.server_id,
                     t.status_code, t.begin_ts, t.modified_ts,
-                    m.id, m.outgoing, m.text, m.raw_json
+                    m.id, m.outgoing, m.text, m.raw_json, m.sender
              FROM transfers t
              LEFT JOIN messages m
                ON t.room_id IS NOT NULL
@@ -3227,29 +3367,38 @@ impl ArchiveDb {
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
             let kind: String = r.get(1)?;
+            let db_payer = non_empty_opt(r.get(3)?);
+            let db_receiver = non_empty_opt(r.get(4)?);
+            let db_status_code: Option<i64> = r.get(6)?;
             let message_id: Option<i64> = r.get(9)?;
             let outgoing: Option<bool> = r.get::<_, Option<i64>>(10)?.map(|v| v != 0);
             let msg_text: Option<String> = r.get(11)?;
             let msg_raw_json: Option<String> = r.get(12)?;
-            let (amount, memo) = extract_transfer_amount_memo(
+            let msg_sender = non_empty_opt(r.get(13)?)
+                .filter(|s| !is_group_room_id(s));
+            let extracted = extract_transfer_msg_fields(
                 &kind,
                 msg_text.as_deref(),
                 msg_raw_json.as_deref(),
             );
+            let payer = db_payer.or(extracted.payer).or(msg_sender);
+            let receiver = db_receiver.or(extracted.receiver);
+            let status_code =
+                refine_transfer_status_code(&kind, db_status_code, extracted.xml_status_code);
             out.push(TransferRow {
                 transfer_id: r.get(0)?,
                 kind,
-                room_id: r.get(2)?,
-                payer: r.get(3)?,
-                receiver: r.get(4)?,
+                room_id: non_empty_opt(r.get(2)?),
+                payer,
+                receiver,
                 server_id: r.get(5)?,
-                status_code: r.get(6)?,
+                status_code,
                 begin_ts: r.get(7)?,
                 modified_ts: r.get(8)?,
                 message_id,
                 outgoing,
-                amount,
-                memo,
+                amount: extracted.amount,
+                memo: extracted.memo,
             });
         }
         Ok(out)
@@ -4497,6 +4646,15 @@ pub struct MomentRow {
     pub tags_json: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct MessageTransferInfo {
+    pub kind: String,
+    pub status_code: Option<i64>,
+    pub payer: Option<String>,
+    pub receiver: Option<String>,
+    pub pay_subtype: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TransferRow {
     pub transfer_id: String,
@@ -4629,46 +4787,95 @@ fn collect_room_summaries(rows: &mut rusqlite::Rows<'_>) -> Result<Vec<RoomSumma
     Ok(out)
 }
 
-fn extract_transfer_amount_memo(
+#[derive(Debug, Default)]
+struct ExtractedTransferFields {
+    amount: Option<String>,
+    memo: Option<String>,
+    payer: Option<String>,
+    receiver: Option<String>,
+    xml_status_code: Option<i64>,
+}
+
+pub fn is_group_room_id(room_id: &str) -> bool {
+    room_id.ends_with("@chatroom") || room_id.ends_with("@im.chatroom")
+}
+
+fn non_empty_opt(s: Option<String>) -> Option<String> {
+    s.and_then(|v| {
+        let t = v.trim();
+        if t.is_empty() {
+            None
+        } else if t.len() == v.len() {
+            Some(v)
+        } else {
+            Some(t.to_string())
+        }
+    })
+}
+
+fn extract_raw_json_content(raw_json: &str) -> Option<String> {
+    let v = serde_json::from_str::<serde_json::Value>(raw_json).ok()?;
+    let content = v.get("content")?.as_str()?;
+    content.contains('<').then(|| content.to_string())
+}
+
+fn refine_transfer_status_code(
+    kind: &str,
+    db_status_code: Option<i64>,
+    xml_status_code: Option<i64>,
+) -> Option<i64> {
+    if kind != "transfer" {
+        return db_status_code;
+    }
+    // iOS `MM.sqlite` uses a binary status (`1 -> 3`) that labels refunded (`paysubtype=9`)
+    // and expired (`paysubtype=10`) transfers as received; let terminal XML subtypes win.
+    if matches!(xml_status_code, Some(4 | 5)) {
+        return xml_status_code;
+    }
+    match db_status_code {
+        Some(c) if c > 0 => Some(c),
+        _ => xml_status_code.or(db_status_code),
+    }
+}
+
+fn extract_transfer_msg_fields(
     kind: &str,
     msg_text: Option<&str>,
     msg_raw_json: Option<&str>,
-) -> (Option<String>, Option<String>) {
-    let mut amount: Option<String> = None;
-    let mut memo: Option<String> = None;
+) -> ExtractedTransferFields {
+    let mut out = ExtractedTransferFields::default();
 
-    if let Some(raw) = msg_raw_json {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
-            if let Some(content) = v.get("content").and_then(|c| c.as_str()) {
-                if content.contains('<') {
-                    if kind == "red_envelope" {
-                        memo = crate::wechat::rich::extract_red_envelope_wish(content);
-                    } else {
-                        let parsed = crate::wechat::rich::extract_transfer_details(content);
-                        amount = parsed.amount;
-                        memo = parsed.memo;
-                    }
-                }
-            }
+    if let Some(content) = msg_raw_json.and_then(extract_raw_json_content) {
+        if kind == "red_envelope" {
+            out.memo = crate::wechat::rich::extract_red_envelope_wish(&content);
+        } else {
+            let parsed = crate::wechat::rich::extract_transfer_details(&content);
+            out.amount = parsed.amount;
+            out.memo = parsed.memo;
+            out.payer = parsed.payer;
+            out.receiver = parsed.receiver;
+            out.xml_status_code = crate::wechat::rich::transfer_status_code_from_subtype(
+                parsed.pay_subtype.as_deref(),
+            );
         }
     }
 
     if let Some(text) = msg_text.map(str::trim).filter(|s| !s.is_empty()) {
         if kind == "red_envelope" {
-            if memo.is_none() {
+            if out.memo.is_none() {
                 if let Some(rest) = text
                     .strip_prefix("[微信红包]")
                     .or_else(|| text.strip_prefix("[红包]"))
                 {
                     let rest = rest.trim();
                     if !rest.is_empty() {
-                        memo = Some(rest.to_string());
+                        out.memo = Some(rest.to_string());
                     }
                 }
             }
         } else if let Some(inner_and_rest) = text.strip_prefix('[') {
             if let Some((bracket, after)) = inner_and_rest.split_once(']') {
-                if amount.is_none() {
+                if out.amount.is_none() {
                     if let Some((_, fee)) = bracket.split_once(' ') {
                         let fee = fee.trim();
                         if !fee.is_empty()
@@ -4677,14 +4884,14 @@ fn extract_transfer_amount_memo(
                                 || fee.starts_with('$')
                                 || fee.chars().next().is_some_and(|c| c.is_ascii_digit()))
                         {
-                            amount = Some(fee.replace('￥', "¥"));
+                            out.amount = Some(fee.replace('￥', "¥"));
                         }
                     }
                 }
-                if memo.is_none() {
+                if out.memo.is_none() {
                     let after = after.trim();
                     if !after.is_empty() {
-                        memo = Some(after.to_string());
+                        out.memo = Some(after.to_string());
                     }
                 }
             }
@@ -4692,8 +4899,8 @@ fn extract_transfer_amount_memo(
     }
 
     // Normalize full-width currency symbol to `¥` for consistent display.
-    let amount = amount.map(|a| a.replace('￥', "¥"));
-    (amount, memo)
+    out.amount = out.amount.map(|a| a.replace('￥', "¥"));
+    out
 }
 
 fn acquire_write_lock(paths: &ArchivePaths) -> Result<File> {

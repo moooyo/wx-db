@@ -3106,8 +3106,14 @@ fn load_ios_transfers_from_mm(
         return Ok(0);
     }
 
-    // Resolve `(MesSvrID, CreateTime, Des)` by primary-key lookup on `DB/message_*.sqlite`.
-    let mut msg_lookup: HashMap<(String, i64), (i64, i64, i64)> = HashMap::new();
+    // Resolve `(MesSvrID, CreateTime, Des, Message)` by primary-key lookup on `DB/message_*.sqlite`.
+    struct IosTransferMsgMeta {
+        svr: i64,
+        ts: i64,
+        des: i64,
+        message: Option<String>,
+    }
+    let mut msg_lookup: HashMap<(String, i64), IosTransferMsgMeta> = HashMap::new();
     for mdb in &idx.message_dbs {
         if mdb.is_biz || mdb.name == "DB/MM.sqlite" {
             continue;
@@ -3122,18 +3128,21 @@ fn load_ios_transfers_from_mm(
             let Some(lids) = needed_rooms.get(&rmd5) else {
                 continue;
             };
+            let has_message = column_exists(&conn, &tname, "Message")?;
+            let msg_col = if has_message { "Message" } else { "NULL" };
             let mut q = conn.prepare(&format!(
-                "SELECT MesSvrID, CreateTime, Des FROM \"{tname}\" WHERE MesLocalID = ?1"
+                "SELECT MesSvrID, CreateTime, Des, {msg_col} FROM \"{tname}\" WHERE MesLocalID = ?1"
             ))?;
             for &lid in lids {
-                if let Ok((svr, ts, des)) = q.query_row([lid], |r| {
-                    Ok((
-                        r.get::<_, Option<i64>>(0)?.unwrap_or(0),
-                        r.get::<_, Option<i64>>(1)?.unwrap_or(0),
-                        r.get::<_, Option<i64>>(2)?.unwrap_or(1),
-                    ))
+                if let Ok(meta) = q.query_row([lid], |r| {
+                    Ok(IosTransferMsgMeta {
+                        svr: r.get::<_, Option<i64>>(0)?.unwrap_or(0),
+                        ts: r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                        des: r.get::<_, Option<i64>>(2)?.unwrap_or(1),
+                        message: r.get::<_, Option<String>>(3).ok().flatten(),
+                    })
                 }) {
-                    msg_lookup.insert((rmd5.clone(), lid), (svr, ts, des));
+                    msg_lookup.insert((rmd5.clone(), lid), meta);
                 }
             }
         }
@@ -3141,29 +3150,63 @@ fn load_ios_transfers_from_mm(
 
     let mut count = 0usize;
     for row in raw_rows {
-        let meta = msg_lookup.get(&(row.room_md5, row.local_id)).copied();
-        let server_id = meta.and_then(|(svr, _, _)| (svr > 0).then_some(svr));
-        let begin_ts = meta.and_then(|(_, ts, _)| (ts > 0).then_some(ts));
+        let meta = msg_lookup.get(&(row.room_md5, row.local_id));
+        let server_id = meta.and_then(|m| (m.svr > 0).then_some(m.svr));
+        let begin_ts = meta.and_then(|m| (m.ts > 0).then_some(m.ts));
         let is_group = row.chat.ends_with("@chatroom") || row.chat.ends_with("@im.chatroom");
-        let (payer, receiver) = match meta.map(|(_, _, des)| des) {
+        let parsed_xml = if row.inner_type == 2000 {
+            meta.and_then(|m| m.message.as_deref())
+                .map(crate::wechat::rich::extract_transfer_details)
+        } else {
+            None
+        };
+        let xml_sender_prefix = if is_group {
+            meta.and_then(|m| m.message.as_deref()).and_then(|msg| {
+                let (prefix, rest) = msg.split_once(":\n")?;
+                let p = prefix.trim();
+                (!p.is_empty() && !p.contains('<') && rest.contains('<')).then(|| p.to_string())
+            })
+        } else {
+            None
+        };
+        let (fallback_payer, fallback_receiver) = match meta.map(|m| m.des) {
             Some(0) => (
                 (!self_wxid.is_empty()).then(|| self_wxid.to_string()),
                 (!is_group).then(|| row.chat.clone()),
             ),
             Some(_) => (
-                (!is_group).then(|| row.chat.clone()),
+                if is_group {
+                    xml_sender_prefix
+                } else {
+                    Some(row.chat.clone())
+                },
                 (!is_group && !self_wxid.is_empty()).then(|| self_wxid.to_string()),
             ),
             None => (None, None),
         };
+        let payer = parsed_xml
+            .as_ref()
+            .and_then(|p| p.payer.clone())
+            .or(fallback_payer);
+        let receiver = parsed_xml
+            .as_ref()
+            .and_then(|p| p.receiver.clone())
+            .or(fallback_receiver);
 
         let (transfer_id, kind, status_code) = if row.inner_type == 2000 {
             // Verified against macOS WeChat `transfer` status_code: iOS status=1 maps to 3 (received),
-            // status=0 maps to 1 (pending).
-            let mapped = match row.ios_status {
-                Some(1) => Some(3),
-                Some(0) => Some(1),
-                _ => None,
+            // status=0 maps to 1 (pending). Prefer terminal XML `<paysubtype>` (e.g. 4/9 refunded,
+            // 5/10 expired) over binary `ios_status=1` so refunded/expired transfers are not labeled received.
+            let xml_status = parsed_xml
+                .as_ref()
+                .and_then(|p| crate::wechat::rich::transfer_status_code_from_subtype(p.pay_subtype.as_deref()));
+            let mapped = match xml_status {
+                Some(4 | 5) => xml_status,
+                _ => match row.ios_status {
+                    Some(1) => Some(3),
+                    Some(0) => Some(1),
+                    _ => xml_status,
+                },
             };
             (row.biz_id, "transfer".to_string(), mapped)
         } else {

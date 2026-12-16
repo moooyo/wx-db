@@ -90,10 +90,19 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
   padding-top: 8px;
   border-top: 1px solid var(--line-inner);
   font-size: var(--fs-micro);
   color: var(--subtle);
+}
+.rm-transfer-other {
+  cursor: default;
+}
+.rm-transfer-parties {
+  max-width: 60%;
+  text-align: right;
+  color: var(--muted);
 }
 .rm-flow-dots {
   display: inline-flex;

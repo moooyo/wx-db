@@ -68,6 +68,7 @@ struct WebState {
     contact_display_cache: RwLock<(i64, Arc<ContactDisplayMap>)>,
     ord_maps_cache: RwLock<(i64, Arc<search::OrdMaps>)>,
     transfers_cache: RwLock<Option<CachedTransfers>>,
+    self_wxid_cache: RwLock<Option<String>>,
     status_cache: tokio::sync::Mutex<Option<(Instant, crate::db::StatusSummary)>>,
     #[cfg(feature = "ledger")]
     ledger_cache: Mutex<Option<CachedLedger>>,
@@ -88,6 +89,7 @@ impl WebState {
         let contact_max_ms = contacts.max_updated_ms();
         let cmap = Arc::new(db.contact_display_map().unwrap_or_default());
         let ord_maps = Arc::new(search::load_ord_maps_fast(&db).unwrap_or_default());
+        let self_wxid = db.self_wxid();
         let cleaned_token = api_token
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
@@ -102,6 +104,7 @@ impl WebState {
             contact_display_cache: RwLock::new((contact_max_ms, cmap)),
             ord_maps_cache: RwLock::new((contact_max_ms, ord_maps)),
             transfers_cache: RwLock::new(None),
+            self_wxid_cache: RwLock::new(self_wxid),
             status_cache: tokio::sync::Mutex::new(None),
             #[cfg(feature = "ledger")]
             ledger_cache: Mutex::new(None),
@@ -220,6 +223,29 @@ impl WebState {
             .write()
             .expect("ord_maps_cache write lock");
         *guard = (latest, Arc::new(full.clone()));
+    }
+
+    fn cached_self_wxid(&self, db: &ArchiveDb) -> Option<String> {
+        {
+            let guard = self
+                .self_wxid_cache
+                .read()
+                .expect("self_wxid_cache read lock");
+            if let Some(id) = guard.as_ref() {
+                if !id.is_empty() && id != &db.meta().account {
+                    return Some(id.clone());
+                }
+            }
+        }
+        let resolved = db.self_wxid();
+        if let Some(ref id) = resolved {
+            let mut guard = self
+                .self_wxid_cache
+                .write()
+                .expect("self_wxid_cache write lock");
+            *guard = Some(id.clone());
+        }
+        resolved
     }
 
     fn cached_transfers(&self, db: &ArchiveDb) -> Result<Arc<Vec<crate::db::TransferRow>>> {
@@ -1273,10 +1299,13 @@ async fn api_search_counts(
 
         // 4. Ledger count (transfers + cached ledger settlements matching q/time)
         let cmap = st.cached_contact_display_map(&db);
+        let self_wxid = st.cached_self_wxid(&db);
         let cached_tr = st.cached_transfers(&db).ok();
         let mut ledger_cnt = cached_tr
             .as_deref()
-            .map(|rows| count_matching_transfers(rows, &cmap, trimmed, p.after, p.before))
+            .map(|rows| {
+                count_matching_transfers(rows, &cmap, self_wxid.as_deref(), trimmed, p.after, p.before)
+            })
             .unwrap_or(0);
         #[cfg(feature = "ledger")]
         if let Ok(rep) = st.cached_ledger_report(&db) {
@@ -1332,6 +1361,7 @@ async fn api_search_counts(
 fn count_matching_transfers(
     rows: &[crate::db::TransferRow],
     cmap: &ContactDisplayMap,
+    self_wxid: Option<&str>,
     q: &str,
     after: Option<i64>,
     before: Option<i64>,
@@ -1339,6 +1369,17 @@ fn count_matching_transfers(
     let q_low = q.to_lowercase();
     let mut cnt = 0usize;
     for t in rows {
+        let (direction, _, _) = classify_transfer_direction(
+            &t.kind,
+            t.room_id.as_deref(),
+            t.payer.as_deref(),
+            t.receiver.as_deref(),
+            t.outgoing,
+            self_wxid,
+        );
+        if direction == "other" {
+            continue;
+        }
         let ts = t.begin_ts.unwrap_or(0);
         if let Some(a) = after {
             if ts < a {
@@ -1798,14 +1839,17 @@ async fn api_message_get(
             };
             let rows = vec![row];
             let cmap = st.cached_contact_display_map(&db);
-            let tmap = db.transfer_statuses_for_messages(&rows).unwrap_or_default();
+            let self_wxid = st.cached_self_wxid(&db);
+            let tmap = db.transfer_info_for_messages(&rows).unwrap_or_default();
             let smap = db.message_sticker_blobs(&rows).unwrap_or_default();
             let rmap = db.message_reply_previews(&rows).unwrap_or_default();
             let amap = db.message_article_refs(&rows).unwrap_or_default();
-            Ok(enrich_messages(rows, &cmap, &tmap, &smap, &rmap, &amap)
-                .into_iter()
-                .next()
-                .expect("one message"))
+            Ok(
+                enrich_messages(rows, &cmap, self_wxid.as_deref(), &tmap, &smap, &rmap, &amap)
+                    .into_iter()
+                    .next()
+                    .expect("one message"),
+            )
         }) {
             Ok(v) => Json(v).into_response(),
             Err(e) => not_found_resp(e),
@@ -1823,11 +1867,20 @@ async fn api_message_context(
         match ArchiveDb::open_readonly(&st.root).and_then(|db| {
             let rows = db.message_context(id, p.before.unwrap_or(20), p.after.unwrap_or(20))?;
             let cmap = st.cached_contact_display_map(&db);
-            let tmap = db.transfer_statuses_for_messages(&rows).unwrap_or_default();
+            let self_wxid = st.cached_self_wxid(&db);
+            let tmap = db.transfer_info_for_messages(&rows).unwrap_or_default();
             let smap = db.message_sticker_blobs(&rows).unwrap_or_default();
             let rmap = db.message_reply_previews(&rows).unwrap_or_default();
             let amap = db.message_article_refs(&rows).unwrap_or_default();
-            Ok(enrich_messages(rows, &cmap, &tmap, &smap, &rmap, &amap))
+            Ok(enrich_messages(
+                rows,
+                &cmap,
+                self_wxid.as_deref(),
+                &tmap,
+                &smap,
+                &rmap,
+                &amap,
+            ))
         }) {
             Ok(v) => Json(v).into_response(),
             Err(e) => not_found_resp(e),
@@ -1884,11 +1937,20 @@ async fn api_room_messages(
                 db.room_messages_filtered(&room_id, p.sender.as_deref(), before_cursor, lim)?
             };
             let cmap = st.cached_contact_display_map(&db);
-            let tmap = db.transfer_statuses_for_messages(&rows).unwrap_or_default();
+            let self_wxid = st.cached_self_wxid(&db);
+            let tmap = db.transfer_info_for_messages(&rows).unwrap_or_default();
             let smap = db.message_sticker_blobs(&rows).unwrap_or_default();
             let rmap = db.message_reply_previews(&rows).unwrap_or_default();
             let amap = db.message_article_refs(&rows).unwrap_or_default();
-            Ok(enrich_messages(rows, &cmap, &tmap, &smap, &rmap, &amap))
+            Ok(enrich_messages(
+                rows,
+                &cmap,
+                self_wxid.as_deref(),
+                &tmap,
+                &smap,
+                &rmap,
+                &amap,
+            ))
         }) {
             Ok(v) => Json(v).into_response(),
             Err(e) => err_resp(e),
@@ -1935,6 +1997,20 @@ async fn api_blob_refs(
 }
 
 #[derive(Serialize)]
+struct WebMessageTransferInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payer_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receiver_name: Option<String>,
+    payer_is_self: bool,
+    receiver_is_self: bool,
+    direction: &'static str,
+    status_text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pay_subtype: Option<String>,
+}
+
+#[derive(Serialize)]
 struct WebMessageRow {
     #[serde(flatten)]
     msg: MessageRow,
@@ -1942,6 +2018,8 @@ struct WebMessageRow {
     sender_avatar: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     transfer_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transfer_info: Option<WebMessageTransferInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sticker_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2002,10 +2080,46 @@ fn format_transfer_status(kind: &str, code: Option<i64>) -> String {
     }
 }
 
+fn classify_transfer_direction(
+    kind: &str,
+    room_id: Option<&str>,
+    payer: Option<&str>,
+    receiver: Option<&str>,
+    outgoing: Option<bool>,
+    self_wxid: Option<&str>,
+) -> (&'static str, bool, bool) {
+    let payer_is_self = self_wxid.is_some() && payer == self_wxid;
+    let receiver_is_self = self_wxid.is_some() && receiver == self_wxid;
+    if payer_is_self {
+        return ("out", true, receiver_is_self);
+    }
+    if receiver_is_self {
+        return ("in", false, true);
+    }
+    if kind == "transfer" {
+        if outgoing == Some(true) {
+            return ("out", true, false);
+        }
+        let is_group = room_id.is_some_and(crate::db::is_group_room_id);
+        if is_group {
+            return ("other", false, false);
+        }
+        if payer.is_some() && receiver.is_some() && self_wxid.is_some() {
+            return ("other", false, false);
+        }
+    }
+    if outgoing.unwrap_or(false) {
+        ("out", true, false)
+    } else {
+        ("in", false, true)
+    }
+}
+
 fn enrich_messages(
     rows: Vec<MessageRow>,
     cmap: &HashMap<String, (String, Option<String>)>,
-    tmap: &HashMap<(String, i64), (String, i64)>,
+    self_wxid: Option<&str>,
+    tmap: &HashMap<i64, crate::db::MessageTransferInfo>,
     smap: &HashMap<i64, String>,
     rmap: &HashMap<i64, crate::db::ReplyPreview>,
     amap: &HashMap<i64, Vec<crate::db::MessageArticleRef>>,
@@ -2019,10 +2133,50 @@ fn enrich_messages(
                 );
             }
             let (sender_name, sender_avatar) = resolve_contact(cmap, &msg.sender);
-            let transfer_status = msg
-                .server_id
-                .and_then(|sid| tmap.get(&(msg.room_id.clone(), sid)))
-                .map(|(k, code)| format_transfer_status(k, Some(*code)));
+            let (transfer_status, transfer_info) = match tmap.get(&msg.id) {
+                Some(info) => {
+                    let status_text = format_transfer_status(&info.kind, info.status_code);
+                    if info.kind == "transfer" {
+                        let is_group = crate::db::is_group_room_id(&msg.room_id);
+                        let effective_payer = info.payer.as_deref();
+                        let effective_receiver = info.receiver.as_deref().or_else(|| {
+                            if is_group {
+                                None
+                            } else if msg.outgoing {
+                                Some(msg.room_id.as_str())
+                            } else {
+                                self_wxid
+                            }
+                        });
+                        let (direction, payer_is_self, receiver_is_self) =
+                            classify_transfer_direction(
+                                &info.kind,
+                                Some(&msg.room_id),
+                                effective_payer,
+                                effective_receiver,
+                                Some(msg.outgoing),
+                                self_wxid,
+                            );
+                        let payer_name = effective_payer.map(|u| resolve_contact(cmap, u).0);
+                        let receiver_name = effective_receiver.map(|u| resolve_contact(cmap, u).0);
+                        (
+                            Some(status_text.clone()),
+                            Some(WebMessageTransferInfo {
+                                payer_name,
+                                receiver_name,
+                                payer_is_self,
+                                receiver_is_self,
+                                direction,
+                                status_text,
+                                pay_subtype: info.pay_subtype.clone(),
+                            }),
+                        )
+                    } else {
+                        (Some(status_text), None)
+                    }
+                }
+                None => (None, None),
+            };
             let sticker_sha256 = smap.get(&msg.id).cloned();
             let reply_preview = rmap.get(&msg.id).cloned();
             let articles = amap.get(&msg.id).cloned().unwrap_or_default();
@@ -2031,6 +2185,7 @@ fn enrich_messages(
                 sender_name,
                 sender_avatar,
                 transfer_status,
+                transfer_info,
                 sticker_sha256,
                 reply_preview,
                 articles,
@@ -2466,6 +2621,8 @@ struct WebTransferRow {
     room_title: Option<String>,
     payer_name: Option<String>,
     receiver_name: Option<String>,
+    payer_is_self: bool,
+    receiver_is_self: bool,
     counterpart_name: Option<String>,
     status_text: String,
     direction: &'static str,
@@ -2533,7 +2690,7 @@ async fn api_transfers(
         match ArchiveDb::open_readonly(&st.root).and_then(|db| {
             let rows = st.cached_transfers(&db)?;
             let cmap = st.cached_contact_display_map(&db);
-            let account = db.meta().account.clone();
+            let self_wxid = st.cached_self_wxid(&db);
             let mut filtered: Vec<WebTransferRow> = Vec::new();
             let mut in_count = 0usize;
             let mut in_sum_cents = 0i64;
@@ -2557,23 +2714,28 @@ async fn api_transfers(
                         continue;
                     }
                 }
-                let room_title = t.room_id.as_deref().map(|r| resolve_contact(&cmap, r).0);
-                let payer_name = t.payer.as_deref().map(|u| resolve_contact(&cmap, u).0);
-                let receiver_name = t.receiver.as_deref().map(|u| resolve_contact(&cmap, u).0);
-                let status_text = format_transfer_status(&t.kind, t.status_code);
-                let is_mine = if t.payer.as_deref() == Some(account.as_str()) {
-                    true
-                } else if t.receiver.as_deref() == Some(account.as_str()) {
-                    false
-                } else {
-                    t.outgoing.unwrap_or(false)
-                };
-                let direction = if is_mine { "out" } else { "in" };
+                let (direction, payer_is_self, receiver_is_self) = classify_transfer_direction(
+                    &t.kind,
+                    t.room_id.as_deref(),
+                    t.payer.as_deref(),
+                    t.receiver.as_deref(),
+                    t.outgoing,
+                    self_wxid.as_deref(),
+                );
+                // Exclude third-party group transfers (between other members) from personal ledger views.
+                if direction == "other" {
+                    continue;
+                }
                 if let Some(df) = dir_filter {
                     if direction != df {
                         continue;
                     }
                 }
+                let is_mine = direction == "out";
+                let room_title = t.room_id.as_deref().map(|r| resolve_contact(&cmap, r).0);
+                let payer_name = t.payer.as_deref().map(|u| resolve_contact(&cmap, u).0);
+                let receiver_name = t.receiver.as_deref().map(|u| resolve_contact(&cmap, u).0);
+                let status_text = format_transfer_status(&t.kind, t.status_code);
                 let counterpart_name = if is_mine {
                     receiver_name.clone().or_else(|| room_title.clone())
                 } else {
@@ -2585,10 +2747,14 @@ async fn api_transfers(
                     let hay_memo = t.memo.as_deref().unwrap_or("").to_lowercase();
                     let hay_amt = t.amount.as_deref().unwrap_or("").to_lowercase();
                     let hay_cp = counterpart_name.as_deref().unwrap_or("").to_lowercase();
+                    let hay_payer = payer_name.as_deref().unwrap_or("").to_lowercase();
+                    let hay_recv = receiver_name.as_deref().unwrap_or("").to_lowercase();
                     let hay_room = room_title.as_deref().unwrap_or("").to_lowercase();
                     if !(hay_memo.contains(&q_low)
                         || hay_amt.contains(&q_low)
                         || hay_cp.contains(&q_low)
+                        || hay_payer.contains(&q_low)
+                        || hay_recv.contains(&q_low)
                         || hay_room.contains(&q_low))
                     {
                         continue;
@@ -2598,7 +2764,7 @@ async fn api_transfers(
                 if direction == "in" {
                     in_count += 1;
                     in_sum_cents += amount_cents.unwrap_or(0);
-                } else {
+                } else if direction == "out" {
                     out_count += 1;
                     out_sum_cents += amount_cents.unwrap_or(0);
                 }
@@ -2610,6 +2776,8 @@ async fn api_transfers(
                     room_title,
                     payer_name,
                     receiver_name,
+                    payer_is_self,
+                    receiver_is_self,
                     counterpart_name,
                     status_text,
                     direction,
@@ -2693,16 +2861,27 @@ async fn api_ledger_summary(
         {
             match ArchiveDb::open_readonly(&st.root).and_then(|db| {
                 let report = st.cached_ledger_report(&db)?;
-                let transfers_count: i64 = db.conn().query_row(
-                    "SELECT COUNT(*) FROM transfers WHERE kind = 'transfer'",
-                    [],
-                    |r| r.get(0),
-                )?;
-                let red_packets_count: i64 = db.conn().query_row(
-                    "SELECT COUNT(*) FROM transfers WHERE kind = 'red_envelope'",
-                    [],
-                    |r| r.get(0),
-                )?;
+                let self_wxid = st.cached_self_wxid(&db);
+                let cached_tr = st.cached_transfers(&db)?;
+                let mut transfers_count: i64 = 0;
+                let mut red_packets_count: i64 = 0;
+                for t in cached_tr.iter() {
+                    if t.kind == "red_envelope" {
+                        red_packets_count += 1;
+                    } else if t.kind == "transfer" {
+                        let (dir, _, _) = classify_transfer_direction(
+                            &t.kind,
+                            t.room_id.as_deref(),
+                            t.payer.as_deref(),
+                            t.receiver.as_deref(),
+                            t.outgoing,
+                            self_wxid.as_deref(),
+                        );
+                        if dir != "other" {
+                            transfers_count += 1;
+                        }
+                    }
+                }
 
                 let mut months_set: BTreeSet<String> = BTreeSet::new();
                 let mut currencies_set: BTreeSet<String> = BTreeSet::new();

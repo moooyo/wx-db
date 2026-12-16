@@ -1379,14 +1379,43 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
                           <td class="num">{e.amount_formatted} {e.amount?.currency}</td>
                         </tr>
                       ))}
-                      {(ledRes?.transfers || []).map((t) => (
-                        <tr key={`t-${t.transfer_id}`}>
-                          <td class="mono subtle">{fmtShortDate(t.begin_ts)}</td>
-                          <td><span class="chip">{t.kind === 'red_envelope' ? '红包' : '转账'}</span></td>
-                          <td>{t.counterpart_name} {t.memo ? `· ${t.memo}` : ''}</td>
-                          <td class="num">{t.amount || '—'}</td>
-                        </tr>
-                      ))}
+                      {(ledRes?.transfers || []).map((t) => {
+                        const pLabel = t.payer_is_self ? '我' : t.payer_name;
+                        const rLabel = t.receiver_is_self ? '我' : t.receiver_name;
+                        const amtColor =
+                          t.direction === 'in'
+                            ? 'var(--jade)'
+                            : t.direction === 'out'
+                            ? 'var(--ink)'
+                            : 'var(--subtle)';
+                        const amtPrefix =
+                          t.direction === 'in' ? '+' : t.direction === 'out' ? '-' : '';
+                        return (
+                          <tr key={`t-${t.transfer_id}`}>
+                            <td class="mono subtle">{fmtShortDate(t.begin_ts)}</td>
+                            <td><span class="chip">{t.kind === 'red_envelope' ? '红包' : '转账'}</span></td>
+                            <td>
+                              {t.kind === 'transfer' && (pLabel || rLabel) ? (
+                                <>
+                                  <span style={t.payer_is_self ? { fontWeight: 600, color: 'var(--jade)' } : undefined}>
+                                    {pLabel || '—'}
+                                  </span>
+                                  <span class="subtle" style={{ margin: '0 5px' }}>→</span>
+                                  <span style={t.receiver_is_self ? { fontWeight: 600, color: 'var(--jade)' } : undefined}>
+                                    {rLabel || '—'}
+                                  </span>
+                                </>
+                              ) : (
+                                t.counterpart_name || '—'
+                              )}
+                              {t.memo ? ` · ${t.memo}` : ''}
+                            </td>
+                            <td class="num" style={{ color: amtColor, fontWeight: 550 }}>
+                              {t.amount ? `${amtPrefix}${t.amount}` : '—'}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>

@@ -206,31 +206,71 @@ export function RichMessageBody({
     // 3. Transfer -> Apple Cash / Wire Transfer Flow Card (49, 2000)
     if (m.msg_type === 49 && m.sub_type === 2000) {
       const { amount, memo } = parseTransferDisplay(m.text);
+      const info = m.transfer_info;
+      const dir = info?.direction || (m.outgoing ? 'out' : 'in');
+      const statusText = info?.status_text || m.transfer_status;
+      const payerLabel = info ? (info.payer_is_self ? '我' : info.payer_name) : null;
+      const receiverLabel = info ? (info.receiver_is_self ? '我' : info.receiver_name) : null;
+      const isReceipt = info?.pay_subtype === '3';
+      const isRefund = info?.pay_subtype === '4';
+      const isOther = dir === 'other';
+
+      let targetLine = '';
+      if (isReceipt) {
+        if (isOther && receiverLabel) targetLine = `${receiverLabel} 已收款`;
+        else if (payerLabel) targetLine = `来自 ${payerLabel}`;
+      } else if (isRefund) {
+        if (payerLabel) targetLine = `已退还给 ${payerLabel}`;
+      } else if (receiverLabel) {
+        targetLine = `转给 ${receiverLabel}`;
+      }
+      const subline =
+        targetLine && memo ? `${targetLine} · ${memo}` : targetLine || memo || '微信转账';
+
+      const roleText =
+        dir === 'out' ? '转出' : dir === 'in' ? '收到' : '群内转账';
+      const statusCls =
+        statusText === '已收款' ? 'jade' : statusText === '待收款' ? 'warn' : '';
+      const hasFlowPair = Boolean(payerLabel && receiverLabel);
+
       return (
-        <SheenCard className="rm-transfer" onClick={() => navigate('/ledger/transfers')}>
+        <SheenCard
+          as={isOther ? 'div' : 'button'}
+          className={`rm-transfer ${isOther ? 'rm-transfer-other' : ''}`}
+          onClick={isOther ? undefined : () => navigate('/ledger/transfers')}
+        >
           <div class="rm-transfer-top">
             <span class="rm-transfer-orb">¥</span>
             <div style={{ flex: 1, minWidth: 0 }}>
-              <div class="mono" style={{ fontSize: '20px', fontWeight: 600, color: 'var(--ink)' }}>
+              <div
+                class="mono"
+                style={{
+                  fontSize: '20px',
+                  fontWeight: 600,
+                  color: isOther ? 'var(--subtle)' : 'var(--ink)',
+                }}
+              >
                 {amount}
               </div>
               <div class="subtle truncate" style={{ fontSize: 'var(--fs-meta)' }}>
-                {memo || '微信转账'}
+                {subline}
               </div>
             </div>
-            {m.transfer_status && (
-              <span class={`chip ${m.transfer_status === '已收款' ? 'jade' : ''}`}>
-                {m.transfer_status}
-              </span>
-            )}
+            {statusText && <span class={`chip ${statusCls}`}>{statusText}</span>}
           </div>
           <div class="rm-transfer-flow">
-            <span>微信转账 · {m.outgoing ? '转出' : '收到'}</span>
-            <span class="rm-flow-dots" aria-hidden="true">
-              <i />
-              <i />
-              <i />
-            </span>
+            <span>微信转账 · {roleText}</span>
+            {hasFlowPair ? (
+              <span class="rm-transfer-parties truncate">
+                {payerLabel} → {receiverLabel}
+              </span>
+            ) : (
+              <span class="rm-flow-dots" aria-hidden="true">
+                <i />
+                <i />
+                <i />
+              </span>
+            )}
           </div>
         </SheenCard>
       );

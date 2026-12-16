@@ -1685,3 +1685,249 @@ async fn ios_rich_data_web_api_support() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn group_transfers_exclude_third_party_from_ledger_and_enrich_chat_cards() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    // Mirror real production archives where meta.account is a logical label ("personal")
+    // while outgoing messages carry the owner's actual WeChat handle ("wxid_owner").
+    let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+
+    db.ingest_batch(&[
+        IngestRecord::Contact(ContactInput {
+            handle: "wxid_owner".into(),
+            kind: "person".into(),
+            nickname: Some("Owner".into()),
+            ..Default::default()
+        }),
+        IngestRecord::Contact(ContactInput {
+            handle: "wxid_alice".into(),
+            kind: "person".into(),
+            nickname: Some("Alice".into()),
+            remark: Some("阿丽".into()),
+            ..Default::default()
+        }),
+        IngestRecord::Contact(ContactInput {
+            handle: "wxid_bob".into(),
+            kind: "person".into(),
+            nickname: Some("Bob".into()),
+            ..Default::default()
+        }),
+        IngestRecord::Contact(ContactInput {
+            handle: "group_team@chatroom".into(),
+            kind: "group".into(),
+            nickname: Some("测试群".into()),
+            ..Default::default()
+        }),
+        // 1. Third-party group transfer: Alice -> Bob (neither is owner), initiate + receipt bubbles.
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:group_team@chatroom:201".into(),
+            source_key: None,
+            room_id: "group_team@chatroom".into(),
+            sender: "wxid_alice".into(),
+            server_id: Some(201),
+            msg_type: 49,
+            sub_type: 2000,
+            sent_ts: 1_700_020_100,
+            sort_seq: 1,
+            outgoing: false,
+            recalled: false,
+            text: "[发起转账 ￥35.00]".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: serde_json::json!({
+                "content": "<msg><appmsg><type>2000</type><wcpayinfo><paysubtype>1</paysubtype><feedesc><![CDATA[￥35.00]]></feedesc><transferid><![CDATA[tr_third_party]]></transferid><payer_username><![CDATA[wxid_alice]]></payer_username><receiver_username><![CDATA[wxid_bob]]></receiver_username></wcpayinfo></appmsg></msg>"
+            })
+            .to_string(),
+            attachments: vec![],
+        }),
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:group_team@chatroom:202".into(),
+            source_key: None,
+            room_id: "group_team@chatroom".into(),
+            sender: "wxid_bob".into(),
+            server_id: Some(202),
+            msg_type: 49,
+            sub_type: 2000,
+            sent_ts: 1_700_020_120,
+            sort_seq: 2,
+            outgoing: false,
+            recalled: false,
+            text: "[已收款 ￥35.00]".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: serde_json::json!({
+                "content": "<msg><appmsg><type>2000</type><wcpayinfo><paysubtype>3</paysubtype><feedesc><![CDATA[￥35.00]]></feedesc><transferid><![CDATA[tr_third_party]]></transferid><payer_username><![CDATA[wxid_alice]]></payer_username><receiver_username><![CDATA[wxid_bob]]></receiver_username></wcpayinfo></appmsg></msg>"
+            })
+            .to_string(),
+            attachments: vec![],
+        }),
+        IngestRecord::Transfer(TransferInput {
+            transfer_id: "tr_third_party".into(),
+            kind: "transfer".into(),
+            room_id: Some("group_team@chatroom".into()),
+            payer: Some("wxid_alice".into()),
+            receiver: Some("wxid_bob".into()),
+            server_id: Some(201),
+            status_code: Some(3),
+            begin_ts: Some(1_700_020_100),
+            modified_ts: Some(1_700_020_120),
+            raw_json: None,
+        }),
+        // 2. iOS-style group transfer sent by owner: NULL payer/receiver in DB and misleading status_code=3,
+        //    while XML holds payer_username, receiver_username, and paysubtype=9 (refunded).
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:group_team@chatroom:203".into(),
+            source_key: None,
+            room_id: "group_team@chatroom".into(),
+            sender: "wxid_owner".into(),
+            server_id: Some(203),
+            msg_type: 49,
+            sub_type: 2000,
+            sent_ts: 1_700_020_200,
+            sort_seq: 3,
+            outgoing: true,
+            recalled: false,
+            text: "[转账 ¥10.00] 拼单".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: serde_json::json!({
+                "content": "<msg><appmsg><type>2000</type><wcpayinfo><paysubtype>9</paysubtype><feedesc><![CDATA[¥10.00]]></feedesc><pay_memo><![CDATA[拼单]]></pay_memo><transferid><![CDATA[tr_ios_refund]]></transferid><payer_username><![CDATA[wxid_owner]]></payer_username><receiver_username><![CDATA[wxid_bob]]></receiver_username></wcpayinfo></appmsg></msg>"
+            })
+            .to_string(),
+            attachments: vec![],
+        }),
+        IngestRecord::Transfer(TransferInput {
+            transfer_id: "tr_ios_refund".into(),
+            kind: "transfer".into(),
+            room_id: Some("group_team@chatroom".into()),
+            payer: None,
+            receiver: None,
+            server_id: Some(203),
+            status_code: Some(3),
+            begin_ts: Some(1_700_020_200),
+            modified_ts: None,
+            raw_json: Some(r#"{"source":"ios_backup","ios_status":1}"#.into()),
+        }),
+        // 3. Group transfer received by owner from Alice.
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:group_team@chatroom:204".into(),
+            source_key: None,
+            room_id: "group_team@chatroom".into(),
+            sender: "wxid_alice".into(),
+            server_id: Some(204),
+            msg_type: 49,
+            sub_type: 2000,
+            sent_ts: 1_700_020_300,
+            sort_seq: 4,
+            outgoing: false,
+            recalled: false,
+            text: "[发起转账 ￥60.00] 车费".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: serde_json::json!({
+                "content": "<msg><appmsg><type>2000</type><wcpayinfo><paysubtype>1</paysubtype><feedesc><![CDATA[￥60.00]]></feedesc><pay_memo><![CDATA[车费]]></pay_memo><transferid><![CDATA[tr_to_owner]]></transferid><payer_username><![CDATA[wxid_alice]]></payer_username><receiver_username><![CDATA[wxid_owner]]></receiver_username></wcpayinfo></appmsg></msg>"
+            })
+            .to_string(),
+            attachments: vec![],
+        }),
+        IngestRecord::Transfer(TransferInput {
+            transfer_id: "tr_to_owner".into(),
+            kind: "transfer".into(),
+            room_id: Some("group_team@chatroom".into()),
+            payer: None,
+            receiver: None,
+            server_id: Some(204),
+            status_code: Some(3),
+            begin_ts: Some(1_700_020_300),
+            modified_ts: None,
+            raw_json: None,
+        }),
+    ])?;
+    drop(db);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let router = web::build_router(tmp.path().to_path_buf())?;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let client = reqwest::Client::new();
+
+    // 1. /api/transfers excludes third-party group transfers and backfills XML fields + refund status.
+    let tr: serde_json::Value = client
+        .get(format!("http://{addr}/api/transfers?kind=transfer"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(tr["total"], 2);
+    assert_eq!(tr["summary"]["in_count"], 1);
+    assert_eq!(tr["summary"]["in_sum_cents"], 6000);
+    assert_eq!(tr["summary"]["out_count"], 1);
+    assert_eq!(tr["summary"]["out_sum_cents"], 1000);
+
+    let items = tr["items"].as_array().unwrap();
+    assert!(items.iter().all(|x| x["transfer_id"] != "tr_third_party"));
+
+    let refund = items.iter().find(|x| x["transfer_id"] == "tr_ios_refund").unwrap();
+    assert_eq!(refund["direction"], "out");
+    assert_eq!(refund["payer_is_self"], true);
+    assert_eq!(refund["receiver_is_self"], false);
+    assert_eq!(refund["receiver_name"], "Bob");
+    assert_eq!(refund["status_text"], "已退还");
+
+    let recv = items.iter().find(|x| x["transfer_id"] == "tr_to_owner").unwrap();
+    assert_eq!(recv["direction"], "in");
+    assert_eq!(recv["payer_is_self"], false);
+    assert_eq!(recv["receiver_is_self"], true);
+    assert_eq!(recv["payer_name"], "阿丽");
+    assert_eq!(recv["status_text"], "已收款");
+
+    // 2. /api/ledger/summary count matches personal transfers only (excludes third-party).
+    #[cfg(feature = "ledger")]
+    {
+        let sum: serde_json::Value = client
+            .get(format!("http://{addr}/api/ledger/summary"))
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert_eq!(sum["counts"]["transfers"], 2);
+    }
+
+    // 3. Group chat messages still carry full transfer_info for third-party initiate & receipt bubbles.
+    let msgs: serde_json::Value = client
+        .get(format!("http://{addr}/api/rooms/group_team%40chatroom/messages"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let arr = msgs.as_array().unwrap();
+
+    let init_msg = arr.iter().find(|m| m["server_id"] == 201).unwrap();
+    assert_eq!(init_msg["transfer_info"]["direction"], "other");
+    assert_eq!(init_msg["transfer_info"]["payer_name"], "阿丽");
+    assert_eq!(init_msg["transfer_info"]["receiver_name"], "Bob");
+    assert_eq!(init_msg["transfer_info"]["status_text"], "已收款");
+
+    let rcpt_msg = arr.iter().find(|m| m["server_id"] == 202).unwrap();
+    assert_eq!(rcpt_msg["transfer_info"]["direction"], "other");
+    assert_eq!(rcpt_msg["transfer_info"]["pay_subtype"], "3");
+    assert_eq!(rcpt_msg["transfer_info"]["payer_name"], "阿丽");
+    assert_eq!(rcpt_msg["transfer_info"]["receiver_name"], "Bob");
+    assert_eq!(rcpt_msg["transfer_info"]["status_text"], "已收款");
+
+    let ref_msg = arr.iter().find(|m| m["server_id"] == 203).unwrap();
+    assert_eq!(ref_msg["transfer_info"]["direction"], "out");
+    assert_eq!(ref_msg["transfer_info"]["payer_is_self"], true);
+    assert_eq!(ref_msg["transfer_info"]["receiver_name"], "Bob");
+    assert_eq!(ref_msg["transfer_info"]["status_text"], "已退还");
+
+    Ok(())
+}
+

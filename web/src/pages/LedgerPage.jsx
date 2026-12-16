@@ -419,7 +419,7 @@ export function LedgerPage({ subroute = 'entries', showToast }) {
                   type="text"
                   value={transferQ}
                   onInput={(e) => setTransferQ(e.currentTarget.value)}
-                  placeholder="搜索对方、会话、备注、金额…"
+                  placeholder="搜索转出人、接收方、会话、备注、金额…"
                   aria-label="筛选转账记录"
                 />
                 {transferQ && (
@@ -457,62 +457,103 @@ export function LedgerPage({ subroute = 'entries', showToast }) {
                       <tr>
                         <th>时间</th>
                         <th>会话</th>
-                        <th>对方</th>
+                        <th>转出 → 接收</th>
                         <th>备注</th>
                         <th>状态</th>
                         <th class="num">金额</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {transferData.items.map((t) => (
-                        <tr key={t.transfer_id}>
-                          <td class="mono subtle">{fmtShortDate(t.begin_ts)}</td>
-                          <td>
-                            {t.room_id ? (
-                              <a
-                                href={`/chat/${encodeURIComponent(t.room_id)}${t.message_id ? `?around=${t.message_id}` : ''}`}
-                                onClick={(e) => {
-                                  e.preventDefault();
-                                  navigate(
-                                    `/chat/${encodeURIComponent(t.room_id)}${
-                                      t.message_id ? `?around=${t.message_id}` : ''
-                                    }`
-                                  );
-                                }}
+                      {transferData.items.map((t) => {
+                        const payerText = t.payer_is_self ? '我' : t.payer_name;
+                        const receiverText = t.receiver_is_self ? '我' : t.receiver_name;
+                        const hasFlow = Boolean(payerText || receiverText);
+                        const amtColor =
+                          t.direction === 'in'
+                            ? 'var(--jade)'
+                            : t.direction === 'out'
+                            ? 'var(--ink)'
+                            : 'var(--subtle)';
+                        const amtPrefix =
+                          t.direction === 'in' ? '+' : t.direction === 'out' ? '-' : '';
+                        return (
+                          <tr key={t.transfer_id}>
+                            <td class="mono subtle">{fmtShortDate(t.begin_ts)}</td>
+                            <td>
+                              {t.room_id ? (
+                                <a
+                                  href={`/chat/${encodeURIComponent(t.room_id)}${t.message_id ? `?around=${t.message_id}` : ''}`}
+                                  onClick={(e) => {
+                                    e.preventDefault();
+                                    navigate(
+                                      `/chat/${encodeURIComponent(t.room_id)}${
+                                        t.message_id ? `?around=${t.message_id}` : ''
+                                      }`
+                                    );
+                                  }}
+                                >
+                                  {t.room_title || t.room_id}
+                                </a>
+                              ) : (
+                                '—'
+                              )}
+                            </td>
+                            <td style={{ whiteSpace: 'nowrap' }}>
+                              {hasFlow ? (
+                                <>
+                                  <span
+                                    style={
+                                      t.payer_is_self
+                                        ? { fontWeight: 600, color: 'var(--jade)' }
+                                        : undefined
+                                    }
+                                  >
+                                    {payerText || '—'}
+                                  </span>
+                                  <span class="subtle" style={{ margin: '0 6px' }} aria-hidden="true">
+                                    →
+                                  </span>
+                                  <span
+                                    style={
+                                      t.receiver_is_self
+                                        ? { fontWeight: 600, color: 'var(--jade)' }
+                                        : undefined
+                                    }
+                                  >
+                                    {receiverText || '—'}
+                                  </span>
+                                </>
+                              ) : (
+                                t.counterpart_name || '—'
+                              )}
+                            </td>
+                            <td class="muted">{t.memo || '—'}</td>
+                            <td>
+                              <span
+                                class={`chip ${
+                                  t.status_text === '已收款'
+                                    ? 'jade'
+                                    : t.status_text === '待收款'
+                                    ? 'warn'
+                                    : ''
+                                }`}
                               >
-                                {t.room_title || t.room_id}
-                              </a>
-                            ) : (
-                              '—'
-                            )}
-                          </td>
-                          <td>{t.counterpart_name || '—'}</td>
-                          <td class="muted">{t.memo || '—'}</td>
-                          <td>
-                            <span
-                              class={`chip ${
-                                t.status_text === '已收款'
-                                  ? 'jade'
-                                  : t.status_text === '待收款'
-                                  ? 'warn'
-                                  : ''
-                              }`}
+                                {t.status_text || '已记录'}
+                              </span>
+                            </td>
+                            <td
+                              class="num"
+                              style={{
+                                color: amtColor,
+                                fontWeight: 550,
+                              }}
                             >
-                              {t.status_text || '已记录'}
-                            </span>
-                          </td>
-                          <td
-                            class="num"
-                            style={{
-                              color: t.direction === 'in' ? 'var(--jade)' : 'var(--ink)',
-                              fontWeight: 550,
-                            }}
-                          >
-                            {t.direction === 'in' ? '+' : '-'}
-                            {t.amount || '—'}
-                          </td>
-                        </tr>
-                      ))}
+                              {amtPrefix}
+                              {t.amount || '—'}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>

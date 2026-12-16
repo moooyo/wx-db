@@ -241,15 +241,70 @@ pub struct ParsedTransfer {
     pub memo: Option<String>,
     pub pay_subtype: Option<String>,
     pub transfer_id: Option<String>,
+    pub payer: Option<String>,
+    pub receiver: Option<String>,
 }
 
-/// Extract structured transfer fields (`feedesc`, `pay_memo`, `paysubtype`, `transferid`) from WeChat XML.
+/// Map WeChat transfer `<paysubtype>` values to normalized `transfers.status_code`:
+/// `1` = pending, `3`/`8` = received, `4`/`9` = refunded, `5`/`10` = expired.
+pub fn transfer_status_code_from_subtype(sub: Option<&str>) -> Option<i64> {
+    match sub.map(str::trim)? {
+        "1" => Some(1),
+        "3" | "8" => Some(3),
+        "4" | "9" => Some(4),
+        "5" | "10" => Some(5),
+        _ => None,
+    }
+}
+
+/// Extract structured transfer fields (`feedesc`, `pay_memo`, `paysubtype`, `transferid`,
+/// `payer_username`, `receiver_username`) from WeChat XML in a single pass.
 pub fn extract_transfer_details(xml: &str) -> ParsedTransfer {
-    ParsedTransfer {
-        amount: extract_tag_text(xml, "feedesc"),
-        memo: extract_tag_text(xml, "pay_memo"),
-        pay_subtype: extract_tag_text(xml, "paysubtype"),
-        transfer_id: extract_tag_text(xml, "transferid"),
+    let mut parsed = ParsedTransfer::default();
+    let Some(start) = xml.find('<') else {
+        return parsed;
+    };
+    let mut reader = Reader::from_str(&xml[start..]);
+    let mut cur = String::new();
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                cur = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+            }
+            Ok(Event::End(_)) => cur.clear(),
+            Ok(Event::Text(e)) => {
+                if let Ok(t) = e.unescape() {
+                    let s = t.trim();
+                    if !s.is_empty() {
+                        assign_transfer_tag(&mut parsed, &cur, s);
+                    }
+                }
+            }
+            Ok(Event::CData(e)) => {
+                let raw = String::from_utf8_lossy(e.as_ref());
+                let s = raw.trim();
+                if !s.is_empty() {
+                    assign_transfer_tag(&mut parsed, &cur, s);
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    parsed
+}
+
+fn assign_transfer_tag(parsed: &mut ParsedTransfer, tag: &str, val: &str) {
+    match tag {
+        "feedesc" if parsed.amount.is_none() => parsed.amount = Some(val.to_string()),
+        "pay_memo" if parsed.memo.is_none() => parsed.memo = Some(val.to_string()),
+        "paysubtype" if parsed.pay_subtype.is_none() => parsed.pay_subtype = Some(val.to_string()),
+        "transferid" if parsed.transfer_id.is_none() => parsed.transfer_id = Some(val.to_string()),
+        "payer_username" if parsed.payer.is_none() => parsed.payer = Some(val.to_string()),
+        "receiver_username" if parsed.receiver.is_none() => parsed.receiver = Some(val.to_string()),
+        _ => {}
     }
 }
 
@@ -268,8 +323,9 @@ fn parse_transfer(xml: &str) -> RichMessageInfo {
     let tid = parsed.transfer_id;
     let status = match sub.as_str() {
         "1" => "发起转账",
-        "3" => "已收款",
-        "4" => "已退还",
+        "3" | "8" => "已收款",
+        "4" | "9" => "已退还",
+        "5" | "10" => "已过期",
         _ => "转账",
     };
     let mut text = if fee.is_empty() {
@@ -1519,11 +1575,22 @@ mod tests {
         let tr = parse_rich_message(
             49,
             2000,
-            "<msg><appmsg><wcpayinfo><paysubtype>1</paysubtype><feedesc>￥88.00</feedesc><pay_memo>午饭</pay_memo><transferid>T123</transferid></wcpayinfo></appmsg></msg>",
+            "<msg><appmsg><wcpayinfo><paysubtype>1</paysubtype><feedesc>￥88.00</feedesc><pay_memo>午饭</pay_memo><transferid>T123</transferid><payer_username><![CDATA[wxid_a]]></payer_username><receiver_username><![CDATA[wxid_b]]></receiver_username></wcpayinfo></appmsg></msg>",
             &caps,
         );
         assert_eq!(tr.readable_text.as_deref(), Some("[发起转账 ￥88.00] 午饭"));
         assert_eq!(tr.transfer_id.as_deref(), Some("T123"));
+        let details = extract_transfer_details(
+            "wxid_a:\n<msg><appmsg><wcpayinfo><paysubtype>9</paysubtype><feedesc><![CDATA[¥1.00]]></feedesc><transferid>T9</transferid><payer_username><![CDATA[wxid_a]]></payer_username><receiver_username><![CDATA[wxid_b]]></receiver_username></wcpayinfo></appmsg></msg>",
+        );
+        assert_eq!(details.payer.as_deref(), Some("wxid_a"));
+        assert_eq!(details.receiver.as_deref(), Some("wxid_b"));
+        assert_eq!(
+            transfer_status_code_from_subtype(details.pay_subtype.as_deref()),
+            Some(4)
+        );
+        assert_eq!(transfer_status_code_from_subtype(Some("10")), Some(5));
+        assert_eq!(transfer_status_code_from_subtype(Some("8")), Some(3));
 
         let mp = parse_rich_message(
             49,

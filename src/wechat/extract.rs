@@ -1117,9 +1117,21 @@ fn extract_transfers(conn: &Connection, records: &mut Vec<IngestRecord>) -> Resu
                         records.push(IngestRecord::Transfer(crate::db::TransferInput {
                             transfer_id: tid,
                             kind: "transfer".into(),
-                            room_id: r.get(1).ok().flatten(),
-                            payer: r.get(2).ok().flatten(),
-                            receiver: r.get(3).ok().flatten(),
+                            room_id: r
+                                .get::<_, Option<String>>(1)
+                                .ok()
+                                .flatten()
+                                .filter(|s| !s.trim().is_empty()),
+                            payer: r
+                                .get::<_, Option<String>>(2)
+                                .ok()
+                                .flatten()
+                                .filter(|s| !s.trim().is_empty()),
+                            receiver: r
+                                .get::<_, Option<String>>(3)
+                                .ok()
+                                .flatten()
+                                .filter(|s| !s.trim().is_empty()),
                             server_id: r.get(4).ok().flatten(),
                             status_code: r.get(5).ok().flatten(),
                             begin_ts: r.get(6).ok().flatten(),
