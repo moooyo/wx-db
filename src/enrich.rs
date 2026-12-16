@@ -604,7 +604,7 @@ async fn process_one_candidate(
         };
         let outcome = match res {
             Ok((text, segments_json)) => WorkerResult::EngineOk(text, segments_json),
-            Err(err) => WorkerResult::EngineErr(format!("err:{err}")),
+            Err(err) => WorkerResult::EngineErr(format_error_chain(&err)),
         };
         return (sha, outcome);
     }
@@ -672,7 +672,7 @@ async fn process_one_candidate(
 
     let outcome = match invoke_http_bytes(&client, &ep, bytes).await {
         Ok((text, segments_json)) => WorkerResult::EngineOk(text, segments_json),
-        Err(err) => WorkerResult::EngineErr(format!("err:{err}")),
+        Err(err) => WorkerResult::EngineErr(format_error_chain(&err)),
     };
     (sha, outcome)
 }
@@ -767,25 +767,79 @@ fn invoke_cli(template: &str, file_path: &Path) -> Result<(String, Option<String
     parse_engine_payload(&out.stdout)
 }
 
+const HTTP_MAX_ATTEMPTS: usize = 3;
+const HTTP_RETRY_BACKOFF_MS: [u64; 2] = [250, 1_000];
+const MAX_ERR_OUTCOME_BYTES: usize = 400;
+
+/// Format an `anyhow::Error` with its full cause chain (`{err:#}`), collapsed to a single line
+/// and safely truncated on a UTF-8 boundary so `enrich_attempts.outcome` preserves root causes
+/// (e.g. connection refused, reset, timeout) without unbounded growth.
+fn format_error_chain(err: &anyhow::Error) -> String {
+    let raw = format!("err:{err:#}");
+    let single_line: String = raw
+        .chars()
+        .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
+        .collect();
+    if single_line.len() <= MAX_ERR_OUTCOME_BYTES {
+        return single_line;
+    }
+    let mut end = MAX_ERR_OUTCOME_BYTES;
+    while end > 0 && !single_line.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &single_line[..end])
+}
+
 async fn invoke_http_bytes(
     client: &reqwest::Client,
     endpoint: &str,
     bytes: Vec<u8>,
 ) -> Result<(String, Option<String>)> {
-    let resp = client
-        .post(endpoint)
-        .header("content-type", "application/octet-stream")
-        .body(bytes)
-        .send()
-        .await
-        .context("enrich HTTP request failed")?;
-    ensure!(
-        resp.status().is_success(),
-        "enrich endpoint returned HTTP {}",
-        resp.status()
-    );
-    let body = resp.bytes().await?;
-    parse_engine_payload(&body)
+    // Ref-counted payload enables zero-copy retries across transient transport errors.
+    let payload = axum::body::Bytes::from(bytes);
+    let mut last_err: Option<anyhow::Error> = None;
+
+    for attempt in 0..HTTP_MAX_ATTEMPTS {
+        let send_res = client
+            .post(endpoint)
+            .header("content-type", "application/octet-stream")
+            .body(payload.clone())
+            .send()
+            .await
+            .context("enrich HTTP request failed");
+
+        match send_res {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    match resp.bytes().await.context("enrich HTTP body read failed") {
+                        Ok(body) => return parse_engine_payload(&body),
+                        Err(err) => {
+                            last_err = Some(err);
+                        }
+                    }
+                } else if matches!(status.as_u16(), 429 | 502 | 503 | 504) {
+                    last_err = Some(anyhow::anyhow!("enrich endpoint returned HTTP {status}"));
+                } else {
+                    // Deterministic 4xx / 500 error: do not retry.
+                    anyhow::bail!("enrich endpoint returned HTTP {status}");
+                }
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+
+        if attempt + 1 < HTTP_MAX_ATTEMPTS {
+            let delay_ms = HTTP_RETRY_BACKOFF_MS
+                .get(attempt)
+                .copied()
+                .unwrap_or(1_000);
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("enrich HTTP request failed")))
 }
 
 fn parse_engine_payload(raw: &[u8]) -> Result<(String, Option<String>)> {
@@ -1924,6 +1978,98 @@ mod tests {
         assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 6);
         assert_eq!(&wav[44..], &pcm);
         assert!(pcm16le_mono_to_wav(16_000, &[]).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_enrich_retries_transient_errors_and_preserves_error_chain() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // 1. Mock server that drops the first connection, returns 503 on the second, and succeeds
+        //    on the third (testing both transport-level and 5xx transient retry).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let n = hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    // Abrupt close before response (simulates sidecar restart / stale keep-alive).
+                    drop(sock);
+                    continue;
+                }
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                if n == 2 {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                } else {
+                    let body = "{\"text\":\"瞬时重试恢复\"}";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()?;
+        let (text, _) = invoke_http_bytes(&client, &format!("http://{addr}/ocr"), b"img".to_vec())
+            .await?;
+        assert_eq!(text, "瞬时重试恢复");
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+        // 2. Deterministic HTTP 500 must NOT retry (only 1 hit).
+        let listener500 = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr500 = listener500.local_addr()?;
+        let hits500 = Arc::new(AtomicUsize::new(0));
+        let hits500_srv = Arc::clone(&hits500);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener500.accept().await {
+                hits500_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let err500 = invoke_http_bytes(&client, &format!("http://{addr500}/ocr"), b"bad".to_vec())
+            .await
+            .unwrap_err();
+        assert_eq!(hits500.load(Ordering::SeqCst), 1);
+        assert!(format_error_chain(&err500).contains("500"));
+
+        // 3. Unreachable port preserves full error chain (not bare `err:enrich HTTP request failed`).
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let dead_addr = dead_listener.local_addr()?;
+        drop(dead_listener);
+        let err_conn = invoke_http_bytes(&client, &format!("http://{dead_addr}/ocr"), b"x".to_vec())
+            .await
+            .unwrap_err();
+        let chain = format_error_chain(&err_conn);
+        assert!(
+            chain.starts_with("err:enrich HTTP request failed: "),
+            "expected full cause chain, got: {chain}"
+        );
+        assert!(
+            chain.len() > "err:enrich HTTP request failed: ".len() + 10,
+            "expected underlying transport cause in: {chain}"
+        );
         Ok(())
     }
 }

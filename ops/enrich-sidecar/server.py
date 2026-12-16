@@ -354,6 +354,7 @@ def run_transcribe(raw_bytes: bytes) -> dict:
 class EnrichHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 128
 
 
 class Handler(BaseHTTPRequestHandler):
