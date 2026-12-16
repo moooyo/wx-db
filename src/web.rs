@@ -2275,6 +2275,7 @@ struct RoomMediaParams {
     kind: Option<String>,
     cursor: Option<String>,
     limit: Option<usize>,
+    sender: Option<String>,
 }
 
 async fn api_room_media(
@@ -2284,9 +2285,15 @@ async fn api_room_media(
 ) -> Response {
     run_blocking(move || {
         let kind = p.kind.as_deref().unwrap_or("image");
-        match ArchiveDb::open_readonly(&st.root)
-            .and_then(|db| db.list_room_media(&room_id, kind, p.cursor.as_deref(), p.limit.unwrap_or(60)))
-        {
+        match ArchiveDb::open_readonly(&st.root).and_then(|db| {
+            db.list_room_media(
+                &room_id,
+                kind,
+                p.cursor.as_deref(),
+                p.limit.unwrap_or(60),
+                p.sender.as_deref(),
+            )
+        }) {
             Ok(v) => Json(v).into_response(),
             Err(e) => err_resp(e),
         }

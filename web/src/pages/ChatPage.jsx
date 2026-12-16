@@ -1,9 +1,13 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
   Search,
   X,
   Pin,
   Users,
+  User,
+  ChevronDown,
+  Check,
+  Loader2,
   PanelRight,
   ArrowLeft,
   Info,
@@ -78,6 +82,361 @@ const ROOM_FILTER_LABELS = {
   biz: '仅看公众号',
 };
 
+const MEDIA_PAGE_SIZE = 36;
+
+function findScrollParent(el) {
+  let p = el?.parentElement;
+  while (p && p !== document.body && p !== document.documentElement) {
+    const oy = window.getComputedStyle(p).overflowY;
+    if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') return p;
+    p = p.parentElement;
+  }
+  return null;
+}
+
+function MediaScrollSentinel({ active, cursor, onLoadMore }) {
+  const ref = useRef(null);
+  const cbRef = useRef(onLoadMore);
+  cbRef.current = onLoadMore;
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!active || !el) return;
+    const root = findScrollParent(el);
+
+    const checkNearBottom = () => {
+      if (!el.isConnected) return;
+      if (root) {
+        if (root.scrollHeight - root.scrollTop - root.clientHeight < 320) {
+          cbRef.current();
+        }
+      } else {
+        const rect = el.getBoundingClientRect();
+        if (rect.top <= window.innerHeight + 320) {
+          cbRef.current();
+        }
+      }
+    };
+
+    let io = null;
+    if (typeof IntersectionObserver !== 'undefined') {
+      io = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((e) => e.isIntersecting)) {
+            cbRef.current();
+          }
+        },
+        { root, rootMargin: '0px 0px 320px 0px', threshold: 0 }
+      );
+      io.observe(el);
+    }
+
+    const scrollTarget = root || window;
+    scrollTarget.addEventListener('scroll', checkNearBottom, { passive: true });
+    const raf = requestAnimationFrame(checkNearBottom);
+
+    return () => {
+      cancelAnimationFrame(raf);
+      scrollTarget.removeEventListener('scroll', checkNearBottom);
+      if (io) io.disconnect();
+    };
+  }, [active, cursor]);
+
+  return <div ref={ref} class="media-scroll-sentinel" aria-hidden="true" />;
+}
+
+function MediaSenderFilter({ roomKind, roomTitle, value, onChange, senders, loading }) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const [hiIdx, setHiIdx] = useState(0);
+  const pickerRef = useRef(null);
+  const inputRef = useRef(null);
+
+  const nonSelfSenders = useMemo(() => senders.filter((s) => !s.is_self), [senders]);
+  const allCount = useMemo(() => senders.reduce((sum, s) => sum + (s.count || 0), 0), [senders]);
+  const isMultiSender = roomKind === 'group' || nonSelfSenders.length > 1;
+
+  const filteredOptions = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const list = [];
+    if (!q) {
+      list.push({
+        key: '__all__',
+        isAll: true,
+        display_name: '全部成员',
+        count: allCount,
+      });
+    }
+    senders.forEach((s) => {
+      const label = s.is_self ? '我' : s.display_name || s.handle;
+      if (
+        !q ||
+        label.toLowerCase().includes(q) ||
+        String(s.display_name || '').toLowerCase().includes(q) ||
+        String(s.handle || '').toLowerCase().includes(q)
+      ) {
+        list.push({ ...s, key: s.is_self ? '__self__' : s.handle });
+      }
+    });
+    return list;
+  }, [senders, query, allCount]);
+
+  useEffect(() => {
+    if (!open) {
+      setQuery('');
+      return;
+    }
+    if (senders.length > 4) {
+      requestAnimationFrame(() => inputRef.current?.focus());
+    }
+    const onDown = (e) => {
+      if (pickerRef.current && !pickerRef.current.contains(e.target)) {
+        setOpen(false);
+      }
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    window.addEventListener('pointerdown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('pointerdown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [open, senders.length]);
+
+  useEffect(() => {
+    if (!open) return;
+    setHiIdx(0);
+  }, [open, query]);
+
+  const selectOption = (opt) => {
+    if (!opt) return;
+    if (opt.isAll) {
+      onChange({ mode: 'all', handle: null, name: null, avatar: null });
+    } else if (opt.is_self) {
+      onChange({ mode: 'self', handle: null, name: null, avatar: null });
+    } else {
+      onChange({
+        mode: 'handle',
+        handle: opt.handle,
+        name: opt.display_name || opt.handle,
+        avatar: opt.avatar_sha256 || null,
+      });
+    }
+    setOpen(false);
+  };
+
+  const handlePickerKeyDown = (e) => {
+    if (!open) {
+      if (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        setOpen(true);
+      }
+      return;
+    }
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setHiIdx((i) => Math.min(filteredOptions.length - 1, i + 1));
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setHiIdx((i) => Math.max(0, i - 1));
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      selectOption(filteredOptions[hiIdx]);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      setOpen(false);
+    }
+  };
+
+  if (!isMultiSender) {
+    return (
+      <div class="media-filter-bar" role="group" aria-label="按发送者筛选">
+        <div class="media-filter-pills is-full">
+          <button
+            type="button"
+            class={`media-filter-pill press ${value.mode === 'all' ? 'active' : ''}`}
+            aria-pressed={value.mode === 'all'}
+            onClick={() => onChange({ mode: 'all', handle: null, name: null, avatar: null })}
+          >
+            全部
+          </button>
+          <button
+            type="button"
+            class={`media-filter-pill press ${value.mode === 'self' ? 'active' : ''}`}
+            aria-pressed={value.mode === 'self'}
+            title="只看我发送的"
+            onClick={() => onChange({ mode: 'self', handle: null, name: null, avatar: null })}
+          >
+            我
+          </button>
+          <button
+            type="button"
+            class={`media-filter-pill press ${value.mode === 'other' ? 'active' : ''}`}
+            aria-pressed={value.mode === 'other'}
+            title={roomTitle ? `只看 ${roomTitle} 发送的` : '只看对方发送的'}
+            onClick={() => onChange({ mode: 'other', handle: null, name: null, avatar: null })}
+          >
+            对方
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const hasHandle = value.mode === 'handle' && Boolean(value.handle);
+
+  return (
+    <div class="media-filter-bar" role="group" aria-label="按发送者筛选">
+      <div class="media-filter-pills">
+        <button
+          type="button"
+          class={`media-filter-pill press ${value.mode === 'all' ? 'active' : ''}`}
+          aria-pressed={value.mode === 'all'}
+          onClick={() => onChange({ mode: 'all', handle: null, name: null, avatar: null })}
+        >
+          全部
+        </button>
+        <button
+          type="button"
+          class={`media-filter-pill press ${value.mode === 'self' ? 'active' : ''}`}
+          aria-pressed={value.mode === 'self'}
+          title="只看我发送的"
+          onClick={() => onChange({ mode: 'self', handle: null, name: null, avatar: null })}
+        >
+          我
+        </button>
+      </div>
+
+      <div ref={pickerRef} class={`media-picker-wrap ${open ? 'open' : ''}`}>
+        <div class={`media-picker-box ${hasHandle ? 'has-value' : ''}`}>
+          <button
+            type="button"
+            class="media-picker-trigger press"
+            role="combobox"
+            aria-label="按发送者筛选"
+            aria-expanded={open}
+            aria-haspopup="listbox"
+            title={hasHandle ? `只看 ${value.name || value.handle} 发送的` : '选择群成员筛选'}
+            onClick={() => setOpen((v) => !v)}
+            onKeyDown={handlePickerKeyDown}
+          >
+            {hasHandle ? (
+              <>
+                <Avatar
+                  id={value.handle}
+                  name={value.name || value.handle}
+                  sha256={value.avatar}
+                  size={18}
+                />
+                <span class="media-picker-label truncate">{value.name || value.handle}</span>
+              </>
+            ) : (
+              <>
+                <User size={13} class="media-picker-ico" aria-hidden="true" />
+                <span class="media-picker-label truncate">按成员筛选</span>
+                <ChevronDown size={13} class="media-picker-chev" aria-hidden="true" />
+              </>
+            )}
+          </button>
+          {hasHandle && (
+            <button
+              type="button"
+              class="media-picker-clear"
+              aria-label="清除成员筛选"
+              title="清除筛选"
+              onClick={() => {
+                setOpen(false);
+                onChange({ mode: 'all', handle: null, name: null, avatar: null });
+              }}
+            >
+              <X size={12} aria-hidden="true" />
+            </button>
+          )}
+        </div>
+
+        {open && (
+          <div class="media-picker-sheet pop-in" role="listbox" aria-label="选择发送者">
+            {senders.length > 4 && (
+              <div class="pc-search">
+                <Search size={13} class="subtle" aria-hidden="true" />
+                <input
+                  ref={inputRef}
+                  type="text"
+                  value={query}
+                  placeholder="搜索发送者…"
+                  aria-label="搜索发送者"
+                  onInput={(e) => setQuery(e.currentTarget.value)}
+                  onKeyDown={handlePickerKeyDown}
+                />
+                {query && (
+                  <button
+                    type="button"
+                    class="pc-clear"
+                    aria-label="清空搜索"
+                    onClick={() => setQuery('')}
+                  >
+                    <X size={12} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            )}
+            <div class="media-picker-list">
+              {loading && senders.length === 0 ? (
+                <div class="pc-empty">载入中…</div>
+              ) : filteredOptions.length === 0 ? (
+                <div class="pc-empty">无匹配成员</div>
+              ) : (
+                filteredOptions.map((opt, idx) => {
+                  const isSel = opt.isAll
+                    ? value.mode === 'all'
+                    : opt.is_self
+                    ? value.mode === 'self'
+                    : value.mode === 'handle' && value.handle === opt.handle;
+                  return (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      role="option"
+                      aria-selected={isSel}
+                      class={`media-picker-opt ${isSel ? 'selected' : ''} ${
+                        idx === hiIdx ? 'hovered' : ''
+                      }`}
+                      onMouseEnter={() => setHiIdx(idx)}
+                      onClick={() => selectOption(opt)}
+                    >
+                      {opt.isAll ? (
+                        <span class="media-picker-all-ico" aria-hidden="true">
+                          <Users size={13} />
+                        </span>
+                      ) : (
+                        <Avatar
+                          id={opt.handle}
+                          name={opt.is_self ? '我' : opt.display_name || opt.handle}
+                          sha256={opt.avatar_sha256}
+                          size={22}
+                        />
+                      )}
+                      <span class="media-picker-opt-name truncate">
+                        {opt.is_self ? '我' : opt.display_name || opt.handle}
+                      </span>
+                      <span class="media-picker-cnt mono">
+                        {(opt.count || 0).toLocaleString('en-US')}
+                      </span>
+                      {isSel && <Check size={13} class="pc-check" aria-hidden="true" />}
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
   const [roomFilter, setRoomFilter] = useState('all'); // all | pinned | group | biz
   const [findQ, setFindQ] = useState('');
@@ -104,6 +463,16 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
   const [infoTab, setInfoTab] = useState('members');
   const [members, setMembers] = useState([]);
   const [mediaPage, setMediaPage] = useState({ total: 0, items: [], next_cursor: null });
+  const [mediaSender, setMediaSender] = useState({
+    mode: 'all',
+    handle: null,
+    name: null,
+    avatar: null,
+  });
+  const [mediaSenders, setMediaSenders] = useState([]);
+  const [loadingMedia, setLoadingMedia] = useState(false);
+  const [loadingMoreMedia, setLoadingMoreMedia] = useState(false);
+  const [mediaError, setMediaError] = useState(false);
 
   const [profilePop, setProfilePop] = useState(null);
   const [detailPop, setDetailPop] = useState(null);
@@ -111,12 +480,24 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
 
   const timelineRef = useRef(null);
   const timelineInnerRef = useRef(null);
+  const infoBodyRef = useRef(null);
   const preserveScrollRef = useRef(null);
   const initialBottomRef = useRef(false);
   const pinBottomRef = useRef(false);
   const pendingAroundRef = useRef(null);
   const lastBottomScrollRef = useRef(0);
   const lastInfoFetchKeyRef = useRef('');
+  const mediaReqSeqRef = useRef(0);
+  const loadingMoreMediaRef = useRef(false);
+
+  const mediaSenderParam =
+    mediaSender.mode === 'self'
+      ? 'self'
+      : mediaSender.mode === 'other'
+      ? 'other'
+      : mediaSender.mode === 'handle' && mediaSender.handle
+      ? mediaSender.handle
+      : null;
 
   const matchedRoom = rooms.find((r) => r.room_id === roomId) || null;
   const activeRoom =
@@ -308,12 +689,31 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
     };
   }, [roomId, aroundId, senderFilter?.handle, loadingMsgs]);
 
+  // Reset media sender filter when switching rooms
+  useEffect(() => {
+    setMediaSender({ mode: 'all', handle: null, name: null, avatar: null });
+    setMediaSenders([]);
+    setMediaPage({ total: 0, items: [], next_cursor: null });
+    setMediaError(false);
+    loadingMoreMediaRef.current = false;
+    setLoadingMoreMedia(false);
+    lastInfoFetchKeyRef.current = '';
+  }, [roomId]);
+
+  // Clear cached sender breakdown when switching between media tabs (image/video/file/link)
+  useEffect(() => {
+    setMediaSenders([]);
+  }, [infoTab]);
+
   // Load InfoPane content (members or media) once room metadata is ready, avoiding duplicate calls
   useEffect(() => {
     if (!roomId || (!infoOpen && !infoDrawerOpen)) return;
     if (loadingRooms && !activeRoom) return;
     if (!infoTabs.some((t) => t.value === infoTab)) return;
-    const fetchKey = `${roomId}:${infoTab}`;
+    const fetchKey =
+      infoTab === 'members'
+        ? `${roomId}:members`
+        : `${roomId}:${infoTab}:${mediaSenderParam || 'all'}`;
     if (lastInfoFetchKeyRef.current === fetchKey) return;
     lastInfoFetchKeyRef.current = fetchKey;
     let alive = true;
@@ -327,19 +727,98 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
           }
         });
     } else {
-      apiJson(`/api/rooms/${encodeURIComponent(roomId)}/media?kind=${infoTab}&limit=24`)
-        .then((mp) => alive && setMediaPage(mp || { total: 0, items: [], next_cursor: null }))
-        .catch(() => {
-          if (alive) {
-            lastInfoFetchKeyRef.current = '';
-            setMediaPage({ total: 0, items: [], next_cursor: null });
+      const reqSeq = ++mediaReqSeqRef.current;
+      loadingMoreMediaRef.current = false;
+      setLoadingMoreMedia(false);
+      setLoadingMedia(true);
+      setMediaError(false);
+      setMediaPage({ total: 0, items: [], next_cursor: null });
+      if (infoBodyRef.current) infoBodyRef.current.scrollTop = 0;
+
+      const p = new URLSearchParams({
+        kind: infoTab,
+        limit: String(MEDIA_PAGE_SIZE),
+      });
+      if (mediaSenderParam) p.set('sender', mediaSenderParam);
+
+      apiJson(`/api/rooms/${encodeURIComponent(roomId)}/media?${p.toString()}`)
+        .then((mp) => {
+          if (!alive || reqSeq !== mediaReqSeqRef.current) return;
+          setMediaPage({
+            total: mp?.total || 0,
+            items: mp?.items || [],
+            next_cursor: mp?.next_cursor || null,
+          });
+          if (Array.isArray(mp?.senders)) {
+            setMediaSenders(mp.senders);
           }
+          setLoadingMedia(false);
+        })
+        .catch(() => {
+          if (!alive || reqSeq !== mediaReqSeqRef.current) return;
+          lastInfoFetchKeyRef.current = '';
+          setMediaPage({ total: 0, items: [], next_cursor: null });
+          setMediaError(true);
+          setLoadingMedia(false);
         });
     }
     return () => {
       alive = false;
     };
-  }, [roomId, infoTab, infoOpen, infoDrawerOpen, Boolean(activeRoom)]);
+  }, [roomId, infoTab, mediaSenderParam, infoOpen, infoDrawerOpen, Boolean(activeRoom)]);
+
+  const loadMoreMedia = async () => {
+    if (
+      !roomId ||
+      infoTab === 'members' ||
+      !mediaPage.next_cursor ||
+      loadingMedia ||
+      loadingMoreMediaRef.current
+    ) {
+      return;
+    }
+    const reqSeq = mediaReqSeqRef.current;
+    loadingMoreMediaRef.current = true;
+    setLoadingMoreMedia(true);
+    setMediaError(false);
+    try {
+      const p = new URLSearchParams({
+        kind: infoTab,
+        cursor: mediaPage.next_cursor,
+        limit: String(MEDIA_PAGE_SIZE),
+      });
+      if (mediaSenderParam) p.set('sender', mediaSenderParam);
+      const more = await apiJson(
+        `/api/rooms/${encodeURIComponent(roomId)}/media?${p.toString()}`
+      );
+      if (reqSeq !== mediaReqSeqRef.current) return;
+      setMediaPage((prev) => {
+        const keyOf = (x) =>
+          `${x.message_id}:${x.blob_sha256 || x.thumb_sha256 || x.filename || x.link_title || ''}`;
+        const seen = new Set(prev.items.map(keyOf));
+        const fresh = (more?.items || []).filter((x) => {
+          const k = keyOf(x);
+          if (seen.has(k)) return false;
+          seen.add(k);
+          return true;
+        });
+        return {
+          total: typeof more?.total === 'number' ? more.total : prev.total,
+          items: [...prev.items, ...fresh],
+          next_cursor: more?.next_cursor || null,
+        };
+      });
+    } catch {
+      if (reqSeq === mediaReqSeqRef.current) {
+        setMediaError(true);
+      }
+    } finally {
+      if (reqSeq === mediaReqSeqRef.current) {
+        loadingMoreMediaRef.current = false;
+        setLoadingMoreMedia(false);
+      }
+    }
+  };
 
   const loadOlder = async () => {
     if (loadingOlder || !hasOlder || !roomId || messages.length === 0) return;
@@ -402,6 +881,15 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
 
   const openRoom = (rid, around = null) => {
     setSenderFilter(null);
+    if (rid !== roomId) {
+      setMediaSender({ mode: 'all', handle: null, name: null, avatar: null });
+      setMediaSenders([]);
+      setMediaPage({ total: 0, items: [], next_cursor: null });
+      setMediaError(false);
+      loadingMoreMediaRef.current = false;
+      setLoadingMoreMedia(false);
+      lastInfoFetchKeyRef.current = '';
+    }
     navigate(`/chat/${encodeURIComponent(rid)}${around ? `?around=${around}` : ''}`);
   };
 
@@ -525,7 +1013,60 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
       );
     }
 
-    if (!mediaPage.items.length) return <EmptyState text="暂无" />;
+    if (loadingMedia && mediaPage.items.length === 0) {
+      return <LoadingState />;
+    }
+
+    if (!mediaPage.items.length) {
+      if (mediaSender.mode !== 'all') {
+        const who =
+          mediaSender.mode === 'self'
+            ? '我'
+            : mediaSender.mode === 'other'
+            ? activeRoom?.title || '对方'
+            : mediaSender.name || mediaSender.handle || '该成员';
+        const tabLabel = infoTabs.find((t) => t.value === infoTab)?.label || '内容';
+        return (
+          <div class="media-empty-filtered">
+            <EmptyState text={`${who} 暂无${tabLabel}`} />
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm press"
+              onClick={() =>
+                setMediaSender({ mode: 'all', handle: null, name: null, avatar: null })
+              }
+            >
+              显示全部
+            </button>
+          </div>
+        );
+      }
+      if (mediaError) {
+        return (
+          <div class="media-empty-filtered">
+            <EmptyState text="加载失败" />
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm press"
+              onClick={() => {
+                lastInfoFetchKeyRef.current = '';
+                setMediaError(false);
+                setMediaSender((prev) => ({ ...prev }));
+              }}
+            >
+              重试
+            </button>
+          </div>
+        );
+      }
+      return <EmptyState text="暂无" />;
+    }
+
+    const allSenderTotal = mediaSenders.reduce((sum, s) => sum + (s.count || 0), 0);
+    const countLabel =
+      mediaSender.mode !== 'all' && allSenderTotal > 0
+        ? `${mediaPage.total.toLocaleString('en-US')} / ${allSenderTotal.toLocaleString('en-US')} 项`
+        : `共 ${mediaPage.total.toLocaleString('en-US')} 项`;
 
     // Group media by month
     const groups = [];
@@ -541,17 +1082,22 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
 
     return (
       <div>
-        {groups.map((g) => (
+        {groups.map((g, gIdx) => (
           <div key={g.month}>
-            <div class="media-month-title">{g.month}</div>
+            <div class="media-month-title">
+              <span>{g.month}</span>
+              {gIdx === 0 && <span class="media-total-count">{countLabel}</span>}
+            </div>
             {infoTab === 'image' || infoTab === 'video' ? (
               <div class="media-grid">
-                {g.list.map((it) => {
+                {g.list.map((it, idx) => {
                   const sha = it.thumb_sha256 || it.blob_sha256;
+                  const senderLabel = it.outgoing ? '我' : it.sender_name;
                   return (
                     <SheenCard
-                      key={`${it.message_id}-${sha}`}
+                      key={`${it.message_id}-${sha || idx}`}
                       className="media-thumb"
+                      title={`${senderLabel} · ${fmtShortDate(it.sent_ts)}`}
                       onClick={() =>
                         it.blob_sha256 &&
                         onOpenLightbox({
@@ -594,9 +1140,9 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
               </div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                {g.list.map((it) => (
+                {g.list.map((it, idx) => (
                   <button
-                    key={`${it.message_id}-${it.filename || it.link_title}`}
+                    key={`${it.message_id}-${it.filename || it.link_title || idx}`}
                     type="button"
                     class="room-item"
                     style={{ padding: '8px 10px', background: 'var(--card)', boxShadow: 'var(--ring-soft)' }}
@@ -616,7 +1162,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
                       </div>
                       <div class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
                         {it.size_bytes != null ? `${fmtBytes(it.size_bytes)} · ` : ''}
-                        {it.sender_name}
+                        {it.outgoing ? '我' : it.sender_name}
                       </div>
                     </div>
                   </button>
@@ -625,26 +1171,36 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
             )}
           </div>
         ))}
-        {mediaPage.next_cursor && (
-          <button
-            type="button"
-            class="btn btn-secondary btn-sm press"
-            style={{ width: '100%', marginTop: '12px' }}
-            onClick={async () => {
-              const more = await apiJson(
-                `/api/rooms/${encodeURIComponent(roomId)}/media?kind=${infoTab}&cursor=${encodeURIComponent(
-                  mediaPage.next_cursor
-                )}&limit=24`
-              );
-              setMediaPage((prev) => ({
-                total: more.total,
-                items: [...prev.items, ...(more.items || [])],
-                next_cursor: more.next_cursor,
-              }));
-            }}
-          >
-            加载更多
-          </button>
+
+        <MediaScrollSentinel
+          active={Boolean(mediaPage.next_cursor) && !loadingMedia && !loadingMoreMedia && !mediaError}
+          cursor={mediaPage.next_cursor}
+          onLoadMore={loadMoreMedia}
+        />
+
+        {loadingMoreMedia && (
+          <div class="media-scroll-status">
+            <Loader2 size={14} class="spin" aria-hidden="true" />
+            <span>正在载入更多…</span>
+          </div>
+        )}
+
+        {mediaError && mediaPage.next_cursor && !loadingMoreMedia && (
+          <div class="media-scroll-status">
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm press"
+              onClick={loadMoreMedia}
+            >
+              加载失败，点击重试
+            </button>
+          </div>
+        )}
+
+        {!mediaPage.next_cursor && !loadingMoreMedia && mediaPage.items.length > 0 && (
+          <div class="media-scroll-status is-end mono">
+            已加载全部 {mediaPage.total.toLocaleString('en-US')} 项
+          </div>
         )}
       </div>
     );
@@ -1126,21 +1682,43 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
               onChange={setInfoTab}
               items={infoTabs}
             />
+            {infoTab !== 'members' && (
+              <MediaSenderFilter
+                roomKind={activeKind}
+                roomTitle={activeRoom?.title}
+                value={mediaSender}
+                onChange={setMediaSender}
+                senders={mediaSenders}
+                loading={loadingMedia}
+              />
+            )}
           </div>
-          <div class="info-pane-body">{renderInfoBody()}</div>
+          <div ref={infoBodyRef} class="info-pane-body">
+            {renderInfoBody()}
+          </div>
         </aside>
       )}
 
       {/* Right: InfoPane Drawer (<=1180px) */}
       {roomId && infoDrawerOpen && (
         <Drawer title={activeRoom?.title || '会话信息'} width={340} onClose={() => setInfoDrawerOpen(false)}>
-          <div style={{ marginBottom: '12px' }}>
+          <div class="info-drawer-top">
             <SegmentedControl
               ariaLabel="会话信息"
               value={infoTab}
               onChange={setInfoTab}
               items={infoTabs}
             />
+            {infoTab !== 'members' && (
+              <MediaSenderFilter
+                roomKind={activeKind}
+                roomTitle={activeRoom?.title}
+                value={mediaSender}
+                onChange={setMediaSender}
+                senders={mediaSenders}
+                loading={loadingMedia}
+              />
+            )}
           </div>
           {renderInfoBody()}
         </Drawer>

@@ -3011,93 +3011,222 @@ impl ArchiveDb {
     }
 
     /// Paginated media/files/links belonging to a conversation for the chat InfoPane (B-6).
+    ///
+    /// Optional `sender` filter:
+    /// - `None` / `""` / `"all"` -> all senders
+    /// - `"self"` / `"me"` -> outgoing messages sent by the archive owner (`m.outgoing != 0`)
+    /// - `"other"` -> incoming messages (`m.outgoing = 0`)
+    /// - any other handle -> exact match on `m.sender`
+    ///
+    /// On the initial page (`cursor.is_none()`), `senders` is populated with all distinct senders
+    /// contributing items of `kind` in this room (sorted by count descending) so the UI can render
+    /// a sender filter picker without extra round-trips.
     pub fn list_room_media(
         &self,
         room_id: &str,
         kind: &str,
         cursor: Option<&str>,
         limit: usize,
+        sender: Option<&str>,
     ) -> Result<RoomMediaPage> {
+        #[derive(Clone, Copy)]
+        enum SenderFilter<'a> {
+            All,
+            SelfOnly,
+            OtherOnly,
+            Handle(&'a str),
+        }
+
+        let sender_filter = match sender.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("all") => SenderFilter::All,
+            Some("self") | Some("me") => SenderFilter::SelfOnly,
+            Some("other") => SenderFilter::OtherOnly,
+            Some(h) => SenderFilter::Handle(h),
+        };
+
         let lim = if limit == 0 { 60 } else { limit.min(200) };
-        let parsed_cur = cursor.and_then(|c| {
-            let mut it = c.split(':');
-            let ts = it.next()?.parse::<i64>().ok()?;
-            let id = it.next()?.parse::<i64>().ok()?;
-            Some((ts, id))
-        });
+
+        let append_sender_clause =
+            |sql: &mut String, binds: &mut Vec<rusqlite::types::Value>| match sender_filter {
+                SenderFilter::All => {}
+                SenderFilter::SelfOnly => sql.push_str(" AND m.outgoing != 0"),
+                SenderFilter::OtherOnly => sql.push_str(" AND m.outgoing = 0"),
+                SenderFilter::Handle(h) => {
+                    binds.push(h.to_string().into());
+                    sql.push_str(&format!(" AND m.sender = ?{}", binds.len()));
+                }
+            };
+
+        let collect_senders = |rows_raw: Vec<(String, bool, String, Option<String>, usize)>| -> (usize, Vec<RoomMediaSender>) {
+            let total: usize = rows_raw
+                .iter()
+                .filter(|(handle, is_self, _, _, _)| match sender_filter {
+                    SenderFilter::All => true,
+                    SenderFilter::SelfOnly => *is_self,
+                    SenderFilter::OtherOnly => !*is_self,
+                    SenderFilter::Handle(h) => handle == h,
+                })
+                .map(|(_, _, _, _, cnt)| *cnt)
+                .sum();
+
+            let mut self_entry: Option<RoomMediaSender> = None;
+            let mut senders = Vec::new();
+            for (handle, is_self, display_name, avatar_sha256, count) in rows_raw {
+                if is_self {
+                    if let Some(existing) = self_entry.as_mut() {
+                        existing.count += count;
+                        if existing.handle.is_empty() && !handle.is_empty() {
+                            existing.handle = handle;
+                        }
+                        if existing.avatar_sha256.is_none() && avatar_sha256.is_some() {
+                            existing.avatar_sha256 = avatar_sha256;
+                        }
+                    } else {
+                        self_entry = Some(RoomMediaSender {
+                            handle,
+                            display_name,
+                            avatar_sha256,
+                            is_self: true,
+                            count,
+                        });
+                    }
+                } else {
+                    senders.push(RoomMediaSender {
+                        handle,
+                        display_name,
+                        avatar_sha256,
+                        is_self: false,
+                        count,
+                    });
+                }
+            }
+            if let Some(se) = self_entry {
+                senders.push(se);
+            }
+            senders.sort_by(|a, b| {
+                b.count
+                    .cmp(&a.count)
+                    .then_with(|| b.is_self.cmp(&a.is_self))
+                    .then_with(|| a.display_name.cmp(&b.display_name))
+            });
+            (total, senders)
+        };
 
         if kind == "link" || kind == "article" {
-            let total: usize = self
-                .conn
-                .query_row(
-                    "SELECT COUNT(*) FROM messages m
-                     WHERE m.room_id = ?1
-                       AND ((m.msg_type = 49 AND m.sub_type IN (3, 4, 5, 24, 44, 53, 68, 92, 135))
-                            OR EXISTS (SELECT 1 FROM article_refs ar WHERE ar.message_id = m.id))",
-                    [room_id],
-                    |r| r.get::<_, i64>(0),
-                )?
-                .max(0) as usize;
-            let (sql, binds): (&str, Vec<rusqlite::types::Value>) = match parsed_cur {
-                Some((ts, id)) => (
-                    "SELECT m.id, m.sent_ts,
-                            COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.sender),
-                            m.text,
-                            (SELECT a.id FROM article_refs ar JOIN articles a ON a.id = ar.article_id WHERE ar.message_id = m.id LIMIT 1),
-                            (SELECT a.title FROM article_refs ar JOIN articles a ON a.id = ar.article_id WHERE ar.message_id = m.id LIMIT 1),
-                            (SELECT a.canonical_url FROM article_refs ar JOIN articles a ON a.id = ar.article_id WHERE ar.message_id = m.id LIMIT 1),
-                            (SELECT a.capture_state FROM article_refs ar JOIN articles a ON a.id = ar.article_id WHERE ar.message_id = m.id LIMIT 1)
+            let parsed_cur = cursor.and_then(|c| {
+                let mut it = c.split(':');
+                let ts = it.next()?.parse::<i64>().ok()?;
+                let seq = it.next()?.parse::<i64>().ok()?;
+                let id = it.next()?.parse::<i64>().ok()?;
+                Some((ts, seq, id))
+            });
+
+            let link_cond = "((m.msg_type = 49 AND m.sub_type IN (3, 4, 5, 24, 44, 53, 68, 92, 135))
+                             OR EXISTS (SELECT 1 FROM article_refs ar WHERE ar.message_id = m.id))";
+
+            let (total, senders) = if cursor.is_none() {
+                let mut stmt = self.conn.prepare(&format!(
+                    "SELECT m.sender,
+                            CASE WHEN m.outgoing != 0 THEN 1 ELSE 0 END AS is_self,
+                            COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), NULLIF(rm.display_name,''), m.sender) AS display_name,
+                            c.avatar_sha256,
+                            COUNT(*) AS cnt
                      FROM messages m
                      LEFT JOIN contacts c ON c.handle = m.sender
-                     WHERE m.room_id = ?1
-                       AND ((m.msg_type = 49 AND m.sub_type IN (3, 4, 5, 24, 44, 53, 68, 92, 135))
-                            OR EXISTS (SELECT 1 FROM article_refs ar WHERE ar.message_id = m.id))
-                       AND (m.sent_ts < ?2 OR (m.sent_ts = ?2 AND m.id < ?3))
-                     ORDER BY m.sent_ts DESC, m.id DESC
-                     LIMIT ?4",
-                    vec![
-                        room_id.to_string().into(),
-                        ts.into(),
-                        id.into(),
-                        ((lim + 1) as i64).into(),
-                    ],
-                ),
-                None => (
-                    "SELECT m.id, m.sent_ts,
-                            COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.sender),
-                            m.text,
-                            (SELECT a.id FROM article_refs ar JOIN articles a ON a.id = ar.article_id WHERE ar.message_id = m.id LIMIT 1),
-                            (SELECT a.title FROM article_refs ar JOIN articles a ON a.id = ar.article_id WHERE ar.message_id = m.id LIMIT 1),
-                            (SELECT a.canonical_url FROM article_refs ar JOIN articles a ON a.id = ar.article_id WHERE ar.message_id = m.id LIMIT 1),
-                            (SELECT a.capture_state FROM article_refs ar JOIN articles a ON a.id = ar.article_id WHERE ar.message_id = m.id LIMIT 1)
-                     FROM messages m
-                     LEFT JOIN contacts c ON c.handle = m.sender
-                     WHERE m.room_id = ?1
-                       AND ((m.msg_type = 49 AND m.sub_type IN (3, 4, 5, 24, 44, 53, 68, 92, 135))
-                            OR EXISTS (SELECT 1 FROM article_refs ar WHERE ar.message_id = m.id))
-                     ORDER BY m.sent_ts DESC, m.id DESC
-                     LIMIT ?2",
-                    vec![room_id.to_string().into(), ((lim + 1) as i64).into()],
-                ),
+                     LEFT JOIN room_members rm ON rm.room_id = m.room_id AND rm.member_id = m.sender
+                     WHERE m.room_id = ?1 AND {link_cond}
+                     GROUP BY is_self, m.sender"
+                ))?;
+                let mut rows = stmt.query([room_id])?;
+                let mut raw = Vec::new();
+                while let Some(r) = rows.next()? {
+                    raw.push((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)? != 0,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, i64>(4)?.max(0) as usize,
+                    ));
+                }
+                let (t, s) = collect_senders(raw);
+                (t, Some(s))
+            } else {
+                let mut count_sql = format!(
+                    "SELECT COUNT(*) FROM messages m WHERE m.room_id = ?1 AND {link_cond}"
+                );
+                let mut count_binds: Vec<rusqlite::types::Value> =
+                    vec![room_id.to_string().into()];
+                append_sender_clause(&mut count_sql, &mut count_binds);
+                let t = self
+                    .conn
+                    .query_row(
+                        &count_sql,
+                        rusqlite::params_from_iter(count_binds.iter()),
+                        |r| r.get::<_, i64>(0),
+                    )?
+                    .max(0) as usize;
+                (t, None)
             };
-            let mut stmt = self.conn.prepare(sql)?;
+
+            let mut sql = format!(
+                "SELECT m.id, m.sent_ts, m.sort_seq, m.sender, m.outgoing,
+                        COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), NULLIF(rm.display_name,''), m.sender),
+                        m.text,
+                        (SELECT a.id FROM article_refs ar JOIN articles a ON a.id = ar.article_id WHERE ar.message_id = m.id LIMIT 1),
+                        (SELECT a.title FROM article_refs ar JOIN articles a ON a.id = ar.article_id WHERE ar.message_id = m.id LIMIT 1),
+                        (SELECT a.canonical_url FROM article_refs ar JOIN articles a ON a.id = ar.article_id WHERE ar.message_id = m.id LIMIT 1),
+                        (SELECT a.capture_state FROM article_refs ar JOIN articles a ON a.id = ar.article_id WHERE ar.message_id = m.id LIMIT 1)
+                 FROM messages m
+                 LEFT JOIN contacts c ON c.handle = m.sender
+                 LEFT JOIN room_members rm ON rm.room_id = m.room_id AND rm.member_id = m.sender
+                 WHERE m.room_id = ?1 AND {link_cond}"
+            );
+            let mut binds: Vec<rusqlite::types::Value> = vec![room_id.to_string().into()];
+            append_sender_clause(&mut sql, &mut binds);
+            if let Some((ts, seq, id)) = parsed_cur {
+                let p_ts = binds.len() + 1;
+                let p_seq = binds.len() + 2;
+                let p_id = binds.len() + 3;
+                binds.push(ts.into());
+                binds.push(seq.into());
+                binds.push(id.into());
+                sql.push_str(&format!(
+                    " AND (m.sent_ts < ?{p_ts} OR (m.sent_ts = ?{p_ts} AND (m.sort_seq < ?{p_seq} OR (m.sort_seq = ?{p_seq} AND m.id < ?{p_id}))))"
+                ));
+            }
+            let p_lim = binds.len() + 1;
+            binds.push(((lim + 1) as i64).into());
+            sql.push_str(&format!(
+                " ORDER BY m.sent_ts DESC, m.sort_seq DESC, m.id DESC LIMIT ?{p_lim}"
+            ));
+
+            let mut stmt = self.conn.prepare(&sql)?;
             let mut rows = stmt.query(rusqlite::params_from_iter(binds.iter()))?;
             let mut items = Vec::new();
+            let mut last_cursor: Option<String> = None;
             let mut has_more = false;
             while let Some(r) = rows.next()? {
                 if items.len() >= lim {
                     has_more = true;
                     break;
                 }
-                let msg_text: String = r.get(3)?;
-                let art_id: Option<i64> = r.get(4)?;
-                let art_title: Option<String> = r.get(5)?;
-                let art_url: Option<String> = r.get(6)?;
-                let art_state: Option<String> = r.get(7)?;
+                let msg_id: i64 = r.get(0)?;
+                let sent_ts: i64 = r.get(1)?;
+                let sort_seq: i64 = r.get(2)?;
+                let sender_handle: String = r.get(3)?;
+                let outgoing = r.get::<_, i64>(4)? != 0;
+                let msg_text: String = r.get(6)?;
+                let art_id: Option<i64> = r.get(7)?;
+                let art_title: Option<String> = r.get(8)?;
+                let art_url: Option<String> = r.get(9)?;
+                let art_state: Option<String> = r.get(10)?;
+                last_cursor = Some(format!("{sent_ts}:{sort_seq}:{msg_id}"));
                 items.push(RoomMediaItem {
-                    message_id: r.get(0)?,
-                    sent_ts: r.get(1)?,
-                    sender_name: r.get(2)?,
+                    message_id: msg_id,
+                    sent_ts,
+                    sender: sender_handle,
+                    outgoing,
+                    sender_name: r.get(5)?,
                     blob_sha256: None,
                     thumb_sha256: None,
                     filename: None,
@@ -3114,15 +3243,12 @@ impl ArchiveDb {
                     capture_state: art_state,
                 });
             }
-            let next_cursor = if has_more {
-                items.last().map(|it| format!("{}:{}", it.sent_ts, it.message_id))
-            } else {
-                None
-            };
+            let next_cursor = if has_more { last_cursor } else { None };
             return Ok(RoomMediaPage {
                 total,
                 items,
                 next_cursor,
+                senders,
             });
         }
 
@@ -3130,92 +3256,137 @@ impl ArchiveDb {
             "image" | "video" | "file" => kind,
             other => bail!("unsupported media kind {other:?}; expected image, video, file, or link"),
         };
-        let total: usize = self
-            .conn
-            .query_row(
+
+        let parsed_cur = cursor.and_then(|c| {
+            let mut it = c.splitn(4, ':');
+            let ts = it.next()?.parse::<i64>().ok()?;
+            let seq = it.next()?.parse::<i64>().ok()?;
+            let id = it.next()?.parse::<i64>().ok()?;
+            let slot = it.next()?;
+            Some((ts, seq, id, slot))
+        });
+
+        let (total, senders) = if cursor.is_none() {
+            let mut stmt = self.conn.prepare(
+                "SELECT m.sender,
+                        CASE WHEN m.outgoing != 0 THEN 1 ELSE 0 END AS is_self,
+                        COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), NULLIF(rm.display_name,''), m.sender) AS display_name,
+                        c.avatar_sha256,
+                        COUNT(*) AS cnt
+                 FROM messages m
+                 CROSS JOIN message_attachments ma ON ma.message_id = m.id
+                 LEFT JOIN contacts c ON c.handle = m.sender
+                 LEFT JOIN room_members rm ON rm.room_id = m.room_id AND rm.member_id = m.sender
+                 WHERE m.room_id = ?1 AND ma.role = ?2
+                 GROUP BY is_self, m.sender",
+            )?;
+            let mut rows = stmt.query(params![room_id, role])?;
+            let mut raw = Vec::new();
+            while let Some(r) = rows.next()? {
+                raw.push((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? != 0,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, i64>(4)?.max(0) as usize,
+                ));
+            }
+            let (t, s) = collect_senders(raw);
+            (t, Some(s))
+        } else {
+            let mut count_sql = String::from(
                 "SELECT COUNT(*) FROM messages m
                  CROSS JOIN message_attachments ma ON ma.message_id = m.id
                  WHERE m.room_id = ?1 AND ma.role = ?2",
-                params![room_id, role],
-                |r| r.get::<_, i64>(0),
-            )?
-            .max(0) as usize;
-        let (sql, binds): (&str, Vec<rusqlite::types::Value>) = match parsed_cur {
-            Some((ts, id)) => (
-                "SELECT m.id, m.sent_ts,
-                        COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.sender),
-                        ma.blob_sha256, ma.thumb_sha256, ma.filename, b.bytes,
-                        ma.duration_ms, ma.width, ma.height
-                 FROM messages m
-                 CROSS JOIN message_attachments ma ON ma.message_id = m.id
-                 LEFT JOIN blobs b ON b.sha256 = ma.blob_sha256
-                 LEFT JOIN contacts c ON c.handle = m.sender
-                 WHERE m.room_id = ?1 AND ma.role = ?2
-                   AND (m.sent_ts < ?3 OR (m.sent_ts = ?3 AND m.id < ?4))
-                 ORDER BY m.sent_ts DESC, m.sort_seq DESC, m.id DESC
-                 LIMIT ?5",
-                vec![
-                    room_id.to_string().into(),
-                    role.to_string().into(),
-                    ts.into(),
-                    id.into(),
-                    ((lim + 1) as i64).into(),
-                ],
-            ),
-            None => (
-                "SELECT m.id, m.sent_ts,
-                        COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.sender),
-                        ma.blob_sha256, ma.thumb_sha256, ma.filename, b.bytes,
-                        ma.duration_ms, ma.width, ma.height
-                 FROM messages m
-                 CROSS JOIN message_attachments ma ON ma.message_id = m.id
-                 LEFT JOIN blobs b ON b.sha256 = ma.blob_sha256
-                 LEFT JOIN contacts c ON c.handle = m.sender
-                 WHERE m.room_id = ?1 AND ma.role = ?2
-                 ORDER BY m.sent_ts DESC, m.sort_seq DESC, m.id DESC
-                 LIMIT ?3",
-                vec![
-                    room_id.to_string().into(),
-                    role.to_string().into(),
-                    ((lim + 1) as i64).into(),
-                ],
-            ),
+            );
+            let mut count_binds: Vec<rusqlite::types::Value> =
+                vec![room_id.to_string().into(), role.to_string().into()];
+            append_sender_clause(&mut count_sql, &mut count_binds);
+            let t = self
+                .conn
+                .query_row(
+                    &count_sql,
+                    rusqlite::params_from_iter(count_binds.iter()),
+                    |r| r.get::<_, i64>(0),
+                )?
+                .max(0) as usize;
+            (t, None)
         };
-        let mut stmt = self.conn.prepare(sql)?;
+
+        let mut sql = String::from(
+            "SELECT m.id, m.sent_ts, m.sort_seq, ma.slot, m.sender, m.outgoing,
+                    COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), NULLIF(rm.display_name,''), m.sender),
+                    ma.blob_sha256, ma.thumb_sha256, ma.filename, b.bytes,
+                    ma.duration_ms, ma.width, ma.height
+             FROM messages m
+             CROSS JOIN message_attachments ma ON ma.message_id = m.id
+             LEFT JOIN blobs b ON b.sha256 = ma.blob_sha256
+             LEFT JOIN contacts c ON c.handle = m.sender
+             LEFT JOIN room_members rm ON rm.room_id = m.room_id AND rm.member_id = m.sender
+             WHERE m.room_id = ?1 AND ma.role = ?2",
+        );
+        let mut binds: Vec<rusqlite::types::Value> =
+            vec![room_id.to_string().into(), role.to_string().into()];
+        append_sender_clause(&mut sql, &mut binds);
+        if let Some((ts, seq, id, slot)) = parsed_cur {
+            let p_ts = binds.len() + 1;
+            let p_seq = binds.len() + 2;
+            let p_id = binds.len() + 3;
+            let p_slot = binds.len() + 4;
+            binds.push(ts.into());
+            binds.push(seq.into());
+            binds.push(id.into());
+            binds.push(slot.to_string().into());
+            sql.push_str(&format!(
+                " AND (m.sent_ts < ?{p_ts} OR (m.sent_ts = ?{p_ts} AND (m.sort_seq < ?{p_seq} OR (m.sort_seq = ?{p_seq} AND (m.id < ?{p_id} OR (m.id = ?{p_id} AND ma.slot < ?{p_slot}))))))"
+            ));
+        }
+        let p_lim = binds.len() + 1;
+        binds.push(((lim + 1) as i64).into());
+        sql.push_str(&format!(
+            " ORDER BY m.sent_ts DESC, m.sort_seq DESC, m.id DESC, ma.slot DESC LIMIT ?{p_lim}"
+        ));
+
+        let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(binds.iter()))?;
         let mut items = Vec::new();
+        let mut last_cursor: Option<String> = None;
         let mut has_more = false;
         while let Some(r) = rows.next()? {
             if items.len() >= lim {
                 has_more = true;
                 break;
             }
+            let msg_id: i64 = r.get(0)?;
+            let sent_ts: i64 = r.get(1)?;
+            let sort_seq: i64 = r.get(2)?;
+            let slot: String = r.get(3)?;
+            last_cursor = Some(format!("{sent_ts}:{sort_seq}:{msg_id}:{slot}"));
             items.push(RoomMediaItem {
-                message_id: r.get(0)?,
-                sent_ts: r.get(1)?,
-                sender_name: r.get(2)?,
-                blob_sha256: r.get(3)?,
-                thumb_sha256: r.get(4)?,
-                filename: r.get(5)?,
-                size_bytes: r.get(6)?,
-                duration_ms: r.get(7)?,
-                width: r.get(8)?,
-                height: r.get(9)?,
+                message_id: msg_id,
+                sent_ts,
+                sender: r.get(4)?,
+                outgoing: r.get::<_, i64>(5)? != 0,
+                sender_name: r.get(6)?,
+                blob_sha256: r.get(7)?,
+                thumb_sha256: r.get(8)?,
+                filename: r.get(9)?,
+                size_bytes: r.get(10)?,
+                duration_ms: r.get(11)?,
+                width: r.get(12)?,
+                height: r.get(13)?,
                 link_title: None,
                 link_url: None,
                 article_id: None,
                 capture_state: None,
             });
         }
-        let next_cursor = if has_more {
-            items.last().map(|it| format!("{}:{}", it.sent_ts, it.message_id))
-        } else {
-            None
-        };
+        let next_cursor = if has_more { last_cursor } else { None };
         Ok(RoomMediaPage {
             total,
             items,
             next_cursor,
+            senders,
         })
     }
 
@@ -4873,6 +5044,8 @@ pub struct RoomMatchInfo {
 pub struct RoomMediaItem {
     pub message_id: i64,
     pub sent_ts: i64,
+    pub sender: String,
+    pub outgoing: bool,
     pub sender_name: String,
     pub blob_sha256: Option<String>,
     pub thumb_sha256: Option<String>,
@@ -4890,11 +5063,23 @@ pub struct RoomMediaItem {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct RoomMediaSender {
+    pub handle: String,
+    pub display_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avatar_sha256: Option<String>,
+    pub is_self: bool,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct RoomMediaPage {
     pub total: usize,
     pub items: Vec<RoomMediaItem>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub senders: Option<Vec<RoomMediaSender>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -7703,6 +7888,212 @@ mod sysmsg_tests {
         let sum = hydrated.get("100@chatroom").expect("hydrated summary");
         assert_eq!(sum.last_preview.as_deref(), Some("hello group"));
         assert_eq!(sum.first_ts, Some(2500));
+        Ok(())
+    }
+
+    #[test]
+    fn list_room_media_filters_by_sender_and_paginates_without_gaps() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+
+        let mk_img = |slot: &str, name: &str| AttachmentInput {
+            slot: slot.into(),
+            role: "image".into(),
+            quality: "none".into(),
+            blob_sha256: None,
+            thumb_sha256: None,
+            bytes: None,
+            mime: Some("image/jpeg".into()),
+            filename: Some(name.into()),
+            duration_ms: None,
+            width: None,
+            height: None,
+        };
+
+        db.ingest_batch(&[
+            IngestRecord::Contact(ContactInput {
+                handle: "wxid_alice".into(),
+                kind: "person".into(),
+                nickname: Some("Alice".into()),
+                ..Default::default()
+            }),
+            IngestRecord::Contact(ContactInput {
+                handle: "200@chatroom".into(),
+                kind: "group".into(),
+                nickname: Some("Media Room".into()),
+                ..Default::default()
+            }),
+            IngestRecord::RoomMembers(RoomMembersInput {
+                room_id: "200@chatroom".into(),
+                members: vec![("wxid_bob".into(), Some("BobInGroup".into()))],
+            }),
+            // Equal sent_ts=2000 with different sort_seq to verify cursor stability
+            IngestRecord::Message(MessageInput {
+                msg_key: "m1".into(),
+                source_key: None,
+                room_id: "200@chatroom".into(),
+                sender: "wxid_me".into(),
+                server_id: Some(1),
+                msg_type: 3,
+                sub_type: 0,
+                sent_ts: 2000,
+                sort_seq: 10,
+                outgoing: true,
+                recalled: false,
+                text: "[图片]".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![mk_img("img1", "me_1.jpg"), mk_img("img2", "me_2.jpg")],
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "m2".into(),
+                source_key: None,
+                room_id: "200@chatroom".into(),
+                sender: "wxid_alice".into(),
+                server_id: Some(2),
+                msg_type: 3,
+                sub_type: 0,
+                sent_ts: 2000,
+                sort_seq: 5,
+                outgoing: false,
+                recalled: false,
+                text: "[图片]".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![mk_img("img1", "alice_1.jpg")],
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "m3".into(),
+                source_key: None,
+                room_id: "200@chatroom".into(),
+                sender: "wxid_bob".into(),
+                server_id: Some(3),
+                msg_type: 3,
+                sub_type: 0,
+                sent_ts: 1500,
+                sort_seq: 1,
+                outgoing: false,
+                recalled: false,
+                text: "[图片]".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![mk_img("img1", "bob_1.jpg")],
+            }),
+            // Link messages from self and Alice
+            IngestRecord::Message(MessageInput {
+                msg_key: "l1".into(),
+                source_key: None,
+                room_id: "200@chatroom".into(),
+                sender: "wxid_me".into(),
+                server_id: Some(4),
+                msg_type: 49,
+                sub_type: 5,
+                sent_ts: 3000,
+                sort_seq: 2,
+                outgoing: true,
+                recalled: false,
+                text: "[链接] Self Link".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![],
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "l2".into(),
+                source_key: None,
+                room_id: "200@chatroom".into(),
+                sender: "wxid_alice".into(),
+                server_id: Some(5),
+                msg_type: 49,
+                sub_type: 5,
+                sent_ts: 3000,
+                sort_seq: 1,
+                outgoing: false,
+                recalled: false,
+                text: "[链接] Alice Link".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![],
+            }),
+        ])?;
+
+        // 1. Page through all 4 images with limit=1 (covers equal sent_ts and multi-slot message)
+        let mut collected = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut page_idx = 0;
+        loop {
+            let page = db.list_room_media("200@chatroom", "image", cursor.as_deref(), 1, None)?;
+            assert_eq!(page.total, 4);
+            if page_idx == 0 {
+                let senders = page.senders.expect("senders returned on page 1");
+                assert_eq!(senders.len(), 3);
+                assert_eq!(senders[0].handle, "wxid_me");
+                assert!(senders[0].is_self);
+                assert_eq!(senders[0].count, 2);
+                let bob = senders.iter().find(|s| s.handle == "wxid_bob").expect("bob sender");
+                assert_eq!(bob.display_name, "BobInGroup");
+                assert_eq!(bob.count, 1);
+            } else {
+                assert!(page.senders.is_none(), "senders skipped on subsequent pages");
+            }
+            for it in page.items {
+                collected.push(it.filename.unwrap());
+            }
+            page_idx += 1;
+            if page.next_cursor.is_none() {
+                break;
+            }
+            cursor = page.next_cursor;
+            assert!(page_idx <= 5, "cursor loop must terminate");
+        }
+        assert_eq!(
+            collected,
+            vec!["me_2.jpg", "me_1.jpg", "alice_1.jpg", "bob_1.jpg"]
+        );
+
+        // 2. Filter images by self, other, and specific handle
+        let self_page = db.list_room_media("200@chatroom", "image", None, 10, Some("self"))?;
+        assert_eq!(self_page.total, 2);
+        assert!(self_page.items.iter().all(|it| it.outgoing));
+        assert_eq!(self_page.senders.as_ref().unwrap().len(), 3);
+
+        let other_page = db.list_room_media("200@chatroom", "image", None, 10, Some("other"))?;
+        assert_eq!(other_page.total, 2);
+        assert!(other_page.items.iter().all(|it| !it.outgoing));
+
+        let bob_page = db.list_room_media("200@chatroom", "image", None, 10, Some("wxid_bob"))?;
+        assert_eq!(bob_page.total, 1);
+        assert_eq!(bob_page.items[0].filename.as_deref(), Some("bob_1.jpg"));
+        assert_eq!(bob_page.items[0].sender_name, "BobInGroup");
+
+        // 3. Links: filter and paginate with equal sent_ts
+        let l_p1 = db.list_room_media("200@chatroom", "link", None, 1, None)?;
+        assert_eq!(l_p1.total, 2);
+        assert_eq!(l_p1.items[0].link_title.as_deref(), Some("[链接] Self Link"));
+        let l_p2 = db.list_room_media(
+            "200@chatroom",
+            "link",
+            l_p1.next_cursor.as_deref(),
+            1,
+            None,
+        )?;
+        assert_eq!(l_p2.items.len(), 1);
+        assert_eq!(l_p2.items[0].link_title.as_deref(), Some("[链接] Alice Link"));
+        assert!(l_p2.next_cursor.is_none());
+
+        let l_alice =
+            db.list_room_media("200@chatroom", "link", None, 10, Some("wxid_alice"))?;
+        assert_eq!(l_alice.total, 1);
+        assert_eq!(l_alice.items[0].sender, "wxid_alice");
         Ok(())
     }
 }
