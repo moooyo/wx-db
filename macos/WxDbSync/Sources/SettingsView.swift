@@ -383,71 +383,29 @@ struct SettingsWindowView: View {
 
     // MARK: - Dirty Change Tracking & Actions
 
-    private var pendingChanges: [String] {
-        var changes: [String] = []
-        if draftConfig.apiBaseURL != manager.config.apiBaseURL {
-            changes.append("服务器地址")
-        }
-        if draftToken != manager.apiToken {
-            changes.append("Sync Token")
-        }
-        if draftLoginItem != manager.loginItemEnabled {
-            changes.append("开机自启 \(manager.loginItemEnabled ? "开" : "关") → \(draftLoginItem ? "开" : "关")")
-        }
-        if draftConfig.autoSyncEnabled != manager.config.autoSyncEnabled {
-            changes.append("定期兜底同步 \(manager.config.autoSyncEnabled ? "开" : "关") → \(draftConfig.autoSyncEnabled ? "开" : "关")")
-        }
-        if draftConfig.syncIntervalSeconds != manager.config.syncIntervalSeconds {
-            changes.append("同步间隔 \(Format.intervalLabel(manager.config.syncIntervalSeconds)) → \(Format.intervalLabel(draftConfig.syncIntervalSeconds))")
-        }
-        if draftConfig.realtimeEnabled != manager.config.realtimeEnabled {
-            changes.append("纯内存实时采集 \(manager.config.realtimeEnabled ? "开" : "关") → \(draftConfig.realtimeEnabled ? "开" : "关")")
-        }
-        if draftConfig.maxMemorySpoolMiB != manager.config.maxMemorySpoolMiB {
-            changes.append("内存缓冲上限 \(manager.config.maxMemorySpoolMiB) MiB → \(draftConfig.maxMemorySpoolMiB) MiB")
-        }
-        if draftConfig.spillAfterSeconds != manager.config.spillAfterSeconds {
-            changes.append("断网溢写落盘阈值 \(Format.intervalLabel(manager.config.spillAfterSeconds)) → \(Format.intervalLabel(draftConfig.spillAfterSeconds))")
-        }
-        if draftConfig.flushIntervalSeconds != manager.config.flushIntervalSeconds {
-            changes.append("正常攒批推送间隔 \(Format.intervalLabel(manager.config.flushIntervalSeconds)) → \(Format.intervalLabel(draftConfig.flushIntervalSeconds))")
-        }
-        if draftConfig.wechatDir != manager.config.wechatDir {
-            changes.append("微信账号目录")
-        }
-        if draftConfig.wxid != manager.config.wxid {
-            changes.append("WXID")
-        }
-        if draftConfig.account != manager.config.account {
-            changes.append("解密钥匙串账户名")
-        }
-        if draftConfig.spoolDir != manager.config.spoolDir {
-            changes.append("Spool 暂存目录")
-        }
-        return changes
+    private var draftDiff: SettingsDraftDiff {
+        SettingsDraftDiff(
+            savedConfig: manager.config,
+            savedToken: manager.apiToken,
+            savedLoginItem: manager.loginItemEnabled,
+            draftConfig: draftConfig,
+            draftToken: draftToken,
+            draftLoginItem: draftLoginItem,
+            initialized: initializedDraft,
+            savedBanner: savedBanner
+        )
     }
 
     private var isDirty: Bool {
-        initializedDraft && !pendingChanges.isEmpty
+        draftDiff.isDirty
     }
 
     private var footerDotColor: Color {
-        if isDirty { return DS.orange }
-        return DS.green
+        draftDiff.isDirty ? DS.orange : DS.green
     }
 
     private var footerStatusText: String {
-        if isDirty {
-            let list = pendingChanges
-            if list.count == 1, let first = list.first {
-                return "1 项更改未保存：\(first)"
-            }
-            return "\(list.count) 项更改未保存：\(list.prefix(2).joined(separator: "、"))"
-        }
-        if savedBanner {
-            return "已保存并应用 · 连接与监听状态已刷新"
-        }
-        return "当前配置已生效"
+        draftDiff.footerStatusText
     }
 
     private func syncDraftFromManager() {
@@ -591,5 +549,79 @@ struct TokenInputField: View {
             .accessibilityLabel(reveal ? "隐藏 Token" : "显示 Token 明文")
         }
         .frame(width: width)
+    }
+}
+
+/// Pure, testable diff calculator for Settings draft dirty state and footer summary copy.
+struct SettingsDraftDiff: Equatable, Sendable {
+    let savedConfig: AppConfig
+    let savedToken: String
+    let savedLoginItem: Bool
+    let draftConfig: AppConfig
+    let draftToken: String
+    let draftLoginItem: Bool
+    let initialized: Bool
+    let savedBanner: Bool
+
+    var pendingChanges: [String] {
+        var changes: [String] = []
+        if draftConfig.apiBaseURL != savedConfig.apiBaseURL {
+            changes.append("服务器地址")
+        }
+        if draftToken != savedToken {
+            changes.append("Sync Token")
+        }
+        if draftLoginItem != savedLoginItem {
+            changes.append("开机自启 \(savedLoginItem ? "开" : "关") → \(draftLoginItem ? "开" : "关")")
+        }
+        if draftConfig.autoSyncEnabled != savedConfig.autoSyncEnabled {
+            changes.append("定期兜底同步 \(savedConfig.autoSyncEnabled ? "开" : "关") → \(draftConfig.autoSyncEnabled ? "开" : "关")")
+        }
+        if draftConfig.syncIntervalSeconds != savedConfig.syncIntervalSeconds {
+            changes.append("同步间隔 \(Format.intervalLabel(savedConfig.syncIntervalSeconds)) → \(Format.intervalLabel(draftConfig.syncIntervalSeconds))")
+        }
+        if draftConfig.realtimeEnabled != savedConfig.realtimeEnabled {
+            changes.append("纯内存实时采集 \(savedConfig.realtimeEnabled ? "开" : "关") → \(draftConfig.realtimeEnabled ? "开" : "关")")
+        }
+        if draftConfig.maxMemorySpoolMiB != savedConfig.maxMemorySpoolMiB {
+            changes.append("内存缓冲上限 \(savedConfig.maxMemorySpoolMiB) MiB → \(draftConfig.maxMemorySpoolMiB) MiB")
+        }
+        if draftConfig.spillAfterSeconds != savedConfig.spillAfterSeconds {
+            changes.append("断网溢写落盘阈值 \(Format.intervalLabel(savedConfig.spillAfterSeconds)) → \(Format.intervalLabel(draftConfig.spillAfterSeconds))")
+        }
+        if draftConfig.flushIntervalSeconds != savedConfig.flushIntervalSeconds {
+            changes.append("正常攒批推送间隔 \(Format.intervalLabel(savedConfig.flushIntervalSeconds)) → \(Format.intervalLabel(draftConfig.flushIntervalSeconds))")
+        }
+        if draftConfig.wechatDir != savedConfig.wechatDir {
+            changes.append("微信账号目录")
+        }
+        if draftConfig.wxid != savedConfig.wxid {
+            changes.append("WXID")
+        }
+        if draftConfig.account != savedConfig.account {
+            changes.append("解密钥匙串账户名")
+        }
+        if draftConfig.spoolDir != savedConfig.spoolDir {
+            changes.append("Spool 暂存目录")
+        }
+        return changes
+    }
+
+    var isDirty: Bool {
+        initialized && !pendingChanges.isEmpty
+    }
+
+    var footerStatusText: String {
+        if isDirty {
+            let list = pendingChanges
+            if list.count == 1, let first = list.first {
+                return "1 项更改未保存：\(first)"
+            }
+            return "\(list.count) 项更改未保存：\(list.prefix(2).joined(separator: "、"))"
+        }
+        if savedBanner {
+            return "已保存并应用 · 连接与监听状态已刷新"
+        }
+        return "当前配置已生效"
     }
 }

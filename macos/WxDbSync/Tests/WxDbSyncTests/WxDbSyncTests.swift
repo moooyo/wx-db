@@ -411,3 +411,162 @@ struct HeadlessViewRenderingTests {
         #expect((rep?.pixelsWide ?? 0) >= 760)
     }
 }
+
+// MARK: - 4. Settings Draft Dirty-State & Diff Summary Tests
+
+@Suite("Settings Draft Dirty State")
+struct SettingsDirtyStateTests {
+    private func sampleConfig() -> AppConfig {
+        AppConfig(
+            apiBaseURL: "https://archive.example.com",
+            wechatDir: "/Users/demo/wxid_test1234_abcd",
+            wxid: "wxid_test1234",
+            account: "personal",
+            spoolDir: "/tmp/wx-db-spool",
+            syncIntervalSeconds: 600,
+            autoSyncEnabled: true,
+            realtimeEnabled: true,
+            maxMemorySpoolMiB: 64,
+            spillAfterSeconds: 60,
+            flushIntervalSeconds: 2
+        )
+    }
+
+    @Test("Clean, uninitialized, and post-save states are never dirty")
+    func cleanAndSavedStates() {
+        let cfg = sampleConfig()
+
+        let clean = SettingsDraftDiff(
+            savedConfig: cfg,
+            savedToken: "tok_1",
+            savedLoginItem: true,
+            draftConfig: cfg,
+            draftToken: "tok_1",
+            draftLoginItem: true,
+            initialized: true,
+            savedBanner: false
+        )
+        #expect(!clean.isDirty)
+        #expect(clean.pendingChanges.isEmpty)
+        #expect(clean.footerStatusText == "当前配置已生效")
+
+        let justSaved = SettingsDraftDiff(
+            savedConfig: cfg,
+            savedToken: "tok_1",
+            savedLoginItem: true,
+            draftConfig: cfg,
+            draftToken: "tok_1",
+            draftLoginItem: true,
+            initialized: true,
+            savedBanner: true
+        )
+        #expect(!justSaved.isDirty)
+        #expect(justSaved.footerStatusText == "已保存并应用 · 连接与监听状态已刷新")
+
+        // Before onAppear initializes draft, mismatched values must not flash dirty.
+        var different = cfg
+        different.flushIntervalSeconds = 10
+        let uninitialized = SettingsDraftDiff(
+            savedConfig: cfg,
+            savedToken: "tok_1",
+            savedLoginItem: true,
+            draftConfig: different,
+            draftToken: "",
+            draftLoginItem: false,
+            initialized: false,
+            savedBanner: false
+        )
+        #expect(!uninitialized.isDirty)
+        #expect(uninitialized.footerStatusText == "当前配置已生效")
+    }
+
+    @Test("Single-field edits produce exact Chinese diff summaries across all 3 tabs")
+    func singleFieldSummaries() {
+        let base = sampleConfig()
+
+        // Sync tab: flush interval 2s -> 5s (matches handoff screenshot 13)
+        var d1 = base
+        d1.flushIntervalSeconds = 5
+        let diffFlush = SettingsDraftDiff(
+            savedConfig: base, savedToken: "tok", savedLoginItem: true,
+            draftConfig: d1, draftToken: "tok", draftLoginItem: true,
+            initialized: true, savedBanner: false
+        )
+        #expect(diffFlush.isDirty)
+        #expect(diffFlush.footerStatusText == "1 项更改未保存：正常攒批推送间隔 2 秒 → 5 秒")
+
+        // Server tab: Sync Token (matches handoff screenshot 14)
+        let diffToken = SettingsDraftDiff(
+            savedConfig: base, savedToken: "tok_old", savedLoginItem: true,
+            draftConfig: base, draftToken: "tok_new", draftLoginItem: true,
+            initialized: true, savedBanner: true
+        )
+        #expect(diffToken.isDirty)
+        #expect(diffToken.footerStatusText == "1 项更改未保存：Sync Token")
+
+        // Sync tab: login item toggle
+        let diffLogin = SettingsDraftDiff(
+            savedConfig: base, savedToken: "tok", savedLoginItem: true,
+            draftConfig: base, draftToken: "tok", draftLoginItem: false,
+            initialized: true, savedBanner: false
+        )
+        #expect(diffLogin.footerStatusText == "1 项更改未保存：开机自启 开 → 关")
+
+        // Sync tab: memory cap & spill threshold
+        var dMem = base
+        dMem.maxMemorySpoolMiB = 128
+        let diffMem = SettingsDraftDiff(
+            savedConfig: base, savedToken: "tok", savedLoginItem: true,
+            draftConfig: dMem, draftToken: "tok", draftLoginItem: true,
+            initialized: true, savedBanner: false
+        )
+        #expect(diffMem.footerStatusText == "1 项更改未保存：内存缓冲上限 64 MiB → 128 MiB")
+
+        var dSpill = base
+        dSpill.spillAfterSeconds = 300
+        let diffSpill = SettingsDraftDiff(
+            savedConfig: base, savedToken: "tok", savedLoginItem: true,
+            draftConfig: dSpill, draftToken: "tok", draftLoginItem: true,
+            initialized: true, savedBanner: false
+        )
+        #expect(diffSpill.footerStatusText == "1 项更改未保存：断网溢写落盘阈值 1 分钟 → 5 分钟")
+
+        // Data source tab: keychain account
+        var dAcct = base
+        dAcct.account = "work"
+        let diffAcct = SettingsDraftDiff(
+            savedConfig: base, savedToken: "tok", savedLoginItem: true,
+            draftConfig: dAcct, draftToken: "tok", draftLoginItem: true,
+            initialized: true, savedBanner: false
+        )
+        #expect(diffAcct.footerStatusText == "1 项更改未保存：解密钥匙串账户名")
+    }
+
+    @Test("Multi-field edits report exact count and preview first two changes")
+    func multiFieldSummaryAndRevert() {
+        let base = sampleConfig()
+        var edited = base
+        edited.apiBaseURL = "https://new.example.com"
+        edited.syncIntervalSeconds = 1800
+        edited.wechatDir = "/Users/demo/wxid_other"
+
+        let multi = SettingsDraftDiff(
+            savedConfig: base, savedToken: "tok_old", savedLoginItem: true,
+            draftConfig: edited, draftToken: "tok_new", draftLoginItem: true,
+            initialized: true, savedBanner: false
+        )
+        #expect(multi.isDirty)
+        #expect(multi.pendingChanges.count == 4)
+        #expect(multi.footerStatusText == "4 项更改未保存：服务器地址、Sync Token")
+
+        // Reverting draft back to saved clears dirty state cleanly.
+        let reverted = SettingsDraftDiff(
+            savedConfig: base, savedToken: "tok_old", savedLoginItem: true,
+            draftConfig: base, draftToken: "tok_old", draftLoginItem: true,
+            initialized: true, savedBanner: false
+        )
+        #expect(!reverted.isDirty)
+        #expect(reverted.pendingChanges.isEmpty)
+        #expect(reverted.footerStatusText == "当前配置已生效")
+    }
+}
