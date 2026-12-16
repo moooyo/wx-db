@@ -300,6 +300,16 @@ fn spawn_enrich_workers(
                             }
                             Err(err) => Err(format!("err:silk-decode:{err}")),
                         }
+                    } else if decode_kind == "transcript"
+                        && crate::media::is_opus_raw_v1_file(&decode_path)
+                    {
+                        match decode_opus_raw_v1_to_wav16k(&decode_path) {
+                            Ok(tmp) => {
+                                let p = tmp.path().to_path_buf();
+                                Ok((p, Some(tmp)))
+                            }
+                            Err(err) => Err(format!("err:opus-raw-decode:{err}")),
+                        }
                     } else if decode_kind == "ocr" && is_hevc_or_heic(&decode_path) {
                         match decode_image_to_png(&decode_path) {
                             Ok(tmp) => {
@@ -542,6 +552,26 @@ fn decode_silk_to_wav16k(src: &Path) -> Result<tempfile::NamedTempFile> {
         .status()
         .context("failed to invoke ffmpeg")?;
     ensure!(ff.success(), "ffmpeg WAV conversion exited with {ff}");
+    Ok(wav_tmp)
+}
+
+fn decode_opus_raw_v1_to_wav16k(src: &Path) -> Result<tempfile::NamedTempFile> {
+    let raw = fs::read(src)?;
+    let ogg_bytes = crate::media::remux_opus_raw_v1_to_ogg(&raw)?;
+    let mut ogg_tmp = tempfile::Builder::new().suffix(".ogg").tempfile()?;
+    std::io::Write::write_all(&mut ogg_tmp, &ogg_bytes)?;
+    let wav_tmp = tempfile::Builder::new().suffix(".wav").tempfile()?;
+    let ff = Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-i"])
+        .arg(ogg_tmp.path())
+        .args(["-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"])
+        .arg(wav_tmp.path())
+        .status()
+        .context("failed to invoke ffmpeg for OPUS_RAW_V1")?;
+    ensure!(
+        ff.success(),
+        "ffmpeg OPUS_RAW_V1 -> WAV conversion exited with {ff}"
+    );
     Ok(wav_tmp)
 }
 

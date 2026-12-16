@@ -79,7 +79,9 @@ impl DerivativeCache {
                         .ensure_derivative(paths, sha256, &orig_path, TranscodeKind::HevcOrHeicToWebp)
                         .await
                         .unwrap_or_else(|_| orig_path.clone()),
-                    Some(TranscodeKind::SilkToOpus) => orig_path.clone(),
+                    Some(TranscodeKind::SilkToOpus | TranscodeKind::OpusRawV1ToOgg) => {
+                        orig_path.clone()
+                    }
                     None => orig_path.clone(),
                 };
                 if let Ok(thumb_path) = self
@@ -97,12 +99,8 @@ impl DerivativeCache {
             orig_path
         } else {
             match detect_needs_transcode(&orig_path) {
-                Some(TranscodeKind::SilkToOpus) => self
-                    .ensure_derivative(paths, sha256, &orig_path, TranscodeKind::SilkToOpus)
-                    .await
-                    .unwrap_or(orig_path),
-                Some(TranscodeKind::HevcOrHeicToWebp) => self
-                    .ensure_derivative(paths, sha256, &orig_path, TranscodeKind::HevcOrHeicToWebp)
+                Some(kind) => self
+                    .ensure_derivative(paths, sha256, &orig_path, kind)
                     .await
                     .unwrap_or(orig_path),
                 None => orig_path,
@@ -164,7 +162,7 @@ impl DerivativeCache {
         kind: TranscodeKind,
     ) -> Result<PathBuf> {
         let ext = match kind {
-            TranscodeKind::SilkToOpus => "ogg",
+            TranscodeKind::SilkToOpus | TranscodeKind::OpusRawV1ToOgg => "ogg",
             TranscodeKind::HevcOrHeicToWebp => "webp",
         };
         let shard = paths.derivatives_dir().join(&sha256[..2]);
@@ -187,6 +185,7 @@ impl DerivativeCache {
             let tmp_out = tmp.path().with_extension(ext);
             let ok = match kind {
                 TranscodeKind::SilkToOpus => transcode_silk_to_opus(&orig, &tmp_out),
+                TranscodeKind::OpusRawV1ToOgg => remux_opus_raw_v1_file(&orig, &tmp_out),
                 TranscodeKind::HevcOrHeicToWebp => transcode_image_to_webp(&orig, &tmp_out),
             };
             if ok.is_ok() && tmp_out.is_file() {
@@ -204,7 +203,28 @@ impl DerivativeCache {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TranscodeKind {
     SilkToOpus,
+    OpusRawV1ToOgg,
     HevcOrHeicToWebp,
+}
+
+pub const OPUS_RAW_V1_MAGIC: &[u8; 13] = b"#!OPUS_RAW_V1";
+
+/// Returns `true` if `head` starts with WeChat's `#!OPUS_RAW_V1` header (with optional 0x02 byte).
+pub fn is_opus_raw_v1_bytes(head: &[u8]) -> bool {
+    head.starts_with(OPUS_RAW_V1_MAGIC)
+        || (head.first() == Some(&0x02) && head[1..].starts_with(OPUS_RAW_V1_MAGIC))
+}
+
+/// Returns `true` if `path` begins with WeChat's `#!OPUS_RAW_V1` header.
+pub fn is_opus_raw_v1_file(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 16];
+    let Ok(n) = f.read(&mut head) else {
+        return false;
+    };
+    is_opus_raw_v1_bytes(&head[..n])
 }
 
 fn detect_needs_transcode(path: &Path) -> Option<TranscodeKind> {
@@ -215,6 +235,10 @@ fn detect_needs_transcode(path: &Path) -> Option<TranscodeKind> {
     // WeChat SILK v3 (optional leading 0x02 byte followed by "#!SILK_V3")
     if h.starts_with(b"\x02#!SILK_V3") || h.starts_with(b"#!SILK_V3") {
         return Some(TranscodeKind::SilkToOpus);
+    }
+    // WeChat raw Opus framing ("#!OPUS_RAW_V1" + 3B metadata + LE16 length-prefixed Opus packets)
+    if is_opus_raw_v1_bytes(h) {
+        return Some(TranscodeKind::OpusRawV1ToOgg);
     }
     // Raw Annex-B HEVC from WXGF or HEIC ftyp box.
     if h.starts_with(&[0x00, 0x00, 0x00, 0x01])
@@ -299,4 +323,193 @@ fn transcode_image_to_webp(src: &Path, dst: &Path) -> Result<()> {
         anyhow::bail!("ffmpeg webp encode failed");
     }
     Ok(())
+}
+
+fn remux_opus_raw_v1_file(src: &Path, dst: &Path) -> Result<()> {
+    let raw = fs::read(src)?;
+    let ogg = remux_opus_raw_v1_to_ogg(&raw)?;
+    fs::write(dst, &ogg)?;
+    Ok(())
+}
+
+/// Losslessly remux WeChat's `#!OPUS_RAW_V1` raw Opus frame stream into a standard RFC 7845 Ogg
+/// Opus container (`audio/ogg`) in pure Rust with zero re-encoding.
+///
+/// Format:
+/// - Optional leading `0x02` byte
+/// - 13-byte magic `#!OPUS_RAW_V1`
+/// - 3-byte header (`rate_code`, `channels`, `flags`) -> packets start at offset 16
+/// - Repeated `(len: u16 LE, opus_packet: [u8; len])` until EOF
+pub fn remux_opus_raw_v1_to_ogg(raw: &[u8]) -> Result<Vec<u8>> {
+    let data = if raw.first() == Some(&0x02) && raw[1..].starts_with(OPUS_RAW_V1_MAGIC) {
+        &raw[1..]
+    } else if raw.starts_with(OPUS_RAW_V1_MAGIC) {
+        raw
+    } else {
+        anyhow::bail!("not a #!OPUS_RAW_V1 stream");
+    };
+    if data.len() < 18 {
+        anyhow::bail!("truncated #!OPUS_RAW_V1 stream");
+    }
+
+    let channels = match data[14] {
+        1 | 2 => data[14],
+        _ => 1,
+    };
+
+    let mut pos = 16usize;
+    let mut packets: Vec<&[u8]> = Vec::new();
+    while pos + 2 <= data.len() {
+        let len = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+        pos += 2;
+        if len == 0 || pos + len > data.len() {
+            anyhow::bail!("invalid Opus packet length {len} at offset {}", pos - 2);
+        }
+        packets.push(&data[pos..pos + len]);
+        pos += len;
+    }
+    if packets.is_empty() {
+        anyhow::bail!("no Opus packets in #!OPUS_RAW_V1 stream");
+    }
+
+    const SERIAL: u32 = 0x5758_4442; // "WXDB"
+    let mut out = Vec::with_capacity(data.len() + packets.len() * 32 + 128);
+
+    // Page 0: OpusHead (RFC 7845 Section 5.1, BOS flag 0x02)
+    let mut opus_head = Vec::with_capacity(19);
+    opus_head.extend_from_slice(b"OpusHead");
+    opus_head.push(1); // version
+    opus_head.push(channels);
+    opus_head.extend_from_slice(&312u16.to_le_bytes()); // standard 6.5ms pre-skip at 48 kHz
+    opus_head.extend_from_slice(&48_000u32.to_le_bytes()); // input sample rate hint
+    opus_head.extend_from_slice(&0i16.to_le_bytes()); // output gain
+    opus_head.push(0); // channel mapping family 0 (mono/stereo)
+    write_ogg_page(&mut out, &opus_head, 0x02, 0, SERIAL, 0);
+
+    // Page 1: OpusTags (RFC 7845 Section 5.2)
+    let vendor = b"wx-db";
+    let mut opus_tags = Vec::with_capacity(16 + vendor.len());
+    opus_tags.extend_from_slice(b"OpusTags");
+    opus_tags.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+    opus_tags.extend_from_slice(vendor);
+    opus_tags.extend_from_slice(&0u32.to_le_bytes()); // 0 user comments
+    write_ogg_page(&mut out, &opus_tags, 0x00, 0, SERIAL, 1);
+
+    let mut granule: u64 = 0;
+    let mut seq: u32 = 2;
+    let total = packets.len();
+    for (i, pkt) in packets.into_iter().enumerate() {
+        granule = granule.saturating_add(opus_packet_samples_48k(pkt));
+        let header_type = if i + 1 == total { 0x04 } else { 0x00 }; // EOS on last page
+        write_ogg_page(&mut out, pkt, header_type, granule, SERIAL, seq);
+        seq = seq.wrapping_add(1);
+    }
+
+    Ok(out)
+}
+
+/// Compute total 48 kHz samples encoded in a single RFC 6716 Opus packet from its TOC byte.
+fn opus_packet_samples_48k(pkt: &[u8]) -> u64 {
+    let Some(&toc) = pkt.first() else {
+        return 960;
+    };
+    let cfg = toc >> 3;
+    let frame_samples: u64 = if cfg < 12 {
+        [480, 960, 1920, 2880][(cfg & 3) as usize]
+    } else if cfg < 16 {
+        if (cfg & 1) == 0 {
+            480
+        } else {
+            960
+        }
+    } else {
+        [120, 240, 480, 960][(cfg & 3) as usize]
+    };
+    let nframes: u64 = match toc & 3 {
+        0 => 1,
+        1 | 2 => 2,
+        _ => pkt.get(1).map(|b| (b & 0x3F).max(1) as u64).unwrap_or(1),
+    };
+    frame_samples * nframes
+}
+
+fn write_ogg_page(
+    out: &mut Vec<u8>,
+    payload: &[u8],
+    header_type: u8,
+    granule: u64,
+    serial: u32,
+    seq: u32,
+) {
+    let mut segs: Vec<u8> = Vec::with_capacity(payload.len() / 255 + 1);
+    let mut rem = payload.len();
+    while rem >= 255 {
+        segs.push(255);
+        rem -= 255;
+    }
+    segs.push(rem as u8);
+
+    let start = out.len();
+    out.extend_from_slice(b"OggS");
+    out.push(0); // stream structure version
+    out.push(header_type);
+    out.extend_from_slice(&granule.to_le_bytes());
+    out.extend_from_slice(&serial.to_le_bytes());
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // CRC placeholder
+    out.push(segs.len() as u8);
+    out.extend_from_slice(&segs);
+    out.extend_from_slice(payload);
+
+    let crc = ogg_crc32(&out[start..]);
+    out[start + 22..start + 26].copy_from_slice(&crc.to_le_bytes());
+}
+
+fn ogg_crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0;
+    for &b in data {
+        crc ^= (b as u32) << 24;
+        for _ in 0..8 {
+            if (crc & 0x8000_0000) != 0 {
+                crc = (crc << 1) ^ 0x04C1_1DB7;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remuxes_wechat_opus_raw_v1_to_valid_ogg_opus_pages() -> Result<()> {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(OPUS_RAW_V1_MAGIC);
+        raw.extend_from_slice(&[0x02, 0x01, 0x00]); // 1 channel
+        // Two 20ms CELT FB mono Opus packets (TOC = 0xB8 -> 960 samples @ 48 kHz each)
+        let pkt1 = [0xB8u8, 0x11, 0x22, 0x33];
+        let pkt2 = [0xB8u8, 0x44, 0x55, 0x66, 0x77];
+        raw.extend_from_slice(&(pkt1.len() as u16).to_le_bytes());
+        raw.extend_from_slice(&pkt1);
+        raw.extend_from_slice(&(pkt2.len() as u16).to_le_bytes());
+        raw.extend_from_slice(&pkt2);
+
+        assert!(is_opus_raw_v1_bytes(&raw));
+        let ogg = remux_opus_raw_v1_to_ogg(&raw)?;
+        assert!(ogg.starts_with(b"OggS"));
+        // Verify OpusHead BOS page, OpusTags page, and 2 audio pages with cumulative granule 1920.
+        assert!(ogg.windows(8).any(|w| w == b"OpusHead"));
+        assert!(ogg.windows(8).any(|w| w == b"OpusTags"));
+        let page_count = ogg.windows(4).filter(|w| *w == b"OggS").count();
+        assert_eq!(page_count, 4);
+        // Find last OggS page and check EOS flag (0x04) & granule == 1920
+        let last_pos = ogg.windows(4).rposition(|w| w == b"OggS").unwrap();
+        assert_eq!(ogg[last_pos + 5], 0x04);
+        let granule = u64::from_le_bytes(ogg[last_pos + 6..last_pos + 14].try_into().unwrap());
+        assert_eq!(granule, 1920);
+        Ok(())
+    }
 }
