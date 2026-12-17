@@ -267,6 +267,28 @@ struct WatchStatusLine: Decodable, Equatable, Sendable {
     let watch_mode: String?
 }
 
+struct WatchRpcRequest: Encodable, Sendable {
+    let id: String
+    let cmd: String
+}
+
+struct WatchRpcHeader: Decodable, Sendable {
+    let type: String
+    let id: String
+    let cmd: String
+    let ok: Bool
+    let error: String?
+}
+
+struct WatchRpcResponse<T: Decodable & Sendable>: Decodable, Sendable {
+    let type: String
+    let id: String
+    let cmd: String
+    let ok: Bool
+    let data: T?
+    let error: String?
+}
+
 struct PendingUpgradeItem: Decodable, Identifiable, Equatable, Sendable {
     let msg_key: String
     let room_id: String

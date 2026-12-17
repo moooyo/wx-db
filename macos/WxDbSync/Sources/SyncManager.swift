@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Observation
+import ServiceManagement
 
 @MainActor
 @Observable
@@ -62,6 +63,8 @@ final class SyncManager {
 
     private var scheduledSyncTask: Task<Void, Never>?
     private var watchProcess: Process?
+    private var watchStdinPipe: Pipe?
+    private var pendingWatchRpcs: [String: CheckedContinuation<Data?, Never>] = [:]
     private var watchRestartTask: Task<Void, Never>?
     private var isTerminating: Bool = false
     private var lastStatusRefreshDate: Date = .distantPast
@@ -92,7 +95,7 @@ final class SyncManager {
         self.hasSavedConfigFile = existed
         self.config = cfg
         self.apiToken = skipAutoStart ? "" : KeychainStore.loadToken()
-        self.loginItemEnabled = Self.isLaunchAgentInstalled()
+        self.loginItemEnabled = Self.isLoginItemInstalled()
         self.wechatVersion = Self.detectWeChatVersion()
 
         if skipAutoStart {
@@ -479,8 +482,10 @@ final class SyncManager {
         }
         proc.environment = env
 
+        let inPipe = Pipe()
         let outPipe = Pipe()
         let errPipe = Pipe()
+        proc.standardInput = inPipe
         proc.standardOutput = outPipe
         proc.standardError = errPipe
 
@@ -494,6 +499,7 @@ final class SyncManager {
         }
 
         watchProcess = proc
+        watchStdinPipe = inPipe
         if !realtimeRunning { realtimeRunning = true }
         realtimeStartedAt = Date()
         if realtimeError != nil { realtimeError = nil }
@@ -558,7 +564,13 @@ final class SyncManager {
                     let lineData = buffer.subdata(in: 0 ..< nl)
                     buffer.removeSubrange(0 ... nl)
                     if lineData.isEmpty { continue }
-                    if let status = try? dec.decode(WatchStatusLine.self, from: lineData) {
+                    if let header = try? dec.decode(WatchRpcHeader.self, from: lineData),
+                       header.type == "rpc_result"
+                    {
+                        Task { @MainActor [weak self] in
+                            self?.handleWatchRpcResult(id: header.id, data: lineData)
+                        }
+                    } else if let status = try? dec.decode(WatchStatusLine.self, from: lineData) {
                         Task { @MainActor [weak self] in
                             self?.handleWatchStatus(status)
                         }
@@ -575,6 +587,8 @@ final class SyncManager {
                 guard let self else { return }
                 if self.watchProcess === proc {
                     self.watchProcess = nil
+                    self.watchStdinPipe = nil
+                    self.failAllPendingWatchRpcs()
                     if self.realtimeRunning { self.realtimeRunning = false }
                     self.realtimeStartedAt = nil
                     if self.realtimeWatchMode != nil { self.realtimeWatchMode = nil }
@@ -607,6 +621,8 @@ final class SyncManager {
             return
         }
         watchProcess = nil
+        watchStdinPipe = nil
+        failAllPendingWatchRpcs()
         if realtimeRunning { realtimeRunning = false }
         realtimeStartedAt = nil
         if realtimeWatchMode != nil { realtimeWatchMode = nil }
@@ -622,6 +638,44 @@ final class SyncManager {
         }
         appendLog("已停止实时 WAL 监听", level: .info, module: "watch")
         scheduleNextSync()
+    }
+
+    private func handleWatchRpcResult(id: String, data: Data) {
+        if let cont = pendingWatchRpcs.removeValue(forKey: id) {
+            cont.resume(returning: data)
+        }
+    }
+
+    private func failAllPendingWatchRpcs() {
+        let pending = pendingWatchRpcs
+        pendingWatchRpcs.removeAll()
+        for (_, cont) in pending {
+            cont.resume(returning: nil)
+        }
+    }
+
+    private func sendWatchRpc<T: Decodable & Sendable>(
+        cmd: String,
+        as _: T.Type
+    ) async -> WatchRpcResponse<T>? {
+        guard let proc = watchProcess, proc.isRunning, let inPipe = watchStdinPipe else {
+            return nil
+        }
+        let id = UUID().uuidString
+        guard var payload = try? JSONEncoder().encode(WatchRpcRequest(id: id, cmd: cmd)) else {
+            return nil
+        }
+        payload.append(0x0A)
+        do {
+            try inPipe.fileHandleForWriting.write(contentsOf: payload)
+        } catch {
+            return nil
+        }
+        let rawData: Data? = await withCheckedContinuation { cont in
+            pendingWatchRpcs[id] = cont
+        }
+        guard let rawData else { return nil }
+        return try? JSONDecoder().decode(WatchRpcResponse<T>.self, from: rawData)
     }
 
     private func handleWatchStatus(_ st: WatchStatusLine) {
@@ -791,37 +845,28 @@ final class SyncManager {
     }
 
     func toggleLoginItem(_ enabled: Bool) {
-        let plistURL = Self.guiLaunchAgentURL
+        let service = SMAppService.mainApp
         let uid = getuid()
-        if enabled {
-            let appPath = Bundle.main.bundlePath
-            let plistObj: [String: Any] = [
-                "Label": "com.wx-db.gui",
-                "ProgramArguments": ["/usr/bin/open", "-a", appPath],
-                "RunAtLoad": true,
-            ]
-            try? FileManager.default.createDirectory(
-                at: plistURL.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            if let plistData = try? PropertyListSerialization.data(
-                fromPropertyList: plistObj,
-                format: .xml,
-                options: 0
-            ) {
-                try? plistData.write(to: plistURL, options: .atomic)
+        // Always clean up legacy manual LaunchAgents so only SMAppService manages login startup.
+        Self.runSimple("/bin/launchctl", ["bootout", "gui/\(uid)/com.wx-db.gui"])
+        Self.runSimple("/bin/launchctl", ["bootout", "gui/\(uid)/com.wx-db.sync"])
+        try? FileManager.default.removeItem(at: Self.guiLaunchAgentURL)
+
+        do {
+            if enabled {
+                try service.register()
+                loginItemEnabled = service.status == .enabled || service.status == .requiresApproval
+                appendLog("已通过 macOS 系统登录项启用开机自启", level: .info, module: "app")
+            } else {
+                if service.status == .enabled || service.status == .requiresApproval {
+                    try service.unregister()
+                }
+                loginItemEnabled = false
+                appendLog("已关闭 WxDbSync 开机自启", level: .info, module: "app")
             }
-            Self.runSimple("/bin/launchctl", ["bootout", "gui/\(uid)/com.wx-db.gui"])
-            Self.runSimple("/bin/launchctl", ["bootstrap", "gui/\(uid)", plistURL.path])
-            // Disable the old headless CLI launchd job so only one sync scheduler runs.
-            Self.runSimple("/bin/launchctl", ["bootout", "gui/\(uid)/com.wx-db.sync"])
-            loginItemEnabled = true
-            appendLog("已启用 WxDbSync 开机自启", level: .info, module: "app")
-        } else {
-            Self.runSimple("/bin/launchctl", ["bootout", "gui/\(uid)/com.wx-db.gui"])
-            try? FileManager.default.removeItem(at: plistURL)
-            loginItemEnabled = false
-            appendLog("已关闭 WxDbSync 开机自启", level: .info, module: "app")
+        } catch {
+            loginItemEnabled = Self.isLoginItemInstalled()
+            appendLog("切换开机自启失败：\(error.localizedDescription)", level: .warn, module: "app")
         }
     }
 
@@ -1104,16 +1149,34 @@ final class SyncManager {
         ]
         appendLog("开始只读自检：数据库解密、图片密钥与尾字节检测", level: .info, module: "doctor")
         Task {
-            let result = await Self.runSubprocess(executable: bin, arguments: args)
+            let rpcResp = await sendWatchRpc(cmd: "doctor", as: DoctorReport.self)
+            var decodedReport: DoctorReport?
+            var errorMessage: String?
+            if let rpcResp {
+                if rpcResp.ok, let rep = rpcResp.data {
+                    decodedReport = rep
+                } else {
+                    errorMessage = rpcResp.error ?? "unknown"
+                }
+            } else {
+                let result = await Self.runSubprocess(executable: bin, arguments: args)
+                if result.exitCode == 0,
+                   let data = result.stdout.data(using: .utf8),
+                   let rep = try? JSONDecoder().decode(DoctorReport.self, from: data)
+                {
+                    decodedReport = rep
+                } else {
+                    let msg = result.stderr.isEmpty ? result.stdout : result.stderr
+                    errorMessage = msg.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+
             let elapsed = Date().timeIntervalSince(started)
             isRunningDoctor = false
             lastDoctorDate = Date()
             lastDoctorDuration = elapsed
             refreshPermissions()
-            if result.exitCode == 0,
-               let data = result.stdout.data(using: .utf8),
-               let rep = try? JSONDecoder().decode(DoctorReport.self, from: data)
-            {
+            if let rep = decodedReport {
                 doctorReport = rep
                 if rep.errors.isEmpty && rep.shards_decrypted == rep.shards_found {
                     appendLog("自检通过：解密 \(rep.shards_decrypted)/\(rep.shards_found) 个数据库，V2 密钥=\(rep.v2_key_detected ? "已发现" : "未发现")", level: .info, module: "doctor")
@@ -1126,8 +1189,7 @@ final class SyncManager {
                     }
                 }
             } else {
-                let msg = result.stderr.isEmpty ? result.stdout : result.stderr
-                doctorError = msg.trimmingCharacters(in: .whitespacesAndNewlines)
+                doctorError = errorMessage ?? "unknown"
                 appendLog("自检失败：\(doctorError ?? "unknown")", level: .error, module: "doctor")
             }
         }
@@ -1183,22 +1245,49 @@ final class SyncManager {
         let started = activeSyncStartedAt ?? Date()
         appendLog("\(trigger.rawValue)同步开始", level: .info, module: "sync")
 
-        let bin = wxDbBinaryPath
-        let args = [
-            "wechat", "sync",
-            "--wechat-dir", wechatDir,
-            "--account", config.account,
-            "--wxid", wxid,
-            "--spool", config.spoolDir,
-            "--server", serverURL,
-        ]
-        var extraEnv: [String: String] = [:]
-        let tok = apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !tok.isEmpty {
-            extraEnv["WX_DB_SYNC_TOKEN"] = tok
+        var syncSucceeded = false
+        var parsedReport: SyncReport?
+        var errSummary = ""
+
+        if let rpcResp = await sendWatchRpc(cmd: "sync_now", as: SyncReport.self) {
+            if rpcResp.ok {
+                syncSucceeded = true
+                parsedReport = rpcResp.data
+            } else {
+                errSummary = (rpcResp.error ?? "实时守护进程同步失败")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        } else {
+            let bin = wxDbBinaryPath
+            let args = [
+                "wechat", "sync",
+                "--wechat-dir", wechatDir,
+                "--account", config.account,
+                "--wxid", wxid,
+                "--spool", config.spoolDir,
+                "--server", serverURL,
+            ]
+            var extraEnv: [String: String] = [:]
+            let tok = apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tok.isEmpty {
+                extraEnv["WX_DB_SYNC_TOKEN"] = tok
+            }
+
+            let res = await Self.runSubprocess(executable: bin, arguments: args, extraEnv: extraEnv)
+            let trimmedErr = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedErr.isEmpty && res.exitCode == 0 {
+                appendLog(trimmedErr, level: .warn, module: "sync")
+            }
+            if res.exitCode == 0 {
+                syncSucceeded = true
+                parsedReport = Self.parseLastSyncReport(from: res.stdout)
+            } else {
+                let errText = (res.stderr.isEmpty ? res.stdout : res.stderr)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                errSummary = errText.isEmpty ? "退出码 \(res.exitCode)" : errText
+            }
         }
 
-        let res = await Self.runSubprocess(executable: bin, arguments: args, extraEnv: extraEnv)
         let elapsed = Date().timeIntervalSince(started)
         isSyncing = false
         activeSyncStartedAt = nil
@@ -1206,13 +1295,8 @@ final class SyncManager {
         lastSyncDate = finishedAt
         refreshQueue()
 
-        let trimmedErr = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedErr.isEmpty && res.exitCode == 0 {
-            appendLog(trimmedErr, level: .warn, module: "sync")
-        }
-
-        if res.exitCode == 0 {
-            let parsed = Self.parseLastSyncReport(from: res.stdout)
+        if syncSucceeded {
+            let parsed = parsedReport
             let recCount = parsed?.collected.records_extracted ?? 0
             let blobCount = parsed?.collected.blobs_staged ?? 0
             let batches = parsed?.batches_delivered ?? 0
@@ -1246,9 +1330,7 @@ final class SyncManager {
             if history.count > 30 { history.removeLast() }
             await refreshRemoteStatus()
         } else {
-            let errText = (res.stderr.isEmpty ? res.stdout : res.stderr)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let shortErr = errText.isEmpty ? "退出码 \(res.exitCode)" : String(errText.prefix(240))
+            let shortErr = errSummary.isEmpty ? "同步失败" : String(errSummary.prefix(240))
             phase = .failed(shortErr)
             lastRemoteErrorDate = finishedAt
             if shortErr.contains("401") || shortErr.localizedCaseInsensitiveContains("unauthorized") {
@@ -1354,8 +1436,9 @@ final class SyncManager {
             .appendingPathComponent("Library/LaunchAgents/com.wx-db.gui.plist")
     }
 
-    private static func isLaunchAgentInstalled() -> Bool {
-        FileManager.default.fileExists(atPath: guiLaunchAgentURL.path)
+    private static func isLoginItemInstalled() -> Bool {
+        let status = SMAppService.mainApp.status
+        return status == .enabled || status == .requiresApproval
     }
 
     private static func runSimple(_ path: String, _ args: [String]) {

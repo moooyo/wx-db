@@ -569,4 +569,33 @@ struct SettingsDirtyStateTests {
         #expect(reverted.pendingChanges.isEmpty)
         #expect(reverted.footerStatusText == "当前配置已生效")
     }
+
+    @Test("Watch JSON-RPC request and typed responses round-trip cleanly")
+    func watchRpcCodableRoundTrip() throws {
+        let req = WatchRpcRequest(id: "rpc-1", cmd: "sync_now")
+        let encoded = try JSONEncoder().encode(req)
+        let obj = try JSONSerialization.jsonObject(with: encoded) as? [String: String]
+        #expect(obj?["id"] == "rpc-1")
+        #expect(obj?["cmd"] == "sync_now")
+
+        let syncJSON = """
+        {"type":"rpc_result","id":"rpc-1","cmd":"sync_now","ok":true,"data":{"collected":{"records_extracted":12,"blobs_staged":3,"shards_scanned":2,"shards_skipped":1,"batch_file":null},"batches_delivered":1}}
+        """.data(using: .utf8)!
+        let header = try JSONDecoder().decode(WatchRpcHeader.self, from: syncJSON)
+        #expect(header.type == "rpc_result")
+        #expect(header.id == "rpc-1")
+        #expect(header.ok)
+
+        let resp = try JSONDecoder().decode(WatchRpcResponse<SyncReport>.self, from: syncJSON)
+        #expect(resp.data?.collected.records_extracted == 12)
+        #expect(resp.data?.batches_delivered == 1)
+
+        let errJSON = """
+        {"type":"rpc_result","id":"rpc-2","cmd":"doctor","ok":false,"error":"key missing"}
+        """.data(using: .utf8)!
+        let errResp = try JSONDecoder().decode(WatchRpcResponse<DoctorReport>.self, from: errJSON)
+        #expect(!errResp.ok)
+        #expect(errResp.data == nil)
+        #expect(errResp.error == "key missing")
+    }
 }
