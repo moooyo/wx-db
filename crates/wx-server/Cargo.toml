@@ -44,4 +44,7 @@ wx-store = { path = "../wx-store", default-features = false }
 zstd = { version = "0.13.6", default-features = false }
 
 [build-dependencies]
+flate2 = "1"
+hex = "0.4"
+sha2 = "0.10"
 zstd = { version = "0.13.6", default-features = false }

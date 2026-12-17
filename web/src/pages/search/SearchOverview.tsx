@@ -1,0 +1,272 @@
+import { ArrowRight } from 'lucide-preact';
+import { blobUrl, fmtShortDate, navigate } from '../../lib/api';
+import type {
+  ArticleSearchResponse,
+  DirectoryResponse,
+  MomentSearchResponse,
+  WebSearchHit,
+  WebSearchResponse,
+} from '../../lib/ui-types';
+import { Avatar, EmptyState, SheenCard } from '../../components/Motion';
+import { MessageHitRow } from './SearchHitCards';
+
+export interface SearchOverviewProps {
+  loading: boolean;
+  urlQ: string;
+  dirRes: DirectoryResponse;
+  msgRes: WebSearchResponse | null;
+  imgRes: WebSearchResponse | null;
+  fileRes: WebSearchResponse | null;
+  artRes: ArticleSearchResponse | null;
+  momRes: MomentSearchResponse | null;
+  onUpdateUrl: (patch: Record<string, string | number>) => void;
+  onOpenContext: (hit: WebSearchHit) => void;
+}
+
+export function SearchOverview({
+  loading,
+  urlQ,
+  dirRes,
+  msgRes,
+  imgRes,
+  fileRes,
+  artRes,
+  momRes,
+  onUpdateUrl,
+  onOpenContext,
+}: SearchOverviewProps) {
+  const isEmpty =
+    !loading &&
+    !msgRes?.hits?.length &&
+    !dirRes.rooms.length &&
+    !dirRes.people.length &&
+    !imgRes?.hits?.length &&
+    !fileRes?.hits?.length &&
+    !artRes?.hits?.length &&
+    !momRes?.hits?.length;
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
+      {(dirRes.rooms.length > 0 || dirRes.people.length > 0) && (
+        <section>
+          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '10px' }}>
+            <strong>联系人与群聊</strong>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              onClick={() => onUpdateUrl({ scope: 'contacts' })}
+            >
+              全部 <ArrowRight size={13} aria-hidden="true" />
+            </button>
+          </div>
+          <div class="card-grid-3">
+            {dirRes.rooms.slice(0, 2).map((r) => (
+              <SheenCard
+                key={r.room_id}
+                className="card"
+                style={{
+                  padding: '14px',
+                  border: 0,
+                  display: 'flex',
+                  gap: '12px',
+                  alignItems: 'center',
+                  textAlign: 'left',
+                  cursor: 'pointer',
+                }}
+                onClick={() => navigate(`/chat/${encodeURIComponent(r.room_id)}`)}
+              >
+                <Avatar id={r.room_id} name={r.title} sha256={r.avatar_sha256} size={40} />
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div class="truncate" style={{ fontWeight: 600 }}>
+                    {r.title}
+                  </div>
+                  <div class="subtle truncate" style={{ fontSize: 'var(--fs-meta)' }}>
+                    {r.matched?.text}
+                  </div>
+                </div>
+                <span class="chip">{r.kind === 'group' ? '群聊' : '公众号'}</span>
+              </SheenCard>
+            ))}
+            {dirRes.people.slice(0, 3 - Math.min(2, dirRes.rooms.length)).map((p) => (
+              <SheenCard
+                key={p.handle}
+                className="card"
+                style={{
+                  padding: '14px',
+                  border: 0,
+                  display: 'flex',
+                  gap: '12px',
+                  alignItems: 'center',
+                  textAlign: 'left',
+                  cursor: 'pointer',
+                }}
+                onClick={() => onUpdateUrl({ sender: p.handle, scope: 'messages' })}
+              >
+                <Avatar id={p.handle} name={p.display_name} sha256={p.avatar_sha256} size={40} />
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div class="truncate" style={{ fontWeight: 600 }}>
+                    {p.display_name}
+                  </div>
+                  <div class="subtle truncate" style={{ fontSize: 'var(--fs-meta)' }}>
+                    {p.matched?.text}
+                  </div>
+                </div>
+                <span class="chip">联系人</span>
+              </SheenCard>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {msgRes && msgRes.hits.length > 0 && (
+        <section>
+          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '10px' }}>
+            <strong>消息（{msgRes.total}）</strong>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              onClick={() => onUpdateUrl({ scope: 'messages' })}
+            >
+              全部 <ArrowRight size={13} aria-hidden="true" />
+            </button>
+          </div>
+          {msgRes.hits.slice(0, 3).map((h, idx) => (
+            <MessageHitRow
+              key={h.id}
+              hit={h}
+              idx={idx}
+              urlQ={urlQ}
+              onOpenContext={onOpenContext}
+            />
+          ))}
+        </section>
+      )}
+
+      <div class="card-grid-2">
+        {imgRes && imgRes.hits.length > 0 && (
+          <section class="card" style={{ padding: '16px 18px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '12px' }}>
+              <strong>图片（{imgRes.total}）</strong>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                onClick={() => onUpdateUrl({ scope: 'images' })}
+              >
+                全部 →
+              </button>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '10px' }}>
+              {imgRes.hits.slice(0, 4).map((h) => (
+                <button
+                  key={h.id}
+                  type="button"
+                  class="media-thumb"
+                  onClick={() => onOpenContext(h)}
+                >
+                  {h.attachment?.blob_sha256 && (
+                    <img src={blobUrl(h.attachment.blob_sha256, { thumb: 240 })} alt="" />
+                  )}
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {fileRes && fileRes.hits.length > 0 && (
+          <section class="card" style={{ padding: '16px 18px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '12px' }}>
+              <strong>文件（{fileRes.total}）</strong>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                onClick={() => onUpdateUrl({ scope: 'files' })}
+              >
+                全部 →
+              </button>
+            </div>
+            {fileRes.hits.slice(0, 4).map((h) => (
+              <button
+                key={h.id}
+                type="button"
+                class="suggest-row"
+                onClick={() => onOpenContext(h)}
+              >
+                <span class="truncate">{h.attachment?.filename || h.snippets?.[0]?.text}</span>
+                <span class="mono subtle">{fmtShortDate(h.sent_ts)}</span>
+              </button>
+            ))}
+          </section>
+        )}
+
+        {artRes && artRes.hits.length > 0 && (
+          <section class="card" style={{ padding: '16px 18px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '12px' }}>
+              <strong>文章（{artRes.total}）</strong>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                onClick={() => onUpdateUrl({ scope: 'articles' })}
+              >
+                全部 →
+              </button>
+            </div>
+            {artRes.hits.slice(0, 4).map((a) => (
+              <button
+                key={a.id}
+                type="button"
+                class="suggest-row"
+                onClick={() => navigate(`/articles/${a.id}`)}
+              >
+                <span class="truncate">{a.title || a.canonical_key}</span>
+                <span class="mono subtle">{fmtShortDate(a.published_ts)}</span>
+              </button>
+            ))}
+          </section>
+        )}
+
+        {momRes && momRes.hits.length > 0 && (
+          <section class="card" style={{ padding: '16px 18px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '12px' }}>
+              <strong>朋友圈（{momRes.total}）</strong>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                onClick={() => onUpdateUrl({ scope: 'moments' })}
+              >
+                全部 →
+              </button>
+            </div>
+            {momRes.hits.slice(0, 4).map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                class="suggest-row"
+                onClick={() => navigate('/moments')}
+              >
+                <span class="truncate">
+                  {m.author_name}：{m.text}
+                </span>
+                <span class="mono subtle">{fmtShortDate(m.posted_ts)}</span>
+              </button>
+            ))}
+          </section>
+        )}
+      </div>
+
+      {isEmpty && (
+        <EmptyState
+          text="没有结果"
+          action={
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              onClick={() => navigate('/search')}
+            >
+              清除条件
+            </button>
+          }
+        />
+      )}
+    </div>
+  );
+}

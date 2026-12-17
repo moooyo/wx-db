@@ -1,0 +1,125 @@
+import { Info } from 'lucide-preact';
+import { fmtDateDivider, fmtTime, parseJsonSafe } from '../../lib/api';
+import type {
+  AnchorRect,
+  AttachmentRow,
+  ForwardItem,
+  LightboxMedia,
+  WebMessageRow,
+} from '../../lib/ui-types';
+import { Avatar, KindChip } from '../../components/Motion';
+import { RichMessageBody } from '../../components/RichMessages';
+
+export interface MessageBubbleProps {
+  message: WebMessageRow;
+  roomId: string;
+  showDivider: boolean;
+  riseDelay: number | null;
+  isFlashing: boolean;
+  ocrOpen: Record<string, boolean>;
+  onToggleOcr: (key: string) => void;
+  onOpenLightbox: (media: LightboxMedia) => void;
+  onOpenProfile: (handle: string, rect: AnchorRect) => void;
+  onOpenDetail: (message: WebMessageRow, rect: AnchorRect) => void;
+  onOpenForward: (
+    title: string,
+    items: ForwardItem[],
+    rect: AnchorRect,
+    attachments: AttachmentRow[],
+    messageId: number
+  ) => void;
+  onJumpToMessage: (msgId: number) => void;
+}
+
+export function MessageBubble({
+  message: m,
+  roomId,
+  showDivider,
+  riseDelay,
+  isFlashing,
+  ocrOpen,
+  onToggleOcr,
+  onOpenLightbox,
+  onOpenProfile,
+  onOpenDetail,
+  onOpenForward,
+  onJumpToMessage,
+}: MessageBubbleProps) {
+  const isSystem =
+    m.msg_type === 10000 ||
+    m.msg_type === 10002 ||
+    (m.msg_type === 49 && m.sub_type === 62);
+  const tags = parseJsonSafe<string[]>(m.tags_json, []);
+
+  return (
+    <>
+      {showDivider && <div class="date-divider">{fmtDateDivider(m.sent_ts)}</div>}
+
+      {isSystem ? (
+        <div id={`msg-${m.id}`} class="msg-row system">
+          {m.text}
+        </div>
+      ) : (
+        <div
+          id={`msg-${m.id}`}
+          class={`msg-row ${riseDelay != null ? 'rise' : ''} ${m.recalled ? 'recalled' : ''} ${
+            isFlashing ? 'flash' : ''
+          }`}
+          style={riseDelay != null ? { animationDelay: `${riseDelay}ms` } : undefined}
+        >
+          <button
+            type="button"
+            class="msg-avatar-btn"
+            aria-label={`查看 ${m.sender_name} 资料`}
+            onClick={(e) => onOpenProfile(m.sender, e.currentTarget.getBoundingClientRect())}
+          >
+            <Avatar id={m.sender} name={m.sender_name} sha256={m.sender_avatar} size={36} />
+          </button>
+
+          <div class="msg-body">
+            <div class="msg-head">
+              <span class={`msg-sender ${m.outgoing ? 'me' : ''}`}>
+                {m.outgoing ? '我' : m.sender_name}
+              </span>
+              <span class="msg-ts">{fmtTime(m.sent_ts)}</span>
+              {m.recalled && <KindChip kind="recalled" />}
+            </div>
+
+            <RichMessageBody
+              message={m}
+              roomId={roomId}
+              ocrOpen={ocrOpen}
+              onToggleOcr={onToggleOcr}
+              onOpenLightbox={onOpenLightbox}
+              onOpenForward={onOpenForward}
+              onJumpToMessage={onJumpToMessage}
+            />
+
+            {(m.note || tags.length > 0) && (
+              <div class="msg-annotations">
+                {m.note && <span class="chip">备注：{m.note}</span>}
+                {tags.map((t) => (
+                  <span key={t} class="chip jade">
+                    {t}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div class="msg-tools">
+            <button
+              type="button"
+              class="icon-btn"
+              aria-label="消息详情"
+              title="详情与备注"
+              onClick={(e) => onOpenDetail(m, e.currentTarget.getBoundingClientRect())}
+            >
+              <Info size={15} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
