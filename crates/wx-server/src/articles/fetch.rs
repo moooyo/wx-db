@@ -88,7 +88,7 @@ struct PendingRow {
     canonical_url: String,
     capture_state: String,
     html_sha256: Option<String>,
-    assets_json: Option<String>,
+    assets: BTreeMap<String, String>,
 }
 
 struct FetchBatchOutcome {
@@ -113,8 +113,7 @@ fn query_pending_rows(db: &ArchiveDb, limit: usize) -> Result<Vec<PendingRow>> {
     let now_ms = crate::db::now_ms();
     let mut stmt = db.conn().prepare(
         "SELECT a.id, COALESCE(fs.attempts, 0), a.canonical_key, a.publisher_id,
-                a.publisher_name, a.canonical_url, a.capture_state, a.html_sha256,
-                a.assets_json
+                a.publisher_name, a.canonical_url, a.capture_state, a.html_sha256
          FROM articles a
          LEFT JOIN article_fetch_state fs ON fs.article_id = a.id
          WHERE a.capture_state IN ('pending', 'partial', 'failed', 'blocked')
@@ -135,7 +134,7 @@ fn query_pending_rows(db: &ArchiveDb, limit: usize) -> Result<Vec<PendingRow>> {
                   a.updated_ms ASC
          LIMIT ?3",
     )?;
-    let collected = stmt
+    let mut collected = stmt
         .query_map(
             rusqlite::params![MAX_ARTICLE_FETCH_ATTEMPTS, now_ms, limit as i64],
             |r| {
@@ -148,11 +147,14 @@ fn query_pending_rows(db: &ArchiveDb, limit: usize) -> Result<Vec<PendingRow>> {
                     canonical_url: r.get(5)?,
                     capture_state: r.get(6)?,
                     html_sha256: r.get(7)?,
-                    assets_json: r.get(8)?,
+                    assets: BTreeMap::new(),
                 })
             },
         )?
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    for row in &mut collected {
+        row.assets = db.article_assets_map(row.id)?;
+    }
     Ok(collected)
 }
 
@@ -466,11 +468,7 @@ async fn fetch_one(
 
     // Classify HTML BEFORE writing to objects/ so dynamic captcha/error pages never leak orphan blobs.
     let doc = extract::extract(&html_bytes).map_err(classify_extract_error)?;
-    let mut assets: BTreeMap<String, String> = row
-        .assets_json
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_default();
+    let mut assets = row.assets.clone();
 
     let (capture_state, body_text, html_sha) = match doc.kind {
         DocumentKind::Challenge => ("blocked".to_string(), String::new(), row.html_sha256.clone()),

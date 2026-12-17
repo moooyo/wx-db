@@ -1466,16 +1466,22 @@ mod sysmsg_tests {
         let batch_refs = db.blob_refs_batch(std::slice::from_ref(&mom_sha))?;
         assert_eq!(batch_refs.get(&mom_sha).map(Vec::len), Some(1));
 
-        // 3. Simulate a v3 database (drop v4 child tables & set user_version = 3) and confirm
-        //    ArchiveDb::open cleanly migrates and backfills both child tables atomically.
+        // 3. Simulate a v3 database (populate legacy `assets_json`, drop v4/v6 child tables &
+        //    set user_version = 3) and confirm ArchiveDb::open cleanly migrates v3 -> v6.
+        let legacy_assets = serde_json::json!({ "https://img.example/a.png": art_sha }).to_string();
+        db.conn().execute(
+            "UPDATE articles SET assets_json = ?1",
+            [&legacy_assets],
+        )?;
         db.conn().execute_batch(
             "DROP TABLE article_assets;
              DROP TABLE moment_media;
+             DROP TABLE entity_tags;
              PRAGMA user_version = 3;",
         )?;
         drop(db);
 
-        let reopened = ArchiveDb::open(dir.path())?;
+        let mut reopened = ArchiveDb::open(dir.path())?;
         let ver: i64 = reopened
             .conn()
             .pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -1490,13 +1496,27 @@ mod sysmsg_tests {
             [&art_sha],
             |r| r.get(0),
         )?;
+        let cleared_assets: Option<String> = reopened
+            .conn()
+            .query_row("SELECT assets_json FROM articles LIMIT 1", [], |r| r.get(0))?;
         let mom_cnt: i64 = reopened.conn().query_row(
             "SELECT COUNT(*) FROM moment_media WHERE blob_sha256 = ?1",
             [&mom_sha],
             |r| r.get(0),
         )?;
         assert_eq!(art_cnt, 1);
+        assert!(cleared_assets.is_none());
         assert_eq!(mom_cnt, 1);
+
+        // Verify normalized `entity_tags` and `"moment"` true deletion.
+        let mom_id: i64 = reopened
+            .conn()
+            .query_row("SELECT id FROM moments LIMIT 1", [], |r| r.get(0))?;
+        reopened.set_annotation("moment", mom_id, Some(Some("memo")), Some(&["travel".into()]))?;
+        assert_eq!(reopened.list_tags()?.len(), 1);
+        let purged = reopened.purge_record("moment", mom_id, true, false)?;
+        assert!(purged.blocklisted);
+        assert_eq!(reopened.list_tags()?.len(), 0);
         Ok(())
     }
 }

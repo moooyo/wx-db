@@ -1241,13 +1241,12 @@ pub(super) fn upsert_article_tx(
         String,
         Option<String>,
         String,
-        Option<String>,
         Option<i64>,
     );
     let existing: Option<ExistingArticle> = tx
         .query_row(
             "SELECT id, publisher_name, title, author, published_ts, capture_state,
-                    html_sha256, body_text, assets_json, captured_ms
+                    html_sha256, body_text, captured_ms
              FROM articles WHERE canonical_key = ?1",
             [&a.canonical_key],
             |r| {
@@ -1261,7 +1260,6 @@ pub(super) fn upsert_article_tx(
                     r.get(6)?,
                     r.get(7)?,
                     r.get(8)?,
-                    r.get(9)?,
                 ))
             },
         )
@@ -1276,22 +1274,15 @@ pub(super) fn upsert_article_tx(
         old_state,
         old_html_sha,
         old_body,
-        old_assets_json,
         old_captured_ms,
     )) = existing
     {
-        let mut merged_assets: BTreeMap<String, String> = old_assets_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_default();
+        let old_assets = load_article_assets_tx(tx, id)?;
+        let mut merged_assets = old_assets.clone();
         for (k, v) in filtered_assets {
             merged_assets.entry(k).or_insert(v);
         }
-        let assets_str = if merged_assets.is_empty() {
-            None
-        } else {
-            Some(serde_json::to_string(&merged_assets)?)
-        };
+        let assets_changed = merged_assets != old_assets;
 
         let allow_overwrite = a.force
             || (old_state != "complete"
@@ -1308,7 +1299,6 @@ pub(super) fn upsert_article_tx(
             } else {
                 old_body.as_str()
             };
-            let new_assets = assets_str.as_deref().or(old_assets_json.as_deref());
             let searchable_changed = new_pub != old_pub.as_deref()
                 || new_title != old_title.as_deref()
                 || new_author != old_author.as_deref()
@@ -1317,7 +1307,7 @@ pub(super) fn upsert_article_tx(
             let changed = searchable_changed
                 || a.capture_state != old_state
                 || new_html != old_html_sha.as_deref()
-                || new_assets != old_assets_json.as_deref();
+                || assets_changed;
             if changed {
                 let captured_ms = if a.capture_state == "complete" || a.capture_state == "partial" {
                     Some(now)
@@ -1333,9 +1323,9 @@ pub(super) fn upsert_article_tx(
                        capture_state = ?6,
                        html_sha256 = ?7,
                        body_text = ?8,
-                       assets_json = ?9,
-                       captured_ms = ?10,
-                       updated_ms = ?11
+                       assets_json = NULL,
+                       captured_ms = ?9,
+                       updated_ms = ?10
                      WHERE id = ?1",
                     params![
                         id,
@@ -1346,12 +1336,11 @@ pub(super) fn upsert_article_tx(
                         a.capture_state,
                         new_html,
                         new_body,
-                        new_assets,
                         captured_ms,
                         now
                     ],
                 )?;
-                if new_assets != old_assets_json.as_deref() {
+                if assets_changed {
                     sync_article_assets_tx(tx, id, &merged_assets)?;
                 }
             }
@@ -1380,11 +1369,6 @@ pub(super) fn upsert_article_tx(
             (id, changed)
         }
     } else {
-        let assets_str = if filtered_assets.is_empty() {
-            None
-        } else {
-            Some(serde_json::to_string(&filtered_assets)?)
-        };
         let captured_ms = if a.capture_state == "complete" || a.capture_state == "partial" {
             Some(now)
         } else {
@@ -1395,7 +1379,7 @@ pub(super) fn upsert_article_tx(
                canonical_key, publisher_id, publisher_name, title, author, published_ts,
                canonical_url, capture_state, html_sha256, body_text, assets_json,
                captured_ms, updated_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?12)",
             params![
                 a.canonical_key,
                 a.publisher_id,
@@ -1407,7 +1391,6 @@ pub(super) fn upsert_article_tx(
                 a.capture_state,
                 html_sha,
                 a.body_text,
-                assets_str,
                 captured_ms,
                 now
             ],
@@ -2004,6 +1987,46 @@ pub(super) fn upsert_emoticon_tx(
             now
         ],
     )?;
+    Ok(())
+}
+
+pub(super) fn load_article_assets_tx(
+    tx: &Transaction<'_>,
+    article_id: i64,
+) -> Result<BTreeMap<String, String>> {
+    let mut stmt = tx.prepare_cached(
+        "SELECT url, blob_sha256 FROM article_assets WHERE article_id = ?1",
+    )?;
+    let mut rows = stmt.query([article_id])?;
+    let mut map = BTreeMap::new();
+    while let Some(r) = rows.next()? {
+        map.insert(r.get(0)?, r.get(1)?);
+    }
+    Ok(map)
+}
+
+pub(super) fn sync_entity_tags_tx(
+    tx: &Transaction<'_>,
+    entity_kind: &str,
+    entity_id: i64,
+    tags: &[String],
+) -> Result<()> {
+    tx.execute(
+        "DELETE FROM entity_tags WHERE entity_kind = ?1 AND entity_id = ?2",
+        params![entity_kind, entity_id],
+    )?;
+    if tags.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = tx.prepare_cached(
+        "INSERT OR IGNORE INTO entity_tags (entity_kind, entity_id, tag) VALUES (?1, ?2, ?3)",
+    )?;
+    for t in tags {
+        let clean = t.trim();
+        if !clean.is_empty() {
+            stmt.execute(params![entity_kind, entity_id, clean])?;
+        }
+    }
     Ok(())
 }
 

@@ -20,7 +20,7 @@ pub const SCHEMA_VERSION: i64 = 1;
 
 /// Default minimum blob size (10 KiB) eligible for automatic chat-image OCR and coverage metrics.
 pub const DEFAULT_OCR_MIN_BYTES: i64 = 10_240;
-const EXTENSIONS_VERSION: i64 = 5;
+const EXTENSIONS_VERSION: i64 = 6;
 const STALE_INCOMING_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
 mod maintenance;
@@ -672,7 +672,7 @@ impl ArchiveDb {
         })
     }
 
-    /// Update owner note and/or tags on a message or article and enqueue `index_dirty`.
+    /// Update owner note and/or tags on a message, article, or moment and sync `entity_tags` + `index_dirty`.
     pub fn set_annotation(
         &mut self,
         entity_kind: &str,
@@ -681,8 +681,8 @@ impl ArchiveDb {
         tags: Option<&[String]>,
     ) -> Result<()> {
         ensure!(
-            matches!(entity_kind, "message" | "article"),
-            "entity_kind must be 'message' or 'article'"
+            matches!(entity_kind, "message" | "article" | "moment"),
+            "entity_kind must be 'message', 'article', or 'moment'"
         );
         if note.is_none() && tags.is_none() {
             return Ok(());
@@ -690,10 +690,10 @@ impl ArchiveDb {
         let tx = self.conn.transaction()?;
         let now = now_ms();
         let tags_json = tags.map(serde_json::to_string).transpose()?;
-        let table = if entity_kind == "message" {
-            "messages"
-        } else {
-            "articles"
+        let table = match entity_kind {
+            "message" => "messages",
+            "article" => "articles",
+            _ => "moments",
         };
         let changed = match (note, tags_json) {
             (Some(note_opt), Some(tj)) => tx.execute(
@@ -722,6 +722,9 @@ impl ArchiveDb {
             )?,
             (None, None) => unreachable!(),
         };
+        if let Some(tag_slice) = tags {
+            sync_entity_tags_tx(&tx, entity_kind, id, tag_slice)?;
+        }
         if changed == 0 {
             let exists: Option<i64> = tx
                 .query_row(
@@ -955,8 +958,8 @@ impl ArchiveDb {
         })
     }
 
-    /// Completely erase a message or article, enqueue Tantivy deletion, and delete any blobs
-    /// that have zero remaining references across all six reference sites.
+    /// Completely erase a message, article, or moment, enqueue search deletion, and delete any blobs
+    /// that have zero remaining references across all 8 reference sites.
     pub fn purge_record(
         &mut self,
         entity_kind: &str,
@@ -965,8 +968,8 @@ impl ArchiveDb {
         vacuum: bool,
     ) -> Result<PurgeRecordReport> {
         ensure!(
-            matches!(entity_kind, "message" | "article"),
-            "entity_kind must be 'message' or 'article'"
+            matches!(entity_kind, "message" | "article" | "moment"),
+            "entity_kind must be 'message', 'article', or 'moment'"
         );
         let now = now_ms();
         let tx = self.conn.transaction()?;
@@ -996,12 +999,12 @@ impl ArchiveDb {
                 }
             }
             tx.execute("DELETE FROM messages WHERE id = ?1", [id])?;
-        } else {
-            let (ck, html, assets): (String, Option<String>, Option<String>) = tx
+        } else if entity_kind == "article" {
+            let (ck, html): (String, Option<String>) = tx
                 .query_row(
-                    "SELECT canonical_key, html_sha256, assets_json FROM articles WHERE id = ?1",
+                    "SELECT canonical_key, html_sha256 FROM articles WHERE id = ?1",
                     [id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?
                 .ok_or_else(|| anyhow!("article {id} not found"))?;
@@ -1009,24 +1012,42 @@ impl ArchiveDb {
             if let Some(h) = html {
                 candidate_blobs.insert(h);
             }
-            if let Some(ajson) = assets {
-                if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&ajson) {
-                    for v in map.into_values() {
-                        if objects::validate_sha256(&v).is_ok() {
-                            candidate_blobs.insert(v);
-                        }
-                    }
+            for sha in load_article_assets_tx(&tx, id)?.into_values() {
+                if objects::validate_sha256(&sha).is_ok() {
+                    candidate_blobs.insert(sha);
                 }
             }
             tx.execute("DELETE FROM articles WHERE id = ?1", [id])?;
+        } else {
+            record_key = tx
+                .query_row("SELECT tid FROM moments WHERE id = ?1", [id], |r| r.get(0))
+                .optional()?
+                .ok_or_else(|| anyhow!("moment {id} not found"))?;
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT blob_sha256 FROM moment_media WHERE moment_id = ?1",
+                )?;
+                let mut rows = stmt.query([id])?;
+                while let Some(r) = rows.next()? {
+                    let s: String = r.get(0)?;
+                    if objects::validate_sha256(&s).is_ok() {
+                        candidate_blobs.insert(s);
+                    }
+                }
+            }
+            tx.execute("DELETE FROM moments WHERE id = ?1", [id])?;
         }
 
+        tx.execute(
+            "DELETE FROM entity_tags WHERE entity_kind = ?1 AND entity_id = ?2",
+            params![entity_kind, id],
+        )?;
         enqueue_dirty_tx(&tx, entity_kind, id, "delete")?;
         if block_rescan {
             insert_blocklist_tx(&tx, entity_kind, &record_key, now)?;
         }
 
-        // Check ALL 6 blob reference sites before deleting any physical file!
+        // Check ALL 8 blob reference sites before deleting any physical file!
         let mut deleted_blobs = Vec::new();
         for sha in candidate_blobs {
             if blob_ref_count_tx(&tx, &sha)? == 0 {

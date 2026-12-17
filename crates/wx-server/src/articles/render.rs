@@ -121,7 +121,6 @@ struct ArticleRow {
     capture_state: String,
     html_sha256: Option<String>,
     body_text: String,
-    assets_json: Option<String>,
     note: Option<String>,
     tags_json: Option<String>,
     updated_ms: i64,
@@ -148,7 +147,7 @@ where
         .conn()
         .query_row(
             "SELECT canonical_key, canonical_url, publisher_id, publisher_name, title, author,
-                    published_ts, captured_ms, capture_state, html_sha256, body_text, assets_json,
+                    published_ts, captured_ms, capture_state, html_sha256, body_text,
                     note, tags_json, updated_ms
              FROM articles WHERE id = ?1",
             [article_id],
@@ -165,21 +164,16 @@ where
                     capture_state: r.get(8)?,
                     html_sha256: r.get(9)?,
                     body_text: r.get(10)?,
-                    assets_json: r.get(11)?,
-                    note: r.get(12)?,
-                    tags_json: r.get(13)?,
-                    updated_ms: r.get(14)?,
+                    note: r.get(11)?,
+                    tags_json: r.get(12)?,
+                    updated_ms: r.get(13)?,
                 })
             },
         )
         .optional()?
         .ok_or_else(|| anyhow!("article {article_id} not found"))?;
 
-    let assets: BTreeMap<String, String> = row
-        .assets_json
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_default();
+    let assets = db.article_assets_map(article_id)?;
 
     let cache_key = (article_id, row.updated_ms);
     let (safe_html, missing_images) = if let Some(hit) = get_cached(cache_key) {

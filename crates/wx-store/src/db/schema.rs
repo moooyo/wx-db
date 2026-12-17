@@ -419,6 +419,14 @@ CREATE TABLE local_ops (
     val        TEXT NOT NULL,
     updated_ms INTEGER NOT NULL
 ) STRICT;
+
+CREATE TABLE entity_tags (
+    entity_kind TEXT NOT NULL CHECK (entity_kind IN ('message', 'article', 'moment')),
+    entity_id   INTEGER NOT NULL,
+    tag         TEXT NOT NULL,
+    PRIMARY KEY (entity_kind, entity_id, tag)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX idx_entity_tags_tag ON entity_tags (tag, entity_kind, entity_id);
 "#;
 
 
@@ -443,6 +451,12 @@ pub(super) fn ensure_extensions(conn: &mut Connection) -> Result<()> {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         migrate_to_v5(&tx)?;
         tx.pragma_update(None, "user_version", 5)?;
+        tx.commit()?;
+    }
+    if cur_ver < 6 {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        migrate_to_v6(&tx)?;
+        tx.pragma_update(None, "user_version", 6)?;
         tx.commit()?;
     }
     Ok(())
@@ -925,6 +939,99 @@ pub(super) fn migrate_to_v5(tx: &Transaction<'_>) -> Result<()> {
              updated_ms INTEGER NOT NULL
          ) STRICT;",
     )?;
+    Ok(())
+}
+
+pub(super) fn migrate_to_v6(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS entity_tags (
+             entity_kind TEXT NOT NULL CHECK (entity_kind IN ('message', 'article', 'moment')),
+             entity_id   INTEGER NOT NULL,
+             tag         TEXT NOT NULL,
+             PRIMARY KEY (entity_kind, entity_id, tag)
+         ) STRICT, WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS idx_entity_tags_tag
+             ON entity_tags (tag, entity_kind, entity_id);",
+    )?;
+
+    // 1. Backfill normalized `entity_tags` from legacy `tags_json` columns across all 3 entities.
+    for (kind, table) in [
+        ("message", "messages"),
+        ("article", "articles"),
+        ("moment", "moments"),
+    ] {
+        let rows: Vec<(i64, String)> = {
+            let mut st = tx.prepare(&format!(
+                "SELECT id, tags_json FROM {table} WHERE tags_json IS NOT NULL AND tags_json != ''"
+            ))?;
+            let out = st
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            out
+        };
+        for (id, raw) in rows {
+            if let Ok(arr) = serde_json::from_str::<Vec<String>>(&raw) {
+                sync_entity_tags_tx(tx, kind, id, &arr)?;
+            }
+        }
+    }
+
+    // 2. Ensure `article_assets` is populated from any legacy `articles.assets_json`, then clear
+    //    the shadow `assets_json` column so `article_assets` is the sole source of truth.
+    let art_rows: Vec<(i64, String)> = {
+        let mut st = tx.prepare(
+            "SELECT id, assets_json FROM articles
+             WHERE assets_json IS NOT NULL AND assets_json != '' AND assets_json != '{}'",
+        )?;
+        let out = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        out
+    };
+    for (art_id, raw) in art_rows {
+        if let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&raw) {
+            if !map.is_empty() {
+                let mut existing = load_article_assets_tx(tx, art_id)?;
+                for (k, v) in map {
+                    existing.entry(k).or_insert(v);
+                }
+                sync_article_assets_tx(tx, art_id, &existing)?;
+            }
+        }
+    }
+    tx.execute(
+        "UPDATE articles SET assets_json = NULL WHERE assets_json IS NOT NULL",
+        [],
+    )?;
+
+    // 3. Compress any remaining legacy inline `messages.raw_json` rows into `message_raw.raw_zstd`
+    //    and clear inline `messages.raw_json` so `message_raw` is the sole cold raw-JSON store.
+    let legacy_raws: Vec<(i64, String)> = {
+        let mut st = tx.prepare(
+            "SELECT m.id, m.raw_json
+             FROM messages m
+             LEFT JOIN message_raw mr ON mr.message_id = m.id
+             WHERE m.raw_json != '' AND m.raw_json != '{}' AND mr.message_id IS NULL",
+        )?;
+        let out = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        out
+    };
+    if !legacy_raws.is_empty() {
+        let mut ins = tx.prepare(
+            "INSERT OR IGNORE INTO message_raw (message_id, raw_zstd) VALUES (?1, ?2)",
+        )?;
+        for (mid, raw) in legacy_raws {
+            let zst = compress_raw_json(&raw)?;
+            ins.execute(params![mid, zst])?;
+        }
+    }
+    tx.execute(
+        "UPDATE messages SET raw_json = '' WHERE raw_json != ''",
+        [],
+    )?;
+
     Ok(())
 }
 

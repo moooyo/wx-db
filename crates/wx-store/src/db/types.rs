@@ -110,6 +110,8 @@ pub struct MessageRow {
     pub forwarded_json: Option<String>,
     pub note: Option<String>,
     pub tags_json: Option<String>,
+    #[serde(skip_serializing)]
+    pub meta_json: Option<String>,
     pub attachments: Vec<AttachmentRow>,
 }
 
