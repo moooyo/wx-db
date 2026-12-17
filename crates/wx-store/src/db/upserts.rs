@@ -352,7 +352,18 @@ pub(super) fn update_blob_enrichment_tx(
     enrich_model: Option<&str>,
     enqueue_dirty: bool,
 ) -> Result<usize> {
-    let changes = {
+    let search_changed = enqueue_dirty
+        && (ocr_text.is_some() || transcript_text.is_some())
+        && tx
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM blobs WHERE sha256 = ?1
+                 AND (ocr_text IS NOT COALESCE(?2, ocr_text)
+                      OR transcript_text IS NOT COALESCE(?3, transcript_text)))",
+            )?
+            .query_row(params![sha256, ocr_text, transcript_text], |r| {
+                r.get::<_, bool>(0)
+            })?;
+    {
         let mut stmt = tx.prepare_cached(
             "UPDATE blobs SET
                ocr_text = COALESCE(?2, ocr_text),
@@ -373,25 +384,20 @@ pub(super) fn update_blob_enrichment_tx(
             transcript_text,
             transcript_segments_json,
             enrich_model
-        ])?
-    };
-    if !enqueue_dirty || changes == 0 {
+        ])?;
+    }
+    if !search_changed {
         return Ok(0);
     }
-    // Mark every message referencing this blob dirty so Tantivy picks up OCR/transcript.
-    let ids: Vec<i64> = {
-        let mut stmt = tx.prepare_cached(
-            "SELECT DISTINCT message_id FROM message_attachments WHERE blob_sha256 = ?1",
-        )?;
-        let rows = stmt
-            .query_map([sha256], |r| r.get(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows
-    };
-    for id in &ids {
-        enqueue_dirty_tx(tx, "message", *id, "upsert")?;
-    }
-    Ok(ids.len())
+    // Timing and model metadata are read from SQLite, not indexed by Tantivy.
+    Ok(tx.prepare_cached(
+        "INSERT INTO index_dirty (entity_kind, entity_id, op)
+         SELECT DISTINCT 'message', a.message_id, 'upsert'
+         FROM message_attachments a
+         WHERE a.blob_sha256 = ?1
+         ON CONFLICT(entity_kind, entity_id) DO UPDATE SET op = excluded.op
+         WHERE index_dirty.op IS NOT excluded.op",
+    )?.execute([sha256])?)
 }
 
 /// Count completed `empty` outcomes in `enrich_attempts` for present blobs that still have NULL
@@ -2258,25 +2264,40 @@ pub(super) fn sync_moment_media_tx(
     moment_id: i64,
     media_json: Option<&str>,
 ) -> Result<()> {
-    tx.execute(
-        "DELETE FROM moment_media WHERE moment_id = ?1",
-        [moment_id],
-    )?;
-    let Some(raw) = media_json else {
-        return Ok(());
-    };
-    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return Ok(());
-    };
-    let mut stmt = tx.prepare_cached(
-        "INSERT OR REPLACE INTO moment_media (moment_id, idx, blob_sha256)
-         SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM blobs WHERE sha256 = ?3)",
-    )?;
+    let items = media_json
+        .and_then(|raw| serde_json::from_str::<Vec<serde_json::Value>>(raw).ok())
+        .unwrap_or_default();
+    let mut exists = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM blobs WHERE sha256 = ?1)")?;
+    let mut wanted = BTreeMap::new();
     for (idx, item) in items.iter().enumerate() {
-        if let Some(sha) = item.get("blob_sha256").and_then(|v| v.as_str()) {
-            if sha.len() == 64 {
-                stmt.execute(params![moment_id, idx as i64, sha])?;
+        if let Some(sha) = item
+            .get("blob_sha256")
+            .and_then(|v| v.as_str())
+            .filter(|s| s.len() == 64)
+        {
+            if exists.query_row([sha], |r| r.get::<_, bool>(0))? {
+                wanted.insert(idx as i64, sha);
             }
+        }
+    }
+    let existing: BTreeMap<i64, String> = {
+        let mut stmt = tx
+            .prepare_cached("SELECT idx, blob_sha256 FROM moment_media WHERE moment_id = ?1")?;
+        let rows = stmt.query_map([moment_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let mut delete =
+        tx.prepare_cached("DELETE FROM moment_media WHERE moment_id = ?1 AND idx = ?2")?;
+    for idx in existing.keys().filter(|idx| !wanted.contains_key(idx)) {
+        delete.execute(params![moment_id, idx])?;
+    }
+    let mut upsert = tx.prepare_cached(
+        "INSERT INTO moment_media (moment_id, idx, blob_sha256) VALUES (?1, ?2, ?3)
+         ON CONFLICT(moment_id, idx) DO UPDATE SET blob_sha256 = excluded.blob_sha256",
+    )?;
+    for (idx, sha) in wanted {
+        if existing.get(&idx).map(String::as_str) != Some(sha) {
+            upsert.execute(params![moment_id, idx, sha])?;
         }
     }
     Ok(())

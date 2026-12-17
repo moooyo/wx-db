@@ -239,6 +239,86 @@ mod sysmsg_tests {
     }
 
     #[test]
+    fn enrichment_metadata_does_not_enqueue_search() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(dir.path(), "personal")?;
+        db.conn().execute_batch(
+            "INSERT INTO messages (id, msg_key, room_id, sender, msg_type, sent_ts,
+                                   sort_seq, raw_json, updated_ms)
+             VALUES (1, 'sample', 'room', 'sender', 34, 1, 1, '', 1);
+             INSERT INTO blobs (sha256, bytes, transcript_text, first_seen_ms)
+             VALUES ('blob', 1, 'original', 1);
+             INSERT INTO message_attachments (message_id, slot, role, blob_sha256)
+             VALUES (1, 'voice', 'voice', 'blob'), (1, 'copy', 'voice', 'blob');",
+        )?;
+        let segments = r#"[{"text":"original","start_ms":200}]"#;
+        let before = db.conn().total_changes();
+        assert_eq!(
+            db.update_blob_enrichment("blob", None, Some("original"), Some(segments), Some("model"))?,
+            0
+        );
+        assert_eq!(db.conn().total_changes() - before, 1);
+        let message = db.get_message_by_id(1)?.unwrap();
+        assert_eq!(
+            message.attachments[0].transcript_segments_json.as_deref(),
+            Some(segments)
+        );
+        assert_eq!(message.attachments[0].enrich_model.as_deref(), Some("model"));
+        assert!(!crate::search::has_pending_messages(&db)?);
+        assert_eq!(
+            db.update_blob_enrichment("blob", None, Some("revised"), None, None)?,
+            1
+        );
+        assert_eq!(
+            db.update_blob_enrichment("blob", Some("caption"), None, None, None)?,
+            0
+        );
+        assert_eq!(crate::search::sync_dirty(&db)?, 1);
+        let response = crate::search::search_messages(
+            &db,
+            &crate::search::MessageSearchQuery {
+                text: "revised".into(),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(response.total, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn moment_media_sync_changes_only_affected_slots() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(dir.path(), "personal")?;
+        db.conn().execute(
+            "INSERT INTO moments (id, tid, author, posted_ts, raw_xml, updated_ms)
+             VALUES (1, 'moment', 'sender', 1, '', 1)",
+            [],
+        )?;
+        let (a, b, c) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+        let tx = db.conn.transaction()?;
+        for sha in [&a, &b, &c] {
+            tx.execute("INSERT INTO blobs (sha256, bytes, first_seen_ms) VALUES (?1, 0, 1)", [sha])?;
+        }
+        let initial = serde_json::json!([
+            {"blob_sha256": a, "url": "old"}, {"blob_sha256": b}, {"blob_sha256": c}
+        ]).to_string();
+        sync_moment_media_tx(&tx, 1, Some(&initial))?;
+        let before = tx.total_changes();
+        let changed = serde_json::json!([
+            {"blob_sha256": a, "url": "new"}, {"blob_sha256": c}
+        ]).to_string();
+        sync_moment_media_tx(&tx, 1, Some(&changed))?;
+        assert_eq!(tx.total_changes() - before, 2);
+        assert_eq!(blob_ref_count_tx(&tx, &a)?, 1);
+        assert_eq!(blob_ref_count_tx(&tx, &b)?, 0);
+        assert_eq!(blob_ref_count_tx(&tx, &c)?, 1);
+        sync_moment_media_tx(&tx, 1, Some(&changed))?;
+        assert_eq!(tx.total_changes() - before, 2);
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[test]
     fn attachment_display_metadata_does_not_enqueue_search() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let mut db = ArchiveDb::init(tmp.path(), "personal")?;
