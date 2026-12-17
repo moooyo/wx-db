@@ -609,7 +609,7 @@ async fn purged_blobs_cannot_resurrect_via_sync_and_ord_maps_stay_fresh() -> Res
         })])?;
         db.purge_blob(&purged_sha, "privacy", true)?;
         assert!(!objects::object_path(db.paths(), &purged_sha)?.exists());
-        search::rebuild(&mut db)?;
+        search::rebuild(&db)?;
     }
 
     let (addr, server_handle) = spawn_server(

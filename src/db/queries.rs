@@ -1255,8 +1255,9 @@ impl ArchiveDb {
             }
         }
 
+        type TransferDbRow = (String, Option<String>, Option<String>, Option<i64>);
         for m in candidates {
-            let db_hit: Option<(String, Option<String>, Option<String>, Option<i64>)> = m
+            let db_hit: Option<TransferDbRow> = m
                 .server_id
                 .and_then(|sid| {
                     by_room_srv
@@ -1903,13 +1904,6 @@ impl ArchiveDb {
         })
     }
 
-    /// Paginated media/files/links belonging to a conversation for the chat InfoPane (B-6).
-    ///
-    /// Optional `sender` filter:
-    /// - `None` / `""` / `"all"` -> all senders
-    /// - `"self"` / `"me"` -> outgoing messages sent by the archive owner (`m.outgoing != 0`)
-    /// - `"other"` -> incoming messages (`m.outgoing = 0`)
-    /// - any other handle -> exact match on `m.sender`
     /// O(1) lookup of a conversation's latest message timestamp from `room_stats` for cache freshness.
     pub fn room_last_ts(&self, room_id: &str) -> Result<i64> {
         Ok(self
@@ -2102,10 +2096,8 @@ impl ArchiveDb {
                     items.iter().map(|it| it.message_id.into()).collect();
                 let mut ast = self.conn.prepare(&art_sql)?;
                 let mut arows = ast.query(rusqlite::params_from_iter(id_params.iter()))?;
-                let mut art_by_msg: BTreeMap<
-                    i64,
-                    (i64, Option<String>, Option<String>, Option<String>),
-                > = BTreeMap::new();
+                type ArticleSummaryRow = (i64, Option<String>, Option<String>, Option<String>);
+                let mut art_by_msg: BTreeMap<i64, ArticleSummaryRow> = BTreeMap::new();
                 while let Some(r) = arows.next()? {
                     let mid: i64 = r.get(0)?;
                     art_by_msg.entry(mid).or_insert((
@@ -2281,7 +2273,8 @@ impl ArchiveDb {
         room_id: &str,
         kind: &str,
     ) -> Result<RoomMediaSendersPage> {
-        let mut raw: Vec<(String, bool, String, Option<String>, Option<String>, usize)> = Vec::new();
+        type RawMediaSender = (String, bool, String, Option<String>, Option<String>, usize);
+        let mut raw: Vec<RawMediaSender> = Vec::new();
         if kind == "link" || kind == "article" {
             let mut stmt = self.conn.prepare(
                 "WITH link_msgs(id, sender, outgoing) AS (

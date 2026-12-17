@@ -1176,8 +1176,8 @@ mod sysmsg_tests {
             lmap.get(&video_row.id).and_then(|m| m.source.as_deref()),
             Some("ExampleApp")
         );
-        assert!(lmap.get(&stub_row.id).is_none());
-        assert!(lmap.get(&art_row.id).is_none());
+        assert!(!lmap.contains_key(&stub_row.id));
+        assert!(!lmap.contains_key(&art_row.id));
         assert!(amap.contains_key(&art_row.id));
 
         // InfoPane "link" tab hydration
@@ -1463,7 +1463,7 @@ mod sysmsg_tests {
         let mrefs = db.blob_refs(&mom_sha)?;
         assert_eq!(mrefs.len(), 1);
         assert_eq!(mrefs[0].kind, "moment");
-        let batch_refs = db.blob_refs_batch(&[mom_sha.clone()])?;
+        let batch_refs = db.blob_refs_batch(std::slice::from_ref(&mom_sha))?;
         assert_eq!(batch_refs.get(&mom_sha).map(Vec::len), Some(1));
 
         // 3. Simulate a v3 database (drop v4 child tables & set user_version = 3) and confirm

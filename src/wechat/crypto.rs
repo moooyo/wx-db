@@ -80,9 +80,9 @@ pub fn open_wal_reader_retry(
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to open {}", db_path.display())))
 }
 
-fn scan_committed_wal_for_vfs(
-    wal_path: &Path,
-) -> Result<Option<(File, HashMap<u32, u64>, Option<u32>)>> {
+type WalVfsScan = (File, HashMap<u32, u64>, Option<u32>);
+
+fn scan_committed_wal_for_vfs(wal_path: &Path) -> Result<Option<WalVfsScan>> {
     use crate::wechat::wal_btree::wal_checksum;
     use std::io::BufReader;
 

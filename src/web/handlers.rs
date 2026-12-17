@@ -344,21 +344,7 @@ pub(super) async fn api_search(
                 v.facets
                     .sender
                     .retain(|k, _| !k.ends_with("@chatroom") && !k.ends_with("@im.chatroom"));
-                let hits: Vec<WebSearchHit> = v
-                    .hits
-                    .into_iter()
-                    .map(|h| {
-                        let (sender_name, sender_avatar) = resolve_contact(&cmap, &h.sender);
-                        let (room_title, room_avatar) = resolve_contact(&cmap, &h.room_id);
-                        WebSearchHit {
-                            hit: h,
-                            sender_name,
-                            sender_avatar,
-                            room_title,
-                            room_avatar,
-                        }
-                    })
-                    .collect();
+                let hits = hydrate_search_hits(v.hits, &cmap);
                 let mut facet_titles: HashMap<String, String> = HashMap::new();
                 if !skip_facets {
                     let mut top_rooms: Vec<(&String, usize)> =
@@ -1802,6 +1788,7 @@ pub(super) fn classify_transfer_direction(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn enrich_messages(
     rows: Vec<MessageRow>,
     cmap: &HashMap<String, (String, Option<String>)>,
@@ -1829,14 +1816,12 @@ pub(super) fn enrich_messages(
                     if info.kind == "transfer" {
                         let is_group = crate::db::is_group_room_id(&msg.room_id);
                         let effective_payer = info.payer.as_deref();
-                        let effective_receiver = info.receiver.as_deref().or_else(|| {
-                            if is_group {
-                                None
-                            } else if msg.outgoing {
-                                Some(msg.room_id.as_str())
-                            } else {
-                                self_wxid
-                            }
+                        let effective_receiver = info.receiver.as_deref().or(if is_group {
+                            None
+                        } else if msg.outgoing {
+                            Some(msg.room_id.as_str())
+                        } else {
+                            self_wxid
                         });
                         let (direction, payer_is_self, receiver_is_self) =
                             classify_transfer_direction(

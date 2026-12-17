@@ -180,7 +180,7 @@ fn decode_sns_file(
 ) -> Option<Vec<u8>> {
     let md = fs::metadata(fp).ok()?;
     let len = md.len();
-    if len < 16 || len > 64 * 1024 * 1024 {
+    if !(16..=64 * 1024 * 1024).contains(&len) {
         return None;
     }
     let raw = fs::read(fp).ok()?;

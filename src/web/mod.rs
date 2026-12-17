@@ -190,9 +190,11 @@ impl ReadPool {
     }
 }
 
+type ArticleHtmlLruEntry = ((i64, i64), (String, usize));
+
 /// Small in-memory LRU cache for sanitized offline article HTML `(article_id, updated_ms) -> (safe_html, missing_images)`.
 struct ArticleHtmlLru {
-    entries: Mutex<VecDeque<((i64, i64), (String, usize))>>,
+    entries: Mutex<VecDeque<ArticleHtmlLruEntry>>,
 }
 
 impl ArticleHtmlLru {
@@ -807,21 +809,22 @@ impl WebState {
                 // Precompute lowercase searchable text separated by NUL bytes so per-keystroke
                 // filtering performs zero heap allocations.
                 let mut hay = String::new();
-                for piece in [
+                for s in [
                     room_title.as_deref(),
                     payer_name.as_deref(),
                     receiver_name.as_deref(),
                     counterpart_name.as_deref(),
                     t.memo.as_deref(),
                     t.amount.as_deref(),
-                ] {
-                    if let Some(s) = piece {
-                        if !s.is_empty() {
-                            if !hay.is_empty() {
-                                hay.push('\0');
-                            }
-                            hay.push_str(&s.to_lowercase());
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if !s.is_empty() {
+                        if !hay.is_empty() {
+                            hay.push('\0');
                         }
+                        hay.push_str(&s.to_lowercase());
                     }
                 }
                 CachedTransferEntry {

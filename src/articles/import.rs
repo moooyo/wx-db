@@ -61,11 +61,8 @@ pub fn import_bytes(
 ) -> Result<ArticleImportReport> {
     // Parse and validate BEFORE writing anything to `objects/` so malformed, captcha, or notice
     // inputs never leak orphan blobs on disk.
-    let (html_bytes, container_location, mhtml_parts): (
-        Cow<'_, [u8]>,
-        Option<String>,
-        HashMap<String, Vec<u8>>,
-    ) = if is_mhtml {
+    type ParsedContainer<'a> = (Cow<'a, [u8]>, Option<String>, HashMap<String, Vec<u8>>);
+    let (html_bytes, container_location, mhtml_parts): ParsedContainer<'_> = if is_mhtml {
         let pkg = mhtml::parse(raw)?;
         let mut parts_by_loc: HashMap<String, Vec<u8>> = HashMap::new();
         let mut counts: HashMap<String, usize> = HashMap::new();

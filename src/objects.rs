@@ -759,7 +759,7 @@ mod tests {
         let (sha1, _) = tracker.put_bytes_staged(&paths, b"already-in-objects")?;
         tracker.flush(&paths)?;
 
-        let res = install_batch_from_incoming(&paths, &[sha1.clone()])?;
+        let res = install_batch_from_incoming(&paths, std::slice::from_ref(&sha1))?;
         assert_eq!(res.present.get(&sha1), Some(&18));
         assert_eq!(
             res.newly_installed, 0,
