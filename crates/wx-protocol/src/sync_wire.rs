@@ -103,6 +103,7 @@ where
             continue;
         }
         if trimmed == "E" {
+            ensure!(line.ends_with('\n'), "incomplete ingest-stream end marker");
             saw_end = true;
             break;
         }

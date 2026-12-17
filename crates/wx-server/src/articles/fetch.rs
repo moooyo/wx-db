@@ -94,6 +94,7 @@ struct PendingRow {
 struct FetchBatchOutcome {
     report: FetchReport,
     batch_records: Vec<IngestRecord>,
+    synced_objects: objects::ConfirmedObjects,
     /// `(article_id, Some((capture_state, new_attempts))` to backoff, or `None` to clear.
     backoff_updates: Vec<(i64, Option<(String, i64)>)>,
     has_searchable_changes: bool,
@@ -321,11 +322,12 @@ async fn execute_fetch_batch(
         }
     }
 
-    flush_tracker(paths, &tracker).await?;
+    let synced_objects = flush_tracker(paths, &tracker).await?;
 
     Ok(FetchBatchOutcome {
         report,
         batch_records,
+        synced_objects,
         backoff_updates,
         has_searchable_changes,
     })
@@ -333,7 +335,7 @@ async fn execute_fetch_batch(
 
 fn commit_fetch_batch(db: &mut ArchiveDb, outcome: FetchBatchOutcome) -> Result<FetchReport> {
     if !outcome.batch_records.is_empty() {
-        db.ingest_batch(&outcome.batch_records)?;
+        db.ingest_batch_with_synced_objects(&outcome.batch_records, outcome.synced_objects)?;
     }
 
     if !outcome.backoff_updates.is_empty() {
@@ -404,14 +406,14 @@ async fn stage_blob(
 async fn flush_tracker(
     paths: &ArchivePaths,
     tracker: &Arc<Mutex<objects::BatchSyncTracker>>,
-) -> Result<()> {
+) -> Result<objects::ConfirmedObjects> {
     let paths = paths.clone();
     let tracker = Arc::clone(tracker);
-    tokio::task::spawn_blocking(move || -> Result<()> {
+    tokio::task::spawn_blocking(move || {
         let mut guard = tracker
             .lock()
             .map_err(|_| anyhow!("batch sync tracker mutex poisoned"))?;
-        guard.flush(&paths)
+        guard.flush_confirmed(&paths)
     })
     .await
     .context("batch sync flush task panicked")?

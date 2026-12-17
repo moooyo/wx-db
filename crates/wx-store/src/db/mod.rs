@@ -430,6 +430,15 @@ impl ArchiveDb {
 
     /// Apply a batch of records with monotonic upsert semantics in a single SQLite transaction.
     pub fn ingest_batch(&mut self, records: &[IngestRecord]) -> Result<IngestStats> {
+        self.ingest_batch_with_synced_objects(records, objects::ConfirmedObjects::default())
+    }
+
+    /// Ingest a batch whose supplied objects have already passed the publication barrier.
+    pub fn ingest_batch_with_synced_objects(
+        &mut self,
+        records: &[IngestRecord],
+        objects::ConfirmedObjects(mut synced): objects::ConfirmedObjects,
+    ) -> Result<IngestStats> {
         let mut stats = IngestStats::default();
         if records.is_empty() {
             return Ok(stats);
@@ -486,7 +495,11 @@ impl ArchiveDb {
             candidate_shas.push(sha.clone());
         }
 
-        let install_res = objects::install_batch_from_incoming(&self.paths, &candidate_shas)?;
+        if candidate_shas.iter().any(|sha| !synced.contains(sha)) {
+            synced.extend(self.registered_present_blobs(&candidate_shas)?);
+        }
+        let install_res =
+            objects::install_batch_from_incoming(&self.paths, &candidate_shas, &synced)?;
         let installed_blobs = install_res.present;
         let newly_installed_from_incoming = install_res.newly_installed;
         stats.blobs_installed = installed_blobs.len();
@@ -1150,6 +1163,23 @@ impl ArchiveDb {
             out.push((sha, len as u64));
         }
         Ok(out)
+    }
+
+    /// Select already archived objects in one query; callers must still check the files exist.
+    pub fn registered_present_blobs(&self, shas: &[String]) -> Result<HashSet<String>> {
+        if shas.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT sha256 FROM blobs WHERE status = 'present'
+             AND sha256 IN (SELECT value FROM json_each(?1))",
+        )?;
+        let mut rows = stmt.query([serde_json::to_string(shas)?])?;
+        let mut present = HashSet::new();
+        while let Some(row) = rows.next()? {
+            present.insert(row.get(0)?);
+        }
+        Ok(present)
     }
 
     pub fn blob_status_and_len(&self, sha256: &str) -> Result<Option<(String, u64)>> {

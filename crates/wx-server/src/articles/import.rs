@@ -127,7 +127,7 @@ pub fn import_bytes(
     }
 
     // Flush container + all newly staged images in a single durability barrier before DB commit.
-    tracker.flush(db.paths())?;
+    let synced_objects = tracker.flush_confirmed(db.paths())?;
 
     // Best-effort pre-population of the cached extracted Document AST derivative.
     let _ = render::write_cached_article_doc(db.paths(), &container_sha, &doc);
@@ -138,22 +138,25 @@ pub fn import_bytes(
         .or_else(|| doc.byline.as_ref().and_then(|b| b.publisher.clone()))
         .unwrap_or_else(|| "manual".to_string());
 
-    db.ingest_batch(&[IngestRecord::Article(ArticleInput {
-        canonical_key: canonical_key.clone(),
-        publisher_id: pub_id,
-        publisher_name: doc.byline.as_ref().and_then(|b| b.publisher.clone()),
-        title: doc.title.clone(),
-        author: doc.byline.as_ref().and_then(|b| b.author.clone()),
-        published_ts: None,
-        canonical_url,
-        capture_state: capture_state.to_string(),
-        html_sha256: Some(container_sha.clone()),
-        body_text: doc.plain_text(),
-        assets: assets.clone(),
-        force,
-        ref_msg_key: None,
-        ref_item_index: 0,
-    })])?;
+    db.ingest_batch_with_synced_objects(
+        &[IngestRecord::Article(ArticleInput {
+            canonical_key: canonical_key.clone(),
+            publisher_id: pub_id,
+            publisher_name: doc.byline.as_ref().and_then(|b| b.publisher.clone()),
+            title: doc.title.clone(),
+            author: doc.byline.as_ref().and_then(|b| b.author.clone()),
+            published_ts: None,
+            canonical_url,
+            capture_state: capture_state.to_string(),
+            html_sha256: Some(container_sha.clone()),
+            body_text: doc.plain_text(),
+            assets: assets.clone(),
+            force,
+            ref_msg_key: None,
+            ref_item_index: 0,
+        })],
+        synced_objects,
+    )?;
     let has_dirty: bool = db.conn().query_row(
         "SELECT EXISTS(SELECT 1 FROM index_dirty LIMIT 1)",
         [],

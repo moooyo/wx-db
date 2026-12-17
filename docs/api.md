@@ -28,12 +28,12 @@ The Vite + Preact SPA is embedded directly into the `wx-db` binary at compile ti
 ### Sync Ingestion Endpoints (`/api/sync/*`)
 
 - **`GET /api/sync/status`** — Archive summary counts (same schema as `GET /api/status`) for collector health checks.
-- **`POST /api/sync/blobs/missing`** — Body: `{"sha256": ["<64-hex>", ...]}` (up to 10,000 hashes). Returns `{"missing": [...]}` listing digests absent from `objects/`.
-- **`PUT /api/sync/blobs/{sha256}`** — Streaming single-blob upload (up to 256 MiB; clients use it for blobs `<= 16 MiB`). Verifies SHA-256 on the fly (`422` on mismatch) and atomically installs into `objects/<xx>/<sha256>`.
+- **`POST /api/sync/blobs/missing`** — Body: `{"sha256": ["<64-hex>", ...]}` (up to 10,000 hashes). Returns `{"missing": [...]}` listing digests absent from `objects/`. Confirms durability before reusing files not yet registered in the archive.
+- **`PUT /api/sync/blobs/{sha256}`** — Streaming single-blob upload (up to 256 MiB; clients use it for blobs `<= 16 MiB`). Verifies SHA-256 on the fly (`422` on mismatch) and confirms the immutable object in `objects/<xx>/<sha256>` before replying.
 - **`POST /api/sync/uploads`** — Init/resume a chunked upload (`{"sha256": "<64-hex>", "total_bytes": 123456789}`). Returns `{"status": "uploading"|"complete", "offset": <bytes>, "chunk_size": 8388608}`.
-- **`PATCH /api/sync/uploads/{sha256}`** — Append the next chunk (`X-Upload-Offset: <u64>`, optional `X-Chunk-Sha256: <64-hex>`). Returns `409 Conflict` with `{"expected_offset": <u64>}` if the offset is stale.
-- **`POST /api/sync/uploads/{sha256}/complete`** — Verifies full SHA-256 of the reassembled `.part` file and atomically renames it into `objects/<xx>/<sha256>`.
-- **`POST /api/sync/ingest-stream`** (optional `?no_index=1`) — Framed binary stream (`B <sha256> <len>\n<bytes>\n`, `R <len>\n<json>\n`, mandatory terminator `E\n`). Refuses partial commit (`400`) if `E\n` is missing; commits atomically via the Single-Writer Actor.
+- **`PATCH /api/sync/uploads/{sha256}`** — Append the next chunk (`X-Upload-Offset: <u64>`, optional `X-Chunk-Sha256: <64-hex>`). Returns `409 Conflict` with `{"expected_offset": <u64>}` if the offset is stale. Offsets report staging progress, not durable publication.
+- **`POST /api/sync/uploads/{sha256}/complete`** — Verifies the reassembled `.part` file and durably installs the object without copying the payload or overwriting another verified object.
+- **`POST /api/sync/ingest-stream`** (optional `?no_index=1`) — Framed binary stream (`B <sha256> <len>\n<bytes>\n`, `R <len>\n<json>\n`, mandatory terminator `E\n`). Stages blobs privately until the complete stream is accepted, then syncs the objects before committing records via the Single-Writer Actor.
 - **`POST /api/sync/batch`** (optional `?no_index=1`) — Commits JSONL (`application/x-ndjson`, optional `Content-Encoding: zstd`) or JSON (`{"records": [...]}`) records via the Single-Writer Actor after blobs are uploaded.
 
 - **`POST /api/auth/login`** — Body: `{"token": "<token>"}`. Verifies the token and sets an `HttpOnly; SameSite=Strict` `wx_db_token` cookie (30 days; rate-limited after 10 failures/min).

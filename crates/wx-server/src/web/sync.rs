@@ -76,6 +76,7 @@ pub(super) async fn api_sync_blobs_missing(
     run_blocking(move || {
         let blocked = db.blocked_blob_filter().unwrap_or_default();
         let mut missing = Vec::new();
+        let mut found = Vec::new();
         for sha in &body.sha256 {
             let lower = sha.trim().to_ascii_lowercase();
             let Ok(dst) = objects::object_path(&paths, &lower) else {
@@ -86,38 +87,39 @@ pub(super) async fn api_sync_blobs_missing(
                     .into_response();
             };
             // Never ask clients to re-upload purged or blocklisted blobs.
-            if !blocked.is_blocked(&lower) && !dst.exists() {
-                missing.push(lower);
+            if !blocked.is_blocked(&lower) {
+                match dst.try_exists() {
+                    Ok(true) => found.push(lower),
+                    Ok(false) => missing.push(lower),
+                    Err(e) => return err_resp(e.into()),
+                }
             }
+        }
+        let registered = match db.registered_present_blobs(&found) {
+            Ok(registered) => registered,
+            Err(e) => return err_resp(e),
+        };
+        let unconfirmed = found
+            .iter()
+            .filter(|sha| !registered.contains(*sha))
+            .map(|sha| objects::object_path(&paths, sha))
+            .collect::<Result<Vec<_>>>();
+        if let Err(e) = unconfirmed.and_then(|files| objects::sync_object_files(&paths, &files)) {
+            return err_resp(e);
         }
         Json(serde_json::json!({ "missing": missing })).into_response()
     })
     .await
 }
 
-pub(super) struct TempPathGuard {
-    pub(super) path: Option<PathBuf>,
-}
-
-impl TempPathGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
-    }
-
-    fn path(&self) -> &std::path::Path {
-        self.path.as_deref().expect("temp path active")
-    }
-
-    fn disarm(&mut self) {
-        self.path = None;
-    }
-}
-
-impl Drop for TempPathGuard {
-    fn drop(&mut self) {
-        if let Some(p) = self.path.take() {
-            let _ = fs::remove_file(p);
+fn confirm_existing_upload(paths: &ArchivePaths, dst: PathBuf) -> Result<Option<u64>> {
+    match fs::metadata(&dst) {
+        Ok(meta) => {
+            objects::sync_object_files(paths, &[dst])?;
+            Ok(Some(meta.len()))
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -132,16 +134,21 @@ pub(super) async fn api_sync_blob_put(
         Err(e) => return (StatusCode::BAD_REQUEST, format!("{e}")).into_response(),
     };
     if tokio::fs::try_exists(&dst).await.unwrap_or(false) {
-        let len = tokio::fs::metadata(&dst)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0);
-        return Json(serde_json::json!({
-            "sha256": sha,
-            "bytes": len,
-            "existed": true,
-        }))
-        .into_response();
+        let paths = st.paths.clone();
+        let dst = dst.clone();
+        match tokio::task::spawn_blocking(move || confirm_existing_upload(&paths, dst)).await {
+            Ok(Ok(Some(len))) => {
+                return Json(serde_json::json!({
+                    "sha256": sha,
+                    "bytes": len,
+                    "existed": true,
+                }))
+                .into_response()
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => return err_resp(e),
+            Err(e) => return err_resp(e.into()),
+        }
     }
     if let Ok(db) = st.read_db().await {
         let sha_check = sha.clone();
@@ -164,17 +171,16 @@ pub(super) async fn api_sync_blob_put(
     if let Err(e) = tokio::fs::create_dir_all(&parent).await {
         return err_resp(e.into());
     }
-    let tmp_path = parent.join(format!(".put-{}.tmp", uuid::Uuid::new_v4()));
-    let mut tmp_file = match tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)
-        .await
+    let (tmp_file, tmp_path) = match tokio::task::spawn_blocking(move || {
+        tempfile::NamedTempFile::new_in(parent).map(|file| file.into_parts())
+    })
+    .await
     {
-        Ok(f) => f,
+        Ok(Ok(parts)) => parts,
+        Ok(Err(e)) => return err_resp(e.into()),
         Err(e) => return err_resp(e.into()),
     };
-    let mut tmp_guard = TempPathGuard::new(tmp_path);
+    let mut tmp_file = tokio::fs::File::from_std(tmp_file);
 
     let mut hasher = Sha256::new();
     let mut total: u64 = 0;
@@ -221,16 +227,11 @@ pub(super) async fn api_sync_blob_put(
         drop(tmp_file);
         return err_resp(e.into());
     }
-    let std_file = tmp_file.into_std().await;
+    drop(tmp_file.into_std().await);
     let paths_install = st.paths.clone();
     let sha_install = sha.clone();
-    let install_res = tokio::task::spawn_blocking(move || -> Result<bool> {
-        std_file.sync_all()?;
-        drop(std_file);
-        let existed = dst.exists();
-        objects::install_verified_blob_file(&paths_install, &sha_install, tmp_guard.path())?;
-        tmp_guard.disarm();
-        Ok(existed)
+    let install_res = tokio::task::spawn_blocking(move || {
+        objects::publish_verified_blob_temp(&paths_install, &sha_install, tmp_path)
     })
     .await;
 
@@ -276,17 +277,24 @@ pub(super) async fn api_sync_upload_init(
             .into_response();
     }
 
-    let lock = st.upload_lock(&sha);
-    let _guard = lock.lock().await;
+    let guard = st.upload_lock(&sha).lock_owned().await;
 
     if tokio::fs::try_exists(&dst).await.unwrap_or(false) {
-        return Json(serde_json::json!({
-            "status": "complete",
-            "sha256": sha,
-            "offset": body.total_bytes,
-            "chunk_size": sync_wire::UPLOAD_CHUNK_BYTES,
-        }))
-        .into_response();
+        let paths = st.paths.clone();
+        match tokio::task::spawn_blocking(move || confirm_existing_upload(&paths, dst)).await {
+            Ok(Ok(Some(_))) => {
+                return Json(serde_json::json!({
+                    "status": "complete",
+                    "sha256": sha,
+                    "offset": body.total_bytes,
+                    "chunk_size": sync_wire::UPLOAD_CHUNK_BYTES,
+                }))
+                .into_response()
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => return err_resp(e),
+            Err(e) => return err_resp(e.into()),
+        }
     }
     if let Ok(db) = st.read_db().await {
         let sha_check = sha.clone();
@@ -311,10 +319,9 @@ pub(super) async fn api_sync_upload_init(
     let sweep_paths = st.paths.clone();
     let total_bytes = body.total_bytes;
     let init_res = tokio::task::spawn_blocking(move || -> Result<u64> {
-        let _ = objects::maybe_sweep_stale_incoming(
-            &sweep_paths,
-            Duration::from_secs(7 * 24 * 3600),
-        );
+        let _guard = guard;
+        let _ =
+            objects::maybe_sweep_stale_incoming(&sweep_paths, Duration::from_secs(7 * 24 * 3600));
         if let Some(parent) = part_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -391,13 +398,13 @@ pub(super) async fn api_sync_upload_patch(
         }
     }
 
-    let lock = st.upload_lock(&sha);
-    let _guard = lock.lock().await;
+    let guard = st.upload_lock(&sha).lock_owned().await;
     let part_path = upload_part_path(&st.paths, &sha);
 
     let sha_bg = sha.clone();
     let patch_res =
         tokio::task::spawn_blocking(move || -> Result<std::result::Result<u64, u64>> {
+            let _guard = guard;
             if !part_path.exists() {
                 bail!("upload session not initialized for {sha_bg}");
             }
@@ -445,8 +452,7 @@ pub(super) async fn api_sync_upload_complete(
         Err(e) => return (StatusCode::BAD_REQUEST, format!("{e}")).into_response(),
     };
 
-    let lock = st.upload_lock(&sha);
-    let _guard = lock.lock().await;
+    let guard = st.upload_lock(&sha).lock_owned().await;
     let part_path = upload_part_path(&st.paths, &sha);
 
     if let Ok(db) = st.read_db().await {
@@ -470,11 +476,13 @@ pub(super) async fn api_sync_upload_complete(
 
     let sha_bg = sha.clone();
     let paths_bg = st.paths.clone();
-    let complete_res = tokio::task::spawn_blocking(
-        move || -> std::result::Result<u64, (StatusCode, String)> {
-            if dst.exists() {
+    let complete_res =
+        tokio::task::spawn_blocking(move || -> std::result::Result<u64, (StatusCode, String)> {
+            let _guard = guard;
+            let existing = confirm_existing_upload(&paths_bg, dst)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+            if let Some(len) = existing {
                 let _ = fs::remove_file(&part_path);
-                let len = fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
                 return Ok(len);
             }
             if !part_path.exists() {
@@ -492,9 +500,6 @@ pub(super) async fn api_sync_upload_complete(
                     format!("completed upload SHA-256 mismatch (expected {sha_bg}, got {actual})"),
                 ));
             }
-            File::open(&part_path)
-                .and_then(|f| f.sync_all())
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
             objects::install_verified_blob_file(&paths_bg, &sha_bg, &part_path)
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
             Ok(len)
@@ -554,6 +559,7 @@ fn decompress_zstd_bounded(raw: &[u8], max_bytes: usize, label: &str) -> Result<
 async fn commit_sync_records(
     st: &Arc<WebState>,
     records: Vec<IngestRecord>,
+    synced_objects: objects::ConfirmedObjects,
     no_index: bool,
     force_flush: bool,
 ) -> Result<(IngestStats, usize)> {
@@ -565,7 +571,7 @@ async fn commit_sync_records(
             let stats = if records.is_empty() {
                 IngestStats::default()
             } else {
-                db.ingest_batch(&records)?
+                db.ingest_batch_with_synced_objects(&records, synced_objects)?
             };
             let indexed = if !no_index && !records.is_empty() {
                 if st_w.should_flush_search_now(records_len, force_flush) {
@@ -587,11 +593,17 @@ async fn commit_sync_records(
     Ok((stats, indexed))
 }
 
+struct StagedIngest {
+    blobs_received: usize,
+    records: Vec<IngestRecord>,
+    synced_objects: objects::ConfirmedObjects,
+}
+
 fn stage_ingest_stream<R: std::io::BufRead, F: Fn(&str) -> bool>(
     r: R,
     paths: &ArchivePaths,
     is_blocked: F,
-) -> Result<(usize, Vec<IngestRecord>)> {
+) -> Result<StagedIngest> {
     let mut blobs_received = 0usize;
     let mut tracker = objects::BatchSyncTracker::new();
     let records = sync_wire::parse_ingest_stream(r, |sha, bytes| {
@@ -601,8 +613,12 @@ fn stage_ingest_stream<R: std::io::BufRead, F: Fn(&str) -> bool>(
         }
         Ok(())
     })?;
-    tracker.flush(paths)?;
-    Ok((blobs_received, records))
+    let synced_objects = tracker.flush_confirmed(paths)?;
+    Ok(StagedIngest {
+        blobs_received,
+        records,
+        synced_objects,
+    })
 }
 
 pub(super) async fn api_sync_ingest_stream(
@@ -626,8 +642,7 @@ pub(super) async fn api_sync_ingest_stream(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("zstd"));
 
-    // Phase 1 (outside Single-Writer Actor): optional zstd decode, parse stream frames, verify
-    // SHA-256 of every B blob, install unblocked immutable blobs into `objects/`, and enforce `E\n`.
+    // Outside the archive writer, verify the entire stream and only then publish its objects.
     let paths = st.paths.clone();
     let blocked = match st.read_db().await {
         Ok(db) => tokio::task::spawn_blocking(move || db.blocked_blob_filter())
@@ -637,7 +652,7 @@ pub(super) async fn api_sync_ingest_stream(
             .unwrap_or_default(),
         Err(_) => Default::default(),
     };
-    let staged = tokio::task::spawn_blocking(move || -> Result<(usize, Vec<IngestRecord>)> {
+    let staged = tokio::task::spawn_blocking(move || -> Result<StagedIngest> {
         if is_zstd {
             let decoded = decompress_zstd_bounded(raw.as_ref(), MAX_SYNC_STREAM_BYTES, "ingest-stream")?;
             stage_ingest_stream(
@@ -655,14 +670,26 @@ pub(super) async fn api_sync_ingest_stream(
     })
     .await;
 
-    let (blobs_received, records) = match staged {
+    let StagedIngest {
+        blobs_received,
+        records,
+        synced_objects,
+    } = match staged {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => return (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
         Err(e) => return err_resp(anyhow::anyhow!("blocking task panicked: {e}")),
     };
 
     let records_received = records.len();
-    match commit_sync_records(&st, records, params.skip_index(), params.force_flush()).await {
+    match commit_sync_records(
+        &st,
+        records,
+        synced_objects,
+        params.skip_index(),
+        params.force_flush(),
+    )
+    .await
+    {
         Ok((stats, indexed)) => Json(sync_wire::IngestStreamReport {
             blobs_received,
             records_received,
@@ -735,7 +762,15 @@ pub(super) async fn api_sync_batch(
         Err(e) => return err_resp(anyhow::anyhow!("blocking task panicked: {e}")),
     };
 
-    match commit_sync_records(&st, records, params.skip_index(), params.force_flush()).await {
+    match commit_sync_records(
+        &st,
+        records,
+        Default::default(),
+        params.skip_index(),
+        params.force_flush(),
+    )
+    .await
+    {
         Ok((stats, indexed)) => Json(serde_json::json!({
             "stats": stats,
             "indexed_dirty": indexed,

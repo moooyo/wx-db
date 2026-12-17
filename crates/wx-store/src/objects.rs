@@ -55,47 +55,12 @@ pub fn incoming_path(paths: &ArchivePaths, sha256: &str) -> Result<PathBuf> {
 }
 
 /// Atomically store in-memory bytes into `objects/<xx>/<sha256>`.
-/// Returns `(sha256, bytes_len)`. Existing identical files are reused without overwrite.
+/// Returns `(sha256, bytes_len)`. An existing object is reused without rewriting its bytes.
 pub fn put_bytes(paths: &ArchivePaths, bytes: &[u8]) -> Result<(String, u64)> {
-    let (hash, len, touched_shard) = put_bytes_deferred_dir_sync(paths, bytes)?;
-    if let Some(shard) = touched_shard {
-        sync_dir(&paths.objects_dir().join(shard))?;
-    }
-    Ok((hash, len))
-}
-
-/// Write a single blob into `objects/<xx>/<sha256>` (syncing the file itself) and return the
-/// touched 2-hex shard directory if newly installed so callers installing a batch can call
-/// [`sync_shard_dirs`] once per shard instead of once per blob.
-pub fn put_bytes_deferred_dir_sync(
-    paths: &ArchivePaths,
-    bytes: &[u8],
-) -> Result<(String, u64, Option<String>)> {
-    let hash = sha256_bytes(bytes);
-    let (len, touched) = put_bytes_with_verified_sha_deferred_dir_sync(paths, &hash, bytes)?;
-    Ok((hash, len, touched))
-}
-
-/// Same as [`put_bytes_deferred_dir_sync`] when the caller has already verified `sha256`.
-pub fn put_bytes_with_verified_sha_deferred_dir_sync(
-    paths: &ArchivePaths,
-    sha256: &str,
-    bytes: &[u8],
-) -> Result<(u64, Option<String>)> {
-    let dst = object_path(paths, sha256)?;
-    if dst.exists() {
-        return Ok((bytes.len() as u64, None));
-    }
-    let parent = dst.parent().expect("shard dir");
-    fs::create_dir_all(parent)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    tmp.write_all(bytes)?;
-    tmp.as_file().sync_all()?;
-    match tmp.persist_noclobber(&dst) {
-        Ok(_) => Ok((bytes.len() as u64, Some(sha256[..2].to_string()))),
-        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok((bytes.len() as u64, None)),
-        Err(e) => Err(e.error.into()),
-    }
+    let mut batch = BatchSyncTracker::new();
+    let result = batch.put_bytes_staged(paths, bytes)?;
+    batch.flush(paths)?;
+    Ok(result)
 }
 
 /// Tracks newly installed object files and touched shard directories across a batch so callers
@@ -104,21 +69,19 @@ pub fn put_bytes_with_verified_sha_deferred_dir_sync(
 /// `2 * N` serial `fsync` barriers.
 #[derive(Default)]
 pub struct BatchSyncTracker {
-    files: Vec<PathBuf>,
-    shards: HashSet<String>,
+    staged: HashMap<String, Option<tempfile::TempPath>>,
 }
+
+/// Proof of a successful object barrier for the current ingest.
+#[derive(Default)]
+pub struct ConfirmedObjects(pub(crate) HashSet<String>);
 
 impl BatchSyncTracker {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.shards.is_empty()
-    }
-
-    /// Stage an immutable blob into `objects/<xx>/<sha256>` without per-file `fsync`.
-    /// Call [`BatchSyncTracker::flush`] before committing references into SQLite.
+    /// Write to a private temporary file. The final object names are not installed until flush.
     pub fn put_bytes_staged(
         &mut self,
         paths: &ArchivePaths,
@@ -137,61 +100,69 @@ impl BatchSyncTracker {
         bytes: &[u8],
     ) -> Result<u64> {
         let dst = object_path(paths, sha256)?;
-        if dst.exists() {
-            return Ok(bytes.len() as u64);
+        if !self.staged.contains_key(sha256) {
+            let tmp = if dst.try_exists()? {
+                None
+            } else {
+                let parent = dst.parent().expect("shard dir");
+                fs::create_dir_all(parent)?;
+                let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+                tmp.write_all(bytes)?;
+                Some(tmp.into_temp_path())
+            };
+            self.staged.insert(sha256.to_owned(), tmp);
         }
-        let parent = dst.parent().expect("shard dir");
-        fs::create_dir_all(parent)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-        tmp.write_all(bytes)?;
-        match tmp.persist_noclobber(&dst) {
-            Ok(_) => {
-                self.files.push(dst);
-                self.shards.insert(sha256[..2].to_string());
-                Ok(bytes.len() as u64)
-            }
-            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(bytes.len() as u64),
-            Err(e) => Err(e.error.into()),
-        }
+        Ok(bytes.len() as u64)
     }
 
-    /// Persist all staged files and shard directory entries with a single durability barrier
-    /// (`syncfs` on Linux when batch size justifies it; parallel file+dir sync otherwise).
+    /// Publish the complete batch and make its paths durable. Even an installation race
+    /// against another publisher requires confirmation: the winner may not have synced yet.
     pub fn flush(&mut self, paths: &ArchivePaths) -> Result<()> {
-        if self.files.is_empty() && self.shards.is_empty() {
-            return Ok(());
+        self.flush_confirmed(paths).map(|_| ())
+    }
+
+    pub fn flush_confirmed(&mut self, paths: &ArchivePaths) -> Result<ConfirmedObjects> {
+        let staged = std::mem::take(&mut self.staged);
+        let mut files = Vec::with_capacity(staged.len());
+        let mut shas = HashSet::with_capacity(staged.len());
+        for (sha, tmp) in staged {
+            let dst = object_path(paths, &sha)?;
+            if let Some(tmp) = tmp {
+                publish_noclobber(tmp, &dst)?;
+            }
+            files.push(dst);
+            shas.insert(sha);
         }
-        let files = std::mem::take(&mut self.files);
-        let shards = std::mem::take(&mut self.shards);
-        flush_installed_objects(paths, &files, &shards)
+        sync_object_files(paths, &files)?;
+        Ok(ConfirmedObjects(shas))
     }
 }
 
-/// Persist a set of newly installed object files and touched shard directories.
-fn flush_installed_objects(
-    paths: &ArchivePaths,
-    files: &[PathBuf],
-    shards: &HashSet<String>,
-) -> Result<()> {
-    if files.is_empty() && shards.is_empty() {
+/// Confirm objects whose durability has not already been established. Sync the shard
+/// entries as well as the files: after a crash, an unsynced directory can lose both.
+pub fn sync_object_files(paths: &ArchivePaths, files: &[PathBuf]) -> Result<()> {
+    if files.is_empty() {
         return Ok(());
     }
+    let shards: HashSet<_> = files
+        .iter()
+        .map(|p| p.parent().expect("object shard"))
+        .collect();
     #[cfg(target_os = "linux")]
     {
         if files.len() >= BATCH_SYNCFS_MIN_FILES || shards.len() >= 2 {
-            if let Ok(dir_fd) = File::open(paths.objects_dir()) {
-                if rustix::fs::syncfs(&dir_fd).is_ok() {
-                    return Ok(());
-                }
+            for file in files {
+                // syncfs acts on the filesystem, not the path; do not confirm a vanished object.
+                fs::metadata(file)?;
             }
+            rustix::fs::syncfs(File::open(paths.objects_dir())?)?;
+            return Ok(());
         }
     }
 
     if files.len() <= 4 {
         for p in files {
-            if let Ok(f) = File::open(p) {
-                f.sync_all()?;
-            }
+            File::open(p)?.sync_all()?;
         }
     } else {
         let workers = std::thread::available_parallelism()
@@ -205,9 +176,7 @@ fn flush_installed_objects(
             for chunk in files.chunks(chunk_size) {
                 handles.push(scope.spawn(move || -> Result<()> {
                     for p in chunk {
-                        if let Ok(f) = File::open(p) {
-                            f.sync_all()?;
-                        }
+                        File::open(p)?.sync_all()?;
                     }
                     Ok(())
                 }));
@@ -219,80 +188,70 @@ fn flush_installed_objects(
             Ok(())
         })?;
     }
-    sync_shard_dirs(paths, shards)
-}
-
-/// Sync each unique touched object shard directory once after a batch of [`put_bytes_deferred_dir_sync`].
-pub fn sync_shard_dirs(paths: &ArchivePaths, shards: &HashSet<String>) -> Result<()> {
-    if shards.is_empty() {
-        return Ok(());
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if shards.len() >= 4 {
-            if let Ok(dir_fd) = File::open(paths.objects_dir()) {
-                if rustix::fs::syncfs(&dir_fd).is_ok() {
-                    return Ok(());
-                }
-            }
-        }
-    }
     for shard in shards {
-        sync_dir(&paths.objects_dir().join(shard))?;
+        sync_dir(shard)?;
     }
-    Ok(())
+    sync_dir(&paths.objects_dir())?;
+    sync_dir(paths.root())
 }
 
 /// Stream a local file into `objects/<xx>/<sha256>` atomically.
-/// Hashes `src` first so already-archived files perform zero temp writes or fsyncs.
+/// Hashes `src` first so already-archived files are not copied again.
 pub fn put_file(paths: &ArchivePaths, src: &Path) -> Result<(String, u64)> {
     let (hash, total) = sha256_file(src)
         .with_context(|| format!("failed to hash source {}", src.display()))?;
     let dst = object_path(paths, &hash)?;
-    if dst.exists() {
-        return Ok((hash, total));
+    if !dst.try_exists()? {
+        let parent = dst.parent().expect("shard dir");
+        fs::create_dir_all(parent)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        io::copy(&mut File::open(src)?, &mut tmp)?;
+        publish_verified_blob_temp(paths, &hash, tmp.into_temp_path())?;
+    } else {
+        sync_object_files(paths, &[dst])?;
     }
-    let parent = dst.parent().expect("shard dir");
-    fs::create_dir_all(parent)?;
-    let mut reader =
-        File::open(src).with_context(|| format!("failed to open source {}", src.display()))?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    io::copy(&mut reader, &mut tmp)?;
-    tmp.as_file().sync_all()?;
-    match tmp.persist_noclobber(&dst) {
-        Ok(_) => {
-            sync_dir(parent)?;
-            Ok((hash, total))
-        }
-        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok((hash, total)),
-        Err(e) => Err(e.error.into()),
-    }
+    Ok((hash, total))
 }
 
-/// Atomically install a pre-verified temporary file into `objects/<xx>/<sha256>` with read-only
-/// permissions (`0444` on Unix) and durable parent-directory sync.
-pub fn install_verified_blob_file(
+/// Move a verified file into an immutable object name, then confirm the winning file and
+/// directory entries. First take ownership in a private path so a resumable upload cannot
+/// keep a writable alias to the object, even if the publisher exits during installation.
+pub fn install_verified_blob_file(paths: &ArchivePaths, sha256: &str, src: &Path) -> Result<bool> {
+    let dst = object_path(paths, sha256)?;
+    publish_verified_blob_temp(paths, sha256, take_private(src, &dst)?)
+}
+
+/// Publish a privately staged, verified upload without replacing an existing object.
+pub fn publish_verified_blob_temp(
     paths: &ArchivePaths,
     sha256: &str,
-    tmp_path: &Path,
-) -> Result<()> {
-    validate_sha256(sha256)?;
+    tmp: tempfile::TempPath,
+) -> Result<bool> {
     let dst = object_path(paths, sha256)?;
-    if dst.exists() {
-        let _ = fs::remove_file(tmp_path);
-        return Ok(());
-    }
-    let parent = dst.parent().expect("shard dir");
-    fs::create_dir_all(parent)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(tmp_path, fs::Permissions::from_mode(0o444));
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o444))?;
     }
-    fs::rename(tmp_path, &dst)
-        .with_context(|| format!("failed to install {sha256} into objects/"))?;
-    sync_dir(parent)?;
-    Ok(())
+    let existed = publish_noclobber(tmp, &dst)?;
+    sync_object_files(paths, &[dst])?;
+    Ok(existed)
+}
+
+fn take_private(src: &Path, dst: &Path) -> Result<tempfile::TempPath> {
+    let parent = dst.parent().expect("shard dir");
+    fs::create_dir_all(parent)?;
+    let private = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
+    fs::rename(src, &private)?;
+    Ok(private)
+}
+
+fn publish_noclobber(tmp: tempfile::TempPath, dst: &Path) -> Result<bool> {
+    match tmp.persist_noclobber(dst) {
+        Ok(()) => Ok(false),
+        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(true),
+        Err(e) => Err(e.error.into()),
+    }
 }
 
 /// True only if `incoming/` contains at least one legacy 2-hex shard directory (ignoring
@@ -325,11 +284,12 @@ pub struct InstallBatchResult {
 
 /// Parallel batch presence check & optional legacy `incoming/<xx>/<sha>` installation.
 ///
-/// In steady-state HTTPS sync (`incoming/` has no 2-hex shard directories), performs strictly one
-/// `stat()` per referenced blob against `objects/<xx>/<sha>`.
+/// Objects not already confirmed by this batch or registered as present require a barrier,
+/// including files left by a failed or interrupted installation.
 pub fn install_batch_from_incoming(
     paths: &ArchivePaths,
     shas: &[String],
+    confirmed: &HashSet<String>,
 ) -> Result<InstallBatchResult> {
     if shas.is_empty() {
         return Ok(InstallBatchResult::default());
@@ -339,23 +299,30 @@ pub fn install_batch_from_incoming(
     }
     let has_incoming_root = has_incoming_hex_shards(&paths.incoming_dir());
 
-    type WorkerOut = Result<(Vec<(String, u64)>, Vec<PathBuf>, HashSet<String>)>;
+    type WorkerOut = Result<(Vec<(String, u64)>, Vec<PathBuf>, usize)>;
 
     let process_chunk = |chunk: &[String]| -> WorkerOut {
         let mut local_present = Vec::with_capacity(chunk.len());
-        let mut local_new_files = Vec::new();
-        let mut local_shards = HashSet::new();
+        let mut unconfirmed = Vec::new();
+        let mut installed = 0;
         for sha in chunk {
             let dst = object_path(paths, sha)?;
-            if let Ok(meta) = fs::metadata(&dst) {
-                if has_incoming_root {
-                    let src = incoming_path(paths, sha)?;
-                    if src.exists() {
-                        let _ = fs::remove_file(&src);
+            match fs::metadata(&dst) {
+                Ok(meta) => {
+                    if has_incoming_root {
+                        let src = incoming_path(paths, sha)?;
+                        if src.exists() {
+                            let _ = fs::remove_file(&src);
+                        }
                     }
+                    local_present.push((sha.clone(), meta.len()));
+                    if !confirmed.contains(sha) {
+                        unconfirmed.push(dst);
+                    }
+                    continue;
                 }
-                local_present.push((sha.clone(), meta.len()));
-                continue;
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
             }
             if !has_incoming_root {
                 continue;
@@ -375,28 +342,24 @@ pub fn install_batch_from_incoming(
                     actual
                 );
             }
-            let parent = dst.parent().expect("shard dir");
-            fs::create_dir_all(parent)?;
-            fs::rename(&src, &dst)
-                .with_context(|| format!("failed to install {} into objects/", sha))?;
-            local_shards.insert(sha[..2].to_string());
-            local_new_files.push(dst);
+            let existed = publish_noclobber(take_private(&src, &dst)?, &dst)
+                .with_context(|| format!("failed to install {sha} into objects/"))?;
+            installed += usize::from(!existed);
+            unconfirmed.push(dst);
             local_present.push((sha.clone(), len));
         }
-        Ok((local_present, local_new_files, local_shards))
+        Ok((local_present, unconfirmed, installed))
     };
 
     let mut present = HashMap::with_capacity(shas.len());
-    let mut new_files: Vec<PathBuf> = Vec::new();
-    let mut touched_shards: HashSet<String> = HashSet::new();
+    let mut unconfirmed = Vec::new();
+    let mut newly_installed = 0;
 
     if shas.len() <= 4 {
-        let (local_pres, local_files, local_sh) = process_chunk(shas)?;
-        for (k, v) in local_pres {
-            present.insert(k, v);
-        }
-        new_files = local_files;
-        touched_shards = local_sh;
+        let (local_pres, local_files, installed) = process_chunk(shas)?;
+        present.extend(local_pres);
+        unconfirmed = local_files;
+        newly_installed = installed;
     } else {
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -410,23 +373,18 @@ pub fn install_batch_from_incoming(
                 handles.push(scope.spawn(move || process_chunk(chunk)));
             }
             for h in handles {
-                let (local_pres, local_files, local_sh) = h
+                let (local_pres, local_files, installed) = h
                     .join()
                     .map_err(|_| anyhow::anyhow!("blob install worker thread panicked"))??;
-                for (k, v) in local_pres {
-                    present.insert(k, v);
-                }
-                new_files.extend(local_files);
-                touched_shards.extend(local_sh);
+                present.extend(local_pres);
+                unconfirmed.extend(local_files);
+                newly_installed += installed;
             }
             Ok(())
         })?;
     }
 
-    let newly_installed = new_files.len();
-    if newly_installed > 0 {
-        flush_installed_objects(paths, &new_files, &touched_shards)?;
-    }
+    sync_object_files(paths, &unconfirmed)?;
 
     Ok(InstallBatchResult {
         present,
@@ -711,9 +669,7 @@ pub fn repair_blob(db: &ArchiveDb, replacement: &Path) -> Result<RepairReport> {
 fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        if let Ok(f) = File::open(dir) {
-            let _ = f.sync_all();
-        }
+        File::open(dir)?.sync_all()?;
     }
     Ok(())
 }
@@ -721,6 +677,25 @@ fn sync_dir(dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_objects_are_private_and_dropping_a_batch_does_not_publish() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = ArchivePaths::new(tmp.path());
+        let bytes = b"private staged object";
+        let mut batch = BatchSyncTracker::new();
+        let (sha, _) = batch.put_bytes_staged(&paths, bytes)?;
+        let dst = object_path(&paths, &sha)?;
+        assert!(!dst.exists());
+        drop(batch);
+        assert_eq!(fs::read_dir(dst.parent().unwrap())?.count(), 0);
+
+        let mut batch = BatchSyncTracker::new();
+        batch.put_bytes_staged(&paths, bytes)?;
+        assert!(batch.flush_confirmed(&paths)?.0.contains(&sha));
+        assert_eq!(fs::read(dst)?, bytes);
+        Ok(())
+    }
 
     #[test]
     fn install_batch_removes_corrupt_incoming_blob_to_unblock_rsync_retry() -> Result<()> {
@@ -735,7 +710,7 @@ mod tests {
         // Same-size corrupted payload (would be skipped by `rsync --size-only` if left behind!)
         fs::write(&bad_path, b"xxxx-payload")?;
 
-        let res = install_batch_from_incoming(&paths, &[expected_sha]);
+        let res = install_batch_from_incoming(&paths, &[expected_sha], &HashSet::new());
         assert!(res.is_err());
         assert!(
             !bad_path.exists(),
@@ -752,9 +727,9 @@ mod tests {
 
         let mut tracker = BatchSyncTracker::new();
         let (sha1, _) = tracker.put_bytes_staged(&paths, b"already-in-objects")?;
-        tracker.flush(&paths)?;
+        let confirmed = tracker.flush_confirmed(&paths)?;
 
-        let res = install_batch_from_incoming(&paths, std::slice::from_ref(&sha1))?;
+        let res = install_batch_from_incoming(&paths, std::slice::from_ref(&sha1), &confirmed.0)?;
         assert_eq!(res.present.get(&sha1), Some(&18));
         assert_eq!(
             res.newly_installed, 0,
@@ -766,7 +741,7 @@ mod tests {
         fs::create_dir_all(inc.parent().unwrap())?;
         fs::write(&inc, b"from-incoming")?;
 
-        let res2 = install_batch_from_incoming(&paths, &[sha1.clone(), sha2.clone()])?;
+        let res2 = install_batch_from_incoming(&paths, &[sha1, sha2], &confirmed.0)?;
         assert_eq!(res2.present.len(), 2);
         assert_eq!(res2.newly_installed, 1);
         assert!(!inc.exists());

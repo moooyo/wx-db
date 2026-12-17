@@ -375,18 +375,27 @@ async fn http_sync_transport_ram_stream_dedup_chunked_resume_and_disk_spillover(
         .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
     assert_eq!(msg_count, 4);
 
-    // 4. Truncated ingest-stream rejected with 400 and zero partial commit.
-    let mut bad_wire = Vec::new();
-    let rec = serde_json::to_vec(&make_event(99, "truncated-should-fail", None).record)?;
-    wx_db::wechat::spool::write_ingest_stream_raw(&mut bad_wire, &HashMap::new(), &[rec])?;
-    bad_wire.truncate(bad_wire.len() - 2); // strip terminating `E\n`
-    let bad_resp = client
-        .post(format!("{base_url}/api/sync/ingest-stream"))
-        .bearer_auth("sync-tok")
-        .body(bad_wire)
-        .send()
-        .await?;
-    assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    // 4. An incomplete ingest-stream cannot publish object paths or commit records.
+    let bytes = b"attachment from a truncated stream".to_vec();
+    let sha = objects::sha256_bytes(&bytes);
+    let rec = serde_json::to_vec(&make_event(99, "truncated-should-fail", Some(&bytes)).record)?;
+    let mut wire = Vec::new();
+    wx_db::wechat::spool::write_ingest_stream_raw(
+        &mut wire,
+        &HashMap::from([(sha.clone(), bytes)]),
+        &[rec],
+    )?;
+    for suffix in [1, 2] {
+        // incomplete `E` or no end marker at all
+        let bad_resp = client
+            .post(format!("{base_url}/api/sync/ingest-stream"))
+            .bearer_auth("sync-tok")
+            .body(wire[..wire.len() - suffix].to_vec())
+            .send()
+            .await?;
+        assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert!(!objects::object_path(ro.paths(), &sha)?.exists());
+    }
     let msg_count_after: i64 = ro
         .conn()
         .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
