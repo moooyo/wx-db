@@ -185,6 +185,20 @@ pub struct Gap {
     pub slot: Option<String>,
 }
 
+impl Document {
+    /// Join all non-empty extracted node texts with newlines for full-text search indexing.
+    pub fn plain_text(&self) -> String {
+        let mut parts = Vec::new();
+        for node in &self.nodes {
+            let t = node.text.trim();
+            if !t.is_empty() {
+                parts.push(t);
+            }
+        }
+        parts.join("\n")
+    }
+}
+
 pub fn extract(raw: &[u8]) -> Result<Document> {
     ensure!(
         raw.len() <= MAX_INPUT_BYTES,
@@ -808,6 +822,7 @@ fn looks_like_challenge_notice(text: &str) -> bool {
         || text.contains("安全验证")
         || text.contains("完成验证")
         || text.contains("访问过于频繁")
+        || contains_ignore_ascii_case(text, "wappoc_appmsgcaptcha")
         || contains_ignore_ascii_case(text, "captcha")
         || contains_ignore_ascii_case(text, "verification")
 }

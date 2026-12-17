@@ -6,9 +6,12 @@ use rusqlite::OptionalExtension;
 use serde::Serialize;
 
 use crate::{
-    article::{self, NodeKind},
+    articles::{
+        extract::{self, NodeKind},
+        mhtml,
+    },
     db::ArchiveDb,
-    mhtml, objects,
+    objects,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -124,7 +127,7 @@ where
                     Ok(html) => html,
                     Err(_) => raw,
                 };
-                match article::extract(&html) {
+                match extract::extract(&html) {
                     Ok(doc) => render_document_with_stats(&doc, &assets),
                     Err(_) => (render_fallback_text(&row.body_text), 0),
                 }
@@ -190,12 +193,12 @@ fn load_article_refs(db: &ArchiveDb, article_id: i64) -> Result<Vec<ArticleRefIn
 }
 
 #[cfg(test)]
-fn render_document(doc: &article::Document, assets: &BTreeMap<String, String>) -> String {
+fn render_document(doc: &extract::Document, assets: &BTreeMap<String, String>) -> String {
     render_document_with_stats(doc, assets).0
 }
 
 fn render_document_with_stats(
-    doc: &article::Document,
+    doc: &extract::Document,
     assets: &BTreeMap<String, String>,
 ) -> (String, usize) {
     let img_by_slot: BTreeMap<&str, Option<&str>> = doc
@@ -330,7 +333,7 @@ mod tests {
     #[test]
     fn render_document_rejects_malicious_asset_hash() {
         let html = br#"<html><body><div id="js_content"><p>hello</p><img data-src="https://mmbiz.qpic.cn/a.png"></div></body></html>"#;
-        let doc = article::extract(html).expect("extract");
+        let doc = extract::extract(html).expect("extract");
         let mut assets = BTreeMap::new();
         assets.insert(
             "https://mmbiz.qpic.cn/a.png".to_string(),

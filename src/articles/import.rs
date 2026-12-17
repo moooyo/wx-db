@@ -10,13 +10,14 @@ use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 
 use crate::{
-    article::{self, DocumentKind},
     articles::{
-        fetch::{extract_plain_text, is_valid_image},
+        extract::{self, DocumentKind},
+        mhtml,
         push::normalize_article_url,
     },
     db::{ArchiveDb, ArticleInput, IngestRecord},
-    mhtml, objects, search,
+    media_http::is_valid_raster_image,
+    objects, search,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -76,7 +77,7 @@ pub fn import_bytes(
         for p in pkg.parts {
             if let Some(loc) = p.location {
                 // Only bind exact, unique Content-Location parts.
-                if counts.get(&loc) == Some(&1) && is_valid_image(&p.bytes) {
+                if counts.get(&loc) == Some(&1) && is_valid_raster_image(&p.bytes) {
                     parts_by_loc.insert(loc, p.bytes);
                 }
             }
@@ -86,7 +87,7 @@ pub fn import_bytes(
         (Cow::Borrowed(raw), None, HashMap::new())
     };
 
-    let doc = article::extract(&html_bytes)?;
+    let doc = extract::extract(&html_bytes)?;
     ensure!(
         matches!(
             doc.kind,
@@ -146,7 +147,7 @@ pub fn import_bytes(
         canonical_url,
         capture_state: capture_state.to_string(),
         html_sha256: Some(container_sha.clone()),
-        body_text: extract_plain_text(&doc),
+        body_text: doc.plain_text(),
         assets: assets.clone(),
         force,
         ref_msg_key: None,

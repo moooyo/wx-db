@@ -1,6 +1,5 @@
 //! Polite allowlisted downloader for archiving WeChat emoticon originals into `objects/`.
 use std::{
-    net::IpAddr,
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
@@ -9,13 +8,13 @@ use std::{
 use aes::Aes128;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
-use reqwest::redirect::Policy;
 use serde::Serialize;
-use url::{Host, Url};
+use url::Url;
 
 use crate::{
-    articles::fetch::{is_non_public_ip, PublicIpResolver},
     db::{ArchiveDb, ArchivePaths},
+    media_http,
+    net_guard::{self, BoundedReadError},
     objects,
 };
 
@@ -315,76 +314,14 @@ async fn execute_emoticon_fetch_batch(
 }
 
 fn build_client(policy: &EmoticonFetchPolicy) -> Result<reqwest::Client> {
-    let allowed = policy.allowed_hosts.clone();
-    let allow_priv = policy.allow_private_ips;
-    let redirect = Policy::custom(move |attempt| {
-        if attempt.previous().len() >= MAX_REDIRECTS {
-            return attempt.error(anyhow!("too many redirects"));
-        }
-        if let Err(err) = validate_target_url(attempt.url(), &allowed, allow_priv) {
-            return attempt.error(err);
-        }
-        attempt.follow()
-    });
-    let mut builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(policy.timeout_secs))
-        .redirect(redirect)
-        .user_agent("MicroMessenger");
-    if !allow_priv {
-        builder = builder.dns_resolver(Arc::new(PublicIpResolver));
-    }
-    builder
-        .build()
-        .context("failed to build emoticon HTTP client")
-}
-
-fn host_matches_allowlist(host: &str, allowed_hosts: &[String]) -> bool {
-    let host_lc = host.to_ascii_lowercase();
-    allowed_hosts.iter().any(|h| {
-        let h_lc = h.to_ascii_lowercase();
-        if h_lc.starts_with('.') {
-            host_lc.ends_with(&h_lc) && host_lc.len() > h_lc.len()
-        } else {
-            host_lc == h_lc
-        }
-    })
-}
-
-/// Zero-network preflight validation of URL scheme, host allowlist, and literal non-public IPs.
-/// Domain DNS resolution and resolved-IP verification happen asynchronously at connect time via
-/// [`PublicIpResolver`].
-fn validate_target_url(url: &Url, allowed_hosts: &[String], allow_private_ips: bool) -> Result<()> {
-    ensure!(
-        matches!(url.scheme(), "http" | "https"),
-        "unsupported scheme {}",
-        url.scheme()
-    );
-    let host = url
-        .host_str()
-        .ok_or_else(|| anyhow!("URL missing host"))?
-        .to_ascii_lowercase();
-    ensure!(
-        host_matches_allowlist(&host, allowed_hosts),
-        "host {host:?} not in allowlist"
-    );
-    if !allow_private_ips {
-        match url.host() {
-            Some(Host::Ipv4(v4)) if is_non_public_ip(IpAddr::V4(v4)) => {
-                bail!("refusing non-public IP {v4} for host {host}");
-            }
-            Some(Host::Ipv6(v6)) if is_non_public_ip(IpAddr::V6(v6)) => {
-                bail!("refusing non-public IP {v6} for host {host}");
-            }
-            Some(Host::Domain(d))
-                if d.eq_ignore_ascii_case("localhost")
-                    || d.to_ascii_lowercase().ends_with(".localhost") =>
-            {
-                bail!("refusing localhost host {host}");
-            }
-            _ => {}
-        }
-    }
-    Ok(())
+    net_guard::build_allowlisted_client(
+        policy.allowed_hosts.clone(),
+        policy.allow_private_ips,
+        MAX_REDIRECTS,
+        "MicroMessenger",
+        Some(Duration::from_secs(policy.timeout_secs)),
+    )
+    .context("failed to build emoticon HTTP client")
 }
 
 async fn download_allowlisted(
@@ -393,8 +330,8 @@ async fn download_allowlisted(
     policy: &EmoticonFetchPolicy,
 ) -> Result<Vec<u8>> {
     let url = Url::parse(&raw_url.replace("&amp;", "&"))?;
-    validate_target_url(&url, &policy.allowed_hosts, policy.allow_private_ips)?;
-    let mut resp = client.get(url).send().await?;
+    net_guard::validate_target_url(&url, &policy.allowed_hosts, policy.allow_private_ips)?;
+    let resp = client.get(url).send().await?;
     if !resp.status().is_success() {
         bail!("HTTP {}", resp.status());
     }
@@ -404,19 +341,14 @@ async fn download_allowlisted(
             "invalid payload Content-Length {cl}"
         );
     }
-    let initial_cap = resp
-        .content_length()
-        .map(|cl| (cl as usize).min(policy.max_bytes))
-        .unwrap_or(0);
-    let mut out = Vec::with_capacity(initial_cap);
-    while let Some(chunk) = resp.chunk().await? {
-        ensure!(
-            out.len() + chunk.len() <= policy.max_bytes,
-            "emoticon payload exceeded {} byte cap",
-            policy.max_bytes
-        );
-        out.extend_from_slice(&chunk);
-    }
+    let out = net_guard::read_bounded_body(resp, policy.max_bytes)
+        .await
+        .map_err(|e| match e {
+            BoundedReadError::Oversize => {
+                anyhow::anyhow!("emoticon payload exceeded {} byte cap", policy.max_bytes)
+            }
+            BoundedReadError::Transport => anyhow::anyhow!("emoticon download failed"),
+        })?;
     ensure!(!out.is_empty(), "empty emoticon payload");
     Ok(out)
 }
@@ -437,19 +369,7 @@ pub fn decrypt_cdn_emoticon(ciphertext: &[u8], aes_key: &str) -> Result<Vec<u8>>
 }
 
 pub fn sniff_image_mime(b: &[u8]) -> Option<&'static str> {
-    if b.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        Some("image/jpeg")
-    } else if b.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
-        Some("image/png")
-    } else if b.starts_with(b"GIF8") {
-        Some("image/gif")
-    } else if b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else if b.starts_with(b"wxgf") {
-        Some("image/wxgf")
-    } else {
-        None
-    }
+    media_http::sniff_image_mime(b)
 }
 
 pub fn extract_xml_attr(xml: &str, attr: &str) -> Option<String> {
@@ -467,19 +387,31 @@ mod tests {
     #[test]
     fn allowlist_blocks_lookalike_and_non_http_and_private_ips() {
         let pol = EmoticonFetchPolicy::default();
-        assert!(host_matches_allowlist("cdn.wechat.com", &pol.allowed_hosts));
-        assert!(host_matches_allowlist("mmbiz.qpic.cn", &pol.allowed_hosts));
-        assert!(!host_matches_allowlist(
+        assert!(net_guard::host_matches_allowlist(
+            "cdn.wechat.com",
+            &pol.allowed_hosts
+        ));
+        assert!(net_guard::host_matches_allowlist(
+            "mmbiz.qpic.cn",
+            &pol.allowed_hosts
+        ));
+        assert!(!net_guard::host_matches_allowlist(
             "evilwechat.com",
             &pol.allowed_hosts
         ));
-        assert!(!host_matches_allowlist(".wechat.com", &pol.allowed_hosts));
-        assert!(!host_matches_allowlist("127.0.0.1", &pol.allowed_hosts));
+        assert!(!net_guard::host_matches_allowlist(
+            ".wechat.com",
+            &pol.allowed_hosts
+        ));
+        assert!(!net_guard::host_matches_allowlist(
+            "127.0.0.1",
+            &pol.allowed_hosts
+        ));
 
         let bad_scheme = Url::parse("file:///etc/passwd").unwrap();
-        assert!(validate_target_url(&bad_scheme, &pol.allowed_hosts, false).is_err());
+        assert!(net_guard::validate_target_url(&bad_scheme, &pol.allowed_hosts, false).is_err());
 
         let localhost = Url::parse("http://127.0.0.1:8788/ocr").unwrap();
-        assert!(validate_target_url(&localhost, &["127.0.0.1".into()], false).is_err());
+        assert!(net_guard::validate_target_url(&localhost, &["127.0.0.1".into()], false).is_err());
     }
 }

@@ -229,12 +229,7 @@ pub fn decode_dat(
 }
 
 fn sniff_plain_magic(data: &[u8]) -> Option<&'static str> {
-    for &(magic, mime) in IMAGE_MAGICS {
-        if data.starts_with(magic) {
-            return Some(mime);
-        }
-    }
-    None
+    crate::media_http::sniff_image_mime(data)
 }
 
 fn maybe_unwrap_wxgf(bytes: Vec<u8>, mime: &'static str) -> Result<(Vec<u8>, &'static str)> {

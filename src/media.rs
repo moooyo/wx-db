@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -484,8 +484,9 @@ fn detect_needs_transcode_bytes(h: &[u8]) -> Option<TranscodeKind> {
     None
 }
 
-fn transcode_silk_to_opus(src: &Path, dst: &Path) -> Result<()> {
-    // Strip WeChat's leading 0x02 byte when present so any standard SILK v3 SDK decoder accepts it.
+/// Decode a WeChat SILK v3 voice file (stripping the optional leading `0x02` byte) into a 24 kHz
+/// mono 16-bit signed PCM scratch tempfile stored in `/dev/shm` when available on Linux.
+pub fn decode_silk_to_pcm24k_scratch(src: &Path) -> Result<tempfile::NamedTempFile> {
     let raw = fs::read(src)?;
     let _stripped_guard;
     let dec_input: &Path = if raw.starts_with(b"\x02#!SILK_V3") {
@@ -505,10 +506,14 @@ fn transcode_silk_to_opus(src: &Path, dst: &Path) -> Result<()> {
         .args(["-Fs_API", "24000"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()?;
-    if !dec.success() {
-        anyhow::bail!("silk-v3-decoder failed");
-    }
+        .status()
+        .context("failed to invoke silk-v3-decoder")?;
+    anyhow::ensure!(dec.success(), "silk-v3-decoder exited with {dec}");
+    Ok(pcm_tmp)
+}
+
+fn transcode_silk_to_opus(src: &Path, dst: &Path) -> Result<()> {
+    let pcm_tmp = decode_silk_to_pcm24k_scratch(src)?;
     let ff = Command::new("ffmpeg")
         .args([
             "-y",

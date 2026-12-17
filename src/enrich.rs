@@ -909,28 +909,7 @@ fn pcm16le_mono_to_wav(sample_rate: u32, pcm: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn decode_silk_to_pcm24k_scratch(src: &Path) -> Result<tempfile::NamedTempFile> {
-    let raw = fs::read(src)?;
-    let _stripped;
-    let dec_in: &Path = if raw.starts_with(b"\x02#!SILK_V3") {
-        let mut f = new_scratch_tempfile("")?;
-        std::io::Write::write_all(&mut f, &raw[1..])?;
-        _stripped = Some(f);
-        _stripped.as_ref().unwrap().path()
-    } else {
-        _stripped = None;
-        src
-    };
-    let pcm_tmp = new_scratch_tempfile("")?;
-    let dec = Command::new("silk-v3-decoder")
-        .arg(dec_in)
-        .arg(pcm_tmp.path())
-        .args(["-Fs_API", "24000"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .context("failed to invoke silk-v3-decoder")?;
-    ensure!(dec.success(), "silk-v3-decoder exited with {dec}");
-    Ok(pcm_tmp)
+    crate::media::decode_silk_to_pcm24k_scratch(src)
 }
 
 fn decode_silk_to_wav16k_bytes(src: &Path) -> Result<Vec<u8>> {

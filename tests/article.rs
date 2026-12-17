@@ -1,4 +1,4 @@
-use wx_db::article::{
+use wx_db::articles::extract::{
     extract, Completeness, Document, DocumentKind, GapKind, ImageRole, NodeKind, MAX_IMAGES,
     MAX_INPUT_BYTES, MAX_OUTPUT_NODES, MAX_URL_BYTES, PARSER_VERSION,
 };

@@ -1,7 +1,6 @@
 //! Local-first single-owner personal archive (`archive.db` + `objects/` + unified Tantivy).
 #![forbid(unsafe_code)]
 
-pub mod article;
 pub mod articles;
 pub mod contacts;
 pub mod db;
@@ -9,7 +8,7 @@ pub mod enrich;
 pub mod lexical;
 pub mod media;
 pub mod media_http;
-pub mod mhtml;
+pub mod net_guard;
 pub mod objects;
 pub mod search;
 pub mod web;

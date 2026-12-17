@@ -329,6 +329,41 @@ fn parse_u64_strict(s: &str) -> Option<u64> {
     s.parse::<u64>().ok()
 }
 
+/// Unified magic-byte sniffer for common raster image formats plus WeChat WXGF containers.
+/// Avoids over-broad `RIFF` matches by verifying the `WEBP` sub-header at bytes `8..12`.
+pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        Some("image/png")
+    } else if bytes.starts_with(b"GIF8") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.starts_with(&[0x49, 0x49, 0x2A, 0x00])
+        || bytes.starts_with(&[0x4D, 0x4D, 0x00, 0x2A])
+    {
+        Some("image/tiff")
+    } else if is_bmp(bytes) {
+        Some("image/bmp")
+    } else if bytes.starts_with(b"wxgf") {
+        Some("application/x-wxgf")
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when `bytes` starts with a browser-safe raster image signature (PNG, JPEG, WebP, GIF).
+pub fn is_valid_raster_image(bytes: &[u8]) -> bool {
+    matches!(
+        image::guess_format(bytes),
+        Ok(image::ImageFormat::Png
+            | image::ImageFormat::Jpeg
+            | image::ImageFormat::WebP
+            | image::ImageFormat::Gif)
+    )
+}
+
 fn sniff_media(bytes: &[u8]) -> MediaType {
     // Raster images (never SVG)
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {

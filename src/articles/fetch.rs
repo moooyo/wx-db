@@ -1,29 +1,26 @@
 //! Polite, allowlisted offline HTTP fetcher for observed official-account articles.
 use std::{
     collections::{BTreeMap, HashSet},
-    net::{IpAddr, SocketAddr},
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use futures_util::stream::{self, StreamExt};
-use reqwest::{
-    dns::{Addrs, Name, Resolve, Resolving},
-    redirect::Policy,
-    Client,
-};
+use reqwest::Client;
 use serde::Serialize;
-use url::{Host, Url};
+use url::Url;
 
 use crate::{
-    article::{self, Document, DocumentKind},
+    articles::extract::{self, DocumentKind},
     db::{ArchiveDb, ArchivePaths, ArticleInput, IngestRecord},
+    media_http::is_valid_raster_image,
+    net_guard::{self, BoundedReadError},
     objects, search,
 };
 
-const MAX_HTML_BYTES: usize = article::MAX_INPUT_BYTES;
+const MAX_HTML_BYTES: usize = extract::MAX_INPUT_BYTES;
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 const IMAGE_FETCH_CONCURRENCY: usize = 5;
@@ -463,7 +460,7 @@ async fn fetch_one(
     };
 
     // Classify HTML BEFORE writing to objects/ so dynamic captcha/error pages never leak orphan blobs.
-    let doc = article::extract(&html_bytes).map_err(classify_extract_error)?;
+    let doc = extract::extract(&html_bytes).map_err(classify_extract_error)?;
     let mut assets: BTreeMap<String, String> = row
         .assets_json
         .as_deref()
@@ -522,7 +519,7 @@ async fn fetch_one(
                         )
                         .await
                         {
-                            Ok(img_bytes) if is_valid_image(&img_bytes) => {
+                            Ok(img_bytes) if is_valid_raster_image(&img_bytes) => {
                                 let sha = stage_blob(paths, tracker, img_bytes).await?;
                                 Ok::<(String, Option<String>), anyhow::Error>((url, Some(sha)))
                             }
@@ -547,7 +544,7 @@ async fn fetch_one(
             }
 
             let st = if missing_any { "partial" } else { "complete" };
-            (st.to_string(), extract_plain_text(&doc), Some(saved_sha))
+            (st.to_string(), doc.plain_text(), Some(saved_sha))
         }
     };
 
@@ -575,79 +572,14 @@ async fn fetch_one(
     Ok((capture_state, record))
 }
 
-pub fn extract_plain_text(doc: &Document) -> String {
-    let mut parts = Vec::new();
-    for node in &doc.nodes {
-        let t = node.text.trim();
-        if !t.is_empty() {
-            parts.push(t);
-        }
-    }
-    parts.join("\n")
-}
-
-pub fn is_valid_image(bytes: &[u8]) -> bool {
-    matches!(
-        image::guess_format(bytes),
-        Ok(image::ImageFormat::Png
-            | image::ImageFormat::Jpeg
-            | image::ImageFormat::WebP
-            | image::ImageFormat::Gif)
-    )
-}
-
-/// Custom reqwest DNS resolver that rejects any non-public IP at connect time,
-/// preventing DNS-rebinding TOCTOU between preflight validation and socket connect.
-pub(crate) struct PublicIpResolver;
-
-impl Resolve for PublicIpResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        let host = name.as_str().to_string();
-        Box::pin(async move {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?
-                .collect();
-            if addrs.is_empty() {
-                return Err(std::io::Error::other(format!(
-                    "DNS lookup returned no addresses for {host}"
-                ))
-                .into());
-            }
-            for addr in &addrs {
-                if is_non_public_ip(addr.ip()) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!("refusing non-public IP {} for host {host}", addr.ip()),
-                    )
-                    .into());
-                }
-            }
-            let iter: Addrs = Box::new(addrs.into_iter());
-            Ok(iter)
-        })
-    }
-}
-
 fn build_client(policy: &FetchPolicy) -> Result<Client> {
-    let allowed = policy.allowed_hosts.clone();
-    let allow_priv = policy.allow_private_ips;
-    let redirect = Policy::custom(move |attempt| {
-        if attempt.previous().len() >= MAX_REDIRECTS {
-            return attempt.error(anyhow!("too many redirects"));
-        }
-        if let Err(err) = validate_target_url(attempt.url(), &allowed, allow_priv) {
-            return attempt.error(err);
-        }
-        attempt.follow()
-    });
-    let mut builder = Client::builder()
-        .redirect(redirect)
-        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
-    if !allow_priv {
-        builder = builder.dns_resolver(Arc::new(PublicIpResolver));
-    }
-    builder.build().context("failed to build HTTP client")
+    net_guard::build_allowlisted_client(
+        policy.allowed_hosts.clone(),
+        policy.allow_private_ips,
+        MAX_REDIRECTS,
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        None,
+    )
 }
 
 async fn fetch_bounded(
@@ -658,10 +590,10 @@ async fn fetch_bounded(
     timeout: Duration,
 ) -> std::result::Result<Vec<u8>, FetchErr> {
     let parsed = Url::parse(raw_url).map_err(|_| FetchErr::Other)?;
-    validate_target_url(&parsed, &policy.allowed_hosts, policy.allow_private_ips)
+    net_guard::validate_target_url(&parsed, &policy.allowed_hosts, policy.allow_private_ips)
         .map_err(|_| FetchErr::Other)?;
 
-    let mut resp = client
+    let resp = client
         .get(parsed)
         .header(
             "Accept",
@@ -675,166 +607,10 @@ async fn fetch_bounded(
     if !resp.status().is_success() {
         return Err(FetchErr::Other);
     }
-    if let Some(cl) = resp.content_length() {
-        if cl > max_bytes as u64 {
-            return Err(FetchErr::Oversize);
-        }
-    }
-
-    let initial_cap = resp
-        .content_length()
-        .map(|cl| (cl as usize).min(max_bytes))
-        .unwrap_or(0);
-    let mut out = Vec::with_capacity(initial_cap);
-    while let Some(chunk) = resp.chunk().await.map_err(|_| FetchErr::Other)? {
-        if out.len() + chunk.len() > max_bytes {
-            return Err(FetchErr::Oversize);
-        }
-        out.extend_from_slice(&chunk);
-    }
-    Ok(out)
-}
-
-/// Zero-network preflight validation of URL scheme, host allowlist, and literal non-public IPs.
-/// Domain DNS resolution and resolved-IP verification happen asynchronously at connect time via
-/// [`PublicIpResolver`], avoiding blocking DNS calls on Tokio workers and DNS-rebinding TOCTOU.
-fn validate_target_url(url: &Url, allowed_hosts: &[String], allow_private_ips: bool) -> Result<()> {
-    ensure!(
-        matches!(url.scheme(), "http" | "https"),
-        "unsupported URL scheme {}",
-        url.scheme()
-    );
-    let host = url
-        .host_str()
-        .ok_or_else(|| anyhow!("URL missing host"))?
-        .to_ascii_lowercase();
-    ensure!(
-        allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)),
-        "host {host:?} is not in allowlist"
-    );
-
-    if !allow_private_ips {
-        match url.host() {
-            Some(Host::Ipv4(v4)) if is_non_public_ip(IpAddr::V4(v4)) => {
-                bail!("refusing non-public IP {v4} for host {host}");
-            }
-            Some(Host::Ipv6(v6)) if is_non_public_ip(IpAddr::V6(v6)) => {
-                bail!("refusing non-public IP {v6} for host {host}");
-            }
-            Some(Host::Domain(d))
-                if d.eq_ignore_ascii_case("localhost")
-                    || d.to_ascii_lowercase().ends_with(".localhost") =>
-            {
-                bail!("refusing localhost host {host}");
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn is_non_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || v4.is_documentation()
-                || o[0] == 0
-                || (o[0] == 100 && (o[1] & 0xc0) == 64) // CGNAT / Tailscale 100.64.0.0/10
-                || (o[0] == 198 && (o[1] & 0xfe) == 18) // Benchmark 198.18.0.0/15
-                || o[0] >= 240 // Reserved / Class E
-        }
-        IpAddr::V6(v6) => {
-            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
-                return is_non_public_ip(IpAddr::V4(mapped_v4));
-            }
-            let seg = v6.segments();
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (seg[0] & 0xfe00) == 0xfc00 // Unique local fc00::/7
-                || (seg[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
-                || (seg[0] == 0x2001 && seg[1] == 0x0db8) // Documentation 2001:db8::/32
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::net::{Ipv4Addr, Ipv6Addr};
-
-    #[test]
-    fn non_public_ip_blocks_private_cgnat_and_v4_mapped_v6() {
-        assert!(is_non_public_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
-        assert!(is_non_public_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2))));
-        assert!(is_non_public_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
-        assert!(is_non_public_ip(IpAddr::V4(Ipv4Addr::new(
-            100, 127, 255, 254
-        ))));
-        assert!(is_non_public_ip(IpAddr::V4(Ipv4Addr::new(
-            169, 254, 169, 254
-        ))));
-        assert!(is_non_public_ip(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))));
-        assert!(is_non_public_ip(IpAddr::V4(Ipv4Addr::new(240, 0, 0, 1))));
-        assert!(is_non_public_ip(IpAddr::V6(
-            "::ffff:127.0.0.1".parse::<Ipv6Addr>().unwrap()
-        )));
-        assert!(is_non_public_ip(IpAddr::V6(
-            "::ffff:10.0.0.5".parse::<Ipv6Addr>().unwrap()
-        )));
-        assert!(is_non_public_ip(IpAddr::V6(
-            "::ffff:100.64.1.2".parse::<Ipv6Addr>().unwrap()
-        )));
-        assert!(is_non_public_ip(IpAddr::V6(
-            "fc00::1".parse::<Ipv6Addr>().unwrap()
-        )));
-        assert!(!is_non_public_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
-        assert!(!is_non_public_ip(IpAddr::V4(Ipv4Addr::new(100, 128, 0, 1))));
-    }
-
-    #[test]
-    fn validate_target_url_rejects_literal_private_ips_without_dns() {
-        let allowed = vec![
-            "mp.weixin.qq.com".to_string(),
-            "127.0.0.1".to_string(),
-            "[::1]".to_string(),
-            "localhost".to_string(),
-        ];
-        assert!(validate_target_url(
-            &Url::parse("https://mp.weixin.qq.com/s/abc").unwrap(),
-            &allowed,
-            false
-        )
-        .is_ok());
-        assert!(validate_target_url(
-            &Url::parse("http://127.0.0.1:8080/s/abc").unwrap(),
-            &allowed,
-            false
-        )
-        .is_err());
-        assert!(validate_target_url(
-            &Url::parse("http://[::1]:8080/s/abc").unwrap(),
-            &allowed,
-            false
-        )
-        .is_err());
-        assert!(validate_target_url(
-            &Url::parse("http://localhost:8080/s/abc").unwrap(),
-            &allowed,
-            false
-        )
-        .is_err());
-        assert!(validate_target_url(
-            &Url::parse("http://127.0.0.1:8080/s/abc").unwrap(),
-            &allowed,
-            true
-        )
-        .is_ok());
-    }
+    net_guard::read_bounded_body(resp, max_bytes)
+        .await
+        .map_err(|e| match e {
+            BoundedReadError::Oversize => FetchErr::Oversize,
+            BoundedReadError::Transport => FetchErr::Other,
+        })
 }

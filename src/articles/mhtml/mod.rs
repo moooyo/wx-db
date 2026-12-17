@@ -7,7 +7,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 
 pub const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
-use crate::article::MAX_INPUT_BYTES as MAX_HTML_BYTES;
+use crate::articles::extract::MAX_INPUT_BYTES as MAX_HTML_BYTES;
 const MAX_PART_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PARTS: usize = 512;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -506,74 +506,17 @@ fn normalize_content_id(value: &str) -> Result<String> {
 }
 
 fn extract_first_multipart<'a>(body: &'a [u8], boundary: &str) -> Result<&'a [u8]> {
-    let dash_boundary = format!("--{boundary}");
-    let delim = dash_boundary.as_bytes();
-
-    let mut current_start: Option<usize> = None;
-    let mut pos = 0;
-
-    while pos <= body.len() {
-        let line_end = body[pos..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map(|rel| pos + rel);
-        let next_pos = match line_end {
-            Some(nl) => nl + 1,
-            None => body.len() + 1,
-        };
-
-        if body[pos..].starts_with(delim) {
-            let after_delim = pos + delim.len();
-            let raw_tail = match line_end {
-                Some(nl) => {
-                    if nl > pos && body[nl - 1] == b'\r' {
-                        &body[after_delim..nl - 1]
-                    } else {
-                        &body[after_delim..nl]
-                    }
-                }
-                None => &body[after_delim..],
-            };
-            ensure!(
-                !raw_tail.contains(&b'\r'),
-                "bare CR on multipart boundary line"
-            );
-
-            let (is_closing, padding) = match raw_tail.strip_prefix(b"--") {
-                Some(rest) => (true, rest),
-                None => (false, raw_tail),
-            };
-            ensure!(
-                padding.iter().all(|&b| b == b' ' || b == b'\t'),
-                "malformed multipart boundary delimiter line"
-            );
-
-            if let Some(part_start) = current_start {
-                let content_end = if pos >= part_start + 2 && &body[pos - 2..pos] == b"\r\n" {
-                    pos - 2
-                } else if pos > part_start && body[pos - 1] == b'\n' {
-                    pos - 1
-                } else {
-                    bail!("empty multipart section");
-                };
-                return Ok(&body[part_start..content_end]);
-            }
-
-            if is_closing {
-                bail!("MHTML contains no parts");
-            }
-
-            let nl = line_end.ok_or_else(|| anyhow!("unterminated multipart boundary line"))?;
-            current_start = Some(nl + 1);
-        }
-
-        pos = next_pos;
-    }
-
-    bail!("missing closing multipart boundary");
+    let mut parts = scan_multipart(body, boundary, true)?;
+    parts
+        .pop()
+        .ok_or_else(|| anyhow!("MHTML contains no parts"))
 }
 
 fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Result<Vec<&'a [u8]>> {
+    scan_multipart(body, boundary, false)
+}
+
+fn scan_multipart<'a>(body: &'a [u8], boundary: &str, first_only: bool) -> Result<Vec<&'a [u8]>> {
     let dash_boundary = format!("--{boundary}");
     let delim = dash_boundary.as_bytes();
 
@@ -626,6 +569,9 @@ fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Result<Vec<&'a [u8]>> 
                     bail!("empty multipart section");
                 };
                 parts.push(&body[part_start..content_end]);
+                if first_only {
+                    return Ok(parts);
+                }
                 ensure!(
                     parts.len() <= 1 + MAX_PARTS,
                     "MHTML exceeds maximum of {MAX_PARTS} resource parts"
@@ -633,6 +579,9 @@ fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Result<Vec<&'a [u8]>> 
             }
 
             if is_closing {
+                if first_only {
+                    bail!("MHTML contains no parts");
+                }
                 let epilogue = match line_end {
                     Some(nl) => &body[nl + 1..],
                     None => b"",
