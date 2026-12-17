@@ -711,7 +711,9 @@ pub(super) async fn api_search_overview(
                 "SELECT m.id, m.tid, m.author,
                         COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author),
                         c.avatar_sha256, m.posted_ts, m.text, m.location, m.link_title, m.link_url,
-                        m.media_json, m.likes_json, m.comments_json, m.note, m.tags_json
+                        m.media_json, m.likes_json, m.comments_json, m.note,
+                            (SELECT NULLIF(json_group_array(tag ORDER BY tag), '[]') FROM entity_tags
+                             WHERE entity_kind = 'moment' AND entity_id = m.id)
                  FROM moments m
                  LEFT JOIN contacts c ON c.handle = m.author
                  WHERE (?1 IS NULL OR m.author = ?1)
@@ -2215,7 +2217,9 @@ pub(super) async fn api_moments_search(
                     "SELECT m.id, m.tid, m.author,
                             COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author),
                             c.avatar_sha256, m.posted_ts, m.text, m.location, m.link_title, m.link_url,
-                            m.media_json, m.likes_json, m.comments_json, m.note, m.tags_json
+                            m.media_json, m.likes_json, m.comments_json, m.note,
+                            (SELECT NULLIF(json_group_array(tag ORDER BY tag), '[]') FROM entity_tags
+                             WHERE entity_kind = 'moment' AND entity_id = m.id)
                      FROM moments m
                      LEFT JOIN contacts c ON c.handle = m.author
                      WHERE (?1 IS NULL OR m.author = ?1)

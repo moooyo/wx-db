@@ -92,7 +92,6 @@ CREATE TABLE messages (
     reply_to_key   TEXT,
     forwarded_json TEXT,
     note           TEXT,
-    tags_json      TEXT,
     meta_json      TEXT,
     raw_json       TEXT NOT NULL,
     updated_ms     INTEGER NOT NULL
@@ -213,7 +212,6 @@ CREATE TABLE articles (
     html_sha256    TEXT REFERENCES blobs(sha256),
     body_text      TEXT NOT NULL DEFAULT '',
     note           TEXT,
-    tags_json      TEXT,
     captured_ms    INTEGER,
     updated_ms     INTEGER NOT NULL
 ) STRICT;
@@ -263,7 +261,6 @@ CREATE TABLE moments (
     likes_json    TEXT,
     comments_json TEXT,
     note          TEXT,
-    tags_json     TEXT,
     raw_xml       TEXT NOT NULL,
     updated_ms    INTEGER NOT NULL
 ) STRICT;
@@ -490,6 +487,11 @@ pub(super) fn ensure_extensions(conn: &mut Connection) -> Result<()> {
         )?;
         tx.pragma_update(None, "user_version", 8)?;
         tx.commit()?;
+    }
+    if cur_ver < 9 {
+        // v6 already populated entity_tags. Do not DROP COLUMN here: SQLite would rewrite
+        // every row, including the message table. The obsolete columns are no longer used.
+        conn.pragma_update(None, "user_version", 9)?;
     }
     Ok(())
 }

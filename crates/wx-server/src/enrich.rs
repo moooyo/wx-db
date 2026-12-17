@@ -1736,6 +1736,9 @@ mod tests {
             db.conn().execute_batch(
                 "PRAGMA user_version = 0;
                  ALTER TABLE articles ADD COLUMN assets_json TEXT;
+                 ALTER TABLE articles ADD COLUMN tags_json TEXT;
+                 ALTER TABLE moments ADD COLUMN tags_json TEXT;
+                 ALTER TABLE messages ADD COLUMN tags_json TEXT;
                  DROP TABLE enrich_attempts;
                  CREATE TABLE enrich_attempts (
                      kind         TEXT NOT NULL,

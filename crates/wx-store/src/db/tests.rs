@@ -332,7 +332,12 @@ mod sysmsg_tests {
         let id = db.conn().last_insert_rowid();
         db.set_annotation("moment", id, None, Some(&["old".into(), "keep".into()]))?;
         let before = db.conn().total_changes();
-        db.set_annotation("moment", id, None, Some(&["old".into(), "keep".into()]))?;
+        db.set_annotation(
+            "moment",
+            id,
+            None,
+            Some(&["keep".into(), " old ".into(), "keep".into()]),
+        )?;
         assert_eq!(db.conn().total_changes(), before);
         db.conn().execute_batch(
             "CREATE TEMP TABLE tag_writes (op TEXT, tag TEXT);
@@ -352,6 +357,80 @@ mod sysmsg_tests {
             changes,
             [("delete".into(), "old".into()), ("insert".into(), "new".into())]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn v8_upgrade_reads_normalized_tags_without_rewriting_legacy_rows() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = ArchiveDb::init(tmp.path(), "personal")?;
+        for table in ["messages", "articles", "moments"] {
+            let obsolete_columns: i64 = db.conn().query_row(
+                "SELECT count(*) FROM pragma_table_info(?1) WHERE name = 'tags_json'",
+                [table],
+                |r| r.get(0),
+            )?;
+            assert_eq!(obsolete_columns, 0);
+        }
+        db.conn().execute_batch(
+            "ALTER TABLE messages ADD COLUMN tags_json TEXT;
+             ALTER TABLE articles ADD COLUMN tags_json TEXT;
+             ALTER TABLE moments ADD COLUMN tags_json TEXT;
+             INSERT INTO messages (msg_key, room_id, sender, sent_ts, sort_seq, msg_type, raw_json, updated_ms, tags_json)
+             VALUES ('loc:test', 'room', 'alice', 1, 1, 1, '', 1, '[\"staletag\"]');
+             INSERT INTO articles (canonical_key, publisher_id, canonical_url, capture_state, updated_ms)
+             VALUES ('article', 'publisher', 'https://example.invalid/a', 'partial', 1);
+             INSERT INTO moments (tid, author, posted_ts, raw_xml, updated_ms)
+             VALUES ('moment', 'alice', 1, '', 1);
+             INSERT INTO entity_tags VALUES ('message', 1, 'realtag');
+             PRAGMA user_version = 8;",
+        )?;
+        drop(db);
+
+        let mut db = ArchiveDb::open(tmp.path())?;
+        let (old_tags, updated): (String, i64) = db.conn().query_row(
+            "SELECT tags_json, updated_ms FROM messages WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!((old_tags.as_str(), updated), ("[\"staletag\"]", 1));
+        assert_eq!(
+            db.room_messages("room", None, 10)?[0].tags_json.as_deref(),
+            Some("[\"realtag\"]")
+        );
+
+        db.set_annotation("article", 1, None, Some(&["articletag".into()]))?;
+        db.set_annotation("moment", 1, None, Some(&["momenttag".into()]))?;
+        let article = crate::search::ArticleSearchQuery {
+            text: "articletag".into(),
+            ..Default::default()
+        };
+        let moment = crate::search::MomentSearchQuery {
+            text: "momenttag".into(),
+            ..Default::default()
+        };
+        assert_eq!(crate::search::search_articles(&db, &article)?.total, 1);
+        assert_eq!(
+            crate::search::search_moments_query(&db, &moment)?.hits[0]
+                .tags_json
+                .as_deref(),
+            Some("[\"momenttag\"]")
+        );
+
+        let mut message = crate::search::MessageSearchQuery {
+            text: "realtag".into(),
+            ..Default::default()
+        };
+        crate::search::rebuild(&db)?;
+        assert_eq!(crate::search::search_messages(&db, &message)?.total, 1);
+        db.set_annotation("message", 1, None, Some(&[]))?;
+        crate::search::sync_dirty(&db)?;
+        assert!(db.get_message_by_id(1)?.unwrap().tags_json.is_none());
+        assert_eq!(crate::search::search_messages(&db, &message)?.total, 0);
+        db.set_annotation("message", 1, None, Some(&["updatedtag".into()]))?;
+        crate::search::sync_dirty(&db)?;
+        message.text = "updatedtag".into();
+        assert_eq!(crate::search::search_messages(&db, &message)?.total, 1);
         Ok(())
     }
 
@@ -1590,10 +1669,15 @@ mod sysmsg_tests {
         let batch_refs = db.blob_refs_batch(std::slice::from_ref(&mom_sha))?;
         assert_eq!(batch_refs.get(&mom_sha).map(Vec::len), Some(1));
 
-        // 3. Simulate a v3 database (populate legacy `assets_json`, drop v4/v6 child tables &
-        //    set user_version = 3) and confirm ArchiveDb::open cleanly migrates v3 -> v6.
+        // 3. Simulate a v3 database with inline assets and tags, then migrate to the current schema.
         let legacy_assets = serde_json::json!({ "https://img.example/a.png": art_sha }).to_string();
-        db.conn().execute_batch("ALTER TABLE articles ADD COLUMN assets_json TEXT;")?;
+        db.conn().execute_batch(
+            "ALTER TABLE articles ADD COLUMN assets_json TEXT;
+             ALTER TABLE articles ADD COLUMN tags_json TEXT;
+             ALTER TABLE moments ADD COLUMN tags_json TEXT;
+             ALTER TABLE messages ADD COLUMN tags_json TEXT;
+             UPDATE messages SET tags_json = '[\"legacytag\"]';",
+        )?;
         db.conn().execute("UPDATE articles SET assets_json = ?1", [&legacy_assets])?;
         db.conn().execute_batch(
             "DROP TABLE article_assets;
@@ -1633,15 +1717,19 @@ mod sysmsg_tests {
         assert_eq!(obsolete_fields, 0);
         assert_eq!(mom_cnt, 1);
 
-        // Verify normalized `entity_tags` and `"moment"` true deletion.
+        assert_eq!(
+            reopened.get_message_by_id(mid)?.unwrap().tags_json.as_deref(),
+            Some("[\"legacytag\"]")
+        );
+        // Purging one record removes its tags without touching tags on other entities.
         let mom_id: i64 = reopened
             .conn()
             .query_row("SELECT id FROM moments LIMIT 1", [], |r| r.get(0))?;
         reopened.set_annotation("moment", mom_id, Some(Some("memo")), Some(&["travel".into()]))?;
-        assert_eq!(reopened.list_tags()?.len(), 1);
+        assert_eq!(reopened.list_tags()?.len(), 2);
         let purged = reopened.purge_record("moment", mom_id, true, false)?;
         assert!(purged.blocklisted);
-        assert_eq!(reopened.list_tags()?.len(), 0);
+        assert_eq!(reopened.list_tags()?.len(), 1);
         Ok(())
     }
 }

@@ -2038,7 +2038,10 @@ pub(super) fn sync_article_fts_tx(tx: &Transaction<'_>, article_id: i64) -> Resu
     tx.execute("DELETE FROM articles_fts WHERE rowid = ?1", [article_id])?;
     let row: Option<ArticleFtsRow> = tx
         .query_row(
-            "SELECT title, author, publisher_name, body_text, note, tags_json FROM articles WHERE id = ?1",
+            "SELECT title, author, publisher_name, body_text, note,
+                    (SELECT group_concat(tag, ' ' ORDER BY tag) FROM entity_tags
+                     WHERE entity_kind = 'article' AND entity_id = articles.id)
+             FROM articles WHERE id = ?1",
             [article_id],
             |r| {
                 Ok((
@@ -2052,14 +2055,9 @@ pub(super) fn sync_article_fts_tx(tx: &Transaction<'_>, article_id: i64) -> Resu
             },
         )
         .optional()?;
-    let Some((title, author, pub_name, body, note, tags_json)) = row else {
+    let Some((title, author, pub_name, body, note, tags_joined)) = row else {
         return Ok(());
     };
-    let tags_joined = tags_json
-        .as_deref()
-        .and_then(|tj| serde_json::from_str::<Vec<String>>(tj).ok())
-        .map(|v| v.join(" "))
-        .filter(|s| !s.trim().is_empty());
     let mut parts: Vec<&str> = Vec::with_capacity(6);
     if let Some(s) = title.as_deref() {
         parts.push(s);
@@ -2097,7 +2095,10 @@ pub(super) fn sync_moment_fts_tx(tx: &Transaction<'_>, moment_id: i64) -> Result
     tx.execute("DELETE FROM moments_fts WHERE rowid = ?1", [moment_id])?;
     let row: Option<MomentFtsRow> = tx
         .query_row(
-            "SELECT text, location, link_title, note, tags_json, comments_json FROM moments WHERE id = ?1",
+            "SELECT text, location, link_title, note,
+                    (SELECT group_concat(tag, ' ' ORDER BY tag) FROM entity_tags
+                     WHERE entity_kind = 'moment' AND entity_id = moments.id), comments_json
+             FROM moments WHERE id = ?1",
             [moment_id],
             |r| {
                 Ok((
@@ -2111,15 +2112,9 @@ pub(super) fn sync_moment_fts_tx(tx: &Transaction<'_>, moment_id: i64) -> Result
             },
         )
         .optional()?;
-    let Some((text, location, link_title, note, tags_json, comments_json)) = row else {
+    let Some((text, location, link_title, note, tags_joined, comments_json)) = row else {
         return Ok(());
     };
-    let mut tags_joined = String::new();
-    if let Some(tj) = tags_json.as_deref() {
-        if let Ok(tags) = serde_json::from_str::<Vec<String>>(tj) {
-            tags_joined = tags.join(" ");
-        }
-    }
     let mut body_parts: Vec<&str> = Vec::with_capacity(5);
     body_parts.push(&text);
     if let Some(s) = location.as_deref() {
@@ -2131,8 +2126,8 @@ pub(super) fn sync_moment_fts_tx(tx: &Transaction<'_>, moment_id: i64) -> Result
     if let Some(s) = note.as_deref() {
         body_parts.push(s);
     }
-    if !tags_joined.trim().is_empty() {
-        body_parts.push(&tags_joined);
+    if let Some(tags) = tags_joined.as_deref() {
+        body_parts.push(tags);
     }
     let (body_pair, body_unit) = encode_passages_for_fts5(&body_parts);
 
@@ -2208,7 +2203,7 @@ pub(super) fn sync_entity_tags_tx(
     entity_kind: &str,
     entity_id: i64,
     tags: &[String],
-) -> Result<()> {
+) -> Result<bool> {
     let wanted: BTreeSet<_> = tags
         .iter()
         .map(|tag| tag.trim())
@@ -2221,6 +2216,7 @@ pub(super) fn sync_entity_tags_tx(
         let rows = stmt.query_map(params![entity_kind, entity_id], |r| r.get(0))?;
         rows.collect::<rusqlite::Result<_>>()?
     };
+    let changed = !existing.iter().map(String::as_str).eq(wanted.iter().copied());
     for tag in existing.iter().filter(|tag| !wanted.contains(tag.as_str())) {
         tx.prepare_cached(
             "DELETE FROM entity_tags WHERE entity_kind = ?1 AND entity_id = ?2 AND tag = ?3",
@@ -2233,7 +2229,7 @@ pub(super) fn sync_entity_tags_tx(
         )?
         .execute(params![entity_kind, entity_id, tag])?;
     }
-    Ok(())
+    Ok(changed)
 }
 
 pub(super) fn insert_article_assets_tx(

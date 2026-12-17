@@ -99,7 +99,7 @@ Mac-to-Linux HTTPS/2 delivery guarantees crash safety and zero steady-state disk
 
 ---
 
-## 4. `archive.db` Schema (18 Tables)
+## 4. `archive.db` Schema
 
 All tables use SQLite `STRICT` typing and foreign keys referencing `blobs(sha256)`. Existing archives are upgraded non-destructively in place via `ensure_extensions()` on read-write open.
 
@@ -107,7 +107,8 @@ All tables use SQLite `STRICT` typing and foreign keys referencing `blobs(sha256
 - `meta` — singleton archive identity (`archive_uid`, `account`, `schema_ver`, `created_ms`).
 - `blobs` — content-addressed object inventory (`sha256`, `bytes`, `mime`, `media_kind`, `status` in `missing | present | purged`, `ocr_text`, `transcript_text`, `transcript_segments_json`, `enrich_model`, `first_seen_ms`, `purged_ms`, `purge_reason`).
 - `purge_blocklist` — one-way SHA-256 anti-resurrection hashes keyed by `(entity_kind, key_hash)`.
-- `index_dirty` — transactional dirty queue `(entity_kind, entity_id, op)` drained into Tantivy after every write.
+- `index_dirty` — transactional dirty queue `(entity_kind, entity_id, op)` drained into Tantivy.
+- `entity_tags` — the sole tag store for messages, articles, and Moments. Reads and search indexing use these rows; `tags_json` in API responses is generated on read. Schema v9 leaves obsolete inline tag columns untouched in existing archives to avoid rewriting the message table.
 
 ### Contacts, Groups & Sessions
 - `contacts` — people, groups, official accounts, and services (`handle`, `kind`, `alias_id`, `nickname`, `remark`, `avatar_sha256`, `announcement`, `announcement_editor`, `announcement_ts`, `owner`, `signature`, `region`, `labels_json`, `extra_json`, `pinned_ts`, `is_hidden`, `draft`, `raw_json`, `updated_ms`).
@@ -116,17 +117,18 @@ All tables use SQLite `STRICT` typing and foreign keys referencing `blobs(sha256
 - `friend_requests` — friend verification history from `FMessageTable` (`username`, `req_type`, `ts`, `content`, `is_sender`, `scene`, `remark`, `labels_json`).
 
 ### Chat Messages, Media & Structured Records
-- `messages` — unified timeline (`id`, `msg_key` unique, `source_key` unique partial, `room_id`, `sender`, `server_id`, `msg_type`, `sub_type`, `sent_ts`, `sort_seq`, `outgoing`, `recalled`, `text`, `reply_to_key`, `forwarded_json`, `note`, `tags_json`, `raw_json`, `updated_ms`).
+- `messages` — unified timeline (`id`, `msg_key` unique, `source_key` unique partial, `room_id`, `sender`, `server_id`, `msg_type`, `sub_type`, `sent_ts`, `sort_seq`, `outgoing`, `recalled`, `text`, `reply_to_key`, `forwarded_json`, `note`, `raw_json`, `updated_ms`).
 - `message_attachments` — per-message media slots (`message_id`, `slot`, `role`, `quality` in `none | thumb | original`, `blob_sha256`, `thumb_sha256`, `filename`, `duration_ms`, `width`, `height`).
 - `transfers` — transfer and red-envelope settlement state from `general.db` (`transfer_id`, `kind`, `room_id`, `payer`, `receiver`, `server_id`, `status_code`, `begin_ts`, `modified_ts`).
 - `solitaires` — group solitaire records from `solitaire.db` (`sid`, `room_id`, `title`, `header`, `footer`, `content`, `active_ts`).
 
 ### Moments (SNS)
-- `moments` — Moments timeline (`id`, `tid` unique, `author`, `posted_ts`, `text`, `location`, `link_title`, `link_url`, `media_json`, `likes_json`, `comments_json`, `note`, `tags_json`, `raw_xml`, `updated_ms`).
+- `moments` — Moments timeline (`id`, `tid` unique, `author`, `posted_ts`, `text`, `location`, `link_title`, `link_url`, `media_json`, `likes_json`, `comments_json`, `note`, `raw_xml`, `updated_ms`).
 - `moment_notifications` — likes and comment notifications from `SnsMessage_*` (`local_id` unique, `feed_id`, `notif_type`, `ts`, `from_user`, `from_nick`, `to_user`, `to_nick`, `content`).
 
 ### Official-Account Articles
-- `articles` — captured and queued articles (`id`, `canonical_key` unique, `publisher_id`, `publisher_name`, `title`, `author`, `published_ts`, `canonical_url`, `capture_state` in `pending | partial | complete | blocked | deleted | failed`, `html_sha256`, `body_text`, `assets_json`, `note`, `tags_json`, `captured_ms`, `updated_ms`).
+- `articles` — captured and queued articles (`id`, `canonical_key` unique, `publisher_id`, `publisher_name`, `title`, `author`, `published_ts`, `canonical_url`, `capture_state` in `pending | partial | complete | blocked | deleted | failed`, `html_sha256`, `body_text`, `note`, `captured_ms`, `updated_ms`).
+- `article_assets` — maps each captured article's asset URLs to content-addressed blobs.
 - `article_refs` — many-to-many links between `articles(id)` and the `messages(id)` that pushed or shared them.
 
 ### Emoticons & Billing

@@ -1189,8 +1189,8 @@ struct AttDocPart {
     transcript_text: Option<String>,
 }
 
-/// Batch-load up to `limit` message documents with `id > after_id` using 2 range queries
-/// (1 for `messages`, 1 for `message_attachments LEFT JOIN blobs`), returning the max `id` seen.
+/// Batch-load up to `limit` message documents using range queries over messages, tags, and
+/// attachments. Return the largest message ID in the batch.
 fn load_message_docs_chunk(
     db: &ArchiveDb,
     after_id: i64,
@@ -1200,7 +1200,7 @@ fn load_message_docs_chunk(
     out.clear();
     let msg_rows: Vec<(i64, MsgDocRow)> = {
         let mut stmt = db.conn().prepare(
-            "SELECT id, room_id, sender, sent_ts, sort_seq, text, forwarded_json, note, tags_json, updated_ms
+            "SELECT id, room_id, sender, sent_ts, sort_seq, text, forwarded_json, note, updated_ms
              FROM messages
              WHERE id > ?1
              ORDER BY id
@@ -1218,8 +1218,8 @@ fn load_message_docs_chunk(
                         text: r.get(5)?,
                         fwd_json: r.get(6)?,
                         note: r.get(7)?,
-                        tags_json: r.get(8)?,
-                        updated_ms: r.get(9)?,
+                        tags: None,
+                        updated_ms: r.get(8)?,
                     },
                 ))
             })?
@@ -1253,7 +1253,17 @@ fn load_message_docs_chunk(
         }
     }
 
-    for (id, m) in msg_rows {
+    let mut tag_stmt = db.conn().prepare_cached(
+        "SELECT entity_id, group_concat(tag, ' ' ORDER BY tag) FROM entity_tags
+         WHERE entity_kind = 'message' AND entity_id BETWEEN ?1 AND ?2 GROUP BY entity_id",
+    )?;
+    let mut tag_rows = tag_stmt.query(params![min_id, max_id])?;
+    let mut tags = HashMap::new();
+    while let Some(row) = tag_rows.next()? {
+        tags.insert(row.get::<_, i64>(0)?, row.get::<_, String>(1)?);
+    }
+    for (id, mut m) in msg_rows {
+        m.tags = tags.remove(&id);
         let atts = atts_by_msg.remove(&id).unwrap_or_default();
         out.push(build_message_document(id, m, atts));
     }
@@ -1311,7 +1321,7 @@ struct MsgDocRow {
     text: String,
     fwd_json: Option<String>,
     note: Option<String>,
-    tags_json: Option<String>,
+    tags: Option<String>,
     updated_ms: i64,
 }
 
@@ -1329,16 +1339,11 @@ fn build_message_document(id: i64, m: MsgDocRow, atts: Vec<AttDocPart>) -> Docum
             text: n,
         });
     }
-    if let Some(tj) = m.tags_json {
-        if let Ok(tags) = serde_json::from_str::<Vec<String>>(&tj) {
-            let joined = tags.join(" ");
-            if !joined.trim().is_empty() {
-                passages.push(Passage {
-                    kind: "body".into(),
-                    text: joined,
-                });
-            }
-        }
+    if let Some(tags) = m.tags {
+        passages.push(Passage {
+            kind: "body".into(),
+            text: tags,
+        });
     }
     if let Some(fj) = m.fwd_json {
         for piece in extract_forwarded_texts(&fj) {
@@ -1395,7 +1400,9 @@ fn load_message_docs_by_ids(db: &ArchiveDb, ids: &[i64]) -> Result<HashMap<i64, 
     for chunk in ids.chunks(SQL_IN_CHUNK_SIZE) {
         let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let sql = format!(
-            "SELECT id, room_id, sender, sent_ts, sort_seq, text, forwarded_json, note, tags_json, updated_ms
+            "SELECT id, room_id, sender, sent_ts, sort_seq, text, forwarded_json, note,
+                    (SELECT group_concat(tag, ' ' ORDER BY tag) FROM entity_tags
+                     WHERE entity_kind = 'message' AND entity_id = messages.id), updated_ms
              FROM messages WHERE id IN ({placeholders})"
         );
         let mut msg_rows: Vec<(i64, MsgDocRow)> = Vec::with_capacity(chunk.len());
@@ -1413,7 +1420,7 @@ fn load_message_docs_by_ids(db: &ArchiveDb, ids: &[i64]) -> Result<HashMap<i64, 
                         text: r.get(5)?,
                         fwd_json: r.get(6)?,
                         note: r.get(7)?,
-                        tags_json: r.get(8)?,
+                        tags: r.get(8)?,
                         updated_ms: r.get(9)?,
                     },
                 ));
@@ -1925,7 +1932,9 @@ fn execute_moment_search_fts(
         "SELECT m.id, m.tid, m.author,
                 COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author),
                 c.avatar_sha256, m.posted_ts, m.text, m.location, m.link_title, m.link_url,
-                m.media_json, m.likes_json, m.comments_json, m.note, m.tags_json
+                m.media_json, m.likes_json, m.comments_json, m.note,
+                (SELECT NULLIF(json_group_array(tag ORDER BY tag), '[]') FROM entity_tags
+                 WHERE entity_kind = 'moment' AND entity_id = m.id)
          FROM moments_fts f
          JOIN moments m ON m.id = f.rowid
          LEFT JOIN contacts c ON c.handle = m.author

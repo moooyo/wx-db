@@ -20,7 +20,7 @@ pub const SCHEMA_VERSION: i64 = 1;
 
 /// Default minimum blob size (10 KiB) eligible for automatic chat-image OCR and coverage metrics.
 pub const DEFAULT_OCR_MIN_BYTES: i64 = 10_240;
-const EXTENSIONS_VERSION: i64 = 8;
+const EXTENSIONS_VERSION: i64 = 9;
 const STALE_INCOMING_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
 mod maintenance;
@@ -696,7 +696,7 @@ impl ArchiveDb {
         })
     }
 
-    /// Update owner note and/or tags on a message, article, or moment and sync `entity_tags` + `index_dirty`.
+    /// Update owner notes or tags and refresh search only when an annotation changed.
     pub fn set_annotation(
         &mut self,
         entity_kind: &str,
@@ -704,61 +704,32 @@ impl ArchiveDb {
         note: Option<Option<&str>>,
         tags: Option<&[String]>,
     ) -> Result<()> {
-        ensure!(
-            matches!(entity_kind, "message" | "article" | "moment"),
-            "entity_kind must be 'message', 'article', or 'moment'"
-        );
+        let table = match entity_kind {
+            "message" => "messages",
+            "article" => "articles",
+            "moment" => "moments",
+            _ => bail!("entity_kind must be 'message', 'article', or 'moment'"),
+        };
         if note.is_none() && tags.is_none() {
             return Ok(());
         }
         let tx = self.conn.transaction()?;
-        let now = now_ms();
-        let tags_json = tags.map(serde_json::to_string).transpose()?;
-        let table = match entity_kind {
-            "message" => "messages",
-            "article" => "articles",
-            _ => "moments",
+        let old_note: Option<String> = tx
+            .query_row(&format!("SELECT note FROM {table} WHERE id = ?1"), [id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .ok_or_else(|| anyhow!("{entity_kind} {id} not found"))?;
+        let tags_changed = match tags {
+            Some(tags) => sync_entity_tags_tx(&tx, entity_kind, id, tags)?,
+            None => false,
         };
-        let changed = match (note, tags_json) {
-            (Some(note_opt), Some(tj)) => tx.execute(
-                &format!(
-                    "UPDATE {table}
-                     SET note = ?1, tags_json = ?2, updated_ms = ?3
-                     WHERE id = ?4 AND (note IS NOT ?1 OR tags_json IS NOT ?2)"
-                ),
-                params![note_opt, tj, now, id],
-            )?,
-            (Some(note_opt), None) => tx.execute(
-                &format!(
-                    "UPDATE {table}
-                     SET note = ?1, updated_ms = ?2
-                     WHERE id = ?3 AND note IS NOT ?1"
-                ),
-                params![note_opt, now, id],
-            )?,
-            (None, Some(tj)) => tx.execute(
-                &format!(
-                    "UPDATE {table}
-                     SET tags_json = ?1, updated_ms = ?2
-                     WHERE id = ?3 AND tags_json IS NOT ?1"
-                ),
-                params![tj, now, id],
-            )?,
-            (None, None) => unreachable!(),
-        };
-        if let Some(tag_slice) = tags {
-            sync_entity_tags_tx(&tx, entity_kind, id, tag_slice)?;
-        }
-        if changed == 0 {
-            let exists: Option<i64> = tx
-                .query_row(
-                    &format!("SELECT 1 FROM {table} WHERE id = ?1"),
-                    params![id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            ensure!(exists.is_some(), "{entity_kind} {id} not found");
-        } else {
+        let new_note = note.unwrap_or(old_note.as_deref());
+        if tags_changed || new_note != old_note.as_deref() {
+            tx.execute(
+                &format!("UPDATE {table} SET note = ?1, updated_ms = ?2 WHERE id = ?3"),
+                params![new_note, now_ms(), id],
+            )?;
             match entity_kind {
                 "article" => sync_article_fts_tx(&tx, id)?,
                 "moment" => sync_moment_fts_tx(&tx, id)?,

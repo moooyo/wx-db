@@ -148,7 +148,8 @@ where
         .query_row(
             "SELECT canonical_key, canonical_url, publisher_id, publisher_name, title, author,
                     published_ts, captured_ms, capture_state, html_sha256, body_text,
-                    note, tags_json, updated_ms
+                    note, (SELECT NULLIF(json_group_array(tag ORDER BY tag), '[]') FROM entity_tags
+                           WHERE entity_kind = 'article' AND entity_id = articles.id), updated_ms
              FROM articles WHERE id = ?1",
             [article_id],
             |r| {

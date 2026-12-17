@@ -21,10 +21,7 @@ impl ArchiveDb {
         };
 
         let mut prev = self.query_messages_sql(
-            "SELECT id, msg_key, room_id, sender, server_id, msg_type, sub_type, sent_ts, sort_seq,
-                    outgoing, recalled, text, reply_to_key, forwarded_json, note, tags_json, meta_json
-             FROM messages
-             WHERE room_id = ?1
+            "WHERE room_id = ?1
                AND (sent_ts, sort_seq, id) < (?2, ?3, ?4)
              ORDER BY sent_ts DESC, sort_seq DESC, id DESC
              LIMIT ?5",
@@ -32,18 +29,10 @@ impl ArchiveDb {
         )?;
         prev.reverse();
 
-        let center = self.query_messages_sql(
-            "SELECT id, msg_key, room_id, sender, server_id, msg_type, sub_type, sent_ts, sort_seq,
-                    outgoing, recalled, text, reply_to_key, forwarded_json, note, tags_json, meta_json
-             FROM messages WHERE id = ?1",
-            params![message_id],
-        )?;
+        let center = self.query_messages_sql("WHERE id = ?1", [message_id])?;
 
         let next = self.query_messages_sql(
-            "SELECT id, msg_key, room_id, sender, server_id, msg_type, sub_type, sent_ts, sort_seq,
-                    outgoing, recalled, text, reply_to_key, forwarded_json, note, tags_json, meta_json
-             FROM messages
-             WHERE room_id = ?1
+            "WHERE room_id = ?1
                AND (sent_ts, sort_seq, id) > (?2, ?3, ?4)
              ORDER BY sent_ts ASC, sort_seq ASC, id ASC
              LIMIT ?5",
@@ -74,10 +63,7 @@ impl ArchiveDb {
         let sender = sender.map(str::trim).filter(|s| !s.is_empty());
         let mut rows = match (sender, before_ts_id) {
             (Some(snd), Some((ts, seq, id))) => self.query_messages_sql(
-                "SELECT id, msg_key, room_id, sender, server_id, msg_type, sub_type, sent_ts, sort_seq,
-                        outgoing, recalled, text, reply_to_key, forwarded_json, note, tags_json, meta_json
-                 FROM messages
-                 WHERE room_id = ?1
+                "WHERE room_id = ?1
                    AND sender = ?2
                    AND (sent_ts < ?3 OR (sent_ts = ?3 AND (sort_seq < ?4 OR (sort_seq = ?4 AND id < ?5))))
                  ORDER BY sent_ts DESC, sort_seq DESC, id DESC
@@ -85,30 +71,21 @@ impl ArchiveDb {
                 params![room_id, snd, ts, seq, id, limit as i64],
             )?,
             (Some(snd), None) => self.query_messages_sql(
-                "SELECT id, msg_key, room_id, sender, server_id, msg_type, sub_type, sent_ts, sort_seq,
-                        outgoing, recalled, text, reply_to_key, forwarded_json, note, tags_json, meta_json
-                 FROM messages
-                 WHERE room_id = ?1
+                "WHERE room_id = ?1
                    AND sender = ?2
                  ORDER BY sent_ts DESC, sort_seq DESC, id DESC
                  LIMIT ?3",
                 params![room_id, snd, limit as i64],
             )?,
             (None, Some((ts, seq, id))) => self.query_messages_sql(
-                "SELECT id, msg_key, room_id, sender, server_id, msg_type, sub_type, sent_ts, sort_seq,
-                        outgoing, recalled, text, reply_to_key, forwarded_json, note, tags_json, meta_json
-                 FROM messages
-                 WHERE room_id = ?1
+                "WHERE room_id = ?1
                    AND (sent_ts, sort_seq, id) < (?2, ?3, ?4)
                  ORDER BY sent_ts DESC, sort_seq DESC, id DESC
                  LIMIT ?5",
                 params![room_id, ts, seq, id, limit as i64],
             )?,
             (None, None) => self.query_messages_sql(
-                "SELECT id, msg_key, room_id, sender, server_id, msg_type, sub_type, sent_ts, sort_seq,
-                        outgoing, recalled, text, reply_to_key, forwarded_json, note, tags_json, meta_json
-                 FROM messages
-                 WHERE room_id = ?1
+                "WHERE room_id = ?1
                  ORDER BY sent_ts DESC, sort_seq DESC, id DESC
                  LIMIT ?2",
                 params![room_id, limit as i64],
@@ -130,10 +107,7 @@ impl ArchiveDb {
         let (ts, seq, id) = after_ts_id;
         match sender {
             Some(snd) => self.query_messages_sql(
-                "SELECT id, msg_key, room_id, sender, server_id, msg_type, sub_type, sent_ts, sort_seq,
-                        outgoing, recalled, text, reply_to_key, forwarded_json, note, tags_json, meta_json
-                 FROM messages
-                 WHERE room_id = ?1
+                "WHERE room_id = ?1
                    AND sender = ?2
                    AND (sent_ts > ?3 OR (sent_ts = ?3 AND (sort_seq > ?4 OR (sort_seq = ?4 AND id > ?5))))
                  ORDER BY sent_ts ASC, sort_seq ASC, id ASC
@@ -141,10 +115,7 @@ impl ArchiveDb {
                 params![room_id, snd, ts, seq, id, limit as i64],
             ),
             None => self.query_messages_sql(
-                "SELECT id, msg_key, room_id, sender, server_id, msg_type, sub_type, sent_ts, sort_seq,
-                        outgoing, recalled, text, reply_to_key, forwarded_json, note, tags_json, meta_json
-                 FROM messages
-                 WHERE room_id = ?1
+                "WHERE room_id = ?1
                    AND (sent_ts > ?2 OR (sent_ts = ?2 AND (sort_seq > ?3 OR (sort_seq = ?3 AND id > ?4))))
                  ORDER BY sent_ts ASC, sort_seq ASC, id ASC
                  LIMIT ?5",
@@ -155,12 +126,7 @@ impl ArchiveDb {
 
     /// Fetch a single message by primary key `messages.id`.
     pub fn get_message_by_id(&self, id: i64) -> Result<Option<MessageRow>> {
-        let mut rows = self.query_messages_sql(
-            "SELECT id, msg_key, room_id, sender, server_id, msg_type, sub_type, sent_ts, sort_seq,
-                    outgoing, recalled, text, reply_to_key, forwarded_json, note, tags_json, meta_json
-             FROM messages WHERE id = ?1",
-            [id],
-        )?;
+        let mut rows = self.query_messages_sql("WHERE id = ?1", [id])?;
         Ok(rows.pop())
     }
 
@@ -530,7 +496,14 @@ impl ArchiveDb {
         sql: &str,
         params: P,
     ) -> Result<Vec<MessageRow>> {
-        let mut stmt = self.conn.prepare(sql)?;
+        let sql = format!(
+            "SELECT id, msg_key, room_id, sender, server_id, msg_type, sub_type, sent_ts, sort_seq,
+                    outgoing, recalled, text, reply_to_key, forwarded_json, note,
+                    (SELECT NULLIF(json_group_array(tag ORDER BY tag), '[]') FROM entity_tags
+                     WHERE entity_kind = 'message' AND entity_id = messages.id), meta_json
+             FROM messages {sql}"
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
         let mut rows = stmt.query(params)?;
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
@@ -3308,7 +3281,9 @@ impl ArchiveDb {
             "SELECT m.id, m.tid, m.author,
                     COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author) AS author_name,
                     c.avatar_sha256, m.posted_ts, m.text, m.location, m.link_title, m.link_url,
-                    m.media_json, m.likes_json, m.comments_json, m.note, m.tags_json
+                    m.media_json, m.likes_json, m.comments_json, m.note,
+                    (SELECT NULLIF(json_group_array(tag ORDER BY tag), '[]') FROM entity_tags
+                     WHERE entity_kind = 'moment' AND entity_id = m.id)
              FROM moments m
              LEFT JOIN contacts c ON c.handle = m.author
              WHERE m.posted_ts < ?1
@@ -3318,7 +3293,9 @@ impl ArchiveDb {
             "SELECT m.id, m.tid, m.author,
                     COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author) AS author_name,
                     c.avatar_sha256, m.posted_ts, m.text, m.location, m.link_title, m.link_url,
-                    m.media_json, m.likes_json, m.comments_json, m.note, m.tags_json
+                    m.media_json, m.likes_json, m.comments_json, m.note,
+                    (SELECT NULLIF(json_group_array(tag ORDER BY tag), '[]') FROM entity_tags
+                     WHERE entity_kind = 'moment' AND entity_id = m.id)
              FROM moments m
              LEFT JOIN contacts c ON c.handle = m.author
              ORDER BY m.posted_ts DESC, m.id DESC
