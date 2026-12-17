@@ -149,7 +149,7 @@ pub struct DeliveryResult {
     pub mem_error: Option<String>,
 }
 
-/// Execute a detached [`PendingDelivery`] on any blocking worker thread.
+/// Execute a detached [`PendingDelivery`] synchronously on a blocking worker thread.
 pub fn execute_delivery<T: SpoolTransport>(
     transport: &mut T,
     delivery: &PendingDelivery,
@@ -173,6 +173,42 @@ pub fn execute_delivery<T: SpoolTransport>(
 
     if !delivery.records_json.is_empty() || !delivery.blobs.is_empty() {
         match transport.deliver_memory_batch_raw(&delivery.blobs, &delivery.records_json) {
+            Ok(()) => res.mem_delivered = true,
+            Err(e) => res.mem_error = Some(e.to_string()),
+        }
+    }
+
+    res
+}
+
+/// Execute a detached [`PendingDelivery`] natively on the caller's Tokio runtime without
+/// `spawn_blocking` / nested `block_on` overhead.
+pub async fn execute_delivery_async(
+    transport: &HttpSyncTransport,
+    delivery: &PendingDelivery,
+) -> DeliveryResult {
+    let mut res = DeliveryResult {
+        disk_batches_delivered: 0,
+        disk_error: None,
+        mem_delivered: false,
+        mem_error: None,
+    };
+
+    if delivery.drain_disk {
+        match transport.deliver_disk_spool_async(&delivery.spool_dir).await {
+            Ok(n) => res.disk_batches_delivered = n,
+            Err(e) => {
+                res.disk_error = Some(e.to_string());
+                return res;
+            }
+        }
+    }
+
+    if !delivery.records_json.is_empty() || !delivery.blobs.is_empty() {
+        match transport
+            .deliver_memory_batch_raw_async(&delivery.blobs, &delivery.records_json)
+            .await
+        {
             Ok(()) => res.mem_delivered = true,
             Err(e) => res.mem_error = Some(e.to_string()),
         }
@@ -1228,10 +1264,8 @@ impl HttpSyncTransport {
         Ok(())
     }
 
-    /// Scan `staged/<xx>/<sha256>`, query `POST /api/sync/blobs/missing`, and upload only blobs
-    /// not yet present on the server (using streaming `PUT` for <= 16 MiB and resumable 8 MiB
-    /// chunked uploads for > 16 MiB). Returns number of blobs uploaded.
-    pub fn upload_staged_dir(&self, staged_dir: &Path) -> Result<usize> {
+    /// Native async version of [`upload_staged_dir`].
+    pub async fn upload_staged_dir_async(&self, staged_dir: &Path) -> Result<usize> {
         if !staged_dir.is_dir() {
             return Ok(0);
         }
@@ -1258,75 +1292,78 @@ impl HttpSyncTransport {
         if staged_files.is_empty() {
             return Ok(0);
         }
-        self.run_async(async {
-            let all_shas: Vec<String> = staged_files.iter().map(|(s, _, _)| s.clone()).collect();
-            let missing = self.check_missing_blobs_async(&all_shas).await?;
-            let mut uploaded = 0usize;
-            for (sha, path, size) in &staged_files {
-                if !missing.contains(sha) {
-                    continue;
-                }
-                if *size > self.chunked_threshold {
-                    self.upload_blob_chunked_file_async(sha, path, *size).await?;
-                } else {
-                    self.upload_blob_put_file_async(sha, path, *size).await?;
-                }
-                uploaded += 1;
+        let all_shas: Vec<String> = staged_files.iter().map(|(s, _, _)| s.clone()).collect();
+        let missing = self.check_missing_blobs_async(&all_shas).await?;
+        let mut uploaded = 0usize;
+        for (sha, path, size) in &staged_files {
+            if !missing.contains(sha) {
+                continue;
             }
-            Ok(uploaded)
-        })
+            if *size > self.chunked_threshold {
+                self.upload_blob_chunked_file_async(sha, path, *size).await?;
+            } else {
+                self.upload_blob_put_file_async(sha, path, *size).await?;
+            }
+            uploaded += 1;
+        }
+        Ok(uploaded)
+    }
+
+    /// Scan `staged/<xx>/<sha256>`, query `POST /api/sync/blobs/missing`, and upload only blobs
+    /// not yet present on the server (using streaming `PUT` for <= 16 MiB and resumable 8 MiB
+    /// chunked uploads for > 16 MiB). Returns number of blobs uploaded.
+    pub fn upload_staged_dir(&self, staged_dir: &Path) -> Result<usize> {
+        self.run_async(self.upload_staged_dir_async(staged_dir))
     }
 
     /// Deliver one JSONL batch file to `POST /api/sync/batch`.
     pub fn deliver_jsonl_batch_file(&self, batch_path: &Path) -> Result<()> {
         self.run_async(self.post_jsonl_batch_file_async(batch_path))
     }
-}
 
-impl SpoolTransport for HttpSyncTransport {
-    fn deliver_memory_batch_raw(
-        &mut self,
+    /// Native async delivery of an in-memory `(blobs, records_json)` batch.
+    pub async fn deliver_memory_batch_raw_async(
+        &self,
         blobs: &HashMap<String, Vec<u8>>,
         records_json: &[Vec<u8>],
     ) -> Result<()> {
-        self.run_async(async {
-            let mut inline_blobs: Vec<(&str, &[u8])> = Vec::new();
-            if !blobs.is_empty() {
-                let all_shas: Vec<String> = blobs.keys().cloned().collect();
-                let missing = self.check_missing_blobs_async(&all_shas).await?;
+        let mut inline_blobs: Vec<(&str, &[u8])> = Vec::new();
+        if !blobs.is_empty() {
+            let all_shas: Vec<String> = blobs.keys().cloned().collect();
+            let missing = self.check_missing_blobs_async(&all_shas).await?;
 
-                let mut small_missing: Vec<(&str, &[u8])> = Vec::new();
-                let mut small_total = 0usize;
-                for sha in &missing {
-                    let Some((key, bytes)) = blobs.get_key_value(sha) else {
-                        continue;
-                    };
-                    if (bytes.len() as u64) > self.chunked_threshold {
-                        self.upload_blob_chunked_bytes_async(key, bytes).await?;
-                    } else {
-                        small_total = small_total.saturating_add(bytes.len());
-                        small_missing.push((key.as_str(), bytes.as_slice()));
-                    }
-                }
-
-                if small_total <= INLINE_STREAM_MAX_BLOB_BYTES {
-                    inline_blobs = small_missing;
+            let mut small_missing: Vec<(&str, &[u8])> = Vec::new();
+            let mut small_total = 0usize;
+            for sha in &missing {
+                let Some((key, bytes)) = blobs.get_key_value(sha) else {
+                    continue;
+                };
+                if (bytes.len() as u64) > self.chunked_threshold {
+                    self.upload_blob_chunked_bytes_async(key, bytes).await?;
                 } else {
-                    for (sha, bytes) in small_missing {
-                        self.upload_blob_put_bytes_async(sha, bytes.to_vec()).await?;
-                    }
+                    small_total = small_total.saturating_add(bytes.len());
+                    small_missing.push((key.as_str(), bytes.as_slice()));
                 }
             }
 
-            if !inline_blobs.is_empty() || !records_json.is_empty() {
-                self.post_ingest_stream_refs_async(&inline_blobs, records_json)
-                    .await?;
+            if small_total <= INLINE_STREAM_MAX_BLOB_BYTES {
+                inline_blobs = small_missing;
+            } else {
+                for (sha, bytes) in small_missing {
+                    self.upload_blob_put_bytes_async(sha, bytes.to_vec()).await?;
+                }
             }
-            Ok(())
-        })
+        }
+
+        if !inline_blobs.is_empty() || !records_json.is_empty() {
+            self.post_ingest_stream_refs_async(&inline_blobs, records_json)
+                .await?;
+        }
+        Ok(())
     }
 
-    fn deliver_disk_spool(&mut self, spool_dir: &Path) -> Result<usize> {
+    /// Native async drain of spilled `outbox/*.jsonl` + `staged/` files in chronological order.
+    pub async fn deliver_disk_spool_async(&self, spool_dir: &Path) -> Result<usize> {
         let outbox_dir = spool_dir.join("outbox");
         let staged_dir = spool_dir.join("staged");
         if !outbox_dir.is_dir() {
@@ -1342,11 +1379,11 @@ impl SpoolTransport for HttpSyncTransport {
             return Ok(0);
         }
 
-        self.upload_staged_dir(&staged_dir)?;
+        self.upload_staged_dir_async(&staged_dir).await?;
 
         let mut delivered = 0usize;
         for batch in &batches {
-            self.deliver_jsonl_batch_file(batch)?;
+            self.post_jsonl_batch_file_async(batch).await?;
             fs::remove_file(batch)?;
             delivered += 1;
         }
@@ -1357,6 +1394,20 @@ impl SpoolTransport for HttpSyncTransport {
         }
 
         Ok(delivered)
+    }
+}
+
+impl SpoolTransport for HttpSyncTransport {
+    fn deliver_memory_batch_raw(
+        &mut self,
+        blobs: &HashMap<String, Vec<u8>>,
+        records_json: &[Vec<u8>],
+    ) -> Result<()> {
+        self.run_async(self.deliver_memory_batch_raw_async(blobs, records_json))
+    }
+
+    fn deliver_disk_spool(&mut self, spool_dir: &Path) -> Result<usize> {
+        self.run_async(self.deliver_disk_spool_async(spool_dir))
     }
 }
 

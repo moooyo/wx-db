@@ -7,6 +7,7 @@ pub mod extract;
 pub mod ios;
 pub mod keychain;
 pub mod media;
+pub mod normalize;
 pub mod realtime;
 pub mod rich;
 pub mod sns;
@@ -215,6 +216,17 @@ pub struct DoctorReport {
 
 /// Read-only diagnostic checking key validity, shard decryption, and media key detection.
 pub fn doctor(wechat_dir: &Path, wxid: &str, raw_key: &[u8; 32]) -> Result<DoctorReport> {
+    let mut cache = crypto::DerivedKeyCache::default();
+    doctor_with_key_cache(wechat_dir, wxid, raw_key, &mut cache)
+}
+
+/// Same as [`doctor`], reusing a caller-owned warm [`crypto::DerivedKeyCache`].
+pub fn doctor_with_key_cache(
+    wechat_dir: &Path,
+    wxid: &str,
+    raw_key: &[u8; 32],
+    cache: &mut crypto::DerivedKeyCache,
+) -> Result<DoctorReport> {
     let db_storage = wechat_dir.join("db_storage");
     ensure!(
         db_storage.is_dir(),
@@ -231,13 +243,12 @@ pub fn doctor(wechat_dir: &Path, wxid: &str, raw_key: &[u8; 32]) -> Result<Docto
         shards.push(contact);
     }
 
-    let mut cache = crypto::DerivedKeyCache::default();
     let mut decrypted = 0usize;
     let mut errors = Vec::new();
     for s in &shards {
         // Pure-in-memory WalDbReader verifies SQLCipher key, page-0 HMAC, SQLite header,
         // committed WAL frames, and sqlite_master B-tree with ZERO temp disk writes!
-        match wal_btree::WalDbReader::open(s, raw_key, &mut cache, None) {
+        match wal_btree::WalDbReader::open(s, raw_key, cache, None) {
             Ok(reader) => {
                 if reader.schemas().is_empty() {
                     errors.push(format!("{}: sqlite_master returned 0 tables", s.display()));
@@ -284,49 +295,7 @@ pub fn collect_to_spool(
     let prev_state = state.clone();
 
     let extracted = extract::extract_incremental(wechat_dir, wxid, raw_key, &mut state, since_ts)?;
-    let outbox_dir = spool_dir.join("outbox");
-    let staged_dir = spool_dir.join("staged");
-    fs::create_dir_all(&outbox_dir)?;
-    fs::create_dir_all(&staged_dir)?;
-
-    let mut blobs_staged = 0usize;
-    for (sha, bytes) in &extracted.staged_blobs {
-        let shard = staged_dir.join(&sha[..2]);
-        fs::create_dir_all(&shard)?;
-        let dst = shard.join(sha);
-        if !dst.exists() {
-            let mut tmp = tempfile::NamedTempFile::new_in(&shard)?;
-            tmp.write_all(bytes)?;
-            match tmp.persist_noclobber(&dst) {
-                Ok(_) => {}
-                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => {
-                    return Err(e.error)
-                        .with_context(|| format!("failed to stage blob {}", dst.display()));
-                }
-            }
-            blobs_staged += 1;
-        }
-    }
-
-    let batch_file = if !extracted.records.is_empty() {
-        let batch_path =
-            outbox_dir.join(format!("batch-{}-{}.jsonl", now_ms(), std::process::id()));
-        let mut tmp = tempfile::NamedTempFile::new_in(&outbox_dir)?;
-        {
-            let mut writer = std::io::BufWriter::new(&mut tmp);
-            for rec in &extracted.records {
-                serde_json::to_writer(&mut writer, rec)?;
-                writeln!(writer)?;
-            }
-            writer.flush()?;
-        }
-        tmp.as_file().sync_all()?;
-        tmp.persist(&batch_path)?;
-        Some(batch_path.display().to_string())
-    } else {
-        None
-    };
+    let (blobs_staged, batch_file) = write_extracted_to_disk_spool(spool_dir, &extracted)?;
 
     state.save_if_dirty(&state_path, Some(&prev_state), state_existed)?;
     Ok(CollectReport {

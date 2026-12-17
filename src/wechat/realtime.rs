@@ -2816,15 +2816,63 @@ async fn coalesce_fs_event() -> bool {
     }
 }
 
+/// Bidirectional stdin JSON-RPC command accepted by `wx-db wechat watch --server ...`.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct WatchRpcRequest {
+    pub id: String,
+    pub cmd: String,
+}
+
+/// JSON-RPC response line emitted on stdout by `wx-db wechat watch --server ...`.
+#[derive(Debug, Clone, Serialize)]
+pub struct WatchRpcResult {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub id: String,
+    pub cmd: String,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+fn spawn_stdin_rpc_reader() -> tokio::sync::mpsc::Receiver<WatchRpcRequest> {
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    tokio::spawn(async move {
+        use tokio::io::AsyncBufReadExt as _;
+        let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(req) = serde_json::from_str::<WatchRpcRequest>(trimmed) {
+                if tx.send(req).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    rx
+}
+
 enum WatchWake {
     Stop,
     FsEvent,
+    Rpc(Option<WatchRpcRequest>),
     DeliveryDone(
         std::result::Result<crate::wechat::spool::DeliveryResult, tokio::task::JoinError>,
     ),
     CatchupDone(
         std::result::Result<
             (Result<crate::wechat::SyncReport>, DerivedKeyCache),
+            tokio::task::JoinError,
+        >,
+    ),
+    DoctorDone(
+        std::result::Result<
+            (Vec<String>, Result<crate::wechat::DoctorReport>, DerivedKeyCache),
             tokio::task::JoinError,
         >,
     ),
@@ -2923,6 +2971,40 @@ pub async fn run_watch(cfg: WatchConfig) -> Result<()> {
             Ok(())
         };
 
+        let emit_rpc = |id: String,
+                        cmd: &str,
+                        ok: bool,
+                        data: Option<serde_json::Value>,
+                        error: Option<String>|
+         -> Result<()> {
+            let line = WatchRpcResult {
+                kind: "rpc_result",
+                id,
+                cmd: cmd.to_string(),
+                ok,
+                data,
+                error,
+            };
+            let mut out = stdout.lock();
+            serde_json::to_writer(&mut out, &line)?;
+            writeln!(out)?;
+            out.flush()?;
+            Ok(())
+        };
+
+        let mut rpc_rx: Option<tokio::sync::mpsc::Receiver<WatchRpcRequest>> =
+            Some(spawn_stdin_rpc_reader());
+        let mut pending_sync_rpc_ids: Vec<String> = Vec::new();
+        let mut pending_flush_rpc_ids: Vec<String> = Vec::new();
+        let mut pending_doctor_rpc_ids: Vec<String> = Vec::new();
+        let mut doctor_inflight: Option<
+            tokio::task::JoinHandle<(
+                Vec<String>,
+                Result<crate::wechat::DoctorReport>,
+                DerivedKeyCache,
+            )>,
+        > = None;
+
         emit_status(
             "ready",
             &mem_spool,
@@ -2946,6 +3028,7 @@ pub async fn run_watch(cfg: WatchConfig) -> Result<()> {
             Vec<ReadyHistoricalUpgrade>,
             tokio::task::JoinHandle<Result<Vec<ThumbUpgradeMatch>>>,
         )> = None;
+        let mut stop_by_rpc = false;
 
         loop {
             let now = now_ms();
@@ -2985,6 +3068,15 @@ pub async fn run_watch(cfg: WatchConfig) -> Result<()> {
                             let delivery =
                                 Arc::try_unwrap(arc_delivery).unwrap_or_else(|a| (*a).clone());
                             let outcome = mem_spool.complete_delivery(delivery, res, now)?;
+                            for id in pending_flush_rpc_ids.drain(..) {
+                                let _ = emit_rpc(
+                                    id,
+                                    "flush_now",
+                                    outcome.error.is_none(),
+                                    serde_json::to_value(&outcome).ok(),
+                                    outcome.error.clone(),
+                                );
+                            }
                             emit_status(
                                 "flush",
                                 &mem_spool,
@@ -3001,6 +3093,15 @@ pub async fn run_watch(cfg: WatchConfig) -> Result<()> {
                         Err(err) => {
                             eprintln!("wx-db watch delivery worker panicked (requeuing): {err}");
                             mem_spool.requeue_delivery_ref(&arc_delivery, now);
+                            for id in pending_flush_rpc_ids.drain(..) {
+                                let _ = emit_rpc(
+                                    id,
+                                    "flush_now",
+                                    false,
+                                    None,
+                                    Some(format!("delivery worker panicked: {err}")),
+                                );
+                            }
                         }
                     }
                 }
@@ -3012,18 +3113,30 @@ pub async fn run_watch(cfg: WatchConfig) -> Result<()> {
                         Ok((res, warm_kc)) => {
                             collector.merge_key_cache(warm_kc);
                             match res {
-                                Ok(_) => {
+                                Ok(report) => {
                                     last_catchup_sync_ms = Some(now);
                                     catchup_syncs = catchup_syncs.saturating_add(1);
                                     catchup_error = None;
+                                    let data = serde_json::to_value(&report).ok();
+                                    for id in pending_sync_rpc_ids.drain(..) {
+                                        let _ = emit_rpc(id, "sync_now", true, data.clone(), None);
+                                    }
                                 }
                                 Err(err) => {
-                                    catchup_error = Some(err.to_string());
+                                    let msg = err.to_string();
+                                    catchup_error = Some(msg.clone());
+                                    for id in pending_sync_rpc_ids.drain(..) {
+                                        let _ = emit_rpc(id, "sync_now", false, None, Some(msg.clone()));
+                                    }
                                 }
                             }
                         }
                         Err(err) => {
-                            catchup_error = Some(format!("catchup worker panicked: {err}"));
+                            let msg = format!("catchup worker panicked: {err}");
+                            catchup_error = Some(msg.clone());
+                            for id in pending_sync_rpc_ids.drain(..) {
+                                let _ = emit_rpc(id, "sync_now", false, None, Some(msg.clone()));
+                            }
                         }
                     }
                     if cfg.sync_interval_secs > 0 && has_persistent_spool {
@@ -3041,6 +3154,38 @@ pub async fn run_watch(cfg: WatchConfig) -> Result<()> {
                     )?;
                     last_heartbeat_ms = now;
                     emitted_status_this_tick = true;
+                }
+            }
+
+            if doctor_inflight.as_ref().is_some_and(|h| h.is_finished()) {
+                if let Some(handle) = doctor_inflight.take() {
+                    match handle.await {
+                        Ok((ids, res, warm_kc)) => {
+                            collector.merge_key_cache(warm_kc);
+                            let mut all_ids = ids;
+                            all_ids.extend(pending_doctor_rpc_ids.drain(..));
+                            match res {
+                                Ok(rep) => {
+                                    let data = serde_json::to_value(&rep).ok();
+                                    for id in all_ids {
+                                        let _ = emit_rpc(id, "doctor", true, data.clone(), None);
+                                    }
+                                }
+                                Err(err) => {
+                                    let msg = format!("{err:#}");
+                                    for id in all_ids {
+                                        let _ = emit_rpc(id, "doctor", false, None, Some(msg.clone()));
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let msg = format!("doctor worker panicked: {err}");
+                            for id in pending_doctor_rpc_ids.drain(..) {
+                                let _ = emit_rpc(id, "doctor", false, None, Some(msg.clone()));
+                            }
+                        }
+                    }
                 }
             }
 
@@ -3092,30 +3237,53 @@ pub async fn run_watch(cfg: WatchConfig) -> Result<()> {
             }
 
             if inflight.is_none() && catchup_inflight.is_none() {
-                if let Some(delivery) = mem_spool.take_delivery(now, false) {
+                let force_flush = !pending_flush_rpc_ids.is_empty();
+                if let Some(delivery) = mem_spool.take_delivery(now, force_flush) {
                     let arc_delivery = Arc::new(delivery);
                     let worker_delivery = Arc::clone(&arc_delivery);
-                    let mut tx = transport.clone();
-                    let handle = tokio::task::spawn_blocking(move || {
-                        crate::wechat::spool::execute_delivery(&mut tx, &worker_delivery)
+                    let tx = transport.clone();
+                    let handle = tokio::spawn(async move {
+                        crate::wechat::spool::execute_delivery_async(&tx, &worker_delivery).await
                     });
                     inflight = Some((arc_delivery, handle));
-                } else if next_catchup_ms.is_some_and(|t| now >= t) {
-                    let wd = cfg.wechat_dir.clone();
-                    let wxid = cfg.wxid.clone();
-                    let raw_key = cfg.raw_key;
-                    let sd = spool_dir.clone();
-                    let srv = server_url.clone();
-                    let tok = cfg.sync_token.clone();
-                    let mut kc = collector.clone_key_cache();
-                    let handle = tokio::task::spawn_blocking(move || {
-                        let res = crate::wechat::sync_to_remote_with_key_cache(
-                            &wd, &wxid, &raw_key, &sd, &srv, &tok, None, &mut kc,
-                        );
-                        (res, kc)
-                    });
-                    catchup_inflight = Some(handle);
+                } else {
+                    if force_flush {
+                        let empty = serde_json::to_value(crate::wechat::spool::FlushOutcome::default()).ok();
+                        for id in pending_flush_rpc_ids.drain(..) {
+                            let _ = emit_rpc(id, "flush_now", true, empty.clone(), None);
+                        }
+                    }
+                    if !pending_sync_rpc_ids.is_empty()
+                        || next_catchup_ms.is_some_and(|t| now >= t)
+                    {
+                        let wd = cfg.wechat_dir.clone();
+                        let wxid = cfg.wxid.clone();
+                        let raw_key = cfg.raw_key;
+                        let sd = spool_dir.clone();
+                        let srv = server_url.clone();
+                        let tok = cfg.sync_token.clone();
+                        let mut kc = collector.clone_key_cache();
+                        let handle = tokio::task::spawn_blocking(move || {
+                            let res = crate::wechat::sync_to_remote_with_key_cache(
+                                &wd, &wxid, &raw_key, &sd, &srv, &tok, None, &mut kc,
+                            );
+                            (res, kc)
+                        });
+                        catchup_inflight = Some(handle);
+                    }
                 }
+            }
+            if doctor_inflight.is_none() && !pending_doctor_rpc_ids.is_empty() {
+                let ids = std::mem::take(&mut pending_doctor_rpc_ids);
+                let wd = cfg.wechat_dir.clone();
+                let wxid = cfg.wxid.clone();
+                let raw_key = cfg.raw_key;
+                let mut kc = collector.clone_key_cache();
+                let handle = tokio::task::spawn_blocking(move || {
+                    let res = crate::wechat::doctor_with_key_cache(&wd, &wxid, &raw_key, &mut kc);
+                    (ids, res, kc)
+                });
+                doctor_inflight = Some(handle);
             }
 
             if !emitted_status_this_tick {
@@ -3147,9 +3315,9 @@ pub async fn run_watch(cfg: WatchConfig) -> Result<()> {
             }
 
             let hit_max = cfg.max_events.is_some_and(|lim| captured >= lim);
-            let mut stop_by_signal = false;
+            let mut stop_by_signal = stop_by_rpc;
 
-            if !hit_max {
+            if !hit_max && !stop_by_signal {
                 let sleep_now = now_ms();
                 let mut wait_ms = base_idle_ms;
                 if inflight.is_none() && catchup_inflight.is_none() {
@@ -3188,6 +3356,12 @@ pub async fn run_watch(cfg: WatchConfig) -> Result<()> {
                             None => std::future::pending().await,
                         }
                     };
+                    let doctor_fut = async {
+                        match doctor_inflight.as_mut() {
+                            Some(h) => h.await,
+                            None => std::future::pending().await,
+                        }
+                    };
                     let hist_fut = async {
                         match hist_inflight.as_mut() {
                             Some((_, h)) => h.await,
@@ -3200,14 +3374,22 @@ pub async fn run_watch(cfg: WatchConfig) -> Result<()> {
                             None => std::future::pending().await,
                         }
                     };
+                    let rpc_fut = async {
+                        match rpc_rx.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    };
 
                     #[cfg(unix)]
                     {
                         tokio::select! {
                             _ = tokio::signal::ctrl_c() => WatchWake::Stop,
                             _ = sigterm.recv() => WatchWake::Stop,
+                            req = rpc_fut => WatchWake::Rpc(req),
                             res = delivery_fut => WatchWake::DeliveryDone(res),
                             res = catchup_fut => WatchWake::CatchupDone(res),
+                            res = doctor_fut => WatchWake::DoctorDone(res),
                             res = hist_fut => WatchWake::HistoricalDone(res),
                             _ = fs_fut => WatchWake::FsEvent,
                             _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => WatchWake::Timer,
@@ -3217,8 +3399,10 @@ pub async fn run_watch(cfg: WatchConfig) -> Result<()> {
                     {
                         tokio::select! {
                             _ = tokio::signal::ctrl_c() => WatchWake::Stop,
+                            req = rpc_fut => WatchWake::Rpc(req),
                             res = delivery_fut => WatchWake::DeliveryDone(res),
                             res = catchup_fut => WatchWake::CatchupDone(res),
+                            res = doctor_fut => WatchWake::DoctorDone(res),
                             res = hist_fut => WatchWake::HistoricalDone(res),
                             _ = fs_fut => WatchWake::FsEvent,
                             _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => WatchWake::Timer,
@@ -3228,6 +3412,28 @@ pub async fn run_watch(cfg: WatchConfig) -> Result<()> {
 
                 match wake {
                     WatchWake::Stop => stop_by_signal = true,
+                    WatchWake::Rpc(None) => {
+                        rpc_rx = None;
+                    }
+                    WatchWake::Rpc(Some(req)) => match req.cmd.as_str() {
+                        "sync_now" => pending_sync_rpc_ids.push(req.id),
+                        "doctor" => pending_doctor_rpc_ids.push(req.id),
+                        "flush_now" => pending_flush_rpc_ids.push(req.id),
+                        "shutdown" => {
+                            let _ = emit_rpc(req.id, "shutdown", true, None, None);
+                            stop_by_rpc = true;
+                            stop_by_signal = true;
+                        }
+                        other => {
+                            let _ = emit_rpc(
+                                req.id,
+                                other,
+                                false,
+                                None,
+                                Some(format!("unknown watch RPC command: {other}")),
+                            );
+                        }
+                    },
                     WatchWake::FsEvent => {
                         #[cfg(unix)]
                         {
@@ -3247,6 +3453,15 @@ pub async fn run_watch(cfg: WatchConfig) -> Result<()> {
                                         .unwrap_or_else(|a| (*a).clone());
                                     let outcome =
                                         mem_spool.complete_delivery(delivery, dres, done_now)?;
+                                    for id in pending_flush_rpc_ids.drain(..) {
+                                        let _ = emit_rpc(
+                                            id,
+                                            "flush_now",
+                                            outcome.error.is_none(),
+                                            serde_json::to_value(&outcome).ok(),
+                                            outcome.error.clone(),
+                                        );
+                                    }
                                     emit_status(
                                         "flush",
                                         &mem_spool,
@@ -3264,6 +3479,15 @@ pub async fn run_watch(cfg: WatchConfig) -> Result<()> {
                                         "wx-db watch delivery worker panicked (requeuing): {err}"
                                     );
                                     mem_spool.requeue_delivery_ref(&arc_delivery, done_now);
+                                    for id in pending_flush_rpc_ids.drain(..) {
+                                        let _ = emit_rpc(
+                                            id,
+                                            "flush_now",
+                                            false,
+                                            None,
+                                            Some(format!("delivery worker panicked: {err}")),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -3275,18 +3499,36 @@ pub async fn run_watch(cfg: WatchConfig) -> Result<()> {
                             Ok((sres, warm_kc)) => {
                                 collector.merge_key_cache(warm_kc);
                                 match sres {
-                                    Ok(_) => {
+                                    Ok(report) => {
                                         last_catchup_sync_ms = Some(done_now);
                                         catchup_syncs = catchup_syncs.saturating_add(1);
                                         catchup_error = None;
+                                        let data = serde_json::to_value(&report).ok();
+                                        for id in pending_sync_rpc_ids.drain(..) {
+                                            let _ = emit_rpc(id, "sync_now", true, data.clone(), None);
+                                        }
                                     }
                                     Err(err) => {
-                                        catchup_error = Some(err.to_string());
+                                        let msg = err.to_string();
+                                        catchup_error = Some(msg.clone());
+                                        for id in pending_sync_rpc_ids.drain(..) {
+                                            let _ = emit_rpc(
+                                                id,
+                                                "sync_now",
+                                                false,
+                                                None,
+                                                Some(msg.clone()),
+                                            );
+                                        }
                                     }
                                 }
                             }
                             Err(err) => {
-                                catchup_error = Some(format!("catchup worker panicked: {err}"));
+                                let msg = format!("catchup worker panicked: {err}");
+                                catchup_error = Some(msg.clone());
+                                for id in pending_sync_rpc_ids.drain(..) {
+                                    let _ = emit_rpc(id, "sync_now", false, None, Some(msg.clone()));
+                                }
                             }
                         }
                         if cfg.sync_interval_secs > 0 && has_persistent_spool {
@@ -3303,6 +3545,37 @@ pub async fn run_watch(cfg: WatchConfig) -> Result<()> {
                             &watch_mode,
                         )?;
                         last_heartbeat_ms = done_now;
+                    }
+                    WatchWake::DoctorDone(res) => {
+                        let _ = doctor_inflight.take();
+                        match res {
+                            Ok((ids, dres, warm_kc)) => {
+                                collector.merge_key_cache(warm_kc);
+                                let mut all_ids = ids;
+                                all_ids.extend(pending_doctor_rpc_ids.drain(..));
+                                match dres {
+                                    Ok(rep) => {
+                                        let data = serde_json::to_value(&rep).ok();
+                                        for id in all_ids {
+                                            let _ = emit_rpc(id, "doctor", true, data.clone(), None);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let msg = format!("{err:#}");
+                                        for id in all_ids {
+                                            let _ =
+                                                emit_rpc(id, "doctor", false, None, Some(msg.clone()));
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let msg = format!("doctor worker panicked: {err}");
+                                for id in pending_doctor_rpc_ids.drain(..) {
+                                    let _ = emit_rpc(id, "doctor", false, None, Some(msg.clone()));
+                                }
+                            }
+                        }
                     }
                     WatchWake::HistoricalDone(res) => {
                         if let Some((ready_items, _)) = hist_inflight.take() {
@@ -3361,6 +3634,9 @@ pub async fn run_watch(cfg: WatchConfig) -> Result<()> {
                     }
                 }
                 if let Some(handle) = catchup_inflight.take() {
+                    handle.abort();
+                }
+                if let Some(handle) = doctor_inflight.take() {
                     handle.abort();
                 }
                 let outcome = if stop_by_signal {
