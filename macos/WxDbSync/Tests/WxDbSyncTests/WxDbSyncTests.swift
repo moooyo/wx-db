@@ -569,33 +569,276 @@ struct SettingsDirtyStateTests {
         #expect(reverted.pendingChanges.isEmpty)
         #expect(reverted.footerStatusText == "当前配置已生效")
     }
+}
 
-    @Test("Watch JSON-RPC request and typed responses round-trip cleanly")
-    func watchRpcCodableRoundTrip() throws {
-        let req = WatchRpcRequest(id: "rpc-1", cmd: "sync_now")
-        let encoded = try JSONEncoder().encode(req)
-        let obj = try JSONSerialization.jsonObject(with: encoded) as? [String: String]
-        #expect(obj?["id"] == "rpc-1")
-        #expect(obj?["cmd"] == "sync_now")
+// MARK: - 5. In-Process CollectorBackend & QueueStateReader Tests
 
-        let syncJSON = """
-        {"type":"rpc_result","id":"rpc-1","cmd":"sync_now","ok":true,"data":{"collected":{"records_extracted":12,"blobs_staged":3,"shards_scanned":2,"shards_skipped":1,"batch_file":null},"batches_delivered":1}}
-        """.data(using: .utf8)!
-        let header = try JSONDecoder().decode(WatchRpcHeader.self, from: syncJSON)
-        #expect(header.type == "rpc_result")
-        #expect(header.id == "rpc-1")
-        #expect(header.ok)
+private final class MockWatcherHandle: CollectorWatcherHandle, @unchecked Sendable {
+    private let lock = NSLock()
+    var syncNowCount = 0
+    var doctorCount = 0
+    var stopCalls: [Bool] = []
+    let callbacks: CollectorWatchCallbacks
 
-        let resp = try JSONDecoder().decode(WatchRpcResponse<SyncReport>.self, from: syncJSON)
-        #expect(resp.data?.collected.records_extracted == 12)
-        #expect(resp.data?.batches_delivered == 1)
+    init(callbacks: CollectorWatchCallbacks) {
+        self.callbacks = callbacks
+    }
 
-        let errJSON = """
-        {"type":"rpc_result","id":"rpc-2","cmd":"doctor","ok":false,"error":"key missing"}
-        """.data(using: .utf8)!
-        let errResp = try JSONDecoder().decode(WatchRpcResponse<DoctorReport>.self, from: errJSON)
-        #expect(!errResp.ok)
-        #expect(errResp.data == nil)
-        #expect(errResp.error == "key missing")
+    func status() async throws -> WatchStatusLine {
+        WatchStatusLine(
+            type: "status",
+            ts_ms: 1_765_936_800_000,
+            message_shards: 4,
+            media_shards: 1,
+            pending_media: 0,
+            pending_voices: 0,
+            spool: MemorySpoolStatus(
+                mem_bytes: 0,
+                max_mem_bytes: 67_108_864,
+                pending_records: 0,
+                pending_blobs: 0,
+                has_disk_spillover: false,
+                delivered_records_total: 10,
+                delivered_blobs_total: 2,
+                spills_total: 0,
+                recalls_captured_total: 1,
+                last_error: nil
+            ),
+            flush: nil,
+            last_catchup_sync_ms: nil,
+            catchup_syncs: 0,
+            catchup_error: nil,
+            watch_mode: "fsevents"
+        )
+    }
+
+    func syncNow() async throws -> SyncReport {
+        lock.withLock { syncNowCount += 1 }
+        return SyncReport(
+            collected: CollectReport(
+                records_extracted: 12,
+                blobs_staged: 3,
+                shards_scanned: 2,
+                shards_skipped: 1,
+                batch_file: nil
+            ),
+            batches_delivered: 1
+        )
+    }
+
+    func doctor() async throws -> DoctorReport {
+        lock.withLock { doctorCount += 1 }
+        return DoctorReport(
+            wechat_dir: "/tmp/mock-wx",
+            shards_found: 4,
+            shards_decrypted: 4,
+            v2_key_detected: true,
+            xor_tail_key: 0x5A,
+            errors: []
+        )
+    }
+
+    func flush() async throws -> WatchFlushOutcome {
+        WatchFlushOutcome(
+            disk_batches_delivered: 0,
+            mem_records_delivered: 0,
+            mem_blobs_delivered: 0,
+            spilled_to_disk: false,
+            error: nil
+        )
+    }
+
+    func stop(waitForExit: Bool) {
+        lock.withLock { stopCalls.append(waitForExit) }
+    }
+}
+
+private final class MockCollectorBackend: CollectorBackend, @unchecked Sendable {
+    private let lock = NSLock()
+    var oneShotDoctorCount = 0
+    var oneShotSyncCount = 0
+    var startWatcherCount = 0
+    var lastHandle: MockWatcherHandle?
+
+    func runDoctor(
+        wechatDir: String,
+        wxid: String,
+        account: String,
+        keyHex: String?
+    ) async throws -> DoctorReport {
+        lock.withLock { oneShotDoctorCount += 1 }
+        return DoctorReport(
+            wechat_dir: wechatDir,
+            shards_found: 2,
+            shards_decrypted: 2,
+            v2_key_detected: true,
+            xor_tail_key: 0x2A,
+            errors: []
+        )
+    }
+
+    func runSyncOnce(
+        config: CollectorRunConfig,
+        onLog: (@Sendable (LogLevel, String, String) -> Void)?
+    ) async throws -> SyncReport {
+        lock.withLock { oneShotSyncCount += 1 }
+        return SyncReport(
+            collected: CollectReport(
+                records_extracted: 5,
+                blobs_staged: 1,
+                shards_scanned: 1,
+                shards_skipped: 0,
+                batch_file: nil
+            ),
+            batches_delivered: 1
+        )
+    }
+
+    func startWatcher(
+        config: CollectorRunConfig,
+        callbacks: CollectorWatchCallbacks
+    ) async throws -> any CollectorWatcherHandle {
+        let handle = MockWatcherHandle(callbacks: callbacks)
+        lock.withLock {
+            startWatcherCount += 1
+            lastHandle = handle
+        }
+        callbacks.onStatus(
+            WatchStatusLine(
+                type: "ready",
+                ts_ms: 1_765_936_800_000,
+                message_shards: 4,
+                media_shards: 1,
+                pending_media: 0,
+                pending_voices: 0,
+                spool: MemorySpoolStatus(
+                    mem_bytes: 1_048_576,
+                    max_mem_bytes: 67_108_864,
+                    pending_records: 0,
+                    pending_blobs: 0,
+                    has_disk_spillover: false,
+                    delivered_records_total: 0,
+                    delivered_blobs_total: 0,
+                    spills_total: 0,
+                    recalls_captured_total: 0,
+                    last_error: nil
+                ),
+                flush: nil,
+                last_catchup_sync_ms: nil,
+                catchup_syncs: 0,
+                catchup_error: nil,
+                watch_mode: "fsevents"
+            )
+        )
+        return handle
+    }
+}
+
+@Suite("In-Process CollectorBridge & QueueStateReader")
+@MainActor
+struct CollectorBridgeAndQueueTests {
+    @Test("SyncManager routes doctor & sync through active watcher and falls back to one-shot when stopped")
+    func inProcessWatcherAndFallback() async throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("wx-db-swift-test-\(UUID().uuidString)")
+        let wxDir = tmp.appendingPathComponent("wx")
+        let dbStorage = wxDir.appendingPathComponent("db_storage")
+        let spoolDir = tmp.appendingPathComponent("spool")
+        try fm.createDirectory(at: dbStorage, withIntermediateDirectories: true)
+        try fm.createDirectory(at: spoolDir, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: dbStorage.appendingPathComponent("marker"))
+        defer { try? fm.removeItem(at: tmp) }
+
+        let mock = MockCollectorBackend()
+        let m = SyncManager(skipAutoStart: true, backend: mock)
+        m.config = AppConfig(
+            apiBaseURL: "http://127.0.0.1:9",
+            wechatDir: wxDir.path,
+            wxid: "wxid_mock",
+            account: "demo",
+            spoolDir: spoolDir.path,
+            syncIntervalSeconds: 600,
+            autoSyncEnabled: true,
+            realtimeEnabled: true
+        )
+        m.hasSavedConfigFile = true
+
+        // 1. Start watcher and wait for ready callback.
+        m.startRealtimeWatcher()
+        for _ in 0 ..< 40 where !m.realtimeRunning {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(m.realtimeRunning)
+        #expect(mock.startWatcherCount == 1)
+        #expect(m.realtimeMessageShards == 4)
+        #expect(m.realtimeWatchMode == "fsevents")
+
+        // 2. Doctor and sync delegate to the live watcher (warm key cache).
+        m.runDoctor()
+        for _ in 0 ..< 40 where m.isRunningDoctor {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(m.doctorReport?.shards_decrypted == 4)
+        #expect(mock.lastHandle?.doctorCount == 1)
+        #expect(mock.oneShotDoctorCount == 0)
+
+        await m.performSync(trigger: .manual)
+        #expect(mock.lastHandle?.syncNowCount == 1)
+        #expect(mock.oneShotSyncCount == 0)
+        #expect(m.history.first?.recordsExtracted == 12)
+        #expect(m.history.first?.batchesDelivered == 1)
+
+        // 3. Stop watcher gracefully and verify fallback to one-shot backend calls.
+        m.stopRealtimeWatcher(waitForExit: true)
+        #expect(!m.realtimeRunning)
+        #expect(mock.lastHandle?.stopCalls == [true])
+
+        m.runDoctor()
+        for _ in 0 ..< 40 where m.isRunningDoctor {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(mock.oneShotDoctorCount == 1)
+        #expect(m.doctorReport?.shards_decrypted == 2)
+
+        await m.performSync(trigger: .manual)
+        #expect(mock.oneShotSyncCount == 1)
+        #expect(m.history.first?.recordsExtracted == 5)
+    }
+
+    @Test("QueueStateReader parses outbox, staged blobs, state.json, and split pending_upgrades.json")
+    func queueStateReaderParsesSpool() async throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("wx-db-queue-test-\(UUID().uuidString)")
+        let outbox = tmp.appendingPathComponent("outbox")
+        let staged = tmp.appendingPathComponent("staged/ab")
+        try fm.createDirectory(at: outbox, withIntermediateDirectories: true)
+        try fm.createDirectory(at: staged, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        try Data("{\"a\":1}\n".utf8).write(to: outbox.appendingPathComponent("batch-001.jsonl"))
+        try Data(repeating: 0xAB, count: 128).write(to: staged.appendingPathComponent("abcdef"))
+        let stateJSON = """
+        {"source_batch":"b1","shard_stamps":{"m0":{},"m1":{}},"cursors":{"c0":{}}}
+        """
+        try Data(stateJSON.utf8).write(to: tmp.appendingPathComponent("state.json"))
+        let upgradesJSON = """
+        [{"msg_key":"k1","room_id":"r1","role":"image","media_md5":"0123456789abcdef","current_quality":"thumb","expires_ms":1000}]
+        """
+        try Data(upgradesJSON.utf8).write(to: tmp.appendingPathComponent("pending_upgrades.json"))
+
+        let reader = QueueStateReader()
+        let snap = await reader.readSnapshot(spoolPath: tmp.path)
+        #expect(snap.outboxBatches.count == 1)
+        #expect(snap.outboxBatches.first?.name == "batch-001.jsonl")
+        #expect(snap.stagedFileCount == 1)
+        #expect(snap.stagedTotalBytes == 128)
+        #expect(snap.shardStampCount == 2)
+        #expect(snap.cursorCount == 1)
+        #expect(snap.pendingUpgrades.count == 1)
+        #expect(snap.pendingUpgrades.first?.media_md5 == "0123456789abcdef")
+
+        // Second read hits mtime/size cache cleanly with identical result.
+        let cachedSnap = await reader.readSnapshot(spoolPath: tmp.path)
+        #expect(cachedSnap == snap)
     }
 }

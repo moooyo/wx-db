@@ -18,14 +18,23 @@ else
   echo "1. Skipping Swift unit tests (SKIP_TESTS=1)..."
 fi
 
-echo "2. Ensuring release wx-db-sync collector binary is built..."
+echo "2. Building release wx-collector-ffi UniFFI static library & Swift bindings..."
 export PATH="$HOME/.cargo/bin:$PATH"
-(cd "$ROOT_DIR" && cargo build --release --locked --offline -p wx-collector --bin wx-db-sync)
+export MACOSX_DEPLOYMENT_TARGET=26.0
+(cd "$ROOT_DIR" && cargo build --release --locked -p wx-collector-ffi --lib)
+
+UNIFFI_DIR="$STAGE_DIR/uniffi"
+mkdir -p "$UNIFFI_DIR"
+(
+  cd "$ROOT_DIR" && cargo run --release --locked -p wx-collector-ffi \
+    --features bindgen-cli --bin uniffi-bindgen -- \
+    generate --library "$ROOT_DIR/target/release/libwx_collector_ffi.a" \
+    --language swift --out-dir "$UNIFFI_DIR"
+)
 
 APP_BUNDLE="$STAGE_DIR/WxDbSync.app"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 cp "$APP_SRC/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
-install -m 755 "$ROOT_DIR/target/release/wx-db-sync" "$APP_BUNDLE/Contents/MacOS/wx-db"
 
 echo "3. Compiling macOS 26 Light/Dark AppIcon (.icon) and Assets.car..."
 ICON_BUNDLE="$STAGE_DIR/AppIcon.icon"
@@ -86,7 +95,7 @@ xcrun actool \
   --app-icon AppIcon \
   --output-partial-info-plist "$STAGE_DIR/assetcatalog_info.plist" >/dev/null
 
-echo "4. Compiling SwiftUI Liquid Glass desktop app..."
+echo "4. Compiling SwiftUI Liquid Glass desktop app with embedded wx-collector-ffi..."
 PLUGIN_FLAGS=()
 if [ -n "${DEVELOPER_DIR:-}" ]; then
   PLUGIN_DIR="$DEVELOPER_DIR/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins"
@@ -98,13 +107,23 @@ fi
 SWIFT_FILES=()
 while IFS= read -r f; do
   SWIFT_FILES+=("$f")
-done < <(find "$APP_SRC/Sources" -maxdepth 1 -name '*.swift' | sort)
+done < <(find "$APP_SRC/Sources" -name '*.swift' | sort)
+SWIFT_FILES+=("$UNIFFI_DIR/wx_collector_ffi.swift")
 
 xcrun swiftc -O -parse-as-library \
   -target arm64-apple-macosx26.0 \
   -sdk "$(xcrun --show-sdk-path)" \
+  -I "$UNIFFI_DIR" \
+  -Xcc -fmodule-map-file="$UNIFFI_DIR/wx_collector_ffiFFI.modulemap" \
   "${PLUGIN_FLAGS[@]}" \
   "${SWIFT_FILES[@]}" \
+  "$ROOT_DIR/target/release/libwx_collector_ffi.a" \
+  -Xlinker -dead_strip \
+  -framework Security \
+  -framework SystemConfiguration \
+  -framework CoreServices \
+  -liconv \
+  -lz \
   -o "$APP_BUNDLE/Contents/MacOS/WxDbSync"
 
 echo "5. Signing bundle..."
@@ -115,7 +134,6 @@ if [ -z "$IDENTITY" ]; then
 fi
 if [ -n "$IDENTITY" ]; then
   echo "   Using signing identity: $IDENTITY"
-  codesign --force --options runtime --sign "$IDENTITY" "$APP_BUNDLE/Contents/MacOS/wx-db"
   codesign --force --options runtime --sign "$IDENTITY" "$APP_BUNDLE"
 else
   echo "   No Apple signing certificate found; falling back to ad-hoc signature"

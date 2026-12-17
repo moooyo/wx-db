@@ -2479,6 +2479,7 @@ fn apply_historical_upgrade_result(
     ready_items: Vec<ReadyHistoricalUpgrade>,
     res: Result<Vec<ThumbUpgradeMatch>>,
     now: i64,
+    sink: &dyn WatchEventSink,
 ) -> Result<(usize, bool)> {
     match res {
         Ok(matches) => {
@@ -2517,7 +2518,11 @@ fn apply_historical_upgrade_result(
             Ok((pushed, spilled))
         }
         Err(err) => {
-            eprintln!("wx-db watch historical upgrade lookup warning (will retry): {err:#}");
+            sink.on_log(
+                "WARN",
+                "watch",
+                &format!("historical upgrade lookup warning (will retry): {err:#}"),
+            );
             for item in ready_items {
                 collector.requeue_historical_candidate(item, now);
             }
@@ -2651,6 +2656,237 @@ async fn coalesce_fs_event() -> bool {
     }
 }
 
+async fn wait_shutdown_signal(shutdown_rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *shutdown_rx.borrow() {
+        return;
+    }
+    while shutdown_rx.changed().await.is_ok() {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+async fn coalesce_fs_event_controlled(
+    listen_os_signals: bool,
+    #[cfg(unix)] sigterm: &mut Option<tokio::signal::unix::Signal>,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    let ctrl_c_fut = async {
+        if listen_os_signals {
+            let _ = tokio::signal::ctrl_c().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let sigterm_fut = async {
+        match sigterm.as_mut() {
+            Some(s) => {
+                let _ = s.recv().await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let sigterm_fut = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c_fut => true,
+        _ = sigterm_fut => true,
+        _ = wait_shutdown_signal(shutdown_rx) => true,
+        _ = tokio::time::sleep(Duration::from_millis(FS_EVENT_COALESCE_MS)) => false,
+    }
+}
+
+/// Sink receiving live status snapshots and structured log lines from an in-process watcher loop.
+pub trait WatchEventSink: Send + Sync + 'static {
+    fn on_status(&self, status: &WatchStatus);
+    fn on_log(&self, level: &str, module: &str, message: &str);
+}
+
+struct StdoutWatchEventSink;
+
+impl WatchEventSink for StdoutWatchEventSink {
+    fn on_status(&self, status: &WatchStatus) {
+        let stdout = io::stdout();
+        let mut out = stdout.lock();
+        if serde_json::to_writer(&mut out, status).is_ok() {
+            let _ = writeln!(out);
+            let _ = out.flush();
+        }
+    }
+
+    fn on_log(&self, _level: &str, _module: &str, message: &str) {
+        eprintln!("wx-db watch {message}");
+    }
+}
+
+/// Control command sent to an in-process [`run_watch_session`] / [`run_watch_with_control`] loop.
+pub enum WatchControlCommand {
+    Status {
+        reply: tokio::sync::oneshot::Sender<Result<WatchStatus>>,
+    },
+    SyncNow {
+        reply: tokio::sync::oneshot::Sender<Result<crate::wechat::SyncReport>>,
+    },
+    Doctor {
+        reply: tokio::sync::oneshot::Sender<Result<crate::wechat::DoctorReport>>,
+    },
+    FlushNow {
+        reply: tokio::sync::oneshot::Sender<Result<crate::wechat::spool::FlushOutcome>>,
+    },
+    Shutdown {
+        reply: tokio::sync::oneshot::Sender<Result<()>>,
+    },
+}
+
+/// Cloneable async control handle for driving a running [`run_watch_session`] in-process.
+#[derive(Clone)]
+pub struct WatchControlHandle {
+    cmd_tx: tokio::sync::mpsc::Sender<WatchControlCommand>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl WatchControlHandle {
+    pub fn channel() -> (
+        Self,
+        tokio::sync::mpsc::Receiver<WatchControlCommand>,
+        tokio::sync::watch::Receiver<bool>,
+    ) {
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(32);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        (
+            Self {
+                cmd_tx,
+                shutdown_tx,
+            },
+            cmd_rx,
+            shutdown_rx,
+        )
+    }
+
+    pub async fn status(&self) -> Result<WatchStatus> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.cmd_tx
+            .send(WatchControlCommand::Status { reply: tx })
+            .await
+            .map_err(|_| anyhow::anyhow!("watcher is not running"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("watcher stopped before replying to status"))?
+    }
+
+    pub async fn sync_now(&self) -> Result<crate::wechat::SyncReport> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.cmd_tx
+            .send(WatchControlCommand::SyncNow { reply: tx })
+            .await
+            .map_err(|_| anyhow::anyhow!("watcher is not running"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("watcher stopped before completing sync_now"))?
+    }
+
+    pub async fn doctor(&self) -> Result<crate::wechat::DoctorReport> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.cmd_tx
+            .send(WatchControlCommand::Doctor { reply: tx })
+            .await
+            .map_err(|_| anyhow::anyhow!("watcher is not running"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("watcher stopped before completing doctor"))?
+    }
+
+    pub async fn flush_now(&self) -> Result<crate::wechat::spool::FlushOutcome> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.cmd_tx
+            .send(WatchControlCommand::FlushNow { reply: tx })
+            .await
+            .map_err(|_| anyhow::anyhow!("watcher is not running"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("watcher stopped before completing flush_now"))?
+    }
+
+    pub async fn shutdown(&self) -> Result<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = self.shutdown_tx.send(true);
+        if self
+            .cmd_tx
+            .send(WatchControlCommand::Shutdown { reply: tx })
+            .await
+            .is_err()
+        {
+            return Ok(());
+        }
+        let _ = rx.await;
+        Ok(())
+    }
+
+    pub fn trigger_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+/// Pre-opened watch session ready to run inside [`run_watch_session`].
+///
+/// Separating [`open_watch_session`] from [`run_watch_session`] allows callers (such as the
+/// UniFFI bridge) to validate configuration, WeChat database decryption, and transport URL
+/// synchronously before spawning the background watcher task.
+pub struct WatchSession {
+    cfg: WatchConfig,
+    collector: RealtimeCollector,
+    mem_spool: crate::wechat::spool::MemorySpool,
+    transport: crate::wechat::spool::HttpSyncTransport,
+    spool_dir: PathBuf,
+    has_persistent_spool: bool,
+}
+
+/// Open WeChat shards and initialize the memory-first HTTPS/2 spool for server-backed watching.
+pub fn open_watch_session(cfg: WatchConfig) -> Result<WatchSession> {
+    let server_url = cfg
+        .server_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("watch session requires a non-empty server_url"))?
+        .to_string();
+
+    let source_batch = cfg
+        .spool_dir
+        .as_deref()
+        .and_then(RealtimeCollector::load_source_batch_readonly);
+    let collector = RealtimeCollector::open(
+        RealtimeOptions {
+            wechat_dir: cfg.wechat_dir.clone(),
+            wxid: cfg.wxid.clone(),
+            source_batch,
+            replay_since_ts: None,
+        },
+        cfg.raw_key,
+    )?;
+
+    let has_persistent_spool = cfg.spool_dir.is_some();
+    let spool_dir = cfg
+        .spool_dir
+        .clone()
+        .unwrap_or_else(|| std::env::temp_dir().join("wx-db-spool"));
+    let mut spool_cfg = crate::wechat::spool::MemorySpoolConfig::new(spool_dir.clone());
+    spool_cfg.max_mem_bytes = cfg.max_mem_mb.max(4) * 1024 * 1024;
+    spool_cfg.spill_after_ms = (cfg.spill_after_secs.max(5) as i64) * 1000;
+    spool_cfg.flush_interval_ms = (cfg.flush_secs.max(1) as i64) * 1000;
+    let mem_spool = crate::wechat::spool::MemorySpool::new(spool_cfg);
+    let transport = crate::wechat::spool::HttpSyncTransport::new(&server_url, &cfg.sync_token)?;
+
+    Ok(WatchSession {
+        cfg,
+        collector,
+        mem_spool,
+        transport,
+        spool_dir,
+        has_persistent_spool,
+    })
+}
+
 /// Bidirectional stdin JSON-RPC command accepted by `wx-db wechat watch --server ...`.
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct WatchRpcRequest {
@@ -2672,8 +2908,30 @@ pub struct WatchRpcResult {
     pub error: Option<String>,
 }
 
-fn spawn_stdin_rpc_reader() -> tokio::sync::mpsc::Receiver<WatchRpcRequest> {
-    let (tx, rx) = tokio::sync::mpsc::channel(16);
+fn emit_cli_rpc_result(
+    id: String,
+    cmd: &str,
+    ok: bool,
+    data: Option<serde_json::Value>,
+    error: Option<String>,
+) {
+    let line = WatchRpcResult {
+        kind: "rpc_result",
+        id,
+        cmd: cmd.to_string(),
+        ok,
+        data,
+        error,
+    };
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    if serde_json::to_writer(&mut out, &line).is_ok() {
+        let _ = writeln!(out);
+        let _ = out.flush();
+    }
+}
+
+fn spawn_stdin_rpc_bridge(handle: WatchControlHandle) {
     tokio::spawn(async move {
         use tokio::io::AsyncBufReadExt as _;
         let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
@@ -2682,45 +2940,890 @@ fn spawn_stdin_rpc_reader() -> tokio::sync::mpsc::Receiver<WatchRpcRequest> {
             if trimmed.is_empty() {
                 continue;
             }
-            if let Ok(req) = serde_json::from_str::<WatchRpcRequest>(trimmed) {
-                if tx.send(req).await.is_err() {
-                    break;
+            let Ok(req) = serde_json::from_str::<WatchRpcRequest>(trimmed) else {
+                continue;
+            };
+            let h = handle.clone();
+            tokio::spawn(async move {
+                match req.cmd.as_str() {
+                    "status" => match h.status().await {
+                        Ok(st) => emit_cli_rpc_result(
+                            req.id,
+                            "status",
+                            true,
+                            serde_json::to_value(&st).ok(),
+                            None,
+                        ),
+                        Err(err) => {
+                            emit_cli_rpc_result(req.id, "status", false, None, Some(format!("{err:#}")))
+                        }
+                    },
+                    "sync_now" => match h.sync_now().await {
+                        Ok(rep) => emit_cli_rpc_result(
+                            req.id,
+                            "sync_now",
+                            true,
+                            serde_json::to_value(&rep).ok(),
+                            None,
+                        ),
+                        Err(err) => emit_cli_rpc_result(
+                            req.id,
+                            "sync_now",
+                            false,
+                            None,
+                            Some(err.to_string()),
+                        ),
+                    },
+                    "doctor" => match h.doctor().await {
+                        Ok(rep) => emit_cli_rpc_result(
+                            req.id,
+                            "doctor",
+                            true,
+                            serde_json::to_value(&rep).ok(),
+                            None,
+                        ),
+                        Err(err) => emit_cli_rpc_result(
+                            req.id,
+                            "doctor",
+                            false,
+                            None,
+                            Some(format!("{err:#}")),
+                        ),
+                    },
+                    "flush_now" | "flush" => match h.flush_now().await {
+                        Ok(outcome) => emit_cli_rpc_result(
+                            req.id,
+                            &req.cmd,
+                            outcome.error.is_none(),
+                            serde_json::to_value(&outcome).ok(),
+                            outcome.error,
+                        ),
+                        Err(err) => emit_cli_rpc_result(
+                            req.id,
+                            &req.cmd,
+                            false,
+                            None,
+                            Some(format!("{err:#}")),
+                        ),
+                    },
+                    "shutdown" => {
+                        let _ = h.shutdown().await;
+                        emit_cli_rpc_result(req.id, "shutdown", true, None, None);
+                    }
+                    other => {
+                        emit_cli_rpc_result(
+                            req.id,
+                            other,
+                            false,
+                            None,
+                            Some(format!("unknown watch RPC command: {other}")),
+                        );
+                    }
                 }
-            }
+            });
         }
     });
-    rx
 }
+
+type SyncReply = tokio::sync::oneshot::Sender<Result<crate::wechat::SyncReport>>;
+type FlushReply = tokio::sync::oneshot::Sender<Result<crate::wechat::spool::FlushOutcome>>;
+type DoctorReply = tokio::sync::oneshot::Sender<Result<crate::wechat::DoctorReport>>;
+type DoctorTaskResult = (
+    Vec<DoctorReply>,
+    Result<crate::wechat::DoctorReport>,
+    DerivedKeyCache,
+);
+type CatchupTaskResult = (Result<crate::wechat::SyncReport>, DerivedKeyCache);
+type HistoricalInflight = (
+    Vec<ReadyHistoricalUpgrade>,
+    tokio::task::JoinHandle<Result<Vec<ThumbUpgradeMatch>>>,
+);
 
 enum WatchWake {
     Stop,
     FsEvent,
-    Rpc(Option<WatchRpcRequest>),
+    Command(Option<WatchControlCommand>),
     DeliveryDone(
         std::result::Result<crate::wechat::spool::DeliveryResult, tokio::task::JoinError>,
     ),
-    CatchupDone(
-        std::result::Result<
-            (Result<crate::wechat::SyncReport>, DerivedKeyCache),
-            tokio::task::JoinError,
-        >,
-    ),
-    DoctorDone(
-        std::result::Result<
-            (Vec<String>, Result<crate::wechat::DoctorReport>, DerivedKeyCache),
-            tokio::task::JoinError,
-        >,
-    ),
+    CatchupDone(std::result::Result<CatchupTaskResult, tokio::task::JoinError>),
+    DoctorDone(std::result::Result<DoctorTaskResult, tokio::task::JoinError>),
     HistoricalDone(
         std::result::Result<Result<Vec<ThumbUpgradeMatch>>, tokio::task::JoinError>,
     ),
     Timer,
 }
 
+/// Run a server-backed real-time watcher loop driven by in-process control channels and a
+/// caller-provided [`WatchEventSink`].
+pub async fn run_watch_with_control(
+    cfg: WatchConfig,
+    cmd_rx: tokio::sync::mpsc::Receiver<WatchControlCommand>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    listen_os_signals: bool,
+    sink: Arc<dyn WatchEventSink>,
+) -> Result<()> {
+    let session = open_watch_session(cfg)?;
+    run_watch_session(session, cmd_rx, shutdown_rx, listen_os_signals, sink).await
+}
+
+/// Drive a pre-opened [`WatchSession`] until stopped via control channel, shutdown signal,
+/// OS signal (when `listen_os_signals` is true), or `max_events`.
+pub async fn run_watch_session(
+    session: WatchSession,
+    mut cmd_rx: tokio::sync::mpsc::Receiver<WatchControlCommand>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    listen_os_signals: bool,
+    sink: Arc<dyn WatchEventSink>,
+) -> Result<()> {
+    let WatchSession {
+        cfg,
+        mut collector,
+        mut mem_spool,
+        mut transport,
+        spool_dir,
+        has_persistent_spool,
+    } = session;
+
+    let poll_fallback_ms = cfg.poll_ms.max(50);
+    let (_fs_watcher_guard, fs_wake, fs_media_paths, watch_mode) =
+        match start_fs_watcher(&cfg.wechat_dir) {
+            Some((w, n, mp, mode)) => (Some(w), Some(n), Some(mp), mode),
+            None => (None, None, None, "poll".to_string()),
+        };
+    let base_idle_ms = if fs_wake.is_some() && cfg.max_events.is_none() {
+        cfg.idle_poll_ms.max(poll_fallback_ms)
+    } else {
+        poll_fallback_ms
+    };
+
+    #[cfg(unix)]
+    let mut sigterm = if listen_os_signals {
+        Some(tokio::signal::unix::signal(
+            tokio::signal::unix::SignalKind::terminate(),
+        )?)
+    } else {
+        None
+    };
+
+    let mut last_catchup_sync_ms: Option<i64> = None;
+    let mut catchup_syncs: u64 = 0;
+    let mut catchup_error: Option<String> = None;
+    let catchup_interval_ms = (cfg.sync_interval_secs as i64).saturating_mul(1000);
+    let mut next_catchup_ms: Option<i64> =
+        if cfg.sync_interval_secs > 0 && has_persistent_spool {
+            Some(now_ms().saturating_add(catchup_interval_ms))
+        } else {
+            None
+        };
+
+    let build_status = |kind: &str,
+                        spool: &crate::wechat::spool::MemorySpool,
+                        col: &RealtimeCollector,
+                        flush: Option<crate::wechat::spool::FlushOutcome>,
+                        last_catchup_sync_ms: Option<i64>,
+                        catchup_syncs: u64,
+                        catchup_error: Option<&str>,
+                        watch_mode: &str|
+     -> WatchStatus {
+        WatchStatus {
+            kind: kind.to_string(),
+            ts_ms: now_ms(),
+            message_shards: col.message_shard_count(),
+            media_shards: col.media_shard_count(),
+            pending_media: col.pending_media_count(),
+            pending_voices: col.pending_voice_count(),
+            spool: spool.stats(),
+            flush,
+            last_catchup_sync_ms,
+            catchup_syncs,
+            catchup_error: catchup_error.map(str::to_string),
+            watch_mode: watch_mode.to_string(),
+        }
+    };
+
+    let emit_status = |kind: &str,
+                       spool: &crate::wechat::spool::MemorySpool,
+                       col: &RealtimeCollector,
+                       flush: Option<crate::wechat::spool::FlushOutcome>,
+                       last_catchup_sync_ms: Option<i64>,
+                       catchup_syncs: u64,
+                       catchup_error: Option<&str>,
+                       watch_mode: &str| {
+        let status = build_status(
+            kind,
+            spool,
+            col,
+            flush,
+            last_catchup_sync_ms,
+            catchup_syncs,
+            catchup_error,
+            watch_mode,
+        );
+        sink.on_status(&status);
+    };
+
+    let mut cmd_open = true;
+    let mut pending_sync_replies: Vec<SyncReply> = Vec::new();
+    let mut pending_flush_replies: Vec<FlushReply> = Vec::new();
+    let mut pending_doctor_replies: Vec<DoctorReply> = Vec::new();
+    let mut pending_shutdown_replies: Vec<tokio::sync::oneshot::Sender<Result<()>>> = Vec::new();
+    let mut doctor_inflight: Option<tokio::task::JoinHandle<DoctorTaskResult>> = None;
+
+    emit_status(
+        "ready",
+        &mem_spool,
+        &collector,
+        None,
+        last_catchup_sync_ms,
+        catchup_syncs,
+        catchup_error.as_deref(),
+        &watch_mode,
+    );
+    let mut last_heartbeat_ms = now_ms();
+    let mut captured = 0usize;
+    let mut inflight: Option<(
+        Arc<crate::wechat::spool::PendingDelivery>,
+        tokio::task::JoinHandle<crate::wechat::spool::DeliveryResult>,
+    )> = None;
+    let mut catchup_inflight: Option<tokio::task::JoinHandle<CatchupTaskResult>> = None;
+    let mut hist_inflight: Option<HistoricalInflight> = None;
+    let mut stop_by_control = false;
+
+    let handle_delivery_done =
+        |arc_delivery: Arc<crate::wechat::spool::PendingDelivery>,
+         res: std::result::Result<crate::wechat::spool::DeliveryResult, tokio::task::JoinError>,
+         done_now: i64,
+         mem_spool: &mut crate::wechat::spool::MemorySpool,
+         collector: &RealtimeCollector,
+         pending_flush_replies: &mut Vec<FlushReply>,
+         last_catchup_sync_ms: Option<i64>,
+         catchup_syncs: u64,
+         catchup_error: Option<&str>,
+         last_heartbeat_ms: &mut i64|
+         -> Result<bool> {
+            match res {
+                Ok(dres) => {
+                    let delivery =
+                        Arc::try_unwrap(arc_delivery).unwrap_or_else(|a| (*a).clone());
+                    let outcome = mem_spool.complete_delivery(delivery, dres, done_now)?;
+                    for reply in pending_flush_replies.drain(..) {
+                        let _ = reply.send(Ok(outcome.clone()));
+                    }
+                    emit_status(
+                        "flush",
+                        mem_spool,
+                        collector,
+                        Some(outcome),
+                        last_catchup_sync_ms,
+                        catchup_syncs,
+                        catchup_error,
+                        &watch_mode,
+                    );
+                    *last_heartbeat_ms = done_now;
+                    Ok(true)
+                }
+                Err(err) => {
+                    sink.on_log(
+                        "WARN",
+                        "watch",
+                        &format!("delivery worker panicked (requeuing): {err}"),
+                    );
+                    mem_spool.requeue_delivery_ref(&arc_delivery, done_now);
+                    let msg = format!("delivery worker panicked: {err}");
+                    for reply in pending_flush_replies.drain(..) {
+                        let _ = reply.send(Err(anyhow::anyhow!("{msg}")));
+                    }
+                    Ok(false)
+                }
+            }
+        };
+
+    let handle_catchup_done =
+        |res: std::result::Result<CatchupTaskResult, tokio::task::JoinError>,
+         done_now: i64,
+         mem_spool: &crate::wechat::spool::MemorySpool,
+         collector: &mut RealtimeCollector,
+         pending_sync_replies: &mut Vec<SyncReply>,
+         last_catchup_sync_ms: &mut Option<i64>,
+         catchup_syncs: &mut u64,
+         catchup_error: &mut Option<String>,
+         next_catchup_ms: &mut Option<i64>,
+         last_heartbeat_ms: &mut i64| {
+            match res {
+                Ok((sres, warm_kc)) => {
+                    collector.merge_key_cache(warm_kc);
+                    match sres {
+                        Ok(report) => {
+                            *last_catchup_sync_ms = Some(done_now);
+                            *catchup_syncs = catchup_syncs.saturating_add(1);
+                            *catchup_error = None;
+                            for reply in pending_sync_replies.drain(..) {
+                                let _ = reply.send(Ok(report.clone()));
+                            }
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            *catchup_error = Some(msg.clone());
+                            for reply in pending_sync_replies.drain(..) {
+                                let _ = reply.send(Err(anyhow::anyhow!("{msg}")));
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("catchup worker panicked: {err}");
+                    *catchup_error = Some(msg.clone());
+                    for reply in pending_sync_replies.drain(..) {
+                        let _ = reply.send(Err(anyhow::anyhow!("{msg}")));
+                    }
+                }
+            }
+            if cfg.sync_interval_secs > 0 && has_persistent_spool {
+                *next_catchup_ms = Some(done_now.saturating_add(catchup_interval_ms));
+            }
+            emit_status(
+                "catchup",
+                mem_spool,
+                collector,
+                None,
+                *last_catchup_sync_ms,
+                *catchup_syncs,
+                catchup_error.as_deref(),
+                &watch_mode,
+            );
+            *last_heartbeat_ms = done_now;
+        };
+
+    let handle_doctor_done =
+        |res: std::result::Result<DoctorTaskResult, tokio::task::JoinError>,
+         collector: &mut RealtimeCollector,
+         pending_doctor_replies: &mut Vec<DoctorReply>| {
+            match res {
+                Ok((mut all_replies, dres, warm_kc)) => {
+                    collector.merge_key_cache(warm_kc);
+                    all_replies.append(pending_doctor_replies);
+                    match dres {
+                        Ok(rep) => {
+                            for reply in all_replies {
+                                let _ = reply.send(Ok(rep.clone()));
+                            }
+                        }
+                        Err(err) => {
+                            let msg = format!("{err:#}");
+                            for reply in all_replies {
+                                let _ = reply.send(Err(anyhow::anyhow!("{msg}")));
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("doctor worker panicked: {err}");
+                    for reply in pending_doctor_replies.drain(..) {
+                        let _ = reply.send(Err(anyhow::anyhow!("{msg}")));
+                    }
+                }
+            }
+        };
+
+    loop {
+        let now = now_ms();
+        let mut emitted_status_this_tick = false;
+        let mut hist_captured_this_tick = 0usize;
+        let mut hist_spilled_this_tick = false;
+
+        if hist_inflight.as_ref().is_some_and(|(_, h)| h.is_finished()) {
+            if let Some((ready_items, handle)) = hist_inflight.take() {
+                match handle.await {
+                    Ok(res) => {
+                        let (n, sp) = apply_historical_upgrade_result(
+                            &mut collector,
+                            &mut mem_spool,
+                            ready_items,
+                            res,
+                            now,
+                            sink.as_ref(),
+                        )?;
+                        hist_captured_this_tick += n;
+                        hist_spilled_this_tick |= sp;
+                        captured += n;
+                    }
+                    Err(err) => {
+                        sink.on_log(
+                            "WARN",
+                            "watch",
+                            &format!("historical lookup panicked: {err}"),
+                        );
+                        for item in ready_items {
+                            collector.requeue_historical_candidate(item, now);
+                        }
+                    }
+                }
+            }
+        }
+
+        if inflight.as_ref().is_some_and(|(_, h)| h.is_finished()) {
+            if let Some((arc_delivery, handle)) = inflight.take() {
+                emitted_status_this_tick |= handle_delivery_done(
+                    arc_delivery,
+                    handle.await,
+                    now,
+                    &mut mem_spool,
+                    &collector,
+                    &mut pending_flush_replies,
+                    last_catchup_sync_ms,
+                    catchup_syncs,
+                    catchup_error.as_deref(),
+                    &mut last_heartbeat_ms,
+                )?;
+            }
+        }
+
+        if catchup_inflight.as_ref().is_some_and(|h| h.is_finished()) {
+            if let Some(handle) = catchup_inflight.take() {
+                handle_catchup_done(
+                    handle.await,
+                    now,
+                    &mem_spool,
+                    &mut collector,
+                    &mut pending_sync_replies,
+                    &mut last_catchup_sync_ms,
+                    &mut catchup_syncs,
+                    &mut catchup_error,
+                    &mut next_catchup_ms,
+                    &mut last_heartbeat_ms,
+                );
+                emitted_status_this_tick = true;
+            }
+        }
+
+        if doctor_inflight.as_ref().is_some_and(|h| h.is_finished()) {
+            if let Some(handle) = doctor_inflight.take() {
+                handle_doctor_done(handle.await, &mut collector, &mut pending_doctor_replies);
+            }
+        }
+
+        let events = match collector.poll_once() {
+            Ok(ev) => ev,
+            Err(err) => {
+                // Never crash out of `watch` on transient concurrent WeChat WAL/DB
+                // checkpoint errors — keep RAM spool intact and retry next tick.
+                sink.on_log("WARN", "watch", &format!("poll warning (retrying): {err:#}"));
+                Vec::new()
+            }
+        };
+        let now = now_ms();
+        if let Some(ref mp) = fs_media_paths {
+            let paths: Vec<PathBuf> = mp
+                .lock()
+                .map(|mut q| std::mem::take(&mut *q))
+                .unwrap_or_default();
+            for p in paths {
+                collector.observe_historical_media_path(p, now, false);
+            }
+        }
+        if hist_inflight.is_none() {
+            let ready = collector.drain_ready_historical_candidates(now);
+            if !ready.is_empty() {
+                let mut queries = Vec::new();
+                for item in &ready {
+                    for sha in &item.thumb_sha256s {
+                        queries.push(ThumbUpgradeQuery {
+                            thumb_sha256: sha.clone(),
+                            role: item.role.clone(),
+                        });
+                    }
+                }
+                let tx = transport.clone();
+                let handle = tokio::spawn(async move {
+                    tx.query_thumb_upgrade_targets_async(&queries).await
+                });
+                hist_inflight = Some((ready, handle));
+            }
+        }
+        let mut spilled_in_push = hist_spilled_this_tick;
+        let captured_this_tick = events.len() + hist_captured_this_tick;
+        for ev in events {
+            if mem_spool.push_event(ev, now)? {
+                spilled_in_push = true;
+            }
+            captured += 1;
+        }
+
+        if inflight.is_none() && catchup_inflight.is_none() {
+            let force_flush = !pending_flush_replies.is_empty();
+            if let Some(delivery) = mem_spool.take_delivery(now, force_flush) {
+                let arc_delivery = Arc::new(delivery);
+                let worker_delivery = Arc::clone(&arc_delivery);
+                let tx = transport.clone();
+                let handle = tokio::spawn(async move {
+                    crate::wechat::spool::execute_delivery_async(&tx, &worker_delivery).await
+                });
+                inflight = Some((arc_delivery, handle));
+            } else {
+                if force_flush {
+                    let empty = crate::wechat::spool::FlushOutcome::default();
+                    for reply in pending_flush_replies.drain(..) {
+                        let _ = reply.send(Ok(empty.clone()));
+                    }
+                }
+                if !pending_sync_replies.is_empty()
+                    || next_catchup_ms.is_some_and(|t| now >= t)
+                {
+                    let wd = cfg.wechat_dir.clone();
+                    let wxid = cfg.wxid.clone();
+                    let raw_key = cfg.raw_key;
+                    let sd = spool_dir.clone();
+                    let mut tx = transport.clone();
+                    let mut kc = collector.clone_key_cache();
+                    let sp_stats = mem_spool.stats();
+                    let rt_cursors = if sp_stats.pending_records == 0
+                        && sp_stats.pending_blobs == 0
+                        && !sp_stats.has_disk_spillover
+                        && collector.pending_media_count() == 0
+                        && collector.pending_voice_count() == 0
+                    {
+                        Some(collector.snapshot_confirmed_cursors())
+                    } else {
+                        None
+                    };
+                    let handle = tokio::task::spawn_blocking(move || {
+                        let res = crate::wechat::sync_to_remote_with_transport(
+                            &wd,
+                            &wxid,
+                            &raw_key,
+                            &sd,
+                            &mut tx,
+                            None,
+                            &mut kc,
+                            rt_cursors.as_ref(),
+                        );
+                        (res, kc)
+                    });
+                    catchup_inflight = Some(handle);
+                }
+            }
+        }
+        if doctor_inflight.is_none() && !pending_doctor_replies.is_empty() {
+            let replies = std::mem::take(&mut pending_doctor_replies);
+            let wd = cfg.wechat_dir.clone();
+            let wxid = cfg.wxid.clone();
+            let raw_key = cfg.raw_key;
+            let mut kc = collector.clone_key_cache();
+            let handle = tokio::task::spawn_blocking(move || {
+                let res = crate::wechat::doctor_with_key_cache(&wd, &wxid, &raw_key, &mut kc);
+                (replies, res, kc)
+            });
+            doctor_inflight = Some(handle);
+        }
+
+        if !emitted_status_this_tick {
+            if spilled_in_push || captured_this_tick > 0 {
+                emit_status(
+                    "capture",
+                    &mem_spool,
+                    &collector,
+                    None,
+                    last_catchup_sync_ms,
+                    catchup_syncs,
+                    catchup_error.as_deref(),
+                    &watch_mode,
+                );
+                last_heartbeat_ms = now;
+            } else if now - last_heartbeat_ms >= 15_000 {
+                emit_status(
+                    "heartbeat",
+                    &mem_spool,
+                    &collector,
+                    None,
+                    last_catchup_sync_ms,
+                    catchup_syncs,
+                    catchup_error.as_deref(),
+                    &watch_mode,
+                );
+                last_heartbeat_ms = now;
+            }
+        }
+
+        let hit_max = cfg.max_events.is_some_and(|lim| captured >= lim);
+        let mut stop_by_signal = stop_by_control || *shutdown_rx.borrow();
+
+        if !hit_max && !stop_by_signal {
+            let sleep_now = now_ms();
+            let mut wait_ms = base_idle_ms;
+            if inflight.is_none() && catchup_inflight.is_none() {
+                if let Some(flush_at) = mem_spool.next_flush_deadline_ms(sleep_now) {
+                    wait_ms = wait_ms.min(flush_at.saturating_sub(sleep_now).max(10) as u64);
+                }
+                if let Some(catchup_at) = next_catchup_ms {
+                    wait_ms =
+                        wait_ms.min(catchup_at.saturating_sub(sleep_now).max(10) as u64);
+                }
+            }
+            if let Some(media_at) = collector.next_pending_media_probe_ms() {
+                let media_wait = if media_at <= sleep_now {
+                    poll_fallback_ms
+                } else {
+                    (media_at - sleep_now) as u64
+                };
+                wait_ms = wait_ms.min(media_wait);
+            }
+            let hb_rem = last_heartbeat_ms
+                .saturating_add(15_000)
+                .saturating_sub(sleep_now)
+                .max(50) as u64;
+            wait_ms = wait_ms.min(hb_rem);
+
+            let wake = {
+                let delivery_fut = async {
+                    match inflight.as_mut() {
+                        Some((_, h)) => h.await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let catchup_fut = async {
+                    match catchup_inflight.as_mut() {
+                        Some(h) => h.await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let doctor_fut = async {
+                    match doctor_inflight.as_mut() {
+                        Some(h) => h.await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let hist_fut = async {
+                    match hist_inflight.as_mut() {
+                        Some((_, h)) => h.await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let fs_fut = async {
+                    match fs_wake.as_ref() {
+                        Some(n) => n.notified().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let cmd_fut = async {
+                    if cmd_open {
+                        cmd_rx.recv().await
+                    } else {
+                        std::future::pending().await
+                    }
+                };
+                let ctrl_c_fut = async {
+                    if listen_os_signals {
+                        let _ = tokio::signal::ctrl_c().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                #[cfg(unix)]
+                let sigterm_fut = async {
+                    match sigterm.as_mut() {
+                        Some(s) => {
+                            let _ = s.recv().await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                #[cfg(not(unix))]
+                let sigterm_fut = std::future::pending::<()>();
+
+                tokio::select! {
+                    _ = ctrl_c_fut => WatchWake::Stop,
+                    _ = sigterm_fut => WatchWake::Stop,
+                    _ = wait_shutdown_signal(&mut shutdown_rx) => WatchWake::Stop,
+                    cmd = cmd_fut => WatchWake::Command(cmd),
+                    res = delivery_fut => WatchWake::DeliveryDone(res),
+                    res = catchup_fut => WatchWake::CatchupDone(res),
+                    res = doctor_fut => WatchWake::DoctorDone(res),
+                    res = hist_fut => WatchWake::HistoricalDone(res),
+                    _ = fs_fut => WatchWake::FsEvent,
+                    _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => WatchWake::Timer,
+                }
+            };
+
+            match wake {
+                WatchWake::Stop => stop_by_signal = true,
+                WatchWake::Command(None) => {
+                    cmd_open = false;
+                }
+                WatchWake::Command(Some(cmd)) => match cmd {
+                    WatchControlCommand::Status { reply } => {
+                        let st = build_status(
+                            "status",
+                            &mem_spool,
+                            &collector,
+                            None,
+                            last_catchup_sync_ms,
+                            catchup_syncs,
+                            catchup_error.as_deref(),
+                            &watch_mode,
+                        );
+                        let _ = reply.send(Ok(st));
+                    }
+                    WatchControlCommand::SyncNow { reply } => pending_sync_replies.push(reply),
+                    WatchControlCommand::Doctor { reply } => pending_doctor_replies.push(reply),
+                    WatchControlCommand::FlushNow { reply } => pending_flush_replies.push(reply),
+                    WatchControlCommand::Shutdown { reply } => {
+                        pending_shutdown_replies.push(reply);
+                        stop_by_control = true;
+                        stop_by_signal = true;
+                    }
+                },
+                WatchWake::FsEvent => {
+                    stop_by_signal = coalesce_fs_event_controlled(
+                        listen_os_signals,
+                        #[cfg(unix)]
+                        &mut sigterm,
+                        &mut shutdown_rx,
+                    )
+                    .await;
+                }
+                WatchWake::DeliveryDone(res) => {
+                    if let Some((arc_delivery, _)) = inflight.take() {
+                        let _ = handle_delivery_done(
+                            arc_delivery,
+                            res,
+                            now_ms(),
+                            &mut mem_spool,
+                            &collector,
+                            &mut pending_flush_replies,
+                            last_catchup_sync_ms,
+                            catchup_syncs,
+                            catchup_error.as_deref(),
+                            &mut last_heartbeat_ms,
+                        )?;
+                    }
+                }
+                WatchWake::CatchupDone(res) => {
+                    let _ = catchup_inflight.take();
+                    handle_catchup_done(
+                        res,
+                        now_ms(),
+                        &mem_spool,
+                        &mut collector,
+                        &mut pending_sync_replies,
+                        &mut last_catchup_sync_ms,
+                        &mut catchup_syncs,
+                        &mut catchup_error,
+                        &mut next_catchup_ms,
+                        &mut last_heartbeat_ms,
+                    );
+                }
+                WatchWake::DoctorDone(res) => {
+                    let _ = doctor_inflight.take();
+                    handle_doctor_done(res, &mut collector, &mut pending_doctor_replies);
+                }
+                WatchWake::HistoricalDone(res) => {
+                    if let Some((ready_items, _)) = hist_inflight.take() {
+                        let done_now = now_ms();
+                        match res {
+                            Ok(qres) => {
+                                let (n, sp) = apply_historical_upgrade_result(
+                                    &mut collector,
+                                    &mut mem_spool,
+                                    ready_items,
+                                    qres,
+                                    done_now,
+                                    sink.as_ref(),
+                                )?;
+                                captured += n;
+                                if sp || n > 0 {
+                                    emit_status(
+                                        "capture",
+                                        &mem_spool,
+                                        &collector,
+                                        None,
+                                        last_catchup_sync_ms,
+                                        catchup_syncs,
+                                        catchup_error.as_deref(),
+                                        &watch_mode,
+                                    );
+                                    last_heartbeat_ms = done_now;
+                                }
+                            }
+                            Err(err) => {
+                                sink.on_log(
+                                    "WARN",
+                                    "watch",
+                                    &format!("historical lookup panicked: {err}"),
+                                );
+                                for item in ready_items {
+                                    collector.requeue_historical_candidate(item, done_now);
+                                }
+                            }
+                        }
+                    }
+                }
+                WatchWake::Timer => {}
+            }
+        }
+
+        if hit_max || stop_by_signal {
+            if let Some((arc_delivery, handle)) = inflight.take() {
+                let shutdown_now = now_ms();
+                match tokio::time::timeout(Duration::from_millis(1500), handle).await {
+                    Ok(Ok(res)) => {
+                        let delivery =
+                            Arc::try_unwrap(arc_delivery).unwrap_or_else(|a| (*a).clone());
+                        let _ = mem_spool.complete_delivery(delivery, res, shutdown_now);
+                    }
+                    _ => {
+                        // In-flight delivery did not finish within shutdown grace:
+                        // requeue it so `spill_to_disk` persists it idempotently.
+                        mem_spool.requeue_delivery_ref(&arc_delivery, shutdown_now);
+                    }
+                }
+            }
+            if let Some(handle) = catchup_inflight.take() {
+                handle.abort();
+            }
+            if let Some(handle) = doctor_inflight.take() {
+                handle.abort();
+            }
+            if let Some((_, handle)) = hist_inflight.take() {
+                handle.abort();
+            }
+            let outcome = if stop_by_signal {
+                // Fast disk spill on SIGTERM/Ctrl-C/shutdown so short OS/GUI grace windows
+                // never lose buffered RAM recalls or media.
+                mem_spool.shutdown_spill_only(now_ms())?
+            } else {
+                mem_spool.shutdown(&mut transport, now_ms())?
+            };
+            emit_status(
+                "shutdown",
+                &mem_spool,
+                &collector,
+                Some(outcome),
+                last_catchup_sync_ms,
+                catchup_syncs,
+                catchup_error.as_deref(),
+                &watch_mode,
+            );
+            for reply in pending_shutdown_replies.drain(..) {
+                let _ = reply.send(Ok(()));
+            }
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Run the event-driven (`FSEvents` / `inotify` with polling fallback) real-time WeChat watcher,
 /// optionally streaming via HTTPS/2 `MemorySpool` and executing merged periodic catch-up syncs
 /// reusing the warm PBKDF2 derived-key cache.
 pub async fn run_watch(cfg: WatchConfig) -> Result<()> {
+    if cfg.server_url.is_some() {
+        let (handle, cmd_rx, shutdown_rx) = WatchControlHandle::channel();
+        spawn_stdin_rpc_bridge(handle);
+        let sink: Arc<dyn WatchEventSink> = Arc::new(StdoutWatchEventSink);
+        return run_watch_with_control(cfg, cmd_rx, shutdown_rx, true, sink).await;
+    }
+
     let source_batch = cfg
         .spool_dir
         .as_deref()
@@ -2736,7 +3839,7 @@ pub async fn run_watch(cfg: WatchConfig) -> Result<()> {
     )?;
 
     let poll_fallback_ms = cfg.poll_ms.max(50);
-    let (_fs_watcher_guard, fs_wake, fs_media_paths, watch_mode) =
+    let (_fs_watcher_guard, fs_wake, _fs_media_paths, watch_mode) =
         match start_fs_watcher(&cfg.wechat_dir) {
             Some((w, n, mp, mode)) => (Some(w), Some(n), Some(mp), mode),
             None => (None, None, None, "poll".to_string()),
@@ -2751,730 +3854,6 @@ pub async fn run_watch(cfg: WatchConfig) -> Result<()> {
     #[cfg(unix)]
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-
-    if let Some(server_url) = cfg.server_url {
-        let has_persistent_spool = cfg.spool_dir.is_some();
-        let spool_dir = cfg
-            .spool_dir
-            .unwrap_or_else(|| std::env::temp_dir().join("wx-db-spool"));
-        let mut spool_cfg = crate::wechat::spool::MemorySpoolConfig::new(spool_dir.clone());
-        spool_cfg.max_mem_bytes = cfg.max_mem_mb.max(4) * 1024 * 1024;
-        spool_cfg.spill_after_ms = (cfg.spill_after_secs.max(5) as i64) * 1000;
-        spool_cfg.flush_interval_ms = (cfg.flush_secs.max(1) as i64) * 1000;
-        let mut mem_spool = crate::wechat::spool::MemorySpool::new(spool_cfg);
-        let mut transport =
-            crate::wechat::spool::HttpSyncTransport::new(&server_url, &cfg.sync_token)?;
-
-        let mut last_catchup_sync_ms: Option<i64> = None;
-        let mut catchup_syncs: u64 = 0;
-        let mut catchup_error: Option<String> = None;
-        let catchup_interval_ms = (cfg.sync_interval_secs as i64).saturating_mul(1000);
-        let mut next_catchup_ms: Option<i64> =
-            if cfg.sync_interval_secs > 0 && has_persistent_spool {
-                Some(now_ms().saturating_add(catchup_interval_ms))
-            } else {
-                None
-            };
-
-        let emit_status = |kind: &str,
-                           spool: &crate::wechat::spool::MemorySpool,
-                           col: &RealtimeCollector,
-                           flush: Option<crate::wechat::spool::FlushOutcome>,
-                           last_catchup_sync_ms: Option<i64>,
-                           catchup_syncs: u64,
-                           catchup_error: Option<&str>,
-                           watch_mode: &str|
-         -> Result<()> {
-            let line = WatchStatus {
-                kind: kind.to_string(),
-                ts_ms: now_ms(),
-                message_shards: col.message_shard_count(),
-                media_shards: col.media_shard_count(),
-                pending_media: col.pending_media_count(),
-                pending_voices: col.pending_voice_count(),
-                spool: spool.stats(),
-                flush,
-                last_catchup_sync_ms,
-                catchup_syncs,
-                catchup_error: catchup_error.map(str::to_string),
-                watch_mode: watch_mode.to_string(),
-            };
-            let mut out = stdout.lock();
-            serde_json::to_writer(&mut out, &line)?;
-            writeln!(out)?;
-            out.flush()?;
-            Ok(())
-        };
-
-        let emit_rpc = |id: String,
-                        cmd: &str,
-                        ok: bool,
-                        data: Option<serde_json::Value>,
-                        error: Option<String>|
-         -> Result<()> {
-            let line = WatchRpcResult {
-                kind: "rpc_result",
-                id,
-                cmd: cmd.to_string(),
-                ok,
-                data,
-                error,
-            };
-            let mut out = stdout.lock();
-            serde_json::to_writer(&mut out, &line)?;
-            writeln!(out)?;
-            out.flush()?;
-            Ok(())
-        };
-
-        type DoctorTaskResult = (
-            Vec<String>,
-            Result<crate::wechat::DoctorReport>,
-            DerivedKeyCache,
-        );
-        type CatchupTaskResult = (Result<crate::wechat::SyncReport>, DerivedKeyCache);
-        type HistoricalInflight = (
-            Vec<ReadyHistoricalUpgrade>,
-            tokio::task::JoinHandle<Result<Vec<ThumbUpgradeMatch>>>,
-        );
-
-        let mut rpc_rx: Option<tokio::sync::mpsc::Receiver<WatchRpcRequest>> =
-            Some(spawn_stdin_rpc_reader());
-        let mut pending_sync_rpc_ids: Vec<String> = Vec::new();
-        let mut pending_flush_rpc_ids: Vec<String> = Vec::new();
-        let mut pending_doctor_rpc_ids: Vec<String> = Vec::new();
-        let mut doctor_inflight: Option<tokio::task::JoinHandle<DoctorTaskResult>> = None;
-
-        emit_status(
-            "ready",
-            &mem_spool,
-            &collector,
-            None,
-            last_catchup_sync_ms,
-            catchup_syncs,
-            catchup_error.as_deref(),
-            &watch_mode,
-        )?;
-        let mut last_heartbeat_ms = now_ms();
-        let mut captured = 0usize;
-        let mut inflight: Option<(
-            Arc<crate::wechat::spool::PendingDelivery>,
-            tokio::task::JoinHandle<crate::wechat::spool::DeliveryResult>,
-        )> = None;
-        let mut catchup_inflight: Option<tokio::task::JoinHandle<CatchupTaskResult>> = None;
-        let mut hist_inflight: Option<HistoricalInflight> = None;
-        let mut stop_by_rpc = false;
-
-        let handle_delivery_done =
-            |arc_delivery: Arc<crate::wechat::spool::PendingDelivery>,
-             res: std::result::Result<crate::wechat::spool::DeliveryResult, tokio::task::JoinError>,
-             done_now: i64,
-             mem_spool: &mut crate::wechat::spool::MemorySpool,
-             collector: &RealtimeCollector,
-             pending_flush_rpc_ids: &mut Vec<String>,
-             last_catchup_sync_ms: Option<i64>,
-             catchup_syncs: u64,
-             catchup_error: Option<&str>,
-             last_heartbeat_ms: &mut i64|
-             -> Result<bool> {
-                match res {
-                    Ok(dres) => {
-                        let delivery =
-                            Arc::try_unwrap(arc_delivery).unwrap_or_else(|a| (*a).clone());
-                        let outcome = mem_spool.complete_delivery(delivery, dres, done_now)?;
-                        for id in pending_flush_rpc_ids.drain(..) {
-                            let _ = emit_rpc(
-                                id,
-                                "flush_now",
-                                outcome.error.is_none(),
-                                serde_json::to_value(&outcome).ok(),
-                                outcome.error.clone(),
-                            );
-                        }
-                        emit_status(
-                            "flush",
-                            mem_spool,
-                            collector,
-                            Some(outcome),
-                            last_catchup_sync_ms,
-                            catchup_syncs,
-                            catchup_error,
-                            &watch_mode,
-                        )?;
-                        *last_heartbeat_ms = done_now;
-                        Ok(true)
-                    }
-                    Err(err) => {
-                        eprintln!("wx-db watch delivery worker panicked (requeuing): {err}");
-                        mem_spool.requeue_delivery_ref(&arc_delivery, done_now);
-                        for id in pending_flush_rpc_ids.drain(..) {
-                            let _ = emit_rpc(
-                                id,
-                                "flush_now",
-                                false,
-                                None,
-                                Some(format!("delivery worker panicked: {err}")),
-                            );
-                        }
-                        Ok(false)
-                    }
-                }
-            };
-
-        let handle_catchup_done =
-            |res: std::result::Result<CatchupTaskResult, tokio::task::JoinError>,
-             done_now: i64,
-             mem_spool: &crate::wechat::spool::MemorySpool,
-             collector: &mut RealtimeCollector,
-             pending_sync_rpc_ids: &mut Vec<String>,
-             last_catchup_sync_ms: &mut Option<i64>,
-             catchup_syncs: &mut u64,
-             catchup_error: &mut Option<String>,
-             next_catchup_ms: &mut Option<i64>,
-             last_heartbeat_ms: &mut i64|
-             -> Result<()> {
-                match res {
-                    Ok((sres, warm_kc)) => {
-                        collector.merge_key_cache(warm_kc);
-                        match sres {
-                            Ok(report) => {
-                                *last_catchup_sync_ms = Some(done_now);
-                                *catchup_syncs = catchup_syncs.saturating_add(1);
-                                *catchup_error = None;
-                                let data = serde_json::to_value(&report).ok();
-                                for id in pending_sync_rpc_ids.drain(..) {
-                                    let _ = emit_rpc(id, "sync_now", true, data.clone(), None);
-                                }
-                            }
-                            Err(err) => {
-                                let msg = err.to_string();
-                                *catchup_error = Some(msg.clone());
-                                for id in pending_sync_rpc_ids.drain(..) {
-                                    let _ = emit_rpc(id, "sync_now", false, None, Some(msg.clone()));
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        let msg = format!("catchup worker panicked: {err}");
-                        *catchup_error = Some(msg.clone());
-                        for id in pending_sync_rpc_ids.drain(..) {
-                            let _ = emit_rpc(id, "sync_now", false, None, Some(msg.clone()));
-                        }
-                    }
-                }
-                if cfg.sync_interval_secs > 0 && has_persistent_spool {
-                    *next_catchup_ms = Some(done_now.saturating_add(catchup_interval_ms));
-                }
-                emit_status(
-                    "catchup",
-                    mem_spool,
-                    collector,
-                    None,
-                    *last_catchup_sync_ms,
-                    *catchup_syncs,
-                    catchup_error.as_deref(),
-                    &watch_mode,
-                )?;
-                *last_heartbeat_ms = done_now;
-                Ok(())
-            };
-
-        let handle_doctor_done =
-            |res: std::result::Result<DoctorTaskResult, tokio::task::JoinError>,
-             collector: &mut RealtimeCollector,
-             pending_doctor_rpc_ids: &mut Vec<String>| {
-                match res {
-                    Ok((mut all_ids, dres, warm_kc)) => {
-                        collector.merge_key_cache(warm_kc);
-                        all_ids.append(pending_doctor_rpc_ids);
-                        match dres {
-                            Ok(rep) => {
-                                let data = serde_json::to_value(&rep).ok();
-                                for id in all_ids {
-                                    let _ = emit_rpc(id, "doctor", true, data.clone(), None);
-                                }
-                            }
-                            Err(err) => {
-                                let msg = format!("{err:#}");
-                                for id in all_ids {
-                                    let _ = emit_rpc(id, "doctor", false, None, Some(msg.clone()));
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        let msg = format!("doctor worker panicked: {err}");
-                        for id in pending_doctor_rpc_ids.drain(..) {
-                            let _ = emit_rpc(id, "doctor", false, None, Some(msg.clone()));
-                        }
-                    }
-                }
-            };
-
-        loop {
-            let now = now_ms();
-            let mut emitted_status_this_tick = false;
-            let mut hist_captured_this_tick = 0usize;
-            let mut hist_spilled_this_tick = false;
-
-            if hist_inflight.as_ref().is_some_and(|(_, h)| h.is_finished()) {
-                if let Some((ready_items, handle)) = hist_inflight.take() {
-                    match handle.await {
-                        Ok(res) => {
-                            let (n, sp) = apply_historical_upgrade_result(
-                                &mut collector,
-                                &mut mem_spool,
-                                ready_items,
-                                res,
-                                now,
-                            )?;
-                            hist_captured_this_tick += n;
-                            hist_spilled_this_tick |= sp;
-                            captured += n;
-                        }
-                        Err(err) => {
-                            eprintln!("wx-db watch historical lookup panicked: {err}");
-                            for item in ready_items {
-                                collector.requeue_historical_candidate(item, now);
-                            }
-                        }
-                    }
-                }
-            }
-
-            if inflight.as_ref().is_some_and(|(_, h)| h.is_finished()) {
-                if let Some((arc_delivery, handle)) = inflight.take() {
-                    emitted_status_this_tick |= handle_delivery_done(
-                        arc_delivery,
-                        handle.await,
-                        now,
-                        &mut mem_spool,
-                        &collector,
-                        &mut pending_flush_rpc_ids,
-                        last_catchup_sync_ms,
-                        catchup_syncs,
-                        catchup_error.as_deref(),
-                        &mut last_heartbeat_ms,
-                    )?;
-                }
-            }
-
-            if catchup_inflight.as_ref().is_some_and(|h| h.is_finished()) {
-                if let Some(handle) = catchup_inflight.take() {
-                    handle_catchup_done(
-                        handle.await,
-                        now,
-                        &mem_spool,
-                        &mut collector,
-                        &mut pending_sync_rpc_ids,
-                        &mut last_catchup_sync_ms,
-                        &mut catchup_syncs,
-                        &mut catchup_error,
-                        &mut next_catchup_ms,
-                        &mut last_heartbeat_ms,
-                    )?;
-                    emitted_status_this_tick = true;
-                }
-            }
-
-            if doctor_inflight.as_ref().is_some_and(|h| h.is_finished()) {
-                if let Some(handle) = doctor_inflight.take() {
-                    handle_doctor_done(handle.await, &mut collector, &mut pending_doctor_rpc_ids);
-                }
-            }
-
-            let events = match collector.poll_once() {
-                Ok(ev) => ev,
-                Err(err) => {
-                    // Never crash out of `watch` on transient concurrent WeChat WAL/DB
-                    // checkpoint errors — keep RAM spool intact and retry next tick.
-                    eprintln!("wx-db watch poll warning (retrying): {err:#}");
-                    Vec::new()
-                }
-            };
-            let now = now_ms();
-            if let Some(ref mp) = fs_media_paths {
-                let paths: Vec<PathBuf> = mp
-                    .lock()
-                    .map(|mut q| std::mem::take(&mut *q))
-                    .unwrap_or_default();
-                for p in paths {
-                    collector.observe_historical_media_path(p, now, false);
-                }
-            }
-            if hist_inflight.is_none() {
-                let ready = collector.drain_ready_historical_candidates(now);
-                if !ready.is_empty() {
-                    let mut queries = Vec::new();
-                    for item in &ready {
-                        for sha in &item.thumb_sha256s {
-                            queries.push(ThumbUpgradeQuery {
-                                thumb_sha256: sha.clone(),
-                                role: item.role.clone(),
-                            });
-                        }
-                    }
-                    let tx = transport.clone();
-                    let handle = tokio::spawn(async move {
-                        tx.query_thumb_upgrade_targets_async(&queries).await
-                    });
-                    hist_inflight = Some((ready, handle));
-                }
-            }
-            let mut spilled_in_push = hist_spilled_this_tick;
-            let captured_this_tick = events.len() + hist_captured_this_tick;
-            for ev in events {
-                if mem_spool.push_event(ev, now)? {
-                    spilled_in_push = true;
-                }
-                captured += 1;
-            }
-
-            if inflight.is_none() && catchup_inflight.is_none() {
-                let force_flush = !pending_flush_rpc_ids.is_empty();
-                if let Some(delivery) = mem_spool.take_delivery(now, force_flush) {
-                    let arc_delivery = Arc::new(delivery);
-                    let worker_delivery = Arc::clone(&arc_delivery);
-                    let tx = transport.clone();
-                    let handle = tokio::spawn(async move {
-                        crate::wechat::spool::execute_delivery_async(&tx, &worker_delivery).await
-                    });
-                    inflight = Some((arc_delivery, handle));
-                } else {
-                    if force_flush {
-                        let empty = serde_json::to_value(crate::wechat::spool::FlushOutcome::default()).ok();
-                        for id in pending_flush_rpc_ids.drain(..) {
-                            let _ = emit_rpc(id, "flush_now", true, empty.clone(), None);
-                        }
-                    }
-                    if !pending_sync_rpc_ids.is_empty()
-                        || next_catchup_ms.is_some_and(|t| now >= t)
-                    {
-                        let wd = cfg.wechat_dir.clone();
-                        let wxid = cfg.wxid.clone();
-                        let raw_key = cfg.raw_key;
-                        let sd = spool_dir.clone();
-                        let mut tx = transport.clone();
-                        let mut kc = collector.clone_key_cache();
-                        let sp_stats = mem_spool.stats();
-                        let rt_cursors = if sp_stats.pending_records == 0
-                            && sp_stats.pending_blobs == 0
-                            && !sp_stats.has_disk_spillover
-                            && collector.pending_media_count() == 0
-                            && collector.pending_voice_count() == 0
-                        {
-                            Some(collector.snapshot_confirmed_cursors())
-                        } else {
-                            None
-                        };
-                        let handle = tokio::task::spawn_blocking(move || {
-                            let res = crate::wechat::sync_to_remote_with_transport(
-                                &wd,
-                                &wxid,
-                                &raw_key,
-                                &sd,
-                                &mut tx,
-                                None,
-                                &mut kc,
-                                rt_cursors.as_ref(),
-                            );
-                            (res, kc)
-                        });
-                        catchup_inflight = Some(handle);
-                    }
-                }
-            }
-            if doctor_inflight.is_none() && !pending_doctor_rpc_ids.is_empty() {
-                let ids = std::mem::take(&mut pending_doctor_rpc_ids);
-                let wd = cfg.wechat_dir.clone();
-                let wxid = cfg.wxid.clone();
-                let raw_key = cfg.raw_key;
-                let mut kc = collector.clone_key_cache();
-                let handle = tokio::task::spawn_blocking(move || {
-                    let res = crate::wechat::doctor_with_key_cache(&wd, &wxid, &raw_key, &mut kc);
-                    (ids, res, kc)
-                });
-                doctor_inflight = Some(handle);
-            }
-
-            if !emitted_status_this_tick {
-                if spilled_in_push || captured_this_tick > 0 {
-                    emit_status(
-                        "capture",
-                        &mem_spool,
-                        &collector,
-                        None,
-                        last_catchup_sync_ms,
-                        catchup_syncs,
-                        catchup_error.as_deref(),
-                        &watch_mode,
-                    )?;
-                    last_heartbeat_ms = now;
-                } else if now - last_heartbeat_ms >= 15_000 {
-                    emit_status(
-                        "heartbeat",
-                        &mem_spool,
-                        &collector,
-                        None,
-                        last_catchup_sync_ms,
-                        catchup_syncs,
-                        catchup_error.as_deref(),
-                        &watch_mode,
-                    )?;
-                    last_heartbeat_ms = now;
-                }
-            }
-
-            let hit_max = cfg.max_events.is_some_and(|lim| captured >= lim);
-            let mut stop_by_signal = stop_by_rpc;
-
-            if !hit_max && !stop_by_signal {
-                let sleep_now = now_ms();
-                let mut wait_ms = base_idle_ms;
-                if inflight.is_none() && catchup_inflight.is_none() {
-                    if let Some(flush_at) = mem_spool.next_flush_deadline_ms(sleep_now) {
-                        wait_ms = wait_ms.min(flush_at.saturating_sub(sleep_now).max(10) as u64);
-                    }
-                    if let Some(catchup_at) = next_catchup_ms {
-                        wait_ms =
-                            wait_ms.min(catchup_at.saturating_sub(sleep_now).max(10) as u64);
-                    }
-                }
-                if let Some(media_at) = collector.next_pending_media_probe_ms() {
-                    let media_wait = if media_at <= sleep_now {
-                        poll_fallback_ms
-                    } else {
-                        (media_at - sleep_now) as u64
-                    };
-                    wait_ms = wait_ms.min(media_wait);
-                }
-                let hb_rem = last_heartbeat_ms
-                    .saturating_add(15_000)
-                    .saturating_sub(sleep_now)
-                    .max(50) as u64;
-                wait_ms = wait_ms.min(hb_rem);
-
-                let wake = {
-                    let delivery_fut = async {
-                        match inflight.as_mut() {
-                            Some((_, h)) => h.await,
-                            None => std::future::pending().await,
-                        }
-                    };
-                    let catchup_fut = async {
-                        match catchup_inflight.as_mut() {
-                            Some(h) => h.await,
-                            None => std::future::pending().await,
-                        }
-                    };
-                    let doctor_fut = async {
-                        match doctor_inflight.as_mut() {
-                            Some(h) => h.await,
-                            None => std::future::pending().await,
-                        }
-                    };
-                    let hist_fut = async {
-                        match hist_inflight.as_mut() {
-                            Some((_, h)) => h.await,
-                            None => std::future::pending().await,
-                        }
-                    };
-                    let fs_fut = async {
-                        match fs_wake.as_ref() {
-                            Some(n) => n.notified().await,
-                            None => std::future::pending().await,
-                        }
-                    };
-                    let rpc_fut = async {
-                        match rpc_rx.as_mut() {
-                            Some(rx) => rx.recv().await,
-                            None => std::future::pending().await,
-                        }
-                    };
-
-                    #[cfg(unix)]
-                    {
-                        tokio::select! {
-                            _ = tokio::signal::ctrl_c() => WatchWake::Stop,
-                            _ = sigterm.recv() => WatchWake::Stop,
-                            req = rpc_fut => WatchWake::Rpc(req),
-                            res = delivery_fut => WatchWake::DeliveryDone(res),
-                            res = catchup_fut => WatchWake::CatchupDone(res),
-                            res = doctor_fut => WatchWake::DoctorDone(res),
-                            res = hist_fut => WatchWake::HistoricalDone(res),
-                            _ = fs_fut => WatchWake::FsEvent,
-                            _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => WatchWake::Timer,
-                        }
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        tokio::select! {
-                            _ = tokio::signal::ctrl_c() => WatchWake::Stop,
-                            req = rpc_fut => WatchWake::Rpc(req),
-                            res = delivery_fut => WatchWake::DeliveryDone(res),
-                            res = catchup_fut => WatchWake::CatchupDone(res),
-                            res = doctor_fut => WatchWake::DoctorDone(res),
-                            res = hist_fut => WatchWake::HistoricalDone(res),
-                            _ = fs_fut => WatchWake::FsEvent,
-                            _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => WatchWake::Timer,
-                        }
-                    }
-                };
-
-                match wake {
-                    WatchWake::Stop => stop_by_signal = true,
-                    WatchWake::Rpc(None) => {
-                        rpc_rx = None;
-                    }
-                    WatchWake::Rpc(Some(req)) => match req.cmd.as_str() {
-                        "sync_now" => pending_sync_rpc_ids.push(req.id),
-                        "doctor" => pending_doctor_rpc_ids.push(req.id),
-                        "flush_now" => pending_flush_rpc_ids.push(req.id),
-                        "shutdown" => {
-                            let _ = emit_rpc(req.id, "shutdown", true, None, None);
-                            stop_by_rpc = true;
-                            stop_by_signal = true;
-                        }
-                        other => {
-                            let _ = emit_rpc(
-                                req.id,
-                                other,
-                                false,
-                                None,
-                                Some(format!("unknown watch RPC command: {other}")),
-                            );
-                        }
-                    },
-                    WatchWake::FsEvent => {
-                        #[cfg(unix)]
-                        {
-                            stop_by_signal = coalesce_fs_event(&mut sigterm).await;
-                        }
-                        #[cfg(not(unix))]
-                        {
-                            stop_by_signal = coalesce_fs_event().await;
-                        }
-                    }
-                    WatchWake::DeliveryDone(res) => {
-                        if let Some((arc_delivery, _)) = inflight.take() {
-                            let _ = handle_delivery_done(
-                                arc_delivery,
-                                res,
-                                now_ms(),
-                                &mut mem_spool,
-                                &collector,
-                                &mut pending_flush_rpc_ids,
-                                last_catchup_sync_ms,
-                                catchup_syncs,
-                                catchup_error.as_deref(),
-                                &mut last_heartbeat_ms,
-                            )?;
-                        }
-                    }
-                    WatchWake::CatchupDone(res) => {
-                        let _ = catchup_inflight.take();
-                        handle_catchup_done(
-                            res,
-                            now_ms(),
-                            &mem_spool,
-                            &mut collector,
-                            &mut pending_sync_rpc_ids,
-                            &mut last_catchup_sync_ms,
-                            &mut catchup_syncs,
-                            &mut catchup_error,
-                            &mut next_catchup_ms,
-                            &mut last_heartbeat_ms,
-                        )?;
-                    }
-                    WatchWake::DoctorDone(res) => {
-                        let _ = doctor_inflight.take();
-                        handle_doctor_done(res, &mut collector, &mut pending_doctor_rpc_ids);
-                    }
-                    WatchWake::HistoricalDone(res) => {
-                        if let Some((ready_items, _)) = hist_inflight.take() {
-                            let done_now = now_ms();
-                            match res {
-                                Ok(qres) => {
-                                    let (n, sp) = apply_historical_upgrade_result(
-                                        &mut collector,
-                                        &mut mem_spool,
-                                        ready_items,
-                                        qres,
-                                        done_now,
-                                    )?;
-                                    captured += n;
-                                    if sp || n > 0 {
-                                        emit_status(
-                                            "capture",
-                                            &mem_spool,
-                                            &collector,
-                                            None,
-                                            last_catchup_sync_ms,
-                                            catchup_syncs,
-                                            catchup_error.as_deref(),
-                                            &watch_mode,
-                                        )?;
-                                        last_heartbeat_ms = done_now;
-                                    }
-                                }
-                                Err(err) => {
-                                    eprintln!("wx-db watch historical lookup panicked: {err}");
-                                    for item in ready_items {
-                                        collector.requeue_historical_candidate(item, done_now);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    WatchWake::Timer => {}
-                }
-            }
-
-            if hit_max || stop_by_signal {
-                if let Some((arc_delivery, handle)) = inflight.take() {
-                    let shutdown_now = now_ms();
-                    match tokio::time::timeout(Duration::from_millis(1500), handle).await {
-                        Ok(Ok(res)) => {
-                            let delivery =
-                                Arc::try_unwrap(arc_delivery).unwrap_or_else(|a| (*a).clone());
-                            let _ = mem_spool.complete_delivery(delivery, res, shutdown_now);
-                        }
-                        _ => {
-                            // In-flight delivery did not finish within shutdown grace:
-                            // requeue it so `spill_to_disk` persists it idempotently.
-                            mem_spool.requeue_delivery_ref(&arc_delivery, shutdown_now);
-                        }
-                    }
-                }
-                if let Some(handle) = catchup_inflight.take() {
-                    handle.abort();
-                }
-                if let Some(handle) = doctor_inflight.take() {
-                    handle.abort();
-                }
-                let outcome = if stop_by_signal {
-                    // Fast disk spill on SIGTERM/Ctrl-C so short OS/GUI grace windows
-                    // never SIGKILL before RAM recalls and media are persisted.
-                    mem_spool.shutdown_spill_only(now_ms())?
-                } else {
-                    mem_spool.shutdown(&mut transport, now_ms())?
-                };
-                let _ = emit_status(
-                    "shutdown",
-                    &mem_spool,
-                    &collector,
-                    Some(outcome),
-                    last_catchup_sync_ms,
-                    catchup_syncs,
-                    catchup_error.as_deref(),
-                    &watch_mode,
-                );
-                break;
-            }
-        }
-        return Ok(());
-    }
 
     eprintln!(
         "wx-db watch ready: {} message shard(s), {} media shard(s), mode={}, idle_poll={}ms",

@@ -5,6 +5,7 @@ members = [
     "crates/wx-store",
     "crates/wx-server",
     "crates/wx-collector",
+    "crates/wx-collector-ffi",
     "crates/wx-ledger",
     "crates/wx-sqlcipher-vfs",
 ]
