@@ -1,7 +1,8 @@
-//! Unified Tantivy search index wrapper over `views/tantivy -> tantivy-<ts>/`.
-//!
-//! Stores `messages/` and `articles/` sub-indexes inside a single atomically-swapped
-//! symlink target, draining `archive.db`'s `index_dirty` queue incrementally.
+//! Hybrid search engine:
+//! - Chat messages: high-scale Tantivy `messages/` index (`views/tantivy -> tantivy-<ts>/`)
+//!   with single-pass room/sender/month/`kind_mask` fast-field faceting.
+//! - Official-account articles & Moments: transactional SQLite FTS5 (`articles_fts`, `moments_fts`)
+//!   using the exact same pure-Rust `mixed-clause-v1` token codec.
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
@@ -16,8 +17,8 @@ use sha2::{Digest, Sha256};
 use crate::{
     db::{now_ms, ArchiveDb, ArchivePaths},
     lexical::{
-        self, Document, Lexical, LexicalReadOnly, Passage, Query, FACET_MONTH, FACET_NONE,
-        FACET_ROOM, FACET_SENDER,
+        self, Document, Lexical, LexicalReadOnly, Passage, Query, FACET_KIND, FACET_MONTH,
+        FACET_NONE, FACET_ROOM, FACET_SENDER,
     },
 };
 
@@ -169,14 +170,11 @@ pub struct RebuildReport {
 }
 
 /// Resolve the active `views/tantivy` directory, initializing a fresh versioned target if absent.
+/// Only the chat `messages/` index lives in Tantivy; `articles` and `moments` use transactional SQLite FTS5.
 pub fn ensure_index_dir(paths: &ArchivePaths, epoch: &str) -> Result<PathBuf> {
     let link = paths.tantivy_link();
     if let Ok(target) = resolve_active_dir(paths) {
-        if target.join("messages").is_dir() && target.join("articles").is_dir() {
-            if !target.join("moments").is_dir() {
-                fs::create_dir_all(target.join("moments"))?;
-                let _ = Lexical::open_incremental(&target.join("moments"), epoch)?;
-            }
+        if target.join("messages").is_dir() {
             return Ok(target);
         }
     }
@@ -184,11 +182,7 @@ pub fn ensure_index_dir(paths: &ArchivePaths, epoch: &str) -> Result<PathBuf> {
     let dir_name = format!("tantivy-{}", now_ms());
     let dir = paths.views_dir().join(&dir_name);
     fs::create_dir_all(dir.join("messages"))?;
-    fs::create_dir_all(dir.join("articles"))?;
-    fs::create_dir_all(dir.join("moments"))?;
     let _ = Lexical::open_incremental(&dir.join("messages"), epoch)?;
-    let _ = Lexical::open_incremental(&dir.join("articles"), epoch)?;
-    let _ = Lexical::open_incremental(&dir.join("moments"), epoch)?;
     atomic_swap_symlink(&link, Path::new(&dir_name))?;
     Ok(dir)
 }
@@ -247,19 +241,11 @@ fn sync_dirty_into_dir(db: &ArchiveDb, dir: &Path, run_heavy_compaction: bool) -
 
         let mut msg_upsert_ids = Vec::new();
         let mut msg_deletes = Vec::new();
-        let mut art_upsert_ids = Vec::new();
-        let mut art_deletes = Vec::new();
-        let mut mom_upsert_ids = Vec::new();
-        let mut mom_deletes = Vec::new();
 
         for (kind, id, op) in &dirty {
             match (kind.as_str(), op.as_str()) {
                 ("message", "delete") => msg_deletes.push(*id as u64),
                 ("message", _) => msg_upsert_ids.push(*id),
-                ("article", "delete") => art_deletes.push(*id as u64),
-                ("article", _) => art_upsert_ids.push(*id),
-                ("moment", "delete") => mom_deletes.push(*id as u64),
-                ("moment", _) => mom_upsert_ids.push(*id),
                 _ => {}
             }
         }
@@ -276,46 +262,10 @@ fn sync_dirty_into_dir(db: &ArchiveDb, dir: &Path, run_heavy_compaction: bool) -
             }
         }
 
-        let mut art_upserts = Vec::with_capacity(art_upsert_ids.len());
-        if !art_upsert_ids.is_empty() {
-            let mut loaded = load_article_docs_by_ids(db, &art_upsert_ids)?;
-            for id in art_upsert_ids {
-                if let Some(doc) = loaded.remove(&id) {
-                    art_upserts.push(doc);
-                } else {
-                    art_deletes.push(id as u64);
-                }
-            }
-        }
-
-        let mut mom_upserts = Vec::with_capacity(mom_upsert_ids.len());
-        if !mom_upsert_ids.is_empty() {
-            let mut loaded = load_moment_docs_by_ids(db, &mom_upsert_ids)?;
-            for id in mom_upsert_ids {
-                if let Some(doc) = loaded.remove(&id) {
-                    mom_upserts.push(doc);
-                } else {
-                    mom_deletes.push(id as u64);
-                }
-            }
-        }
-
         if !msg_upserts.is_empty() || !msg_deletes.is_empty() {
             let mut idx = Lexical::open_incremental(&dir.join("messages"), epoch)?;
             let next_seq = idx.seq() + 1;
             idx.apply(&msg_upserts, &msg_deletes, next_seq)?;
-            let _ = idx.compact_small_segments(run_heavy_compaction)?;
-        }
-        if !art_upserts.is_empty() || !art_deletes.is_empty() {
-            let mut idx = Lexical::open_incremental(&dir.join("articles"), epoch)?;
-            let next_seq = idx.seq() + 1;
-            idx.apply(&art_upserts, &art_deletes, next_seq)?;
-            let _ = idx.compact_small_segments(run_heavy_compaction)?;
-        }
-        if !mom_upserts.is_empty() || !mom_deletes.is_empty() {
-            let mut idx = Lexical::open_incremental(&dir.join("moments"), epoch)?;
-            let next_seq = idx.seq() + 1;
-            idx.apply(&mom_upserts, &mom_deletes, next_seq)?;
             let _ = idx.compact_small_segments(run_heavy_compaction)?;
         }
 
@@ -337,14 +287,15 @@ fn sync_dirty_into_dir(db: &ArchiveDb, dir: &Path, run_heavy_compaction: bool) -
 
 /// Full offline rebuild into `views/tantivy-<ts>/` using bounded keyset-paginated streaming
 /// (constant RAM even at 10M+ messages), verify counts, atomically swap `views/tantivy`
-/// symlink, and remove superseded `views/tantivy-*` directories.
+/// Full offline rebuild of the `messages/` Tantivy index (atomic symlink swap) plus SQLite FTS5
+/// rebuild for `articles_fts` and `moments_fts`.
 pub fn rebuild(db: &ArchiveDb) -> Result<RebuildReport> {
     let views = db.paths().views_dir();
     fs::create_dir_all(&views)?;
     let stamp = format!("tantivy-{}-{}", now_ms(), std::process::id());
     let staging = views.join(&stamp);
-    let (messages_indexed, articles_indexed, moments_indexed) =
-        build_staging_from_db(db, &staging)?;
+    let messages_indexed = build_staging_from_db(db, &staging)?;
+    let (articles_indexed, moments_indexed) = db.rebuild_sqlite_fts()?;
     finalize_rebuild_swap(db, &views, &stamp)?;
     Ok(RebuildReport {
         target_dir: staging.display().to_string(),
@@ -360,15 +311,13 @@ pub struct StagedRebuild {
     views: PathBuf,
     stamp: String,
     staging: PathBuf,
-    old_seqs: (Option<u64>, Option<u64>, Option<u64>),
+    old_msg_seq: Option<u64>,
     snap_msg_max: i64,
-    snap_art_max: i64,
-    snap_mom_max: i64,
     snap_wall_ms: i64,
-    rep_counts: (u64, u64, u64),
+    messages_indexed: u64,
 }
 
-/// Phase 1 (lock-free, read-only WAL snapshot): build `views/tantivy-<ts>/` without holding `write.lock`.
+/// Phase 1 (lock-free, read-only WAL snapshot): build `views/tantivy-<ts>/messages/` without holding `write.lock`.
 pub fn rebuild_stage_readonly(root: &Path) -> Result<StagedRebuild> {
     let paths = ArchivePaths::new(root);
     let views = paths.views_dir();
@@ -378,21 +327,15 @@ pub fn rebuild_stage_readonly(root: &Path) -> Result<StagedRebuild> {
 
     let ro = ArchiveDb::open_readonly(root)?;
     let epoch = ro.meta().archive_uid.clone();
-    let old_seqs = read_active_tantivy_seqs(ro.paths(), &epoch);
+    let old_msg_seq = read_active_messages_seq(ro.paths(), &epoch);
     let snap_wall_ms = now_ms().saturating_sub(5_000);
     ro.conn().execute_batch("BEGIN DEFERRED;")?;
     let snap_msg_max: i64 = ro
         .conn()
         .query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |r| r.get(0))?;
-    let snap_art_max: i64 = ro
-        .conn()
-        .query_row("SELECT COALESCE(MAX(id), 0) FROM articles", [], |r| r.get(0))?;
-    let snap_mom_max: i64 = ro
-        .conn()
-        .query_row("SELECT COALESCE(MAX(id), 0) FROM moments", [], |r| r.get(0))?;
     let counts = build_staging_from_db(&ro, &staging);
     let _ = ro.conn().execute_batch("COMMIT;");
-    let rep_counts = match counts {
+    let messages_indexed = match counts {
         Ok(c) => c,
         Err(e) => {
             let _ = fs::remove_dir_all(&staging);
@@ -404,82 +347,60 @@ pub fn rebuild_stage_readonly(root: &Path) -> Result<StagedRebuild> {
         views,
         stamp,
         staging,
-        old_seqs,
+        old_msg_seq,
         snap_msg_max,
-        snap_art_max,
-        snap_mom_max,
         snap_wall_ms,
-        rep_counts,
+        messages_indexed,
     })
 }
 
-/// Phase 2 (under writer ownership): replay concurrent deltas and atomically swap `views/tantivy`.
+/// Phase 2 (under writer ownership): replay concurrent message deltas, refresh SQLite FTS5, and
+/// atomically swap `views/tantivy`.
 pub fn rebuild_finalize_commit(rw: &ArchiveDb, mut staged: StagedRebuild) -> Result<RebuildReport> {
     let epoch = rw.meta().archive_uid.clone();
-    let cur_seqs = read_active_tantivy_seqs(rw.paths(), &epoch);
+    let cur_seq = read_active_messages_seq(rw.paths(), &epoch);
     let _ = sync_dirty_into_dir(rw, &staged.staging, false)?;
-    if cur_seqs != staged.old_seqs {
-        replay_concurrent_deltas(
-            rw,
-            &staged.staging,
-            staged.snap_msg_max,
-            staged.snap_art_max,
-            staged.snap_mom_max,
-            staged.snap_wall_ms,
-        )?;
+    if cur_seq != staged.old_msg_seq {
+        replay_concurrent_deltas(rw, &staged.staging, staged.snap_msg_max, staged.snap_wall_ms)?;
     }
     if let Ok(r) = LexicalReadOnly::open(&staged.staging.join("messages"), &epoch) {
-        staged.rep_counts.0 = r.num_docs();
+        staged.messages_indexed = r.num_docs();
     }
-    if let Ok(r) = LexicalReadOnly::open(&staged.staging.join("articles"), &epoch) {
-        staged.rep_counts.1 = r.num_docs();
-    }
-    if let Ok(r) = LexicalReadOnly::open(&staged.staging.join("moments"), &epoch) {
-        staged.rep_counts.2 = r.num_docs();
-    }
+    let (articles_indexed, moments_indexed) = rw.rebuild_sqlite_fts()?;
 
     finalize_rebuild_swap(rw, &staged.views, &staged.stamp)?;
     Ok(RebuildReport {
         target_dir: staged.staging.display().to_string(),
-        messages_indexed: staged.rep_counts.0,
-        articles_indexed: staged.rep_counts.1,
-        moments_indexed: staged.rep_counts.2,
+        messages_indexed: staged.messages_indexed,
+        articles_indexed,
+        moments_indexed,
     })
 }
 
 /// Lock-free two-phase rebuild: streams the full SQLite WAL snapshot into `views/tantivy-<ts>/`
 /// strictly read-only (zero `write.lock` held during multi-minute indexing so live `/api/sync/*`
 /// and Web UI writes never stall), then briefly acquires `write.lock` only to replay any delta
-/// writes and atomically swap the `views/tantivy` symlink.
+/// writes, refresh SQLite FTS5, and atomically swap the `views/tantivy` symlink.
 pub fn rebuild_lock_free(root: &Path) -> Result<RebuildReport> {
     let staged = rebuild_stage_readonly(root)?;
     let rw = ArchiveDb::open(root)?;
     rebuild_finalize_commit(&rw, staged)
 }
 
-fn read_active_tantivy_seqs(paths: &ArchivePaths, epoch: &str) -> (Option<u64>, Option<u64>, Option<u64>) {
+fn read_active_messages_seq(paths: &ArchivePaths, epoch: &str) -> Option<u64> {
     let active = paths.tantivy_link();
     if !active.is_dir() {
-        return (None, None, None);
+        return None;
     }
-    let m = LexicalReadOnly::open(&active.join("messages"), epoch)
+    LexicalReadOnly::open(&active.join("messages"), epoch)
         .ok()
-        .map(|r| r.seq());
-    let a = LexicalReadOnly::open(&active.join("articles"), epoch)
-        .ok()
-        .map(|r| r.seq());
-    let s = LexicalReadOnly::open(&active.join("moments"), epoch)
-        .ok()
-        .map(|r| r.seq());
-    (m, a, s)
+        .map(|r| r.seq())
 }
 
 fn replay_concurrent_deltas(
     db: &ArchiveDb,
     staging: &Path,
     snap_msg_max: i64,
-    snap_art_max: i64,
-    snap_mom_max: i64,
     snap_wall_ms: i64,
 ) -> Result<()> {
     let epoch = &db.meta().archive_uid;
@@ -503,55 +424,13 @@ fn replay_concurrent_deltas(
             }
         }
     }
-
-    let art_ids: Vec<i64> = {
-        let mut st = db.conn().prepare(
-            "SELECT id FROM articles WHERE id > ?1 OR updated_ms >= ?2 ORDER BY id",
-        )?;
-        let out = st
-            .query_map(params![snap_art_max, snap_wall_ms], |r| r.get(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        out
-    };
-    if !art_ids.is_empty() {
-        let mut idx = Lexical::open_incremental(&staging.join("articles"), epoch)?;
-        let mut loaded = load_article_docs_by_ids(db, &art_ids)?;
-        let docs: Vec<Document> = art_ids.iter().filter_map(|id| loaded.remove(id)).collect();
-        if !docs.is_empty() {
-            let next_seq = idx.seq() + 1;
-            idx.apply(&docs, &[], next_seq)?;
-        }
-    }
-
-    let mom_ids: Vec<i64> = {
-        let mut st = db.conn().prepare(
-            "SELECT id FROM moments WHERE id > ?1 OR updated_ms >= ?2 ORDER BY id",
-        )?;
-        let out = st
-            .query_map(params![snap_mom_max, snap_wall_ms], |r| r.get(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        out
-    };
-    if !mom_ids.is_empty() {
-        let mut idx = Lexical::open_incremental(&staging.join("moments"), epoch)?;
-        let mut loaded = load_moment_docs_by_ids(db, &mom_ids)?;
-        let docs: Vec<Document> = mom_ids.iter().filter_map(|id| loaded.remove(id)).collect();
-        if !docs.is_empty() {
-            let next_seq = idx.seq() + 1;
-            idx.apply(&docs, &[], next_seq)?;
-        }
-    }
     Ok(())
 }
 
-fn build_staging_from_db(db: &ArchiveDb, staging: &Path) -> Result<(u64, u64, u64)> {
+fn build_staging_from_db(db: &ArchiveDb, staging: &Path) -> Result<u64> {
     let epoch = &db.meta().archive_uid;
     fs::create_dir_all(staging.join("messages"))?;
-    fs::create_dir_all(staging.join("articles"))?;
-    fs::create_dir_all(staging.join("moments"))?;
 
-    // Stream messages sub-index in 50k-row chunks using 2 range queries per chunk
-    // (eliminating N+1 queries) and a wider multi-threaded Tantivy writer budget.
     let rebuild_threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
@@ -591,86 +470,7 @@ fn build_staging_from_db(db: &ArchiveDb, staging: &Path) -> Result<(u64, u64, u6
         expected_msgs
     );
     drop(msg_idx);
-
-    // Stream articles sub-index in 50k-row chunks.
-    let mut art_idx = Lexical::open(&staging.join("articles"), epoch)?;
-    let mut expected_arts = 0u64;
-    let mut last_art_id = 0i64;
-    loop {
-        let ids: Vec<i64> = {
-            let mut stmt = db
-                .conn()
-                .prepare("SELECT id FROM articles WHERE id > ?1 ORDER BY id LIMIT ?2")?;
-            let rows = stmt
-                .query_map(params![last_art_id, INDEX_CHUNK_SIZE as i64], |r| r.get(0))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            rows
-        };
-        if ids.is_empty() {
-            break;
-        }
-        last_art_id = *ids.last().unwrap();
-        chunk_docs.clear();
-        let mut loaded = load_article_docs_by_ids(db, &ids)?;
-        for id in ids {
-            if let Some(doc) = loaded.remove(&id) {
-                chunk_docs.push(doc);
-            }
-        }
-        if !chunk_docs.is_empty() {
-            art_idx.add_fresh_docs(&chunk_docs)?;
-            expected_arts += chunk_docs.len() as u64;
-        }
-    }
-    if expected_arts > 0 {
-        art_idx.commit_fresh(1)?;
-    }
-    let articles_indexed = art_idx.num_docs();
-    ensure!(
-        articles_indexed == expected_arts,
-        "article index count mismatch ({} vs {})",
-        articles_indexed,
-        expected_arts
-    );
-    drop(art_idx);
-
-    // Stream moments sub-index in 50k-row chunks.
-    let mut mom_idx = Lexical::open(&staging.join("moments"), epoch)?;
-    let mut expected_moms = 0u64;
-    let mut last_mom_id = 0i64;
-    loop {
-        let ids: Vec<i64> = {
-            let mut stmt = db
-                .conn()
-                .prepare("SELECT id FROM moments WHERE id > ?1 ORDER BY id LIMIT ?2")?;
-            let rows = stmt
-                .query_map(params![last_mom_id, INDEX_CHUNK_SIZE as i64], |r| r.get(0))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            rows
-        };
-        if ids.is_empty() {
-            break;
-        }
-        last_mom_id = *ids.last().unwrap();
-        chunk_docs.clear();
-        let mut loaded = load_moment_docs_by_ids(db, &ids)?;
-        for id in ids {
-            if let Some(doc) = loaded.remove(&id) {
-                chunk_docs.push(doc);
-            }
-        }
-        if !chunk_docs.is_empty() {
-            mom_idx.add_fresh_docs(&chunk_docs)?;
-            expected_moms += chunk_docs.len() as u64;
-        }
-    }
-    if expected_moms > 0 {
-        mom_idx.commit_fresh(1)?;
-    }
-    let moments_indexed = mom_idx.num_docs();
-    drop(mom_idx);
-
-    Ok((messages_indexed, articles_indexed, moments_indexed))
+    Ok(messages_indexed)
 }
 
 fn finalize_rebuild_swap(db: &ArchiveDb, views: &Path, stamp: &str) -> Result<()> {
@@ -691,48 +491,35 @@ fn finalize_rebuild_swap(db: &ArchiveDb, views: &Path, stamp: &str) -> Result<()
     Ok(())
 }
 
-/// Read-only handle set for `wx-db web` that watches symlink changes and supports 60s `reload()`.
+/// Read-only handle for the chat `messages/` Tantivy index (`articles` & `moments` query
+/// transactional SQLite FTS5 directly).
 pub struct SearchReader {
     paths: ArchivePaths,
     epoch: String,
     active_target: PathBuf,
     messages: LexicalReadOnly,
-    articles: LexicalReadOnly,
-    moments: Option<LexicalReadOnly>,
 }
 
 impl SearchReader {
     pub fn open(paths: &ArchivePaths, epoch: &str) -> Result<Self> {
         let active_target = resolve_active_dir(paths)?;
         let messages = LexicalReadOnly::open(&active_target.join("messages"), epoch)?;
-        let articles = LexicalReadOnly::open(&active_target.join("articles"), epoch)?;
-        let moments = LexicalReadOnly::open(&active_target.join("moments"), epoch).ok();
         Ok(Self {
             paths: paths.clone(),
             epoch: epoch.to_string(),
             active_target,
             messages,
-            articles,
-            moments,
         })
     }
 
-    /// Reload readers if the symlink swapped or new commits landed (releases old segment handles).
+    /// Reload reader if the symlink swapped or new commits landed (releases old segment handles).
     pub fn refresh(&mut self) -> Result<()> {
         let current = resolve_active_dir(&self.paths)?;
         if current != self.active_target {
             self.messages = LexicalReadOnly::open(&current.join("messages"), &self.epoch)?;
-            self.articles = LexicalReadOnly::open(&current.join("articles"), &self.epoch)?;
-            self.moments = LexicalReadOnly::open(&current.join("moments"), &self.epoch).ok();
             self.active_target = current;
         } else {
             self.messages.reload()?;
-            self.articles.reload()?;
-            if let Some(m) = self.moments.as_mut() {
-                let _ = m.reload();
-            } else {
-                self.moments = LexicalReadOnly::open(&current.join("moments"), &self.epoch).ok();
-            }
         }
         Ok(())
     }
@@ -760,7 +547,7 @@ impl SearchReader {
         db: &ArchiveDb,
         q: &ArticleSearchQuery,
     ) -> Result<ArticleSearchResponse> {
-        execute_article_search(db, &self.articles, q)
+        execute_article_search_fts(db, q)
     }
 
     pub fn search_moments(
@@ -784,14 +571,7 @@ impl SearchReader {
         db: &ArchiveDb,
         q: &MomentSearchQuery,
     ) -> Result<MomentSearchResponse> {
-        let Some(reader) = self.moments.as_ref() else {
-            return Ok(MomentSearchResponse {
-                total: 0,
-                hits: vec![],
-                next_cursor: None,
-            });
-        };
-        execute_moment_search(db, reader, q)
+        execute_moment_search_fts(db, q)
     }
 
     /// Count-only fast query against the message lexical index.
@@ -810,35 +590,6 @@ impl SearchReader {
         };
         self.messages.count(&lex_q)
     }
-
-    /// Count-only fast query against the moments lexical index.
-    pub fn count_moments(&self, q: &MomentSearchQuery) -> Result<usize> {
-        let Some(reader) = self.moments.as_ref() else {
-            return Ok(0);
-        };
-        let lex_q = Query {
-            text: q.text.clone(),
-            sender: q.author.as_deref().map(stable_ord),
-            after: q.after,
-            before: q.before,
-            limit: 0,
-            ..Default::default()
-        };
-        reader.count(&lex_q)
-    }
-
-    /// Count-only fast query against the articles lexical index.
-    pub fn count_articles(&self, q: &ArticleSearchQuery) -> Result<usize> {
-        let lex_q = Query {
-            text: q.text.clone(),
-            sender: q.publisher.as_deref().map(stable_ord),
-            after: q.after,
-            before: q.before,
-            limit: 0,
-            ..Default::default()
-        };
-        self.articles.count(&lex_q)
-    }
 }
 
 /// One-shot read-only message search (used by CLI).
@@ -847,10 +598,63 @@ pub fn search_messages(db: &ArchiveDb, q: &MessageSearchQuery) -> Result<Message
     reader.search_messages(db, q)
 }
 
-/// One-shot read-only article search (used by CLI).
+/// One-shot read-only article search via transactional SQLite FTS5 (`articles_fts`).
 pub fn search_articles(db: &ArchiveDb, q: &ArticleSearchQuery) -> Result<ArticleSearchResponse> {
-    let reader = SearchReader::open(db.paths(), &db.meta().archive_uid)?;
-    reader.search_articles(db, q)
+    execute_article_search_fts(db, q)
+}
+
+/// Count-only SQLite FTS5 query for articles matching `q`.
+pub fn count_articles_fts(db: &ArchiveDb, q: &ArticleSearchQuery) -> Result<usize> {
+    let match_expr = lexical::fts5_compile_match_expr(
+        &q.text,
+        None,
+        &["body_pair"],
+        &["body_unit"],
+    )?;
+    let pub_filter = q
+        .publisher
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cnt: i64 = db.conn().query_row(
+        "SELECT COUNT(*)
+         FROM articles_fts f
+         JOIN articles a ON a.id = f.rowid
+         WHERE articles_fts MATCH ?1
+           AND (?2 IS NULL OR a.publisher_id = ?2)
+           AND (?3 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) >= ?3)
+           AND (?4 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) < ?4)",
+        params![match_expr, pub_filter, q.after, q.before],
+        |r| r.get(0),
+    )?;
+    Ok(cnt.max(0) as usize)
+}
+
+/// Count-only SQLite FTS5 query for moments matching `q`.
+pub fn count_moments_fts(db: &ArchiveDb, q: &MomentSearchQuery) -> Result<usize> {
+    let match_expr = lexical::fts5_compile_match_expr(
+        &q.text,
+        None,
+        &["body_pair", "comment_pair"],
+        &["body_unit", "comment_unit"],
+    )?;
+    let author_filter = q
+        .author
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cnt: i64 = db.conn().query_row(
+        "SELECT COUNT(*)
+         FROM moments_fts f
+         JOIN moments m ON m.id = f.rowid
+         WHERE moments_fts MATCH ?1
+           AND (?2 IS NULL OR m.author = ?2)
+           AND (?3 IS NULL OR m.posted_ts >= ?3)
+           AND (?4 IS NULL OR m.posted_ts < ?4)",
+        params![match_expr, author_filter, q.after, q.before],
+        |r| r.get(0),
+    )?;
+    Ok(cnt.max(0) as usize)
 }
 
 // ============================================================================
@@ -909,6 +713,9 @@ fn execute_message_search(
         }
         if lex_q.after.is_none() && lex_q.before.is_none() {
             mask |= FACET_MONTH;
+        }
+        if lex_q.kind.is_none() {
+            mask |= FACET_KIND;
         }
         mask
     };
@@ -987,16 +794,39 @@ fn execute_message_search(
             res.month_facets
         };
 
-        let mut kind_facets = BTreeMap::new();
-        for k in ["body", "ocr", "voice", "forward", "file"] {
+        // Single-pass `kind_mask` faceting: kinds that only appear in single-kind hits already have
+        // their exact count in `single_kind_counts` (zero extra Tantivy queries); only kinds present
+        // in multi-kind docs require an exact per-kind count pass.
+        let (single_kind_counts, multi_kind_mask) = if lex_q.kind.is_some() {
             let mut fq = lex_q.clone();
-            fq.kind = Some(k.to_string());
+            fq.kind = None;
             fq.limit = 0;
             fq.relevance = false;
-            if let Ok(cnt) = reader.count(&fq) {
-                if cnt > 0 {
-                    kind_facets.insert(k.to_string(), cnt);
-                }
+            let kr = reader.search_with_facets(&fq, FACET_KIND)?;
+            (kr.single_kind_counts, kr.multi_kind_mask)
+        } else {
+            (res.single_kind_counts, res.multi_kind_mask)
+        };
+        let mut kind_facets = BTreeMap::new();
+        const KIND_SLOTS: [(&str, usize); 5] = [
+            ("body", 0),
+            ("ocr", 1),
+            ("forward", 2),
+            ("voice", 3),
+            ("file", 4),
+        ];
+        for (k, slot) in KIND_SLOTS {
+            let cnt = if (multi_kind_mask & (1u8 << slot)) == 0 {
+                single_kind_counts[slot] as usize
+            } else {
+                let mut fq = lex_q.clone();
+                fq.kind = Some(k.to_string());
+                fq.limit = 0;
+                fq.relevance = false;
+                reader.count(&fq).unwrap_or(0)
+            };
+            if cnt > 0 {
+                kind_facets.insert(k.to_string(), cnt);
             }
         }
 
@@ -1059,120 +889,121 @@ fn execute_message_search(
     })
 }
 
-fn execute_article_search(
+fn execute_article_search_fts(
     db: &ArchiveDb,
-    reader: &LexicalReadOnly,
     q: &ArticleSearchQuery,
 ) -> Result<ArticleSearchResponse> {
     let limit = if q.limit == 0 { 20 } else { q.limit };
+    let offset: usize = q
+        .cursor
+        .as_deref()
+        .and_then(|c| c.parse::<usize>().ok())
+        .unwrap_or(0);
+    let pub_filter = q
+        .publisher
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let state_filter = q
         .state
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "all");
 
-    let lex_q = Query {
-        text: q.text.clone(),
-        room: None,
-        sender: q.publisher.as_deref().map(stable_ord),
-        after: q.after,
-        before: q.before,
-        kind: None,
-        has_image: false,
-        exclude: None,
-        // Fetch slightly more when post-filtering by capture_state so we can fill a page cleanly.
-        limit: if state_filter.is_some() { 2_000 } else { limit },
-        relevance: q.relevance,
-    };
-    let res = if state_filter.is_some() {
-        reader.search_with_facets(&lex_q, FACET_NONE)?
-    } else {
-        reader.search_cursor_with_facets(&lex_q, q.cursor.as_deref(), FACET_NONE)?
-    };
+    let match_expr = lexical::fts5_compile_match_expr(
+        &q.text,
+        None,
+        &["body_pair"],
+        &["body_unit"],
+    )?;
 
-    let hit_ids: Vec<i64> = res.hits.iter().map(|h| h.key as i64).collect();
-    if hit_ids.is_empty() {
-        return Ok(ArticleSearchResponse {
-            total: if state_filter.is_some() { 0 } else { res.total },
-            hits: Vec::new(),
-            next_cursor: None,
-            state_counts: BTreeMap::new(),
-        });
+    // 1. Exact state counts across ALL matching articles (no 2,000-row cap!).
+    let mut state_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut unfiltered_total = 0usize;
+    {
+        let mut st = db.conn().prepare(
+            "SELECT a.capture_state, COUNT(*)
+             FROM articles_fts f
+             JOIN articles a ON a.id = f.rowid
+             WHERE articles_fts MATCH ?1
+               AND (?2 IS NULL OR a.publisher_id = ?2)
+               AND (?3 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) >= ?3)
+               AND (?4 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) < ?4)
+             GROUP BY a.capture_state",
+        )?;
+        let mut rows = st.query(params![match_expr, pub_filter, q.after, q.before])?;
+        while let Some(r) = rows.next()? {
+            let cs: String = r.get(0)?;
+            let c = r.get::<_, i64>(1)?.max(0) as usize;
+            unfiltered_total += c;
+            state_counts.insert(cs, c);
+        }
     }
 
-    if let Some(st_filter) = state_filter {
-        // Lightweight batched state lookup avoids reading full `body_text` and running span
-        // highlighting on up to 2,000 candidates before filtering down to `<= limit` hits.
-        let mut states_by_id: HashMap<i64, String> = HashMap::with_capacity(hit_ids.len());
-        for chunk in hit_ids.chunks(SQL_IN_CHUNK_SIZE) {
-            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-            let sql = format!("SELECT id, capture_state FROM articles WHERE id IN ({placeholders})");
-            let mut stmt = db.conn().prepare(&sql)?;
-            let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
-            while let Some(r) = rows.next()? {
-                states_by_id.insert(r.get(0)?, r.get(1)?);
-            }
-        }
-
-        let mut state_counts: BTreeMap<String, usize> = BTreeMap::new();
-        let mut filtered_total = 0usize;
-        let mut eligible_after_cursor = 0usize;
-        let skip_after_id: Option<i64> = q.cursor.as_deref().and_then(|c| c.parse::<i64>().ok());
-        let mut past_cursor = skip_after_id.is_none();
-        let mut selected_ids = Vec::with_capacity(limit);
-
-        for id in hit_ids {
-            let Some(capture_state) = states_by_id.get(&id) else {
-                continue;
-            };
-            *state_counts.entry(capture_state.clone()).or_default() += 1;
-            let matches_state = match st_filter {
-                "todo" => matches!(
-                    capture_state.as_str(),
-                    "pending" | "partial" | "blocked" | "failed"
-                ),
-                st => capture_state == st,
-            };
-            if matches_state {
-                filtered_total += 1;
-                if !past_cursor {
-                    if Some(id) == skip_after_id {
-                        past_cursor = true;
-                    }
-                    continue;
-                }
-                eligible_after_cursor += 1;
-                if selected_ids.len() < limit {
-                    selected_ids.push(id);
-                }
-            }
-        }
-
-        let hits = hydrate_article_hits_batch(db, &selected_ids, &q.text)?;
-        let has_more = eligible_after_cursor > hits.len();
-        let next_cursor = if has_more {
-            hits.last().map(|h| h.id.to_string())
-        } else {
-            None
-        };
+    let total = match state_filter {
+        None => unfiltered_total,
+        Some("todo") => ["pending", "partial", "blocked", "failed"]
+            .iter()
+            .filter_map(|k| state_counts.get(*k))
+            .sum(),
+        Some(st_name) => state_counts.get(st_name).copied().unwrap_or(0),
+    };
+    if total == 0 || offset >= total {
         return Ok(ArticleSearchResponse {
-            total: filtered_total,
-            hits,
-            next_cursor,
+            total,
+            hits: Vec::new(),
+            next_cursor: None,
             state_counts,
         });
     }
 
+    let state_clause = match state_filter {
+        None => "",
+        Some("todo") => " AND a.capture_state IN ('pending', 'partial', 'blocked', 'failed')",
+        Some(_) => " AND a.capture_state = ?5",
+    };
+    let order_clause = if q.relevance {
+        "ORDER BY bm25(articles_fts) ASC, COALESCE(a.published_ts, a.updated_ms / 1000) DESC, a.id DESC"
+    } else {
+        "ORDER BY COALESCE(a.published_ts, a.updated_ms / 1000) DESC, a.id DESC"
+    };
+
+    let sql = format!(
+        "SELECT a.id
+         FROM articles_fts f
+         JOIN articles a ON a.id = f.rowid
+         WHERE articles_fts MATCH ?1
+           AND (?2 IS NULL OR a.publisher_id = ?2)
+           AND (?3 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) >= ?3)
+           AND (?4 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) < ?4)
+           {state_clause}
+         {order_clause}
+         LIMIT ?6 OFFSET ?7"
+    );
+    let mut stmt = db.conn().prepare(&sql)?;
+    let hit_ids: Vec<i64> = stmt
+        .query_map(
+            params![
+                match_expr,
+                pub_filter,
+                q.after,
+                q.before,
+                state_filter,
+                limit as i64,
+                offset as i64
+            ],
+            |r| r.get(0),
+        )?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+
     let hits = hydrate_article_hits_batch(db, &hit_ids, &q.text)?;
-    let mut state_counts: BTreeMap<String, usize> = BTreeMap::new();
-    for h in &hits {
-        *state_counts.entry(h.capture_state.clone()).or_default() += 1;
-    }
+    let next_offset = offset + hits.len();
+    let next_cursor = (next_offset < total && !hits.is_empty()).then(|| next_offset.to_string());
 
     Ok(ArticleSearchResponse {
-        total: res.total,
+        total,
         hits,
-        next_cursor: res.next_cursor,
+        next_cursor,
         state_counts,
     })
 }
@@ -1530,103 +1361,6 @@ fn load_message_docs_by_ids(db: &ArchiveDb, ids: &[i64]) -> Result<HashMap<i64, 
         for (id, m) in msg_rows {
             let atts = atts_by_msg.remove(&id).unwrap_or_default();
             out.insert(id, build_message_document(id, m, atts));
-        }
-    }
-    Ok(out)
-}
-
-struct ArtDocRow {
-    pub_id: String,
-    pub_name: Option<String>,
-    title: Option<String>,
-    author: Option<String>,
-    pub_ts: Option<i64>,
-    body_text: String,
-    note: Option<String>,
-    tags_json: Option<String>,
-    updated_ms: i64,
-}
-
-fn build_article_document(id: i64, row: ArtDocRow) -> Document {
-    let ArtDocRow {
-        pub_id,
-        pub_name,
-        title,
-        author,
-        pub_ts,
-        body_text,
-        note,
-        tags_json,
-        updated_ms,
-    } = row;
-    let mut passages = Vec::new();
-    for field in [title, author, pub_name, note] {
-        if let Some(t) = field.filter(|s| !s.trim().is_empty()) {
-            passages.push(Passage {
-                kind: "body".into(),
-                text: t,
-            });
-        }
-    }
-    if let Some(tj) = tags_json {
-        if let Ok(tags) = serde_json::from_str::<Vec<String>>(&tj) {
-            let joined = tags.join(" ");
-            if !joined.trim().is_empty() {
-                passages.push(Passage {
-                    kind: "body".into(),
-                    text: joined,
-                });
-            }
-        }
-    }
-    if !body_text.trim().is_empty() {
-        passages.push(Passage {
-            kind: "body".into(),
-            text: body_text,
-        });
-    }
-
-    sanitize_passages(&mut passages);
-    Document {
-        key: id as u64,
-        version: updated_ms.max(0) as u64,
-        room: stable_ord(&pub_id),
-        sender: stable_ord(&pub_id),
-        time: pub_ts.unwrap_or(updated_ms / 1000),
-        order: id,
-        has_image: false,
-        passages,
-    }
-}
-
-fn load_article_docs_by_ids(db: &ArchiveDb, ids: &[i64]) -> Result<HashMap<i64, Document>> {
-    let mut out = HashMap::with_capacity(ids.len());
-    if ids.is_empty() {
-        return Ok(out);
-    }
-    for chunk in ids.chunks(SQL_IN_CHUNK_SIZE) {
-        let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!(
-            "SELECT id, publisher_id, publisher_name, title, author, published_ts,
-                    body_text, note, tags_json, updated_ms
-             FROM articles WHERE id IN ({placeholders})"
-        );
-        let mut stmt = db.conn().prepare(&sql)?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
-        while let Some(r) = rows.next()? {
-            let id: i64 = r.get(0)?;
-            let row = ArtDocRow {
-                pub_id: r.get(1)?,
-                pub_name: r.get(2)?,
-                title: r.get(3)?,
-                author: r.get(4)?,
-                pub_ts: r.get(5)?,
-                body_text: r.get(6)?,
-                note: r.get(7)?,
-                tags_json: r.get(8)?,
-                updated_ms: r.get(9)?,
-            };
-            out.insert(id, build_article_document(id, row));
         }
     }
     Ok(out)
@@ -2032,137 +1766,80 @@ fn hydrate_article_hits_batch(
     Ok(out)
 }
 
-struct MomentDocRow {
-    author: String,
-    posted_ts: i64,
-    text: String,
-    location: Option<String>,
-    link_title: Option<String>,
-    comments_json: Option<String>,
-    note: Option<String>,
-    updated_ms: i64,
-}
-
-fn build_moment_document(id: i64, m: MomentDocRow) -> Document {
-    let mut passages = Vec::new();
-    if !m.text.trim().is_empty() {
-        passages.push(Passage {
-            kind: "body".into(),
-            text: m.text,
-        });
-    }
-    for opt in [m.location, m.link_title, m.note] {
-        if let Some(t) = opt.filter(|s| !s.trim().is_empty()) {
-            passages.push(Passage {
-                kind: "body".into(),
-                text: t,
-            });
-        }
-    }
-    if let Some(cj) = m.comments_json {
-        if let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&cj) {
-            for it in items {
-                if let Some(c) = it
-                    .get("content")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                {
-                    passages.push(Passage {
-                        kind: "forward".into(),
-                        text: c.to_string(),
-                    });
-                }
-            }
-        }
-    }
-    sanitize_passages(&mut passages);
-    Document {
-        key: id as u64,
-        version: m.updated_ms.max(0) as u64,
-        room: stable_ord(&m.author),
-        sender: stable_ord(&m.author),
-        time: m.posted_ts,
-        order: id,
-        has_image: false,
-        passages,
-    }
-}
-
-fn load_moment_docs_by_ids(db: &ArchiveDb, ids: &[i64]) -> Result<HashMap<i64, Document>> {
-    let mut out = HashMap::with_capacity(ids.len());
-    if ids.is_empty() {
-        return Ok(out);
-    }
-    for chunk in ids.chunks(SQL_IN_CHUNK_SIZE) {
-        let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!(
-            "SELECT id, author, posted_ts, text, location, link_title, comments_json, note, updated_ms
-             FROM moments WHERE id IN ({placeholders})"
-        );
-        let mut stmt = db.conn().prepare(&sql)?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
-        while let Some(r) = rows.next()? {
-            let id: i64 = r.get(0)?;
-            let row = MomentDocRow {
-                author: r.get(1)?,
-                posted_ts: r.get(2)?,
-                text: r.get(3)?,
-                location: r.get(4)?,
-                link_title: r.get(5)?,
-                comments_json: r.get(6)?,
-                note: r.get(7)?,
-                updated_ms: r.get(8)?,
-            };
-            out.insert(id, build_moment_document(id, row));
-        }
-    }
-    Ok(out)
-}
-
-fn execute_moment_search(
+fn execute_moment_search_fts(
     db: &ArchiveDb,
-    reader: &LexicalReadOnly,
     q: &MomentSearchQuery,
 ) -> Result<MomentSearchResponse> {
-    let lim = if q.limit == 0 { 30 } else { q.limit };
-    let lex_q = Query {
-        text: q.text.clone(),
-        sender: q.author.as_deref().map(stable_ord),
-        after: q.after,
-        before: q.before,
-        limit: lim,
-        ..Default::default()
-    };
-    let res = reader.search_cursor_with_facets(&lex_q, q.cursor.as_deref(), FACET_NONE)?;
-    let hit_ids: Vec<i64> = res.hits.iter().map(|h| h.key as i64).collect();
-    if hit_ids.is_empty() {
+    let limit = if q.limit == 0 { 30 } else { q.limit };
+    let offset: usize = q
+        .cursor
+        .as_deref()
+        .and_then(|c| c.parse::<usize>().ok())
+        .unwrap_or(0);
+    let author_filter = q
+        .author
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let match_expr = lexical::fts5_compile_match_expr(
+        &q.text,
+        None,
+        &["body_pair", "comment_pair"],
+        &["body_unit", "comment_unit"],
+    )?;
+
+    let total: usize = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*)
+             FROM moments_fts f
+             JOIN moments m ON m.id = f.rowid
+             WHERE moments_fts MATCH ?1
+               AND (?2 IS NULL OR m.author = ?2)
+               AND (?3 IS NULL OR m.posted_ts >= ?3)
+               AND (?4 IS NULL OR m.posted_ts < ?4)",
+            params![match_expr, author_filter, q.after, q.before],
+            |r| r.get::<_, i64>(0),
+        )?
+        .max(0) as usize;
+
+    if total == 0 || offset >= total {
         return Ok(MomentSearchResponse {
-            total: res.total,
+            total,
             hits: Vec::new(),
-            next_cursor: res.next_cursor,
+            next_cursor: None,
         });
     }
 
-    let mut rows_by_id: HashMap<i64, crate::db::MomentRow> = HashMap::with_capacity(hit_ids.len());
-    for chunk in hit_ids.chunks(SQL_IN_CHUNK_SIZE) {
-        let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!(
-            "SELECT m.id, m.tid, m.author,
-                    COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author),
-                    c.avatar_sha256, m.posted_ts, m.text, m.location, m.link_title, m.link_url,
-                    m.media_json, m.likes_json, m.comments_json, m.note, m.tags_json
-             FROM moments m
-             LEFT JOIN contacts c ON c.handle = m.author
-             WHERE m.id IN ({placeholders})"
-        );
-        let mut stmt = db.conn().prepare(&sql)?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
-        while let Some(r) = rows.next()? {
-            let id: i64 = r.get(0)?;
-            rows_by_id.insert(
-                id,
-                crate::db::MomentRow {
-                    id,
+    let mut stmt = db.conn().prepare(
+        "SELECT m.id, m.tid, m.author,
+                COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author),
+                c.avatar_sha256, m.posted_ts, m.text, m.location, m.link_title, m.link_url,
+                m.media_json, m.likes_json, m.comments_json, m.note, m.tags_json
+         FROM moments_fts f
+         JOIN moments m ON m.id = f.rowid
+         LEFT JOIN contacts c ON c.handle = m.author
+         WHERE moments_fts MATCH ?1
+           AND (?2 IS NULL OR m.author = ?2)
+           AND (?3 IS NULL OR m.posted_ts >= ?3)
+           AND (?4 IS NULL OR m.posted_ts < ?4)
+         ORDER BY m.posted_ts DESC, m.id DESC
+         LIMIT ?5 OFFSET ?6",
+    )?;
+    let hits: Vec<crate::db::MomentRow> = stmt
+        .query_map(
+            params![
+                match_expr,
+                author_filter,
+                q.after,
+                q.before,
+                limit as i64,
+                offset as i64
+            ],
+            |r| {
+                Ok(crate::db::MomentRow {
+                    id: r.get(0)?,
                     tid: r.get(1)?,
                     author: r.get(2)?,
                     author_name: r.get(3)?,
@@ -2177,21 +1854,18 @@ fn execute_moment_search(
                     comments_json: r.get(12)?,
                     note: r.get(13)?,
                     tags_json: r.get(14)?,
-                },
-            );
-        }
-    }
+                })
+            },
+        )?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
 
-    let mut hits = Vec::with_capacity(hit_ids.len());
-    for id in hit_ids {
-        if let Some(row) = rows_by_id.remove(&id) {
-            hits.push(row);
-        }
-    }
+    let next_offset = offset + hits.len();
+    let next_cursor = (next_offset < total && !hits.is_empty()).then(|| next_offset.to_string());
+
     Ok(MomentSearchResponse {
-        total: res.total,
+        total,
         hits,
-        next_cursor: res.next_cursor,
+        next_cursor,
     })
 }
 

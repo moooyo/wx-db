@@ -20,7 +20,7 @@ pub const SCHEMA_VERSION: i64 = 1;
 
 /// Default minimum blob size (10 KiB) eligible for automatic chat-image OCR and coverage metrics.
 pub const DEFAULT_OCR_MIN_BYTES: i64 = 10_240;
-const EXTENSIONS_VERSION: i64 = 6;
+const EXTENSIONS_VERSION: i64 = 7;
 const STALE_INCOMING_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
 mod maintenance;
@@ -735,10 +735,23 @@ impl ArchiveDb {
                 .optional()?;
             ensure!(exists.is_some(), "{entity_kind} {id} not found");
         } else {
-            enqueue_dirty_tx(&tx, entity_kind, id, "upsert")?;
+            match entity_kind {
+                "article" => sync_article_fts_tx(&tx, id)?,
+                "moment" => sync_moment_fts_tx(&tx, id)?,
+                _ => enqueue_dirty_tx(&tx, entity_kind, id, "upsert")?,
+            }
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Rebuild transactional SQLite FTS5 indexes for `articles` and `moments` in-place.
+    /// Returns `(articles_indexed, moments_indexed)`.
+    pub fn rebuild_sqlite_fts(&self) -> Result<(u64, u64)> {
+        let tx = self.conn.unchecked_transaction()?;
+        let counts = rebuild_sqlite_fts_tx(&tx)?;
+        tx.commit()?;
+        Ok(counts)
     }
 
     /// Export a consistent portable SQLite snapshot via the SQLite Online Backup API into a
@@ -1042,7 +1055,17 @@ impl ArchiveDb {
             "DELETE FROM entity_tags WHERE entity_kind = ?1 AND entity_id = ?2",
             params![entity_kind, id],
         )?;
-        enqueue_dirty_tx(&tx, entity_kind, id, "delete")?;
+        match entity_kind {
+            "article" => {
+                tx.execute("DELETE FROM articles_fts WHERE rowid = ?1", [id])?;
+            }
+            "moment" => {
+                tx.execute("DELETE FROM moments_fts WHERE rowid = ?1", [id])?;
+            }
+            _ => {
+                enqueue_dirty_tx(&tx, entity_kind, id, "delete")?;
+            }
+        }
         if block_rescan {
             insert_blocklist_tx(&tx, entity_kind, &record_key, now)?;
         }

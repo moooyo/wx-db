@@ -1423,7 +1423,7 @@ pub(super) fn upsert_article_tx(
     }
 
     if article_changed {
-        enqueue_dirty_tx(tx, "article", article_id, "upsert")?;
+        sync_article_fts_tx(tx, article_id)?;
     }
     Ok((article_id, unresolved_ref))
 }
@@ -1692,7 +1692,7 @@ pub(super) fn upsert_moment_tx(tx: &Transaction<'_>, m: &MomentInput, now: i64) 
         (new_id, true)
     };
     if changed {
-        enqueue_dirty_tx(tx, "moment", id, "upsert")?;
+        sync_moment_fts_tx(tx, id)?;
     }
     Ok(id)
 }
@@ -1988,6 +1988,171 @@ pub(super) fn upsert_emoticon_tx(
         ],
     )?;
     Ok(())
+}
+
+fn encode_passages_for_fts5(passages: &[&str]) -> (String, String) {
+    let mut pairs = Vec::new();
+    let mut units = Vec::new();
+    for p in passages {
+        let trimmed = p.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (pp, uu) = crate::lexical::fts5_encode_passage(trimmed);
+        if !pp.is_empty() {
+            if !pairs.is_empty() {
+                pairs.push("b".to_string());
+            }
+            pairs.push(pp);
+        }
+        if !uu.is_empty() {
+            units.push(uu);
+        }
+    }
+    (pairs.join(" "), units.join(" "))
+}
+
+pub(super) fn sync_article_fts_tx(tx: &Transaction<'_>, article_id: i64) -> Result<()> {
+    type ArticleFtsRow = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        Option<String>,
+        Option<String>,
+    );
+    tx.execute("DELETE FROM articles_fts WHERE rowid = ?1", [article_id])?;
+    let row: Option<ArticleFtsRow> = tx
+        .query_row(
+            "SELECT title, author, publisher_name, body_text, note, tags_json FROM articles WHERE id = ?1",
+            [article_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((title, author, pub_name, body, note, tags_json)) = row else {
+        return Ok(());
+    };
+    let tags_joined = tags_json
+        .as_deref()
+        .and_then(|tj| serde_json::from_str::<Vec<String>>(tj).ok())
+        .map(|v| v.join(" "))
+        .filter(|s| !s.trim().is_empty());
+    let mut parts: Vec<&str> = Vec::with_capacity(6);
+    if let Some(s) = title.as_deref() {
+        parts.push(s);
+    }
+    if let Some(s) = author.as_deref() {
+        parts.push(s);
+    }
+    if let Some(s) = pub_name.as_deref() {
+        parts.push(s);
+    }
+    if let Some(s) = tags_joined.as_deref() {
+        parts.push(s);
+    }
+    parts.push(&body);
+    if let Some(s) = note.as_deref() {
+        parts.push(s);
+    }
+    let (body_pair, body_unit) = encode_passages_for_fts5(&parts);
+    tx.execute(
+        "INSERT INTO articles_fts (rowid, body_pair, body_unit) VALUES (?1, ?2, ?3)",
+        params![article_id, body_pair, body_unit],
+    )?;
+    Ok(())
+}
+
+pub(super) fn sync_moment_fts_tx(tx: &Transaction<'_>, moment_id: i64) -> Result<()> {
+    type MomentFtsRow = (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    tx.execute("DELETE FROM moments_fts WHERE rowid = ?1", [moment_id])?;
+    let row: Option<MomentFtsRow> = tx
+        .query_row(
+            "SELECT text, location, link_title, note, comments_json FROM moments WHERE id = ?1",
+            [moment_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let Some((text, location, link_title, note, comments_json)) = row else {
+        return Ok(());
+    };
+    let mut body_parts: Vec<&str> = Vec::with_capacity(4);
+    body_parts.push(&text);
+    if let Some(s) = location.as_deref() {
+        body_parts.push(s);
+    }
+    if let Some(s) = link_title.as_deref() {
+        body_parts.push(s);
+    }
+    if let Some(s) = note.as_deref() {
+        body_parts.push(s);
+    }
+    let (body_pair, body_unit) = encode_passages_for_fts5(&body_parts);
+
+    let mut comment_strings: Vec<String> = Vec::new();
+    if let Some(cj) = comments_json.as_deref() {
+        if let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(cj) {
+            for it in items {
+                if let Some(c) = it
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    comment_strings.push(c.to_string());
+                }
+            }
+        }
+    }
+    let comment_refs: Vec<&str> = comment_strings.iter().map(String::as_str).collect();
+    let (comment_pair, comment_unit) = encode_passages_for_fts5(&comment_refs);
+
+    tx.execute(
+        "INSERT INTO moments_fts (rowid, body_pair, body_unit, comment_pair, comment_unit)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![moment_id, body_pair, body_unit, comment_pair, comment_unit],
+    )?;
+    Ok(())
+}
+
+pub(super) fn rebuild_sqlite_fts_tx(tx: &Transaction<'_>) -> Result<(u64, u64)> {
+    tx.execute("DELETE FROM articles_fts", [])?;
+    let art_ids: Vec<i64> = {
+        let mut st = tx.prepare("SELECT id FROM articles ORDER BY id")?;
+        let out = st
+            .query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        out
+    };
+    for id in &art_ids {
+        sync_article_fts_tx(tx, *id)?;
+    }
+
+    tx.execute("DELETE FROM moments_fts", [])?;
+    let mom_ids: Vec<i64> = {
+        let mut st = tx.prepare("SELECT id FROM moments ORDER BY id")?;
+        let out = st
+            .query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        out
+    };
+    for id in &mom_ids {
+        sync_moment_fts_tx(tx, *id)?;
+    }
+    Ok((art_ids.len() as u64, mom_ids.len() as u64))
 }
 
 pub(super) fn load_article_assets_tx(

@@ -427,6 +427,20 @@ CREATE TABLE entity_tags (
     PRIMARY KEY (entity_kind, entity_id, tag)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX idx_entity_tags_tag ON entity_tags (tag, entity_kind, entity_id);
+
+CREATE VIRTUAL TABLE articles_fts USING fts5(
+    body_pair,
+    body_unit,
+    tokenize = 'ascii'
+);
+
+CREATE VIRTUAL TABLE moments_fts USING fts5(
+    body_pair,
+    body_unit,
+    comment_pair,
+    comment_unit,
+    tokenize = 'ascii'
+);
 "#;
 
 
@@ -457,6 +471,12 @@ pub(super) fn ensure_extensions(conn: &mut Connection) -> Result<()> {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         migrate_to_v6(&tx)?;
         tx.pragma_update(None, "user_version", 6)?;
+        tx.commit()?;
+    }
+    if cur_ver < 7 {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        migrate_to_v7(&tx)?;
+        tx.pragma_update(None, "user_version", 7)?;
         tx.commit()?;
     }
     Ok(())
@@ -1032,6 +1052,30 @@ pub(super) fn migrate_to_v6(tx: &Transaction<'_>) -> Result<()> {
         [],
     )?;
 
+    Ok(())
+}
+
+pub(super) fn migrate_to_v7(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS articles_fts USING fts5(
+             body_pair,
+             body_unit,
+             tokenize = 'ascii'
+         );
+         CREATE VIRTUAL TABLE IF NOT EXISTS moments_fts USING fts5(
+             body_pair,
+             body_unit,
+             comment_pair,
+             comment_unit,
+             tokenize = 'ascii'
+         );",
+    )?;
+    let _ = rebuild_sqlite_fts_tx(tx)?;
+    // Articles and moments are now transactionally indexed in SQLite FTS5; clear any stale dirty rows.
+    tx.execute(
+        "DELETE FROM index_dirty WHERE entity_kind IN ('article', 'moment')",
+        [],
+    )?;
     Ok(())
 }
 

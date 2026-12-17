@@ -469,34 +469,33 @@ pub(super) async fn api_search_counts(
                 .max(0) as usize;
             (mom, art)
         } else {
-            let guard = st.search.read().expect("search read lock");
-            if let Some(reader) = guard.as_ref() {
-                let mom = reader
-                    .count_moments(&MomentSearchQuery {
-                        text: text.clone(),
-                        author: p.sender.clone(),
-                        after: p.after,
-                        before: p.before,
-                        cursor: None,
-                        limit: 0,
-                    })
-                    .unwrap_or(0);
-                let art = reader
-                    .count_articles(&ArticleSearchQuery {
-                        text: text.clone(),
-                        publisher: None,
-                        state: None,
-                        after: p.after,
-                        before: p.before,
-                        cursor: None,
-                        limit: 0,
-                        relevance: false,
-                    })
-                    .unwrap_or(0);
-                (mom, art)
-            } else {
-                (0, 0)
-            }
+            let mom = search::count_moments_fts(
+                db,
+                &MomentSearchQuery {
+                    text: text.clone(),
+                    author: p.sender.clone(),
+                    after: p.after,
+                    before: p.before,
+                    cursor: None,
+                    limit: 0,
+                },
+            )
+            .unwrap_or(0);
+            let art = search::count_articles_fts(
+                db,
+                &ArticleSearchQuery {
+                    text: text.clone(),
+                    publisher: None,
+                    state: None,
+                    after: p.after,
+                    before: p.before,
+                    cursor: None,
+                    limit: 0,
+                    relevance: false,
+                },
+            )
+            .unwrap_or(0);
+            (mom, art)
         };
 
         // 4. Ledger count (transfers + cached ledger settlements matching q/time)
