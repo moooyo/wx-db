@@ -4,7 +4,7 @@
 //! 3. `media_*.db` (`VoiceInfo` SILK blobs)
 //! 4. `message_resource.db` + `hardlink.db` (media path resolution & `none`/`thumb` -> `original` upgrade)
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -16,17 +16,14 @@ pub use crate::wechat::normalize::md5_hex;
 pub(crate) use crate::wechat::normalize::*;
 
 use wx_protocol::{
-    now_ms,
-    push::extract_push_articles,
-    sha256_bytes, ArticleInput, AttachmentInput, ContactInput, EmoticonInput,
-    EmoticonPackageInput, FriendRequestInput, IngestRecord, MessageInput, MomentNotificationInput,
-    RoomMembersInput, SessionMetaInput, SolitaireInput, TransferInput,
+    now_ms, sha256_bytes, AttachmentInput, ContactInput, EmoticonInput, EmoticonPackageInput,
+    FriendRequestInput, IngestRecord, MomentNotificationInput, RoomMembersInput, SessionMetaInput,
+    SolitaireInput, TransferInput,
 };
 
 use crate::wechat::{
-    crypto::{open_decrypted_db_ro, open_wal_reader_retry, DerivedKeyCache},
+    crypto::{open_decrypted_db_ro, DerivedKeyCache},
     media::{decode_dat, detect_xor_tail_key, discover_v2_aes_key},
-    wal_btree::{SqlValue, TableRow, TableSchema, WalDbReader},
     CollectorState, PendingUpgrade, ShardStamp, TableCursor,
 };
 
@@ -75,8 +72,8 @@ impl<'a> LazyVoiceStore<'a> {
         }
     }
 
-    /// Scan `media_*.db` shards (newest first) and retain ONLY voice blobs whose `svr_id`
-    /// appears in `needed`, stopping immediately once every requested ID is found.
+    /// Query `media_*.db` shards (newest first) via VFS `WHERE svr_id IN (...)` so looking up a
+    /// handful of voice IDs avoids decrypting every historical overflow audio blob in `VoiceInfo`.
     fn ensure_loaded_for(&mut self, needed: &HashSet<i64>) -> Result<()> {
         let mut missing: HashSet<i64> = needed
             .iter()
@@ -90,22 +87,29 @@ impl<'a> LazyVoiceStore<'a> {
             if missing.is_empty() {
                 break;
             }
-            let mut reader = open_wal_reader_retry(media_db, self.raw_key, self.key_cache, None)?;
-            if let Some(schema) = reader.schema("VoiceInfo").cloned() {
-                let svr_col = schema.col_index("svr_id");
-                let data_col = schema.col_index("voice_data");
-                for row in reader.read_table_rows("VoiceInfo")? {
-                    if let (Some(svrid), Some(bytes)) = (
-                        row.get(svr_col).and_then(SqlValue::as_i64),
-                        row.get(data_col).and_then(SqlValue::as_bytes),
-                    ) {
-                        if svrid > 0 && !bytes.is_empty() && missing.remove(&svrid) {
-                            self.voices.insert(svrid, bytes.to_vec());
-                            if missing.is_empty() {
-                                break;
-                            }
-                        }
+            let conn = open_decrypted_db_ro(media_db, self.raw_key, self.key_cache)?;
+            if !table_exists(&conn, "VoiceInfo")? {
+                continue;
+            }
+            let ids: Vec<i64> = missing.iter().copied().collect();
+            for chunk in ids.chunks(500) {
+                let placeholders = std::iter::repeat_n("?", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "SELECT svr_id, voice_data FROM VoiceInfo WHERE svr_id IN ({placeholders}) AND voice_data IS NOT NULL"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
+                while let Some(r) = rows.next()? {
+                    let svrid: i64 = r.get(0)?;
+                    let bytes: Vec<u8> = r.get(1)?;
+                    if svrid > 0 && !bytes.is_empty() && missing.remove(&svrid) {
+                        self.voices.insert(svrid, bytes);
                     }
+                }
+                if missing.is_empty() {
+                    break;
                 }
             }
         }
@@ -126,78 +130,34 @@ impl<'a> LazyVoiceStore<'a> {
     }
 }
 
-/// Pure-in-memory `md5(username) -> username` reader via `WalDbReader` (zero temp disk writes)
-/// used when `contact.db` / `session.db` have not changed since the previous sync.
-fn load_md5_map_in_memory(
+/// Read-only VFS `md5(username) -> username` loader (zero temp disk writes) used when
+/// `contact.db` / `session.db` have not changed since the previous sync.
+fn load_md5_map(
     db_path: &Path,
     tables_and_cols: &[(&str, &str)],
     raw_key: &[u8; 32],
     key_cache: &mut DerivedKeyCache,
     md5_to_room: &mut HashMap<String, String>,
 ) {
-    let Ok(mut reader) =
-        crate::wechat::wal_btree::WalDbReader::open(db_path, raw_key, key_cache, None)
-    else {
+    let Ok(conn) = open_decrypted_db_ro(db_path, raw_key, key_cache) else {
         return;
     };
     for &(tbl, col) in tables_and_cols {
-        let Some(col_idx) = reader
-            .schema(tbl)
-            .and_then(|s| s.columns.iter().position(|c| c.eq_ignore_ascii_case(col)))
-        else {
+        if !table_exists(&conn, tbl).unwrap_or(false)
+            || !column_exists(&conn, tbl, col).unwrap_or(false)
+        {
             continue;
-        };
-        if let Ok(rows) = reader.read_table_rows(tbl) {
-            for r in rows {
-                if let Some(name) = r.values.get(col_idx).and_then(|v| v.as_str()) {
-                    if !name.is_empty() {
-                        md5_to_room.insert(md5_hex(name), name.to_string());
-                    }
-                }
-            }
         }
-    }
-}
-
-/// Pure-in-memory emoticon caption reader via `WalDbReader` (zero temp disk writes)
-/// used when `emoticon.db` has not changed since the previous sync.
-fn load_emoticon_captions_in_memory(
-    db_path: &Path,
-    raw_key: &[u8; 32],
-    key_cache: &mut DerivedKeyCache,
-    captions: &mut HashMap<String, String>,
-) {
-    let Ok(mut reader) =
-        crate::wechat::wal_btree::WalDbReader::open(db_path, raw_key, key_cache, None)
-    else {
-        return;
-    };
-    let Some(schema) = reader.schema("kNonStoreEmoticonTable").cloned() else {
-        return;
-    };
-    let Some(md5_idx) = schema
-        .columns
-        .iter()
-        .position(|c| c.eq_ignore_ascii_case("md5"))
-    else {
-        return;
-    };
-    let Some(cap_idx) = schema
-        .columns
-        .iter()
-        .position(|c| c.eq_ignore_ascii_case("caption"))
-    else {
-        return;
-    };
-    if let Ok(rows) = reader.read_table_rows("kNonStoreEmoticonTable") {
-        for r in rows {
-            if let (Some(md5), Some(cap)) = (
-                r.values.get(md5_idx).and_then(|v| v.as_str()),
-                r.values.get(cap_idx).and_then(|v| v.as_str()),
-            ) {
-                let cap = cap.trim();
-                if !md5.is_empty() && !cap.is_empty() {
-                    captions.insert(md5.to_ascii_lowercase(), cap.to_string());
+        if let Ok(mut stmt) = conn.prepare(&format!(
+            "SELECT \"{col}\" FROM \"{tbl}\" WHERE \"{col}\" IS NOT NULL"
+        )) {
+            if let Ok(mut rows) = stmt.query([]) {
+                while let Ok(Some(r)) = rows.next() {
+                    if let Ok(name) = r.get::<_, String>(0) {
+                        if !name.is_empty() {
+                            md5_to_room.insert(md5_hex(&name), name);
+                        }
+                    }
                 }
             }
         }
@@ -213,8 +173,8 @@ pub struct ExtractOutput {
 
 /// Extract incremental records & decoded media bytes from a macOS WeChat 4.2.1 account directory.
 ///
-/// Decrypted SQLite databases are opened strictly in RAM via `WalDbReader` / in-memory SQLite
-/// with zero temporary disk writes.
+/// Decrypted SQLite databases are opened strictly read-only via `wx-sqlcipher-vfs`
+/// (`open_decrypted_db_ro`) with zero temporary disk writes.
 pub fn extract_incremental(
     wechat_dir: &Path,
     wxid: &str,
@@ -418,7 +378,7 @@ pub fn extract_incremental_with_key_cache(
                 state.shard_stamps.insert("contact.db".into(), st);
             }
         } else if solitaire_changed || !changed_shards.is_empty() {
-            load_md5_map_in_memory(
+            load_md5_map(
                 &contact_db,
                 &[("contact", "username"), ("chat_room", "username")],
                 raw_key,
@@ -443,7 +403,7 @@ pub fn extract_incremental_with_key_cache(
                 }
             }
         } else if !changed_shards.is_empty() {
-            load_md5_map_in_memory(
+            load_md5_map(
                 &session_db,
                 &[("SessionTable", "username")],
                 raw_key,
@@ -474,12 +434,9 @@ pub fn extract_incremental_with_key_cache(
                 }
             }
         } else if !changed_shards.is_empty() {
-            load_emoticon_captions_in_memory(
-                &emoticon_db,
-                raw_key,
-                key_cache,
-                &mut emoticon_captions,
-            );
+            if let Ok(conn) = open_decrypted_db_ro(&emoticon_db, raw_key, key_cache) {
+                let _ = load_emoticon_captions(&conn, &mut emoticon_captions);
+            }
         }
     }
 
@@ -593,37 +550,36 @@ pub fn extract_incremental_with_key_cache(
         &mut out,
     )?;
 
-    // 5. Scan changed message_*.db and biz_message_*.db shards incrementally directly via pure-safe
-    //    `WalDbReader` (O(log N) on-demand page decrypt, ~1 MiB RAM, ZERO temp disk writes!).
+    // 5. Scan changed message_*.db and biz_message_*.db shards incrementally via the read-only
+    //    SQLCipher VFS (`WHERE local_id > ?` O(log N) B-tree seek, ~1 MiB RAM, ZERO temp files!).
     for (shard_path, shard_name, stamp) in changed_shards {
         out.shards_scanned += 1;
 
-        let mut reader = open_wal_reader_retry(&shard_path, raw_key, voice_store.key_cache, None)?;
+        let conn = open_decrypted_db_ro(&shard_path, raw_key, voice_store.key_cache)?;
 
         // Load Name2Id inside shard for both md5(user_name) -> room_id and rowid -> real_sender.
-        let id_to_name = populate_name2id_from_wal(&mut reader, &mut md5_to_room);
+        let id_to_name = populate_name2id(&conn, &mut md5_to_room);
 
-        let mut tables: Vec<String> = reader
-            .schemas()
-            .keys()
-            .filter(|k| k.starts_with("Msg_"))
-            .cloned()
-            .collect();
-        tables.sort();
+        let mut tables = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'Msg\\_%' ESCAPE '\\' ORDER BY name",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                tables.push(r.get::<_, String>(0)?);
+            }
+        }
         let mut shard_had_deferred = false;
         for tbl in tables {
-            let Some(schema) = reader.schema(&tbl).cloned() else {
-                continue;
-            };
-            verify_msg_table_schema_from_wal(&schema, &tbl)?;
+            verify_msg_table_schema(&conn, &tbl)?;
             let room_id = resolve_room_id(&tbl, &md5_to_room);
             let is_biz = shard_name.starts_with("biz_message_");
             let cursor_key = format!("{shard_name}:{tbl}");
             let cur = state.cursors.get(&cursor_key).cloned().unwrap_or_default();
 
-            let (new_cur, table_had_deferred) = extract_msg_table_from_wal(
-                &mut reader,
-                &schema,
+            let (new_cur, table_had_deferred) = extract_msg_table(
+                &conn,
                 &shard_name,
                 &tbl,
                 &room_id,
@@ -685,7 +641,13 @@ fn resolve_xor_tail_cached(wechat_dir: &Path, state: &mut CollectorState) -> Opt
     detected
 }
 
-fn verify_msg_table_schema_from_wal(schema: &TableSchema, table: &str) -> Result<()> {
+fn verify_msg_table_schema(conn: &Connection, table: &str) -> Result<()> {
+    let mut existing = HashSet::new();
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info(\"{table}\")"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        existing.insert(r.get::<_, String>(1)?.to_ascii_lowercase());
+    }
     for required in [
         "local_id",
         "sort_seq",
@@ -694,222 +656,13 @@ fn verify_msg_table_schema_from_wal(schema: &TableSchema, table: &str) -> Result
         "create_time",
         "message_content",
     ] {
-        if schema.col_index(required).is_none() {
+        if !existing.contains(required) {
             bail!(
                 "WeChat schema changed: table {table} missing required column {required:?} (aborting without advancing cursor)"
             );
         }
     }
     Ok(())
-}
-
-fn populate_name2id_from_wal(
-    reader: &mut WalDbReader,
-    md5_to_room: &mut HashMap<String, String>,
-) -> HashMap<i64, String> {
-    let mut id_to_name = HashMap::new();
-    let Some(schema) = reader.schema("Name2Id").cloned() else {
-        return id_to_name;
-    };
-    let Some(name_col) = schema.col_index("user_name") else {
-        return id_to_name;
-    };
-    if let Ok(rows) = reader.read_table_rows("Name2Id") {
-        for r in rows {
-            if let Some(uname) = r.values.get(name_col).and_then(SqlValue::as_str) {
-                if !uname.is_empty() {
-                    md5_to_room.insert(md5_hex(uname), uname.to_string());
-                    id_to_name.insert(r.rowid, uname.to_string());
-                }
-            }
-        }
-    }
-    id_to_name
-}
-
-struct RawMsgRow {
-    local_id: i64,
-    sort_seq: i64,
-    server_id: i64,
-    local_type: i64,
-    create_time: i64,
-    content_raw: String,
-    packed_info: Option<Vec<u8>>,
-    status: i64,
-    real_sender_id: Option<i64>,
-}
-
-fn decode_wal_msg_row(row: &TableRow, schema: &TableSchema) -> Result<Option<RawMsgRow>> {
-    let local_id = row
-        .get(schema.col_index("local_id"))
-        .and_then(SqlValue::as_i64)
-        .unwrap_or(row.rowid);
-    let Some(sort_seq) = row.get(schema.col_index("sort_seq")).and_then(SqlValue::as_i64) else {
-        return Ok(None);
-    };
-    let server_id = row
-        .get(schema.col_index("server_id"))
-        .and_then(SqlValue::as_i64)
-        .unwrap_or(0);
-    let Some(local_type) = row
-        .get(schema.col_index("local_type"))
-        .and_then(SqlValue::as_i64)
-    else {
-        return Ok(None);
-    };
-    let Some(create_time) = row
-        .get(schema.col_index("create_time"))
-        .and_then(SqlValue::as_i64)
-    else {
-        return Ok(None);
-    };
-    let wcdb_ct = row
-        .get(schema.col_index("WCDB_CT_message_content"))
-        .and_then(SqlValue::as_i64)
-        .unwrap_or(0);
-    let content_raw = match row.get(schema.col_index("message_content")) {
-        Some(SqlValue::Text(s)) => s.clone(),
-        Some(SqlValue::Blob(b)) => decode_content_bytes(b, wcdb_ct == 4)?,
-        _ => String::new(),
-    };
-    let packed_info = row
-        .get(schema.col_index("packed_info_data"))
-        .and_then(SqlValue::as_bytes)
-        .map(|b| b.to_vec());
-    let status = row
-        .get(schema.col_index("status"))
-        .and_then(SqlValue::as_i64)
-        .unwrap_or(0);
-    let real_sender_id = row
-        .get(schema.col_index("real_sender_id"))
-        .and_then(SqlValue::as_i64);
-
-    Ok(Some(RawMsgRow {
-        local_id,
-        sort_seq,
-        server_id,
-        local_type,
-        create_time,
-        content_raw,
-        packed_info,
-        status,
-        real_sender_id,
-    }))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn extract_msg_table_from_wal(
-    reader: &mut WalDbReader,
-    schema: &TableSchema,
-    shard_name: &str,
-    table: &str,
-    room_id: &str,
-    self_wxid: &str,
-    id_to_name: &HashMap<i64, String>,
-    is_biz: bool,
-    source_batch: &str,
-    cursor: &TableCursor,
-    since_ts: Option<i64>,
-    now_secs: i64,
-    now_ms: i64,
-    voices: &mut LazyVoiceStore<'_>,
-    hardlinks: &HashMap<String, Vec<PathBuf>>,
-    files_by_name: &HashMap<String, PathBuf>,
-    msg_thumbs: &HashMap<(String, i64), PathBuf>,
-    emoticon_captions: &HashMap<String, String>,
-    v2_key: Option<[u8; 16]>,
-    xor_tail: Option<u8>,
-    pending_upgrades: &mut Vec<PendingUpgrade>,
-    out: &mut ExtractOutput,
-) -> Result<(TableCursor, bool)> {
-    let lookback_ts = now_secs - HOT_LOOKBACK_SECS;
-    let mut effective_max_local_id = cursor.max_local_id;
-
-    let raw_wal_rows: Vec<TableRow> = if since_ts.is_some()
-        || (cursor.max_local_id == 0 && cursor.last_sort_seq == 0)
-    {
-        reader.read_table_rows(table)?
-    } else {
-        // Fast O(log N) rightmost leaf check: skip dormant rooms in 1–3 page decrypts (~12 KiB)!
-        let tail_rows = reader.read_rightmost_leaf_rows(table)?;
-        if tail_rows.is_empty() {
-            return Ok((cursor.clone(), false));
-        }
-        let max_rowid_in_tbl = tail_rows.iter().map(|r| r.rowid).max().unwrap_or(0);
-        if effective_max_local_id == 0 && cursor.last_sort_seq > 0 {
-            effective_max_local_id = max_rowid_in_tbl;
-        }
-        let ts_col = schema.col_index("create_time");
-        let max_tail_ts = tail_rows
-            .iter()
-            .filter_map(|r| r.get(ts_col).and_then(SqlValue::as_i64))
-            .max()
-            .unwrap_or(0);
-        if max_rowid_in_tbl <= effective_max_local_id && max_tail_ts < lookback_ts {
-            let mut next_cur = cursor.clone();
-            next_cur.max_local_id = effective_max_local_id;
-            return Ok((next_cur, false));
-        }
-
-        // Active room: exponentially widen backward window from 256 rows instead of falling back
-        // straight to a full table scan when > 256 messages occurred within the 4h recall window.
-        let mut window: i64 = 256;
-        loop {
-            let min_probe = effective_max_local_id.saturating_sub(window);
-            let rows = reader.read_rows_after_rowid(table, min_probe)?;
-            let earliest_ts = rows
-                .first()
-                .and_then(|r| r.get(ts_col).and_then(SqlValue::as_i64))
-                .unwrap_or(0);
-            if min_probe <= 0 || earliest_ts < lookback_ts {
-                break rows;
-            }
-            window = window.saturating_mul(4);
-        }
-    };
-
-    let mut filtered: Vec<RawMsgRow> = Vec::new();
-    for tr in &raw_wal_rows {
-        let Some(row) = decode_wal_msg_row(tr, schema)? else {
-            continue;
-        };
-        let keep = if let Some(since) = since_ts {
-            row.create_time >= since
-        } else {
-            row.sort_seq > cursor.last_sort_seq
-                || (row.sort_seq == cursor.last_sort_seq && row.local_id > cursor.last_local_id)
-                || row.local_id > effective_max_local_id
-                || row.create_time >= lookback_ts
-        };
-        if keep {
-            filtered.push(row);
-        }
-    }
-    filtered.sort_by_key(|r| (r.sort_seq, r.local_id));
-
-    process_msg_rows(
-        filtered,
-        shard_name,
-        table,
-        room_id,
-        self_wxid,
-        id_to_name,
-        is_biz,
-        source_batch,
-        cursor,
-        effective_max_local_id,
-        now_secs,
-        now_ms,
-        voices,
-        hardlinks,
-        files_by_name,
-        msg_thumbs,
-        emoticon_captions,
-        v2_key,
-        xor_tail,
-        pending_upgrades,
-        out,
-    )
 }
 
 fn extract_contacts(
@@ -1697,7 +1450,6 @@ fn extract_sessions(
     Ok(())
 }
 
-#[cfg(test)]
 fn populate_name2id(
     conn: &Connection,
     md5_to_room: &mut HashMap<String, String>,
@@ -1928,7 +1680,7 @@ fn lookup_chat_file<'a>(
     fname: &str,
     create_time: i64,
 ) -> Option<&'a PathBuf> {
-    for ym in crate::wechat::realtime::candidate_months(create_time, create_time) {
+    for ym in candidate_months(create_time, create_time) {
         if let Some(p) = files_by_name.get(&format!("{ym}/{fname}")) {
             return Some(p);
         }
@@ -1936,7 +1688,57 @@ fn lookup_chat_file<'a>(
     files_by_name.get(fname)
 }
 
-#[cfg(test)]
+fn try_stage_chat_file(
+    fp: &Path,
+    fname: &str,
+    slot: &str,
+    staged_blobs: &mut HashMap<String, Vec<u8>>,
+) -> Option<AttachmentInput> {
+    if !is_file_stable_for_ingest(fp) {
+        return None;
+    }
+    let bytes = fs::read(fp).ok()?;
+    let mp4_ok = !fp
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+        || is_complete_mp4(&bytes);
+    if !mp4_ok {
+        return None;
+    }
+    let sha = sha256_bytes(&bytes);
+    let len = bytes.len() as u64;
+    staged_blobs.entry(sha.clone()).or_insert(bytes);
+    Some(AttachmentInput {
+        slot: slot.into(),
+        role: "file".into(),
+        quality: "original".into(),
+        blob_sha256: Some(sha),
+        thumb_sha256: None,
+        bytes: Some(len),
+        mime: None,
+        filename: Some(fname.to_string()),
+        duration_ms: None,
+        width: None,
+        height: None,
+    })
+}
+
+fn read_sql_msg_row(r: &rusqlite::Row<'_>) -> Result<RawMsgRow> {
+    let wcdb_ct: i64 = r.get::<_, Option<i64>>(8)?.unwrap_or(0);
+    Ok(RawMsgRow {
+        local_id: r.get(0)?,
+        sort_seq: r.get(1)?,
+        server_id: r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+        local_type: r.get(3)?,
+        create_time: r.get(4)?,
+        content_raw: read_content_string(r.get_ref(5)?, wcdb_ct == 4)?,
+        packed_info: r.get(6).ok().flatten(),
+        status: r.get::<_, Option<i64>>(7)?.unwrap_or(0),
+        real_sender_id: r.get(9).ok().flatten(),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_msg_table(
     conn: &Connection,
@@ -1982,64 +1784,102 @@ fn extract_msg_table(
         "NULL"
     };
 
+    let lookback_ts = now_secs - HOT_LOOKBACK_SECS;
     let mut effective_max_local_id = cursor.max_local_id;
-    if since_ts.is_none() && effective_max_local_id == 0 && cursor.last_sort_seq > 0 {
-        effective_max_local_id = conn
-            .query_row(
-                &format!("SELECT COALESCE(MAX(local_id), 0) FROM \"{table}\""),
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(cursor.last_local_id);
-    }
-
-    let sql = if let Some(since) = since_ts {
-        format!(
-            "SELECT local_id, sort_seq, server_id, local_type, create_time, message_content,
-                    {packed_col}, {status_col}, {ct_col}, {real_sender_col}
-             FROM \"{table}\"
-             WHERE create_time >= {since}
-             ORDER BY sort_seq ASC, local_id ASC"
-        )
-    } else {
-        let lookback_ts = now_secs - HOT_LOOKBACK_SECS;
-        format!(
-            "SELECT local_id, sort_seq, server_id, local_type, create_time, message_content,
-                    {packed_col}, {status_col}, {ct_col}, {real_sender_col}
-             FROM \"{table}\"
-             WHERE sort_seq > ?1
-                OR (sort_seq = ?1 AND local_id > ?2)
-                OR local_id > ?3
-                OR create_time >= {lookback_ts}
-             ORDER BY sort_seq ASC, local_id ASC"
-        )
-    };
-
-    let mut stmt = conn.prepare(&sql)?;
-    let mut rows = if since_ts.is_some() {
-        stmt.query([])?
-    } else {
-        stmt.query(rusqlite::params![
-            cursor.last_sort_seq,
-            cursor.last_local_id,
-            effective_max_local_id
-        ])?
-    };
-
     let mut raw_rows = Vec::new();
-    while let Some(r) = rows.next()? {
-        let wcdb_ct: i64 = r.get::<_, Option<i64>>(8)?.unwrap_or(0);
-        raw_rows.push(RawMsgRow {
-            local_id: r.get(0)?,
-            sort_seq: r.get(1)?,
-            server_id: r.get::<_, Option<i64>>(2)?.unwrap_or(0),
-            local_type: r.get(3)?,
-            create_time: r.get(4)?,
-            content_raw: read_content_string(r.get_ref(5)?, wcdb_ct == 4)?,
-            packed_info: r.get(6).ok().flatten(),
-            status: r.get::<_, Option<i64>>(7)?.unwrap_or(0),
-            real_sender_id: r.get(9).ok().flatten(),
-        });
+
+    if let Some(since) = since_ts {
+        let sql = format!(
+            "SELECT local_id, sort_seq, server_id, local_type, create_time, message_content,
+                    {packed_col}, {status_col}, {ct_col}, {real_sender_col}
+             FROM \"{table}\"
+             WHERE create_time >= ?1
+             ORDER BY sort_seq ASC, local_id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query([since])?;
+        while let Some(r) = rows.next()? {
+            raw_rows.push(read_sql_msg_row(r)?);
+        }
+    } else if cursor.max_local_id == 0 && cursor.last_sort_seq == 0 {
+        let sql = format!(
+            "SELECT local_id, sort_seq, server_id, local_type, create_time, message_content,
+                    {packed_col}, {status_col}, {ct_col}, {real_sender_col}
+             FROM \"{table}\"
+             ORDER BY sort_seq ASC, local_id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            raw_rows.push(read_sql_msg_row(r)?);
+        }
+    } else {
+        // Fast O(log N) rightmost-leaf probe: skip dormant rooms in 1–3 page decrypts (~12 KiB)!
+        let tail: Option<(Option<i64>, Option<i64>)> = conn
+            .query_row(
+                &format!(
+                    "SELECT MAX(local_id), MAX(create_time)
+                     FROM (SELECT local_id, create_time FROM \"{table}\" ORDER BY local_id DESC LIMIT 64)"
+                ),
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((Some(max_rowid_in_tbl), max_tail_ts_opt)) = tail else {
+            return Ok((cursor.clone(), false));
+        };
+        if effective_max_local_id == 0 && cursor.last_sort_seq > 0 {
+            effective_max_local_id = max_rowid_in_tbl;
+        }
+        let max_tail_ts = max_tail_ts_opt.unwrap_or(0);
+        if max_rowid_in_tbl <= effective_max_local_id && max_tail_ts < lookback_ts {
+            let mut next_cur = cursor.clone();
+            next_cur.max_local_id = effective_max_local_id;
+            return Ok((next_cur, false));
+        }
+
+        // Active room: exponentially widen backward window with O(log N) `WHERE local_id > ?`
+        // B-tree seeks instead of running an unindexed full-table scan.
+        let mut window: i64 = 256;
+        let min_probe = loop {
+            let probe = effective_max_local_id.saturating_sub(window);
+            if probe <= 0 {
+                break 0;
+            }
+            let earliest_ts: Option<i64> = conn
+                .query_row(
+                    &format!(
+                        "SELECT create_time FROM \"{table}\" WHERE local_id > ?1 ORDER BY local_id ASC LIMIT 1"
+                    ),
+                    [probe],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if earliest_ts.unwrap_or(0) < lookback_ts {
+                break probe;
+            }
+            window = window.saturating_mul(4);
+        };
+
+        let sql = format!(
+            "SELECT local_id, sort_seq, server_id, local_type, create_time, message_content,
+                    {packed_col}, {status_col}, {ct_col}, {real_sender_col}
+             FROM \"{table}\"
+             WHERE local_id > ?1"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query([min_probe])?;
+        while let Some(r) = rows.next()? {
+            let row = read_sql_msg_row(r)?;
+            let keep = row.sort_seq > cursor.last_sort_seq
+                || (row.sort_seq == cursor.last_sort_seq && row.local_id > cursor.last_local_id)
+                || row.local_id > effective_max_local_id
+                || row.create_time >= lookback_ts;
+            if keep {
+                raw_rows.push(row);
+            }
+        }
+        raw_rows.sort_by_key(|r| (r.sort_seq, r.local_id));
     }
 
     process_msg_rows(
@@ -2098,7 +1938,7 @@ fn process_msg_rows(
     };
     let needed_voices: HashSet<i64> = raw_rows
         .iter()
-        .filter(|r| (r.local_type & 0xFFFF_FFFF) == 34 && r.server_id > 0)
+        .filter(|r| r.msg_type() == 34 && r.server_id > 0)
         .map(|r| r.server_id)
         .collect();
     if !needed_voices.is_empty() {
@@ -2109,7 +1949,6 @@ fn process_msg_rows(
         let local_id = raw.local_id;
         let sort_seq = raw.sort_seq;
         let server_id = raw.server_id;
-        let local_type = raw.local_type;
         let create_time = raw.create_time;
 
         // Defer brand-new messages without server_id (< 60s old) by one tick so they arrive with
@@ -2119,341 +1958,208 @@ fn process_msg_rows(
             continue;
         }
 
-        let content_raw = raw.content_raw;
-        let packed_info = raw.packed_info;
-        let status = raw.status;
-        let real_sender_id = raw.real_sender_id;
-
-        let msg_type = local_type & 0xFFFF_FFFF;
-        let sub_type = (local_type >> 32) & 0xFFFF_FFFF;
-
-        let is_group = is_chatroom(room_id);
-        let (mut sender, mut outgoing, body_raw) =
-            if let Some(real_name) = real_sender_id.and_then(|id| id_to_name.get(&id)) {
-                let is_self = !self_wxid.is_empty() && real_name == self_wxid;
-                let body = if is_group && !is_self {
-                    if let Some(stripped) = content_raw.strip_prefix(&format!("{real_name}:\n")) {
-                        stripped.to_string()
-                    } else {
-                        split_group_sender(room_id, &content_raw, status).1
-                    }
-                } else {
-                    content_raw.clone()
-                };
-                (real_name.clone(), is_self, body)
-            } else if status == 2 && !self_wxid.is_empty() {
-                (self_wxid.to_string(), true, content_raw.clone())
-            } else {
-                let (fallback_sender, body) = split_group_sender(room_id, &content_raw, status);
-                let is_self = !self_wxid.is_empty() && fallback_sender == self_wxid;
-                (fallback_sender, is_self, body)
-            };
-        // Older chatroom video messages sometimes store the chatroom ID in `real_sender_id`
-        // while carrying the true sender in `<videomsg fromusername = "..." />`.
-        if is_group && sender == room_id && msg_type == 43 {
-            if let Some(from_u) = crate::wechat::rich::extract_xml_attr(&body_raw, "fromusername") {
-                if !is_chatroom(&from_u) {
-                    outgoing = !self_wxid.is_empty() && from_u == self_wxid;
-                    sender = from_u;
-                }
-            }
-        }
+        let msg_type = raw.msg_type();
+        let sub_type = raw.sub_type();
+        let real_sender_name = raw
+            .real_sender_id
+            .and_then(|id| id_to_name.get(&id))
+            .map(String::as_str);
         let source_key = format!("{source_batch}:{shard_name}:{room_id}:{local_id}");
-        let msg_key = if server_id > 0 {
-            format!("srv:{room_id}:{server_id}")
-        } else {
-            format!("loc:{source_key}")
-        };
 
-        let mut attachments = Vec::new();
-        let mut reply_to_key = None;
-        let mut forwarded_json = None;
-        let mut clean_text = body_raw.clone();
-        let recall_target_server_id = if matches!(msg_type, 10000 | 10002) {
-            extract_recall_newmsgid(&body_raw)
-        } else {
-            None
-        };
-        let recalled = matches!(msg_type, 10000 | 10002)
-            && recall_target_server_id.is_some_and(|target| server_id <= 0 || target == server_id);
-
-        // Voice attachment from media_*.db (loaded lazily; late arrivals tracked in pending_upgrades).
-        if msg_type == 34 {
-            clean_text.clear();
-            if let Some(silk) = voices.get(server_id)? {
-                let sha = sha256_bytes(silk);
-                let len = silk.len() as u64;
-                out.staged_blobs
-                    .entry(sha.clone())
-                    .or_insert_with(|| silk.clone());
-                attachments.push(AttachmentInput {
-                    slot: "main".into(),
-                    role: "voice".into(),
-                    quality: "original".into(),
-                    blob_sha256: Some(sha),
-                    thumb_sha256: None,
-                    bytes: Some(len),
-                    mime: Some("audio/silk".into()),
-                    filename: None,
-                    duration_ms: None,
-                    width: None,
-                    height: None,
-                });
-            } else if server_id > 0 && (now_secs - create_time) <= (UPGRADE_WINDOW_MS / 1000) {
-                upsert_pending_upgrade(
-                    pending_upgrades,
-                    PendingUpgrade {
-                        msg_key: msg_key.clone(),
-                        source_key: source_key.clone(),
-                        room_id: room_id.to_string(),
-                        slot: "main".into(),
-                        role: "voice".into(),
-                        media_md5: String::new(),
-                        current_quality: "none".into(),
-                        expires_ms: now_ms + UPGRADE_WINDOW_MS,
-                        server_id: Some(server_id),
-                        filename: None,
-                        create_time: Some(create_time),
-                        candidate_paths: Vec::new(),
-                    },
-                );
-            }
-        }
-
-        // Image / video media via packed_info_data MD5 or XML md5="..." -> disk/hardlink lookup,
-        // with fallback to `cache/*/Message/<room_md5>/Thumb/<local_id>_*_thumb.jpg`.
-        if matches!(msg_type, 3 | 43) {
-            clean_text.clear();
-            let role = if msg_type == 3 { "image" } else { "video" };
-            let media_md5 = packed_info
-                .as_deref()
-                .and_then(|b| extract_media_md5_from_packed(b, msg_type))
-                .or_else(|| extract_xml_attr_md5(&body_raw));
-            let mut resolved_att: Option<AttachmentInput> = None;
-            if let Some(md5) = media_md5 {
-                let (att, track_upgrade) = resolve_media_attachment(
-                    &md5,
-                    role,
-                    hardlinks,
-                    v2_key,
-                    xor_tail,
-                    &mut out.staged_blobs,
-                );
-                if track_upgrade && (now_secs - create_time) <= (UPGRADE_WINDOW_MS / 1000) {
-                    let candidate_paths = hardlinks
-                        .get(&md5.to_ascii_lowercase())
-                        .cloned()
-                        .unwrap_or_default();
-                    upsert_pending_upgrade(
-                        pending_upgrades,
-                        PendingUpgrade {
-                            msg_key: msg_key.clone(),
-                            source_key: source_key.clone(),
-                            room_id: room_id.to_string(),
+        let normalized = normalize_wechat_message(
+            NormalizeMessageInput {
+                room_id,
+                self_wxid,
+                source_key,
+                local_id,
+                server_id,
+                sort_seq,
+                create_time,
+                msg_type,
+                sub_type,
+                is_biz,
+                content_raw: &raw.content_raw,
+                sender_hint: SenderHint::MacOs {
+                    status: raw.status,
+                    real_sender_name,
+                },
+                emoticon_captions,
+                raw_source_tag: None,
+            },
+            |ctx, attachments| {
+                // Voice attachment from media_*.db (loaded lazily; late arrivals tracked in pending_upgrades).
+                if msg_type == 34 {
+                    if let Some(silk) = voices.get(server_id)? {
+                        let sha = sha256_bytes(silk);
+                        let len = silk.len() as u64;
+                        out.staged_blobs
+                            .entry(sha.clone())
+                            .or_insert_with(|| silk.clone());
+                        attachments.push(AttachmentInput {
                             slot: "main".into(),
-                            role: role.into(),
-                            media_md5: md5,
-                            current_quality: att.quality.clone(),
-                            expires_ms: now_ms + UPGRADE_WINDOW_MS,
-                            server_id: None,
+                            role: "voice".into(),
+                            quality: "original".into(),
+                            blob_sha256: Some(sha),
+                            thumb_sha256: None,
+                            bytes: Some(len),
+                            mime: Some("audio/silk".into()),
                             filename: None,
-                            create_time: Some(create_time),
-                            candidate_paths,
-                        },
-                    );
-                }
-                resolved_att = Some(att);
-            }
-            // Fallback to cache/*/Message/<room_md5>/Thumb/<local_id>_*_thumb.jpg if no blob yet.
-            let needs_thumb = resolved_att
-                .as_ref()
-                .map(|a| a.blob_sha256.is_none())
-                .unwrap_or(true);
-            if needs_thumb {
-                let room_md5 = table
-                    .strip_prefix("Msg_")
-                    .map(|s| s.to_ascii_lowercase())
-                    .unwrap_or_else(|| md5_hex(room_id));
-                if let Some(tp) = msg_thumbs.get(&(room_md5, local_id)) {
-                    if let Ok(bytes) = fs::read(tp) {
-                        if bytes.len() >= 16 {
-                            let sha = sha256_bytes(&bytes);
-                            let len = bytes.len() as u64;
-                            out.staged_blobs.entry(sha.clone()).or_insert(bytes);
-                            resolved_att = Some(AttachmentInput {
-                                slot: "main".into(),
-                                role: role.into(),
-                                quality: "thumb".into(),
-                                blob_sha256: Some(sha.clone()),
-                                thumb_sha256: Some(sha),
-                                bytes: Some(len),
-                                mime: Some("image/jpeg".into()),
-                                filename: None,
-                                duration_ms: None,
-                                width: None,
-                                height: None,
-                            });
-                        }
-                    }
-                }
-            }
-            if let Some(att) = resolved_att {
-                attachments.push(att);
-            }
-        }
-
-        // Composite appmsg (type 49): quote (57), forwarded record (19), file (6), article push/share (5).
-        let mut deferred_articles: Vec<IngestRecord> = Vec::new();
-        if msg_type == 49 {
-            if sub_type == 6 {
-                if let Some(fname) = extract_appmsg_title(&body_raw) {
-                    clean_text = fname.clone();
-                    let mut staged_file = false;
-                    if let Some(fp) = lookup_chat_file(files_by_name, &fname, create_time) {
-                        if is_file_stable_for_ingest(fp) {
-                            if let Ok(bytes) = fs::read(fp) {
-                                let mp4_ok = !fp
-                                    .extension()
-                                    .and_then(|e| e.to_str())
-                                    .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
-                                    || is_complete_mp4(&bytes);
-                                if mp4_ok {
-                                    let sha = sha256_bytes(&bytes);
-                                    let len = bytes.len() as u64;
-                                    out.staged_blobs.entry(sha.clone()).or_insert(bytes);
-                                    attachments.push(AttachmentInput {
-                                        slot: "main".into(),
-                                        role: "file".into(),
-                                        quality: "original".into(),
-                                        blob_sha256: Some(sha),
-                                        thumb_sha256: None,
-                                        bytes: Some(len),
-                                        mime: None,
-                                        filename: Some(fname.clone()),
-                                        duration_ms: None,
-                                        width: None,
-                                        height: None,
-                                    });
-                                    staged_file = true;
-                                }
-                            }
-                        }
-                    }
-                    if !staged_file && (now_secs - create_time) <= (UPGRADE_WINDOW_MS / 1000) {
+                            duration_ms: None,
+                            width: None,
+                            height: None,
+                        });
+                    } else if server_id > 0 && (now_secs - create_time) <= (UPGRADE_WINDOW_MS / 1000)
+                    {
                         upsert_pending_upgrade(
                             pending_upgrades,
                             PendingUpgrade {
-                                msg_key: msg_key.clone(),
-                                source_key: source_key.clone(),
+                                msg_key: ctx.msg_key.to_string(),
+                                source_key: ctx.source_key.to_string(),
                                 room_id: room_id.to_string(),
                                 slot: "main".into(),
-                                role: "file".into(),
+                                role: "voice".into(),
                                 media_md5: String::new(),
                                 current_quality: "none".into(),
                                 expires_ms: now_ms + UPGRADE_WINDOW_MS,
-                                server_id: None,
-                                filename: Some(fname),
+                                server_id: Some(server_id),
+                                filename: None,
                                 create_time: Some(create_time),
                                 candidate_paths: Vec::new(),
                             },
                         );
                     }
                 }
-            } else if sub_type == 57 {
-                if let Some((title, refer_srv)) =
-                    crate::wechat::rich::extract_quote_fields(&body_raw)
-                {
-                    clean_text = title;
-                    if let Some(svrid) = refer_srv {
-                        reply_to_key = Some(format!("srv:{room_id}:{svrid}"));
+
+                // Image / video media via packed_info_data MD5 or XML md5="..." -> disk/hardlink lookup,
+                // with fallback to `cache/*/Message/<room_md5>/Thumb/<local_id>_*_thumb.jpg`.
+                if matches!(msg_type, 3 | 43) {
+                    let role = if msg_type == 3 { "image" } else { "video" };
+                    let media_md5 = raw
+                        .packed_info
+                        .as_deref()
+                        .and_then(|b| extract_media_md5_from_packed(b, msg_type))
+                        .or_else(|| extract_xml_attr_md5(ctx.body_raw));
+                    let mut resolved_att: Option<AttachmentInput> = None;
+                    if let Some(md5) = media_md5 {
+                        let (att, track_upgrade) = resolve_media_attachment(
+                            &md5,
+                            role,
+                            hardlinks,
+                            v2_key,
+                            xor_tail,
+                            &mut out.staged_blobs,
+                        );
+                        if track_upgrade && (now_secs - create_time) <= (UPGRADE_WINDOW_MS / 1000) {
+                            let candidate_paths = hardlinks
+                                .get(&md5.to_ascii_lowercase())
+                                .cloned()
+                                .unwrap_or_default();
+                            upsert_pending_upgrade(
+                                pending_upgrades,
+                                PendingUpgrade {
+                                    msg_key: ctx.msg_key.to_string(),
+                                    source_key: ctx.source_key.to_string(),
+                                    room_id: room_id.to_string(),
+                                    slot: "main".into(),
+                                    role: role.into(),
+                                    media_md5: md5,
+                                    current_quality: att.quality.clone(),
+                                    expires_ms: now_ms + UPGRADE_WINDOW_MS,
+                                    server_id: None,
+                                    filename: None,
+                                    create_time: Some(create_time),
+                                    candidate_paths,
+                                },
+                            );
+                        }
+                        resolved_att = Some(att);
+                    }
+                    let needs_thumb = resolved_att
+                        .as_ref()
+                        .map(|a| a.blob_sha256.is_none())
+                        .unwrap_or(true);
+                    if needs_thumb {
+                        let room_md5 = table
+                            .strip_prefix("Msg_")
+                            .map(|s| s.to_ascii_lowercase())
+                            .unwrap_or_else(|| md5_hex(room_id));
+                        if let Some(tp) = msg_thumbs.get(&(room_md5, local_id)) {
+                            if let Ok(bytes) = fs::read(tp) {
+                                if bytes.len() >= 16 {
+                                    let sha = sha256_bytes(&bytes);
+                                    let len = bytes.len() as u64;
+                                    out.staged_blobs.entry(sha.clone()).or_insert(bytes);
+                                    resolved_att = Some(AttachmentInput {
+                                        slot: "main".into(),
+                                        role: role.into(),
+                                        quality: "thumb".into(),
+                                        blob_sha256: Some(sha.clone()),
+                                        thumb_sha256: Some(sha),
+                                        bytes: Some(len),
+                                        mime: Some("image/jpeg".into()),
+                                        filename: None,
+                                        duration_ms: None,
+                                        width: None,
+                                        height: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if let Some(att) = resolved_att {
+                        attachments.push(att);
                     }
                 }
-            } else if sub_type == 19 {
-                let (title, items) = crate::wechat::rich::extract_forwarded_record(&body_raw);
-                if let Some(t) = title {
-                    clean_text = t;
+
+                // Composite appmsg (type 49): file (6) and forwarded media (19).
+                if msg_type == 49 {
+                    if sub_type == 6 {
+                        if let Some(fname) = ctx.file_title {
+                            let staged = lookup_chat_file(files_by_name, fname, create_time)
+                                .and_then(|fp| {
+                                    try_stage_chat_file(fp, fname, "main", &mut out.staged_blobs)
+                                });
+                            if let Some(att) = staged {
+                                attachments.push(att);
+                            } else if (now_secs - create_time) <= (UPGRADE_WINDOW_MS / 1000) {
+                                upsert_pending_upgrade(
+                                    pending_upgrades,
+                                    PendingUpgrade {
+                                        msg_key: ctx.msg_key.to_string(),
+                                        source_key: ctx.source_key.to_string(),
+                                        room_id: room_id.to_string(),
+                                        slot: "main".into(),
+                                        role: "file".into(),
+                                        media_md5: String::new(),
+                                        current_quality: "none".into(),
+                                        expires_ms: now_ms + UPGRADE_WINDOW_MS,
+                                        server_id: None,
+                                        filename: Some(fname.to_string()),
+                                        create_time: Some(create_time),
+                                        candidate_paths: Vec::new(),
+                                    },
+                                );
+                            }
+                        }
+                    } else if sub_type == 19 {
+                        stage_macos_forwarded_media(
+                            ctx.body_raw,
+                            hardlinks,
+                            files_by_name,
+                            v2_key,
+                            xor_tail,
+                            &mut out.staged_blobs,
+                            attachments,
+                        );
+                    }
                 }
-                if !items.is_empty() {
-                    forwarded_json = Some(serde_json::to_string(&items)?);
-                }
-                stage_macos_forwarded_media(
-                    &body_raw,
-                    hardlinks,
-                    files_by_name,
-                    v2_key,
-                    xor_tail,
-                    &mut out.staged_blobs,
-                    &mut attachments,
-                );
-            }
+                Ok(())
+            },
+        )?;
 
-            // Collect official-account pushes (biz_message_*) and chat-shared articles (sub_type == 5).
-            // Emit AFTER the referencing Message so `article_refs` always resolves on first ingest!
-            if is_biz || sub_type == 5 {
-                for item in extract_push_articles(&body_raw) {
-                    deferred_articles.push(IngestRecord::Article(ArticleInput {
-                        canonical_key: item.canonical_key,
-                        publisher_id: room_id.to_string(),
-                        publisher_name: None,
-                        title: item.title,
-                        author: item.author,
-                        published_ts: item.pub_time.or(Some(create_time)),
-                        canonical_url: item.fetch_url,
-                        capture_state: "pending".into(),
-                        html_sha256: None,
-                        body_text: String::new(),
-                        assets: BTreeMap::new(),
-                        force: false,
-                        ref_msg_key: Some(msg_key.clone()),
-                        ref_item_index: item.item_index,
-                    }));
-                }
-            }
-        }
-
-        // Convert remaining rich XML types (stickers, video channels, mini-programs, transfers,
-        // red envelopes, locations, contact cards, VoIP, system/pat notices) into readable text.
-        if !(msg_type == 49 && matches!(sub_type, 6 | 19 | 57)) {
-            let rich = crate::wechat::rich::parse_rich_message(
-                msg_type,
-                sub_type,
-                &body_raw,
-                emoticon_captions,
-            );
-            if let Some(readable) = rich.readable_text {
-                clean_text = readable;
-            }
-        }
-
-        let raw_json = serde_json::json!({
-            "local_id": local_id,
-            "server_id": server_id,
-            "msg_type": msg_type,
-            "sub_type": sub_type,
-            "content": body_raw,
-        })
-        .to_string();
-
-        out.records.push(IngestRecord::Message(MessageInput {
-            msg_key,
-            source_key: Some(source_key),
-            room_id: room_id.to_string(),
-            sender,
-            server_id: (server_id > 0).then_some(server_id),
-            msg_type,
-            sub_type,
-            sent_ts: create_time,
-            sort_seq,
-            outgoing,
-            recalled,
-            text: clean_text,
-            reply_to_key,
-            forwarded_json,
-            recall_target_server_id,
-            raw_json,
-            attachments,
-        }));
-        out.records.extend(deferred_articles);
+        out.records.push(IngestRecord::Message(normalized.message));
+        out.records
+            .extend(normalized.articles.into_iter().map(IngestRecord::Article));
 
         if !had_deferred {
             if (sort_seq, local_id) > (next_cur.last_sort_seq, next_cur.last_local_id) {
@@ -2467,28 +2173,6 @@ fn process_msg_rows(
     }
 
     Ok((next_cur, had_deferred))
-}
-
-fn find_chat_file_targeted(
-    wechat_dir: &Path,
-    filename: &str,
-    create_time: i64,
-    now_secs: i64,
-) -> Option<PathBuf> {
-    if filename.is_empty() || filename.contains('/') || filename.contains('\\') {
-        return None;
-    }
-    for ym in crate::wechat::realtime::candidate_months(create_time, now_secs) {
-        let p = wechat_dir.join("msg/file").join(ym).join(filename);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let direct = wechat_dir.join("msg/file").join(filename);
-    if direct.is_file() {
-        return Some(direct);
-    }
-    None
 }
 
 fn upsert_pending_upgrade(pending: &mut Vec<PendingUpgrade>, item: PendingUpgrade) {
@@ -2545,53 +2229,19 @@ fn check_pending_upgrades_targeted(
             let mut resolved = false;
             if let Some(fname) = up.filename.as_deref() {
                 let ts = up.create_time.unwrap_or(now_secs);
-                if let Some(fp) = find_chat_file_targeted(wechat_dir, fname, ts, now_secs) {
-                    if is_file_stable_for_ingest(&fp) {
-                        if let Ok(bytes) = fs::read(&fp) {
-                            let mp4_ok = !fp
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
-                                || is_complete_mp4(&bytes);
-                            if mp4_ok {
-                                let sha = sha256_bytes(&bytes);
-                                let len = bytes.len() as u64;
-                                out.staged_blobs.entry(sha.clone()).or_insert(bytes);
-                                out.records.push(IngestRecord::Message(MessageInput {
-                                    msg_key: up.msg_key.clone(),
-                                    source_key: Some(up.source_key.clone()),
-                                    room_id: up.room_id.clone(),
-                                    sender: String::new(),
-                                    server_id: None,
-                                    msg_type: 49,
-                                    sub_type: 6,
-                                    sent_ts: 0,
-                                    sort_seq: 0,
-                                    outgoing: false,
-                                    recalled: false,
-                                    text: String::new(),
-                                    reply_to_key: None,
-                                    forwarded_json: None,
-                                    recall_target_server_id: None,
-                                    raw_json: "{}".into(),
-                                    attachments: vec![AttachmentInput {
-                                        slot: up.slot.clone(),
-                                        role: "file".into(),
-                                        quality: "original".into(),
-                                        blob_sha256: Some(sha),
-                                        thumb_sha256: None,
-                                        bytes: Some(len),
-                                        mime: None,
-                                        filename: Some(fname.to_string()),
-                                        duration_ms: None,
-                                        width: None,
-                                        height: None,
-                                    }],
-                                }));
-                                resolved = true;
-                            }
-                        }
-                    }
+                if let Some(att) = find_chat_file_targeted(wechat_dir, fname, ts, now_secs)
+                    .and_then(|fp| try_stage_chat_file(&fp, fname, &up.slot, &mut out.staged_blobs))
+                {
+                    out.records.push(build_media_upgrade_message(
+                        up.msg_key.clone(),
+                        Some(up.source_key.clone()),
+                        up.room_id.clone(),
+                        None,
+                        49,
+                        6,
+                        att,
+                    ));
+                    resolved = true;
                 }
             }
             if !resolved {
@@ -2630,25 +2280,15 @@ fn check_pending_upgrades_targeted(
         );
         if media_quality_rank(&att.quality) > cur_rank {
             up.current_quality = att.quality.clone();
-            out.records.push(IngestRecord::Message(MessageInput {
-                msg_key: up.msg_key.clone(),
-                source_key: Some(up.source_key.clone()),
-                room_id: up.room_id.clone(),
-                sender: String::new(),
-                server_id: None,
-                msg_type: if up.role == "image" { 3 } else { 43 },
-                sub_type: 0,
-                sent_ts: 0,
-                sort_seq: 0,
-                outgoing: false,
-                recalled: false,
-                text: String::new(),
-                reply_to_key: None,
-                forwarded_json: None,
-                recall_target_server_id: None,
-                raw_json: "{}".into(),
-                attachments: vec![att],
-            }));
+            out.records.push(build_media_upgrade_message(
+                up.msg_key.clone(),
+                Some(up.source_key.clone()),
+                up.room_id.clone(),
+                None,
+                if up.role == "image" { 3 } else { 43 },
+                0,
+                att,
+            ));
         }
         if still_pending {
             keep.push(up);
@@ -2698,37 +2338,28 @@ fn check_pending_upgrades(
                     out.staged_blobs
                         .entry(sha.clone())
                         .or_insert_with(|| silk.clone());
-                    out.records.push(IngestRecord::Message(MessageInput {
-                        msg_key: up.msg_key.clone(),
-                        source_key: Some(up.source_key.clone()),
-                        room_id: up.room_id.clone(),
-                        sender: String::new(),
-                        server_id: Some(svrid),
-                        msg_type: 34,
-                        sub_type: 0,
-                        sent_ts: 0,
-                        sort_seq: 0,
-                        outgoing: false,
-                        recalled: false,
-                        text: String::new(),
-                        reply_to_key: None,
-                        forwarded_json: None,
-                        recall_target_server_id: None,
-                        raw_json: "{}".into(),
-                        attachments: vec![AttachmentInput {
-                            slot: up.slot.clone(),
-                            role: "voice".into(),
-                            quality: "original".into(),
-                            blob_sha256: Some(sha),
-                            thumb_sha256: None,
-                            bytes: Some(len),
-                            mime: Some("audio/silk".into()),
-                            filename: None,
-                            duration_ms: None,
-                            width: None,
-                            height: None,
-                        }],
-                    }));
+                    let att = AttachmentInput {
+                        slot: up.slot.clone(),
+                        role: "voice".into(),
+                        quality: "original".into(),
+                        blob_sha256: Some(sha),
+                        thumb_sha256: None,
+                        bytes: Some(len),
+                        mime: Some("audio/silk".into()),
+                        filename: None,
+                        duration_ms: None,
+                        width: None,
+                        height: None,
+                    };
+                    out.records.push(build_media_upgrade_message(
+                        up.msg_key.clone(),
+                        Some(up.source_key.clone()),
+                        up.room_id.clone(),
+                        Some(svrid),
+                        34,
+                        0,
+                        att,
+                    ));
                     continue;
                 }
             }
@@ -2743,53 +2374,19 @@ fn check_pending_upgrades(
                 let found_path = lookup_chat_file(files_by_name, fname, ts)
                     .cloned()
                     .or_else(|| find_chat_file_targeted(wechat_dir, fname, ts, now_secs));
-                if let Some(fp) = found_path {
-                    if is_file_stable_for_ingest(&fp) {
-                        if let Ok(bytes) = fs::read(&fp) {
-                            let mp4_ok = !fp
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
-                                || is_complete_mp4(&bytes);
-                            if mp4_ok {
-                                let sha = sha256_bytes(&bytes);
-                                let len = bytes.len() as u64;
-                                out.staged_blobs.entry(sha.clone()).or_insert(bytes);
-                                out.records.push(IngestRecord::Message(MessageInput {
-                                    msg_key: up.msg_key.clone(),
-                                    source_key: Some(up.source_key.clone()),
-                                    room_id: up.room_id.clone(),
-                                    sender: String::new(),
-                                    server_id: None,
-                                    msg_type: 49,
-                                    sub_type: 6,
-                                    sent_ts: 0,
-                                    sort_seq: 0,
-                                    outgoing: false,
-                                    recalled: false,
-                                    text: String::new(),
-                                    reply_to_key: None,
-                                    forwarded_json: None,
-                                    recall_target_server_id: None,
-                                    raw_json: "{}".into(),
-                                    attachments: vec![AttachmentInput {
-                                        slot: up.slot.clone(),
-                                        role: "file".into(),
-                                        quality: "original".into(),
-                                        blob_sha256: Some(sha),
-                                        thumb_sha256: None,
-                                        bytes: Some(len),
-                                        mime: None,
-                                        filename: Some(fname.to_string()),
-                                        duration_ms: None,
-                                        width: None,
-                                        height: None,
-                                    }],
-                                }));
-                                resolved = true;
-                            }
-                        }
-                    }
+                if let Some(att) = found_path
+                    .and_then(|fp| try_stage_chat_file(&fp, fname, &up.slot, &mut out.staged_blobs))
+                {
+                    out.records.push(build_media_upgrade_message(
+                        up.msg_key.clone(),
+                        Some(up.source_key.clone()),
+                        up.room_id.clone(),
+                        None,
+                        49,
+                        6,
+                        att,
+                    ));
+                    resolved = true;
                 }
             }
             if !resolved {
@@ -2838,25 +2435,15 @@ fn check_pending_upgrades(
         );
         if media_quality_rank(&att.quality) > cur_rank {
             up.current_quality = att.quality.clone();
-            out.records.push(IngestRecord::Message(MessageInput {
-                msg_key: up.msg_key.clone(),
-                source_key: Some(up.source_key.clone()),
-                room_id: up.room_id.clone(),
-                sender: String::new(),
-                server_id: None,
-                msg_type: if up.role == "image" { 3 } else { 43 },
-                sub_type: 0,
-                sent_ts: 0,
-                sort_seq: 0,
-                outgoing: false,
-                recalled: false,
-                text: String::new(),
-                reply_to_key: None,
-                forwarded_json: None,
-                recall_target_server_id: None,
-                raw_json: "{}".into(),
-                attachments: vec![att],
-            }));
+            out.records.push(build_media_upgrade_message(
+                up.msg_key.clone(),
+                Some(up.source_key.clone()),
+                up.room_id.clone(),
+                None,
+                if up.role == "image" { 3 } else { 43 },
+                0,
+                att,
+            ));
         }
         if still_pending {
             keep.push(up);
@@ -3213,7 +2800,6 @@ pub(crate) fn resolve_media_attachment(
     )
 }
 
-#[cfg(test)]
 fn read_content_string(val: rusqlite::types::ValueRef<'_>, is_zstd: bool) -> Result<String> {
     match val {
         rusqlite::types::ValueRef::Null => Ok(String::new()),
@@ -3247,28 +2833,6 @@ fn parse_room_data_proto(buf: &[u8]) -> Vec<(String, String)> {
         }
     }
     out
-}
-
-fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
-    let found: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
-            [name],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(found.is_some())
-}
-
-fn column_exists(conn: &Connection, table: &str, col: &str) -> Result<bool> {
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info(\"{table}\")"))?;
-    let mut rows = stmt.query([])?;
-    while let Some(r) = rows.next()? {
-        if r.get::<_, String>(1)? == col {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 pub fn find_matching_dbs(dir: &Path, prefix: &str) -> Result<Vec<PathBuf>> {
@@ -3337,6 +2901,7 @@ fn shard_stamp(db_path: &Path) -> Result<ShardStamp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wx_protocol::MessageInput;
 
     #[test]
     fn resolves_real_sender_and_outgoing_from_name2id() -> Result<()> {

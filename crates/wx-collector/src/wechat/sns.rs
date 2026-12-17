@@ -9,14 +9,14 @@ use std::{
 use anyhow::Result;
 use md5::{Digest as _, Md5};
 use quick_xml::{events::Event, Reader};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use wx_protocol::{
     push::normalize_article_url, sha256_bytes, ArticleInput, IngestRecord, MomentInput,
 };
 
-use crate::wechat::media::decode_dat;
+use crate::wechat::{media::decode_dat, normalize::table_exists};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MomentMedia {
@@ -222,21 +222,7 @@ fn walk_files(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
     }
 }
 
-/// Extract Moments incrementally from decrypted `sns.db` (`SnsTimeLine`), correlating cached local
-/// media on demand and forwarding any shared `mp.weixin.qq.com` links into the article queue.
-pub fn extract_moments(
-    sns_plain_db: &Path,
-    sns_cache: &mut SnsMediaCache,
-    last_tid: &mut Option<String>,
-    since_ts: Option<i64>,
-    records: &mut Vec<IngestRecord>,
-    staged_blobs: &mut HashMap<String, Vec<u8>>,
-) -> Result<usize> {
-    let conn = Connection::open_with_flags(sns_plain_db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    extract_moments_from_conn(&conn, sns_cache, last_tid, since_ts, records, staged_blobs)
-}
-
-/// Extract Moments incrementally directly from an already-open (including in-memory) `sns.db`
+/// Extract Moments incrementally directly from an already-open (including VFS read-only) `sns.db`
 /// SQLite connection with zero temporary disk I/O and on-demand media decoding.
 pub fn extract_moments_from_conn(
     conn: &Connection,
@@ -246,14 +232,7 @@ pub fn extract_moments_from_conn(
     records: &mut Vec<IngestRecord>,
     staged_blobs: &mut HashMap<String, Vec<u8>>,
 ) -> Result<usize> {
-    let has_tbl: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='SnsTimeLine'",
-            [],
-            |r| r.get(0),
-        )
-        .ok();
-    if has_tbl.is_none() {
+    if !table_exists(conn, "SnsTimeLine")? {
         return Ok(0);
     }
 

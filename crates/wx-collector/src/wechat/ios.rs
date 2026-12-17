@@ -15,7 +15,6 @@ use std::{
     fs::{self, File},
     io::{BufReader, BufWriter, Cursor, Read, Write},
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use aes::{
@@ -43,10 +42,12 @@ use wx_store::{
 };
 
 use crate::wechat::{
-    dir_has_files,
-    extract::md5_hex,
-    lock_spool,
+    dir_has_files, lock_spool,
     media::decode_dat,
+    normalize::{
+        column_exists, is_chatroom, md5_hex, normalize_wechat_message, proto_fields, read_varint,
+        table_exists, NormalizeMessageInput, ProtoVal, SenderHint,
+    },
     sns::{MomentComment, MomentLike, MomentMedia},
     spool::HttpSyncTransport,
 };
@@ -88,7 +89,6 @@ struct IosDbFiles {
     is_biz: bool,
     db: PathBuf,
     wal: Option<PathBuf>,
-    shm: Option<PathBuf>,
 }
 
 struct IosBackupIndex {
@@ -355,12 +355,11 @@ pub fn ios_doctor(
 ) -> Result<IosDoctorReport> {
     let idx = index_ios_backup(backup_dir, wxid)?;
     let dict_pool = ZstdDictPool::load(dict_dir)?;
-    let tmp = tempfile::tempdir()?;
     let mut errors = Vec::new();
     let mut chat_tables_found = 0usize;
 
     if let Some(cdb) = &idx.contact_db {
-        if let Err(e) = open_ios_sqlite(cdb, tmp.path()) {
+        if let Err(e) = open_ios_sqlite(cdb) {
             errors.push(format!("{}: {e}", cdb.name));
         }
     } else {
@@ -371,7 +370,7 @@ pub fn ios_doctor(
     }
 
     for mdb in &idx.message_dbs {
-        match open_ios_sqlite(mdb, tmp.path()).and_then(|c| list_ios_chat_tables(&c)) {
+        match open_ios_sqlite(mdb).and_then(|c| list_ios_chat_tables(&c)) {
             Ok(tables) => chat_tables_found += tables.len(),
             Err(e) => errors.push(format!("{}: {e}", mdb.name)),
         }
@@ -426,7 +425,6 @@ pub fn ios_collect_standalone(
     } else {
         IosImportState::load(state_path)?
     };
-    let tmp = tempfile::tempdir()?;
 
     let mut report = IosImportReport {
         backup_dir: backup_dir.display().to_string(),
@@ -449,7 +447,7 @@ pub fn ios_collect_standalone(
         batches_delivered: 0,
     };
 
-    let (contact_records, md5_to_handle) = load_ios_contacts(&idx, tmp.path())?;
+    let (contact_records, md5_to_handle) = load_ios_contacts(&idx)?;
     if !state.contacts_done || force {
         if !contact_records.is_empty() {
             report.contacts_extracted = contact_records.len();
@@ -461,7 +459,7 @@ pub fn ios_collect_standalone(
     }
 
     if !state.extras_done || force {
-        let (extra_records, moments_cnt, emoticons_cnt) = load_ios_extras(&idx, tmp.path())?;
+        let (extra_records, moments_cnt, emoticons_cnt) = load_ios_extras(&idx)?;
         report.moments_extracted = moments_cnt;
         report.emoticons_extracted = emoticons_cnt;
         if !extra_records.is_empty() {
@@ -481,7 +479,6 @@ pub fn ios_collect_standalone(
     if !state.supplemental_done || force {
         let sup = load_ios_supplemental(
             &idx,
-            tmp.path(),
             wxid,
             &state,
             force,
@@ -505,7 +502,7 @@ pub fn ios_collect_standalone(
     let mut pending_tables: Vec<String> = Vec::new();
 
     'outer: for mdb in &idx.message_dbs {
-        let conn = open_ios_sqlite(mdb, tmp.path())?;
+        let conn = open_ios_sqlite(mdb)?;
         let tables = list_ios_chat_tables(&conn)?;
         for table in tables {
             if let Some(lim) = limit_tables {
@@ -667,9 +664,8 @@ pub fn ios_sync_to_remote(
 
     let idx = index_ios_backup(backup_dir, wxid)?;
     report.account_md5 = idx.account_md5.clone();
-    let tmp = tempfile::tempdir()?;
 
-    let (contact_records, md5_to_handle) = load_ios_contacts(&idx, tmp.path())?;
+    let (contact_records, md5_to_handle) = load_ios_contacts(&idx)?;
     if !state.contacts_done || force {
         if !contact_records.is_empty() {
             report.contacts_extracted = contact_records.len();
@@ -686,7 +682,7 @@ pub fn ios_sync_to_remote(
     }
 
     if !state.extras_done || force {
-        let (extra_records, moments_cnt, emoticons_cnt) = load_ios_extras(&idx, tmp.path())?;
+        let (extra_records, moments_cnt, emoticons_cnt) = load_ios_extras(&idx)?;
         report.moments_extracted = moments_cnt;
         report.emoticons_extracted = emoticons_cnt;
         if !extra_records.is_empty() {
@@ -708,7 +704,6 @@ pub fn ios_sync_to_remote(
         let mut sup_sink = SpoolBlobSink::new(&staged_dir);
         let sup = load_ios_supplemental(
             &idx,
-            tmp.path(),
             wxid,
             &state,
             force,
@@ -742,7 +737,7 @@ pub fn ios_sync_to_remote(
 
     let mut db_tables: Vec<(usize, String)> = Vec::new();
     for (db_idx, mdb) in idx.message_dbs.iter().enumerate() {
-        let conn = open_ios_sqlite(mdb, tmp.path())?;
+        let conn = open_ios_sqlite(mdb)?;
         for table in list_ios_chat_tables(&conn)? {
             db_tables.push((db_idx, table));
         }
@@ -812,7 +807,7 @@ pub fn ios_sync_to_remote(
                 }
 
                 if opened_db.as_ref().map(|(i, _)| *i) != Some(db_idx) {
-                    let conn = open_ios_sqlite(mdb, tmp.path())?;
+                    let conn = open_ios_sqlite(mdb)?;
                     opened_db = Some((db_idx, conn));
                 }
                 let conn = &opened_db.as_ref().unwrap().1;
@@ -1146,7 +1141,7 @@ impl BlobSink for SpoolBlobSink {
                 if let Some(parent) = dst.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                clone_or_copy(src, &dst)?;
+                fs::copy(src, &dst)?;
                 self.batch_bytes += len;
                 self.total_blobs += 1;
                 self.total_bytes += len;
@@ -1167,26 +1162,6 @@ impl BlobSink for SpoolBlobSink {
     fn switch_staged_dir(&mut self, dir: &Path) {
         SpoolBlobSink::switch_staged_dir(self, dir);
     }
-}
-
-fn clone_or_copy(src: &Path, dst: &Path) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(status) = Command::new("/bin/cp")
-            .args(["-c", "--"])
-            .arg(src)
-            .arg(dst)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-        {
-            if status.success() {
-                return Ok(());
-            }
-        }
-    }
-    fs::copy(src, dst)?;
-    Ok(())
 }
 
 fn sha256_file_streaming(path: &Path) -> Result<(String, u64)> {
@@ -1254,9 +1229,9 @@ fn index_ios_backup(backup_dir: &Path, wxid: &str) -> Result<IosBackupIndex> {
         conn.prepare("SELECT fileID, relativePath FROM Files WHERE domain = ?1 AND flags = 1")?;
     let mut rows = stmt.query([WECHAT_IOS_DOMAIN])?;
 
-    type DbPathTriple = (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>);
+    type DbPathPair = (Option<PathBuf>, Option<PathBuf>);
     let mut discovered_set: BTreeSet<String> = BTreeSet::new();
-    let mut db_map: HashMap<String, DbPathTriple> = HashMap::new();
+    let mut db_map: HashMap<String, DbPathPair> = HashMap::new();
     let mut images: HashMap<(String, i64), IosImagePaths> = HashMap::new();
     let mut voices: HashMap<(String, i64), PathBuf> = HashMap::new();
     let mut videos: HashMap<(String, i64), IosVideoPaths> = HashMap::new();
@@ -1284,12 +1259,12 @@ fn index_ios_backup(backup_dir: &Path, wxid: &str) -> Result<IosBackupIndex> {
             continue;
         }
 
-        // Track SQLite DBs (and companion -wal/-shm) under DB/, Brand/, wc/, Emoticon/DB/, session/.
+        // Track SQLite DBs (and companion -wal) under DB/, Brand/, wc/, Emoticon/DB/, session/.
         if matches_tracked_db_rel(sub) {
             if let Some(base) = sub.strip_suffix("-wal") {
                 db_map.entry(base.to_string()).or_default().1 = Some(phys);
-            } else if let Some(base) = sub.strip_suffix("-shm") {
-                db_map.entry(base.to_string()).or_default().2 = Some(phys);
+            } else if sub.ends_with("-shm") {
+                // Ignored: read-only VFS overlays committed WAL frames directly without -shm.
             } else {
                 db_map.entry(sub.to_string()).or_default().0 = Some(phys);
             }
@@ -1429,7 +1404,7 @@ fn index_ios_backup(backup_dir: &Path, wxid: &str) -> Result<IosBackupIndex> {
     let mut session_db = None;
     let mut message_dbs = Vec::new();
 
-    for (rel_key, (db, wal, shm)) in db_map {
+    for (rel_key, (db, wal)) in db_map {
         let Some(db_path) = db else {
             continue;
         };
@@ -1439,7 +1414,6 @@ fn index_ios_backup(backup_dir: &Path, wxid: &str) -> Result<IosBackupIndex> {
             is_biz,
             db: db_path,
             wal,
-            shm,
         };
         match rel_key.as_str() {
             "DB/WCDB_Contact.sqlite" => contact_db = Some(entry),
@@ -1511,26 +1485,40 @@ fn message_db_sort_key(name: &str) -> (u8, u64, &str) {
     (3, 0, name)
 }
 
-fn open_ios_sqlite(files: &IosDbFiles, tmp_dir: &Path) -> Result<Connection> {
-    if let Some(wal) = &files.wal {
-        let safe_name = files.name.replace('/', "_");
-        let stage = tmp_dir.join(&safe_name);
-        if !stage.exists() {
-            clone_or_copy(&files.db, &stage)?;
-            clone_or_copy(wal, &tmp_dir.join(format!("{safe_name}-wal")))?;
-            if let Some(shm) = &files.shm {
-                let _ = clone_or_copy(shm, &tmp_dir.join(format!("{safe_name}-shm")));
+fn open_ios_sqlite(files: &IosDbFiles) -> Result<Connection> {
+    let mut db_file =
+        File::open(&files.db).with_context(|| format!("failed to open {}", files.name))?;
+    let file_len = db_file.metadata()?.len() as usize;
+    ensure!(file_len >= 18, "unexpected database length {file_len} for {}", files.name);
+    let page_size = wx_sqlcipher_vfs::detect_db_page_size(&mut db_file)?;
+    ensure!(
+        file_len >= page_size && file_len.is_multiple_of(page_size),
+        "unexpected database length {file_len} (page_size={page_size}) for {}",
+        files.name
+    );
+    let main_pages = (file_len / page_size) as u32;
+
+    let (wal_file, wal_offsets, wal_db_pages) = if let Some(wal_path) = &files.wal {
+        let mut wf = File::open(wal_path)
+            .with_context(|| format!("failed to open WAL for {}", files.name))?;
+        match wx_sqlcipher_vfs::scan_committed_wal(&mut wf, page_size)? {
+            Some(idx) if !idx.page_frames.is_empty() => {
+                let offsets = idx.to_vfs_offsets(page_size);
+                (Some(wf), offsets, idx.committed_db_pages)
             }
+            _ => (None, HashMap::new(), None),
         }
-        let conn = Connection::open(&stage)
-            .with_context(|| format!("failed to open staged WAL DB {}", files.name))?;
-        let _ = conn.execute_batch("PRAGMA temp_store = MEMORY;");
-        return Ok(conn);
+    } else {
+        (None, HashMap::new(), None)
+    };
+
+    let mut total_pages = wal_db_pages.unwrap_or(main_pages).max(1);
+    if let Some(&max_pg) = wal_offsets.keys().max() {
+        total_pages = total_pages.max(max_pg.saturating_add(1));
     }
-    let conn = Connection::open_with_flags(&files.db, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| format!("failed to open {}", files.name))?;
-    let _ = conn.execute_batch("PRAGMA temp_store = MEMORY;");
-    Ok(conn)
+
+    wx_sqlcipher_vfs::open_readonly_with_wal(db_file, wal_file, wal_offsets, total_pages, None)
+        .with_context(|| format!("failed to open {} via read-only VFS", files.name))
 }
 
 fn list_ios_chat_tables(conn: &Connection) -> Result<Vec<String>> {
@@ -1543,41 +1531,17 @@ fn list_ios_chat_tables(conn: &Connection) -> Result<Vec<String>> {
     Ok(rows)
 }
 
-fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
-    let exists: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-        [name],
-        |r| r.get(0),
-    )?;
-    Ok(exists)
-}
-
-fn column_exists(conn: &Connection, table: &str, col: &str) -> Result<bool> {
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info(\"{table}\")"))?;
-    let mut rows = stmt.query([])?;
-    while let Some(r) = rows.next()? {
-        let name: String = r.get(1)?;
-        if name.eq_ignore_ascii_case(col) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 // ---------------------------------------------------------------------------
 // Contacts, tags, OpenIM, & group notices (`WCDB_Contact.sqlite`)
 // ---------------------------------------------------------------------------
 
-fn load_ios_contacts(
-    idx: &IosBackupIndex,
-    tmp_dir: &Path,
-) -> Result<(Vec<IngestRecord>, HashMap<String, String>)> {
+fn load_ios_contacts(idx: &IosBackupIndex) -> Result<(Vec<IngestRecord>, HashMap<String, String>)> {
     let mut records = Vec::new();
     let mut md5_to_handle = HashMap::new();
     let Some(cdb) = &idx.contact_db else {
         return Ok((records, md5_to_handle));
     };
-    let conn = open_ios_sqlite(cdb, tmp_dir)?;
+    let conn = open_ios_sqlite(cdb)?;
 
     // 1. Load contact labels (ContactTagTable + ContactTagRelationTable).
     let mut tag_names: HashMap<i64, String> = HashMap::new();
@@ -1743,25 +1707,18 @@ fn load_ios_contacts(
 // Extras: Moments (`wc005_008.db`), Emoticons (`Emoticon.sqlite`)
 // ---------------------------------------------------------------------------
 
-fn load_ios_extras(
-    idx: &IosBackupIndex,
-    tmp_dir: &Path,
-) -> Result<(Vec<IngestRecord>, usize, usize)> {
+fn load_ios_extras(idx: &IosBackupIndex) -> Result<(Vec<IngestRecord>, usize, usize)> {
     let mut records = Vec::new();
-    let moments_cnt = load_ios_moments(idx, tmp_dir, &mut records)?;
-    let emoticons_cnt = load_ios_emoticons(idx, tmp_dir, &mut records)?;
+    let moments_cnt = load_ios_moments(idx, &mut records)?;
+    let emoticons_cnt = load_ios_emoticons(idx, &mut records)?;
     Ok((records, moments_cnt, emoticons_cnt))
 }
 
-fn load_ios_moments(
-    idx: &IosBackupIndex,
-    tmp_dir: &Path,
-    out: &mut Vec<IngestRecord>,
-) -> Result<usize> {
+fn load_ios_moments(idx: &IosBackupIndex, out: &mut Vec<IngestRecord>) -> Result<usize> {
     let Some(mdb) = &idx.moments_db else {
         return Ok(0);
     };
-    let conn = open_ios_sqlite(mdb, tmp_dir)?;
+    let conn = open_ios_sqlite(mdb)?;
     let mut st = conn.prepare(
         "SELECT name FROM sqlite_master WHERE type='table' AND (name LIKE 'MyWC%' OR name LIKE 'timeline%') ORDER BY name",
     )?;
@@ -2069,15 +2026,11 @@ fn iter_len_prefixed_items(mut buf: &[u8]) -> Vec<&[u8]> {
     items
 }
 
-fn load_ios_emoticons(
-    idx: &IosBackupIndex,
-    tmp_dir: &Path,
-    out: &mut Vec<IngestRecord>,
-) -> Result<usize> {
+fn load_ios_emoticons(idx: &IosBackupIndex, out: &mut Vec<IngestRecord>) -> Result<usize> {
     let Some(edb) = &idx.emoticon_db else {
         return Ok(0);
     };
-    let conn = open_ios_sqlite(edb, tmp_dir)?;
+    let conn = open_ios_sqlite(edb)?;
     let mut count = 0usize;
 
     if table_exists(&conn, "EmoticonPackage05")? {
@@ -2388,230 +2341,122 @@ fn extract_ios_chat_table(
             _ => String::new(),
         };
 
-        let mut outgoing = des == 0;
-        let is_group = room_id.ends_with("@chatroom") || room_id.ends_with("@im.chatroom");
-        let (mut sender, body_raw) = if outgoing {
-            (self_wxid.to_string(), content_raw)
-        } else if is_group {
-            if let Some((s, rest)) = content_raw.split_once(":\n") {
-                if !s.is_empty() && !s.contains('<') && s.len() < 128 {
-                    (s.to_string(), rest.to_string())
-                } else {
-                    (room_id.to_string(), content_raw)
-                }
-            } else {
-                (room_id.to_string(), content_raw)
-            }
-        } else {
-            (room_id.to_string(), content_raw)
-        };
-
-        if is_group && sender == room_id && msg_type == 43 {
-            if let Some(from_u) = rich::extract_xml_attr(&body_raw, "fromusername") {
-                if !from_u.ends_with("@chatroom") {
-                    outgoing = !self_wxid.is_empty() && from_u == self_wxid;
-                    sender = from_u;
-                }
-            }
-        }
-
         let sub_type = if msg_type == 49 {
-            extract_appmsg_type(&body_raw).unwrap_or(0)
+            extract_appmsg_type(&content_raw).unwrap_or(0)
         } else {
             0
         };
-
         let source_key = format!("{source_batch}:{room_id}:{local_id}");
-        let msg_key = if server_id > 0 {
-            format!("srv:{room_id}:{server_id}")
-        } else {
-            format!("loc:{source_key}")
-        };
         let sort_seq = create_time
             .saturating_mul(1000)
             .saturating_add(local_id.rem_euclid(1000));
 
-        let mut attachments = Vec::new();
-        let mut reply_to_key = None;
-        let mut forwarded_json = None;
-        let mut recall_target_server_id = None;
-        let mut recalled = false;
-        let mut clean_text = body_raw.clone();
-
-        if matches!(msg_type, 10000 | 10002) {
-            if let Some(target) = extract_recall_newmsgid(&body_raw) {
-                recall_target_server_id = Some(target);
-                if server_id <= 0 || target == server_id {
-                    recalled = true;
-                }
-                out.push(IngestRecord::Recall {
-                    room_id: room_id.to_string(),
-                    target_server_id: target,
-                });
-            }
-        }
-
-        if msg_type == 34 {
-            clean_text.clear();
-            if let Some(aud_path) = idx.voices.get(&(room_md5.to_string(), local_id)) {
-                if let Ok((sha, len)) = sink.stage_file_streaming(aud_path) {
-                    if len > 0 {
-                        attachments.push(AttachmentInput {
-                            slot: "main".into(),
-                            role: "voice".into(),
-                            quality: "original".into(),
-                            blob_sha256: Some(sha),
-                            thumb_sha256: None,
-                            bytes: Some(len),
-                            mime: Some("audio/silk".into()),
-                            filename: None,
-                            duration_ms: None,
-                            width: None,
-                            height: None,
-                        });
+        let normalized = normalize_wechat_message(
+            NormalizeMessageInput {
+                room_id,
+                self_wxid,
+                source_key,
+                local_id,
+                server_id,
+                sort_seq,
+                create_time,
+                msg_type,
+                sub_type,
+                is_biz,
+                content_raw: &content_raw,
+                sender_hint: SenderHint::Ios { outgoing: des == 0 },
+                emoticon_captions: &empty_captions,
+                raw_source_tag: Some("ios_backup"),
+            },
+            |ctx, attachments| {
+                if msg_type == 34 {
+                    if let Some(aud_path) = idx.voices.get(&(room_md5.to_string(), local_id)) {
+                        if let Ok((sha, len)) = sink.stage_file_streaming(aud_path) {
+                            if len > 0 {
+                                attachments.push(AttachmentInput {
+                                    slot: "main".into(),
+                                    role: "voice".into(),
+                                    quality: "original".into(),
+                                    blob_sha256: Some(sha),
+                                    thumb_sha256: None,
+                                    bytes: Some(len),
+                                    mime: Some("audio/silk".into()),
+                                    filename: None,
+                                    duration_ms: None,
+                                    width: None,
+                                    height: None,
+                                });
+                            }
+                        }
                     }
-                }
-            }
-        }
-
-        if msg_type == 3 {
-            clean_text.clear();
-            if let Some(img) = idx.images.get(&(room_md5.to_string(), local_id)) {
-                if let Some(att) = stage_ios_image(img, sink) {
-                    attachments.push(att);
-                }
-                if let Some(lv) = stage_ios_live_video(img, sink) {
-                    attachments.push(lv);
-                    stats.live_videos += 1;
-                }
-            }
-        }
-
-        if msg_type == 43 {
-            clean_text.clear();
-            if let Some(vid) = idx.videos.get(&(room_md5.to_string(), local_id)) {
-                if let Some(att) = stage_ios_video(vid, sink) {
-                    attachments.push(att);
-                }
-            }
-        }
-
-        let mut pending_articles: Vec<IngestRecord> = Vec::new();
-        if msg_type == 49 {
-            if sub_type == 6 {
-                let title = extract_appmsg_title(&body_raw);
-                if let Some(ref t) = title {
-                    clean_text = t.clone();
-                }
-                if let Some(cands) = idx.files.get(&(room_md5.to_string(), local_id)) {
-                    let chosen = title
-                        .as_deref()
-                        .and_then(|t| cands.iter().find(|(name, _)| name == t))
-                        .or_else(|| cands.first());
-                    if let Some((fname, fpath)) = chosen {
-                        if let Ok((sha, len)) = sink.stage_file_streaming(fpath) {
-                            attachments.push(AttachmentInput {
-                                slot: "main".into(),
-                                role: "file".into(),
-                                quality: "original".into(),
-                                blob_sha256: Some(sha),
-                                thumb_sha256: None,
-                                bytes: Some(len),
-                                mime: None,
-                                filename: Some(title.unwrap_or_else(|| fname.clone())),
-                                duration_ms: None,
-                                width: None,
-                                height: None,
-                            });
+                } else if msg_type == 3 {
+                    if let Some(img) = idx.images.get(&(room_md5.to_string(), local_id)) {
+                        if let Some(att) = stage_ios_image(img, sink) {
+                            attachments.push(att);
+                        }
+                        if let Some(lv) = stage_ios_live_video(img, sink) {
+                            attachments.push(lv);
+                            stats.live_videos += 1;
+                        }
+                    }
+                } else if msg_type == 43 {
+                    if let Some(vid) = idx.videos.get(&(room_md5.to_string(), local_id)) {
+                        if let Some(att) = stage_ios_video(vid, sink) {
+                            attachments.push(att);
+                        }
+                    }
+                } else if msg_type == 49 {
+                    if sub_type == 6 {
+                        if let Some(cands) = idx.files.get(&(room_md5.to_string(), local_id)) {
+                            let chosen = ctx
+                                .file_title
+                                .and_then(|t| cands.iter().find(|(name, _)| name == t))
+                                .or_else(|| cands.first());
+                            if let Some((fname, fpath)) = chosen {
+                                if let Ok((sha, len)) = sink.stage_file_streaming(fpath) {
+                                    attachments.push(AttachmentInput {
+                                        slot: "main".into(),
+                                        role: "file".into(),
+                                        quality: "original".into(),
+                                        blob_sha256: Some(sha),
+                                        thumb_sha256: None,
+                                        bytes: Some(len),
+                                        mime: None,
+                                        filename: Some(
+                                            ctx.file_title
+                                                .map(str::to_string)
+                                                .unwrap_or_else(|| fname.clone()),
+                                        ),
+                                        duration_ms: None,
+                                        width: None,
+                                        height: None,
+                                    });
+                                }
+                            }
+                        }
+                    } else if sub_type == 19 {
+                        // Stage nested forwarded media from `OpenData/<room_md5>/<local_id>/*.record_*`.
+                        if let Some(rmedia) =
+                            idx.record_media.get(&(room_md5.to_string(), local_id))
+                        {
+                            stage_ios_record_media(rmedia, sink, attachments);
                         }
                     }
                 }
-            } else if sub_type == 57 {
-                if let Some((title, refer_srv)) = rich::extract_quote_fields(&body_raw) {
-                    clean_text = title;
-                    if let Some(svrid) = refer_srv {
-                        reply_to_key = Some(format!("srv:{room_id}:{svrid}"));
-                    }
-                }
-            } else if sub_type == 19 {
-                let (title, items) = rich::extract_forwarded_record(&body_raw);
-                if let Some(t) = title {
-                    clean_text = t;
-                }
-                if !items.is_empty() {
-                    forwarded_json = Some(serde_json::to_string(&items)?);
-                }
-                // Stage nested forwarded media from `OpenData/<room_md5>/<local_id>/*.record_*`.
-                if let Some(rmedia) = idx.record_media.get(&(room_md5.to_string(), local_id)) {
-                    stage_ios_record_media(rmedia, sink, &mut attachments);
-                }
-            }
+                Ok(())
+            },
+        )?;
 
-            let mut deferred_articles: Vec<IngestRecord> = Vec::new();
-            if is_biz || sub_type == 5 {
-                for item in extract_push_articles(&body_raw) {
-                    deferred_articles.push(IngestRecord::Article(ArticleInput {
-                        canonical_key: item.canonical_key,
-                        publisher_id: room_id.to_string(),
-                        publisher_name: None,
-                        title: item.title,
-                        author: item.author,
-                        published_ts: item.pub_time.or(Some(create_time)),
-                        canonical_url: item.fetch_url,
-                        capture_state: "pending".into(),
-                        html_sha256: None,
-                        body_text: String::new(),
-                        assets: BTreeMap::new(),
-                        force: false,
-                        ref_msg_key: Some(msg_key.clone()),
-                        ref_item_index: item.item_index,
-                    }));
-                }
-            }
-            if !deferred_articles.is_empty() {
-                pending_articles.extend(deferred_articles);
-            }
+        if let Some(target) = normalized.message.recall_target_server_id {
+            out.push(IngestRecord::Recall {
+                room_id: room_id.to_string(),
+                target_server_id: target,
+            });
         }
-
-        if !(msg_type == 49 && matches!(sub_type, 6 | 19 | 57)) {
-            let parsed = rich::parse_rich_message(msg_type, sub_type, &body_raw, &empty_captions);
-            if let Some(readable) = parsed.readable_text {
-                clean_text = readable;
-            }
-        }
-
-        let raw_json = serde_json::json!({
-            "source": "ios_backup",
-            "local_id": local_id,
-            "server_id": server_id,
-            "msg_type": msg_type,
-            "sub_type": sub_type,
-            "content": body_raw,
-        })
-        .to_string();
-
-        out.push(IngestRecord::Message(MessageInput {
-            msg_key,
-            source_key: Some(source_key),
-            room_id: room_id.to_string(),
-            sender,
-            server_id: (server_id > 0).then_some(server_id),
-            msg_type,
-            sub_type,
-            sent_ts: create_time,
-            sort_seq,
-            outgoing,
-            recalled,
-            text: clean_text,
-            reply_to_key,
-            forwarded_json,
-            recall_target_server_id,
-            raw_json,
-            attachments,
-        }));
+        out.push(IngestRecord::Message(normalized.message));
         // Emit articles AFTER the referencing message so `article_refs` resolves even across
         // outbox batch boundaries (matching macOS `extract.rs` and `realtime.rs`).
-        out.extend(pending_articles);
+        out.extend(normalized.articles.into_iter().map(IngestRecord::Article));
         stats.messages += 1;
 
         if out.len() >= batch_record_limit || sink.batch_bytes() >= batch_byte_limit {
@@ -2751,7 +2596,6 @@ struct IosSupplementalOutput {
 #[allow(clippy::too_many_arguments)]
 fn load_ios_supplemental(
     idx: &IosBackupIndex,
-    tmp_dir: &Path,
     self_wxid: &str,
     state: &IosImportState,
     force: bool,
@@ -2760,15 +2604,14 @@ fn load_ios_supplemental(
     sink: &mut dyn BlobSink,
 ) -> Result<IosSupplementalOutput> {
     let mut records = Vec::new();
-    let brand_timeline = load_ios_brand_timeline(idx, tmp_dir, &state.source_batch, &mut records)?;
-    let transfers = load_ios_transfers_from_mm(idx, tmp_dir, self_wxid, &mut records)?;
-    let friend_requests = load_ios_friend_requests(idx, tmp_dir, &mut records)?;
+    let brand_timeline = load_ios_brand_timeline(idx, &state.source_batch, &mut records)?;
+    let transfers = load_ios_transfers_from_mm(idx, self_wxid, &mut records)?;
+    let friend_requests = load_ios_friend_requests(idx, &mut records)?;
     let live_videos = if force {
         0
     } else {
         backfill_ios_live_photos(
             idx,
-            tmp_dir,
             self_wxid,
             state,
             md5_to_handle,
@@ -2788,14 +2631,13 @@ fn load_ios_supplemental(
 
 fn load_ios_brand_timeline(
     idx: &IosBackupIndex,
-    tmp_dir: &Path,
     source_batch: &str,
     out: &mut Vec<IngestRecord>,
 ) -> Result<usize> {
     let Some(btdb) = &idx.brand_timeline_db else {
         return Ok(0);
     };
-    let conn = open_ios_sqlite(btdb, tmp_dir)?;
+    let conn = open_ios_sqlite(btdb)?;
     let empty_captions = HashMap::new();
     let mut count = 0usize;
 
@@ -2908,14 +2750,13 @@ fn load_ios_brand_timeline(
 
 fn load_ios_transfers_from_mm(
     idx: &IosBackupIndex,
-    tmp_dir: &Path,
     self_wxid: &str,
     out: &mut Vec<IngestRecord>,
 ) -> Result<usize> {
     let Some(mmdb) = &idx.mm_db else {
         return Ok(0);
     };
-    let mm_conn = open_ios_sqlite(mmdb, tmp_dir)?;
+    let mm_conn = open_ios_sqlite(mmdb)?;
 
     let mut st = mm_conn.prepare(
         "SELECT name FROM sqlite_master
@@ -2995,7 +2836,7 @@ fn load_ios_transfers_from_mm(
         if mdb.is_biz || mdb.name == "DB/MM.sqlite" {
             continue;
         }
-        let conn = open_ios_sqlite(mdb, tmp_dir)?;
+        let conn = open_ios_sqlite(mdb)?;
         let chat_tables = list_ios_chat_tables(&conn)?;
         for tname in chat_tables {
             let rmd5 = tname
@@ -3118,17 +2959,13 @@ fn load_ios_transfers_from_mm(
     Ok(count)
 }
 
-fn load_ios_friend_requests(
-    idx: &IosBackupIndex,
-    tmp_dir: &Path,
-    out: &mut Vec<IngestRecord>,
-) -> Result<usize> {
+fn load_ios_friend_requests(idx: &IosBackupIndex, out: &mut Vec<IngestRecord>) -> Result<usize> {
     let mut count = 0usize;
     for mdb in &idx.message_dbs {
         if mdb.is_biz || mdb.name == "DB/MM.sqlite" {
             continue;
         }
-        let conn = open_ios_sqlite(mdb, tmp_dir)?;
+        let conn = open_ios_sqlite(mdb)?;
         let mut st = conn.prepare(
             "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Hello_%' ORDER BY name",
         )?;
@@ -3194,7 +3031,6 @@ fn load_ios_friend_requests(
 #[allow(clippy::too_many_arguments)]
 fn backfill_ios_live_photos(
     idx: &IosBackupIndex,
-    tmp_dir: &Path,
     self_wxid: &str,
     state: &IosImportState,
     md5_to_handle: &HashMap<String, String>,
@@ -3219,7 +3055,7 @@ fn backfill_ios_live_photos(
         if mdb.is_biz || mdb.name == "DB/MM.sqlite" {
             continue;
         }
-        let conn = open_ios_sqlite(mdb, tmp_dir)?;
+        let conn = open_ios_sqlite(mdb)?;
         for tname in list_ios_chat_tables(&conn)? {
             let table_key = format!("{}:{tname}", mdb.name);
             if !state.completed_tables.contains(&table_key) {
@@ -3236,7 +3072,7 @@ fn backfill_ios_live_photos(
                 .get(&room_md5)
                 .cloned()
                 .unwrap_or_else(|| format!("unknown:{room_md5}"));
-            let is_group = room_id.ends_with("@chatroom") || room_id.ends_with("@im.chatroom");
+            let is_group = is_chatroom(&room_id);
             let has_ct = column_exists(&conn, &tname, "WCDB_CT_Message")?;
             let ct_col = if has_ct { "WCDB_CT_Message" } else { "0" };
             let mut q = conn.prepare(&format!(
@@ -3535,161 +3371,6 @@ fn extract_appmsg_type(xml: &str) -> Option<i64> {
             _ => {}
         }
         buf.clear();
-    }
-    None
-}
-
-fn extract_appmsg_title(xml: &str) -> Option<String> {
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
-    let mut depth = 0usize;
-    let mut appmsg_depth: Option<usize> = None;
-    let mut in_title = false;
-    let mut out = String::new();
-    let mut buf = Vec::new();
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => {
-                depth += 1;
-                if e.name().as_ref().eq_ignore_ascii_case(b"appmsg") && appmsg_depth.is_none() {
-                    appmsg_depth = Some(depth);
-                } else if appmsg_depth == Some(depth - 1)
-                    && e.name().as_ref().eq_ignore_ascii_case(b"title")
-                {
-                    in_title = true;
-                }
-            }
-            Ok(Event::Text(t)) if in_title => {
-                if let Ok(v) = t.unescape() {
-                    out.push_str(&v);
-                }
-            }
-            Ok(Event::CData(c)) if in_title => {
-                out.push_str(&String::from_utf8_lossy(c.as_ref()));
-            }
-            Ok(Event::End(e)) => {
-                if in_title && e.name().as_ref().eq_ignore_ascii_case(b"title") {
-                    let s = out.trim().to_string();
-                    return (!s.is_empty()).then_some(s);
-                }
-                if appmsg_depth == Some(depth) {
-                    break;
-                }
-                depth = depth.saturating_sub(1);
-            }
-            Ok(Event::Eof) | Err(_) => break,
-            _ => {}
-        }
-        buf.clear();
-    }
-    None
-}
-
-fn extract_recall_newmsgid(xml: &str) -> Option<i64> {
-    if !xml.contains("revokemsg") {
-        return None;
-    }
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
-    let mut in_tag = false;
-    let mut buf = Vec::new();
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) if e.name().as_ref().eq_ignore_ascii_case(b"newmsgid") => {
-                in_tag = true;
-            }
-            Ok(Event::Text(t)) if in_tag => {
-                if let Ok(v) = t.unescape() {
-                    if let Ok(id) = v.trim().parse::<i64>() {
-                        if id > 0 {
-                            return Some(id);
-                        }
-                    }
-                }
-            }
-            Ok(Event::CData(c)) if in_tag => {
-                if let Ok(v) = std::str::from_utf8(c.as_ref()) {
-                    if let Ok(id) = v.trim().parse::<i64>() {
-                        if id > 0 {
-                            return Some(id);
-                        }
-                    }
-                }
-            }
-            Ok(Event::End(e)) if e.name().as_ref().eq_ignore_ascii_case(b"newmsgid") => {
-                in_tag = false;
-            }
-            Ok(Event::Eof) | Err(_) => break,
-            _ => {}
-        }
-        buf.clear();
-    }
-    None
-}
-
-enum ProtoVal<'a> {
-    Varint(u64),
-    Bytes(&'a [u8]),
-}
-
-fn proto_fields(mut buf: &[u8]) -> Vec<(u32, ProtoVal<'_>)> {
-    let mut out = Vec::new();
-    while !buf.is_empty() {
-        let Some((key, rest)) = read_varint(buf) else {
-            break;
-        };
-        buf = rest;
-        let tag = (key >> 3) as u32;
-        let wire = key & 7;
-        match wire {
-            0 => {
-                let Some((v, r)) = read_varint(buf) else {
-                    break;
-                };
-                out.push((tag, ProtoVal::Varint(v)));
-                buf = r;
-            }
-            1 => {
-                if buf.len() < 8 {
-                    break;
-                }
-                buf = &buf[8..];
-            }
-            2 => {
-                let Some((len, r)) = read_varint(buf) else {
-                    break;
-                };
-                let len = len as usize;
-                if r.len() < len {
-                    break;
-                }
-                out.push((tag, ProtoVal::Bytes(&r[..len])));
-                buf = &r[len..];
-            }
-            5 => {
-                if buf.len() < 4 {
-                    break;
-                }
-                buf = &buf[4..];
-            }
-            _ => break,
-        }
-    }
-    out
-}
-
-fn read_varint(buf: &[u8]) -> Option<(u64, &[u8])> {
-    let mut val = 0u64;
-    let mut shift = 0u32;
-    for (i, &b) in buf.iter().enumerate() {
-        if shift >= 64 {
-            return None;
-        }
-        val |= ((b & 0x7f) as u64) << shift;
-        if b & 0x80 == 0 {
-            return Some((val, &buf[i + 1..]));
-        }
-        shift += 7;
     }
     None
 }
@@ -4093,5 +3774,118 @@ mod tests {
         assert_eq!(rep2.transfers_extracted, 0);
         assert_eq!(rep2.friend_requests_extracted, 0);
         assert_eq!(rep2.live_videos_extracted, 0);
+    }
+
+    #[test]
+    fn ios_vfs_wal_overlay_and_im_chatroom_video_sender_fixup() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let backup_dir = tmp.path().join("backup");
+        fs::create_dir_all(&backup_dir)?;
+
+        let self_wxid = "wxid_self_owner";
+        let im_room = "55555@im.chatroom";
+        let acct_md5 = md5_hex(self_wxid);
+        let im_md5 = md5_hex(im_room);
+
+        let contact_src = tmp.path().join("WCDB_Contact.sqlite");
+        {
+            let c = Connection::open(&contact_src)?;
+            c.execute(
+                "CREATE TABLE Friend (userName TEXT, dbContactRemark BLOB, dbContactChatRoom BLOB, dbContactProfile BLOB)",
+                [],
+            )?;
+            let mut rmk = Vec::new();
+            encode_bytes_field(1, b"WeCom Group", &mut rmk);
+            c.execute(
+                "INSERT INTO Friend VALUES (?1, ?2, NULL, NULL)",
+                rusqlite::params![im_room, rmk],
+            )?;
+        }
+
+        // Create a WAL-mode message DB and keep a row strictly in -wal while copying both files into the backup.
+        let msg_src = tmp.path().join("message_1.sqlite");
+        let msg_wal_src = tmp.path().join("message_1.sqlite-wal");
+        let (msg_bytes, wal_bytes) = {
+            let c = Connection::open(&msg_src)?;
+            c.execute_batch(&format!(
+                "PRAGMA page_size = 16384;
+                 PRAGMA journal_mode = WAL;
+                 CREATE TABLE \"Chat_{im_md5}\" (
+                   CreateTime INTEGER, Des INTEGER, MesLocalID INTEGER,
+                   Message TEXT, MesSvrID INTEGER, Type INTEGER, WCDB_CT_Message INTEGER
+                 );
+                 INSERT INTO \"Chat_{im_md5}\" VALUES (
+                   1700000100, 1, 1,
+                   '<msg><videomsg fromusername=\"wxid_coworker\"/></msg>',
+                   80001, 43, 0
+                 );"
+            ))?;
+            let _ = c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            let _reader = Connection::open_with_flags(&msg_src, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let _lock = _reader.prepare(&format!("SELECT count(*) FROM \"Chat_{im_md5}\""))?;
+            c.execute(
+                &format!(
+                    "INSERT INTO \"Chat_{im_md5}\" VALUES (1700000200, 1, 2, 'wxid_coworker:\nwal-only msg', 80002, 1, 0)"
+                ),
+                [],
+            )?;
+            (fs::read(&msg_src)?, fs::read(&msg_wal_src)?)
+        };
+
+        let manifest = Connection::open(backup_dir.join("Manifest.db"))?;
+        manifest.execute(
+            "CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, relativePath TEXT, flags INTEGER)",
+            [],
+        )?;
+        add_backup_file(
+            &manifest,
+            &backup_dir,
+            &format!("Documents/{acct_md5}/DB/WCDB_Contact.sqlite"),
+            &fs::read(&contact_src)?,
+        );
+        add_backup_file(
+            &manifest,
+            &backup_dir,
+            &format!("Documents/{acct_md5}/DB/message_1.sqlite"),
+            &msg_bytes,
+        );
+        add_backup_file(
+            &manifest,
+            &backup_dir,
+            &format!("Documents/{acct_md5}/DB/message_1.sqlite-wal"),
+            &wal_bytes,
+        );
+
+        let archive_root = tmp.path().join("archive");
+        let mut db = ArchiveDb::init(&archive_root, "personal")?;
+        let state_path = tmp.path().join("ios-state.json");
+        let rep = ios_collect_standalone(
+            &backup_dir,
+            self_wxid,
+            &state_path,
+            &mut db,
+            None,
+            None,
+            None,
+            false,
+        )?;
+        assert_eq!(rep.messages_extracted, 2);
+
+        let video_sender: String = db.conn().query_row(
+            "SELECT sender FROM messages WHERE msg_key = ?1",
+            [format!("srv:{im_room}:80001")],
+            |r| r.get(0),
+        )?;
+        assert_eq!(
+            video_sender, "wxid_coworker",
+            "@im.chatroom video message must extract true sender from fromusername"
+        );
+        let wal_text: String = db.conn().query_row(
+            "SELECT text FROM messages WHERE msg_key = ?1",
+            [format!("srv:{im_room}:80002")],
+            |r| r.get(0),
+        )?;
+        assert_eq!(wal_text, "wal-only msg");
+        Ok(())
     }
 }

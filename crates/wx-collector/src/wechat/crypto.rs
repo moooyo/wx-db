@@ -1,34 +1,31 @@
-//! Stateless pure-Rust SQLCipher 4.x (macOS WeChat 4.1.7+ / 4.2.1) page decryption,
-//! two-phase WAL patching, and APFS Copy-on-Write (`cp -c`) snapshotting.
-#[cfg(target_os = "macos")]
-use std::process::Command;
+//! Stateless pure-Rust SQLCipher 4.x (macOS WeChat 4.1.7+ / 4.2.1) page decryption and
+//! zero-temp-file read-only VFS opening with committed WAL overlay.
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
 use aes::cipher::{block_padding::NoPadding, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use hmac::{Hmac, Mac};
 use pbkdf2::pbkdf2_hmac;
 use sha2::Sha512;
+use wx_sqlcipher_vfs::{
+    parse_sqlite_page_size, scan_committed_wal, SQLITE_HEADER,
+};
 
 type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
 type Aes256CbcEnc = cbc::Encryptor<aes::Aes256>;
 type HmacSha512 = Hmac<Sha512>;
 
-pub const PAGE_SIZE: usize = 4096;
+pub const PAGE_SIZE: usize = wx_sqlcipher_vfs::PAGE_SIZE;
 pub const SALT_SIZE: usize = 16;
 pub const IV_SIZE: usize = 16;
 pub const HMAC_SIZE: usize = 64;
 pub const RESERVE_SIZE: usize = IV_SIZE + HMAC_SIZE; // 80 bytes
 pub const KDF_ITER: u32 = 256_000;
-const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
-const WAL_HEADER_SIZE: usize = 32;
-const WAL_FRAME_HEADER_SIZE: usize = 24;
-const WAL_FRAME_SIZE: usize = WAL_FRAME_HEADER_SIZE + PAGE_SIZE;
 
 const IN_MEMORY_DECRYPT_RETRIES: usize = 3;
 
@@ -57,111 +54,6 @@ pub fn open_decrypted_db_ro(
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to open {}", db_path.display())))
 }
 
-/// Open a [`crate::wechat::wal_btree::WalDbReader`] with retry on transient concurrent WAL tears.
-pub fn open_wal_reader_retry(
-    db_path: &Path,
-    raw_key: &[u8; 32],
-    cache: &mut DerivedKeyCache,
-    tracked_prefixes: Option<&[&str]>,
-) -> Result<crate::wechat::wal_btree::WalDbReader> {
-    let mut last_err = None;
-    for attempt in 0..IN_MEMORY_DECRYPT_RETRIES {
-        match crate::wechat::wal_btree::WalDbReader::open(db_path, raw_key, cache, tracked_prefixes)
-        {
-            Ok(r) => return Ok(r),
-            Err(err) => {
-                last_err = Some(err);
-                if attempt + 1 < IN_MEMORY_DECRYPT_RETRIES {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-            }
-        }
-    }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to open {}", db_path.display())))
-}
-
-type WalVfsScan = (File, HashMap<u32, u64>, Option<u32>);
-
-fn scan_committed_wal_for_vfs(wal_path: &Path) -> Result<Option<WalVfsScan>> {
-    use crate::wechat::wal_btree::wal_checksum;
-    use std::io::BufReader;
-
-    let Ok(mut wf) = File::open(wal_path) else {
-        return Ok(None);
-    };
-    let len = wf.metadata()?.len() as usize;
-    if len < WAL_HEADER_SIZE + WAL_FRAME_SIZE {
-        return Ok(None);
-    }
-    let mut hdr = [0u8; WAL_HEADER_SIZE];
-    if wf.read_exact(&mut hdr).is_err() {
-        return Ok(None);
-    }
-    let magic = u32::from_be_bytes(hdr[0..4].try_into().unwrap());
-    let big_endian_cksum = match magic {
-        0x377f_0682 => false,
-        0x377f_0683 => true,
-        _ => return Ok(None),
-    };
-    let hdr_cksum = wal_checksum(&hdr[..24], (0, 0), big_endian_cksum);
-    let stored_hdr_cksum = (
-        u32::from_be_bytes(hdr[24..28].try_into().unwrap()),
-        u32::from_be_bytes(hdr[28..32].try_into().unwrap()),
-    );
-    if hdr_cksum != stored_hdr_cksum {
-        bail!("WAL header checksum mismatch for {}", wal_path.display());
-    }
-    let salt1 = &hdr[16..20];
-    let salt2 = &hdr[20..24];
-    let total_frames = (len - WAL_HEADER_SIZE) / WAL_FRAME_SIZE;
-
-    let mut running_cksum = hdr_cksum;
-    let mut pending: Vec<(u32, u64)> = Vec::new();
-    let mut committed: HashMap<u32, u64> = HashMap::new();
-    let mut committed_db_pages: Option<u32> = None;
-    let mut frame_buf = vec![0u8; WAL_FRAME_SIZE];
-    {
-        let mut buffered = BufReader::with_capacity(64 * 1024, &mut wf);
-        for frame_idx in 0..total_frames {
-            if buffered.read_exact(&mut frame_buf).is_err() {
-                break;
-            }
-            if &frame_buf[8..12] != salt1 || &frame_buf[12..16] != salt2 {
-                break;
-            }
-            let pgno = u32::from_be_bytes(frame_buf[0..4].try_into().unwrap());
-            let commit_size = u32::from_be_bytes(frame_buf[4..8].try_into().unwrap());
-            let stored_s0 = u32::from_be_bytes(frame_buf[16..20].try_into().unwrap());
-            let stored_s1 = u32::from_be_bytes(frame_buf[20..24].try_into().unwrap());
-            let c1 = wal_checksum(&frame_buf[0..8], running_cksum, big_endian_cksum);
-            let c2 = wal_checksum(
-                &frame_buf[WAL_FRAME_HEADER_SIZE..WAL_FRAME_SIZE],
-                c1,
-                big_endian_cksum,
-            );
-            if c2 != (stored_s0, stored_s1) {
-                break;
-            }
-            running_cksum = c2;
-            if pgno > 0 {
-                let page_off =
-                    (WAL_HEADER_SIZE + frame_idx * WAL_FRAME_SIZE + WAL_FRAME_HEADER_SIZE) as u64;
-                pending.push((pgno - 1, page_off));
-            }
-            if commit_size > 0 {
-                committed_db_pages = Some(commit_size);
-                for (p0, off) in pending.drain(..) {
-                    committed.insert(p0, off);
-                }
-            }
-        }
-    }
-    if committed.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some((wf, committed, committed_db_pages)))
-}
-
 fn open_decrypted_db_ro_once(
     db_path: &Path,
     raw_key: &[u8; 32],
@@ -171,21 +63,33 @@ fn open_decrypted_db_ro_once(
         .with_context(|| format!("failed to open {}", db_path.display()))?;
     let file_len = db_file.metadata()?.len() as usize;
     ensure!(
-        file_len >= PAGE_SIZE && file_len.is_multiple_of(PAGE_SIZE),
+        file_len >= 18,
         "unexpected database length {file_len} for {}",
         db_path.display()
     );
-    let main_pages = (file_len / PAGE_SIZE) as u32;
 
-    let mut page0 = [0u8; PAGE_SIZE];
+    let mut hdr = [0u8; 18];
     db_file
-        .read_exact(&mut page0)
-        .with_context(|| format!("failed to read page 0 of {}", db_path.display()))?;
+        .read_exact(&mut hdr)
+        .with_context(|| format!("failed to read header of {}", db_path.display()))?;
 
-    let (decrypt_fn, plain0): (Option<wx_sqlcipher_vfs::PageDecryptFn>, [u8; PAGE_SIZE]) =
-        if &page0[..16] == SQLITE_HEADER {
-            (None, page0)
+    let (decrypt_fn, page_size): (Option<wx_sqlcipher_vfs::PageDecryptFn>, usize) =
+        if &hdr[..16] == SQLITE_HEADER {
+            let ps = parse_sqlite_page_size(&hdr).ok_or_else(|| {
+                anyhow::anyhow!("invalid SQLite page_size header in {}", db_path.display())
+            })?;
+            (None, ps)
         } else {
+            ensure!(
+                file_len >= PAGE_SIZE && file_len.is_multiple_of(PAGE_SIZE),
+                "unexpected encrypted database length {file_len} for {}",
+                db_path.display()
+            );
+            db_file.seek(SeekFrom::Start(0))?;
+            let mut page0 = [0u8; PAGE_SIZE];
+            db_file
+                .read_exact(&mut page0)
+                .with_context(|| format!("failed to read page 0 of {}", db_path.display()))?;
             let salt: [u8; SALT_SIZE] = page0[..SALT_SIZE].try_into().expect("16B salt");
             let (enc_key, mac_key) = cache.get_or_derive(raw_key, &salt);
             let dec0 = decrypt_page(&enc_key, &mac_key, 0, &page0)
@@ -195,23 +99,42 @@ fn open_decrypted_db_ro_once(
                 "decrypted page 0 of {} is not a valid SQLite header",
                 db_path.display()
             );
-            let f: wx_sqlcipher_vfs::PageDecryptFn =
-                Box::new(move |pgno, raw| decrypt_page(&enc_key, &mac_key, pgno, raw));
-            (Some(f), dec0)
+            let ps = parse_sqlite_page_size(&dec0).unwrap_or(0);
+            ensure!(
+                ps == PAGE_SIZE,
+                "unsupported encrypted SQLite page_size={ps} in {} (expected {PAGE_SIZE})",
+                db_path.display()
+            );
+            let f: wx_sqlcipher_vfs::PageDecryptFn = Box::new(move |pgno, raw| {
+                let arr: &[u8; PAGE_SIZE] = raw
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("unexpected encrypted page size {}", raw.len()))?;
+                Ok(decrypt_page(&enc_key, &mac_key, pgno, arr)?.to_vec())
+            });
+            (Some(f), PAGE_SIZE)
         };
 
-    let raw_ps = u16::from_be_bytes([plain0[16], plain0[17]]);
-    let page_size = if raw_ps == 1 { 65536 } else { raw_ps as usize };
     ensure!(
-        page_size == PAGE_SIZE,
-        "unsupported SQLite page_size={page_size} in {} (expected {PAGE_SIZE})",
+        file_len >= page_size && file_len.is_multiple_of(page_size),
+        "unexpected database length {file_len} (page_size={page_size}) for {}",
         db_path.display()
     );
+    let main_pages = (file_len / page_size) as u32;
+    db_file.seek(SeekFrom::Start(0))?;
 
     let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
-    let (wal_file, wal_offsets, wal_db_pages) = match scan_committed_wal_for_vfs(&wal_path)? {
-        Some((wf, map, sz)) => (Some(wf), map, sz),
-        None => (None, HashMap::new(), None),
+    let (wal_file, wal_offsets, wal_db_pages) = if let Ok(mut wf) = File::open(&wal_path) {
+        match scan_committed_wal(&mut wf, page_size)
+            .with_context(|| format!("WAL scan failed for {}", wal_path.display()))?
+        {
+            Some(idx) if !idx.page_frames.is_empty() => {
+                let offsets = idx.to_vfs_offsets(page_size);
+                (Some(wf), offsets, idx.committed_db_pages)
+            }
+            _ => (None, HashMap::new(), None),
+        }
+    } else {
+        (None, HashMap::new(), None)
     };
     let mut total_pages = wal_db_pages.unwrap_or(main_pages).max(1);
     if let Some(&max_pg) = wal_offsets.keys().max() {
@@ -264,21 +187,6 @@ impl DerivedKeyCache {
             (enc_key, mac_key)
         })
     }
-}
-
-/// Snapshot a file with APFS `cp -c` (CoW `clonefile`) on macOS, falling back to regular copy.
-pub fn clone_snapshot_file(src: &Path, dst: &Path) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(status) = Command::new("cp").arg("-c").arg(src).arg(dst).status() {
-            if status.success() {
-                return Ok(());
-            }
-        }
-    }
-    fs::copy(src, dst)
-        .with_context(|| format!("failed to copy {} -> {}", src.display(), dst.display()))?;
-    Ok(())
 }
 
 /// SQLite reserves the 4096-byte page at byte offset `0x4000_0000` (1 GiB, 0-based page 262144)
@@ -369,143 +277,14 @@ pub fn encrypt_page(
     Ok(out)
 }
 
-/// Clone `db_path` (and its sibling `-wal` if present) into `temp_dir`, decrypt all pages,
-/// apply committed WAL frames via two-phase patching, and return the plaintext `.db` path.
-///
-/// If `db_path` is already plaintext SQLite (e.g. in local tests), returns the cloned copy directly.
-pub fn decrypt_db_with_wal(
-    db_path: &Path,
-    raw_key: &[u8; 32],
-    cache: &mut DerivedKeyCache,
-    temp_dir: &Path,
-) -> Result<PathBuf> {
-    let file_name = db_path
-        .file_name()
-        .ok_or_else(|| anyhow::anyhow!("invalid db path {}", db_path.display()))?;
-    let snap_db = temp_dir.join(format!("snap-{}", file_name.to_string_lossy()));
-    let out_db = temp_dir.join(format!("plain-{}", file_name.to_string_lossy()));
-    clone_snapshot_file(db_path, &snap_db)?;
-
-    let wal_src = PathBuf::from(format!("{}-wal", db_path.display()));
-    let snap_wal = if wal_src.exists() {
-        let p = temp_dir.join(format!("snap-{}-wal", file_name.to_string_lossy()));
-        clone_snapshot_file(&wal_src, &p)?;
-        Some(p)
-    } else {
-        None
-    };
-
-    let mut reader = File::open(&snap_db)?;
-    let file_len = reader.metadata()?.len() as usize;
-    ensure!(
-        file_len >= PAGE_SIZE && file_len.is_multiple_of(PAGE_SIZE),
-        "unexpected database length {file_len} for {}",
-        db_path.display()
-    );
-
-    let mut page0 = [0u8; PAGE_SIZE];
-    reader.read_exact(&mut page0)?;
-    if &page0[..16] == SQLITE_HEADER {
-        // Already plaintext SQLite (useful for synthetic fixtures); copy sibling WAL if any.
-        fs::rename(&snap_db, &out_db)?;
-        if let Some(sw) = snap_wal {
-            let _ = fs::rename(sw, PathBuf::from(format!("{}-wal", out_db.display())));
-        }
-        return Ok(out_db);
-    }
-
-    let salt: [u8; SALT_SIZE] = page0[..SALT_SIZE].try_into().expect("16B salt");
-    let (enc_key, mac_key) = cache.get_or_derive(raw_key, &salt);
-
-    let num_pages = file_len / PAGE_SIZE;
-    let mut writer = File::create(&out_db)?;
-    let dec0 = decrypt_page(&enc_key, &mac_key, 0, &page0)?;
-    writer.write_all(&dec0)?;
-
-    let mut buf = [0u8; PAGE_SIZE];
-    for pno in 1..num_pages {
-        reader.read_exact(&mut buf)?;
-        let dec = decrypt_page(&enc_key, &mac_key, pno as u32, &buf)?;
-        writer.write_all(&dec)?;
-    }
-
-    // Two-phase WAL patching: only apply frames up to the last committed transaction.
-    if let Some(wal_path) = snap_wal {
-        patch_wal(&wal_path, &mut writer, &enc_key, &mac_key)?;
-        let _ = fs::remove_file(wal_path);
-    }
-    writer.flush()?;
-    let _ = fs::remove_file(snap_db);
-
-    Ok(out_db)
-}
-
-fn patch_wal(
-    wal_path: &Path,
-    out_db: &mut File,
-    enc_key: &[u8; 32],
-    mac_key: &[u8; 32],
-) -> Result<usize> {
-    let wal_bytes = fs::read(wal_path)?;
-    if wal_bytes.len() < WAL_HEADER_SIZE + WAL_FRAME_SIZE {
-        return Ok(0);
-    }
-    let magic = u32::from_be_bytes(wal_bytes[0..4].try_into().unwrap());
-    if magic != 0x377f_0682 && magic != 0x377f_0683 {
-        bail!("invalid WAL header magic 0x{magic:08x}");
-    }
-    let header_salt1 = &wal_bytes[16..20];
-    let header_salt2 = &wal_bytes[20..24];
-
-    let total_frames = (wal_bytes.len() - WAL_HEADER_SIZE) / WAL_FRAME_SIZE;
-
-    // Phase 1: locate the last valid frame with matching salts and commit_size > 0.
-    let mut last_commit: Option<usize> = None;
-    for idx in 0..total_frames {
-        let base = WAL_HEADER_SIZE + idx * WAL_FRAME_SIZE;
-        let frame_salt1 = &wal_bytes[base + 8..base + 12];
-        let frame_salt2 = &wal_bytes[base + 12..base + 16];
-        if frame_salt1 != header_salt1 || frame_salt2 != header_salt2 {
-            break;
-        }
-        let commit_size = u32::from_be_bytes(wal_bytes[base + 4..base + 8].try_into().unwrap());
-        if commit_size > 0 {
-            last_commit = Some(idx);
-        }
-    }
-
-    let Some(end_idx) = last_commit else {
-        return Ok(0);
-    };
-
-    // Phase 2: decrypt frames 0..=end_idx and patch target pages into out_db.
-    let mut patched = 0usize;
-    for idx in 0..=end_idx {
-        let base = WAL_HEADER_SIZE + idx * WAL_FRAME_SIZE;
-        let pgno_1based = u32::from_be_bytes(wal_bytes[base..base + 4].try_into().unwrap());
-        if pgno_1based == 0 {
-            continue;
-        }
-        let page_num = pgno_1based - 1;
-        let enc_page: &[u8; PAGE_SIZE] = wal_bytes
-            [base + WAL_FRAME_HEADER_SIZE..base + WAL_FRAME_SIZE]
-            .try_into()
-            .unwrap();
-        let dec = decrypt_page(enc_key, mac_key, page_num, enc_page)?;
-        out_db.seek(SeekFrom::Start((page_num as u64) * (PAGE_SIZE as u64)))?;
-        out_db.write_all(&dec)?;
-        patched += 1;
-    }
-    Ok(patched)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use rusqlite::Connection;
+    use wx_sqlcipher_vfs::{wal_checksum, WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE, WAL_MAGIC_LE};
 
     #[test]
-    fn roundtrip_sqlcipher4_db_and_two_phase_wal_patch() -> Result<()> {
+    fn roundtrip_sqlcipher4_db_and_wal_overlay_via_vfs() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let plain_path = tmp.path().join("orig.db");
         {
@@ -516,7 +295,7 @@ mod tests {
             )?;
         }
 
-        // Create a second copy with an updated row so we have a valid updated page to put in WAL.
+        // Create a second copy with an updated row so we have valid updated pages to put in WAL.
         let updated_path = tmp.path().join("updated.db");
         fs::copy(&plain_path, &updated_path)?;
         {
@@ -541,11 +320,16 @@ mod tests {
         }
         fs::write(&enc_db_path, &enc_out)?;
 
-        // Construct an encrypted WAL containing all changed pages + one uncommitted trailing frame.
+        // Construct an encrypted WAL with valid cumulative checksums + one uncommitted trailing frame.
         let mut wal = vec![0u8; WAL_HEADER_SIZE];
-        wal[0..4].copy_from_slice(&0x377f_0682u32.to_be_bytes());
+        wal[0..4].copy_from_slice(&WAL_MAGIC_LE.to_be_bytes());
+        wal[8..12].copy_from_slice(&(PAGE_SIZE as u32).to_be_bytes());
         wal[16..20].copy_from_slice(&[1, 2, 3, 4]);
         wal[20..24].copy_from_slice(&[5, 6, 7, 8]);
+        let (h0, h1) = wal_checksum(&wal[..24], (0, 0), false);
+        wal[24..28].copy_from_slice(&h0.to_be_bytes());
+        wal[28..32].copy_from_slice(&h1.to_be_bytes());
+
         let changed: Vec<(usize, &[u8; PAGE_SIZE])> = upd_bytes
             .as_chunks::<PAGE_SIZE>()
             .0
@@ -553,6 +337,7 @@ mod tests {
             .enumerate()
             .filter(|(i, ch)| &orig_bytes[i * PAGE_SIZE..(i + 1) * PAGE_SIZE] != ch.as_slice())
             .collect();
+        let mut running = (h0, h1);
         for (idx, (pno, ch)) in changed.iter().enumerate() {
             let is_last = idx + 1 == changed.len();
             let mut fhdr = [0u8; WAL_FRAME_HEADER_SIZE];
@@ -562,24 +347,34 @@ mod tests {
             }
             fhdr[8..12].copy_from_slice(&[1, 2, 3, 4]);
             fhdr[12..16].copy_from_slice(&[5, 6, 7, 8]);
-            wal.extend_from_slice(&fhdr);
             let enc = encrypt_page(&enc_key, &mac_key, &salt, &iv, *pno as u32, ch)?;
+            running = wal_checksum(&fhdr[0..8], running, false);
+            running = wal_checksum(&enc, running, false);
+            fhdr[16..20].copy_from_slice(&running.0.to_be_bytes());
+            fhdr[20..24].copy_from_slice(&running.1.to_be_bytes());
+            wal.extend_from_slice(&fhdr);
             wal.extend_from_slice(&enc);
         }
-        // Append an uncommitted partial transaction frame (commit_size = 0) with bogus data:
-        // Phase 1 must exclude it!
+        // Append an uncommitted partial transaction frame (commit_size = 0) with bogus encrypted data:
+        // VFS WAL scan must exclude it!
         let mut uncomm_hdr = [0u8; WAL_FRAME_HEADER_SIZE];
         uncomm_hdr[0..4].copy_from_slice(&2u32.to_be_bytes());
         uncomm_hdr[8..12].copy_from_slice(&[1, 2, 3, 4]);
         uncomm_hdr[12..16].copy_from_slice(&[5, 6, 7, 8]);
+        let bogus_page = [0xFFu8; PAGE_SIZE];
+        let u_cksum = wal_checksum(
+            &bogus_page,
+            wal_checksum(&uncomm_hdr[0..8], running, false),
+            false,
+        );
+        uncomm_hdr[16..20].copy_from_slice(&u_cksum.0.to_be_bytes());
+        uncomm_hdr[20..24].copy_from_slice(&u_cksum.1.to_be_bytes());
         wal.extend_from_slice(&uncomm_hdr);
-        wal.extend_from_slice(&[0xFFu8; PAGE_SIZE]);
+        wal.extend_from_slice(&bogus_page);
 
         fs::write(format!("{}-wal", enc_db_path.display()), &wal)?;
 
-        let work = tempfile::tempdir()?;
-        let dec_path = decrypt_db_with_wal(&enc_db_path, &raw_key, &mut cache, work.path())?;
-        let conn = Connection::open(&dec_path)?;
+        let conn = open_decrypted_db_ro(&enc_db_path, &raw_key, &mut cache)?;
         let val: String = conn.query_row("SELECT val FROM items WHERE id = 1", [], |r| r.get(0))?;
         assert_eq!(val, "after_wal_commit");
         Ok(())

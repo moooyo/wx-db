@@ -14,7 +14,7 @@ pub mod spool;
 pub mod wal_btree;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -244,11 +244,18 @@ pub fn doctor_with_key_cache(
     let mut decrypted = 0usize;
     let mut errors = Vec::new();
     for s in &shards {
-        // Pure-in-memory WalDbReader verifies SQLCipher key, page-0 HMAC, SQLite header,
-        // committed WAL frames, and sqlite_master B-tree with ZERO temp disk writes!
-        match wal_btree::WalDbReader::open(s, raw_key, cache, None) {
-            Ok(reader) => {
-                if reader.schemas().is_empty() {
+        // Read-only SQLCipher VFS verifies SQLCipher key, page-0 HMAC, SQLite header,
+        // committed WAL frames, and sqlite_master with ZERO temp disk writes.
+        match crypto::open_decrypted_db_ro(s, raw_key, cache) {
+            Ok(conn) => {
+                let table_count: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM sqlite_master WHERE type = 'table'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                if table_count == 0 {
                     errors.push(format!("{}: sqlite_master returned 0 tables", s.display()));
                 } else {
                     decrypted += 1;
@@ -275,34 +282,6 @@ pub struct CollectReport {
     pub shards_scanned: usize,
     pub shards_skipped: usize,
     pub batch_file: Option<String>,
-}
-
-/// Collect into the plain-file Mac spool (`state.json` + `outbox/*.jsonl` + `staged/<xx>/<sha256>`).
-pub fn collect_to_spool(
-    wechat_dir: &Path,
-    wxid: &str,
-    raw_key: &[u8; 32],
-    spool_dir: &Path,
-    since_ts: Option<i64>,
-) -> Result<CollectReport> {
-    fs::create_dir_all(spool_dir)?;
-    let _lock = lock_spool(spool_dir)?;
-    let state_path = spool_dir.join("state.json");
-    let state_existed = state_path.exists();
-    let mut state = CollectorState::load(&state_path)?;
-    let prev_state = state.clone();
-
-    let extracted = extract::extract_incremental(wechat_dir, wxid, raw_key, &mut state, since_ts)?;
-    let (blobs_staged, batch_file) = write_extracted_to_disk_spool(spool_dir, &extracted)?;
-
-    state.save_if_dirty(&state_path, Some(&prev_state), state_existed)?;
-    Ok(CollectReport {
-        records_extracted: extracted.records.len(),
-        blobs_staged,
-        shards_scanned: extracted.shards_scanned,
-        shards_skipped: extracted.shards_skipped,
-        batch_file,
-    })
 }
 
 /// Write extracted blobs and records into the plain-file disk spool (`staged/` + `outbox/`).
@@ -397,7 +376,7 @@ pub struct SyncReport {
 
 /// Mac -> Linux incremental sync over HTTPS/2 with zero-disk-write online delivery:
 /// 1. Drains any prior disk-spilled `outbox/*.jsonl` batches first (strict chronological order).
-/// 2. Extracts changed shards strictly in RAM via `WalDbReader` / in-memory SQLite.
+/// 2. Extracts changed shards strictly in RAM via read-only `wx-sqlcipher-vfs` (`open_decrypted_db_ro`).
 /// 3. Always delivers `(staged_blobs, records)` directly over HTTPS (`HttpSyncTransport`, which
 ///    deduplicates via `/api/sync/blobs/missing`, streams large blobs via resumable chunked
 ///    uploads, and inlines small missing blobs into `ingest-stream` with zero local `staged/` or
@@ -426,7 +405,7 @@ pub fn sync_to_remote(
 }
 
 /// Same as [`sync_to_remote`], reusing a caller-provided warm [`crypto::DerivedKeyCache`]
-/// (e.g. from the long-lived `watch` process) so PBKDF2-HMAC-SHA512 keys are never re-derived.
+/// so PBKDF2-HMAC-SHA512 keys are never re-derived.
 #[allow(clippy::too_many_arguments)]
 pub fn sync_to_remote_with_key_cache(
     wechat_dir: &Path,
@@ -438,9 +417,35 @@ pub fn sync_to_remote_with_key_cache(
     since_ts: Option<i64>,
     key_cache: &mut crypto::DerivedKeyCache,
 ) -> Result<SyncReport> {
+    let mut transport = spool::HttpSyncTransport::new(server_url, sync_token)?;
+    sync_to_remote_with_transport(
+        wechat_dir,
+        wxid,
+        raw_key,
+        spool_dir,
+        &mut transport,
+        since_ts,
+        key_cache,
+        None,
+    )
+}
+
+/// Same as [`sync_to_remote_with_key_cache`], reusing an already-pooled [`spool::HttpSyncTransport`]
+/// (e.g. from the long-lived `watch` process) and optionally advancing gap-free `state.json` cursors
+/// already delivered by the realtime watcher so steady-state catch-up skips redundant work.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_to_remote_with_transport(
+    wechat_dir: &Path,
+    wxid: &str,
+    raw_key: &[u8; 32],
+    spool_dir: &Path,
+    transport: &mut spool::HttpSyncTransport,
+    since_ts: Option<i64>,
+    key_cache: &mut crypto::DerivedKeyCache,
+    realtime_cursors: Option<&HashMap<String, (i64, TableCursor)>>,
+) -> Result<SyncReport> {
     use spool::SpoolTransport as _;
 
-    let mut transport = spool::HttpSyncTransport::new(server_url, sync_token)?;
     fs::create_dir_all(spool_dir)?;
 
     // Drain any previously spilled disk batches first to preserve chronological ordering.
@@ -452,6 +457,12 @@ pub fn sync_to_remote_with_key_cache(
     let state_existed = state_path.exists();
     let mut state = CollectorState::load(&state_path)?;
     let prev_state = state.clone();
+
+    if since_ts.is_none() {
+        if let Some(rt_cursors) = realtime_cursors {
+            apply_realtime_cursors(&mut state, rt_cursors);
+        }
+    }
 
     let extracted = extract::extract_incremental_with_key_cache(
         wechat_dir, wxid, raw_key, &mut state, since_ts, key_cache,
@@ -500,6 +511,30 @@ pub fn sync_to_remote_with_key_cache(
             Err(http_err.context(
                 "HTTPS sync failed; persisted batch to local disk spool for retry",
             ))
+        }
+    }
+}
+
+/// Advance `state.cursors` using confirmed realtime cursors ONLY when `state.json` is already
+/// caught up to the watcher's startup high-water mark (`existing.max_local_id >= startup_hw`),
+/// guaranteeing zero skipped offline messages while avoiding redundant re-extraction in steady state.
+pub(crate) fn apply_realtime_cursors(
+    state: &mut CollectorState,
+    realtime_cursors: &HashMap<String, (i64, TableCursor)>,
+) {
+    for (cursor_key, (startup_hw, rt_cur)) in realtime_cursors {
+        if let Some(existing) = state.cursors.get_mut(cursor_key) {
+            if existing.max_local_id >= *startup_hw {
+                if (rt_cur.last_sort_seq, rt_cur.last_local_id)
+                    > (existing.last_sort_seq, existing.last_local_id)
+                {
+                    existing.last_sort_seq = rt_cur.last_sort_seq;
+                    existing.last_local_id = rt_cur.last_local_id;
+                }
+                if rt_cur.max_local_id > existing.max_local_id {
+                    existing.max_local_id = rt_cur.max_local_id;
+                }
+            }
         }
     }
 }
@@ -604,5 +639,77 @@ mod sync_validation_tests {
         let reloaded = CollectorState::load(&state_path)?;
         assert_eq!(reloaded, st);
         Ok(())
+    }
+
+    #[test]
+    fn apply_realtime_cursors_advances_only_when_provably_gap_free() {
+        let mut st = CollectorState::default();
+        // 1. Steady-state table: state.json caught up to startup_hw=200 -> advances cleanly to 250.
+        st.cursors.insert(
+            "message_0.db:Msg_steady".into(),
+            TableCursor {
+                last_sort_seq: 2000,
+                last_local_id: 200,
+                max_local_id: 200,
+            },
+        );
+        // 2. Offline-gap table: state.json is at 100 while watch started at 200 -> MUST NOT advance!
+        st.cursors.insert(
+            "message_0.db:Msg_gap".into(),
+            TableCursor {
+                last_sort_seq: 1000,
+                last_local_id: 100,
+                max_local_id: 100,
+            },
+        );
+
+        let mut rt = HashMap::new();
+        rt.insert(
+            "message_0.db:Msg_steady".into(),
+            (
+                200,
+                TableCursor {
+                    last_sort_seq: 2500,
+                    last_local_id: 250,
+                    max_local_id: 250,
+                },
+            ),
+        );
+        rt.insert(
+            "message_0.db:Msg_gap".into(),
+            (
+                200,
+                TableCursor {
+                    last_sort_seq: 2100,
+                    last_local_id: 210,
+                    max_local_id: 210,
+                },
+            ),
+        );
+        // 3. Uninitialized table (absent from state.json) -> MUST NOT be inserted!
+        rt.insert(
+            "message_0.db:Msg_new".into(),
+            (
+                0,
+                TableCursor {
+                    last_sort_seq: 100,
+                    last_local_id: 5,
+                    max_local_id: 5,
+                },
+            ),
+        );
+
+        apply_realtime_cursors(&mut st, &rt);
+
+        assert_eq!(st.cursors["message_0.db:Msg_steady"].max_local_id, 250);
+        assert_eq!(st.cursors["message_0.db:Msg_steady"].last_sort_seq, 2500);
+        assert_eq!(
+            st.cursors["message_0.db:Msg_gap"].max_local_id, 100,
+            "must never skip offline gap between state.json and watch startup"
+        );
+        assert!(
+            !st.cursors.contains_key("message_0.db:Msg_new"),
+            "must not synthesize cursor for table never backfilled by sync"
+        );
     }
 }

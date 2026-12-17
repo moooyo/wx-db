@@ -39,6 +39,7 @@ use crate::wechat::{
 
 const MISSING_QUERY_CHUNK: usize = 2_000;
 const ZSTD_BATCH_COMPRESS_MIN_BYTES: usize = 4 * 1024;
+const HTTP_RETRY_BACKOFFS_MS: [u64; 3] = [300, 1_000, 2_500];
 
 /// Configuration for [`MemorySpool`].
 #[derive(Debug, Clone)]
@@ -112,8 +113,8 @@ pub trait SpoolTransport {
     fn deliver_disk_spool(&mut self, spool_dir: &Path) -> Result<usize>;
 }
 
-/// Detached delivery unit executed asynchronously (e.g. inside `tokio::task::spawn_blocking`)
-/// so slow SSH/rsync pushes never pause real-time 250ms WAL polling or `SIGTERM` handling.
+/// Detached delivery unit executed asynchronously so slow HTTPS/2 pushes never pause real-time
+/// 250ms WAL polling or `SIGTERM` handling.
 #[derive(Clone)]
 pub struct PendingDelivery {
     pub drain_disk: bool,
@@ -124,44 +125,12 @@ pub struct PendingDelivery {
     pub had_urgent_recall: bool,
 }
 
-/// Outcome returned by [`execute_delivery`] and fed back into [`MemorySpool::complete_delivery`].
+/// Outcome returned by [`execute_delivery_async`] and fed back into [`MemorySpool::complete_delivery`].
 pub struct DeliveryResult {
     pub disk_batches_delivered: usize,
     pub disk_error: Option<String>,
     pub mem_delivered: bool,
     pub mem_error: Option<String>,
-}
-
-/// Execute a detached [`PendingDelivery`] synchronously on a blocking worker thread.
-pub fn execute_delivery<T: SpoolTransport>(
-    transport: &mut T,
-    delivery: &PendingDelivery,
-) -> DeliveryResult {
-    let mut res = DeliveryResult {
-        disk_batches_delivered: 0,
-        disk_error: None,
-        mem_delivered: false,
-        mem_error: None,
-    };
-
-    if delivery.drain_disk {
-        match transport.deliver_disk_spool(&delivery.spool_dir) {
-            Ok(n) => res.disk_batches_delivered = n,
-            Err(e) => {
-                res.disk_error = Some(e.to_string());
-                return res;
-            }
-        }
-    }
-
-    if !delivery.records_json.is_empty() || !delivery.blobs.is_empty() {
-        match transport.deliver_memory_batch_raw(&delivery.blobs, &delivery.records_json) {
-            Ok(()) => res.mem_delivered = true,
-            Err(e) => res.mem_error = Some(e.to_string()),
-        }
-    }
-
-    res
 }
 
 /// Execute a detached [`PendingDelivery`] natively on the caller's Tokio runtime without
@@ -416,10 +385,7 @@ impl MemorySpool {
         delivery.records_json.append(&mut self.records);
         self.records = delivery.records_json;
         for (sha, bytes) in delivery.blobs {
-            if !self.blobs.contains_key(&sha) {
-                self.mem_bytes = self.mem_bytes.saturating_add(bytes.len());
-                self.blobs.insert(sha, bytes);
-            }
+            self.blobs.entry(sha).or_insert(bytes);
         }
         let rec_sum: usize = self.records.iter().map(Vec::len).sum();
         let blob_sum: usize = self.blobs.values().map(Vec::len).sum();
@@ -428,8 +394,7 @@ impl MemorySpool {
         self.has_urgent_recall |= delivery.had_urgent_recall;
     }
 
-    /// Synchronous convenience flush (calls [`take_delivery`] + [`execute_delivery`] +
-    /// [`complete_delivery`]).
+    /// Synchronous convenience flush (`take_delivery` -> transport delivery -> `complete_delivery`).
     pub fn flush<T: SpoolTransport + ?Sized>(
         &mut self,
         transport: &mut T,
@@ -466,26 +431,11 @@ impl MemorySpool {
     /// Requeue an uncompleted (e.g., timed-out on SIGTERM) [`PendingDelivery`] ahead of newer
     /// RAM arrivals so subsequent `spill_to_disk` persists it durably without losing recalls/media.
     pub fn requeue_delivery_ref(&mut self, delivery: &PendingDelivery, now_ms: i64) {
-        if delivery.records_json.is_empty() && delivery.blobs.is_empty() {
-            return;
-        }
-        let mut combined = delivery.records_json.clone();
-        combined.append(&mut self.records);
-        self.records = combined;
-        for (sha, bytes) in &delivery.blobs {
-            if !self.blobs.contains_key(sha) {
-                self.blobs.insert(sha.clone(), bytes.clone());
-            }
-        }
-        let rec_sum: usize = self.records.iter().map(Vec::len).sum();
-        let blob_sum: usize = self.blobs.values().map(Vec::len).sum();
-        self.mem_bytes = rec_sum.saturating_add(blob_sum);
-        self.oldest_pending_ms = Some(self.oldest_pending_ms.unwrap_or(now_ms));
-        self.has_urgent_recall |= delivery.had_urgent_recall;
+        self.requeue_front(delivery.clone(), now_ms);
     }
 
     /// Fast signal-safe shutdown: spill any buffered RAM records/blobs directly to local disk
-    /// without blocking on a fresh SSH round-trip so short SIGTERM grace periods always complete.
+    /// without blocking on a fresh network round-trip so short SIGTERM grace periods always complete.
     pub fn shutdown_spill_only(&mut self, now_ms: i64) -> Result<FlushOutcome> {
         let mut out = FlushOutcome::default();
         if !self.records.is_empty() || !self.blobs.is_empty() {
@@ -546,7 +496,7 @@ impl MemorySpool {
 
         if !self.records.is_empty() {
             let batch_path = outbox_dir.join(format!(
-                "batch-{}-{}-{}.jsonl",
+                "batch-{}-{}-{:06}.jsonl",
                 now_ms,
                 std::process::id(),
                 self.spills_total
@@ -741,6 +691,55 @@ impl HttpSyncTransport {
         }
     }
 
+    fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+        matches!(
+            status,
+            reqwest::StatusCode::TOO_MANY_REQUESTS
+                | reqwest::StatusCode::BAD_GATEWAY
+                | reqwest::StatusCode::SERVICE_UNAVAILABLE
+                | reqwest::StatusCode::GATEWAY_TIMEOUT
+        )
+    }
+
+    fn is_retryable_error(err: &reqwest::Error) -> bool {
+        err.is_timeout() || err.is_connect() || err.is_request() || err.is_body()
+    }
+
+    /// Execute an idempotent HTTP request with bounded exponential backoff (`300ms`, `1000ms`,
+    /// `2500ms`) for transient network errors and HTTP `429`/`502`/`503`/`504`.
+    async fn send_with_retry<F, Fut>(label: &str, mut make_req: F) -> Result<reqwest::Response>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<reqwest::RequestBuilder>>,
+    {
+        for backoff_ms in HTTP_RETRY_BACKOFFS_MS
+            .into_iter()
+            .map(Some)
+            .chain(std::iter::once(None))
+        {
+            let req = make_req().await?;
+            match req.send().await {
+                Ok(resp) => {
+                    if let Some(delay) = backoff_ms.filter(|_| Self::is_retryable_status(resp.status()))
+                    {
+                        let _ = resp.bytes().await;
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                        continue;
+                    }
+                    return Ok(resp);
+                }
+                Err(err) => {
+                    if let Some(delay) = backoff_ms.filter(|_| Self::is_retryable_error(&err)) {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                        continue;
+                    }
+                    return Err(err).with_context(|| format!("{label} failed"));
+                }
+            }
+        }
+        unreachable!("iterator always terminates with None and returns")
+    }
+
     async fn check_status(resp: reqwest::Response, label: &str) -> Result<reqwest::Response> {
         let status = resp.status();
         if status.is_success() {
@@ -771,12 +770,12 @@ impl HttpSyncTransport {
         let mut out = Vec::new();
         let url = format!("{}/api/sync/attachments/upgrade-targets", self.base_url);
         for chunk in targets.chunks(128) {
-            let resp = self
-                .auth(self.client.post(&url))
-                .json(&serde_json::json!({ "targets": chunk }))
-                .send()
-                .await
-                .with_context(|| format!("POST {url} failed"))?;
+            let body = serde_json::json!({ "targets": chunk });
+            let resp = Self::send_with_retry(&format!("POST {url}"), || {
+                let req = self.auth(self.client.post(&url)).json(&body);
+                async move { Ok(req) }
+            })
+            .await?;
             let resp =
                 Self::check_status(resp, "POST /api/sync/attachments/upgrade-targets").await?;
             let parsed: UpgradeTargetsResp = resp
@@ -795,12 +794,12 @@ impl HttpSyncTransport {
         let mut missing = HashSet::new();
         let url = format!("{}/api/sync/blobs/missing", self.base_url);
         for chunk in shas.chunks(MISSING_QUERY_CHUNK) {
-            let resp = self
-                .auth(self.client.post(&url))
-                .json(&serde_json::json!({ "sha256": chunk }))
-                .send()
-                .await
-                .with_context(|| format!("POST {url} failed"))?;
+            let body = serde_json::json!({ "sha256": chunk });
+            let resp = Self::send_with_retry(&format!("POST {url}"), || {
+                let req = self.auth(self.client.post(&url)).json(&body);
+                async move { Ok(req) }
+            })
+            .await?;
             let resp = Self::check_status(resp, "POST /api/sync/blobs/missing").await?;
             let parsed: MissingBlobsResp = resp
                 .json()
@@ -813,13 +812,14 @@ impl HttpSyncTransport {
 
     async fn upload_blob_put_bytes_async(&self, sha256: &str, data: Vec<u8>) -> Result<()> {
         let url = format!("{}/api/sync/blobs/{sha256}", self.base_url);
-        let resp = self
-            .auth(self.client.put(&url))
-            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-            .body(data)
-            .send()
-            .await
-            .with_context(|| format!("PUT {url} failed"))?;
+        let resp = Self::send_with_retry(&format!("PUT {url}"), || {
+            let req = self
+                .auth(self.client.put(&url))
+                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                .body(data.clone());
+            async move { Ok(req) }
+        })
+        .await?;
         Self::check_status(resp, "PUT /api/sync/blobs/{sha256}").await?;
         Ok(())
     }
@@ -831,19 +831,19 @@ impl HttpSyncTransport {
         size: u64,
     ) -> Result<()> {
         let url = format!("{}/api/sync/blobs/{sha256}", self.base_url);
-        let file = tokio::fs::File::open(path)
-            .await
-            .with_context(|| format!("failed to open staged blob {}", path.display()))?;
-        let stream = tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024);
-        let body = reqwest::Body::wrap_stream(stream);
-        let resp = self
-            .auth(self.client.put(&url))
-            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-            .header(reqwest::header::CONTENT_LENGTH, size)
-            .body(body)
-            .send()
-            .await
-            .with_context(|| format!("PUT {url} failed"))?;
+        let resp = Self::send_with_retry(&format!("PUT {url}"), || async {
+            let file = tokio::fs::File::open(path)
+                .await
+                .with_context(|| format!("failed to open staged blob {}", path.display()))?;
+            let stream = tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024);
+            let body = reqwest::Body::wrap_stream(stream);
+            Ok(self
+                .auth(self.client.put(&url))
+                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                .header(reqwest::header::CONTENT_LENGTH, size)
+                .body(body))
+        })
+        .await?;
         Self::check_status(resp, "PUT /api/sync/blobs/{sha256}").await?;
         Ok(())
     }
@@ -854,15 +854,15 @@ impl HttpSyncTransport {
         total_bytes: u64,
     ) -> Result<UploadInitResp> {
         let url = format!("{}/api/sync/uploads", self.base_url);
-        let resp = self
-            .auth(self.client.post(&url))
-            .json(&serde_json::json!({
-                "sha256": sha256,
-                "total_bytes": total_bytes,
-            }))
-            .send()
-            .await
-            .with_context(|| format!("POST {url} failed"))?;
+        let body = serde_json::json!({
+            "sha256": sha256,
+            "total_bytes": total_bytes,
+        });
+        let resp = Self::send_with_retry(&format!("POST {url}"), || {
+            let req = self.auth(self.client.post(&url)).json(&body);
+            async move { Ok(req) }
+        })
+        .await?;
         let resp = Self::check_status(resp, "POST /api/sync/uploads").await?;
         resp.json()
             .await
@@ -877,15 +877,17 @@ impl HttpSyncTransport {
     ) -> Result<std::result::Result<u64, u64>> {
         let url = format!("{}/api/sync/uploads/{sha256}", self.base_url);
         let chunk_sha = sha256_bytes(&chunk);
-        let resp = self
-            .auth(self.client.patch(&url))
-            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-            .header("X-Upload-Offset", offset.to_string())
-            .header("X-Chunk-Sha256", chunk_sha)
-            .body(chunk)
-            .send()
-            .await
-            .with_context(|| format!("PATCH {url} failed"))?;
+        let offset_str = offset.to_string();
+        let resp = Self::send_with_retry(&format!("PATCH {url}"), || {
+            let req = self
+                .auth(self.client.patch(&url))
+                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                .header("X-Upload-Offset", &offset_str)
+                .header("X-Chunk-Sha256", &chunk_sha)
+                .body(chunk.clone());
+            async move { Ok(req) }
+        })
+        .await?;
         if resp.status() == reqwest::StatusCode::CONFLICT {
             let parsed: UploadConflictResp = resp
                 .json()
@@ -903,11 +905,11 @@ impl HttpSyncTransport {
 
     async fn complete_chunked_upload_async(&self, sha256: &str) -> Result<()> {
         let url = format!("{}/api/sync/uploads/{sha256}/complete", self.base_url);
-        let resp = self
-            .auth(self.client.post(&url))
-            .send()
-            .await
-            .with_context(|| format!("POST {url} failed"))?;
+        let resp = Self::send_with_retry(&format!("POST {url}"), || {
+            let req = self.auth(self.client.post(&url));
+            async move { Ok(req) }
+        })
+        .await?;
         Self::check_status(resp, "POST /api/sync/uploads/{sha256}/complete").await?;
         Ok(())
     }
@@ -995,33 +997,23 @@ impl HttpSyncTransport {
         }
         let mut wire = Vec::with_capacity(wire_cap);
         write_ingest_stream_refs(&mut wire, blobs, records_json)?;
+        let (payload, is_zstd) = maybe_compress_zstd(wire, 1);
         let mut url = format!("{}/api/sync/ingest-stream", self.base_url);
         if self.no_index {
             url.push_str("?no_index=1");
         }
-        let mut req = self.auth(self.client.post(&url)).header(
-            reqwest::header::CONTENT_TYPE,
-            "application/vnd.wx-db.ingest-stream",
-        );
-        if wire.len() >= ZSTD_BATCH_COMPRESS_MIN_BYTES {
-            if let Ok(compressed) = zstd::bulk::compress(&wire, 1) {
-                if compressed.len() < wire.len() {
-                    req = req
-                        .header(reqwest::header::CONTENT_ENCODING, "zstd")
-                        .body(compressed);
-                } else {
-                    req = req.body(wire);
-                }
-            } else {
-                req = req.body(wire);
+        let resp = Self::send_with_retry(&format!("POST {url}"), || {
+            let mut req = self.auth(self.client.post(&url)).header(
+                reqwest::header::CONTENT_TYPE,
+                "application/vnd.wx-db.ingest-stream",
+            );
+            if is_zstd {
+                req = req.header(reqwest::header::CONTENT_ENCODING, "zstd");
             }
-        } else {
-            req = req.body(wire);
-        }
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("POST {url} failed"))?;
+            let req = req.body(payload.clone());
+            async move { Ok(req) }
+        })
+        .await?;
         let resp = Self::check_status(resp, "POST /api/sync/ingest-stream").await?;
         resp.json()
             .await
@@ -1031,32 +1023,22 @@ impl HttpSyncTransport {
     async fn post_jsonl_batch_file_async(&self, batch_path: &Path) -> Result<()> {
         let raw = fs::read(batch_path)
             .with_context(|| format!("failed to read outbox batch {}", batch_path.display()))?;
+        let (payload, is_zstd) = maybe_compress_zstd(raw, 3);
         let mut url = format!("{}/api/sync/batch", self.base_url);
         if self.no_index {
             url.push_str("?no_index=1");
         }
-        let mut req = self
-            .auth(self.client.post(&url))
-            .header(reqwest::header::CONTENT_TYPE, "application/x-ndjson");
-        if raw.len() >= ZSTD_BATCH_COMPRESS_MIN_BYTES {
-            if let Ok(compressed) = zstd::bulk::compress(&raw, 3) {
-                if compressed.len() < raw.len() {
-                    req = req
-                        .header(reqwest::header::CONTENT_ENCODING, "zstd")
-                        .body(compressed);
-                } else {
-                    req = req.body(raw);
-                }
-            } else {
-                req = req.body(raw);
+        let resp = Self::send_with_retry(&format!("POST {url}"), || {
+            let mut req = self
+                .auth(self.client.post(&url))
+                .header(reqwest::header::CONTENT_TYPE, "application/x-ndjson");
+            if is_zstd {
+                req = req.header(reqwest::header::CONTENT_ENCODING, "zstd");
             }
-        } else {
-            req = req.body(raw);
-        }
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("POST {url} failed"))?;
+            let req = req.body(payload.clone());
+            async move { Ok(req) }
+        })
+        .await?;
         Self::check_status(resp, "POST /api/sync/batch").await?;
         Ok(())
     }
@@ -1206,6 +1188,19 @@ impl SpoolTransport for HttpSyncTransport {
     fn deliver_disk_spool(&mut self, spool_dir: &Path) -> Result<usize> {
         self.run_async(self.deliver_disk_spool_async(spool_dir))
     }
+}
+
+/// Compress `raw` with zstd at `level` when it meets the minimum size threshold and actually
+/// shrinks the payload. Returns `(payload, is_zstd)`.
+fn maybe_compress_zstd(raw: Vec<u8>, level: i32) -> (Vec<u8>, bool) {
+    if raw.len() >= ZSTD_BATCH_COMPRESS_MIN_BYTES {
+        if let Ok(compressed) = zstd::bulk::compress(&raw, level) {
+            if compressed.len() < raw.len() {
+                return (compressed, true);
+            }
+        }
+    }
+    (raw, false)
 }
 
 fn disk_outbox_has_batches(spool_dir: &Path) -> bool {
@@ -1461,7 +1456,7 @@ mod tests {
         blobs.insert(ev.blobs[0].sha256.clone(), ev.blobs[0].data.clone());
         let mut wire = Vec::new();
         write_ingest_stream(&mut wire, &blobs, &[ev.record])?;
-        // Chop off the terminating `E\n` to simulate mid-pipe SSH disconnect!
+        // Chop off the terminating `E\n` to simulate a mid-stream network disconnect!
         wire.truncate(wire.len() - 2);
 
         let err = ingest_stream_from_reader(&wire[..], &mut db, true);
@@ -1494,10 +1489,10 @@ mod tests {
         )?;
         spool.push_event(sample_event(10, RealtimeEventKind::Recall, None), 1_050)?;
         let inflight = spool.take_delivery(1_050, true).expect("inflight batch");
-        // Newer event arrives in RAM while inflight is stuck in SSH.
+        // Newer event arrives in RAM while inflight is stuck in network delivery.
         spool.push_event(sample_event(11, RealtimeEventKind::Message, None), 1_100)?;
 
-        // Simulate SIGTERM timeout: requeue inflight ref and spill directly without SSH.
+        // Simulate SIGTERM timeout: requeue inflight ref and spill directly without network I/O.
         spool.requeue_delivery_ref(&inflight, 2_000);
         let outcome = spool.shutdown_spill_only(2_000)?;
         assert!(outcome.spilled_to_disk);
@@ -1518,6 +1513,88 @@ mod tests {
             |r| r.get(0),
         )?;
         assert_eq!(recalled, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn spill_batch_filenames_are_zero_padded_for_chronological_sort() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let spool_dir = tmp.path().join("spool");
+        let mut spool = MemorySpool::new(MemorySpoolConfig::new(&spool_dir));
+        for i in 0..12i64 {
+            spool.push_event(sample_event(i, RealtimeEventKind::Message, None), 5_000)?;
+            spool.spill_to_disk(5_000)?;
+        }
+        let mut names: Vec<String> = fs::read_dir(spool_dir.join("outbox"))?
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names.len(), 12);
+        assert!(names[0].ends_with("-000000.jsonl"));
+        assert!(names[9].ends_with("-000009.jsonl"));
+        assert!(names[10].ends_with("-000010.jsonl"));
+        assert!(names[11].ends_with("-000011.jsonl"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_sync_transport_retries_transient_503_and_fails_fast_on_401() -> Result<()> {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Server returns 503 twice, then 200 OK on 3rd attempt.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let n = hits_srv.fetch_add(1, Ordering::SeqCst);
+                let resp = if n < 2 {
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"missing\":[]}"
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let tx = HttpSyncTransport::new(&format!("http://{addr}"), "tok")?;
+        let missing = tx.check_missing_blobs_async(&["a".repeat(64)]).await?;
+        assert!(missing.is_empty());
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        let _ = srv.await;
+
+        // 2. Non-retryable 401 fails immediately on attempt 1 without retrying.
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr2 = listener2.local_addr()?;
+        let hits2 = Arc::new(AtomicUsize::new(0));
+        let hits2_srv = Arc::clone(&hits2);
+        let srv2 = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener2.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                hits2_srv.fetch_add(1, Ordering::SeqCst);
+                let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let tx2 = HttpSyncTransport::new(&format!("http://{addr2}"), "bad")?;
+        let err = tx2.check_missing_blobs_async(&["a".repeat(64)]).await;
+        assert!(err.is_err());
+        assert_eq!(hits2.load(Ordering::SeqCst), 1);
+        let _ = srv2.await;
         Ok(())
     }
 }

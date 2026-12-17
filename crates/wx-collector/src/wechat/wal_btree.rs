@@ -1,7 +1,8 @@
 //! Pure-Rust, zero-temp-file, on-demand SQLCipher 4.x / plaintext SQLite page reader,
 //! commit-ordered WAL tailer, and SQLite3 table B-tree parser.
 //!
-//! Designed for sub-second real-time WeChat capture:
+//! Dedicated exclusively to sub-second real-time WeChat WAL CDC (`realtime.rs`); all one-shot
+//! snapshot reads go through `wx-sqlcipher-vfs` (`crypto::open_decrypted_db_ro`):
 //! - Never copies `.db`/`.db-wal` to disk and never writes plaintext database files.
 //! - Derives each shard's PBKDF2-HMAC-SHA512 key once per 16-byte salt.
 //! - Reads only newly appended WAL frames on each poll, yielding commits in exact transaction order
@@ -18,12 +19,13 @@ use std::{
 };
 
 use anyhow::{bail, ensure, Context, Result};
+use wx_sqlcipher_vfs::{
+    parse_wal_header, scan_committed_wal, verify_wal_frame, WalFrameCheck, SQLITE_HEADER,
+    WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE,
+};
 
 use crate::wechat::crypto::{decrypt_page, DerivedKeyCache, PAGE_SIZE, SALT_SIZE};
 
-const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
-const WAL_HEADER_SIZE: usize = 32;
-const WAL_FRAME_HEADER_SIZE: usize = 24;
 const WAL_FRAME_SIZE: usize = WAL_FRAME_HEADER_SIZE + PAGE_SIZE;
 const WAL_READ_BUF_BYTES: usize = 64 * 1024;
 const PAGE_CACHE_CAPACITY: usize = 256;
@@ -467,34 +469,25 @@ impl WalDbReader {
                 return Ok(Vec::new());
             }
         }
-        let magic = u32::from_be_bytes(hdr[0..4].try_into().unwrap());
-        let big_endian_cksum = match magic {
-            0x377f_0682 => false,
-            0x377f_0683 => true,
-            _ => return Ok(Vec::new()),
+        let wal_hdr = match parse_wal_header(&hdr) {
+            Ok(Some(h)) => h,
+            Ok(None) => return Ok(Vec::new()),
+            Err(_) => {
+                // WAL header is mid-reset by writer; retry next tick.
+                self.wal_stamp = None;
+                return Ok(Vec::new());
+            }
         };
-        let hdr_cksum = wal_checksum(&hdr[..24], (0, 0), big_endian_cksum);
-        let stored_hdr_cksum = (
-            u32::from_be_bytes(hdr[24..28].try_into().unwrap()),
-            u32::from_be_bytes(hdr[28..32].try_into().unwrap()),
-        );
-        if hdr_cksum != stored_hdr_cksum {
-            // WAL header is mid-reset by writer; retry next tick.
-            self.wal_stamp = None;
-            return Ok(Vec::new());
-        }
 
-        let salt1: [u8; 4] = hdr[16..20].try_into().unwrap();
-        let salt2: [u8; 4] = hdr[20..24].try_into().unwrap();
-        let new_salt = (salt1, salt2);
+        let new_salt = (wal_hdr.salt1, wal_hdr.salt2);
 
         let mut checkpoint_reset = false;
         let total_frames = ((ws.size as usize) - WAL_HEADER_SIZE) / WAL_FRAME_SIZE;
         if self.wal_salt != Some(new_salt) || total_frames < self.last_committed_frame {
             checkpoint_reset = self.wal_salt.is_some() || db_changed;
             self.wal_salt = Some(new_salt);
-            self.wal_big_endian_cksum = big_endian_cksum;
-            self.last_frame_cksum = hdr_cksum;
+            self.wal_big_endian_cksum = wal_hdr.big_endian_cksum;
+            self.last_frame_cksum = wal_hdr.checksum;
             self.last_committed_frame = 0;
         }
 
@@ -533,47 +526,33 @@ impl WalDbReader {
                     clear_stamp_for_retry = true;
                     break;
                 }
-                let frame_salt1 = &frame_buf[8..12];
-                let frame_salt2 = &frame_buf[12..16];
-                if frame_salt1 != salt1 || frame_salt2 != salt2 {
-                    break;
-                }
+                let meta = match verify_wal_frame(&frame_buf, &wal_hdr, running_cksum) {
+                    WalFrameCheck::Valid(m) => m,
+                    WalFrameCheck::SaltMismatch => break,
+                    WalFrameCheck::ChecksumMismatch => {
+                        clear_stamp_for_retry = true;
+                        break;
+                    }
+                };
+                running_cksum = meta.checksum;
 
-                let pgno = u32::from_be_bytes(frame_buf[0..4].try_into().unwrap());
-                let commit_size = u32::from_be_bytes(frame_buf[4..8].try_into().unwrap());
-                let stored_s0 = u32::from_be_bytes(frame_buf[16..20].try_into().unwrap());
-                let stored_s1 = u32::from_be_bytes(frame_buf[20..24].try_into().unwrap());
-
-                let cksum_after_hdr =
-                    wal_checksum(&frame_buf[0..8], running_cksum, big_endian_cksum);
-                let cksum_after_page = wal_checksum(
-                    &frame_buf[WAL_FRAME_HEADER_SIZE..WAL_FRAME_SIZE],
-                    cksum_after_hdr,
-                    big_endian_cksum,
-                );
-                if cksum_after_page != (stored_s0, stored_s1) {
-                    clear_stamp_for_retry = true;
-                    break;
-                }
-                running_cksum = cksum_after_page;
-
-                if pgno == 0 {
+                if meta.pgno == 0 {
                     continue;
                 }
                 let raw_page: &[u8; PAGE_SIZE] = frame_buf[WAL_FRAME_HEADER_SIZE..WAL_FRAME_SIZE]
                     .try_into()
                     .unwrap();
-                let plain = match decrypt_with_crypto(crypto, pgno - 1, raw_page) {
+                let plain = match decrypt_with_crypto(crypto, meta.pgno - 1, raw_page) {
                     Ok(p) => Arc::new(p),
                     Err(_) => {
                         clear_stamp_for_retry = true;
                         break;
                     }
                 };
-                pending_pages.insert(pgno, (frame_idx, plain));
-                pending_changed.insert(pgno);
+                pending_pages.insert(meta.pgno, (frame_idx, plain));
+                pending_changed.insert(meta.pgno);
 
-                if commit_size > 0 {
+                if meta.commit_size > 0 {
                     committed_frame = frame_idx + 1;
                     committed_cksum = running_cksum;
                     commits.push(WalCommit {
@@ -618,14 +597,37 @@ impl WalDbReader {
             let offset = (WAL_HEADER_SIZE + frame_idx * WAL_FRAME_SIZE + WAL_FRAME_HEADER_SIZE)
                 as u64;
             let ino = self.wal_stamp.map(|s| s.ino).unwrap_or(0);
-            if let Some(wf) = self.ensure_wal_file(ino) {
+            let wal_res: Result<[u8; PAGE_SIZE]> = (|| {
+                let wf = self.ensure_wal_file(ino).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "WAL file unavailable while reading committed page {pgno} (frame {frame_idx})"
+                    )
+                })?;
                 let mut raw = [0u8; PAGE_SIZE];
-                if wf.seek(SeekFrom::Start(offset)).is_ok() && wf.read_exact(&mut raw).is_ok() {
-                    if let Ok(dec) = decrypt_with_crypto(crypto, pgno - 1, &raw) {
-                        let plain = Arc::new(dec);
-                        self.insert_page_cache(pgno, Arc::clone(&plain));
-                        return Ok(plain);
-                    }
+                wf.seek(SeekFrom::Start(offset)).with_context(|| {
+                    format!("failed to seek WAL frame {frame_idx} for page {pgno}")
+                })?;
+                wf.read_exact(&mut raw).with_context(|| {
+                    format!("failed to read WAL frame {frame_idx} for page {pgno}")
+                })?;
+                decrypt_with_crypto(crypto, pgno - 1, &raw).with_context(|| {
+                    format!("failed to decrypt WAL frame {frame_idx} for page {pgno}")
+                })
+            })();
+            match wal_res {
+                Ok(dec) => {
+                    let plain = Arc::new(dec);
+                    self.insert_page_cache(pgno, Arc::clone(&plain));
+                    return Ok(plain);
+                }
+                Err(err) => {
+                    // Never fall back silently to a stale base `.db` page when a committed WAL
+                    // frame cannot be read/decrypted (e.g. concurrent checkpoint/truncation):
+                    // invalidate stamps so the caller's retry poll observes the checkpoint cleanly.
+                    self.wal_stamp = None;
+                    self.db_stamp = None;
+                    self.wal_file = None;
+                    return Err(err.context(format!("WAL read failed for {}", self.wal_path.display())));
                 }
             }
         }
@@ -798,78 +800,22 @@ impl WalDbReader {
         if ws.size < WAL_HEADER_SIZE as u64 {
             return Ok(());
         }
-        let mut hdr = [0u8; WAL_HEADER_SIZE];
         let Some(wf) = self.ensure_wal_file(ws.ino) else {
             return Ok(());
         };
-        if wf.seek(SeekFrom::Start(0)).is_err() || wf.read_exact(&mut hdr).is_err() {
-            return Ok(());
-        }
-        let magic = u32::from_be_bytes(hdr[0..4].try_into().unwrap());
-        let big_endian_cksum = match magic {
-            0x377f_0682 => false,
-            0x377f_0683 => true,
-            _ => return Ok(()),
-        };
-        let hdr_cksum = wal_checksum(&hdr[..24], (0, 0), big_endian_cksum);
-        let stored_hdr_cksum = (
-            u32::from_be_bytes(hdr[24..28].try_into().unwrap()),
-            u32::from_be_bytes(hdr[28..32].try_into().unwrap()),
-        );
-        if hdr_cksum != stored_hdr_cksum {
-            self.wal_stamp = None;
-            return Ok(());
-        }
-        let salt1: [u8; 4] = hdr[16..20].try_into().unwrap();
-        let salt2: [u8; 4] = hdr[20..24].try_into().unwrap();
-        let total_frames = ((ws.size as usize) - WAL_HEADER_SIZE) / WAL_FRAME_SIZE;
-
-        let mut running_cksum = hdr_cksum;
-        let mut committed_frame = 0usize;
-        let mut committed_cksum = hdr_cksum;
-        let mut pending: Vec<(u32, usize)> = Vec::new();
-        let mut committed_index: HashMap<u32, usize> = HashMap::new();
-        let mut frame_buf = vec![0u8; WAL_FRAME_SIZE];
-        let mut buffered = BufReader::with_capacity(WAL_READ_BUF_BYTES, wf);
-
-        for frame_idx in 0..total_frames {
-            if buffered.read_exact(&mut frame_buf).is_err() {
-                break;
+        match scan_committed_wal(wf, PAGE_SIZE) {
+            Ok(Some(idx)) => {
+                self.wal_salt = Some((idx.header.salt1, idx.header.salt2));
+                self.wal_big_endian_cksum = idx.header.big_endian_cksum;
+                self.last_committed_frame = idx.committed_frames;
+                self.last_frame_cksum = idx.committed_cksum;
+                self.wal_frame_index = idx.page_frames;
             }
-            if frame_buf[8..12] != salt1 || frame_buf[12..16] != salt2 {
-                break;
-            }
-            let pgno = u32::from_be_bytes(frame_buf[0..4].try_into().unwrap());
-            let commit_size = u32::from_be_bytes(frame_buf[4..8].try_into().unwrap());
-            let stored_s0 = u32::from_be_bytes(frame_buf[16..20].try_into().unwrap());
-            let stored_s1 = u32::from_be_bytes(frame_buf[20..24].try_into().unwrap());
-            let c1 = wal_checksum(&frame_buf[0..8], running_cksum, big_endian_cksum);
-            let c2 = wal_checksum(
-                &frame_buf[WAL_FRAME_HEADER_SIZE..WAL_FRAME_SIZE],
-                c1,
-                big_endian_cksum,
-            );
-            if c2 != (stored_s0, stored_s1) {
-                break;
-            }
-            running_cksum = c2;
-            if pgno > 0 {
-                pending.push((pgno, frame_idx));
-            }
-            if commit_size > 0 {
-                committed_frame = frame_idx + 1;
-                committed_cksum = running_cksum;
-                for (p, idx) in pending.drain(..) {
-                    committed_index.insert(p, idx);
-                }
+            Ok(None) => {}
+            Err(_) => {
+                self.wal_stamp = None;
             }
         }
-
-        self.wal_salt = Some((salt1, salt2));
-        self.wal_big_endian_cksum = big_endian_cksum;
-        self.last_committed_frame = committed_frame;
-        self.last_frame_cksum = committed_cksum;
-        self.wal_frame_index = committed_index;
         Ok(())
     }
 
@@ -1279,27 +1225,6 @@ fn decode_record(payload: &[u8]) -> Result<Vec<SqlValue>> {
     Ok(values)
 }
 
-/// SQLite WAL cumulative checksum over 8-byte aligned slices.
-pub(crate) fn wal_checksum(data: &[u8], init: (u32, u32), big_endian: bool) -> (u32, u32) {
-    let (mut s0, mut s1) = init;
-    for chunk in data.as_chunks::<8>().0 {
-        let (x0, x1) = if big_endian {
-            (
-                u32::from_be_bytes(chunk[0..4].try_into().unwrap()),
-                u32::from_be_bytes(chunk[4..8].try_into().unwrap()),
-            )
-        } else {
-            (
-                u32::from_le_bytes(chunk[0..4].try_into().unwrap()),
-                u32::from_le_bytes(chunk[4..8].try_into().unwrap()),
-            )
-        };
-        s0 = s0.wrapping_add(x0).wrapping_add(s1);
-        s1 = s1.wrapping_add(x1).wrapping_add(s0);
-    }
-    (s0, s1)
-}
-
 /// Parse column names (in declaration order) and optional `INTEGER PRIMARY KEY` rowid-alias column
 /// index from a SQLite `CREATE TABLE` statement stored in `sqlite_master.sql`.
 fn parse_create_table_columns(sql: &str) -> (Vec<String>, Option<usize>) {
@@ -1411,6 +1336,7 @@ mod tests {
     use super::*;
     use crate::wechat::crypto::{create_reserved_sqlite_db, encrypt_page};
     use rusqlite::Connection;
+    use wx_sqlcipher_vfs::wal_checksum;
 
     #[test]
     fn tails_plaintext_sqlite_wal_commits_in_order_including_overflow_and_recall() -> Result<()> {
@@ -1751,6 +1677,46 @@ mod tests {
         let rows = reader.read_rightmost_leaf_rows(new_tbl)?;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].rowid, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn read_page_errors_instead_of_returning_stale_base_page_when_wal_truncated() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("stale_guard.db");
+        let conn = Connection::open(&db_path)?;
+        conn.execute_batch(
+            "PRAGMA page_size = 4096;
+             PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE Msg_t (local_id INTEGER PRIMARY KEY, body TEXT);
+             INSERT INTO Msg_t VALUES (1, 'base');
+             PRAGMA wal_checkpoint(TRUNCATE);
+             INSERT INTO Msg_t VALUES (2, 'wal_only');",
+        )?;
+
+        let mut cache = DerivedKeyCache::default();
+        let mut reader = WalDbReader::open(&db_path, &[0u8; 32], &mut cache, Some(&["Msg_"]))?;
+        let wal_pgno = reader
+            .wal_frame_index
+            .keys()
+            .copied()
+            .find(|&p| p != 1)
+            .expect("expected non-header page in WAL");
+        // Evict page from cache and truncate WAL underneath the reader to simulate concurrent checkpoint.
+        reader.page_cache.remove(&wal_pgno);
+        let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+        std::fs::write(&wal_path, [])?;
+
+        let err = reader.read_page(wal_pgno);
+        assert!(
+            err.is_err(),
+            "read_page must error instead of silently returning stale base .db page"
+        );
+        assert!(
+            reader.wal_stamp.is_none(),
+            "failed WAL read must invalidate wal_stamp so next poll recovers cleanly"
+        );
         Ok(())
     }
 }
