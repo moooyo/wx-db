@@ -1,0 +1,9 @@
+# Builder-only Compose override. Use exclusively on a dedicated build host or local dev machine:
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml build
+# Never copy or invoke this file on production runtime hosts.
+services:
+  wx-db:
+    build: .
+
+  wx-db-enrich:
+    build: ./ops/enrich-sidecar

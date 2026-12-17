@@ -1,7 +1,9 @@
+# Production runtime compose file (no `build:` directives so production hosts never
+# run local Cargo/Docker builds). Build images on a dedicated Linux builder host via
+# `ops/deploy-remote.sh` or `docker compose -f docker-compose.yml -f docker-compose.build.yml build`.
 services:
   wx-db:
-    build: .
-    image: wx-db:latest
+    image: ${WX_DB_IMAGE:-wx-db:latest}
     container_name: wx-db
     restart: unless-stopped
     security_opt:
@@ -28,8 +30,7 @@ services:
     command: ["web", "--bind", "0.0.0.0:8787"]
 
   wx-db-enrich:
-    build: ./ops/enrich-sidecar
-    image: wx-db-enrich:latest
+    image: ${WX_DB_ENRICH_IMAGE:-wx-db-enrich:latest}
     container_name: wx-db-enrich
     restart: unless-stopped
     security_opt:

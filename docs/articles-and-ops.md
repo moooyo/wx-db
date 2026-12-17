@@ -117,3 +117,21 @@ Because `wx-db` supports genuine owner deletion across both primary storage and 
 | **Linux** | `systemd timer` | `ionice -c3 wx-db verify` | Monthly | Any missing or corrupt original detected |
 | **Linux** | `systemd timer` | `restic check --read-data-subset=5%` | Weekly | Restic repository integrity error |
 | **Linux** | `systemd service` (optional) | `wx-db web --bind 127.0.0.1:8787` | On demand / loopback | None (read-only UI; never blocks intake or backup) |
+
+---
+
+## 5. Offloaded Production Docker Builds & Deployment
+
+Production runtime hosts should **never** run `cargo build --release` or `docker compose build` directly: Rust release builds cause sharp RAM/CPU spikes and heavy Docker layer/build-cache churn on production disks.
+
+- **`docker-compose.yml` is runtime-only:** It references prebuilt image tags (`${WX_DB_IMAGE:-wx-db:latest}`, `${WX_DB_ENRICH_IMAGE:-wx-db-enrich:latest}`) and omits `build:` directives so production `docker compose up -d` can never trigger local compilation.
+- **`docker-compose.build.yml` is builder-only:** Use `-f docker-compose.yml -f docker-compose.build.yml build` only on a dedicated Linux builder host or local dev machine.
+- **Standard release command (`ops/deploy-remote.sh`):** Builds from a clean `git archive` on `BUILD_HOST`, streams the image via `docker save | gzip -1` → `gunzip | docker load` directly to `DEPLOY_HOST`, and recreates the service with `docker compose up -d --no-build`:
+  ```sh
+  BUILD_HOST=<builder-ssh-alias> \
+  DEPLOY_HOST=<runtime-ssh-alias> \
+  DEPLOY_DIR=/path/to/compose \
+    ops/deploy-remote.sh --ref HEAD
+  ```
+  Pass `--with-enrich` to also rebuild and ship the `wx-db-enrich` sidecar image, or `--dry-run` to inspect the release steps without executing remote changes.
+
