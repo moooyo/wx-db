@@ -590,6 +590,10 @@ impl SearchReader {
         Ok(())
     }
 
+    pub fn segment_stats(&self) -> lexical::SegmentStats {
+        self.messages.segment_stats()
+    }
+
     pub fn search_messages(
         &self,
         db: &ArchiveDb,

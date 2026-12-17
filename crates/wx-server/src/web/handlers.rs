@@ -327,7 +327,13 @@ pub(super) async fn api_search(
             let mut on_full = |full: &search::OrdMaps| {
                 st.store_complete_ord_maps(contact_ms, full);
             };
-            reader.search_messages_with_maps(db, &q, ord_maps.as_deref(), Some(&mut on_full))
+            let started = Instant::now();
+            let result =
+                reader.search_messages_with_maps(db, &q, ord_maps.as_deref(), Some(&mut on_full));
+            if result.is_ok() && !text.trim().is_empty() {
+                st.search_metrics.record(!skip_facets, started.elapsed());
+            }
+            result
         } else if text.trim().is_empty() {
             db.filter_messages(&q)
         } else {

@@ -108,6 +108,78 @@ async fn startup_publishes_pending_appends_without_dirty_rows() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search_metrics_report_published_segments_and_successful_query_latency() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    {
+        let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+        for id in 1..=2 {
+            db.ingest_batch(&[make_event(id, "metricsprobe", None).record])?;
+            assert_eq!(search::sync_dirty(&db)?, 1);
+        }
+    }
+    let (addr, handle) = spawn_server(
+        tmp.path().to_path_buf(),
+        Some("web-only".into()),
+        Some("sync-only".into()),
+    )
+    .await?;
+    let client = reqwest::Client::new();
+    let metrics_url = format!("http://{addr}/api/admin/search-metrics");
+    for token in [None, Some("sync-only")] {
+        let req = client.get(&metrics_url);
+        let req = match token {
+            Some(token) => req.bearer_auth(token),
+            None => req,
+        };
+        assert_eq!(req.send().await?.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+    let before: serde_json::Value = client
+        .get(&metrics_url)
+        .bearer_auth("web-only")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(
+        before["segments"],
+        serde_json::json!({
+            "total_segments": 2, "base_segments": 0, "mergeable_segments": 2,
+            "tiny_segments": 2, "documents": 2,
+        })
+    );
+    assert_eq!(before["latency"]["with_facets"]["samples"], 0);
+    assert!(before["latency"]["with_facets"]["p95_ms"].is_null());
+
+    for query in ["q=metricsprobe", "q=metricsprobe&facets=false", "room=room_sync"] {
+        let res: serde_json::Value = client
+            .get(format!("http://{addr}/api/search?{query}"))
+            .bearer_auth("web-only")
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(res["total"], 2);
+    }
+    let res = client
+        .get(&metrics_url)
+        .bearer_auth("web-only")
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(res.headers()[reqwest::header::CACHE_CONTROL], "no-store");
+    let after: serde_json::Value = res.json().await?;
+    for group in ["with_facets", "without_facets"] {
+        assert_eq!(after["latency"][group]["samples"], 1);
+        assert!(after["latency"][group]["p95_ms"].as_f64().unwrap() >= 0.0);
+    }
+    handle.abort();
+    let _ = handle.await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sync_token_isolation_and_fail_closed_when_unset() -> Result<()> {
     // 1. Server with only WX_DB_API_TOKEN (no WX_DB_SYNC_TOKEN) must fail closed on /api/sync/* (503).
     let tmp1 = tempfile::tempdir()?;

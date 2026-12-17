@@ -52,6 +52,7 @@ mod handlers;
 mod ledger;
 mod maintenance;
 mod middleware;
+mod search_metrics;
 mod sync;
 
 use handlers::*;
@@ -328,6 +329,7 @@ struct WebState {
     upload_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     search: RwLock<Option<SearchReader>>,
     search_refreshed_at: Mutex<Instant>,
+    search_metrics: search_metrics::SearchMetrics,
     contacts: RwLock<Arc<ContactIndex>>,
     contacts_refreshing: Mutex<()>,
     ord_maps_cache: RwLock<(i64, Arc<search::OrdMaps>)>,
@@ -404,6 +406,7 @@ impl WebState {
             upload_locks: Mutex::new(HashMap::new()),
             search: RwLock::new(search),
             search_refreshed_at: Mutex::new(Instant::now()),
+            search_metrics: search_metrics::SearchMetrics::default(),
             contacts: RwLock::new(contacts),
             contacts_refreshing: Mutex::new(()),
             ord_maps_cache: RwLock::new((contact_max_ms, ord_maps)),
@@ -1034,6 +1037,10 @@ fn build_router_and_state(root: PathBuf, config: WebConfig) -> Result<(Router, A
         .route(
             "/api/admin/maintenance/status",
             get(api_admin_maintenance_status),
+        )
+        .route(
+            "/api/admin/search-metrics",
+            get(search_metrics::api_admin_search_metrics),
         )
         .route(
             "/api/admin/maintenance/snapshot",

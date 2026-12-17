@@ -253,6 +253,12 @@ Accepts the same filter parameters as `GET /api/search` and returns cross-domain
 { "messages": 11, "contacts": 3, "images": 2, "files": 2, "moments": 2, "articles": 3, "ledger": 2 }
 ```
 
+### `GET /api/admin/search-metrics`
+
+Uses the web API authentication policy, not the sync token. Returns the published message index's `segments` (`null` if no reader is available): `total_segments`, `base_segments` (at least 200,000 live documents per segment), `mergeable_segments` (below that size, regardless of whether a merge is currently due), `tiny_segments` (fewer than 32 live documents, included in `mergeable_segments`), and `documents` (total live documents).
+
+`latency.with_facets` and `latency.without_facets` each contain `samples`, `p50_ms`, and `p95_ms` from the last `window_size` successful, nonempty `GET /api/search` queries in that group. The timing includes Tantivy, facets when enabled, and SQLite hit hydration; it excludes reader refresh, request queueing, response serialization, and network time. Percentiles are `null` until there are samples. The windows are in memory, reset on restart, and do not store query text. Reading this endpoint does not open the database or trigger compaction.
+
 ### Saved Searches & Tags
 
 - `GET /api/saved-searches` — Lists saved searches stored in `archive.db` (`saved_searches`), computing `new_count` (matches since `last_seen_ts`).

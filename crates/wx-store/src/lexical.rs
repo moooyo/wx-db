@@ -65,6 +65,7 @@ struct CompactionBand {
 }
 
 const COMPACT_SEGMENT_THRESHOLD: usize = 32;
+const BASE_SEGMENT_MIN_DOCS: u32 = 200_000;
 const COMPACTION_BANDS: [CompactionBand; 4] = [
     CompactionBand {
         min_docs: 0,
@@ -86,7 +87,7 @@ const COMPACTION_BANDS: [CompactionBand; 4] = [
     },
     CompactionBand {
         min_docs: 16_384,
-        max_docs: 200_000,
+        max_docs: BASE_SEGMENT_MIN_DOCS,
         threshold: 13,
         max_merge: 16,
     },
@@ -628,6 +629,35 @@ impl LexicalWriter {
     }
 }
 
+/// Segment composition of a published search snapshot. Counts use live documents, like compaction.
+#[derive(Debug, Default, Serialize)]
+pub struct SegmentStats {
+    pub total_segments: usize,
+    pub base_segments: usize,
+    pub mergeable_segments: usize,
+    pub tiny_segments: usize,
+    pub documents: u64,
+}
+
+impl SegmentStats {
+    fn from_doc_counts(counts: impl IntoIterator<Item = u32>) -> Self {
+        let mut stats = Self::default();
+        for count in counts {
+            stats.total_segments += 1;
+            stats.documents += u64::from(count);
+            if count >= BASE_SEGMENT_MIN_DOCS {
+                stats.base_segments += 1;
+            } else {
+                stats.mergeable_segments += 1;
+                if count < COMPACTION_BANDS[0].max_docs {
+                    stats.tiny_segments += 1;
+                }
+            }
+        }
+        stats
+    }
+}
+
 /// Read-only Tantivy lexical reader that never opens an `IndexWriter` or acquires the
 /// exclusive writer lock, suitable for concurrent read-only `wx-db web` and CLI queries.
 pub struct LexicalReadOnly {
@@ -692,6 +722,16 @@ impl LexicalReadOnly {
 
     pub fn num_docs(&self) -> u64 {
         self.published.searcher.num_docs()
+    }
+
+    pub fn segment_stats(&self) -> SegmentStats {
+        SegmentStats::from_doc_counts(
+            self.published
+                .searcher
+                .segment_readers()
+                .iter()
+                .map(|r| r.num_docs()),
+        )
     }
 
     pub fn search(&self, q: &Query) -> Result<Results> {
@@ -1027,6 +1067,16 @@ mod tests {
     use super::*;
     use regex::Regex;
     use tempfile::TempDir;
+
+    #[test]
+    fn segment_stats_use_compaction_boundaries() {
+        let stats = SegmentStats::from_doc_counts([31, 32, 199_999, 200_000]);
+        assert_eq!(stats.total_segments, 4);
+        assert_eq!(stats.base_segments, 1);
+        assert_eq!(stats.mergeable_segments, 3);
+        assert_eq!(stats.tiny_segments, 1);
+        assert_eq!(stats.documents, 400_062);
+    }
 
     fn assert_send_sync<T: Send + Sync>() {}
 
