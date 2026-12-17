@@ -1,16 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { Loader2, Inbox } from 'lucide-preact';
-import { avatarTone, blobUrl, utf8SpansToCharSpans } from '../lib/api';
-import {
-  createCapsuleWebGLRenderer,
-  prefersReducedMotion,
-} from '../lib/liquidGlass';
+import { avatarTone, blobUrl, prefersReducedMotion, utf8SpansToCharSpans } from '../lib/api';
 
 /**
- * 01 · WebGL2 Liquid Glass Segmented Capsule (clean-room, ref: motion-segmented-capsule)
- * - Calibrated 3-channel RGB chromatic dispersion (1.12 / 1.00 / 0.88) via WebGL2 overlay
- * - SVG Snell-refraction backdrop filter bending underlying DOM pixels
+ * 01 · Spring-Physics Segmented Capsule
  * - Underdamped spring gel physics (~620ms) + pointer press swell + live drag-to-scrub
+ * - Hardware-accelerated CSS backdrop glass without WebGL2 / SVG displacement overhead
  */
 export function SegmentedControl({
   items,
@@ -24,8 +19,6 @@ export function SegmentedControl({
 }) {
   const trackRef = useRef(null);
   const lensRef = useRef(null);
-  const glCanvasRef = useRef(null);
-  const glRendererRef = useRef(null);
   const btnRefs = useRef([]);
   const animRef = useRef(null);
   const specRafRef = useRef(null);
@@ -49,50 +42,12 @@ export function SegmentedControl({
     0,
     items.findIndex((it) => it.value === value)
   );
-  const useWebGL = pill && !vertical;
 
   useEffect(() => {
-    if (useWebGL && glCanvasRef.current) {
-      glRendererRef.current = createCapsuleWebGLRenderer(glCanvasRef.current);
-    }
     return () => {
       if (specRafRef.current) cancelAnimationFrame(specRafRef.current);
-      if (glRendererRef.current) {
-        glRendererRef.current.destroy();
-        glRendererRef.current = null;
-      }
     };
-  }, [useWebGL]);
-
-  const paintWebGL = (stretch = 1, squash = 1) => {
-    const renderer = glRendererRef.current;
-    const track = trackRef.current;
-    if (!renderer || !track) return;
-    const st = physRef.current;
-    const tw = track.clientWidth;
-    const th = track.clientHeight;
-    if (!tw || !th) return;
-
-    const w = vertical ? st.crossSize * squash : st.size * stretch;
-    const h = vertical ? st.size * stretch : st.crossSize * squash;
-    const cx = vertical ? st.crossStart + st.crossSize / 2 : st.pos + st.size / 2;
-    const cy = vertical ? st.pos + st.size / 2 : st.crossStart + st.crossSize / 2;
-    const radius = pill && !vertical ? Math.min(w, h) * 0.5 : 10;
-
-    renderer.render({
-      width: tw,
-      height: th,
-      cx,
-      cy,
-      hw: w / 2,
-      hh: h / 2,
-      radius,
-      mx: pointerRef.current.mx || cx,
-      my: pointerRef.current.my || cy - 6,
-      vel: Math.max(-1, Math.min(1, st.vel / 720)),
-      swell: Math.max(0, (st.swell - 1) / 0.055),
-    });
-  };
+  }, []);
 
   const startPhysics = () => {
     const lens = lensRef.current;
@@ -112,7 +67,6 @@ export function SegmentedControl({
         lens.style.width = `${st.size}px`;
         lens.style.transform = `translate3d(${st.pos}px, 0, 0)`;
       }
-      paintWebGL(1, 1);
       return;
     }
 
@@ -146,7 +100,6 @@ export function SegmentedControl({
           4
         )}, ${squash.toFixed(4)})`;
       }
-      paintWebGL(stretch, squash);
 
       const settled =
         Math.abs(st.targetPos - st.pos) < 0.15 &&
@@ -167,7 +120,6 @@ export function SegmentedControl({
           lens.style.width = `${st.size}px`;
           lens.style.transform = `translate3d(${st.pos}px, 0, 0)`;
         }
-        paintWebGL(1, 1);
         animRef.current = null;
         return;
       }
@@ -217,7 +169,6 @@ export function SegmentedControl({
         lens.style.width = `${targetSize}px`;
         lens.style.transform = `translate3d(${targetPos}px, 0, 0)`;
       }
-      paintWebGL(1, 1);
       return;
     }
 
@@ -253,7 +204,6 @@ export function SegmentedControl({
       lens.style.setProperty('--lens-px', `${Math.max(0, Math.min(100, px)).toFixed(1)}%`);
       lens.style.setProperty('--lens-py', `${Math.max(0, Math.min(100, py)).toFixed(1)}%`);
     }
-    if (useWebGL && !animRef.current) paintWebGL(1, 1);
   };
 
   const updateSpecular = (clientX, clientY) => {
@@ -354,7 +304,6 @@ export function SegmentedControl({
       class={`seg-track ${vertical ? 'vertical' : ''} ${isCapsule ? 'capsule' : ''} ${className}`}
     >
       <span ref={lensRef} class="lens" aria-hidden="true" />
-      {useWebGL && <canvas ref={glCanvasRef} class="lens-gl" aria-hidden="true" />}
       {items.map((it, i) => {
         const selected = it.value === value;
         const ItemIcon = it.Icon;

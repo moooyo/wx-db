@@ -1,4 +1,15 @@
 import { useEffect, useState } from 'preact/hooks';
+import { invalidateQueryCache, runCachedQuery } from './cache';
+
+export { invalidateQueryCache };
+
+export function prefersReducedMotion() {
+  return (
+    typeof window !== 'undefined' &&
+    window.matchMedia &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
 
 // ---- History API Router ----
 
@@ -75,8 +86,17 @@ export async function apiJson(url, opts = {}) {
     headers['Content-Type'] = 'application/json';
     body = JSON.stringify(body);
   }
+  const method = (opts.method || 'GET').toUpperCase();
   const resp = await apiFetch(url, { ...opts, headers, body });
-  return resp.json();
+  const data = await resp.json();
+  if (method !== 'GET' && method !== 'HEAD' && url !== '/api/blobs/refs-batch') {
+    invalidateQueryCache();
+  }
+  return data;
+}
+
+export function cachedApiJson(url, { ttlMs = 30_000, signal } = {}) {
+  return runCachedQuery(url, () => apiJson(url), { ttlMs, signal });
 }
 
 export async function apiBlobRefsBatch(shas, { signal } = {}) {

@@ -17,8 +17,7 @@ import {
   FileSpreadsheet,
   FileCode2,
 } from 'lucide-preact';
-import { apiJson } from '../lib/api';
-import { prefersReducedMotion } from '../lib/liquidGlass';
+import { apiJson, prefersReducedMotion } from '../lib/api';
 
 // ============================================================================
 // 1. PillCombobox (clean-room, ref: motion-pill-combobox)

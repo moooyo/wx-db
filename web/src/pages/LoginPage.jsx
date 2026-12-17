@@ -1,7 +1,6 @@
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useRef, useState } from 'preact/hooks';
 import { ArrowRight, Loader2 } from 'lucide-preact';
 import { apiFetch } from '../lib/api';
-import { mountLiquidWebGL } from '../lib/liquidGlass';
 
 const HEX_BG = Array.from({ length: 40 }, (_, i) => {
   const seed = (i + 1) * 2654435761;
@@ -16,11 +15,6 @@ export function LoginPage({ onSuccess }) {
   const [errMsg, setErrMsg] = useState('');
   const [shaking, setShaking] = useState(false);
   const inputRef = useRef(null);
-  const canvasRef = useRef(null);
-
-  useEffect(() => {
-    return mountLiquidWebGL(canvasRef.current);
-  }, []);
 
   const triggerShake = (msg) => {
     setErrMsg(msg);
@@ -64,14 +58,13 @@ export function LoginPage({ onSuccess }) {
 
   return (
     <div class="login-page">
-      <canvas
-        ref={canvasRef}
+      <div
         aria-hidden="true"
         style={{
           position: 'absolute',
           inset: 0,
-          width: '100%',
-          height: '100%',
+          background:
+            'radial-gradient(60% 45% at 50% 35%, rgba(6, 179, 102, 0.16), transparent 72%), radial-gradient(45% 40% at 20% 80%, rgba(16, 185, 129, 0.10), transparent 70%)',
           pointerEvents: 'none',
         }}
       />

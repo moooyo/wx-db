@@ -31,10 +31,10 @@ import {
   fmtOffset,
   navigate,
   parseJsonSafe,
+  prefersReducedMotion,
 } from '../lib/api';
 import { Avatar, KindChip } from './Motion';
 import { TagAutocomplete } from './Controls';
-import { prefersReducedMotion } from '../lib/liquidGlass';
 
 // ---- Primary Navigation Rail (with spring-physics Liquid Glass Lens) ----
 

@@ -15,6 +15,7 @@ import {
   apiBlobRefsBatch,
   apiJson,
   blobUrl,
+  cachedApiJson,
   fmtBytes,
   fmtFullDateTime,
   fmtOffset,
@@ -190,7 +191,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
     return () => clearTimeout(t);
   }, [inputVal, isComposing, urlQ]);
 
-  // Fetch scope counts only when query or filter criteria change (not when switching scope tabs)
+  // Fetch scope counts when viewing a non-'all' scope tab (in 'all' scope, /api/search/overview returns counts inline)
   useEffect(() => {
     if (
       !urlQ.trim() &&
@@ -205,6 +206,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
       setCounts(null);
       return;
     }
+    if (urlScope === 'all') return;
 
     let alive = true;
     const controller = new AbortController();
@@ -226,7 +228,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
       exclude: excludeStr,
     };
 
-    apiJson(`/api/search/counts${qs(common)}`, { signal })
+    cachedApiJson(`/api/search/counts${qs(common)}`, { signal })
       .then((c) => alive && setCounts(c))
       .catch((e) => {
         if (alive && e?.name !== 'AbortError' && e.status === 503) {
@@ -238,7 +240,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
       alive = false;
       controller.abort();
     };
-  }, [urlQ, urlRoom, urlSender, urlMonth, urlAfter, urlBefore, urlKind, urlHasImage]);
+  }, [urlQ, urlRoom, urlSender, urlMonth, urlAfter, urlBefore, urlKind, urlHasImage, urlScope]);
 
   // Execute active-scope search queries whenever URL parameters change
   useEffect(() => {
@@ -288,15 +290,45 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
       exclude: excludeStr,
     };
 
+    if (urlScope === 'all') {
+      cachedApiJson(
+        `/api/search/overview${qs({
+          ...common,
+          relevance: urlRel ? 'true' : '',
+        })}`,
+        { signal }
+      )
+        .then((ov) => {
+          if (!alive || !ov) return;
+          setCounts(ov.counts || null);
+          setMsgRes(ov.messages || null);
+          setDirRes(ov.directory || { people: [], rooms: [] });
+          setImgRes(ov.images || null);
+          setFileRes(ov.files || null);
+          setMomRes(ov.moments || null);
+          setArtRes(ov.articles || null);
+          setLedRes(ov.ledger || { transfers: [], entries: [] });
+          fetchMissingBlobRefCounts(ov.images?.hits, signal);
+        })
+        .catch((e) => {
+          if (alive && e?.name !== 'AbortError' && e.status === 503) setIndexUnavailable(true);
+        })
+        .finally(() => alive && setLoading(false));
+
+      return () => {
+        alive = false;
+        controller.abort();
+      };
+    }
+
     const jobs = [];
-    if (urlScope === 'all' || urlScope === 'messages') {
+    if (urlScope === 'messages') {
       jobs.push(
-        apiJson(
+        cachedApiJson(
           `/api/search${qs({
             ...common,
-            limit: urlScope === 'all' ? 5 : 30,
+            limit: 30,
             relevance: urlRel ? 'true' : '',
-            facets: urlScope === 'all' ? 'false' : '',
           })}`,
           { signal }
         )
@@ -315,30 +347,19 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
           })
       );
     }
-    if (urlScope === 'all' || urlScope === 'contacts') {
+    if (urlScope === 'contacts') {
       jobs.push(
-        apiJson(`/api/directory${qs({ q: parsedQ, room: urlRoom, limit: 30 })}`, { signal })
+        cachedApiJson(`/api/directory${qs({ q: parsedQ, room: urlRoom, limit: 30 })}`, { signal })
           .then((d) => alive && setDirRes(d || { people: [], rooms: [] }))
           .catch(() => {})
       );
     }
-    if (urlScope === 'all' || urlScope === 'images') {
+    if (urlScope === 'images') {
       const imgParams = parsedQ
-        ? {
-            ...common,
-            kind: 'ocr',
-            limit: urlScope === 'all' ? 4 : 30,
-            facets: urlScope === 'all' ? 'false' : '',
-          }
-        : {
-            ...common,
-            kind: '',
-            has_image: 'true',
-            limit: urlScope === 'all' ? 4 : 30,
-            facets: urlScope === 'all' ? 'false' : '',
-          };
+        ? { ...common, kind: 'ocr', limit: 30 }
+        : { ...common, kind: '', has_image: 'true', limit: 30 };
       jobs.push(
-        apiJson(`/api/search${qs(imgParams)}`, { signal })
+        cachedApiJson(`/api/search${qs(imgParams)}`, { signal })
           .then((r) => {
             if (!alive) return;
             setImgRes(r);
@@ -347,30 +368,22 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
           .catch(() => {})
       );
     }
-    if (urlScope === 'all' || urlScope === 'files') {
+    if (urlScope === 'files') {
       jobs.push(
-        apiJson(
-          `/api/search${qs({
-            ...common,
-            kind: 'file',
-            limit: urlScope === 'all' ? 4 : 30,
-            facets: urlScope === 'all' ? 'false' : '',
-          })}`,
-          { signal }
-        )
+        cachedApiJson(`/api/search${qs({ ...common, kind: 'file', limit: 30 })}`, { signal })
           .then((r) => alive && setFileRes(r))
           .catch(() => {})
       );
     }
-    if (urlScope === 'all' || urlScope === 'moments') {
+    if (urlScope === 'moments') {
       jobs.push(
-        apiJson(
+        cachedApiJson(
           `/api/moments/search${qs({
             q: parsedQ,
             author: urlSender,
             after,
             before,
-            limit: urlScope === 'all' ? 4 : 25,
+            limit: 25,
           })}`,
           { signal }
         )
@@ -378,14 +391,14 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
           .catch(() => {})
       );
     }
-    if (urlScope === 'all' || urlScope === 'articles') {
+    if (urlScope === 'articles') {
       jobs.push(
-        apiJson(
+        cachedApiJson(
           `/api/articles/search${qs({
             q: parsedQ,
             after,
             before,
-            limit: urlScope === 'all' ? 4 : 25,
+            limit: 25,
           })}`,
           { signal }
         )
@@ -393,13 +406,13 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
           .catch(() => {})
       );
     }
-    if (urlScope === 'all' || urlScope === 'ledger') {
+    if (urlScope === 'ledger') {
       jobs.push(
         Promise.all([
-          apiJson(`/api/transfers${qs({ q: parsedQ, after, before, limit: 20 })}`, { signal }).catch(() => ({
+          cachedApiJson(`/api/transfers${qs({ q: parsedQ, after, before, limit: 20 })}`, { signal }).catch(() => ({
             items: [],
           })),
-          apiJson(`/api/ledger/entries${qs({ q: parsedQ, limit: 20 })}`, { signal }).catch(() => ({
+          cachedApiJson(`/api/ledger/entries${qs({ q: parsedQ, limit: 20 })}`, { signal }).catch(() => ({
             items: [],
           })),
         ]).then(([tr, le]) => alive && setLedRes({ transfers: tr.items || [], entries: le.items || [] }))
