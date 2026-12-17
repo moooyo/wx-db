@@ -242,7 +242,7 @@ pub(super) fn configure_conn(conn: &Connection, readonly: bool) -> Result<()> {
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;
              PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
+             PRAGMA synchronous = FULL;
              PRAGMA temp_store = MEMORY;
              PRAGMA cache_size = -32000;
              PRAGMA wal_autocheckpoint = 4000;

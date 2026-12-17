@@ -1,6 +1,22 @@
 use super::*;
 use std::io;
 
+#[test]
+fn archive_writers_use_full_wal_sync_on_init_and_reopen() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    fn assert_full_wal(db: &ArchiveDb) -> Result<()> {
+        let conn = db.conn();
+        let journal_mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+        let synchronous: i64 = conn.pragma_query_value(None, "synchronous", |r| r.get(0))?;
+        assert_eq!(journal_mode, "wal");
+        assert_eq!(synchronous, 2, "archive writers must use SQLite FULL");
+        Ok(())
+    }
+    assert_full_wal(&ArchiveDb::init(tmp.path(), "test-owner")?)?;
+    assert_full_wal(&ArchiveDb::open(tmp.path())?)?;
+    Ok(())
+}
+
 mod sysmsg_tests {
     use super::*;
 
