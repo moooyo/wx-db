@@ -81,6 +81,7 @@ const MAX_UPLOAD_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SYNC_STREAM_BYTES: usize = 128 * 1024 * 1024;
 const MAX_SYNC_BATCH_BYTES: usize = 64 * 1024 * 1024;
 const MAX_MISSING_CHECK_SHAS: usize = 10_000;
+const MAX_UPGRADE_TARGET_QUERIES: usize = 128;
 
 type ContactDisplayMap = HashMap<String, (String, Option<String>)>;
 type CachedMediaSenders = (i64, i64, Arc<crate::db::RoomMediaSendersPage>);
@@ -976,6 +977,10 @@ pub fn build_router_with_config(root: PathBuf, config: WebConfig) -> Result<Rout
         .route(
             "/api/sync/blobs/missing",
             post(api_sync_blobs_missing).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route(
+            "/api/sync/attachments/upgrade-targets",
+            post(api_sync_attachment_upgrade_targets).layer(DefaultBodyLimit::max(1024 * 1024)),
         )
         .route(
             "/api/sync/blobs/{sha256}",
@@ -4236,6 +4241,50 @@ async fn api_sync_status(State(st): State<Arc<WebState>>) -> Response {
 #[derive(Deserialize)]
 struct SyncBlobsMissingBody {
     sha256: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct SyncUpgradeTargetsBody {
+    targets: Vec<crate::db::ThumbUpgradeQuery>,
+}
+
+async fn api_sync_attachment_upgrade_targets(
+    State(st): State<Arc<WebState>>,
+    Json(body): Json<SyncUpgradeTargetsBody>,
+) -> Response {
+    if body.targets.len() > MAX_UPGRADE_TARGET_QUERIES {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("too many targets in single request (max {MAX_UPGRADE_TARGET_QUERIES})"),
+        )
+            .into_response();
+    }
+    for t in &body.targets {
+        let role = t.role.trim();
+        if role != "video" && role != "image" {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("unsupported upgrade role: {role:?}"),
+            )
+                .into_response();
+        }
+        let sha = t.thumb_sha256.trim().to_ascii_lowercase();
+        if objects::validate_sha256(&sha).is_err() {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("invalid SHA-256 digest: {:?}", t.thumb_sha256),
+            )
+                .into_response();
+        }
+    }
+    let targets = body.targets;
+    run_read(st, move |_st, db| {
+        match db.find_thumb_upgrade_targets(&targets) {
+            Ok(matches) => Json(serde_json::json!({ "matches": matches })).into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
+        }
+    })
+    .await
 }
 
 async fn api_sync_blobs_missing(

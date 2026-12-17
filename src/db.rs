@@ -3931,6 +3931,63 @@ impl ArchiveDb {
         Ok(RoomMediaSendersPage { total, senders })
     }
 
+    /// Look up non-`original` message attachments matching `(thumb_sha256, role)` so the real-time
+    /// collector can upgrade historical videos or images on demand without uploading duplicates or
+    /// writing anything when the server already holds `quality = 'original'`.
+    pub fn find_thumb_upgrade_targets(
+        &self,
+        queries: &[ThumbUpgradeQuery],
+    ) -> Result<Vec<ThumbUpgradeMatch>> {
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "WITH matched(message_id, slot) AS (
+                 SELECT message_id, slot FROM message_attachments
+                 WHERE thumb_sha256 = ?1 AND role = ?2 AND quality != 'original'
+                 UNION
+                 SELECT message_id, slot FROM message_attachments
+                 WHERE blob_sha256 = ?1 AND role = ?2 AND quality != 'original'
+             )
+             SELECT m.msg_key, m.source_key, m.room_id, m.msg_type, ma.slot, ma.role,
+                    COALESCE(ma.thumb_sha256, ma.blob_sha256)
+             FROM matched
+             JOIN message_attachments ma
+               ON ma.message_id = matched.message_id AND ma.slot = matched.slot
+             JOIN messages m ON m.id = matched.message_id
+             LIMIT 64",
+        )?;
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut out = Vec::new();
+        for q in queries {
+            let role = q.role.trim();
+            if role != "video" && role != "image" {
+                bail!("unsupported upgrade role: {role:?}");
+            }
+            let sha = q.thumb_sha256.trim().to_ascii_lowercase();
+            objects::validate_sha256(&sha)?;
+            let mut rows = stmt.query(params![sha, role])?;
+            while let Some(r) = rows.next()? {
+                let msg_key: String = r.get(0)?;
+                let slot: String = r.get(4)?;
+                if !seen.insert((msg_key.clone(), slot.clone())) {
+                    continue;
+                }
+                let matched_thumb: Option<String> = r.get(6)?;
+                out.push(ThumbUpgradeMatch {
+                    thumb_sha256: matched_thumb.unwrap_or_else(|| sha.clone()),
+                    role: r.get(5)?,
+                    slot,
+                    msg_key,
+                    source_key: r.get(1)?,
+                    room_id: r.get(2)?,
+                    msg_type: r.get(3)?,
+                });
+            }
+        }
+        Ok(out)
+    }
+
     /// List all message and moment occurrences of a content-addressed blob (B-8).
     pub fn blob_refs(&self, sha256: &str) -> Result<Vec<BlobRefItem>> {
         objects::validate_sha256(sha256)?;
@@ -5790,6 +5847,24 @@ pub struct RoomMediaItem {
     pub mime: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blob_status: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThumbUpgradeQuery {
+    pub thumb_sha256: String,
+    pub role: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThumbUpgradeMatch {
+    pub thumb_sha256: String,
+    pub role: String,
+    pub slot: String,
+    pub msg_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_key: Option<String>,
+    pub room_id: String,
+    pub msg_type: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -9304,6 +9379,24 @@ mod sysmsg_tests {
         assert_eq!(page.items[1].quality.as_deref(), Some("thumb"));
         assert_eq!(page.items[1].mime.as_deref(), Some("image/jpeg"));
         assert_eq!(page.items[1].blob_status.as_deref(), Some("present"));
+
+        // Verify find_thumb_upgrade_targets returns only non-original matches for the requested role.
+        let targets = db.find_thumb_upgrade_targets(&[
+            ThumbUpgradeQuery {
+                thumb_sha256: thumb_sha.clone(),
+                role: "video".into(),
+            },
+            ThumbUpgradeQuery {
+                thumb_sha256: thumb_sha.clone(),
+                role: "image".into(),
+            },
+        ])?;
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].msg_key, "v_thumb");
+        assert_eq!(targets[0].slot, "main");
+        assert_eq!(targets[0].role, "video");
+        assert_eq!(targets[0].room_id, "300@chatroom");
+        assert_eq!(targets[0].msg_type, 43);
         Ok(())
     }
 

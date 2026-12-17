@@ -316,3 +316,255 @@ async fn http_sync_transport_ram_stream_dedup_chunked_resume_and_disk_spillover(
     server_handle.abort();
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn historical_media_auto_upgrade_is_event_driven_and_idempotent() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let archive_root = dir.path().join("archive");
+    let spool_dir = dir.path().join("spool");
+    let wechat_dir = dir.path().join("wechat");
+    std::fs::create_dir_all(wechat_dir.join("db_storage/message"))?;
+    std::fs::create_dir_all(wechat_dir.join("msg/video/2024-03"))?;
+    std::fs::create_dir_all(wechat_dir.join("msg/attach/roommd5/2024-03/Img"))?;
+
+    let mut db = ArchiveDb::init(&archive_root, "personal")?;
+    let vid_thumb = b"\xFF\xD8\xFF\xE0historical-video-cover-jpeg".to_vec();
+    let img_thumb = b"\xFF\xD8\xFF\xE0historical-image-thumb-jpeg".to_vec();
+    let done_thumb = b"\xFF\xD8\xFF\xE0already-original-video-cover".to_vec();
+    // Minimal structurally complete MP4 (`ftyp` + `moov` + `mdat`).
+    let mut mp4_bytes = Vec::new();
+    mp4_bytes.extend_from_slice(&16u32.to_be_bytes());
+    mp4_bytes.extend_from_slice(b"ftypisom");
+    mp4_bytes.extend_from_slice(&[0, 0, 0, 0]);
+    mp4_bytes.extend_from_slice(&12u32.to_be_bytes());
+    mp4_bytes.extend_from_slice(b"moov");
+    mp4_bytes.extend_from_slice(&[0, 0, 0, 0]);
+    mp4_bytes.extend_from_slice(&16u32.to_be_bytes());
+    mp4_bytes.extend_from_slice(b"mdat");
+    mp4_bytes.extend_from_slice(b"videopay");
+
+    let img_orig = b"\xFF\xD8\xFF\xE0historical-full-resolution-image-bytes".to_vec();
+
+    let vid_thumb_sha = objects::put_bytes(db.paths(), &vid_thumb)?.0;
+    let img_thumb_sha = objects::put_bytes(db.paths(), &img_thumb)?.0;
+    let done_thumb_sha = objects::put_bytes(db.paths(), &done_thumb)?.0;
+    let done_mp4_sha = objects::put_bytes(db.paths(), &mp4_bytes)?.0;
+
+    // Seed 3 historical messages (2 thumb-only, 1 already original).
+    db.ingest_batch(&[
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_old:101".into(),
+            source_key: Some("ios-old:room_old:101".into()),
+            room_id: "room_old".into(),
+            sender: "wxid_alice".into(),
+            server_id: Some(101),
+            msg_type: 43,
+            sub_type: 0,
+            sent_ts: 1_710_000_000,
+            sort_seq: 101,
+            outgoing: false,
+            recalled: false,
+            text: String::new(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![AttachmentInput {
+                slot: "main".into(),
+                role: "video".into(),
+                quality: "thumb".into(),
+                blob_sha256: Some(vid_thumb_sha.clone()),
+                thumb_sha256: Some(vid_thumb_sha.clone()),
+                bytes: Some(vid_thumb.len() as u64),
+                mime: Some("image/jpeg".into()),
+                filename: None,
+                duration_ms: Some(15_000),
+                width: None,
+                height: None,
+            }],
+        }),
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_old:102".into(),
+            source_key: Some("ios-old:room_old:102".into()),
+            room_id: "room_old".into(),
+            sender: "wxid_alice".into(),
+            server_id: Some(102),
+            msg_type: 3,
+            sub_type: 0,
+            sent_ts: 1_710_000_100,
+            sort_seq: 102,
+            outgoing: false,
+            recalled: false,
+            text: String::new(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![AttachmentInput {
+                slot: "main".into(),
+                role: "image".into(),
+                quality: "thumb".into(),
+                blob_sha256: Some(img_thumb_sha.clone()),
+                thumb_sha256: Some(img_thumb_sha.clone()),
+                bytes: Some(img_thumb.len() as u64),
+                mime: Some("image/jpeg".into()),
+                filename: None,
+                duration_ms: None,
+                width: None,
+                height: None,
+            }],
+        }),
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_old:103".into(),
+            source_key: Some("ios-old:room_old:103".into()),
+            room_id: "room_old".into(),
+            sender: "wxid_alice".into(),
+            server_id: Some(103),
+            msg_type: 43,
+            sub_type: 0,
+            sent_ts: 1_710_000_200,
+            sort_seq: 103,
+            outgoing: false,
+            recalled: false,
+            text: String::new(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![AttachmentInput {
+                slot: "main".into(),
+                role: "video".into(),
+                quality: "original".into(),
+                blob_sha256: Some(done_mp4_sha.clone()),
+                thumb_sha256: Some(done_thumb_sha.clone()),
+                bytes: Some(mp4_bytes.len() as u64),
+                mime: Some("video/mp4".into()),
+                filename: None,
+                duration_ms: None,
+                width: None,
+                height: None,
+            }],
+        }),
+    ])?;
+    drop(db);
+
+    let (addr, server_handle) = spawn_server(
+        archive_root.clone(),
+        Some("api-tok".into()),
+        Some("sync-tok".into()),
+    )
+    .await?;
+    let base_url = format!("http://{addr}");
+
+    // Write sibling thumbnails + newly downloaded originals in simulated historical WeChat dirs.
+    let vid_thumb_path = wechat_dir.join("msg/video/2024-03/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_thumb.jpg");
+    let vid_mp4_path = wechat_dir.join("msg/video/2024-03/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.mp4");
+    let done_thumb_path = wechat_dir.join("msg/video/2024-03/cccccccccccccccccccccccccccccccc_thumb.jpg");
+    let done_mp4_path = wechat_dir.join("msg/video/2024-03/cccccccccccccccccccccccccccccccc.mp4");
+    let img_thumb_path = wechat_dir.join("msg/attach/roommd5/2024-03/Img/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb_t.dat");
+    let img_orig_path = wechat_dir.join("msg/attach/roommd5/2024-03/Img/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb_h.dat");
+
+    std::fs::write(&vid_thumb_path, &vid_thumb)?;
+    std::fs::write(&vid_mp4_path, &mp4_bytes)?;
+    std::fs::write(&done_thumb_path, &done_thumb)?;
+    std::fs::write(&done_mp4_path, &mp4_bytes)?;
+    std::fs::write(&img_thumb_path, &img_thumb)?;
+    std::fs::write(&img_orig_path, &img_orig)?;
+
+    let mut collector = wx_db::wechat::realtime::RealtimeCollector::open(
+        wx_db::wechat::realtime::RealtimeOptions {
+            wechat_dir: wechat_dir.clone(),
+            wxid: "wxid_me".into(),
+            source_batch: Some("histtest".into()),
+            replay_since_ts: None,
+        },
+        [0u8; 32],
+    )?;
+
+    let t0 = 1_800_000_000_000i64;
+    collector.observe_historical_media_path(vid_mp4_path.clone(), t0, false);
+    collector.observe_historical_media_path(done_mp4_path.clone(), t0, false);
+    collector.observe_historical_media_path(img_orig_path.clone(), t0, false);
+    // Thumbnails themselves must be ignored by classify_historical_media_path.
+    collector.observe_historical_media_path(vid_thumb_path.clone(), t0, false);
+    collector.observe_historical_media_path(img_thumb_path.clone(), t0, false);
+    assert_eq!(collector.historical_candidate_count(), 3);
+
+    // Before the 1s stability window elapses, nothing drains yet.
+    assert!(collector.drain_ready_historical_candidates(t0 + 200).is_empty());
+
+    // After 1s stability window, all 3 candidates drain with only their thumbnail hashes computed.
+    let ready = collector.drain_ready_historical_candidates(t0 + 1_500);
+    assert_eq!(ready.len(), 3);
+
+    let mut transport = HttpSyncTransport::new(&base_url, "sync-tok")?;
+    let queries: Vec<wx_db::db::ThumbUpgradeQuery> = ready
+        .iter()
+        .flat_map(|r| {
+            r.thumb_sha256s
+                .iter()
+                .map(|sha| wx_db::db::ThumbUpgradeQuery {
+                    thumb_sha256: sha.clone(),
+                    role: r.role.clone(),
+                })
+        })
+        .collect();
+    let matches = transport.query_thumb_upgrade_targets_async(&queries).await?;
+    // Already-original message 103 must NOT be returned.
+    assert_eq!(matches.len(), 2);
+    assert!(matches.iter().any(|m| m.msg_key == "srv:room_old:101" && m.role == "video"));
+    assert!(matches.iter().any(|m| m.msg_key == "srv:room_old:102" && m.role == "image"));
+
+    // Materialize and deliver upgrades through MemorySpool.
+    let mut spool = MemorySpool::new(MemorySpoolConfig::new(&spool_dir));
+    for item in &ready {
+        let item_matches: Vec<_> = matches
+            .iter()
+            .filter(|m| m.role == item.role && item.thumb_sha256s.contains(&m.thumb_sha256))
+            .cloned()
+            .collect();
+        for ev in collector.materialize_historical_upgrades(item, &item_matches, t0 + 1_600) {
+            spool.push_event(ev, t0 + 1_600)?;
+        }
+        collector.mark_historical_settled(&item.path, item.stamp);
+    }
+    let out = spool.flush(&mut transport, t0 + 2_000, true)?;
+    assert_eq!(out.mem_records_delivered, 2);
+    assert!(out.error.is_none());
+
+    // Verify both messages were monotonically upgraded to `original` while keeping thumb_sha256.
+    let ro = ArchiveDb::open_readonly(&archive_root)?;
+    let (v_q, v_blob, v_thumb): (String, String, Option<String>) = ro.conn().query_row(
+        "SELECT ma.quality, ma.blob_sha256, ma.thumb_sha256
+         FROM message_attachments ma JOIN messages m ON m.id = ma.message_id
+         WHERE m.msg_key = 'srv:room_old:101'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    assert_eq!(v_q, "original");
+    assert_eq!(v_blob, objects::sha256_bytes(&mp4_bytes));
+    assert_eq!(v_thumb.as_deref(), Some(vid_thumb_sha.as_str()));
+
+    let (i_q, i_blob, i_thumb): (String, String, Option<String>) = ro.conn().query_row(
+        "SELECT ma.quality, ma.blob_sha256, ma.thumb_sha256
+         FROM message_attachments ma JOIN messages m ON m.id = ma.message_id
+         WHERE m.msg_key = 'srv:room_old:102'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    assert_eq!(i_q, "original");
+    assert_eq!(i_blob, objects::sha256_bytes(&img_orig));
+    assert_eq!(i_thumb.as_deref(), Some(img_thumb_sha.as_str()));
+
+    // Zero write-amplification verification:
+    // 1. Re-observing the same settled files queues nothing locally.
+    collector.observe_historical_media_path(vid_mp4_path, t0 + 3_000, false);
+    collector.observe_historical_media_path(img_orig_path, t0 + 3_000, false);
+    assert_eq!(collector.historical_candidate_count(), 0);
+    // 2. Even if queried again (e.g. after watch restart), server returns zero matches.
+    let after_matches = transport.query_thumb_upgrade_targets_async(&queries).await?;
+    assert!(after_matches.is_empty());
+
+    server_handle.abort();
+    Ok(())
+}

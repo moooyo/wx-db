@@ -785,6 +785,11 @@ struct MissingBlobsResp {
 }
 
 #[derive(Deserialize)]
+struct UpgradeTargetsResp {
+    matches: Vec<crate::db::ThumbUpgradeMatch>,
+}
+
+#[derive(Deserialize)]
 struct UploadInitResp {
     status: String,
     offset: u64,
@@ -895,6 +900,43 @@ impl HttpSyncTransport {
         let body = resp.text().await.unwrap_or_default();
         let snippet: String = body.trim().chars().take(400).collect();
         bail!("{label} failed with HTTP {status}: {snippet}");
+    }
+
+    /// Read-only lookup asking the remote archive which `(thumb_sha256, role)` pairs still need
+    /// an upgrade (`quality != 'original'`). Returns an empty list when already upgraded, avoiding
+    /// unnecessary local decryption, uploads, or server writes.
+    pub fn query_thumb_upgrade_targets(
+        &self,
+        targets: &[crate::db::ThumbUpgradeQuery],
+    ) -> Result<Vec<crate::db::ThumbUpgradeMatch>> {
+        self.run_async(self.query_thumb_upgrade_targets_async(targets))
+    }
+
+    pub async fn query_thumb_upgrade_targets_async(
+        &self,
+        targets: &[crate::db::ThumbUpgradeQuery],
+    ) -> Result<Vec<crate::db::ThumbUpgradeMatch>> {
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let url = format!("{}/api/sync/attachments/upgrade-targets", self.base_url);
+        for chunk in targets.chunks(128) {
+            let resp = self
+                .auth(self.client.post(&url))
+                .json(&serde_json::json!({ "targets": chunk }))
+                .send()
+                .await
+                .with_context(|| format!("POST {url} failed"))?;
+            let resp =
+                Self::check_status(resp, "POST /api/sync/attachments/upgrade-targets").await?;
+            let parsed: UpgradeTargetsResp = resp
+                .json()
+                .await
+                .context("invalid JSON from /api/sync/attachments/upgrade-targets")?;
+            out.extend(parsed.matches);
+        }
+        Ok(out)
     }
 
     async fn check_missing_blobs_async(&self, shas: &[String]) -> Result<HashSet<String>> {

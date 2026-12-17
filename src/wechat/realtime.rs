@@ -18,7 +18,7 @@ use std::{
     hash::{Hash, Hasher},
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -28,16 +28,19 @@ use uuid::Uuid;
 
 use crate::{
     articles::push::extract_push_articles,
-    db::{now_ms, ArticleInput, AttachmentInput, ContactInput, IngestRecord, MessageInput},
+    db::{
+        now_ms, ArticleInput, AttachmentInput, ContactInput, IngestRecord, MessageInput,
+        ThumbUpgradeMatch, ThumbUpgradeQuery,
+    },
     objects,
     wechat::{
         crypto::DerivedKeyCache,
         extract::{
             best_available_quality_for_role, classify_contact_kind, decode_content_bytes,
             extract_appmsg_title, extract_media_md5_from_packed, extract_recall_newmsgid,
-            extract_xml_attr_md5, find_matching_dbs, md5_hex, media_quality_rank,
-            resolve_media_attachment, resolve_room_id, split_group_sender,
-            stage_macos_forwarded_media, targeted_media_candidates,
+            extract_xml_attr_md5, find_matching_dbs, is_complete_mp4, is_file_stable_for_ingest,
+            md5_hex, media_quality_rank, resolve_media_attachment, resolve_room_id,
+            split_group_sender, stage_macos_forwarded_media, targeted_media_candidates,
         },
         media::{decode_dat, detect_xor_tail_key, discover_v2_aes_key},
         wal_btree::{SqlValue, TableRow, TableSchema, WalDbReader},
@@ -53,6 +56,11 @@ const MAX_THUMB_DIR_CACHE: usize = 256;
 const MAX_REALTIME_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const SHARD_DISCOVERY_INTERVAL_MS: i64 = 30_000;
 const FS_EVENT_COALESCE_MS: u64 = 40;
+const HISTORICAL_CANDIDATE_TTL_MS: i64 = 5 * 60 * 1000;
+const HISTORICAL_MTIME_WINDOW_MS: i64 = 5 * 60 * 1000;
+const MAX_HISTORICAL_CANDIDATES: usize = 256;
+const MAX_SETTLED_HISTORICAL_PATHS: usize = 4096;
+const MAX_FS_MEDIA_QUEUE: usize = 512;
 
 /// Decoded media blob held in memory (zero temp-file writes on the collector host).
 #[derive(Debug, Clone, Serialize)]
@@ -132,6 +140,28 @@ struct FileSizeStamp {
     mtime_ns: u128,
 }
 
+#[derive(Debug, Clone)]
+struct HistoricalMediaCandidate {
+    path: PathBuf,
+    role: &'static str,
+    stem: String,
+    last_seen_stamp: Option<FileSizeStamp>,
+    added_ms: i64,
+    next_probe_ms: i64,
+    expires_ms: i64,
+}
+
+/// Stabilized newly-downloaded local original media file whose sibling thumbnail SHA-256(s) are
+/// ready to be checked against `/api/sync/attachments/upgrade-targets` before reading or uploading
+/// the original file.
+#[derive(Debug, Clone)]
+pub struct ReadyHistoricalUpgrade {
+    pub path: PathBuf,
+    pub stamp: (u64, u128),
+    pub role: String,
+    pub thumb_sha256s: Vec<String>,
+}
+
 struct PendingMedia {
     msg_key: String,
     source_key: String,
@@ -201,6 +231,9 @@ pub struct RealtimeCollector {
     msg_shards: HashMap<String, MessageShardState>,
     pending_voices: HashMap<i64, PendingVoice>,
     pending_media: Vec<PendingMedia>,
+    historical_candidates: Vec<HistoricalMediaCandidate>,
+    settled_historical_paths: HashMap<PathBuf, FileSizeStamp>,
+    settled_historical_order: VecDeque<PathBuf>,
     last_shard_discovery_ms: i64,
     poll_tick: u64,
 }
@@ -248,6 +281,9 @@ impl RealtimeCollector {
             msg_shards: HashMap::new(),
             pending_voices: HashMap::new(),
             pending_media: Vec::new(),
+            historical_candidates: Vec::new(),
+            settled_historical_paths: HashMap::new(),
+            settled_historical_order: VecDeque::new(),
             last_shard_discovery_ms: started_ms,
             poll_tick: 0,
         };
@@ -280,10 +316,301 @@ impl RealtimeCollector {
         self.key_cache.merge_from(other);
     }
 
-    /// Return the earliest timestamp (ms) at which any pending media item is scheduled to be
-    /// probed next, or `None` if no media items are pending.
+    /// Return the earliest timestamp (ms) at which any pending or historical media item is
+    /// scheduled to be probed next, or `None` if no media items are waiting.
     pub fn next_pending_media_probe_ms(&self) -> Option<i64> {
-        self.pending_media.iter().map(|p| p.next_probe_ms).min()
+        let pm = self.pending_media.iter().map(|p| p.next_probe_ms).min();
+        let hm = self
+            .historical_candidates
+            .iter()
+            .map(|c| c.next_probe_ms)
+            .min();
+        match (pm, hm) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    pub fn historical_candidate_count(&self) -> usize {
+        self.historical_candidates.len()
+    }
+
+    /// Record a newly observed original media file path (`.mp4`, `_raw.mp4`, `.dat`, `_h.dat`)
+    /// from FSEvents or `hardlink.db-wal` as a candidate for on-demand historical upgrade.
+    ///
+    /// When `require_recent_mtime` is true (used for `hardlink.db-wal` B-tree leaf-page reads),
+    /// files whose mtime is older than [`HISTORICAL_MTIME_WINDOW_MS`] are skipped with a single
+    /// `stat()` call so co-located older leaf rows never trigger reads or network traffic.
+    pub fn observe_historical_media_path(
+        &mut self,
+        path: PathBuf,
+        now: i64,
+        require_recent_mtime: bool,
+    ) {
+        let Some((role, stem)) = classify_historical_media_path(&self.wechat_dir, &path) else {
+            return;
+        };
+        if self.is_active_pending_md5(&stem) {
+            return;
+        }
+        let Some(stamp) = file_size_stamp(&path) else {
+            return;
+        };
+        if stamp.size == 0 {
+            return;
+        }
+        if require_recent_mtime {
+            let mtime_ms = (stamp.mtime_ns / 1_000_000) as i64;
+            if mtime_ms < now.saturating_sub(HISTORICAL_MTIME_WINDOW_MS) {
+                return;
+            }
+        }
+        if self.settled_historical_paths.get(&path) == Some(&stamp) {
+            return;
+        }
+        if let Some(existing) = self.historical_candidates.iter_mut().find(|c| c.path == path) {
+            existing.next_probe_ms = existing.next_probe_ms.min(now);
+            existing.expires_ms = now + HISTORICAL_CANDIDATE_TTL_MS;
+            return;
+        }
+        if self.historical_candidates.len() >= MAX_HISTORICAL_CANDIDATES {
+            self.historical_candidates.remove(0);
+        }
+        self.historical_candidates.push(HistoricalMediaCandidate {
+            path,
+            role,
+            stem,
+            last_seen_stamp: Some(stamp),
+            added_ms: now,
+            // Wait 1s before second stat() so in-progress downloads stabilize before hashing thumbs.
+            next_probe_ms: now + 1_000,
+            expires_ms: now + HISTORICAL_CANDIDATE_TTL_MS,
+        });
+    }
+
+    fn is_active_pending_md5(&self, stem: &str) -> bool {
+        self.pending_media.iter().any(|pm| {
+            pm.media_md5
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case(stem))
+        })
+    }
+
+    /// Probe due historical media candidates whose `(size, mtime)` has stabilized, read ONLY their
+    /// tiny sibling thumbnail(s) (`_thumb.jpg` / `_t.dat`), and return ready thumbnail hashes to
+    /// query against `/api/sync/attachments/upgrade-targets`.
+    pub fn drain_ready_historical_candidates(&mut self, now: i64) -> Vec<ReadyHistoricalUpgrade> {
+        if self.historical_candidates.is_empty() {
+            return Vec::new();
+        }
+        let mut ready = Vec::new();
+        let mut keep = Vec::with_capacity(self.historical_candidates.len());
+        let pending = std::mem::take(&mut self.historical_candidates);
+
+        for mut cand in pending {
+            if now >= cand.expires_ms {
+                continue;
+            }
+            if self.is_active_pending_md5(&cand.stem) {
+                continue;
+            }
+            if now < cand.next_probe_ms {
+                keep.push(cand);
+                continue;
+            }
+            let Some(stamp) = file_size_stamp(&cand.path) else {
+                cand.next_probe_ms = now + next_media_backoff_ms(now, cand.added_ms);
+                keep.push(cand);
+                continue;
+            };
+            if stamp.size == 0 || stamp.size > MAX_REALTIME_FILE_BYTES {
+                continue;
+            }
+            if self.settled_historical_paths.get(&cand.path) == Some(&stamp) {
+                continue;
+            }
+            if cand.last_seen_stamp != Some(stamp) || !is_file_stable_for_ingest(&cand.path) {
+                cand.last_seen_stamp = Some(stamp);
+                cand.next_probe_ms = now + next_media_backoff_ms(now, cand.added_ms);
+                keep.push(cand);
+                continue;
+            }
+
+            let thumb_shas = self.compute_sibling_thumb_shas(&cand.path, cand.role, &cand.stem);
+            if thumb_shas.is_empty() {
+                self.mark_historical_settled(&cand.path, (stamp.size, stamp.mtime_ns));
+                continue;
+            }
+            ready.push(ReadyHistoricalUpgrade {
+                path: cand.path,
+                stamp: (stamp.size, stamp.mtime_ns),
+                role: cand.role.to_string(),
+                thumb_sha256s: thumb_shas,
+            });
+        }
+
+        self.historical_candidates = keep;
+        ready
+    }
+
+    fn compute_sibling_thumb_shas(&self, orig_path: &Path, role: &str, stem: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for tp in sibling_thumb_paths(orig_path, role, stem) {
+            if !tp.is_file() {
+                continue;
+            }
+            let Ok(raw) = fs::read(&tp) else {
+                continue;
+            };
+            if raw.len() < 16 || raw.len() as u64 > 8 * 1024 * 1024 {
+                continue;
+            }
+            let decoded = if role == "image" {
+                match decode_dat(&raw, self.v2_key, self.xor_tail) {
+                    Ok((bytes, _)) => bytes,
+                    Err(_) => continue,
+                }
+            } else {
+                raw
+            };
+            let sha = objects::sha256_bytes(&decoded);
+            if !out.contains(&sha) {
+                out.push(sha);
+            }
+        }
+        out
+    }
+
+    /// Record `(path, stamp)` as settled in bounded RAM cache so repeat WAL/FSEvents notifications
+    /// perform zero reads, zero network requests, and zero server writes.
+    pub fn mark_historical_settled(&mut self, path: &Path, stamp: (u64, u128)) {
+        let fs_stamp = FileSizeStamp {
+            size: stamp.0,
+            mtime_ns: stamp.1,
+        };
+        let key = path.to_path_buf();
+        if !self.settled_historical_paths.contains_key(&key) {
+            while self.settled_historical_paths.len() >= MAX_SETTLED_HISTORICAL_PATHS {
+                if let Some(evict) = self.settled_historical_order.pop_front() {
+                    self.settled_historical_paths.remove(&evict);
+                } else {
+                    break;
+                }
+            }
+            self.settled_historical_order.push_back(key.clone());
+        }
+        self.settled_historical_paths.insert(key, fs_stamp);
+    }
+
+    /// Re-queue a historical candidate after a transient server lookup error without marking it
+    /// settled.
+    pub fn requeue_historical_candidate(&mut self, item: ReadyHistoricalUpgrade, now: i64) {
+        let Some((role, stem)) = classify_historical_media_path(&self.wechat_dir, &item.path) else {
+            return;
+        };
+        if self.historical_candidates.iter().any(|c| c.path == item.path) {
+            return;
+        }
+        if self.historical_candidates.len() >= MAX_HISTORICAL_CANDIDATES {
+            return;
+        }
+        self.historical_candidates.push(HistoricalMediaCandidate {
+            path: item.path,
+            role,
+            stem,
+            last_seen_stamp: Some(FileSizeStamp {
+                size: item.stamp.0,
+                mtime_ns: item.stamp.1,
+            }),
+            added_ms: now,
+            next_probe_ms: now + 10_000,
+            expires_ms: now + HISTORICAL_CANDIDATE_TTL_MS,
+        });
+    }
+
+    /// Read and validate the local original file ONLY for confirmed server upgrade targets and
+    /// materialize `MediaUpgrade` events carrying a single shared `RealtimeBlob`.
+    pub fn materialize_historical_upgrades(
+        &self,
+        ready: &ReadyHistoricalUpgrade,
+        matches: &[ThumbUpgradeMatch],
+        now: i64,
+    ) -> Vec<RealtimeEvent> {
+        if matches.is_empty() {
+            return Vec::new();
+        }
+        let Ok(md) = fs::metadata(&ready.path) else {
+            return Vec::new();
+        };
+        if md.len() == 0 || md.len() > MAX_REALTIME_FILE_BYTES {
+            return Vec::new();
+        }
+        let Ok(raw) = fs::read(&ready.path) else {
+            return Vec::new();
+        };
+        let (bytes, mime): (Vec<u8>, String) = if ready.role == "video" {
+            if !is_complete_mp4(&raw) {
+                return Vec::new();
+            }
+            (raw, "video/mp4".to_string())
+        } else {
+            let Ok((decoded, dec_mime)) = decode_dat(&raw, self.v2_key, self.xor_tail) else {
+                return Vec::new();
+            };
+            (decoded, dec_mime.to_string())
+        };
+
+        let sha = objects::sha256_bytes(&bytes);
+        let len = bytes.len() as u64;
+        let mut blob_opt = Some(RealtimeBlob {
+            sha256: sha.clone(),
+            bytes: bytes.len(),
+            mime: Some(mime.clone()),
+            data: bytes,
+        });
+
+        let mut events = Vec::with_capacity(matches.len());
+        for m in matches {
+            let att = AttachmentInput {
+                slot: m.slot.clone(),
+                role: m.role.clone(),
+                quality: "original".into(),
+                blob_sha256: Some(sha.clone()),
+                thumb_sha256: Some(m.thumb_sha256.clone()),
+                bytes: Some(len),
+                mime: Some(mime.clone()),
+                filename: None,
+                duration_ms: None,
+                width: None,
+                height: None,
+            };
+            events.push(RealtimeEvent {
+                kind: RealtimeEventKind::MediaUpgrade,
+                observed_ms: now,
+                shard: "historical".into(),
+                record: IngestRecord::Message(MessageInput {
+                    msg_key: m.msg_key.clone(),
+                    source_key: m.source_key.clone(),
+                    room_id: m.room_id.clone(),
+                    sender: String::new(),
+                    server_id: None,
+                    msg_type: m.msg_type,
+                    sub_type: 0,
+                    sent_ts: 0,
+                    sort_seq: 0,
+                    outgoing: false,
+                    recalled: false,
+                    text: String::new(),
+                    reply_to_key: None,
+                    forwarded_json: None,
+                    recall_target_server_id: None,
+                    raw_json: "{}".into(),
+                    attachments: vec![att],
+                }),
+                blobs: blob_opt.take().into_iter().collect(),
+            });
+        }
+        events
     }
 
     pub fn message_shard_count(&self) -> usize {
@@ -320,7 +647,7 @@ impl RealtimeCollector {
         self.poll_contact_and_session(now, &mut events);
 
         // 2. Poll hardlink.db-wal for newly registered image/video/file paths.
-        self.poll_hardlinks();
+        self.poll_hardlinks(now);
 
         // 3. Poll media_*.db-wal for newly committed SILK voice blobs, resolving pending voices.
         self.poll_media_shards(now, &mut events);
@@ -623,7 +950,7 @@ impl RealtimeCollector {
         }
     }
 
-    fn poll_hardlinks(&mut self) {
+    fn poll_hardlinks(&mut self, now: i64) {
         let mut new_entries: Vec<(String, PathBuf)> = Vec::new();
         {
             let Some(r) = self.hardlink_reader.as_mut() else {
@@ -703,6 +1030,7 @@ impl RealtimeCollector {
         }
 
         let mut touched_md5s: HashSet<String> = HashSet::new();
+        let mut hist_paths: Vec<PathBuf> = Vec::new();
         for (key, path) in new_entries {
             if !self.hardlink_paths.contains_key(&key) {
                 while self.hardlink_paths.len() >= MAX_HARDLINK_PATHS {
@@ -716,9 +1044,10 @@ impl RealtimeCollector {
             }
             let entry = self.hardlink_paths.entry(key.clone()).or_default();
             if !entry.contains(&path) {
-                entry.push(path);
+                entry.push(path.clone());
                 touched_md5s.insert(key);
             }
+            hist_paths.push(path);
         }
         // Immediately wake any pending media items whose MD5 just appeared in hardlink.db-wal.
         if !touched_md5s.is_empty() {
@@ -729,6 +1058,11 @@ impl RealtimeCollector {
                     }
                 }
             }
+        }
+        // Also observe recently-written original media paths (filtered by mtime) so historical
+        // videos/images downloaded on demand outside the 10m/30d windows are auto-upgraded.
+        for path in hist_paths {
+            self.observe_historical_media_path(path, now, true);
         }
     }
 
@@ -2204,6 +2538,121 @@ fn file_size_stamp(p: &Path) -> Option<FileSizeStamp> {
     })
 }
 
+/// Classify a path under `wechat_dir/msg/video/` or `wechat_dir/msg/attach/**/Img/` as an
+/// original (non-thumbnail) video or image file, returning `(role, lowercase_stem)`.
+fn classify_historical_media_path(wechat_dir: &Path, path: &Path) -> Option<(&'static str, String)> {
+    let fname = path.file_name()?.to_str()?;
+    let lower = fname.to_ascii_lowercase();
+    if lower.starts_with('.') {
+        return None;
+    }
+
+    let video_dir = wechat_dir.join("msg/video");
+    if path.starts_with(&video_dir) {
+        let stem = lower
+            .strip_suffix("_raw.mp4")
+            .or_else(|| lower.strip_suffix(".mp4"))?;
+        if stem.is_empty() {
+            return None;
+        }
+        return Some(("video", stem.to_string()));
+    }
+
+    let attach_dir = wechat_dir.join("msg/attach");
+    if path.starts_with(&attach_dir) {
+        if lower.ends_with("_t.dat") || lower.ends_with("_b.dat") {
+            return None;
+        }
+        let in_img_dir = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("Img"));
+        if !in_img_dir {
+            return None;
+        }
+        let stem = lower
+            .strip_suffix("_h.dat")
+            .or_else(|| lower.strip_suffix(".dat"))?;
+        if stem.is_empty() {
+            return None;
+        }
+        return Some(("image", stem.to_string()));
+    }
+
+    None
+}
+
+fn sibling_thumb_paths(orig_path: &Path, role: &str, stem: &str) -> Vec<PathBuf> {
+    let Some(dir) = orig_path.parent() else {
+        return Vec::new();
+    };
+    if role == "video" {
+        vec![
+            dir.join(format!("{stem}_thumb.jpg")),
+            dir.join(format!("{stem}.jpg")),
+        ]
+    } else {
+        vec![
+            dir.join(format!("{stem}_t.dat")),
+            dir.join(format!("{stem}_b.dat")),
+        ]
+    }
+}
+
+fn apply_historical_upgrade_result(
+    collector: &mut RealtimeCollector,
+    mem_spool: &mut crate::wechat::spool::MemorySpool,
+    ready_items: Vec<ReadyHistoricalUpgrade>,
+    res: Result<Vec<ThumbUpgradeMatch>>,
+    now: i64,
+) -> Result<(usize, bool)> {
+    match res {
+        Ok(matches) => {
+            let mut by_key: HashMap<(String, String), Vec<ThumbUpgradeMatch>> = HashMap::new();
+            for m in matches {
+                by_key
+                    .entry((m.role.clone(), m.thumb_sha256.clone()))
+                    .or_default()
+                    .push(m);
+            }
+            let mut pushed = 0usize;
+            let mut spilled = false;
+            for item in ready_items {
+                let mut item_matches: Vec<ThumbUpgradeMatch> = Vec::new();
+                let mut seen_msg_slot: HashSet<(String, String)> = HashSet::new();
+                for sha in &item.thumb_sha256s {
+                    if let Some(list) = by_key.get(&(item.role.clone(), sha.clone())) {
+                        for m in list {
+                            if seen_msg_slot.insert((m.msg_key.clone(), m.slot.clone())) {
+                                item_matches.push(m.clone());
+                            }
+                        }
+                    }
+                }
+                if !item_matches.is_empty() {
+                    let events = collector.materialize_historical_upgrades(&item, &item_matches, now);
+                    for ev in events {
+                        if mem_spool.push_event(ev, now)? {
+                            spilled = true;
+                        }
+                        pushed += 1;
+                    }
+                }
+                collector.mark_historical_settled(&item.path, item.stamp);
+            }
+            Ok((pushed, spilled))
+        }
+        Err(err) => {
+            eprintln!("wx-db watch historical upgrade lookup warning (will retry): {err:#}");
+            for item in ready_items {
+                collector.requeue_historical_candidate(item, now);
+            }
+            Ok((0, false))
+        }
+    }
+}
+
 /// Format `YYYY-MM` candidates covering any timezone offset (-12h to +14h) at month boundaries
 /// without adding a chrono dependency.
 pub(crate) fn candidate_months(create_ts: i64, now_ts: i64) -> Vec<String> {
@@ -2281,9 +2730,14 @@ pub struct WatchStatus {
     pub watch_mode: String,
 }
 
-fn start_fs_watcher(
-    wechat_dir: &Path,
-) -> Option<(notify::RecommendedWatcher, Arc<tokio::sync::Notify>, String)> {
+type FsWatcherBundle = (
+    notify::RecommendedWatcher,
+    Arc<tokio::sync::Notify>,
+    Arc<Mutex<Vec<PathBuf>>>,
+    String,
+);
+
+fn start_fs_watcher(wechat_dir: &Path) -> Option<FsWatcherBundle> {
     use notify::{RecursiveMode, Watcher as _};
 
     let db_storage = wechat_dir.join("db_storage");
@@ -2292,13 +2746,47 @@ fn start_fs_watcher(
     }
     let wake = Arc::new(tokio::sync::Notify::new());
     let wake_cb = Arc::clone(&wake);
+    let media_paths: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+    let media_paths_cb = Arc::clone(&media_paths);
+    let watch_root = wechat_dir.to_path_buf();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        if res.is_ok() {
+        if let Ok(ev) = res {
+            let mut matched_media = Vec::new();
+            for p in &ev.paths {
+                if classify_historical_media_path(&watch_root, p).is_some() {
+                    matched_media.push(p.clone());
+                }
+            }
+            if !matched_media.is_empty() {
+                if let Ok(mut q) = media_paths_cb.lock() {
+                    for p in matched_media {
+                        if q.len() >= MAX_FS_MEDIA_QUEUE {
+                            break;
+                        }
+                        if !q.contains(&p) {
+                            q.push(p);
+                        }
+                    }
+                }
+            }
             wake_cb.notify_one();
         }
     })
     .ok()?;
     watcher.watch(&db_storage, RecursiveMode::Recursive).ok()?;
+
+    // On macOS, FSEvents watches an entire subtree with a single kernel stream (zero FD fanout),
+    // letting us catch newly downloaded historical `.mp4` / `.dat` files even if `hardlink.db-wal`
+    // is untouched. On Linux inotify we rely on `hardlink.db-wal` to avoid `max_user_watches`.
+    #[cfg(target_os = "macos")]
+    {
+        for sub in ["msg/video", "msg/attach"] {
+            let dir = wechat_dir.join(sub);
+            if dir.is_dir() {
+                let _ = watcher.watch(&dir, RecursiveMode::Recursive);
+            }
+        }
+    }
 
     #[cfg(target_os = "macos")]
     let mode = "fsevents".to_string();
@@ -2307,7 +2795,7 @@ fn start_fs_watcher(
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let mode = "native".to_string();
 
-    Some((watcher, wake, mode))
+    Some((watcher, wake, media_paths, mode))
 }
 
 #[cfg(unix)]
@@ -2339,6 +2827,9 @@ enum WatchWake {
             tokio::task::JoinError,
         >,
     ),
+    HistoricalDone(
+        std::result::Result<Result<Vec<ThumbUpgradeMatch>>, tokio::task::JoinError>,
+    ),
     Timer,
 }
 
@@ -2361,10 +2852,11 @@ pub async fn run_watch(cfg: WatchConfig) -> Result<()> {
     )?;
 
     let poll_fallback_ms = cfg.poll_ms.max(50);
-    let (_fs_watcher_guard, fs_wake, watch_mode) = match start_fs_watcher(&cfg.wechat_dir) {
-        Some((w, n, mode)) => (Some(w), Some(n), mode),
-        None => (None, None, "poll".to_string()),
-    };
+    let (_fs_watcher_guard, fs_wake, fs_media_paths, watch_mode) =
+        match start_fs_watcher(&cfg.wechat_dir) {
+            Some((w, n, mp, mode)) => (Some(w), Some(n), Some(mp), mode),
+            None => (None, None, None, "poll".to_string()),
+        };
     let base_idle_ms = if fs_wake.is_some() && cfg.max_events.is_none() {
         cfg.idle_poll_ms.max(poll_fallback_ms)
     } else {
@@ -2449,10 +2941,41 @@ pub async fn run_watch(cfg: WatchConfig) -> Result<()> {
         let mut catchup_inflight: Option<
             tokio::task::JoinHandle<(Result<crate::wechat::SyncReport>, DerivedKeyCache)>,
         > = None;
+        let mut hist_inflight: Option<(
+            Vec<ReadyHistoricalUpgrade>,
+            tokio::task::JoinHandle<Result<Vec<ThumbUpgradeMatch>>>,
+        )> = None;
 
         loop {
             let now = now_ms();
             let mut emitted_status_this_tick = false;
+            let mut hist_captured_this_tick = 0usize;
+            let mut hist_spilled_this_tick = false;
+
+            if hist_inflight.as_ref().is_some_and(|(_, h)| h.is_finished()) {
+                if let Some((ready_items, handle)) = hist_inflight.take() {
+                    match handle.await {
+                        Ok(res) => {
+                            let (n, sp) = apply_historical_upgrade_result(
+                                &mut collector,
+                                &mut mem_spool,
+                                ready_items,
+                                res,
+                                now,
+                            )?;
+                            hist_captured_this_tick += n;
+                            hist_spilled_this_tick |= sp;
+                            captured += n;
+                        }
+                        Err(err) => {
+                            eprintln!("wx-db watch historical lookup panicked: {err}");
+                            for item in ready_items {
+                                collector.requeue_historical_candidate(item, now);
+                            }
+                        }
+                    }
+                }
+            }
 
             if inflight.as_ref().is_some_and(|(_, h)| h.is_finished()) {
                 if let Some((arc_delivery, handle)) = inflight.take() {
@@ -2530,8 +3053,36 @@ pub async fn run_watch(cfg: WatchConfig) -> Result<()> {
                 }
             };
             let now = now_ms();
-            let mut spilled_in_push = false;
-            let captured_this_tick = events.len();
+            if let Some(ref mp) = fs_media_paths {
+                let paths: Vec<PathBuf> = mp
+                    .lock()
+                    .map(|mut q| std::mem::take(&mut *q))
+                    .unwrap_or_default();
+                for p in paths {
+                    collector.observe_historical_media_path(p, now, false);
+                }
+            }
+            if hist_inflight.is_none() {
+                let ready = collector.drain_ready_historical_candidates(now);
+                if !ready.is_empty() {
+                    let mut queries = Vec::new();
+                    for item in &ready {
+                        for sha in &item.thumb_sha256s {
+                            queries.push(ThumbUpgradeQuery {
+                                thumb_sha256: sha.clone(),
+                                role: item.role.clone(),
+                            });
+                        }
+                    }
+                    let tx = transport.clone();
+                    let handle = tokio::spawn(async move {
+                        tx.query_thumb_upgrade_targets_async(&queries).await
+                    });
+                    hist_inflight = Some((ready, handle));
+                }
+            }
+            let mut spilled_in_push = hist_spilled_this_tick;
+            let captured_this_tick = events.len() + hist_captured_this_tick;
             for ev in events {
                 if mem_spool.push_event(ev, now)? {
                     spilled_in_push = true;
@@ -2636,6 +3187,12 @@ pub async fn run_watch(cfg: WatchConfig) -> Result<()> {
                             None => std::future::pending().await,
                         }
                     };
+                    let hist_fut = async {
+                        match hist_inflight.as_mut() {
+                            Some((_, h)) => h.await,
+                            None => std::future::pending().await,
+                        }
+                    };
                     let fs_fut = async {
                         match fs_wake.as_ref() {
                             Some(n) => n.notified().await,
@@ -2650,6 +3207,7 @@ pub async fn run_watch(cfg: WatchConfig) -> Result<()> {
                             _ = sigterm.recv() => WatchWake::Stop,
                             res = delivery_fut => WatchWake::DeliveryDone(res),
                             res = catchup_fut => WatchWake::CatchupDone(res),
+                            res = hist_fut => WatchWake::HistoricalDone(res),
                             _ = fs_fut => WatchWake::FsEvent,
                             _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => WatchWake::Timer,
                         }
@@ -2660,6 +3218,7 @@ pub async fn run_watch(cfg: WatchConfig) -> Result<()> {
                             _ = tokio::signal::ctrl_c() => WatchWake::Stop,
                             res = delivery_fut => WatchWake::DeliveryDone(res),
                             res = catchup_fut => WatchWake::CatchupDone(res),
+                            res = hist_fut => WatchWake::HistoricalDone(res),
                             _ = fs_fut => WatchWake::FsEvent,
                             _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => WatchWake::Timer,
                         }
@@ -2743,6 +3302,42 @@ pub async fn run_watch(cfg: WatchConfig) -> Result<()> {
                             &watch_mode,
                         )?;
                         last_heartbeat_ms = done_now;
+                    }
+                    WatchWake::HistoricalDone(res) => {
+                        if let Some((ready_items, _)) = hist_inflight.take() {
+                            let done_now = now_ms();
+                            match res {
+                                Ok(qres) => {
+                                    let (n, sp) = apply_historical_upgrade_result(
+                                        &mut collector,
+                                        &mut mem_spool,
+                                        ready_items,
+                                        qres,
+                                        done_now,
+                                    )?;
+                                    captured += n;
+                                    if sp || n > 0 {
+                                        emit_status(
+                                            "capture",
+                                            &mem_spool,
+                                            &collector,
+                                            None,
+                                            last_catchup_sync_ms,
+                                            catchup_syncs,
+                                            catchup_error.as_deref(),
+                                            &watch_mode,
+                                        )?;
+                                        last_heartbeat_ms = done_now;
+                                    }
+                                }
+                                Err(err) => {
+                                    eprintln!("wx-db watch historical lookup panicked: {err}");
+                                    for item in ready_items {
+                                        collector.requeue_historical_candidate(item, done_now);
+                                    }
+                                }
+                            }
+                        }
                     }
                     WatchWake::Timer => {}
                 }
