@@ -447,10 +447,37 @@ fn new_rebuild_directory(paths: &ArchivePaths) -> Result<(TempDir, File)> {
     let views = paths.views_dir();
     fs::create_dir_all(&views)?;
     let lease = try_rebuild_lease(&views)?.context("another index rebuild is running")?;
+    // Reclaim space before building: a killed process cannot drop its staging directory.
+    prune_inactive_generations(paths)?;
     let staging = tempfile::Builder::new()
         .prefix("tantivy-")
         .tempdir_in(&views)?;
     Ok((staging, lease))
+}
+
+/// The caller owns both the archive writer and the rebuild lease.
+fn prune_inactive_generations(paths: &ArchivePaths) -> Result<()> {
+    let views = fs::canonicalize(paths.views_dir())?;
+    let active = match fs::canonicalize(paths.tantivy_link()) {
+        Ok(active) => Some(active),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err).context("failed to resolve the active search generation"),
+    };
+    for entry in fs::read_dir(views)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_name().to_string_lossy().starts_with("tantivy-")
+            && entry.file_type()?.is_dir()
+            && !active
+                .as_ref()
+                .is_some_and(|active| active.starts_with(&path))
+        {
+            fs::remove_dir_all(&path).with_context(|| {
+                format!("failed to remove search generation {}", path.display())
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn try_rebuild_lease(views: &Path) -> Result<Option<File>> {
@@ -554,15 +581,9 @@ fn publish_rebuild(
     clear_rebuild_tracking(&tx)?;
     tx.commit()?;
 
-    if let Ok(entries) = fs::read_dir(db.paths().views_dir()) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if name.to_string_lossy().starts_with("tantivy-")
-                && Some(name.as_os_str()) != target.file_name()
-            {
-                let _ = fs::remove_dir_all(entry.path());
-            }
-        }
+    // Publication succeeded even if retiring the old directory needs to be retried.
+    if let Err(err) = prune_inactive_generations(db.paths()) {
+        eprintln!("[rebuild] could not retire inactive search generations: {err:#}");
     }
     Ok(RebuildReport {
         target_dir: target.display().to_string(),
@@ -2366,6 +2387,87 @@ mod tests {
             rebuild_finalize_commit(&db, rebuild_begin(&db)?.stage()?)?.messages_indexed,
             1
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rebuild_retry_reclaims_abandoned_generations_before_staging() -> Result<()> {
+        use std::{os::unix::process::ExitStatusExt, process::Command};
+
+        const ROOT: &str = "WX_DB_TEST_INTERRUPTED_REBUILD_ROOT";
+        const PUBLISHED: &str = "WX_DB_TEST_INTERRUPTED_REBUILD_PUBLISHED";
+        if let Some(root) = std::env::var_os(ROOT) {
+            let root = PathBuf::from(root);
+            let session = rebuild_begin(&ArchiveDb::open(&root)?)?;
+            let staged = session.stage()?;
+            let staging = staged.0.staging.path();
+            fs::write(
+                root.join("interrupted-generation"),
+                staging.file_name().unwrap().to_string_lossy().as_bytes(),
+            )?;
+            let db = ArchiveDb::open(&root)?;
+            if std::env::var_os(PUBLISHED).is_some() {
+                // Stop after the atomic switch but before clearing queues and old generations.
+                // Use an absolute target to exercise both forms of the active link.
+                atomic_swap_symlink(&db.paths().tantivy_link(), staging)?;
+            }
+            Command::new("kill")
+                .args(["-KILL", &std::process::id().to_string()])
+                .status()?;
+            bail!("test process was not killed");
+        }
+
+        for published in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let mut db = ArchiveDb::init(dir.path(), "owner")?;
+            db.ingest_batch(&[message(1, "visible")])?;
+            sync_dirty(&db)?;
+            let original = resolve_active_dir(db.paths())?;
+            let unrelated = db.paths().views_dir().join("unrelated");
+            fs::create_dir(&unrelated)?;
+            db.ingest_batch(&[message(2, "queued")])?;
+            drop(db);
+
+            let mut child = Command::new(std::env::current_exe()?);
+            child.args([
+                "--exact",
+                "search::tests::rebuild_retry_reclaims_abandoned_generations_before_staging",
+            ]);
+            child.env(ROOT, dir.path()).env_remove(PUBLISHED);
+            if published {
+                child.env(PUBLISHED, "1");
+            }
+            assert_eq!(child.status()?.signal(), Some(9));
+
+            let db = ArchiveDb::open(dir.path())?;
+            let active = resolve_active_dir(db.paths())?;
+            assert_eq!(active != original, published);
+            let generation = fs::read_to_string(dir.path().join("interrupted-generation"))?;
+            let staged = db.paths().views_dir().join(generation);
+            let stale = if published { original } else { staged };
+            assert!(stale.join("messages/meta.json").is_file());
+            assert_eq!(hit_count(&db, "visible")?, 1);
+            assert!(has_pending_messages(&db)?);
+
+            let retry = rebuild_begin(&db)?;
+            assert!(
+                !stale.exists(),
+                "unreferenced generation survived retry setup"
+            );
+            assert_eq!(resolve_active_dir(db.paths())?, active);
+            assert!(unrelated.is_dir());
+            assert_eq!(hit_count(&db, "visible")?, 1);
+            assert_eq!(hit_count(&db, "queued")?, usize::from(published));
+            assert!(has_pending_messages(&db)?);
+            assert_eq!(
+                rebuild_finalize_commit(&db, retry.stage()?)?.messages_indexed,
+                2
+            );
+            assert_eq!(hit_count(&db, "visible")?, 1);
+            assert_eq!(hit_count(&db, "queued")?, 1);
+            assert!(!has_pending_messages(&db)?);
+        }
         Ok(())
     }
 
