@@ -41,6 +41,7 @@ import {
   SegmentedControl,
   SheenCard,
 } from '../components/Motion';
+import { VirtualSlice } from '../components/VirtualList';
 import {
   Drawer,
   ForwardPopover,
@@ -1476,60 +1477,65 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
             />
           ) : (
             <>
-              {rooms.map((r, idx) => {
-                const active = r.room_id === roomId;
-                const preview = r.last_message?.preview || r.last_preview || '';
-                const isPinned = Boolean(r.pinned_ts && r.pinned_ts > 0);
-                const nextRoom = rooms[idx + 1];
-                const nextPinned = Boolean(nextRoom?.pinned_ts && nextRoom.pinned_ts > 0);
-                const showPinDivider = isPinned && nextRoom && !nextPinned;
-                return (
-                  <div key={r.room_id}>
-                    <div
-                      class={`room-row ${isPinned ? 'pinned' : ''} ${active ? 'active' : ''}`}
-                    >
-                      <button
-                        type="button"
-                        class="room-row-main"
-                        onClick={() => openRoom(r.room_id)}
+              <VirtualSlice
+                items={rooms}
+                scrollRef={listScrollRef}
+                rowHeight={62}
+                renderItem={(r, idx) => {
+                  const active = r.room_id === roomId;
+                  const preview = r.last_message?.preview || r.last_preview || '';
+                  const isPinned = Boolean(r.pinned_ts && r.pinned_ts > 0);
+                  const nextRoom = rooms[idx + 1];
+                  const nextPinned = Boolean(nextRoom?.pinned_ts && nextRoom.pinned_ts > 0);
+                  const showPinDivider = isPinned && nextRoom && !nextPinned;
+                  return (
+                    <div key={r.room_id}>
+                      <div
+                        class={`room-row ${isPinned ? 'pinned' : ''} ${active ? 'active' : ''}`}
                       >
-                        <Avatar id={r.room_id} name={r.title} sha256={r.avatar_sha256} size={40} />
-                        <div class="room-meta">
-                          <div class="room-row1">
-                            <span class="room-title truncate">
-                              <HighlightText text={r.title} query={findQ} />
-                            </span>
-                            <span class="room-time">{fmtShortDate(r.last_ts)}</span>
+                        <button
+                          type="button"
+                          class="room-row-main"
+                          onClick={() => openRoom(r.room_id)}
+                        >
+                          <Avatar id={r.room_id} name={r.title} sha256={r.avatar_sha256} size={40} />
+                          <div class="room-meta">
+                            <div class="room-row1">
+                              <span class="room-title truncate">
+                                <HighlightText text={r.title} query={findQ} />
+                              </span>
+                              <span class="room-time">{fmtShortDate(r.last_ts)}</span>
+                            </div>
+                            <div class="room-preview truncate">
+                              {findQ && r.match && r.match.field !== 'title' ? (
+                                <span class="room-match-reason truncate">{r.match.text}</span>
+                              ) : (
+                                <span class="truncate">{preview || '—'}</span>
+                              )}
+                            </div>
                           </div>
-                          <div class="room-preview truncate">
-                            {findQ && r.match && r.match.field !== 'title' ? (
-                              <span class="room-match-reason truncate">{r.match.text}</span>
-                            ) : (
-                              <span class="truncate">{preview || '—'}</span>
-                            )}
-                          </div>
-                        </div>
-                      </button>
-                      <button
-                        type="button"
-                        class={`room-pin-btn press ${isPinned ? 'pinned' : ''}`}
-                        aria-label={isPinned ? `取消置顶 ${r.title}` : `置顶 ${r.title}`}
-                        aria-pressed={isPinned}
-                        title={isPinned ? '取消置顶' : '置顶会话'}
-                        onClick={(e) => toggleRoomPin(r, e)}
-                      >
-                        <Pin
-                          size={14}
-                          strokeWidth={2}
-                          fill={isPinned ? 'currentColor' : 'none'}
-                          aria-hidden="true"
-                        />
-                      </button>
+                        </button>
+                        <button
+                          type="button"
+                          class={`room-pin-btn press ${isPinned ? 'pinned' : ''}`}
+                          aria-label={isPinned ? `取消置顶 ${r.title}` : `置顶 ${r.title}`}
+                          aria-pressed={isPinned}
+                          title={isPinned ? '取消置顶' : '置顶会话'}
+                          onClick={(e) => toggleRoomPin(r, e)}
+                        >
+                          <Pin
+                            size={14}
+                            strokeWidth={2}
+                            fill={isPinned ? 'currentColor' : 'none'}
+                            aria-hidden="true"
+                          />
+                        </button>
+                      </div>
+                      {showPinDivider && <div class="room-pin-divider" aria-hidden="true" />}
                     </div>
-                    {showPinDivider && <div class="room-pin-divider" aria-hidden="true" />}
-                  </div>
-                );
-              })}
+                  );
+                }}
+              />
 
               <InfiniteScrollFooter
                 compact
