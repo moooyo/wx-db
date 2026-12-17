@@ -468,8 +468,13 @@ pub(super) fn ensure_extensions(conn: &mut Connection) -> Result<()> {
         tx.commit()?;
     }
     if cur_ver < 6 {
+        {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            migrate_to_v6_metadata(&tx)?;
+            tx.commit()?;
+        }
+        migrate_v6_compress_legacy_raw_json_batched(conn)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        migrate_to_v6(&tx)?;
         tx.pragma_update(None, "user_version", 6)?;
         tx.commit()?;
     }
@@ -962,7 +967,7 @@ pub(super) fn migrate_to_v5(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn migrate_to_v6(tx: &Transaction<'_>) -> Result<()> {
+pub(super) fn migrate_to_v6_metadata(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS entity_tags (
              entity_kind TEXT NOT NULL CHECK (entity_kind IN ('message', 'article', 'moment')),
@@ -1024,34 +1029,71 @@ pub(super) fn migrate_to_v6(tx: &Transaction<'_>) -> Result<()> {
         [],
     )?;
 
-    // 3. Compress any remaining legacy inline `messages.raw_json` rows into `message_raw.raw_zstd`
-    //    and clear inline `messages.raw_json` so `message_raw` is the sole cold raw-JSON store.
-    let legacy_raws: Vec<(i64, String)> = {
-        let mut st = tx.prepare(
-            "SELECT m.id, m.raw_json
-             FROM messages m
-             LEFT JOIN message_raw mr ON mr.message_id = m.id
-             WHERE m.raw_json != '' AND m.raw_json != '{}' AND mr.message_id IS NULL",
-        )?;
-        let out = st
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        out
-    };
-    if !legacy_raws.is_empty() {
-        let mut ins = tx.prepare(
-            "INSERT OR IGNORE INTO message_raw (message_id, raw_zstd) VALUES (?1, ?2)",
-        )?;
-        for (mid, raw) in legacy_raws {
-            let zst = compress_raw_json(&raw)?;
-            ins.execute(params![mid, zst])?;
+    Ok(())
+}
+
+/// Compress any remaining legacy inline `messages.raw_json` rows into `message_raw.raw_zstd`
+/// in bounded keyset-paginated transactions so multi-GB archives migrate with constant low RAM
+/// and bounded WAL size, and remain crash-safe/resumable across restarts.
+fn migrate_v6_compress_legacy_raw_json_batched(conn: &mut Connection) -> Result<()> {
+    const BATCH_ROWS: i64 = 2_000;
+    const CHECKPOINT_EVERY_BATCHES: u64 = 10;
+
+    let mut last_id = 0i64;
+    let mut batches = 0u64;
+    let mut migrated = 0u64;
+
+    loop {
+        let batch: Vec<(i64, String, bool)> = {
+            let mut st = conn.prepare_cached(
+                "SELECT m.id, m.raw_json, (mr.message_id IS NOT NULL)
+                 FROM messages m
+                 LEFT JOIN message_raw mr ON mr.message_id = m.id
+                 WHERE m.id > ?1 AND m.raw_json != ''
+                 ORDER BY m.id ASC
+                 LIMIT ?2",
+            )?;
+            let out = st
+                .query_map(params![last_id, BATCH_ROWS], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            out
+        };
+        if batch.is_empty() {
+            break;
+        }
+        last_id = batch.last().map(|r| r.0).unwrap_or(last_id);
+        let batch_len = batch.len() as u64;
+
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            let mut ins = tx.prepare_cached(
+                "INSERT OR IGNORE INTO message_raw (message_id, raw_zstd) VALUES (?1, ?2)",
+            )?;
+            let mut clr = tx.prepare_cached("UPDATE messages SET raw_json = '' WHERE id = ?1")?;
+            for (mid, raw, already_cold) in &batch {
+                if !already_cold && raw != "{}" {
+                    let zst = compress_raw_json(raw)?;
+                    ins.execute(params![mid, zst])?;
+                }
+                clr.execute([mid])?;
+            }
+        }
+        tx.commit()?;
+
+        migrated += batch_len;
+        batches += 1;
+        if batches.is_multiple_of(CHECKPOINT_EVERY_BATCHES) {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+            eprintln!("wx-db: schema v6 migration compressed {migrated} legacy raw_json rows...");
         }
     }
-    tx.execute(
-        "UPDATE messages SET raw_json = '' WHERE raw_json != ''",
-        [],
-    )?;
 
+    if migrated > 0 {
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        eprintln!("wx-db: schema v6 migration finished ({migrated} legacy raw_json rows).");
+    }
     Ok(())
 }
 
