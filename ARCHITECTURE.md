@@ -47,7 +47,7 @@ flowchart LR
         WA["Single-Writer Actor<br/>(warm write.lock, 200ms idle release)<br/>Coalesced Tantivy flush (45s / 200 dirty)"]
         DB["archive.db (SQLite STRICT WAL<br/>wal_autocheckpoint=4000)"]
         OBJ["objects/<xx>/<sha256><br/>(Batched syncfs durability)"]
-        IDX["views/tantivy -> tantivy-<ts>/"]
+        IDX["views/tantivy -> tantivy-<generation>/"]
         DER["views/derivatives/ (Opus, WebP)"]
         AI["wx-db-enrich sidecar (:8788, internal)<br/>HTTP/1.1 keep-alive · whisper.cpp + RapidOCR"]
         BAK["Restic Encrypted Backup<br/>(stdin DB stream + stable objects/)"]
@@ -90,10 +90,9 @@ Mac-to-Linux HTTPS/2 delivery guarantees crash safety and zero steady-state disk
 ├── incoming/uploads/<sha256>.part # Transient resumable chunked uploads (orphans > 7d swept automatically)
 ├── models/                    # Persisted local AI weights (e.g. ggml-small-q5_1.bin)
 └── views/
-    ├── tantivy -> tantivy-<ts>/   # Active symlink swapped atomically on offline rebuild
-    │   ├── messages/              # Unified chat + OCR + transcript + forward sub-index
-    │   ├── articles/              # Official-account article sub-index
-    │   └── moments/               # Moments text + location + link + comments sub-index
+    ├── tantivy -> tantivy-<generation>/  # Active symlink swapped atomically on rebuild
+    │   └── messages/                    # Chat + OCR + transcript + forwarded text
+    ├── rebuild.lock                     # Exclusive lease for a staged generation
     └── derivatives/<xx>/<sha256>.{ogg,webp}  # Lazy singleflight playable cache (disposable)
 ```
 

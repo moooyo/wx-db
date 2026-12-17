@@ -1736,6 +1736,8 @@ mod tests {
             db.conn().execute_batch(
                 "PRAGMA user_version = 0;
                  DROP TABLE index_append;
+                 DROP TABLE index_rebuild_changes;
+                 DROP TABLE index_rebuild;
                  ALTER TABLE articles ADD COLUMN assets_json TEXT;
                  ALTER TABLE articles ADD COLUMN tags_json TEXT;
                  ALTER TABLE moments ADD COLUMN tags_json TEXT;

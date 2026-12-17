@@ -6,18 +6,17 @@
 
 ## 1. Unified Tantivy Full-Text Index
 
-`wx-db` maintains **one disposable Tantivy index** under `views/tantivy/` covering both **messages** and **captured articles**. `archive.db` and `objects/` work completely independently of Tantivy; if `views/tantivy/` is missing or damaged, `wx-db rebuild` recreates it offline from `archive.db`.
+`wx-db` maintains **one disposable Tantivy index** for chat messages under `views/tantivy/`. Articles and Moments use SQLite FTS5. If the Tantivy index is missing or damaged, rebuild it from `archive.db` with `wx-db rebuild` (web service stopped) or the owner's rebuild endpoint (web service running).
 
 ### Document Contract
-- **One live document per logical entity:** `doc_key = (entity_kind, entity_id)` where `entity_kind` is `message` (`0`) or `article` (`1`) and `entity_id` is the SQLite integer primary key (`messages.id` or `articles.id`).
+- **One live document per message:** `root_key` is the SQLite `messages.id` used to replace or delete a document.
 - **Message fields:**
-  - Exact filter & sort fast fields: `entity_kind`, `entity_id`, `room_ord`, `sender_ord`, `sent_ts`, `sort_seq`, `has_image`, `has_attachment`.
+  - Filter, sort, and facet fields include `room_ord`, `sender_ord`, `event_time`, `timeline_order`, `has_image`, and `kind_mask`.
   - Separate multi-valued text field families (never concatenated across independent passages):
     - `body_{pair,unit}` — message text + owner note/tags
     - `forward_{pair,unit}` — each forwarded child passage as a separate value
     - `ocr_{pair,unit}` — selected OCR text from attached blobs (one value per image)
     - `voice_{pair,unit}` — speech transcript text from attached audio/video blobs
-- **Article fields:** `entity_kind = 1`, `entity_id`, `publisher_ord`, `published_ts`, `body_{pair,unit}` (title, author, `body_text`, note/tags).
 
 ### Chinese & Mixed-Script Analysis (`mixed-clause-v1`)
 Directly reuses the proven `src/lexical/{analyzer,collector,schema}.rs` implementation and golden fixtures (`docs/tantivy-mixed-fixtures.json`, `docs/search-contract-fixtures.json`):
@@ -33,7 +32,7 @@ Directly reuses the proven `src/lexical/{analyzer,collector,schema}.rs` implemen
 ### Incremental Updates & Rebuild
 - New messages share a durable `index_append` cursor; searchable changes to existing messages and deletions use `index_dirty`. Both are recorded in the archive transaction and acknowledged after Tantivy commits.
 - Routine publishing, including CLI ingest and enrichment, combines only tiny segments (fewer than 32 documents). To run a full compaction pass independently of pending writes, use `wx-db compact-index` with the web service stopped, or call the authenticated `POST /api/admin/maintenance/flush-index` while it runs. The admin endpoint publishes pending messages and then compacts, even if the queue was empty. Existing large base segments are excluded from the merge policy.
-- Full `wx-db rebuild` builds into a sibling directory `views/tantivy-<ts>/`, verifies document counts against `archive.db`, atomically replaces the symlink `views/tantivy` via `rename()` (since POSIX `rename()` cannot atomically overwrite a non-empty directory), and removes the previous directory. `wx-db web` checks the symlink target on queries and runs a lightweight 60-second periodic `reload()` so deleted Tantivy segments release disk space promptly even while idle.
+- Full rebuild (`wx-db rebuild` or owner `POST /api/admin/maintenance/rebuild`) scans SQLite in bounded read-only batches without pinning a WAL snapshot for the duration. During the scan, live index flushes retain the IDs of acknowledged changes that affect the scanned range, including deletions. Under the archive writer, the rebuild reconciles those IDs, pending changes, and new messages against current SQLite state before atomically replacing `views/tantivy` via `rename()` and removing the previous generation. `wx-db web` checks the symlink target on queries and periodically reloads the reader so retired Tantivy segments release disk space even while idle.
 
 ---
 

@@ -20,7 +20,7 @@ pub const SCHEMA_VERSION: i64 = 1;
 
 /// Default minimum blob size (10 KiB) eligible for automatic chat-image OCR and coverage metrics.
 pub const DEFAULT_OCR_MIN_BYTES: i64 = 10_240;
-const EXTENSIONS_VERSION: i64 = 10;
+const EXTENSIONS_VERSION: i64 = 11;
 const STALE_INCOMING_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
 mod cold;
@@ -35,7 +35,7 @@ mod tests;
 pub use cold::{export_cold_year, ColdTimeline, ColdYearReport, TimelineKey, TimelinePage};
 pub use types::*;
 pub use upserts::{is_group_room_id, parse_message_meta_rich};
-use schema::{ensure_extensions, INDEX_APPEND_SCHEMA, SCHEMA};
+use schema::{ensure_extensions, INDEX_APPEND_SCHEMA, INDEX_REBUILD_SCHEMA, SCHEMA};
 use upserts::*;
 
 pub use wx_protocol::wire::now_ms;
@@ -180,6 +180,7 @@ impl ArchiveDb {
         configure_conn(&conn, false)?;
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(INDEX_APPEND_SCHEMA)?;
+        conn.execute_batch(INDEX_REBUILD_SCHEMA)?;
         conn.pragma_update(None, "user_version", EXTENSIONS_VERSION)?;
 
         let meta = ArchiveMeta {
@@ -626,6 +627,13 @@ impl ArchiveDb {
                 "INSERT INTO index_append (singleton, first_id) VALUES (1, ?1)
                  ON CONFLICT(singleton) DO UPDATE SET first_id = excluded.first_id
                  WHERE excluded.first_id < index_append.first_id",
+                [first_id],
+            )?;
+            // A purged tail can leave gaps below the rebuild's original maximum ID.
+            tx.execute(
+                "UPDATE index_rebuild SET first_reused_id = ?1
+                 WHERE singleton = 1 AND through >= ?1
+                   AND (first_reused_id IS NULL OR first_reused_id > ?1)",
                 [first_id],
             )?;
         }

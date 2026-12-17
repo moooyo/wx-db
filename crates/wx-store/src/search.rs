@@ -5,14 +5,16 @@
 //!   using the exact same pure-Rust `mixed-clause-v1` token codec.
 use std::{
     collections::{BTreeMap, HashMap},
-    fs,
+    fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
 };
 
 use anyhow::{bail, ensure, Context, Result};
-use rusqlite::{params, OptionalExtension};
+use fs4::FileExt;
+use rusqlite::{params, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tempfile::TempDir;
 
 use crate::{
     db::{now_ms, ArchiveDb, ArchivePaths},
@@ -237,7 +239,8 @@ pub(crate) fn pending_message_count(db: &ArchiveDb) -> Result<i64> {
 /// Publish pending messages and combine only tiny segments (caller holds `write.lock`).
 pub fn sync_dirty(db: &ArchiveDb) -> Result<usize> {
     let dir = ensure_index_dir(db.paths(), &db.meta().archive_uid)?;
-    sync_pending_into_dir(db, &dir, None)
+    let rebuild_through = live_rebuild_through(db)?;
+    sync_pending_into_dir(db, &dir, None, rebuild_through)
 }
 
 /// Run one full compaction pass over the active message index without rewriting base segments.
@@ -248,24 +251,28 @@ pub fn compact_message_index(db: &ArchiveDb) -> Result<usize> {
     writer.compact_small_segments(true)
 }
 
-/// For a staged rebuild, the appended prefix was already scanned and pending mutations must
-/// survive until the directory swap. For a live flush, acknowledge each durable commit.
+/// A live flush acknowledges each durable commit. A staged rebuild instead reconciles both
+/// pending and already acknowledged mutations and leaves the queues intact until publication.
 fn sync_pending_into_dir(
     db: &ArchiveDb,
     dir: &Path,
-    staged_through: Option<i64>,
+    replay_after: Option<i64>,
+    rebuild_through: Option<i64>,
 ) -> Result<usize> {
     let mut total_processed = 0;
     let mut after = 0i64;
-    let first_id: Option<i64> = db
-        .conn()
-        .query_row(
-            "SELECT first_id FROM index_append WHERE singleton = 1",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let append_after = staged_through.unwrap_or(0);
+    let first_id: Option<i64> = if let Some(after) = replay_after {
+        // Include the current suffix even if the live index has already advanced its cursor.
+        after.checked_add(1)
+    } else {
+        db.conn()
+            .query_row(
+                "SELECT first_id FROM index_append WHERE singleton = 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+    };
     loop {
         let ids: Vec<i64> = {
             // Bound each input before merging so SQLite never sorts the entire pending suffix.
@@ -276,8 +283,13 @@ fn sync_pending_into_dir(
                      ORDER BY entity_id LIMIT ?4
                  )
                  UNION
+                 SELECT message_id FROM (
+                     SELECT message_id FROM index_rebuild_changes WHERE ?3 AND message_id > ?1
+                     ORDER BY message_id LIMIT ?4
+                 )
+                 UNION
                  SELECT id FROM (
-                     SELECT id FROM messages WHERE id >= ?2 AND id > ?3
+                     SELECT id FROM messages WHERE id >= ?2 AND id > ?1
                      ORDER BY id LIMIT ?4
                  )
                  ORDER BY 1 LIMIT ?4",
@@ -285,8 +297,8 @@ fn sync_pending_into_dir(
             let rows = stmt.query_map(
                 params![
                     after,
-                    staged_through.map(|_| 1).or(first_id),
-                    after.max(append_after),
+                    first_id,
+                    replay_after.is_some(),
                     INDEX_CHUNK_SIZE as i64
                 ],
                 |r| r.get(0),
@@ -309,8 +321,18 @@ fn sync_pending_into_dir(
         let mut idx = Lexical::open_incremental(&dir.join("messages"), &db.meta().archive_uid)?;
         let next_seq = idx.seq() + 1;
         idx.apply(&upserts, &deletes, next_seq)?;
-        if staged_through.is_none() {
+        if replay_after.is_none() {
             let tx = db.conn().unchecked_transaction()?;
+            if let Some(through) = rebuild_through {
+                // The staging scan may already have copied these IDs. Preserve them in the
+                // same transaction that removes them from the live queue, including deletes.
+                tx.execute(
+                    "INSERT OR IGNORE INTO index_rebuild_changes (message_id)
+                     SELECT entity_id FROM index_dirty
+                     WHERE entity_kind = 'message' AND entity_id <= ?1",
+                    [last_id.min(through)],
+                )?;
+            }
             tx.execute(
                 "DELETE FROM index_dirty WHERE entity_kind = 'message' AND entity_id <= ?1",
                 [last_id],
@@ -331,14 +353,12 @@ fn sync_pending_into_dir(
                 }
             }
             tx.commit()?;
-        }
-        if staged_through.is_none() {
             let _ = idx.compact_small_segments(false)?;
         }
         after = last_id;
         total_processed += ids.len();
     }
-    if staged_through.is_none() && first_id.is_some_and(|first| after < first) {
+    if replay_after.is_none() && first_id.is_some_and(|first| after < first) {
         // Every remaining append was removed before it could be indexed.
         db.conn()
             .execute("DELETE FROM index_append WHERE singleton = 1", [])?;
@@ -346,146 +366,128 @@ fn sync_pending_into_dir(
     Ok(total_processed)
 }
 
-/// Full offline rebuild into `views/tantivy-<ts>/` using bounded keyset-paginated streaming
-/// (constant RAM even at 10M+ messages), verify counts, atomically swap `views/tantivy`
-/// Full offline rebuild of the `messages/` Tantivy index (atomic symlink swap) plus SQLite FTS5
-/// rebuild for `articles_fts` and `moments_fts`.
+/// Full offline rebuild of Tantivy and SQLite FTS5 while the caller owns the archive writer.
 pub fn rebuild(db: &ArchiveDb) -> Result<RebuildReport> {
-    let views = db.paths().views_dir();
-    fs::create_dir_all(&views)?;
-    let stamp = format!("tantivy-{}-{}", now_ms(), std::process::id());
-    let staging = views.join(&stamp);
-    let messages_indexed = build_staging_from_db(db, &staging, i64::MAX)?;
-    let (articles_indexed, moments_indexed) = db.rebuild_sqlite_fts()?;
-    finalize_rebuild_swap(db, &views, &stamp)?;
-    Ok(RebuildReport {
-        target_dir: staging.display().to_string(),
-        messages_indexed,
-        articles_indexed,
-        moments_indexed,
+    let (staging, _lease) = new_rebuild_directory(db.paths())?;
+    let messages_indexed = build_staging_from_db(db, staging.path(), i64::MAX)?;
+    publish_rebuild(db, staging, messages_indexed)
+}
+
+pub struct RebuildSession {
+    root: PathBuf,
+    through: i64,
+    staging: TempDir,
+    _lease: File,
+}
+
+pub struct StagedRebuild(RebuildSession);
+
+/// Register before scanning so live commits retain any deltas the scan might miss. The separate
+/// rebuild lease rules out overlapping generations and is released on cancellation or process exit.
+pub fn rebuild_begin(db: &ArchiveDb) -> Result<RebuildSession> {
+    let (staging, lease) = new_rebuild_directory(db.paths())?;
+    let tx = db.conn().unchecked_transaction()?;
+    clear_rebuild_tracking(&tx)?;
+    let through = tx.query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |r| {
+        r.get(0)
+    })?;
+    tx.execute(
+        "INSERT INTO index_rebuild (singleton, through) VALUES (1, ?1)",
+        [through],
+    )?;
+    tx.commit()?;
+    Ok(RebuildSession {
+        root: db.paths().root().to_path_buf(),
+        through,
+        staging,
+        _lease: lease,
     })
 }
 
-/// Staged Tantivy rebuild produced lock-free by [`rebuild_stage_readonly`], ready to be committed
-/// inside a single-writer transaction via [`rebuild_finalize_commit`].
-pub struct StagedRebuild {
-    views: PathBuf,
-    stamp: String,
-    staging: PathBuf,
-    old_msg_seq: Option<u64>,
-    snap_msg_max: i64,
-    snap_wall_ms: i64,
-    messages_indexed: u64,
+impl RebuildSession {
+    /// Scan in short read-only chunks without holding `write.lock` or pinning the WAL.
+    pub fn stage(self) -> Result<StagedRebuild> {
+        let ro = ArchiveDb::open_readonly(&self.root)?;
+        build_staging_from_db(&ro, self.staging.path(), self.through)?;
+        Ok(StagedRebuild(self))
+    }
 }
 
-/// Phase 1 (lock-free, short chunked read-only scans): build `views/tantivy-<ts>/messages/`
-/// without holding `write.lock` or a long-lived WAL read transaction (preventing WAL growth and
-/// backup checkpoint starvation on multi-10M-row archives). Concurrent inserts/updates after
-/// `snap_msg_max` / `snap_wall_ms` are replayed during `rebuild_finalize_commit`.
-pub fn rebuild_stage_readonly(root: &Path) -> Result<StagedRebuild> {
-    let paths = ArchivePaths::new(root);
+/// Under writer ownership, reconcile against current SQLite rows and atomically publish.
+pub fn rebuild_finalize_commit(db: &ArchiveDb, staged: StagedRebuild) -> Result<RebuildReport> {
+    let RebuildSession {
+        root,
+        staging,
+        _lease,
+        ..
+    } = staged.0;
+    ensure!(
+        db.paths().root() == root,
+        "rebuild belongs to another archive"
+    );
+    let replay_after = db.conn().query_row(
+        "SELECT COALESCE(first_reused_id - 1, through) FROM index_rebuild WHERE singleton = 1",
+        [],
+        |r| r.get(0),
+    )?;
+    sync_pending_into_dir(db, staging.path(), Some(replay_after), None)?;
+    let messages_indexed =
+        LexicalReadOnly::open(&staging.path().join("messages"), &db.meta().archive_uid)?.num_docs();
+    publish_rebuild(db, staging, messages_indexed)
+}
+
+/// CLI rebuild: release `write.lock` between registration and finalization.
+pub fn rebuild_lock_free(root: &Path) -> Result<RebuildReport> {
+    let session = rebuild_begin(&ArchiveDb::open(root)?)?;
+    let staged = session.stage()?;
+    rebuild_finalize_commit(&ArchiveDb::open(root)?, staged)
+}
+
+fn new_rebuild_directory(paths: &ArchivePaths) -> Result<(TempDir, File)> {
     let views = paths.views_dir();
     fs::create_dir_all(&views)?;
-    let stamp = format!("tantivy-{}-{}", now_ms(), std::process::id());
-    let staging = views.join(&stamp);
+    let lease = try_rebuild_lease(&views)?.context("another index rebuild is running")?;
+    let staging = tempfile::Builder::new()
+        .prefix("tantivy-")
+        .tempdir_in(&views)?;
+    Ok((staging, lease))
+}
 
-    let ro = ArchiveDb::open_readonly(root)?;
-    let epoch = ro.meta().archive_uid.clone();
-    let old_msg_seq = read_active_messages_seq(ro.paths(), &epoch);
-    let snap_wall_ms = now_ms().saturating_sub(5_000);
-    let snap_msg_max: i64 = ro
+fn try_rebuild_lease(views: &Path) -> Result<Option<File>> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(views.join("rebuild.lock"))?;
+    match file.try_lock_exclusive() {
+        Ok(()) => Ok(Some(file)),
+        Err(err) if err.kind() == fs4::lock_contended_error().kind() => Ok(None),
+        Err(err) => Err(err).context("failed to acquire rebuild.lock"),
+    }
+}
+
+fn live_rebuild_through(db: &ArchiveDb) -> Result<Option<i64>> {
+    let through = db
         .conn()
-        .query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |r| r.get(0))?;
-    let counts = build_staging_from_db(&ro, &staging, snap_msg_max);
-    let messages_indexed = match counts {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = fs::remove_dir_all(&staging);
-            return Err(e);
-        }
-    };
-
-    Ok(StagedRebuild {
-        views,
-        stamp,
-        staging,
-        old_msg_seq,
-        snap_msg_max,
-        snap_wall_ms,
-        messages_indexed,
-    })
+        .query_row(
+            "SELECT through FROM index_rebuild WHERE singleton = 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if through.is_some() && try_rebuild_lease(&db.paths().views_dir())?.is_some() {
+        // No process owns this registration anymore. Normal indexing can discard it.
+        let tx = db.conn().unchecked_transaction()?;
+        clear_rebuild_tracking(&tx)?;
+        tx.commit()?;
+        return Ok(None);
+    }
+    Ok(through)
 }
 
-/// Phase 2 (under writer ownership): replay concurrent message deltas, refresh SQLite FTS5, and
-/// atomically swap `views/tantivy`.
-pub fn rebuild_finalize_commit(rw: &ArchiveDb, mut staged: StagedRebuild) -> Result<RebuildReport> {
-    let epoch = rw.meta().archive_uid.clone();
-    let cur_seq = read_active_messages_seq(rw.paths(), &epoch);
-    let _ = sync_pending_into_dir(rw, &staged.staging, Some(staged.snap_msg_max))?;
-    if cur_seq != staged.old_msg_seq {
-        replay_concurrent_deltas(rw, &staged.staging, staged.snap_msg_max, staged.snap_wall_ms)?;
-    }
-    if let Ok(r) = LexicalReadOnly::open(&staged.staging.join("messages"), &epoch) {
-        staged.messages_indexed = r.num_docs();
-    }
-    let (articles_indexed, moments_indexed) = rw.rebuild_sqlite_fts()?;
-
-    finalize_rebuild_swap(rw, &staged.views, &staged.stamp)?;
-    Ok(RebuildReport {
-        target_dir: staged.staging.display().to_string(),
-        messages_indexed: staged.messages_indexed,
-        articles_indexed,
-        moments_indexed,
-    })
-}
-
-/// Lock-free two-phase rebuild: streams the full SQLite WAL snapshot into `views/tantivy-<ts>/`
-/// strictly read-only (zero `write.lock` held during multi-minute indexing so live `/api/sync/*`
-/// and Web UI writes never stall), then briefly acquires `write.lock` only to replay any delta
-/// writes, refresh SQLite FTS5, and atomically swap the `views/tantivy` symlink.
-pub fn rebuild_lock_free(root: &Path) -> Result<RebuildReport> {
-    let staged = rebuild_stage_readonly(root)?;
-    let rw = ArchiveDb::open(root)?;
-    rebuild_finalize_commit(&rw, staged)
-}
-
-fn read_active_messages_seq(paths: &ArchivePaths, epoch: &str) -> Option<u64> {
-    let active = paths.tantivy_link();
-    if !active.is_dir() {
-        return None;
-    }
-    LexicalReadOnly::open(&active.join("messages"), epoch)
-        .ok()
-        .map(|r| r.seq())
-}
-
-fn replay_concurrent_deltas(
-    db: &ArchiveDb,
-    staging: &Path,
-    snap_msg_max: i64,
-    snap_wall_ms: i64,
-) -> Result<()> {
-    let mut after = 0;
-    while after < snap_msg_max {
-        let ids = {
-            let mut stmt = db.conn().prepare_cached(
-                "SELECT id FROM messages WHERE id > ?1 AND id <= ?2 AND updated_ms >= ?3
-                 ORDER BY id LIMIT ?4",
-            )?;
-            let rows = stmt.query_map(
-                params![after, snap_msg_max, snap_wall_ms, INDEX_CHUNK_SIZE as i64],
-                |r| r.get::<_, i64>(0),
-            )?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let Some(&last_id) = ids.last() else { break };
-        after = last_id;
-        let mut loaded = load_message_docs_by_ids(db, &ids)?;
-        let docs: Vec<Document> = ids.iter().filter_map(|id| loaded.remove(id)).collect();
-        let mut idx = Lexical::open_incremental(&staging.join("messages"), &db.meta().archive_uid)?;
-        let next_seq = idx.seq() + 1;
-        idx.apply(&docs, &[], next_seq)?;
-    }
+fn clear_rebuild_tracking(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute("DELETE FROM index_rebuild_changes", [])?;
+    tx.execute("DELETE FROM index_rebuild", [])?;
     Ok(())
 }
 
@@ -536,25 +538,38 @@ fn build_staging_from_db(db: &ArchiveDb, staging: &Path, through: i64) -> Result
     Ok(messages_indexed)
 }
 
-fn finalize_rebuild_swap(db: &ArchiveDb, views: &Path, stamp: &str) -> Result<()> {
-    // Atomically swap symlink `views/tantivy -> <stamp>`.
-    atomic_swap_symlink(&db.paths().tantivy_link(), Path::new(stamp))?;
+fn publish_rebuild(
+    db: &ArchiveDb,
+    staging: TempDir,
+    messages_indexed: u64,
+) -> Result<RebuildReport> {
+    let (articles_indexed, moments_indexed) = db.rebuild_sqlite_fts()?;
+    let name = staging.path().file_name().expect("staging directory name");
+    atomic_swap_symlink(&db.paths().tantivy_link(), Path::new(name))?;
+    // The generation is live. Keep it even if acknowledging the queues fails.
+    let target = staging.keep();
     let tx = db.conn().unchecked_transaction()?;
     tx.execute("DELETE FROM index_dirty", [])?;
     tx.execute("DELETE FROM index_append", [])?;
+    clear_rebuild_tracking(&tx)?;
     tx.commit()?;
 
-    // Clean up older `views/tantivy-*` directories.
-    if let Ok(entries) = fs::read_dir(views) {
+    if let Ok(entries) = fs::read_dir(db.paths().views_dir()) {
         for entry in entries.flatten() {
             let name = entry.file_name();
-            let name_s = name.to_string_lossy();
-            if name_s.starts_with("tantivy-") && name_s != stamp {
+            if name.to_string_lossy().starts_with("tantivy-")
+                && Some(name.as_os_str()) != target.file_name()
+            {
                 let _ = fs::remove_dir_all(entry.path());
             }
         }
     }
-    Ok(())
+    Ok(RebuildReport {
+        target_dir: target.display().to_string(),
+        messages_indexed,
+        articles_indexed,
+        moments_indexed,
+    })
 }
 
 /// Read-only handle for the chat `messages/` Tantivy index (`articles` & `moments` query
@@ -2228,9 +2243,10 @@ mod tests {
         assert_eq!(sync_dirty(&db)?, 1);
         assert_eq!(hit_count(&db, "discarded")?, 0);
         assert_eq!(hit_count(&db, "replacement")?, 1);
+        let session = rebuild_begin(&db)?;
         drop(db);
 
-        let stage = rebuild_stage_readonly(dir.path())?;
+        let stage = session.stage()?;
         let mut db = ArchiveDb::open(dir.path())?;
         db.ingest_batch(&[message(3, "arrived")])?;
         // The live flush clears its cursor while the staged index is still waiting to publish.
@@ -2239,6 +2255,117 @@ mod tests {
         assert_eq!(report.messages_indexed, 2);
         assert_eq!(hit_count(&db, "arrived")?, 1);
         assert!(!has_pending_messages(&db)?);
+        Ok(())
+    }
+
+    #[test]
+    fn staged_rebuild_preserves_deletes_already_published_to_live_index() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(dir.path(), "owner")?;
+        db.ingest_batch(&[
+            message(1, "purgeprobe"),
+            message(2, "pendingpurge"),
+            message(3, "keep"),
+        ])?;
+        sync_dirty(&db)?;
+        let stage = rebuild_begin(&db)?.stage()?;
+
+        db.purge_record("message", 1, true, false)?;
+        sync_dirty(&db)?;
+        assert_eq!(hit_count(&db, "purgeprobe")?, 0);
+        assert!(!has_pending_messages(&db)?);
+        db.purge_record("message", 2, true, false)?;
+        assert!(has_pending_messages(&db)?);
+
+        assert_eq!(rebuild_finalize_commit(&db, stage)?.messages_indexed, 1);
+        assert_eq!(hit_count(&db, "purgeprobe")?, 0);
+        assert_eq!(hit_count(&db, "pendingpurge")?, 0);
+        assert_eq!(hit_count(&db, "keep")?, 1);
+        assert!(!has_pending_messages(&db)?);
+        Ok(())
+    }
+
+    #[test]
+    fn staged_rebuild_replays_enrichment_without_a_message_timestamp_change() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(dir.path(), "owner")?;
+        db.conn().execute_batch(
+            "INSERT INTO messages (id, msg_key, room_id, sender, msg_type, sent_ts,
+                                   sort_seq, raw_json, updated_ms)
+             VALUES (1, 'sample', 'room', 'sender', 34, 1, 1, '', 1);
+             INSERT INTO blobs (sha256, bytes, transcript_text, first_seen_ms)
+             VALUES ('blob', 1, 'original', 1);
+             INSERT INTO message_attachments (message_id, slot, role, blob_sha256)
+             VALUES (1, 'voice', 'voice', 'blob');",
+        )?;
+        rebuild(&db)?;
+        let stage = rebuild_begin(&db)?.stage()?;
+
+        assert_eq!(
+            db.update_blob_enrichment("blob", None, Some("revised"), None, None)?,
+            1
+        );
+        sync_dirty(&db)?;
+        assert!(!has_pending_messages(&db)?);
+        assert_eq!(hit_count(&db, "revised")?, 1);
+
+        assert_eq!(rebuild_finalize_commit(&db, stage)?.messages_indexed, 1);
+        assert_eq!(hit_count(&db, "original")?, 0);
+        assert_eq!(hit_count(&db, "revised")?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn staged_rebuild_replays_appends_into_gaps_below_the_scan_frontier() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(dir.path(), "owner")?;
+        db.ingest_batch(&[message(1, "keep"), message(2, "gap"), message(3, "tail")])?;
+        db.purge_record("message", 2, true, false)?;
+        sync_dirty(&db)?;
+        let stage = rebuild_begin(&db)?.stage()?;
+
+        db.purge_record("message", 3, true, false)?;
+        sync_dirty(&db)?;
+        db.ingest_batch(&[message(4, "replacement")])?;
+        assert_eq!(db.get_message_by_id(2)?.unwrap().server_id, Some(4));
+        sync_dirty(&db)?;
+        assert!(!has_pending_messages(&db)?);
+
+        assert_eq!(rebuild_finalize_commit(&db, stage)?.messages_indexed, 2);
+        assert_eq!(hit_count(&db, "replacement")?, 1);
+        assert_eq!(hit_count(&db, "tail")?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn abandoned_rebuild_releases_its_lease_and_live_flush_discards_tracking() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(dir.path(), "owner")?;
+        db.ingest_batch(&[message(1, "keep"), message(2, "discard")])?;
+        sync_dirty(&db)?;
+        let stage = rebuild_begin(&db)?.stage()?;
+        let staging = stage.0.staging.path().to_path_buf();
+        assert!(rebuild_begin(&db).is_err());
+        assert!(rebuild(&db).is_err());
+        db.purge_record("message", 2, true, false)?;
+        sync_dirty(&db)?;
+        assert_eq!(live_rebuild_through(&db)?, Some(2));
+
+        drop(stage);
+        assert!(!staging.exists());
+        db.set_annotation("message", 1, Some(Some("change")), None)?;
+        assert_eq!(sync_dirty(&db)?, 1);
+        let tracking_rows: i64 = db.conn().query_row(
+            "SELECT (SELECT COUNT(*) FROM index_rebuild) + (SELECT COUNT(*) FROM index_rebuild_changes)",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(tracking_rows, 0);
+        assert_eq!(hit_count(&db, "change")?, 1);
+        assert_eq!(
+            rebuild_finalize_commit(&db, rebuild_begin(&db)?.stage()?)?.messages_indexed,
+            1
+        );
         Ok(())
     }
 

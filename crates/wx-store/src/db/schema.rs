@@ -444,6 +444,16 @@ pub(super) const INDEX_APPEND_SCHEMA: &str = "CREATE TABLE index_append (
     first_id  INTEGER NOT NULL
 ) STRICT;";
 
+pub(super) const INDEX_REBUILD_SCHEMA: &str = "
+CREATE TABLE index_rebuild (
+    singleton       INTEGER PRIMARY KEY CHECK (singleton = 1),
+    through         INTEGER NOT NULL,
+    first_reused_id INTEGER
+) STRICT;
+CREATE TABLE index_rebuild_changes (
+    message_id INTEGER PRIMARY KEY
+) STRICT;";
+
 pub(super) fn ensure_extensions(conn: &mut Connection) -> Result<()> {
     let cur_ver: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if cur_ver >= EXTENSIONS_VERSION {
@@ -502,6 +512,12 @@ pub(super) fn ensure_extensions(conn: &mut Connection) -> Result<()> {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute_batch(INDEX_APPEND_SCHEMA)?;
         tx.pragma_update(None, "user_version", 10)?;
+        tx.commit()?;
+    }
+    if cur_ver < 11 {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(INDEX_REBUILD_SCHEMA)?;
+        tx.pragma_update(None, "user_version", 11)?;
         tx.commit()?;
     }
     Ok(())

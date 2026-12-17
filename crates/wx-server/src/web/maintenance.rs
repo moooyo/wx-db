@@ -125,8 +125,8 @@ async fn run_verify_job(st: &Arc<WebState>) -> Result<objects::VerifyReport> {
 }
 
 async fn run_rebuild_job(st: &Arc<WebState>) -> Result<search::RebuildReport> {
-    let root = st.paths.root().to_path_buf();
-    let staged = tokio::task::spawn_blocking(move || search::rebuild_stage_readonly(&root))
+    let session = st.write_actor.run(|db| search::rebuild_begin(db)).await?;
+    let staged = tokio::task::spawn_blocking(move || session.stage())
         .await
         .map_err(|e| anyhow::anyhow!("rebuild staging task panicked: {e}"))??;
     let rep = st

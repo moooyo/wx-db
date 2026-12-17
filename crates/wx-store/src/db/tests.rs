@@ -528,6 +528,8 @@ mod sysmsg_tests {
              VALUES ('moment', 'alice', 1, '', 1);
              INSERT INTO entity_tags VALUES ('message', 1, 'realtag');
              DROP TABLE index_append;
+             DROP TABLE index_rebuild_changes;
+             DROP TABLE index_rebuild;
              PRAGMA user_version = 8;",
         )?;
         drop(db);
@@ -576,6 +578,41 @@ mod sysmsg_tests {
         crate::search::sync_dirty(&db)?;
         message.text = "updatedtag".into();
         assert_eq!(crate::search::search_messages(&db, &message)?.total, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn v10_upgrade_preserves_messages_and_pending_index_work() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = ArchiveDb::init(tmp.path(), "personal")?;
+        db.conn().execute_batch(
+            "DROP TABLE index_rebuild_changes;
+             DROP TABLE index_rebuild;
+             PRAGMA user_version = 10;
+             INSERT INTO messages (id, msg_key, room_id, sender, sent_ts, sort_seq, msg_type, text, raw_json, updated_ms)
+             VALUES (2, 'loc:test', 'room', 'alice', 1, 1, 1, 'pending append', '', 1);
+             INSERT INTO index_append VALUES (1, 2);
+             INSERT INTO index_dirty VALUES ('message', 1, 'delete');",
+        )?;
+        drop(db);
+
+        let db = ArchiveDb::open(tmp.path())?;
+        let ver: i64 = db
+            .conn()
+            .pragma_query_value(None, "user_version", |r| r.get(0))?;
+        assert_eq!(ver, EXTENSIONS_VERSION);
+        assert_eq!(db.get_message_by_id(2)?.unwrap().text, "pending append");
+        let (first_append, pending_delete, rebuild_rows, rebuild_changes): (i64, String, i64, i64) =
+            db.conn().query_row(
+                "SELECT (SELECT first_id FROM index_append),
+                        (SELECT op FROM index_dirty WHERE entity_kind = 'message' AND entity_id = 1),
+                        (SELECT count(*) FROM index_rebuild),
+                        (SELECT count(*) FROM index_rebuild_changes)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+        assert_eq!((first_append, pending_delete.as_str()), (2, "delete"));
+        assert_eq!((rebuild_rows, rebuild_changes), (0, 0));
         Ok(())
     }
 
@@ -1829,6 +1866,8 @@ mod sysmsg_tests {
              DROP TABLE moment_media;
              DROP TABLE entity_tags;
              DROP TABLE index_append;
+             DROP TABLE index_rebuild_changes;
+             DROP TABLE index_rebuild;
              PRAGMA user_version = 3;",
         )?;
         drop(db);
