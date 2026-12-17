@@ -1735,6 +1735,7 @@ mod tests {
             // Recreate `enrich_attempts` without the `model` column to simulate an existing archive.
             db.conn().execute_batch(
                 "PRAGMA user_version = 0;
+                 ALTER TABLE articles ADD COLUMN assets_json TEXT;
                  DROP TABLE enrich_attempts;
                  CREATE TABLE enrich_attempts (
                      kind         TEXT NOT NULL,

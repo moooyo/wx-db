@@ -106,7 +106,6 @@ CREATE INDEX idx_messages_sender_ts ON messages (sender, sent_ts);
 CREATE UNIQUE INDEX idx_messages_source ON messages (source_key) WHERE source_key IS NOT NULL;
 CREATE INDEX idx_messages_room_link ON messages (room_id, sent_ts DESC, sort_seq DESC, id DESC, outgoing, sender)
     WHERE msg_type = 49 AND sub_type IN (3, 4, 5, 24, 44, 53, 68, 92, 135);
-CREATE INDEX idx_messages_tags ON messages (tags_json) WHERE tags_json IS NOT NULL AND tags_json != '';
 
 CREATE TABLE room_stats (
     room_id    TEXT PRIMARY KEY,
@@ -213,7 +212,6 @@ CREATE TABLE articles (
                    CHECK (capture_state IN ('pending', 'partial', 'complete', 'blocked', 'deleted', 'failed')),
     html_sha256    TEXT REFERENCES blobs(sha256),
     body_text      TEXT NOT NULL DEFAULT '',
-    assets_json    TEXT,
     note           TEXT,
     tags_json      TEXT,
     captured_ms    INTEGER,
@@ -482,6 +480,15 @@ pub(super) fn ensure_extensions(conn: &mut Connection) -> Result<()> {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         migrate_to_v7(&tx)?;
         tx.pragma_update(None, "user_version", 7)?;
+        tx.commit()?;
+    }
+    if cur_ver < 8 {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "DROP INDEX IF EXISTS idx_messages_tags;
+             ALTER TABLE articles DROP COLUMN assets_json;",
+        )?;
+        tx.pragma_update(None, "user_version", 8)?;
         tx.commit()?;
     }
     Ok(())
@@ -899,7 +906,7 @@ pub(super) fn migrate_to_v4(tx: &Transaction<'_>) -> Result<()> {
     };
     for (art_id, raw) in art_rows {
         if let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&raw) {
-            sync_article_assets_tx(tx, art_id, &map)?;
+            insert_article_assets_tx(tx, art_id, &map)?;
         }
     }
 
@@ -1015,13 +1022,7 @@ pub(super) fn migrate_to_v6_metadata(tx: &Transaction<'_>) -> Result<()> {
     };
     for (art_id, raw) in art_rows {
         if let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&raw) {
-            if !map.is_empty() {
-                let mut existing = load_article_assets_tx(tx, art_id)?;
-                for (k, v) in map {
-                    existing.entry(k).or_insert(v);
-                }
-                sync_article_assets_tx(tx, art_id, &existing)?;
-            }
+            insert_article_assets_tx(tx, art_id, &map)?;
         }
     }
     tx.execute(

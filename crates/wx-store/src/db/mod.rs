@@ -20,7 +20,7 @@ pub const SCHEMA_VERSION: i64 = 1;
 
 /// Default minimum blob size (10 KiB) eligible for automatic chat-image OCR and coverage metrics.
 pub const DEFAULT_OCR_MIN_BYTES: i64 = 10_240;
-const EXTENSIONS_VERSION: i64 = 7;
+const EXTENSIONS_VERSION: i64 = 8;
 const STALE_INCOMING_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
 mod maintenance;

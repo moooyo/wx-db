@@ -192,6 +192,7 @@ mod sysmsg_tests {
             raw_xml: "<xml/>".into(),
         })])?;
 
+        let before = db.conn().total_changes();
         // Later rescan after WeChat evicted local cache/*/Sns/: blob_sha256 is absent/null.
         let evicted_media = serde_json::json!([
             {
@@ -221,6 +222,11 @@ mod sysmsg_tests {
             raw_xml: "<xml/>".into(),
         })])?;
 
+        assert_eq!(
+            db.conn().total_changes() - before,
+            1,
+            "likes must not rewrite FTS"
+        );
         let saved_media: String = db.conn().query_row(
             "SELECT media_json FROM moments WHERE tid = 'sns_1'",
             [],
@@ -229,6 +235,123 @@ mod sysmsg_tests {
         let parsed: Vec<serde_json::Value> = serde_json::from_str(&saved_media)?;
         assert_eq!(parsed[0]["blob_sha256"], sha1);
         assert_eq!(parsed[1]["blob_sha256"], sha2);
+        Ok(())
+    }
+
+    #[test]
+    fn attachment_display_metadata_does_not_enqueue_search() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+        let mut message = MessageInput {
+            msg_key: "srv:room:1".into(),
+            source_key: None,
+            room_id: "room".into(),
+            sender: "alice".into(),
+            server_id: Some(1),
+            msg_type: 3,
+            sub_type: 0,
+            sent_ts: 1,
+            sort_seq: 1,
+            outgoing: false,
+            recalled: false,
+            text: "image".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![AttachmentInput {
+                slot: "main".into(),
+                role: "image".into(),
+                quality: "none".into(),
+                blob_sha256: None,
+                thumb_sha256: None,
+                filename: None,
+                duration_ms: None,
+                width: None,
+                height: None,
+                bytes: None,
+                mime: None,
+            }],
+        };
+        db.ingest_batch(&[IngestRecord::Message(message.clone())])?;
+        db.conn().execute("DELETE FROM index_dirty", [])?;
+        message.attachments[0].width = Some(120);
+        db.ingest_batch(&[IngestRecord::Message(message.clone())])?;
+        assert_eq!(
+            db.get_message_by_id(1)?.unwrap().attachments[0].width,
+            Some(120)
+        );
+        let count = |db: &ArchiveDb| {
+            db.conn()
+                .query_row("SELECT count(*) FROM index_dirty", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+        };
+        assert_eq!(count(&db)?, 0);
+        message.attachments[0].filename = Some("indexable.jpg".into());
+        db.ingest_batch(&[IngestRecord::Message(message)])?;
+        assert_eq!(count(&db)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn article_assets_append_without_replacing_existing_references() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+        db.conn().execute_batch(
+            "INSERT INTO articles (canonical_key, publisher_id, canonical_url, capture_state, updated_ms)
+             VALUES ('article', 'publisher', 'https://example.invalid/a', 'partial', 1);
+             INSERT INTO blobs (sha256, bytes, first_seen_ms) VALUES ('old', 0, 1), ('new', 0, 1);",
+        )?;
+        let tx = db.conn.transaction()?;
+        let old = BTreeMap::from([("image-a".into(), "old".into())]);
+        assert!(insert_article_assets_tx(&tx, 1, &old)?);
+        let before = tx.total_changes();
+        let next = BTreeMap::from([
+            ("image-a".into(), "new".into()),
+            ("image-b".into(), "new".into()),
+        ]);
+        assert!(insert_article_assets_tx(&tx, 1, &next)?);
+        assert_eq!(tx.total_changes() - before, 1);
+        assert_eq!(load_article_assets_tx(&tx, 1)?["image-a"], "old");
+        assert!(!insert_article_assets_tx(&tx, 1, &next)?);
+        assert_eq!(tx.total_changes() - before, 1);
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[test]
+    fn annotations_write_only_changed_tag_rows() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+        db.conn().execute(
+            "INSERT INTO moments (tid, author, posted_ts, raw_xml, updated_ms)
+             VALUES ('moment', 'alice', 1, '', 1)",
+            [],
+        )?;
+        let id = db.conn().last_insert_rowid();
+        db.set_annotation("moment", id, None, Some(&["old".into(), "keep".into()]))?;
+        let before = db.conn().total_changes();
+        db.set_annotation("moment", id, None, Some(&["old".into(), "keep".into()]))?;
+        assert_eq!(db.conn().total_changes(), before);
+        db.conn().execute_batch(
+            "CREATE TEMP TABLE tag_writes (op TEXT, tag TEXT);
+             CREATE TEMP TRIGGER tag_insert AFTER INSERT ON entity_tags BEGIN
+                 INSERT INTO tag_writes VALUES ('insert', NEW.tag);
+             END;
+             CREATE TEMP TRIGGER tag_delete AFTER DELETE ON entity_tags BEGIN
+                 INSERT INTO tag_writes VALUES ('delete', OLD.tag);
+             END;",
+        )?;
+        db.set_annotation("moment", id, None, Some(&["new".into(), "keep".into()]))?;
+        let mut stmt = db.conn().prepare("SELECT op, tag FROM tag_writes ORDER BY op")?;
+        let changes = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            changes,
+            [("delete".into(), "old".into()), ("insert".into(), "new".into())]
+        );
         Ok(())
     }
 
@@ -1470,10 +1593,8 @@ mod sysmsg_tests {
         // 3. Simulate a v3 database (populate legacy `assets_json`, drop v4/v6 child tables &
         //    set user_version = 3) and confirm ArchiveDb::open cleanly migrates v3 -> v6.
         let legacy_assets = serde_json::json!({ "https://img.example/a.png": art_sha }).to_string();
-        db.conn().execute(
-            "UPDATE articles SET assets_json = ?1",
-            [&legacy_assets],
-        )?;
+        db.conn().execute_batch("ALTER TABLE articles ADD COLUMN assets_json TEXT;")?;
+        db.conn().execute("UPDATE articles SET assets_json = ?1", [&legacy_assets])?;
         db.conn().execute_batch(
             "DROP TABLE article_assets;
              DROP TABLE moment_media;
@@ -1497,16 +1618,19 @@ mod sysmsg_tests {
             [&art_sha],
             |r| r.get(0),
         )?;
-        let cleared_assets: Option<String> = reopened
-            .conn()
-            .query_row("SELECT assets_json FROM articles LIMIT 1", [], |r| r.get(0))?;
+        let obsolete_fields: i64 = reopened.conn().query_row(
+            "SELECT (SELECT count(*) FROM pragma_table_info('articles') WHERE name = 'assets_json')
+                  + (SELECT count(*) FROM sqlite_schema WHERE name = 'idx_messages_tags')",
+            [],
+            |r| r.get(0),
+        )?;
         let mom_cnt: i64 = reopened.conn().query_row(
             "SELECT COUNT(*) FROM moment_media WHERE blob_sha256 = ?1",
             [&mom_sha],
             |r| r.get(0),
         )?;
         assert_eq!(art_cnt, 1);
-        assert!(cleared_assets.is_none());
+        assert_eq!(obsolete_fields, 0);
         assert_eq!(mom_cnt, 1);
 
         // Verify normalized `entity_tags` and `"moment"` true deletion.

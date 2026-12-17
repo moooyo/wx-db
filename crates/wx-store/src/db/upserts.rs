@@ -1037,13 +1037,11 @@ pub(super) fn upsert_message_tx(
         (msg_id, true)
     };
 
-    let mut att_changed = false;
+    let mut attachment_search_changed = false;
     for att in &m.attachments {
-        if upsert_attachment_tx(tx, msg_id, att, blocked_blobs)? {
-            att_changed = true;
-        }
+        attachment_search_changed |= upsert_attachment_tx(tx, msg_id, att, blocked_blobs)?;
     }
-    if search_dirty || att_changed {
+    if search_dirty || attachment_search_changed {
         enqueue_dirty_tx(tx, "message", msg_id, "upsert")?;
     }
 
@@ -1113,7 +1111,8 @@ pub(super) fn quality_rank(q: &str) -> u8 {
     }
 }
 
-pub(super) fn upsert_attachment_tx(
+/// Returns whether the attachment changed the message's search inputs.
+fn upsert_attachment_tx(
     tx: &Transaction<'_>,
     message_id: i64,
     att: &AttachmentInput,
@@ -1206,7 +1205,7 @@ pub(super) fn upsert_attachment_tx(
                 final_h
             ])?;
         }
-        Ok(changed)
+        Ok(final_blob != old_blob.as_deref() || final_fname != old_fname.as_deref())
     } else {
         let mut stmt = tx.prepare_cached(
             "INSERT INTO message_attachments (
@@ -1302,18 +1301,12 @@ pub(super) fn upsert_article_tx(
         old_captured_ms,
     )) = existing
     {
-        let old_assets = load_article_assets_tx(tx, id)?;
-        let mut merged_assets = old_assets.clone();
-        for (k, v) in filtered_assets {
-            merged_assets.entry(k).or_insert(v);
-        }
-        let assets_changed = merged_assets != old_assets;
-
         let allow_overwrite = a.force
             || (old_state != "complete"
                 && article_state_rank(&a.capture_state) >= article_state_rank(&old_state));
 
         if allow_overwrite {
+            let assets_changed = insert_article_assets_tx(tx, id, &filtered_assets)?;
             let new_pub = a.publisher_name.as_deref().or(old_pub.as_deref());
             let new_title = a.title.as_deref().or(old_title.as_deref());
             let new_author = a.author.as_deref().or(old_author.as_deref());
@@ -1348,7 +1341,6 @@ pub(super) fn upsert_article_tx(
                        capture_state = ?6,
                        html_sha256 = ?7,
                        body_text = ?8,
-                       assets_json = NULL,
                        captured_ms = ?9,
                        updated_ms = ?10
                      WHERE id = ?1",
@@ -1365,9 +1357,6 @@ pub(super) fn upsert_article_tx(
                         now
                     ],
                 )?;
-                if assets_changed {
-                    sync_article_assets_tx(tx, id, &merged_assets)?;
-                }
             }
             (id, searchable_changed)
         } else {
@@ -1402,9 +1391,8 @@ pub(super) fn upsert_article_tx(
         tx.execute(
             "INSERT INTO articles (
                canonical_key, publisher_id, publisher_name, title, author, published_ts,
-               canonical_url, capture_state, html_sha256, body_text, assets_json,
-               captured_ms, updated_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?12)",
+               canonical_url, capture_state, html_sha256, body_text, captured_ms, updated_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 a.canonical_key,
                 a.publisher_id,
@@ -1422,7 +1410,7 @@ pub(super) fn upsert_article_tx(
         )?;
         let new_id = tx.last_insert_rowid();
         if !filtered_assets.is_empty() {
-            sync_article_assets_tx(tx, new_id, &filtered_assets)?;
+            insert_article_assets_tx(tx, new_id, &filtered_assets)?;
         }
         (new_id, true)
     };
@@ -1641,15 +1629,16 @@ pub(super) fn upsert_moment_tx(tx: &Transaction<'_>, m: &MomentInput, now: i64) 
             old_raw_xml.as_str()
         };
 
-        let row_changed = new_author != old_author
-            || new_ts != old_ts
-            || new_text != old_text
+        let searchable_changed = new_text != old_text
             || new_loc != old_loc.as_deref()
             || new_link_title != old_link_title.as_deref()
+            || new_comments != old_comments.as_deref();
+        let row_changed = searchable_changed
+            || new_author != old_author
+            || new_ts != old_ts
             || new_link_url != old_link_url.as_deref()
             || new_media != old_media
             || new_likes != old_likes.as_deref()
-            || new_comments != old_comments.as_deref()
             || new_raw_xml != old_raw_xml;
 
         if row_changed {
@@ -1686,7 +1675,7 @@ pub(super) fn upsert_moment_tx(tx: &Transaction<'_>, m: &MomentInput, now: i64) 
                 sync_moment_media_tx(tx, id, new_media.as_deref())?;
             }
         }
-        (id, row_changed)
+        (id, searchable_changed)
     } else {
         {
             let mut stmt = tx.prepare_cached(
@@ -2220,45 +2209,51 @@ pub(super) fn sync_entity_tags_tx(
     entity_id: i64,
     tags: &[String],
 ) -> Result<()> {
-    tx.execute(
-        "DELETE FROM entity_tags WHERE entity_kind = ?1 AND entity_id = ?2",
-        params![entity_kind, entity_id],
-    )?;
-    if tags.is_empty() {
-        return Ok(());
+    let wanted: BTreeSet<_> = tags
+        .iter()
+        .map(|tag| tag.trim())
+        .filter(|tag| !tag.is_empty())
+        .collect();
+    let existing: BTreeSet<String> = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT tag FROM entity_tags WHERE entity_kind = ?1 AND entity_id = ?2",
+        )?;
+        let rows = stmt.query_map(params![entity_kind, entity_id], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for tag in existing.iter().filter(|tag| !wanted.contains(tag.as_str())) {
+        tx.prepare_cached(
+            "DELETE FROM entity_tags WHERE entity_kind = ?1 AND entity_id = ?2 AND tag = ?3",
+        )?
+        .execute(params![entity_kind, entity_id, tag])?;
     }
-    let mut stmt = tx.prepare_cached(
-        "INSERT OR IGNORE INTO entity_tags (entity_kind, entity_id, tag) VALUES (?1, ?2, ?3)",
-    )?;
-    for t in tags {
-        let clean = t.trim();
-        if !clean.is_empty() {
-            stmt.execute(params![entity_kind, entity_id, clean])?;
-        }
+    for tag in wanted.into_iter().filter(|tag| !existing.contains(*tag)) {
+        tx.prepare_cached(
+            "INSERT INTO entity_tags (entity_kind, entity_id, tag) VALUES (?1, ?2, ?3)",
+        )?
+        .execute(params![entity_kind, entity_id, tag])?;
     }
     Ok(())
 }
 
-pub(super) fn sync_article_assets_tx(
+pub(super) fn insert_article_assets_tx(
     tx: &Transaction<'_>,
     article_id: i64,
     assets: &BTreeMap<String, String>,
-) -> Result<()> {
-    tx.execute(
-        "DELETE FROM article_assets WHERE article_id = ?1",
-        [article_id],
-    )?;
+) -> Result<bool> {
     if assets.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let mut stmt = tx.prepare_cached(
-        "INSERT OR REPLACE INTO article_assets (article_id, url, blob_sha256)
-         SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM blobs WHERE sha256 = ?3)",
+        "INSERT INTO article_assets (article_id, url, blob_sha256)
+         SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM blobs WHERE sha256 = ?3)
+         ON CONFLICT(article_id, url) DO NOTHING",
     )?;
+    let mut changed = false;
     for (url, sha) in assets {
-        stmt.execute(params![article_id, url, sha])?;
+        changed |= stmt.execute(params![article_id, url, sha])? != 0;
     }
-    Ok(())
+    Ok(changed)
 }
 
 pub(super) fn sync_moment_media_tx(
