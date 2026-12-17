@@ -37,41 +37,31 @@ wx-db --root "$ARCHIVE_ROOT" import-html --mhtml saved.mhtml
 
 There is **no custom backup format, no manifest generator, and no standalone Python bundle reader**. `archive.db` is directly readable with any SQLite client, and `objects/<xx>/<sha256>` contains standard files.
 
-### Daily Backup Script (~40 Lines, `systemd timer`)
+### Daily Backup
 
-```sh
-#!/usr/bin/env bash
-set -euo pipefail
+The [backup runner](../ops/backup-restic.sh), invoked by the systemd timer, creates **two Restic snapshots per successful run**: `wx-db,db` contains the streamed `/archive.db`; `wx-db,objects` contains the object tree at its absolute source path. The runner prefers the web snapshot API and falls back to the CLI when the daemon is unreachable. Known corrupt objects are excluded from the object backup, which is tagged `degraded`.
 
-ROOT="/data/wx-db"
-SNAP="/tmp/wx-db-snapshot/archive.db"
-EXCL="/tmp/wx-db-snapshot/corrupt.exclude"
-mkdir -p "$(dirname "$SNAP")"
+### Full Restore Drill
 
-notify_fail() {
-  [ -n "${ALERT_WEBHOOK:-}" ] && curl -fsS -d "wx-db backup failed on $(hostname)" "$ALERT_WEBHOOK" || true
-}
-trap notify_fail ERR
+1. Run `restic snapshots --tag wx-db`. From the backup log, select the two snapshot IDs from **one successful run**. Do not select `latest` independently for each tag: an interrupted run can leave only a database snapshot. For a healthy drill, use an object snapshot without the `degraded` tag. Use `restic ls "$OBJECT_SNAPSHOT"` to confirm `OBJECT_PATH`, the absolute `objects` directory in that snapshot.
+2. Restore to a new scratch directory on a volume with room for the database, objects, and a rebuilt search index. Never point the drill at a live archive. With `DB_SNAPSHOT`, `OBJECT_SNAPSHOT`, `OBJECT_PATH`, and an existing `RESTORE_PARENT` set, run:
 
-# 1. Acquire write.lock for a few seconds to create a consistent SQLite snapshot
-#    (wx-db snapshot writes a sibling temp file and atomically replaces $SNAP so
-#    stale files from an interrupted run never break VACUUM INTO) and export any
-#    known corrupt object paths from local_state.json
-wx-db --root "$ROOT" snapshot "$SNAP" --corrupt-exclude "$EXCL"
+   ```sh
+   RESTORE_DIR=$(mktemp -d "$RESTORE_PARENT/wx-db.XXXXXX")
+   restic restore "$DB_SNAPSHOT" --target "$RESTORE_DIR"
+   restic restore "$OBJECT_SNAPSHOT:$OBJECT_PATH" --target "$RESTORE_DIR/objects"
+   ```
 
-# 2. Incremental encrypted Restic backup (degraded tag if any corrupt blob was excluded)
-ARGS=(--tag wx-db)
-if [ -s "$EXCL" ]; then
-  ARGS+=(--tag degraded --exclude-file="$EXCL")
-  [ -n "${ALERT_WEBHOOK:-}" ] && curl -fsS -d "wx-db backup DEGRADED: corrupt blobs excluded; run repair" "$ALERT_WEBHOOK" || true
-fi
+3. Before opening the restored archive with wx-db, check the detached database file. The snapshot can retain SQLite's WAL-mode header even though no WAL or SHM files are needed to restore it. Use `immutable=1` only for this untouched, detached file, never for a live database. `integrity_check` must return `ok`, and `foreign_key_check` must return no rows.
 
-restic backup "${ARGS[@]}" "$SNAP" "$ROOT/objects"
-rm -f "$SNAP" "$EXCL"
-```
+   ```sh
+   sqlite3 "file:$RESTORE_DIR/archive.db?mode=ro&immutable=1" \
+     'PRAGMA integrity_check;' 'PRAGMA foreign_key_check;'
+   wx-db --root "$RESTORE_DIR" verify
+   wx-db --root "$RESTORE_DIR" rebuild
+   ```
 
-- **Why a single bad blob never blocks new data:** if monthly integrity checks find one bit-rotted file, `local_state.json` records it; `snapshot` emits its path to `--corrupt-exclude` so Restic keeps backing up today's fresh `archive.db` and all healthy files while tagging the snapshot `degraded` and alerting the owner.
-- **Periodic remote verification:** run `restic check --read-data-subset=5%` weekly via `systemd timer`, and rehearse a full restore into an empty scratch directory roughly once a year.
+4. Confirm the expected message count, search for known messages and (if present) articles or Moments, and open sample attachments from a loopback-only web instance on the restored root. `verify` must report no missing or corrupt objects for a healthy drill. Stop the test instance before removing the scratch directory. Keep an actual repository restore separate from synthetic drills; a synthetic run does not verify production data or recovery time.
 
 ### Simple Integrity Check & Repair (No Tickets)
 - **Monthly scrub:** `ionice -c3 wx-db --root "$ROOT" verify` walks `objects/` and compares each file's SHA-256 against its filename and `blobs` table. Any missing/corrupt hash is written to `local_state.json` and exits non-zero (triggering the webhook alert).
