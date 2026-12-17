@@ -1,33 +1,78 @@
 use super::*;
 
-pub(super) async fn serve_index() -> Response {
-    match embedded_assets::get_embedded_asset("/index.html") {
-        Some((bytes, mime)) => {
-            let mut resp = (StatusCode::OK, bytes).into_response();
-            let h = resp.headers_mut();
-            h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
-            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-            resp
-        }
-        None => (StatusCode::NOT_FOUND, "UI index missing").into_response(),
-    }
+fn static_decompressed_cache() -> &'static RwLock<HashMap<String, Bytes>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, Bytes>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-pub(super) async fn serve_ui_asset(AxumPath(path): AxumPath<String>) -> Response {
-    let key = format!("/ui/{}", path.trim_start_matches('/'));
-    match embedded_assets::get_embedded_asset(&key) {
-        Some((bytes, mime)) => {
-            let mut resp = (StatusCode::OK, bytes).into_response();
-            let h = resp.headers_mut();
-            h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
-            h.insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("public, max-age=31536000, immutable"),
-            );
-            resp
-        }
-        None => (StatusCode::NOT_FOUND, "asset not found").into_response(),
+fn serve_embedded_response(
+    key: &str,
+    headers: &HeaderMap,
+    cache_control: Option<&'static str>,
+) -> Option<Response> {
+    let (bytes, mime, is_zstd) = embedded_assets::get_embedded_asset(key)?;
+    let accepts_zstd = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .and_then(pick_encoding)
+        == Some("zstd");
+
+    let mut resp = if is_zstd && accepts_zstd {
+        let mut r = (StatusCode::OK, bytes).into_response();
+        let h = r.headers_mut();
+        h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("zstd"));
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+        append_vary_accept_encoding(h);
+        r
+    } else if is_zstd {
+        let cached = static_decompressed_cache()
+            .read()
+            .expect("static_decompressed_cache read")
+            .get(key)
+            .cloned();
+        let plain = match cached {
+            Some(c) => c,
+            None => {
+                let decoded = zstd::stream::decode_all(bytes).unwrap_or_default();
+                let b = Bytes::from(decoded);
+                static_decompressed_cache()
+                    .write()
+                    .expect("static_decompressed_cache write")
+                    .insert(key.to_string(), b.clone());
+                b
+            }
+        };
+        let mut r = (StatusCode::OK, plain).into_response();
+        append_vary_accept_encoding(r.headers_mut());
+        r
+    } else {
+        (StatusCode::OK, bytes).into_response()
+    };
+
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    if let Some(cc) = cache_control {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cc));
     }
+    Some(resp)
+}
+
+pub(super) async fn serve_index(headers: HeaderMap) -> Response {
+    serve_embedded_response("/index.html", &headers, Some("no-cache"))
+        .unwrap_or_else(|| (StatusCode::NOT_FOUND, "UI index missing").into_response())
+}
+
+pub(super) async fn serve_ui_asset(
+    AxumPath(path): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let key = format!("/ui/{}", path.trim_start_matches('/'));
+    serve_embedded_response(
+        &key,
+        &headers,
+        Some("public, max-age=31536000, immutable"),
+    )
+    .unwrap_or_else(|| (StatusCode::NOT_FOUND, "asset not found").into_response())
 }
 
 pub(super) async fn spa_fallback(req: Request) -> Response {
@@ -36,13 +81,11 @@ pub(super) async fn spa_fallback(req: Request) -> Response {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
     // Check if an exact static asset exists at root (e.g. favicon), otherwise serve SPA index.html.
-    if let Some((bytes, mime)) = embedded_assets::get_embedded_asset(path) {
-        let mut resp = (StatusCode::OK, bytes).into_response();
-        resp.headers_mut()
-            .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    if let Some(resp) = serve_embedded_response(path, req.headers(), None) {
         return resp;
     }
-    serve_index().await
+    serve_embedded_response("/index.html", req.headers(), Some("no-cache"))
+        .unwrap_or_else(|| (StatusCode::NOT_FOUND, "UI index missing").into_response())
 }
 
 pub(super) fn static_compressed_cache() -> &'static RwLock<HashMap<(String, &'static str), Bytes>> {

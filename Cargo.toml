@@ -52,3 +52,6 @@ zstd = { version = "0.13.6", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", default-features = false, features = ["fs"] }
+
+[build-dependencies]
+zstd = { version = "0.13.6", default-features = false }

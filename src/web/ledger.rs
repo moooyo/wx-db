@@ -30,6 +30,25 @@ pub(super) struct WebTransferRow {
     pub(super) is_mine: bool,
 }
 
+impl CachedTransferEntry {
+    pub(super) fn to_web_row(&self) -> WebTransferRow {
+        WebTransferRow {
+            transfer: self.row.clone(),
+            amount_cents: self.amount_cents,
+            currency: self.currency.clone(),
+            room_title: self.room_title.clone(),
+            payer_name: self.payer_name.clone(),
+            receiver_name: self.receiver_name.clone(),
+            payer_is_self: self.payer_is_self,
+            receiver_is_self: self.receiver_is_self,
+            counterpart_name: self.counterpart_name.clone(),
+            status_text: self.status_text.clone(),
+            direction: self.direction,
+            is_mine: self.direction == "out",
+        }
+    }
+}
+
 pub(super) fn parse_amount_cents(amount: Option<&str>) -> (Option<i64>, String) {
     let Some(raw) = amount.map(str::trim).filter(|s| !s.is_empty()) else {
         return (None, "CNY".to_string());
@@ -137,20 +156,7 @@ pub(super) async fn api_transfers(
                 }
 
                 if total >= offset && items.len() < limit {
-                    items.push(WebTransferRow {
-                        transfer: e.row.clone(),
-                        amount_cents: e.amount_cents,
-                        currency: e.currency.clone(),
-                        room_title: e.room_title.clone(),
-                        payer_name: e.payer_name.clone(),
-                        receiver_name: e.receiver_name.clone(),
-                        payer_is_self: e.payer_is_self,
-                        receiver_is_self: e.receiver_is_self,
-                        counterpart_name: e.counterpart_name.clone(),
-                        status_text: e.status_text.clone(),
-                        direction: e.direction,
-                        is_mine: e.direction == "out",
-                    });
+                    items.push(e.to_web_row());
                 }
                 total += 1;
             }

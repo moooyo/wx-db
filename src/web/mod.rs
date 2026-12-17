@@ -1019,6 +1019,7 @@ pub fn build_router_with_config(root: PathBuf, config: WebConfig) -> Result<Rout
         .route("/api/contacts/{handle}/profile", get(api_contact_profile))
         .route("/api/search", get(api_search))
         .route("/api/search/counts", get(api_search_counts))
+        .route("/api/search/overview", get(api_search_overview))
         .route(
             "/api/saved-searches",
             get(api_saved_searches_list).post(api_saved_searches_create),

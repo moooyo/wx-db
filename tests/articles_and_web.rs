@@ -1438,6 +1438,38 @@ async fn web_performance_caching_compression_thumbnails_and_fast_search() -> Res
         .await?;
     assert_eq!(em_page.as_array().unwrap().len(), 2);
 
+    // 7. Aggregated /api/search/overview returns counts + previews in one round-trip.
+    let overview: serde_json::Value = client
+        .get(format!("http://{addr}/api/search/overview?q=今天"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(overview["counts"]["messages"], 5);
+    assert_eq!(overview["messages"]["total"], 5);
+    assert_eq!(overview["messages"]["hits"].as_array().unwrap().len(), 5);
+    assert!(overview["directory"]["people"].is_array());
+    assert!(overview["ledger"]["transfers"].is_array());
+
+    // 8. Pre-compressed embedded index serves cleanly with and without Accept-Encoding: zstd.
+    let idx_plain = client.get(format!("http://{addr}/")).send().await?;
+    assert_eq!(idx_plain.status(), 200);
+    let idx_html = idx_plain.text().await?;
+    assert!(idx_html.contains("<!doctype html>") || idx_html.contains("<!DOCTYPE html>"));
+
+    let idx_zstd = client
+        .get(format!("http://{addr}/"))
+        .header("Accept-Encoding", "zstd")
+        .send()
+        .await?;
+    assert_eq!(idx_zstd.status(), 200);
+    if idx_zstd.headers().get("content-encoding").and_then(|v| v.to_str().ok()) == Some("zstd") {
+        let dec = zstd::stream::decode_all(idx_zstd.bytes().await?.as_ref())?;
+        let s = String::from_utf8(dec)?;
+        assert!(s.contains("<!doctype html>") || s.contains("<!DOCTYPE html>"));
+    }
+
     Ok(())
 }
 

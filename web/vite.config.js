@@ -1,8 +1,26 @@
 import { defineConfig } from 'vite';
 import preact from '@preact/preset-vite';
 
+function stripLegacyWoff() {
+  return {
+    name: 'strip-legacy-woff',
+    enforce: 'post',
+    generateBundle(_options, bundle) {
+      for (const [fileName, asset] of Object.entries(bundle)) {
+        if (fileName.endsWith('.woff')) {
+          delete bundle[fileName];
+          continue;
+        }
+        if (fileName.endsWith('.css') && asset.type === 'asset' && typeof asset.source === 'string') {
+          asset.source = asset.source.replace(/,\s*url\([^)]*\.woff(?:\?[^)]*)?\)\s*format\(['"]woff['"]\)/g, '');
+        }
+      }
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [preact()],
+  plugins: [preact(), stripLegacyWoff()],
   base: '/',
   build: {
     outDir: 'dist',

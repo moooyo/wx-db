@@ -570,6 +570,432 @@ pub(super) async fn api_search_counts(
     .await
 }
 
+fn hydrate_search_hits(
+    hits: Vec<search::MessageHit>,
+    cmap: &HashMap<String, (String, Option<String>)>,
+) -> Vec<WebSearchHit> {
+    hits.into_iter()
+        .map(|h| {
+            let (sender_name, sender_avatar) = resolve_contact(cmap, &h.sender);
+            let (room_title, room_avatar) = resolve_contact(cmap, &h.room_id);
+            WebSearchHit {
+                hit: h,
+                sender_name,
+                sender_avatar,
+                room_title,
+                room_avatar,
+            }
+        })
+        .collect()
+}
+
+/// Aggregated "All / 综合" overview search endpoint: executes counts + top previews across
+/// messages, contacts, images, files, moments, articles, transfers, and ledger entries in a
+/// single HTTP round-trip and single `ReadPool` lease.
+pub(super) async fn api_search_overview(
+    State(st): State<Arc<WebState>>,
+    AxumQuery(p): AxumQuery<SearchParams>,
+) -> Response {
+    run_read(st, move |st, db| {
+        let text = p.q.unwrap_or_default();
+        let trimmed = text.trim();
+        let contact_ms = WebState::contacts_latest_ms(db);
+        let cmap = st.cached_contact_display_map_at(db, contact_ms);
+
+        let base_q = MessageSearchQuery {
+            text: text.clone(),
+            room: p.room.clone(),
+            sender: p.sender.clone(),
+            after: p.after,
+            before: p.before,
+            kind: p.kind.clone(),
+            has_image: p.has_image.unwrap_or(false),
+            same_image: p.same_image.unwrap_or(false),
+            exclude: p.exclude.clone(),
+            limit: 5,
+            relevance: p.relevance.unwrap_or(false),
+            cursor: None,
+            skip_facets: true,
+        };
+
+        let mut img_q = base_q.clone();
+        img_q.limit = 4;
+        if trimmed.is_empty() {
+            img_q.kind = None;
+            img_q.has_image = true;
+        } else {
+            img_q.kind = Some("ocr".into());
+        }
+
+        let mut file_q = base_q.clone();
+        file_q.limit = 4;
+        file_q.kind = Some("file".into());
+
+        // 1. Messages, Images, Files previews + exact totals
+        let (msg_res, img_res, file_res) = if trimmed.is_empty() {
+            let m = db.filter_messages(&base_q).unwrap_or_else(|_| search::MessageSearchResponse {
+                total: 0,
+                facets: Default::default(),
+                hits: vec![],
+                next_cursor: None,
+            });
+            let i = db.filter_messages(&img_q).unwrap_or_else(|_| search::MessageSearchResponse {
+                total: 0,
+                facets: Default::default(),
+                hits: vec![],
+                next_cursor: None,
+            });
+            let f = db.filter_messages(&file_q).unwrap_or_else(|_| search::MessageSearchResponse {
+                total: 0,
+                facets: Default::default(),
+                hits: vec![],
+                next_cursor: None,
+            });
+            (m, i, f)
+        } else {
+            st.refresh_search();
+            let guard = st.search.read().expect("search read lock");
+            let Some(reader) = guard.as_ref() else {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "search index unavailable; run rebuild",
+                )
+                    .into_response();
+            };
+            let m = reader
+                .search_messages_with_maps(db, &base_q, None, None)
+                .unwrap_or_else(|_| search::MessageSearchResponse {
+                    total: 0,
+                    facets: Default::default(),
+                    hits: vec![],
+                    next_cursor: None,
+                });
+            let i = reader
+                .search_messages_with_maps(db, &img_q, None, None)
+                .unwrap_or_else(|_| search::MessageSearchResponse {
+                    total: 0,
+                    facets: Default::default(),
+                    hits: vec![],
+                    next_cursor: None,
+                });
+            let f = reader
+                .search_messages_with_maps(db, &file_q, None, None)
+                .unwrap_or_else(|_| search::MessageSearchResponse {
+                    total: 0,
+                    facets: Default::default(),
+                    hits: vec![],
+                    next_cursor: None,
+                });
+            (m, i, f)
+        };
+
+        // 2. Contacts / Directory
+        let (contacts_cnt, dir_preview) = {
+            let cidx = st.get_contacts(db, Some(contact_ms));
+            let full = cidx.search_directory(trimmed, None, p.room.as_deref(), 200);
+            let cnt = full.people.len() + full.rooms.len();
+            let people: Vec<_> = full.people.into_iter().take(30).collect();
+            let rooms: Vec<_> = full.rooms.into_iter().take(30).collect();
+            (cnt, serde_json::json!({ "people": people, "rooms": rooms }))
+        };
+
+        // 3. Moments preview (limit 4) + total
+        let (mom_total, mom_hits, mom_cursor) = if trimmed.is_empty() {
+            let total: usize = db
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM moments
+                     WHERE (?1 IS NULL OR author = ?1)
+                       AND (?2 IS NULL OR posted_ts >= ?2)
+                       AND (?3 IS NULL OR posted_ts < ?3)",
+                    rusqlite::params![p.sender.as_deref(), p.after, p.before],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                .max(0) as usize;
+            let mut hits = Vec::new();
+            if let Ok(mut stmt) = db.conn().prepare(
+                "SELECT m.id, m.tid, m.author,
+                        COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author),
+                        c.avatar_sha256, m.posted_ts, m.text, m.location, m.link_title, m.link_url,
+                        m.media_json, m.likes_json, m.comments_json, m.note, m.tags_json
+                 FROM moments m
+                 LEFT JOIN contacts c ON c.handle = m.author
+                 WHERE (?1 IS NULL OR m.author = ?1)
+                   AND (?2 IS NULL OR m.posted_ts >= ?2)
+                   AND (?3 IS NULL OR m.posted_ts < ?3)
+                 ORDER BY m.posted_ts DESC, m.id DESC
+                 LIMIT 4",
+            ) {
+                if let Ok(mut rows) =
+                    stmt.query(rusqlite::params![p.sender.as_deref(), p.after, p.before])
+                {
+                    while let Ok(Some(r)) = rows.next() {
+                        if let (Ok(id), Ok(tid), Ok(author), Ok(author_name), Ok(posted_ts)) = (
+                            r.get(0),
+                            r.get(1),
+                            r.get(2),
+                            r.get(3),
+                            r.get(5),
+                        ) {
+                            let m = MomentRow {
+                                id,
+                                tid,
+                                author,
+                                author_name,
+                                author_avatar: r.get(4).ok().flatten(),
+                                posted_ts,
+                                text: r.get(6).unwrap_or_default(),
+                                location: r.get(7).ok().flatten(),
+                                link_title: r.get(8).ok().flatten(),
+                                link_url: r.get(9).ok().flatten(),
+                                media_json: r.get(10).ok().flatten(),
+                                likes_json: r.get(11).ok().flatten(),
+                                comments_json: r.get(12).ok().flatten(),
+                                note: r.get(13).ok().flatten(),
+                                tags_json: r.get(14).ok().flatten(),
+                            };
+                            hits.push(enrich_moment(m, &cmap));
+                        }
+                    }
+                }
+            }
+            (total, hits, None::<String>)
+        } else {
+            let guard = st.search.read().expect("search read lock");
+            if let Some(reader) = guard.as_ref() {
+                match reader.search_moments_query(
+                    db,
+                    &MomentSearchQuery {
+                        text: text.clone(),
+                        author: p.sender.clone(),
+                        after: p.after,
+                        before: p.before,
+                        cursor: None,
+                        limit: 4,
+                    },
+                ) {
+                    Ok(v) => (
+                        v.total,
+                        v.hits.into_iter().map(|m| enrich_moment(m, &cmap)).collect(),
+                        v.next_cursor,
+                    ),
+                    Err(_) => (0, Vec::new(), None),
+                }
+            } else {
+                (0, Vec::new(), None)
+            }
+        };
+
+        // 4. Articles preview (limit 4) + total
+        let (art_total, art_hits, art_cursor) = if trimmed.is_empty() {
+            let total: usize = db
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM articles
+                     WHERE (?1 IS NULL OR COALESCE(published_ts, updated_ms / 1000) >= ?1)
+                       AND (?2 IS NULL OR COALESCE(published_ts, updated_ms / 1000) < ?2)",
+                    rusqlite::params![p.after, p.before],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                .max(0) as usize;
+            let mut hits = Vec::new();
+            if let Ok(mut stmt) = db.conn().prepare(
+                "SELECT id, canonical_key, publisher_id, publisher_name, title, published_ts, capture_state
+                 FROM articles
+                 WHERE (?1 IS NULL OR COALESCE(published_ts, updated_ms / 1000) >= ?1)
+                   AND (?2 IS NULL OR COALESCE(published_ts, updated_ms / 1000) < ?2)
+                 ORDER BY updated_ms DESC, id DESC
+                 LIMIT 4",
+            ) {
+                if let Ok(mut rows) = stmt.query(rusqlite::params![p.after, p.before]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        if let (Ok(id), Ok(canonical_key), Ok(publisher_id), Ok(capture_state)) =
+                            (r.get(0), r.get(1), r.get::<_, String>(2), r.get(6))
+                        {
+                            let raw_pub_name: Option<String> = r.get(3).ok().flatten();
+                            let publisher_name = raw_pub_name
+                                .filter(|s| !s.trim().is_empty() && s != &publisher_id)
+                                .or_else(|| {
+                                    let resolved = resolve_contact(&cmap, &publisher_id).0;
+                                    (resolved != publisher_id).then_some(resolved)
+                                });
+                            hits.push(search::ArticleHit {
+                                id,
+                                canonical_key,
+                                publisher_id,
+                                publisher_name,
+                                title: r.get(4).ok().flatten(),
+                                published_ts: r.get(5).ok().flatten(),
+                                capture_state,
+                                snippets: vec![],
+                            });
+                        }
+                    }
+                }
+            }
+            (total, hits, None::<String>)
+        } else {
+            let guard = st.search.read().expect("search read lock");
+            if let Some(reader) = guard.as_ref() {
+                match reader.search_articles(
+                    db,
+                    &ArticleSearchQuery {
+                        text: text.clone(),
+                        publisher: None,
+                        state: None,
+                        after: p.after,
+                        before: p.before,
+                        cursor: None,
+                        limit: 4,
+                        relevance: p.relevance.unwrap_or(false),
+                    },
+                ) {
+                    Ok(v) => (v.total, v.hits, v.next_cursor),
+                    Err(_) => (0, Vec::new(), None),
+                }
+            } else {
+                (0, Vec::new(), None)
+            }
+        };
+
+        // 5. Transfers (limit 20) + Ledger settlements (limit 20) + total
+        let q_low = trimmed.to_lowercase();
+        let mut transfer_items: Vec<WebTransferRow> = Vec::new();
+        let mut transfer_total = 0usize;
+        if let Ok(entries) = st.cached_transfers_at(db, contact_ms) {
+            for e in entries.iter() {
+                if e.direction == "other" {
+                    continue;
+                }
+                let ts = e.row.begin_ts.unwrap_or(0);
+                if p.after.is_some_and(|a| ts < a) || p.before.is_some_and(|b| ts >= b) {
+                    continue;
+                }
+                if !q_low.is_empty() && !e.search_haystack.contains(&q_low) {
+                    continue;
+                }
+                transfer_total += 1;
+                if transfer_items.len() < 20 {
+                    transfer_items.push(e.to_web_row());
+                }
+            }
+        }
+
+        let mut ledger_entries: Vec<serde_json::Value> = Vec::new();
+        let mut ledger_entries_total = 0usize;
+        #[cfg(feature = "ledger")]
+        if let Ok(rep) = st.cached_ledger_report(db) {
+            for s in &rep.confirmed_settlements {
+                if p.after.is_some_and(|a| s.occurred_at.is_none_or(|ts| ts < a))
+                    || p.before.is_some_and(|b| s.occurred_at.is_none_or(|ts| ts >= b))
+                {
+                    continue;
+                }
+                let amt = wx_ledger::format_minor_amount(s.amount.minor, s.amount.scale);
+                if !q_low.is_empty()
+                    && !s
+                        .counterparty
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_lowercase()
+                        .contains(&q_low)
+                    && !s
+                        .category
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_lowercase()
+                        .contains(&q_low)
+                    && !amt.contains(&q_low)
+                {
+                    continue;
+                }
+                ledger_entries_total += 1;
+                if ledger_entries.len() < 20 {
+                    let source = s
+                        .status_history
+                        .first()
+                        .map(|h| {
+                            if h.authoritative_source {
+                                "statement"
+                            } else {
+                                "wechat"
+                            }
+                        })
+                        .unwrap_or("statement");
+                    ledger_entries.push(serde_json::json!({
+                        "id": s.id,
+                        "occurred_at": s.occurred_at,
+                        "tx_kind": s.tx_kind,
+                        "direction": s.direction,
+                        "status": s.status,
+                        "amount": s.amount,
+                        "amount_formatted": amt,
+                        "counterparty": s.counterparty,
+                        "category": s.category,
+                        "tags": s.tags,
+                        "source": source,
+                        "raw_status": s.status_history.last().and_then(|h| h.raw_status.as_deref()),
+                    }));
+                }
+            }
+        }
+
+        let counts = serde_json::json!({
+            "messages": msg_res.total,
+            "contacts": contacts_cnt,
+            "images": img_res.total,
+            "files": file_res.total,
+            "moments": mom_total,
+            "articles": art_total,
+            "ledger": transfer_total + ledger_entries_total,
+        });
+
+        Json(serde_json::json!({
+            "counts": counts,
+            "messages": {
+                "total": msg_res.total,
+                "hits": hydrate_search_hits(msg_res.hits, &cmap),
+                "facets": msg_res.facets,
+                "facet_titles": serde_json::json!({}),
+                "next_cursor": msg_res.next_cursor,
+            },
+            "directory": dir_preview,
+            "images": {
+                "total": img_res.total,
+                "hits": hydrate_search_hits(img_res.hits, &cmap),
+                "facets": img_res.facets,
+                "facet_titles": serde_json::json!({}),
+                "next_cursor": img_res.next_cursor,
+            },
+            "files": {
+                "total": file_res.total,
+                "hits": hydrate_search_hits(file_res.hits, &cmap),
+                "facets": file_res.facets,
+                "facet_titles": serde_json::json!({}),
+                "next_cursor": file_res.next_cursor,
+            },
+            "moments": {
+                "total": mom_total,
+                "hits": mom_hits,
+                "next_cursor": mom_cursor,
+            },
+            "articles": {
+                "total": art_total,
+                "hits": art_hits,
+                "next_cursor": art_cursor,
+            },
+            "ledger": {
+                "transfers": transfer_items,
+                "entries": ledger_entries,
+            },
+        }))
+        .into_response()
+    })
+    .await
+}
+
 pub(super) fn count_matching_transfers(
     entries: &[CachedTransferEntry],
     q: &str,
