@@ -1486,38 +1486,10 @@ fn message_db_sort_key(name: &str) -> (u8, u64, &str) {
 }
 
 fn open_ios_sqlite(files: &IosDbFiles) -> Result<Connection> {
-    let mut db_file =
-        File::open(&files.db).with_context(|| format!("failed to open {}", files.name))?;
-    let file_len = db_file.metadata()?.len() as usize;
-    ensure!(file_len >= 18, "unexpected database length {file_len} for {}", files.name);
-    let page_size = wx_sqlcipher_vfs::detect_db_page_size(&mut db_file)?;
-    ensure!(
-        file_len >= page_size && file_len.is_multiple_of(page_size),
-        "unexpected database length {file_len} (page_size={page_size}) for {}",
-        files.name
-    );
-    let main_pages = (file_len / page_size) as u32;
-
-    let (wal_file, wal_offsets, wal_db_pages) = if let Some(wal_path) = &files.wal {
-        let mut wf = File::open(wal_path)
-            .with_context(|| format!("failed to open WAL for {}", files.name))?;
-        match wx_sqlcipher_vfs::scan_committed_wal(&mut wf, page_size)? {
-            Some(idx) if !idx.page_frames.is_empty() => {
-                let offsets = idx.to_vfs_offsets(page_size);
-                (Some(wf), offsets, idx.committed_db_pages)
-            }
-            _ => (None, HashMap::new(), None),
-        }
-    } else {
-        (None, HashMap::new(), None)
-    };
-
-    let mut total_pages = wal_db_pages.unwrap_or(main_pages).max(1);
-    if let Some(&max_pg) = wal_offsets.keys().max() {
-        total_pages = total_pages.max(max_pg.saturating_add(1));
-    }
-
-    wx_sqlcipher_vfs::open_readonly_with_wal(db_file, wal_file, wal_offsets, total_pages, None)
+    let db = File::open(&files.db).with_context(|| format!("failed to open {}", files.name))?;
+    let wal = files.wal.as_ref().map(File::open).transpose()
+        .with_context(|| format!("failed to open WAL for {}", files.name))?;
+    wx_sqlcipher_vfs::open_readonly_snapshot(db, wal, None)
         .with_context(|| format!("failed to open {} via read-only VFS", files.name))
 }
 

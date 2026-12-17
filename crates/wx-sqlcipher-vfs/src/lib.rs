@@ -50,15 +50,11 @@ pub fn parse_sqlite_page_size(header: &[u8]) -> Option<usize> {
     }
 }
 
-/// Detect SQLite `page_size` from an already-opened database file (reading bytes `0..18` and
-/// rewinding to offset `0`). Defaults to `4096` for encrypted SQLCipher pages whose header is
-/// ciphertext rather than `SQLite format 3\0`.
-pub fn detect_db_page_size(db_file: &mut File) -> Result<usize> {
+fn read_plaintext_page_size(db_file: &mut File) -> Result<usize> {
     let mut hdr = [0u8; 18];
     db_file.seek(SeekFrom::Start(0))?;
     db_file.read_exact(&mut hdr)?;
-    db_file.seek(SeekFrom::Start(0))?;
-    Ok(parse_sqlite_page_size(&hdr).unwrap_or(PAGE_SIZE))
+    parse_sqlite_page_size(&hdr).context("invalid plaintext SQLite database header")
 }
 
 /// SQLite WAL cumulative checksum over 8-byte aligned slices.
@@ -157,6 +153,9 @@ pub fn verify_wal_frame(
         return WalFrameCheck::SaltMismatch;
     }
     let pgno = u32::from_be_bytes(frame_buf[0..4].try_into().unwrap());
+    if pgno == 0 {
+        return WalFrameCheck::ChecksumMismatch;
+    }
     let commit_size = u32::from_be_bytes(frame_buf[4..8].try_into().unwrap());
     let stored_s0 = u32::from_be_bytes(frame_buf[16..20].try_into().unwrap());
     let stored_s1 = u32::from_be_bytes(frame_buf[20..24].try_into().unwrap());
@@ -177,16 +176,151 @@ pub fn verify_wal_frame(
     })
 }
 
-/// Compact index of all committed frames in a `-wal` file (stores frame indices only, zero page
-/// bytes cached in RAM).
+/// Payload byte offset for a zero-based WAL frame index.
+pub fn wal_page_offset(frame: usize, page_size: usize) -> u64 {
+    (WAL_HEADER_SIZE + frame * (WAL_FRAME_HEADER_SIZE + page_size) + WAL_FRAME_HEADER_SIZE) as u64
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WalPosition {
+    header: WalHeader,
+    frames: usize,
+    checksum: (u32, u32),
+}
+
+/// Position of the last complete transaction in an observed WAL generation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WalCursor(Option<WalPosition>);
+
+#[derive(Debug, Default)]
+pub struct WalPoll {
+    /// The previous generation was truncated or replaced. Apply before the first returned commit.
+    pub reset: bool,
+    /// A frame was only partially written; recheck it even if the file stamp has not changed.
+    pub retry: bool,
+}
+
+/// Latest frame and consumer-specific payload for each 1-based page changed in a transaction.
+#[derive(Debug)]
+pub struct WalCommit<T> {
+    pub db_pages: u32,
+    pub pages: HashMap<u32, (usize, T)>,
+}
+
+impl WalCursor {
+    pub fn has_generation(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub fn reset(&mut self) -> bool {
+        self.0.take().is_some()
+    }
+
+    /// Visit new commits in WAL order. The cursor advances only to a complete transaction and
+    /// is unchanged on errors. `read_page` consumes the frame bytes already used for checksum
+    /// validation, letting the real-time reader keep page versions without rereading a live WAL.
+    pub fn poll<T>(
+        &mut self,
+        wal: &mut File,
+        page_size: usize,
+        mut read_page: impl FnMut(u32, &[u8]) -> Result<T>,
+        mut visit: impl FnMut(&mut WalCommit<T>),
+    ) -> Result<WalPoll> {
+        let len = wal.metadata()?.len() as usize;
+        if len < WAL_HEADER_SIZE {
+            return Ok(WalPoll {
+                reset: self.reset(),
+                retry: false,
+            });
+        }
+        let mut hdr = [0u8; WAL_HEADER_SIZE];
+        wal.seek(SeekFrom::Start(0))?;
+        match wal.read_exact(&mut hdr) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Ok(WalPoll {
+                    reset: false,
+                    retry: true,
+                });
+            }
+            Err(e) => return Err(e.into()),
+        }
+        let Some(header) = parse_wal_header(&hdr)? else {
+            return Ok(WalPoll {
+                reset: false,
+                retry: true,
+            });
+        };
+        ensure!(
+            header.page_size == page_size,
+            "WAL page_size ({}) does not match database page_size ({page_size})",
+            header.page_size
+        );
+
+        let frame_size = WAL_FRAME_HEADER_SIZE + page_size;
+        let total_frames = (len - WAL_HEADER_SIZE) / frame_size;
+        let mut poll = WalPoll::default();
+        let mut committed = match self.0 {
+            Some(p) if p.header == header && p.frames <= total_frames => p,
+            previous => {
+                poll.reset = previous.is_some();
+                WalPosition {
+                    header,
+                    frames: 0,
+                    checksum: header.checksum,
+                }
+            }
+        };
+
+        if committed.frames < total_frames {
+            wal.seek(SeekFrom::Start(
+                wal_page_offset(committed.frames, page_size) - WAL_FRAME_HEADER_SIZE as u64,
+            ))?;
+            let mut wal = BufReader::with_capacity(WAL_SCAN_BUF_BYTES, wal);
+            let mut frame = vec![0; frame_size];
+            let mut checksum = committed.checksum;
+            let mut commit = WalCommit {
+                db_pages: 0,
+                pages: HashMap::new(),
+            };
+            for i in committed.frames..total_frames {
+                match wal.read_exact(&mut frame) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        poll.retry = true;
+                        break;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+                let meta = match verify_wal_frame(&frame, &header, checksum) {
+                    WalFrameCheck::Valid(meta) => meta,
+                    WalFrameCheck::SaltMismatch => break,
+                    WalFrameCheck::ChecksumMismatch => {
+                        poll.retry = true;
+                        break;
+                    }
+                };
+                checksum = meta.checksum;
+                let page = read_page(meta.pgno, &frame[WAL_FRAME_HEADER_SIZE..])?;
+                commit.pages.insert(meta.pgno, (i, page));
+                if meta.commit_size > 0 {
+                    commit.db_pages = meta.commit_size;
+                    visit(&mut commit);
+                    commit.pages.clear();
+                    committed.frames = i + 1;
+                    committed.checksum = checksum;
+                }
+            }
+        }
+        self.0 = Some(committed);
+        Ok(poll)
+    }
+}
+
+/// Compact index of all committed frames, with no page payloads cached.
 #[derive(Debug)]
 pub struct CommittedWalIndex {
-    pub header: WalHeader,
-    /// Number of frames up to and including the last committed transaction frame.
-    pub committed_frames: usize,
-    /// Cumulative checksum at `committed_frames`.
-    pub committed_cksum: (u32, u32),
-    /// Database size in pages reported by the last commit frame.
+    pub cursor: WalCursor,
     pub committed_db_pages: Option<u32>,
     /// Latest committed `1-based pgno -> 0-based frame_idx`.
     pub page_frames: HashMap<u32, usize>,
@@ -195,85 +329,34 @@ pub struct CommittedWalIndex {
 impl CommittedWalIndex {
     /// Convert `1-based pgno -> frame_idx` into VFS's `0-based page_num -> byte_offset` map.
     pub fn to_vfs_offsets(&self, page_size: usize) -> HashMap<u32, u64> {
-        let frame_size = WAL_FRAME_HEADER_SIZE + page_size;
         self.page_frames
             .iter()
-            .filter(|(&pgno, _)| pgno > 0)
-            .map(|(&pgno, &frame_idx)| {
-                (
-                    pgno - 1,
-                    (WAL_HEADER_SIZE + frame_idx * frame_size + WAL_FRAME_HEADER_SIZE) as u64,
-                )
-            })
+            .map(|(&pgno, &frame)| (pgno - 1, wal_page_offset(frame, page_size)))
             .collect()
     }
 }
 
-/// Scan an already-opened `-wal` file from offset `0` and index every committed frame using
-/// SQLite's salt + cumulative checksum validation.
-///
-/// Returns `Ok(None)` if the file is shorter than one header or does not have a valid WAL magic.
-/// Returns `Err(...)` if the WAL header checksum fails or the WAL's declared `page_size` conflicts
-/// with `page_size`.
-pub fn scan_committed_wal(wf: &mut File, page_size: usize) -> Result<Option<CommittedWalIndex>> {
-    let frame_size = WAL_FRAME_HEADER_SIZE + page_size;
-    let len = wf.metadata()?.len() as usize;
-    if len < WAL_HEADER_SIZE {
-        return Ok(None);
-    }
-    wf.seek(SeekFrom::Start(0))?;
-    let mut hdr_bytes = [0u8; WAL_HEADER_SIZE];
-    if wf.read_exact(&mut hdr_bytes).is_err() {
-        return Ok(None);
-    }
-    let Some(header) = parse_wal_header(&hdr_bytes)? else {
-        return Ok(None);
-    };
-    if header.page_size != 0 && header.page_size != page_size {
-        bail!(
-            "WAL page_size ({}) does not match database page_size ({page_size})",
-            header.page_size
-        );
-    }
-
-    let total_frames = (len - WAL_HEADER_SIZE) / frame_size;
-    let mut running_cksum = header.checksum;
-    let mut committed_frames = 0usize;
-    let mut committed_cksum = header.checksum;
-    let mut committed_db_pages: Option<u32> = None;
-    let mut pending: Vec<(u32, usize)> = Vec::new();
-    let mut page_frames: HashMap<u32, usize> = HashMap::new();
-
-    if total_frames > 0 {
-        let mut frame_buf = vec![0u8; frame_size];
-        let mut buffered = BufReader::with_capacity(WAL_SCAN_BUF_BYTES, wf);
-        for frame_idx in 0..total_frames {
-            if buffered.read_exact(&mut frame_buf).is_err() {
-                break;
+/// Index the committed transactions in the current WAL generation.
+pub fn scan_committed_wal(wal: &mut File, page_size: usize) -> Result<Option<CommittedWalIndex>> {
+    let mut cursor = WalCursor::default();
+    let mut committed_db_pages = None;
+    let mut page_frames = HashMap::new();
+    cursor.poll(
+        wal,
+        page_size,
+        |_, _| Ok(()),
+        |commit| {
+            if committed_db_pages.is_some_and(|previous| commit.db_pages < previous) {
+                page_frames.retain(|&pgno, _| pgno <= commit.db_pages);
             }
-            let WalFrameCheck::Valid(meta) = verify_wal_frame(&frame_buf, &header, running_cksum)
-            else {
-                break;
-            };
-            running_cksum = meta.checksum;
-            if meta.pgno > 0 {
-                pending.push((meta.pgno, frame_idx));
-            }
-            if meta.commit_size > 0 {
-                committed_frames = frame_idx + 1;
-                committed_cksum = running_cksum;
-                committed_db_pages = Some(meta.commit_size);
-                for (pgno, idx) in pending.drain(..) {
-                    page_frames.insert(pgno, idx);
-                }
-            }
-        }
-    }
-
-    Ok(Some(CommittedWalIndex {
-        header,
-        committed_frames,
-        committed_cksum,
+            committed_db_pages = Some(commit.db_pages);
+            page_frames.extend(commit.pages.drain().filter_map(|(pgno, (frame, ()))| {
+                (pgno <= commit.db_pages).then_some((pgno, frame))
+            }));
+        },
+    )?;
+    Ok(cursor.0.map(|_| CommittedWalIndex {
+        cursor,
         committed_db_pages,
         page_frames,
     }))
@@ -439,27 +522,47 @@ fn ensure_vfs_registered() -> Result<()> {
     Ok(())
 }
 
-/// Open an already-opened `.db` file (plus optional `-wal` file and committed WAL page offset map)
-/// as a read-only `rusqlite::Connection` backed by an on-demand decrypting `sqlite3_vfs`.
-///
-/// Automatically detects SQLite `page_size` from page 0 bytes `16..18` (`1 => 65536`), defaulting
-/// to `4096` for encrypted pages. Performs zero temporary disk writes and keeps decrypted memory
-/// bounded to ~1 MiB per connection.
-pub fn open_readonly_with_wal(
+/// Open the latest committed view of an already-open `.db` and optional `-wal` pair without
+/// creating any files. SQLCipher uses 4096-byte pages; plaintext uses its SQLite header size.
+pub fn open_readonly_snapshot(
     mut db_file: File,
-    wal_file: Option<File>,
-    wal_page_offsets: HashMap<u32, u64>,
-    total_pages: u32,
+    mut wal_file: Option<File>,
     decrypt_page: Option<PageDecryptFn>,
 ) -> Result<Connection> {
-    ensure!(total_pages >= 1, "database must contain at least 1 page");
-    ensure_vfs_registered()?;
-
     let page_size = if decrypt_page.is_some() {
         PAGE_SIZE
     } else {
-        detect_db_page_size(&mut db_file).unwrap_or(PAGE_SIZE)
+        read_plaintext_page_size(&mut db_file)?
     };
+    let len = db_file.metadata()?.len();
+    ensure!(
+        len >= page_size as u64 && len.is_multiple_of(page_size as u64),
+        "invalid database length {len} for page size {page_size}"
+    );
+    let main_pages = u32::try_from(len / page_size as u64)?;
+    let (total_pages, wal_page_offsets) = if let Some(wal) = wal_file.as_mut() {
+        match scan_committed_wal(wal, page_size)? {
+            Some(idx) => (
+                idx.committed_db_pages.unwrap_or(main_pages),
+                idx.to_vfs_offsets(page_size),
+            ),
+            None => (main_pages, HashMap::new()),
+        }
+    } else {
+        (main_pages, HashMap::new())
+    };
+    open_readonly_with_wal(OpenSpec {
+        db_file,
+        wal_file,
+        wal_page_offsets,
+        page_size,
+        total_pages,
+        decrypt_page,
+    })
+}
+
+fn open_readonly_with_wal(spec: OpenSpec) -> Result<Connection> {
+    ensure_vfs_registered()?;
 
     let id = NEXT_VIRTUAL_ID.fetch_add(1, Ordering::Relaxed);
     let virtual_name = format!("wxdb-ro://{id}");
@@ -467,17 +570,7 @@ pub fn open_readonly_with_wal(
         let mut map = pending_opens()
             .lock()
             .map_err(|_| anyhow::anyhow!("pending VFS opens mutex poisoned"))?;
-        map.insert(
-            virtual_name.clone(),
-            OpenSpec {
-                db_file,
-                wal_file,
-                wal_page_offsets,
-                page_size,
-                total_pages,
-                decrypt_page,
-            },
-        );
+        map.insert(virtual_name.clone(), spec);
     }
     let _guard = PendingGuard(virtual_name.clone());
 
@@ -823,18 +916,8 @@ mod tests {
             c.execute("INSERT INTO kv VALUES (3, 'wal_row')", [])?;
 
             let wal_path = dir.join("sample.db-wal");
-            let mut db_file = File::open(&db_path)?;
-            let detected_ps = detect_db_page_size(&mut db_file)?;
-            assert_eq!(detected_ps, page_size);
-            let main_pages = (std::fs::metadata(&db_path)?.len() / page_size as u64) as u32;
-
-            let mut wf = File::open(&wal_path)?;
-            let idx = scan_committed_wal(&mut wf, page_size)?
-                .expect("WAL must contain committed frames");
-            let offsets = idx.to_vfs_offsets(page_size);
-            let total_pages = idx.committed_db_pages.unwrap_or(main_pages).max(1);
-
-            let ro = open_readonly_with_wal(db_file, Some(wf), offsets, total_pages, None)?;
+            let ro =
+                open_readonly_snapshot(File::open(&db_path)?, Some(File::open(wal_path)?), None)?;
             let count: i64 = ro.query_row("SELECT count(*) FROM kv", [], |r| r.get(0))?;
             assert_eq!(count, 3);
             let v3: String = ro.query_row("SELECT v FROM kv WHERE k = 3", [], |r| r.get(0))?;
@@ -857,6 +940,101 @@ mod tests {
     fn opens_non_4k_and_64k_page_size_wal_dbs_readonly() -> Result<()> {
         run_wal_overlay_roundtrip(16384)?;
         run_wal_overlay_roundtrip(65536)?;
+        Ok(())
+    }
+
+    #[test]
+    fn wal_cursor_preserves_each_commit_and_resets_after_checkpoint() -> Result<()> {
+        for page_size in [512, 4096, 65536] {
+            let dir = std::env::temp_dir()
+                .join(format!("wx_vfs_cursor_{}_{page_size}", std::process::id()));
+            std::fs::create_dir(&dir)?;
+            let result = test_commit_views(&dir, page_size);
+            std::fs::remove_dir_all(&dir)?;
+            result?;
+        }
+        Ok(())
+    }
+
+    fn test_commit_views(dir: &std::path::Path, page_size: usize) -> Result<()> {
+        let db_path = dir.join("messages.db");
+        let wal_path = dir.join("messages.db-wal");
+        let writer = Connection::open(&db_path)?;
+        writer.execute_batch(&format!(
+            "PRAGMA page_size = {page_size};
+             PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE messages (text TEXT NOT NULL);"
+        ))?;
+        writer.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        writer.execute("INSERT INTO messages VALUES ('original')", [])?;
+        writer.execute("UPDATE messages SET text = 'recalled'", [])?;
+
+        let mut wal = File::open(&wal_path)?;
+        let mut cursor = WalCursor::default();
+        let mut commits = Vec::new();
+        assert!(
+            !cursor
+                .poll(
+                    &mut wal,
+                    page_size,
+                    |_, _| Ok(()),
+                    |commit| {
+                        commits.push((commit.db_pages, std::mem::take(&mut commit.pages)));
+                    }
+                )?
+                .reset
+        );
+        assert_eq!(commits.len(), 2);
+
+        let mut offsets = HashMap::new();
+        for ((total_pages, changes), expected) in commits.into_iter().zip(["original", "recalled"])
+        {
+            offsets.extend(
+                changes
+                    .into_iter()
+                    .map(|(pgno, (frame, ()))| (pgno - 1, wal_page_offset(frame, page_size))),
+            );
+            let reader = open_readonly_with_wal(OpenSpec {
+                db_file: File::open(&db_path)?,
+                wal_file: Some(File::open(&wal_path)?),
+                wal_page_offsets: offsets.clone(),
+                page_size,
+                total_pages,
+                decrypt_page: None,
+            })?;
+            let text: String =
+                reader.query_row("SELECT text FROM messages", [], |row| row.get(0))?;
+            assert_eq!(text, expected);
+        }
+        cursor.poll(
+            &mut wal,
+            page_size,
+            |_, _| Ok(()),
+            |_| panic!("replayed commit"),
+        )?;
+
+        writer.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        writer.execute("UPDATE messages SET text = 'next generation'", [])?;
+        let mut new_commits = 0;
+        let poll = cursor.poll(&mut wal, page_size, |_, _| Ok(()), |_| new_commits += 1)?;
+        assert!(poll.reset);
+        assert!(!poll.retry);
+        assert_eq!(new_commits, 1);
+
+        // A short final frame cannot advance the cursor. Fill in the bytes and ensure the
+        // second pass resumes after the last commit rather than replaying the whole WAL.
+        writer.execute("UPDATE messages SET text = 'complete'", [])?;
+        let complete_wal = std::fs::read(&wal_path)?;
+        let copy = dir.join("partial.wal");
+        std::fs::write(&copy, &complete_wal[..complete_wal.len() - 1])?;
+        let mut partial = File::open(&copy)?;
+        let mut count = 0;
+        cursor.poll(&mut partial, page_size, |_, _| Ok(()), |_| count += 1)?;
+        assert_eq!(count, 0);
+        std::fs::write(&copy, &complete_wal)?;
+        cursor.poll(&mut partial, page_size, |_, _| Ok(()), |_| count += 1)?;
+        assert_eq!(count, 1);
         Ok(())
     }
 }

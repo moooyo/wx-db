@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use aes::cipher::{block_padding::NoPadding, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
@@ -12,9 +12,7 @@ use anyhow::{ensure, Context, Result};
 use hmac::{Hmac, Mac};
 use pbkdf2::pbkdf2_hmac;
 use sha2::Sha512;
-use wx_sqlcipher_vfs::{
-    parse_sqlite_page_size, scan_committed_wal, SQLITE_HEADER,
-};
+use wx_sqlcipher_vfs::{parse_sqlite_page_size, SQLITE_HEADER};
 
 type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
 type Aes256CbcEnc = cbc::Encryptor<aes::Aes256>;
@@ -73,12 +71,9 @@ fn open_decrypted_db_ro_once(
         .read_exact(&mut hdr)
         .with_context(|| format!("failed to read header of {}", db_path.display()))?;
 
-    let (decrypt_fn, page_size): (Option<wx_sqlcipher_vfs::PageDecryptFn>, usize) =
+    let decrypt_fn: Option<wx_sqlcipher_vfs::PageDecryptFn> =
         if &hdr[..16] == SQLITE_HEADER {
-            let ps = parse_sqlite_page_size(&hdr).ok_or_else(|| {
-                anyhow::anyhow!("invalid SQLite page_size header in {}", db_path.display())
-            })?;
-            (None, ps)
+            None
         } else {
             ensure!(
                 file_len >= PAGE_SIZE && file_len.is_multiple_of(PAGE_SIZE),
@@ -111,43 +106,18 @@ fn open_decrypted_db_ro_once(
                     .map_err(|_| anyhow::anyhow!("unexpected encrypted page size {}", raw.len()))?;
                 Ok(decrypt_page(&enc_key, &mac_key, pgno, arr)?.to_vec())
             });
-            (Some(f), PAGE_SIZE)
+            Some(f)
         };
 
-    ensure!(
-        file_len >= page_size && file_len.is_multiple_of(page_size),
-        "unexpected database length {file_len} (page_size={page_size}) for {}",
-        db_path.display()
-    );
-    let main_pages = (file_len / page_size) as u32;
-    db_file.seek(SeekFrom::Start(0))?;
-
-    let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
-    let (wal_file, wal_offsets, wal_db_pages) = if let Ok(mut wf) = File::open(&wal_path) {
-        match scan_committed_wal(&mut wf, page_size)
-            .with_context(|| format!("WAL scan failed for {}", wal_path.display()))?
-        {
-            Some(idx) if !idx.page_frames.is_empty() => {
-                let offsets = idx.to_vfs_offsets(page_size);
-                (Some(wf), offsets, idx.committed_db_pages)
-            }
-            _ => (None, HashMap::new(), None),
-        }
-    } else {
-        (None, HashMap::new(), None)
+    let mut wal_path = db_path.as_os_str().to_os_string();
+    wal_path.push("-wal");
+    let wal_file = match File::open(&wal_path) {
+        Ok(file) => Some(file),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err).context("failed to open WAL"),
     };
-    let mut total_pages = wal_db_pages.unwrap_or(main_pages).max(1);
-    if let Some(&max_pg) = wal_offsets.keys().max() {
-        total_pages = total_pages.max(max_pg.saturating_add(1));
-    }
-
-    let conn = wx_sqlcipher_vfs::open_readonly_with_wal(
-        db_file,
-        wal_file,
-        wal_offsets,
-        total_pages,
-        decrypt_fn,
-    )?;
+    let conn = wx_sqlcipher_vfs::open_readonly_snapshot(db_file, wal_file, decrypt_fn)
+        .with_context(|| format!("failed to open snapshot of {}", db_path.display()))?;
     // Touch sqlite_master immediately so any concurrent WeChat checkpoint tear surfaces inside
     // `open_decrypted_db_ro`'s retry loop.
     let _: i64 = conn
