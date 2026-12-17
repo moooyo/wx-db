@@ -549,9 +549,61 @@ impl SyncIngestParams {
     }
 }
 
+fn decompress_zstd_bounded(raw: &[u8], max_bytes: usize, label: &str) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    let decoder = zstd::stream::read::Decoder::new(raw).context("invalid zstd header")?;
+    let mut limited = decoder.take((max_bytes + 1) as u64);
+    let mut out = Vec::new();
+    limited
+        .read_to_end(&mut out)
+        .with_context(|| format!("invalid zstd {label} payload"))?;
+    ensure!(
+        out.len() <= max_bytes,
+        "decompressed {label} exceeds maximum allowed size ({max_bytes} bytes)"
+    );
+    Ok(out)
+}
+
+async fn commit_sync_records(
+    st: &Arc<WebState>,
+    records: Vec<IngestRecord>,
+    no_index: bool,
+    force_flush: bool,
+) -> Result<(IngestStats, usize)> {
+    let records_len = records.len();
+    let st_w = Arc::clone(st);
+    let (stats, indexed) = st
+        .write_actor
+        .run(move |db| {
+            let stats = if records.is_empty() {
+                IngestStats::default()
+            } else {
+                db.ingest_batch(&records)?
+            };
+            let indexed = if !no_index && !records.is_empty() {
+                if st_w.should_flush_search_now(records_len, force_flush) {
+                    let n = search::sync_dirty_opts(db, false)?;
+                    st_w.mark_search_flushed();
+                    n
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            Ok((stats, indexed))
+        })
+        .await?;
+    if records_len > 0 {
+        st.after_write(indexed > 0).await;
+    }
+    Ok((stats, indexed))
+}
+
 pub(super) async fn api_sync_ingest_stream(
     State(st): State<Arc<WebState>>,
     AxumQuery(params): AxumQuery<SyncIngestParams>,
+    headers: HeaderMap,
     body: Body,
 ) -> Response {
     let raw = match body::to_bytes(body, MAX_SYNC_STREAM_BYTES).await {
@@ -564,9 +616,13 @@ pub(super) async fn api_sync_ingest_stream(
                 .into_response();
         }
     };
+    let is_zstd = headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("zstd"));
 
-    // Phase 1 (outside Single-Writer Actor): parse stream frames, verify SHA-256 of every B
-    // blob, install unblocked immutable blobs into `objects/`, and enforce mandatory `E\n` terminator.
+    // Phase 1 (outside Single-Writer Actor): optional zstd decode, parse stream frames, verify
+    // SHA-256 of every B blob, install unblocked immutable blobs into `objects/`, and enforce `E\n`.
     let paths = st.paths.clone();
     let blocked = match st.read_db().await {
         Ok(db) => tokio::task::spawn_blocking(move || db.blocked_blob_filter())
@@ -576,12 +632,21 @@ pub(super) async fn api_sync_ingest_stream(
             .unwrap_or_default(),
         Err(_) => Default::default(),
     };
-    let staged = tokio::task::spawn_blocking(move || {
-        spool::parse_and_stage_ingest_stream_with_filter(
-            BufReader::new(raw.as_ref()),
-            &paths,
-            |sha| blocked.is_blocked(sha),
-        )
+    let staged = tokio::task::spawn_blocking(move || -> Result<(usize, Vec<IngestRecord>)> {
+        if is_zstd {
+            let decoded = decompress_zstd_bounded(raw.as_ref(), MAX_SYNC_STREAM_BYTES, "ingest-stream")?;
+            spool::parse_and_stage_ingest_stream_with_filter(
+                BufReader::new(decoded.as_slice()),
+                &paths,
+                |sha| blocked.is_blocked(sha),
+            )
+        } else {
+            spool::parse_and_stage_ingest_stream_with_filter(
+                BufReader::new(raw.as_ref()),
+                &paths,
+                |sha| blocked.is_blocked(sha),
+            )
+        }
     })
     .await;
 
@@ -592,46 +657,14 @@ pub(super) async fn api_sync_ingest_stream(
     };
 
     let records_received = records.len();
-    let no_index = params.skip_index();
-    let force_flush = params.force_flush();
-
-    // Phase 2 (inside Single-Writer Actor): atomic SQLite upsert + coalesced Tantivy flush.
-    let st_w = Arc::clone(&st);
-    let commit_res = st
-        .write_actor
-        .run(move |db| {
-            let stats = if records.is_empty() {
-                IngestStats::default()
-            } else {
-                db.ingest_batch(&records)?
-            };
-            let indexed = if !no_index && !records.is_empty() {
-                if st_w.should_flush_search_now(records_received, force_flush) {
-                    let n = search::sync_dirty_opts(db, false)?;
-                    st_w.mark_search_flushed();
-                    n
-                } else {
-                    0
-                }
-            } else {
-                0
-            };
-            Ok(spool::IngestStreamReport {
-                blobs_received,
-                records_received,
-                stats,
-                indexed,
-            })
+    match commit_sync_records(&st, records, params.skip_index(), params.force_flush()).await {
+        Ok((stats, indexed)) => Json(spool::IngestStreamReport {
+            blobs_received,
+            records_received,
+            stats,
+            indexed,
         })
-        .await;
-
-    match commit_res {
-        Ok(report) => {
-            if report.records_received > 0 {
-                st.after_write(report.indexed > 0).await;
-            }
-            Json(report).into_response()
-        }
+        .into_response(),
         Err(e) => err_resp(e),
     }
 }
@@ -664,19 +697,7 @@ pub(super) async fn api_sync_batch(
 
     let parsed = tokio::task::spawn_blocking(move || -> Result<Vec<IngestRecord>> {
         let payload: Vec<u8> = if is_zstd {
-            use std::io::Read as _;
-            let decoder =
-                zstd::stream::read::Decoder::new(raw.as_ref()).context("invalid zstd header")?;
-            let mut limited = decoder.take((MAX_SYNC_BATCH_BYTES + 1) as u64);
-            let mut out = Vec::new();
-            limited
-                .read_to_end(&mut out)
-                .context("invalid zstd batch payload")?;
-            ensure!(
-                out.len() <= MAX_SYNC_BATCH_BYTES,
-                "decompressed batch exceeds maximum allowed size ({MAX_SYNC_BATCH_BYTES} bytes)"
-            );
-            out
+            decompress_zstd_bounded(raw.as_ref(), MAX_SYNC_BATCH_BYTES, "batch")?
         } else {
             raw.to_vec()
         };
@@ -709,44 +730,12 @@ pub(super) async fn api_sync_batch(
         Err(e) => return err_resp(anyhow::anyhow!("blocking task panicked: {e}")),
     };
 
-    let no_index = params.skip_index();
-    let force_flush = params.force_flush();
-    let records_len = records.len();
-    let st_w = Arc::clone(&st);
-    let commit_res = st
-        .write_actor
-        .run(move |db| {
-            let stats = if records.is_empty() {
-                IngestStats::default()
-            } else {
-                db.ingest_batch(&records)?
-            };
-            let indexed = if !no_index && !records.is_empty() {
-                if st_w.should_flush_search_now(records_len, force_flush) {
-                    let n = search::sync_dirty_opts(db, false)?;
-                    st_w.mark_search_flushed();
-                    n
-                } else {
-                    0
-                }
-            } else {
-                0
-            };
-            Ok((stats, indexed))
-        })
-        .await;
-
-    match commit_res {
-        Ok((stats, indexed)) => {
-            if records_len > 0 {
-                st.after_write(indexed > 0).await;
-            }
-            Json(serde_json::json!({
-                "stats": stats,
-                "indexed_dirty": indexed,
-            }))
-            .into_response()
-        }
+    match commit_sync_records(&st, records, params.skip_index(), params.force_flush()).await {
+        Ok((stats, indexed)) => Json(serde_json::json!({
+            "stats": stats,
+            "indexed_dirty": indexed,
+        }))
+        .into_response(),
         Err(e) => err_resp(e),
     }
 }

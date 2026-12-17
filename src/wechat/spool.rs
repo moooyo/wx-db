@@ -1079,46 +1079,10 @@ impl HttpSyncTransport {
         Ok(())
     }
 
-    async fn upload_blob_chunked_bytes_async(&self, sha256: &str, data: &[u8]) -> Result<()> {
-        let total_bytes = data.len() as u64;
-        let init = self.init_chunked_upload_async(sha256, total_bytes).await?;
-        if init.status == "complete" {
-            return Ok(());
-        }
-        let chunk_sz = init
-            .chunk_size
-            .map(|s| s.min(self.chunk_size).max(1024))
-            .unwrap_or(self.chunk_size);
-        let mut offset = init.offset;
-        let mut conflicts = 0u8;
-        while offset < total_bytes {
-            let start = offset as usize;
-            let end = (start + chunk_sz).min(data.len());
-            match self
-                .patch_chunk_async(sha256, offset, data[start..end].to_vec())
-                .await?
-            {
-                Ok(new_offset) => {
-                    offset = new_offset;
-                    conflicts = 0;
-                }
-                Err(expected) => {
-                    conflicts += 1;
-                    ensure!(
-                        conflicts <= 3 && expected <= total_bytes,
-                        "chunked upload offset conflict did not converge for {sha256}"
-                    );
-                    offset = expected;
-                }
-            }
-        }
-        self.complete_chunked_upload_async(sha256).await
-    }
-
-    async fn upload_blob_chunked_file_async(
+    async fn upload_blob_chunked_reader_async<R: Read + Seek>(
         &self,
         sha256: &str,
-        path: &Path,
+        mut reader: R,
         total_bytes: u64,
     ) -> Result<()> {
         let init = self.init_chunked_upload_async(sha256, total_bytes).await?;
@@ -1131,13 +1095,11 @@ impl HttpSyncTransport {
             .unwrap_or(self.chunk_size);
         let mut offset = init.offset;
         let mut conflicts = 0u8;
-        let mut file = File::open(path)
-            .with_context(|| format!("failed to open staged blob {}", path.display()))?;
         let mut buf = vec![0u8; chunk_sz];
         while offset < total_bytes {
-            file.seek(SeekFrom::Start(offset))?;
+            reader.seek(SeekFrom::Start(offset))?;
             let to_read = (total_bytes - offset).min(chunk_sz as u64) as usize;
-            file.read_exact(&mut buf[..to_read])?;
+            reader.read_exact(&mut buf[..to_read])?;
             match self
                 .patch_chunk_async(sha256, offset, buf[..to_read].to_vec())
                 .await?
@@ -1157,6 +1119,27 @@ impl HttpSyncTransport {
             }
         }
         self.complete_chunked_upload_async(sha256).await
+    }
+
+    async fn upload_blob_chunked_bytes_async(&self, sha256: &str, data: &[u8]) -> Result<()> {
+        self.upload_blob_chunked_reader_async(
+            sha256,
+            std::io::Cursor::new(data),
+            data.len() as u64,
+        )
+        .await
+    }
+
+    async fn upload_blob_chunked_file_async(
+        &self,
+        sha256: &str,
+        path: &Path,
+        total_bytes: u64,
+    ) -> Result<()> {
+        let file = File::open(path)
+            .with_context(|| format!("failed to open staged blob {}", path.display()))?;
+        self.upload_blob_chunked_reader_async(sha256, file, total_bytes)
+            .await
     }
 
     async fn post_ingest_stream_refs_async(
@@ -1183,13 +1166,26 @@ impl HttpSyncTransport {
         if self.no_index {
             url.push_str("?no_index=1");
         }
-        let resp = self
-            .auth(self.client.post(&url))
-            .header(
-                reqwest::header::CONTENT_TYPE,
-                "application/vnd.wx-db.ingest-stream",
-            )
-            .body(wire)
+        let mut req = self.auth(self.client.post(&url)).header(
+            reqwest::header::CONTENT_TYPE,
+            "application/vnd.wx-db.ingest-stream",
+        );
+        if wire.len() >= ZSTD_BATCH_COMPRESS_MIN_BYTES {
+            if let Ok(compressed) = zstd::bulk::compress(&wire, 1) {
+                if compressed.len() < wire.len() {
+                    req = req
+                        .header(reqwest::header::CONTENT_ENCODING, "zstd")
+                        .body(compressed);
+                } else {
+                    req = req.body(wire);
+                }
+            } else {
+                req = req.body(wire);
+            }
+        } else {
+            req = req.body(wire);
+        }
+        let resp = req
             .send()
             .await
             .with_context(|| format!("POST {url} failed"))?;

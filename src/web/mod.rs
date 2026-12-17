@@ -49,11 +49,13 @@ mod embedded_assets {
 
 mod handlers;
 mod ledger;
+mod maintenance;
 mod middleware;
 mod sync;
 
 use handlers::*;
 use ledger::*;
+use maintenance::*;
 use middleware::*;
 use sync::*;
 
@@ -84,6 +86,8 @@ const COMPRESS_OFFLOAD_MIN_BYTES: usize = 32 * 1024;
 const STATIC_COMPRESS_CACHE_CAP: usize = 64;
 const FACET_TITLES_TOP_N: usize = 64;
 const WRITE_ACTOR_IDLE_RELEASE: Duration = Duration::from_millis(200);
+const WRITE_ACTOR_MAX_HOLD: Duration = Duration::from_secs(2);
+const EXTERNAL_DIRTY_SWEEP_SECS: u64 = 300;
 const MAX_SYNC_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CHUNKED_UPLOAD_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_UPLOAD_CHUNK_BYTES: usize = 16 * 1024 * 1024;
@@ -256,7 +260,7 @@ impl WriteActor {
         std::thread::Builder::new()
             .name("wx-db-writer".into())
             .spawn(move || {
-                let mut db: Option<ArchiveDb> = None;
+                let mut db: Option<(ArchiveDb, Instant)> = None;
                 loop {
                     let job = if db.is_some() {
                         match rx.recv_timeout(WRITE_ACTOR_IDLE_RELEASE) {
@@ -275,7 +279,7 @@ impl WriteActor {
                     };
                     if db.is_none() {
                         match ArchiveDb::open(&root) {
-                            Ok(opened) => db = Some(opened),
+                            Ok(opened) => db = Some((opened, Instant::now())),
                             Err(e) => {
                                 let msg = format!("{e:#}");
                                 job(Err(&msg));
@@ -283,8 +287,17 @@ impl WriteActor {
                             }
                         }
                     }
-                    if let Some(conn) = db.as_mut() {
+                    let mut should_yield = false;
+                    if let Some((conn, acquired_at)) = db.as_mut() {
                         job(Ok(conn));
+                        if acquired_at.elapsed() >= WRITE_ACTOR_MAX_HOLD {
+                            should_yield = true;
+                        }
+                    }
+                    // Yield `write.lock` periodically under sustained bursts so external CLIs
+                    // (`enrich`, `fetch-articles`, `rebuild`, `snapshot`) never starve.
+                    if should_yield {
+                        db = None;
                     }
                 }
             })
@@ -346,6 +359,7 @@ struct WebState {
     sync_token: Option<String>,
     no_auth: bool,
     login_failures: Mutex<VecDeque<Instant>>,
+    maintenance: MaintenanceRegistry,
     ffmpeg_available: bool,
     silk_decoder_available: bool,
 }
@@ -431,6 +445,7 @@ impl WebState {
             sync_token: cleaned_sync,
             no_auth,
             login_failures: Mutex::new(VecDeque::new()),
+            maintenance: MaintenanceRegistry::default(),
             ffmpeg_available,
             silk_decoder_available,
         }))
@@ -920,17 +935,39 @@ pub fn build_router_with_config(root: PathBuf, config: WebConfig) -> Result<Rout
         }
     });
 
-    // Background coalesced Tantivy flusher for `/api/sync/*` ingestion.
+    // Background coalesced Tantivy flusher for `/api/sync/*` ingestion (plus periodic sweep for
+    // `index_dirty` rows enqueued by external CLI jobs).
     if !state.search_flush_interval.is_zero() {
         let flusher = Arc::clone(&state);
         tokio::spawn(async move {
             let tick_dur = Duration::from_secs(SEARCH_FLUSH_TICK_SECS)
                 .min(flusher.search_flush_interval.max(Duration::from_secs(1)));
             let mut tick = tokio::time::interval(tick_dur);
+            let mut last_ext_sweep = Instant::now();
             tick.tick().await; // skip immediate first tick
             loop {
                 tick.tick().await;
-                if flusher.dirty_pending.load(Ordering::Acquire) == 0 {
+                let mut should_flush = flusher.dirty_pending.load(Ordering::Acquire) > 0;
+                if !should_flush && last_ext_sweep.elapsed() >= Duration::from_secs(EXTERNAL_DIRTY_SWEEP_SECS) {
+                    last_ext_sweep = Instant::now();
+                    if let Ok(db) = flusher.read_db().await {
+                        let has_ext_dirty = tokio::task::spawn_blocking(move || {
+                            db.conn()
+                                .query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM index_dirty LIMIT 1)",
+                                    [],
+                                    |r| r.get::<_, bool>(0),
+                                )
+                                .unwrap_or(false)
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if has_ext_dirty {
+                            should_flush = true;
+                        }
+                    }
+                }
+                if !should_flush {
                     continue;
                 }
                 let elapsed = flusher
@@ -958,6 +995,8 @@ pub fn build_router_with_config(root: PathBuf, config: WebConfig) -> Result<Rout
             }
         });
     }
+
+    spawn_background_maintenance(&state);
 
     Ok(Router::new()
         .route("/", get(serve_index))
@@ -1042,6 +1081,20 @@ pub fn build_router_with_config(root: PathBuf, config: WebConfig) -> Result<Rout
         .route(
             "/api/sync/ingest-stream",
             post(api_sync_ingest_stream).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/api/admin/maintenance/status",
+            get(api_admin_maintenance_status),
+        )
+        .route(
+            "/api/admin/maintenance/flush-index",
+            post(api_admin_flush_index),
+        )
+        .route("/api/admin/maintenance/verify", post(api_admin_verify))
+        .route("/api/admin/maintenance/rebuild", post(api_admin_rebuild))
+        .route(
+            "/api/admin/maintenance/fetch-articles",
+            post(api_admin_fetch_articles),
         )
         .route(
             "/api/sync/batch",

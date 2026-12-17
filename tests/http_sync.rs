@@ -732,3 +732,180 @@ async fn purged_blobs_cannot_resurrect_via_sync_and_ord_maps_stay_fresh() -> Res
     server_handle.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn zstd_ingest_stream_and_admin_maintenance_endpoints() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let archive_root = dir.path().join("archive");
+    let db = ArchiveDb::init(&archive_root, "wxid_owner")?;
+    drop(db);
+
+    let (addr, server_handle) = spawn_server(
+        archive_root.clone(),
+        Some("api-tok".into()),
+        Some("sync-tok".into()),
+    )
+    .await?;
+    let base_url = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Admin endpoints reject unauthenticated callers and sync-only tokens.
+    assert_eq!(
+        client
+            .get(format!("{base_url}/api/admin/maintenance/status"))
+            .send()
+            .await?
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .post(format!("{base_url}/api/admin/maintenance/verify"))
+            .bearer_auth("sync-tok")
+            .send()
+            .await?
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+
+    // 2. Zstd-compressed ingest-stream stages blobs + commits messages cleanly.
+    let blob_bytes = b"zstd-stream-payload-0123456789".repeat(64);
+    let blob_sha = wx_db::objects::sha256_bytes(&blob_bytes);
+    let msg = IngestRecord::Message(MessageInput {
+        msg_key: "srv:room_zstd:1".into(),
+        source_key: Some("zstd:room_zstd:1".into()),
+        room_id: "room_zstd".into(),
+        sender: "wxid_zstd".into(),
+        server_id: Some(1),
+        msg_type: 1,
+        sub_type: 0,
+        sent_ts: 1_720_000_000,
+        sort_seq: 1,
+        outgoing: false,
+        recalled: false,
+        text: "zstd_stream_searchable_needle".into(),
+        reply_to_key: None,
+        forwarded_json: None,
+        recall_target_server_id: None,
+        raw_json: "{}".into(),
+        attachments: vec![AttachmentInput {
+            slot: "main".into(),
+            role: "file".into(),
+            quality: "original".into(),
+            blob_sha256: Some(blob_sha.clone()),
+            thumb_sha256: None,
+            bytes: Some(blob_bytes.len() as u64),
+            mime: Some("application/octet-stream".into()),
+            filename: Some("sample.bin".into()),
+            duration_ms: None,
+            width: None,
+            height: None,
+        }],
+    });
+    let mut blobs_map = HashMap::new();
+    blobs_map.insert(blob_sha.clone(), blob_bytes.clone());
+    let mut wire = Vec::new();
+    wx_db::wechat::spool::write_ingest_stream_raw(
+        &mut wire,
+        &blobs_map,
+        &[serde_json::to_vec(&msg)?],
+    )?;
+    let compressed = zstd::bulk::compress(&wire, 1)?;
+    assert!(compressed.len() < wire.len());
+
+    // Invalid zstd body -> 400 Bad Request
+    let bad_resp = client
+        .post(format!("{base_url}/api/sync/ingest-stream"))
+        .bearer_auth("sync-tok")
+        .header(reqwest::header::CONTENT_ENCODING, "zstd")
+        .body(b"not-a-zstd-frame".to_vec())
+        .send()
+        .await?;
+    assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Valid zstd body with no_index=1 so we can exercise flush-index and rebuild explicitly.
+    let ok_resp: serde_json::Value = client
+        .post(format!("{base_url}/api/sync/ingest-stream?no_index=1"))
+        .bearer_auth("sync-tok")
+        .header(reqwest::header::CONTENT_ENCODING, "zstd")
+        .body(compressed)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(ok_resp["blobs_received"], 1);
+    assert_eq!(ok_resp["records_received"], 1);
+    assert_eq!(ok_resp["indexed"], 0);
+
+    // 3. Flush dirty index via admin endpoint, then search.
+    let flush_resp: serde_json::Value = client
+        .post(format!("{base_url}/api/admin/maintenance/flush-index"))
+        .bearer_auth("api-tok")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert!(flush_resp["indexed_dirty"].as_u64().unwrap_or(0) >= 1);
+
+    let search_hits: serde_json::Value = client
+        .get(format!("{base_url}/api/search?q=zstd_stream_searchable_needle"))
+        .bearer_auth("api-tok")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(search_hits["total"], 1);
+
+    // 4. Lock-free verify and rebuild via admin endpoints.
+    let verify_resp: serde_json::Value = client
+        .post(format!("{base_url}/api/admin/maintenance/verify"))
+        .bearer_auth("api-tok")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(verify_resp["ok"], 1);
+    assert_eq!(verify_resp["corrupt"].as_array().unwrap().len(), 0);
+
+    let rebuild_resp: serde_json::Value = client
+        .post(format!("{base_url}/api/admin/maintenance/rebuild"))
+        .bearer_auth("api-tok")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(rebuild_resp["messages_indexed"], 1);
+
+    let status_resp: serde_json::Value = client
+        .get(format!("{base_url}/api/admin/maintenance/status"))
+        .bearer_auth("api-tok")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    for job in ["flush-index", "verify", "rebuild"] {
+        assert_eq!(status_resp["jobs"][job]["running"], false);
+        assert!(status_resp["jobs"][job]["last_run_ms"].is_i64());
+        assert!(status_resp["jobs"][job]["last_error"].is_null());
+    }
+
+    // Search continues working cleanly after lock-free symlink swap.
+    let post_rebuild: serde_json::Value = client
+        .get(format!("{base_url}/api/search?q=zstd_stream_searchable_needle"))
+        .bearer_auth("api-tok")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(post_rebuild["total"], 1);
+
+    server_handle.abort();
+    Ok(())
+}
