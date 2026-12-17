@@ -220,6 +220,11 @@ pub fn sync_dirty(db: &ArchiveDb) -> Result<usize> {
 pub fn sync_dirty_opts(db: &ArchiveDb, run_heavy_compaction: bool) -> Result<usize> {
     let epoch = &db.meta().archive_uid;
     let dir = ensure_index_dir(db.paths(), epoch)?;
+    sync_dirty_into_dir(db, &dir, run_heavy_compaction)
+}
+
+fn sync_dirty_into_dir(db: &ArchiveDb, dir: &Path, run_heavy_compaction: bool) -> Result<usize> {
+    let epoch = &db.meta().archive_uid;
     let mut total_processed = 0usize;
 
     loop {
@@ -334,12 +339,185 @@ pub fn sync_dirty_opts(db: &ArchiveDb, run_heavy_compaction: bool) -> Result<usi
 /// (constant RAM even at 10M+ messages), verify counts, atomically swap `views/tantivy`
 /// symlink, and remove superseded `views/tantivy-*` directories.
 pub fn rebuild(db: &ArchiveDb) -> Result<RebuildReport> {
-    let epoch = &db.meta().archive_uid;
     let views = db.paths().views_dir();
     fs::create_dir_all(&views)?;
-
     let stamp = format!("tantivy-{}-{}", now_ms(), std::process::id());
     let staging = views.join(&stamp);
+    let (messages_indexed, articles_indexed, moments_indexed) =
+        build_staging_from_db(db, &staging)?;
+    finalize_rebuild_swap(db, &views, &stamp)?;
+    Ok(RebuildReport {
+        target_dir: staging.display().to_string(),
+        messages_indexed,
+        articles_indexed,
+        moments_indexed,
+    })
+}
+
+/// Lock-free two-phase rebuild: streams the full SQLite WAL snapshot into `views/tantivy-<ts>/`
+/// strictly read-only (zero `write.lock` held during multi-minute indexing so live `/api/sync/*`
+/// and Web UI writes never stall), then briefly acquires `write.lock` only to replay any delta
+/// writes and atomically swap the `views/tantivy` symlink.
+pub fn rebuild_lock_free(root: &Path) -> Result<RebuildReport> {
+    let paths = ArchivePaths::new(root);
+    let views = paths.views_dir();
+    fs::create_dir_all(&views)?;
+    let stamp = format!("tantivy-{}-{}", now_ms(), std::process::id());
+    let staging = views.join(&stamp);
+
+    // Phase 1 (lock-free, read-only WAL snapshot): build staging directory without holding write.lock.
+    let (old_seqs, snap_msg_max, snap_art_max, snap_mom_max, snap_wall_ms, mut rep_counts) = {
+        let ro = ArchiveDb::open_readonly(root)?;
+        let epoch = ro.meta().archive_uid.clone();
+        let old_seqs = read_active_tantivy_seqs(ro.paths(), &epoch);
+        let snap_wall_ms = now_ms().saturating_sub(5_000);
+        // Acquire a consistent WAL read snapshot across all three sub-indexes.
+        ro.conn().execute_batch("BEGIN DEFERRED;")?;
+        let snap_msg_max: i64 = ro
+            .conn()
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |r| r.get(0))?;
+        let snap_art_max: i64 = ro
+            .conn()
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM articles", [], |r| r.get(0))?;
+        let snap_mom_max: i64 = ro
+            .conn()
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM moments", [], |r| r.get(0))?;
+        let counts = build_staging_from_db(&ro, &staging);
+        let _ = ro.conn().execute_batch("COMMIT;");
+        match counts {
+            Ok(c) => (old_seqs, snap_msg_max, snap_art_max, snap_mom_max, snap_wall_ms, c),
+            Err(e) => {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(e);
+            }
+        }
+    };
+
+    // Phase 2 (brief write.lock): catch up concurrent writes & atomically swap symlink.
+    let rw = ArchiveDb::open(root)?;
+    let epoch = rw.meta().archive_uid.clone();
+    let cur_seqs = read_active_tantivy_seqs(rw.paths(), &epoch);
+    let _ = sync_dirty_into_dir(&rw, &staging, false)?;
+    if cur_seqs != old_seqs {
+        // Another writer (e.g. `wx-db web` background flusher) drained `index_dirty` into the
+        // old index mid-rebuild: replay any rows inserted/updated since our Phase 1 snapshot.
+        replay_concurrent_deltas(
+            &rw,
+            &staging,
+            snap_msg_max,
+            snap_art_max,
+            snap_mom_max,
+            snap_wall_ms,
+        )?;
+    }
+    if let Ok(r) = LexicalReadOnly::open(&staging.join("messages"), &epoch) {
+        rep_counts.0 = r.num_docs();
+    }
+    if let Ok(r) = LexicalReadOnly::open(&staging.join("articles"), &epoch) {
+        rep_counts.1 = r.num_docs();
+    }
+    if let Ok(r) = LexicalReadOnly::open(&staging.join("moments"), &epoch) {
+        rep_counts.2 = r.num_docs();
+    }
+
+    finalize_rebuild_swap(&rw, &views, &stamp)?;
+    Ok(RebuildReport {
+        target_dir: staging.display().to_string(),
+        messages_indexed: rep_counts.0,
+        articles_indexed: rep_counts.1,
+        moments_indexed: rep_counts.2,
+    })
+}
+
+fn read_active_tantivy_seqs(paths: &ArchivePaths, epoch: &str) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let active = paths.tantivy_link();
+    if !active.is_dir() {
+        return (None, None, None);
+    }
+    let m = LexicalReadOnly::open(&active.join("messages"), epoch)
+        .ok()
+        .map(|r| r.seq());
+    let a = LexicalReadOnly::open(&active.join("articles"), epoch)
+        .ok()
+        .map(|r| r.seq());
+    let s = LexicalReadOnly::open(&active.join("moments"), epoch)
+        .ok()
+        .map(|r| r.seq());
+    (m, a, s)
+}
+
+fn replay_concurrent_deltas(
+    db: &ArchiveDb,
+    staging: &Path,
+    snap_msg_max: i64,
+    snap_art_max: i64,
+    snap_mom_max: i64,
+    snap_wall_ms: i64,
+) -> Result<()> {
+    let epoch = &db.meta().archive_uid;
+    let msg_ids: Vec<i64> = {
+        let mut st = db.conn().prepare(
+            "SELECT id FROM messages WHERE id > ?1 OR updated_ms >= ?2 ORDER BY id",
+        )?;
+        let out = st
+            .query_map(params![snap_msg_max, snap_wall_ms], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        out
+    };
+    if !msg_ids.is_empty() {
+        let mut idx = Lexical::open_incremental(&staging.join("messages"), epoch)?;
+        for chunk in msg_ids.chunks(INDEX_CHUNK_SIZE) {
+            let mut loaded = load_message_docs_by_ids(db, chunk)?;
+            let docs: Vec<Document> = chunk.iter().filter_map(|id| loaded.remove(id)).collect();
+            if !docs.is_empty() {
+                let next_seq = idx.seq() + 1;
+                idx.apply(&docs, &[], next_seq)?;
+            }
+        }
+    }
+
+    let art_ids: Vec<i64> = {
+        let mut st = db.conn().prepare(
+            "SELECT id FROM articles WHERE id > ?1 OR updated_ms >= ?2 ORDER BY id",
+        )?;
+        let out = st
+            .query_map(params![snap_art_max, snap_wall_ms], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        out
+    };
+    if !art_ids.is_empty() {
+        let mut idx = Lexical::open_incremental(&staging.join("articles"), epoch)?;
+        let mut loaded = load_article_docs_by_ids(db, &art_ids)?;
+        let docs: Vec<Document> = art_ids.iter().filter_map(|id| loaded.remove(id)).collect();
+        if !docs.is_empty() {
+            let next_seq = idx.seq() + 1;
+            idx.apply(&docs, &[], next_seq)?;
+        }
+    }
+
+    let mom_ids: Vec<i64> = {
+        let mut st = db.conn().prepare(
+            "SELECT id FROM moments WHERE id > ?1 OR updated_ms >= ?2 ORDER BY id",
+        )?;
+        let out = st
+            .query_map(params![snap_mom_max, snap_wall_ms], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        out
+    };
+    if !mom_ids.is_empty() {
+        let mut idx = Lexical::open_incremental(&staging.join("moments"), epoch)?;
+        let mut loaded = load_moment_docs_by_ids(db, &mom_ids)?;
+        let docs: Vec<Document> = mom_ids.iter().filter_map(|id| loaded.remove(id)).collect();
+        if !docs.is_empty() {
+            let next_seq = idx.seq() + 1;
+            idx.apply(&docs, &[], next_seq)?;
+        }
+    }
+    Ok(())
+}
+
+fn build_staging_from_db(db: &ArchiveDb, staging: &Path) -> Result<(u64, u64, u64)> {
+    let epoch = &db.meta().archive_uid;
     fs::create_dir_all(staging.join("messages"))?;
     fs::create_dir_all(staging.join("articles"))?;
     fs::create_dir_all(staging.join("moments"))?;
@@ -464,12 +642,16 @@ pub fn rebuild(db: &ArchiveDb) -> Result<RebuildReport> {
     let moments_indexed = mom_idx.num_docs();
     drop(mom_idx);
 
+    Ok((messages_indexed, articles_indexed, moments_indexed))
+}
+
+fn finalize_rebuild_swap(db: &ArchiveDb, views: &Path, stamp: &str) -> Result<()> {
     // Atomically swap symlink `views/tantivy -> <stamp>`.
-    atomic_swap_symlink(&db.paths().tantivy_link(), Path::new(&stamp))?;
+    atomic_swap_symlink(&db.paths().tantivy_link(), Path::new(stamp))?;
     db.conn().execute("DELETE FROM index_dirty", [])?;
 
     // Clean up older `views/tantivy-*` directories.
-    if let Ok(entries) = fs::read_dir(&views) {
+    if let Ok(entries) = fs::read_dir(views) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name_s = name.to_string_lossy();
@@ -478,13 +660,7 @@ pub fn rebuild(db: &ArchiveDb) -> Result<RebuildReport> {
             }
         }
     }
-
-    Ok(RebuildReport {
-        target_dir: staging.display().to_string(),
-        messages_indexed,
-        articles_indexed,
-        moments_indexed,
-    })
+    Ok(())
 }
 
 /// Read-only handle set for `wx-db web` that watches symlink changes and supports 60s `reload()`.
@@ -2054,4 +2230,58 @@ fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
         idx += 1;
     }
     idx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{IngestRecord, MessageInput};
+
+    #[test]
+    fn rebuild_lock_free_streams_readonly_and_swaps_atomically() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        {
+            let mut db = ArchiveDb::init(dir.path(), "owner")?;
+            db.ingest_batch(&[IngestRecord::Message(MessageInput {
+                msg_key: "srv:room_lf:1".into(),
+                source_key: None,
+                room_id: "room_lf".into(),
+                sender: "wxid_alice".into(),
+                server_id: Some(1),
+                msg_type: 1,
+                sub_type: 0,
+                sent_ts: 1_700_000_000,
+                sort_seq: 1,
+                outgoing: false,
+                recalled: false,
+                text: "lock_free_rebuild_probe".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![],
+            })])?;
+        }
+
+        let rep = rebuild_lock_free(dir.path())?;
+        assert_eq!(rep.messages_indexed, 1);
+
+        let ro = ArchiveDb::open_readonly(dir.path())?;
+        let dirty_left: i64 =
+            ro.conn()
+                .query_row("SELECT COUNT(*) FROM index_dirty", [], |r| r.get(0))?;
+        assert_eq!(dirty_left, 0);
+
+        let reader = SearchReader::open(ro.paths(), &ro.meta().archive_uid)?;
+        let res = reader.search_messages(
+            &ro,
+            &MessageSearchQuery {
+                text: "lock_free_rebuild_probe".into(),
+                limit: 10,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(res.total, 1);
+        Ok(())
+    }
 }

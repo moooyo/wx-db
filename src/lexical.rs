@@ -29,9 +29,7 @@ use tantivy::schema::{IndexRecordOption, Term};
 use tantivy::{Index, IndexReader, IndexSettings, IndexWriter, ReloadPolicy, Searcher, SegmentId};
 
 use self::analyzer::{encode_pair, encode_unit, match_spans, parse_query_clauses, Unit};
-use self::collector::{
-    ChronologicalFacetCollector, RelevanceFacetCollector, DEFAULT_DENSE_BUDGET_BYTES,
-};
+use self::collector::{ChronologicalFacetCollector, RelevanceFacetCollector};
 pub(crate) use self::collector::{
     FACET_ALL, FACET_MONTH, FACET_NONE, FACET_ROOM, FACET_SENDER,
 };
@@ -204,6 +202,61 @@ pub struct Lexical {
     published: PublishedSnapshot,
 }
 
+fn load_validated_commit_meta(index: &Index, epoch: &str) -> Result<CommitMeta> {
+    let metas = index.load_metas()?;
+    let payload = metas.payload.as_deref().ok_or_else(|| {
+        anyhow!("existing lexical index is missing authoritative commit metadata payload")
+    })?;
+    let meta: CommitMeta = serde_json::from_str(payload)
+        .context("failed to parse lexical index commit metadata payload")?;
+    meta.validate(epoch)?;
+    Ok(meta)
+}
+
+fn open_or_create_writer(
+    dir: &Path,
+    epoch: &str,
+    num_threads: usize,
+    writer_budget_bytes: usize,
+) -> Result<(Index, SchemaFields, IndexWriter, u64)> {
+    if epoch.is_empty() {
+        bail!("lexical index epoch must not be empty");
+    }
+    let threads = num_threads.max(1);
+    let budget = writer_budget_bytes.max(threads * 15 * 1024 * 1024);
+
+    fs::create_dir_all(dir)
+        .with_context(|| format!("failed to create lexical index directory {}", dir.display()))?;
+    let directory = MmapDirectory::open(dir)
+        .with_context(|| format!("failed to open lexical index directory {}", dir.display()))?;
+
+    if Index::exists(&directory)? {
+        let index = Index::open(directory)
+            .with_context(|| format!("failed to open Tantivy index in {}", dir.display()))?;
+        let fields = validate_schema(&index.schema())?;
+        let meta = load_validated_commit_meta(&index, epoch)?;
+        let writer: IndexWriter = index.writer_with_num_threads(threads, budget)?;
+        // Disable automatic background merging: short-lived CLI invocations exit right after
+        // commit, which would abort LogMergePolicy merges mid-flight and cause segment explosion
+        // & SSD write amplification. Bounded compaction runs explicitly via `compact_small_segments()`.
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+        Ok((index, fields, writer, meta.seq))
+    } else {
+        let (schema, fields) = build_schema();
+        let index = Index::create(directory, schema, IndexSettings::default())
+            .with_context(|| format!("failed to create Tantivy index in {}", dir.display()))?;
+        let mut writer: IndexWriter = index.writer_with_num_threads(threads, budget)?;
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+
+        let init_meta = CommitMeta::new(epoch.to_string(), 0);
+        let payload = serde_json::to_string(&init_meta)?;
+        let mut prepared = writer.prepare_commit()?;
+        prepared.set_payload(&payload);
+        prepared.commit()?;
+        Ok((index, fields, writer, 0))
+    }
+}
+
 impl Lexical {
     /// Opens an existing scoped lexical index at `dir` or creates a new one bound to `epoch`.
     ///
@@ -231,70 +284,15 @@ impl Lexical {
         num_threads: usize,
         writer_budget_bytes: usize,
     ) -> Result<Self> {
-        if epoch.is_empty() {
-            bail!("lexical index epoch must not be empty");
-        }
-        let threads = num_threads.max(1);
-        let min_budget = threads * 15 * 1024 * 1024;
-        let budget = writer_budget_bytes.max(min_budget);
-
-        fs::create_dir_all(dir).with_context(|| {
-            format!("failed to create lexical index directory {}", dir.display())
-        })?;
-        let directory = MmapDirectory::open(dir)
-            .with_context(|| format!("failed to open lexical index directory {}", dir.display()))?;
-
-        let (index, fields, writer, reader, published) = if Index::exists(&directory)? {
-            let index = Index::open(directory)
-                .with_context(|| format!("failed to open Tantivy index in {}", dir.display()))?;
-            let fields = validate_schema(&index.schema())?;
-
-            // Load reader and committed metas before opening the writer so both correspond
-            // to the exact same committed generation.
-            let reader = index
-                .reader_builder()
-                .reload_policy(ReloadPolicy::Manual)
-                .try_into()?;
-            let searcher = reader.searcher();
-            let metas = index.load_metas()?;
-            let payload = metas.payload.as_deref().ok_or_else(|| {
-                anyhow!("existing lexical index is missing authoritative commit metadata payload")
-            })?;
-            let meta: CommitMeta = serde_json::from_str(payload)
-                .context("failed to parse lexical index commit metadata payload")?;
-            meta.validate(epoch)?;
-
-            let writer: IndexWriter = index.writer_with_num_threads(threads, budget)?;
-            // Disable automatic background merging: short-lived CLI invocations exit right after
-            // commit, which previously aborted LogMergePolicy merges mid-flight and caused severe
-            // segment explosion & SSD write amplification. Bounded compaction runs explicitly via
-            // `compact_small_segments()`.
-            writer.set_merge_policy(Box::new(NoMergePolicy));
-            let published = PublishedSnapshot {
-                searcher,
-                seq: meta.seq,
-            };
-            (index, fields, writer, reader, published)
-        } else {
-            let (schema, fields) = build_schema();
-            let index = Index::create(directory, schema, IndexSettings::default())
-                .with_context(|| format!("failed to create Tantivy index in {}", dir.display()))?;
-            let mut writer: IndexWriter = index.writer_with_num_threads(threads, budget)?;
-            writer.set_merge_policy(Box::new(NoMergePolicy));
-
-            let init_meta = CommitMeta::new(epoch.to_string(), 0);
-            let payload = serde_json::to_string(&init_meta)?;
-            let mut prepared = writer.prepare_commit()?;
-            prepared.set_payload(&payload);
-            prepared.commit()?;
-
-            let reader = index
-                .reader_builder()
-                .reload_policy(ReloadPolicy::Manual)
-                .try_into()?;
-            let searcher = reader.searcher();
-            let published = PublishedSnapshot { searcher, seq: 0 };
-            (index, fields, writer, reader, published)
+        let (index, fields, writer, seq) =
+            open_or_create_writer(dir, epoch, num_threads, writer_budget_bytes)?;
+        let reader = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()?;
+        let published = PublishedSnapshot {
+            searcher: reader.searcher(),
+            seq,
         };
 
         Ok(Self {
@@ -485,17 +483,7 @@ impl Lexical {
 
     /// Executes a typed lexical query against the currently published snapshot.
     pub fn search(&self, q: &Query) -> Result<Results> {
-        self.search_with_dense_budget(q, DEFAULT_DENSE_BUDGET_BYTES)
-    }
-
-    /// Executes a typed lexical query with an explicit per-query dense facet counter memory budget
-    /// (in bytes). Passing `0` forces sparse counters on every segment.
-    pub fn search_with_dense_budget(
-        &self,
-        q: &Query,
-        dense_budget_bytes: usize,
-    ) -> Result<Results> {
-        self.snapshot().page(q, dense_budget_bytes, None)
+        self.snapshot().page(q, None)
     }
     pub(crate) fn snapshot(&self) -> LexicalReader {
         LexicalReader {
@@ -550,51 +538,12 @@ pub struct LexicalWriter {
 
 impl LexicalWriter {
     pub fn open(dir: &Path, epoch: &str) -> Result<Self> {
-        if epoch.is_empty() {
-            bail!("lexical index epoch must not be empty");
-        }
-        fs::create_dir_all(dir).with_context(|| {
-            format!("failed to create lexical index directory {}", dir.display())
-        })?;
-        let directory = MmapDirectory::open(dir)
-            .with_context(|| format!("failed to open lexical index directory {}", dir.display()))?;
-
-        let (index, fields, writer, seq) = if Index::exists(&directory)? {
-            let index = Index::open(directory)
-                .with_context(|| format!("failed to open Tantivy index in {}", dir.display()))?;
-            let fields = validate_schema(&index.schema())?;
-            let metas = index.load_metas()?;
-            let payload = metas.payload.as_deref().ok_or_else(|| {
-                anyhow!("existing lexical index is missing authoritative commit metadata payload")
-            })?;
-            let meta: CommitMeta = serde_json::from_str(payload)
-                .context("failed to parse lexical index commit metadata payload")?;
-            meta.validate(epoch)?;
-
-            let writer: IndexWriter = index.writer_with_num_threads(
-                INCREMENTAL_WRITER_THREADS,
-                INCREMENTAL_WRITER_BUDGET_BYTES,
-            )?;
-            writer.set_merge_policy(Box::new(NoMergePolicy));
-            (index, fields, writer, meta.seq)
-        } else {
-            let (schema, fields) = build_schema();
-            let index = Index::create(directory, schema, IndexSettings::default())
-                .with_context(|| format!("failed to create Tantivy index in {}", dir.display()))?;
-            let mut writer: IndexWriter = index.writer_with_num_threads(
-                INCREMENTAL_WRITER_THREADS,
-                INCREMENTAL_WRITER_BUDGET_BYTES,
-            )?;
-            writer.set_merge_policy(Box::new(NoMergePolicy));
-
-            let init_meta = CommitMeta::new(epoch.to_string(), 0);
-            let payload = serde_json::to_string(&init_meta)?;
-            let mut prepared = writer.prepare_commit()?;
-            prepared.set_payload(&payload);
-            prepared.commit()?;
-            (index, fields, writer, 0)
-        };
-
+        let (index, fields, writer, seq) = open_or_create_writer(
+            dir,
+            epoch,
+            INCREMENTAL_WRITER_THREADS,
+            INCREMENTAL_WRITER_BUDGET_BYTES,
+        )?;
         Ok(Self {
             index,
             writer,
@@ -734,13 +683,7 @@ impl LexicalReadOnly {
     ) -> Result<PublishedSnapshot> {
         reader.reload()?;
         let searcher = reader.searcher();
-        let metas = index.load_metas()?;
-        let payload = metas.payload.as_deref().ok_or_else(|| {
-            anyhow!("existing lexical index is missing authoritative commit metadata payload")
-        })?;
-        let meta: CommitMeta = serde_json::from_str(payload)
-            .context("failed to parse lexical index commit metadata payload")?;
-        meta.validate(epoch)?;
+        let meta = load_validated_commit_meta(index, epoch)?;
         Ok(PublishedSnapshot {
             searcher,
             seq: meta.seq,
@@ -797,7 +740,7 @@ impl LexicalReadOnly {
             Some(c) if q.relevance => (None, Some(parse_rel_cursor(c)?)),
             Some(c) => (Some(parse_chrono_cursor(c)?), None),
         };
-        reader.page_with_rel(q, DEFAULT_DENSE_BUDGET_BYTES, chrono_cur, rel_cur, facet_mask)
+        reader.page_with_rel(q, chrono_cur, rel_cur, facet_mask)
     }
 }
 
@@ -895,19 +838,13 @@ impl LexicalReader {
         Ok(self.published.searcher.search(&tantivy_query, &Count)?)
     }
 
-    fn page(
-        &self,
-        q: &Query,
-        dense_budget_bytes: usize,
-        boundary: Option<(i64, i64, u64)>,
-    ) -> Result<Results> {
-        self.page_with_rel(q, dense_budget_bytes, boundary, None, FACET_ALL)
+    fn page(&self, q: &Query, boundary: Option<(i64, i64, u64)>) -> Result<Results> {
+        self.page_with_rel(q, boundary, None, FACET_ALL)
     }
 
     fn page_with_rel(
         &self,
         q: &Query,
-        dense_budget_bytes: usize,
         boundary: Option<(i64, i64, u64)>,
         rel_boundary: Option<(u32, i64, i64, u64)>,
         facet_mask: u8,
@@ -927,18 +864,15 @@ impl LexicalReader {
         };
 
         let searcher = &self.published.searcher;
-        let num_segments = searcher.segment_readers().len();
 
         let results = if q.relevance {
-            let mut collector =
-                RelevanceFacetCollector::new(q.limit, q.room, num_segments, dense_budget_bytes);
-            collector.before_rel = rel_boundary;
+            let mut collector = RelevanceFacetCollector::new(q.limit, q.room);
+            collector.boundary = rel_boundary;
             collector.facet_mask = facet_mask;
             searcher.search(&tantivy_query, &collector)?
         } else {
-            let mut collector =
-                ChronologicalFacetCollector::new(q.limit, q.room, num_segments, dense_budget_bytes);
-            collector.before_key = boundary;
+            let mut collector = ChronologicalFacetCollector::new(q.limit, q.room);
+            collector.boundary = boundary;
             collector.facet_mask = facet_mask;
             searcher.search(&tantivy_query, &collector)?
         };
@@ -1823,8 +1757,6 @@ mod tests {
             ..Default::default()
         };
         let res_dense = lex.search(&q).unwrap();
-        let res_sparse = lex.search_with_dense_budget(&q, 0).unwrap();
-        assert_eq!(res_dense, res_sparse);
         assert_eq!(res_dense.total, 30);
         assert_eq!(res_dense.hits.len(), 30);
         assert_eq!(

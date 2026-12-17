@@ -1019,8 +1019,7 @@ async fn main() -> Result<()> {
             print_json(&serde_json::json!({ "purge": rep, "indexed_dirty": indexed }))
         }
         Cmd::Rebuild => {
-            let db = ArchiveDb::open(&cli.root)?;
-            let rep = search::rebuild(&db)?;
+            let rep = search::rebuild_lock_free(&cli.root)?;
             print_json(&rep)
         }
         Cmd::ReparseMessages {
