@@ -375,6 +375,50 @@ mod sysmsg_tests {
     }
 
     #[test]
+    fn message_updates_only_touch_changed_columns() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+        let mut message: MessageInput = serde_json::from_value(serde_json::json!({
+            "msg_key": "loc:room:1", "source_key": "source:1",
+            "room_id": "room", "sender": "alice", "msg_type": 1,
+            "sent_ts": 1, "sort_seq": 1, "text": "initial", "raw_json": "{}"
+        }))?;
+        db.ingest_batch(&[IngestRecord::Message(message.clone())])?;
+        db.conn().execute_batch(
+            "CREATE TEMP TABLE updated_columns (name TEXT);
+             CREATE TEMP TRIGGER touch_identity AFTER UPDATE OF msg_key ON messages BEGIN
+                 INSERT INTO updated_columns VALUES ('key');
+             END;
+             CREATE TEMP TRIGGER touch_placement AFTER UPDATE OF sender, sent_ts, sort_seq, source_key ON messages BEGIN
+                 INSERT INTO updated_columns VALUES ('placement');
+             END;
+             CREATE TEMP TRIGGER touch_text AFTER UPDATE OF text ON messages BEGIN
+                 INSERT INTO updated_columns VALUES ('text');
+             END;",
+        )?;
+        message.text = "corrected".into();
+        let corrected = IngestRecord::Message(message.clone());
+        db.ingest_batch(std::slice::from_ref(&corrected))?;
+        db.ingest_batch(std::slice::from_ref(&corrected))?;
+        message.msg_key = "srv:room:10".into();
+        message.server_id = Some(10);
+        db.ingest_batch(&[IngestRecord::Message(message)])?;
+        let row = db.get_message_by_id(1)?.unwrap();
+        assert_eq!(
+            (row.msg_key.as_str(), row.server_id, row.text.as_str()),
+            ("srv:room:10", Some(10), "corrected")
+        );
+        let mut stmt = db
+            .conn()
+            .prepare("SELECT name FROM updated_columns ORDER BY rowid")?;
+        let touched = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(touched, ["text", "key"]);
+        Ok(())
+    }
+
+    #[test]
     fn article_assets_append_without_replacing_existing_references() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let mut db = ArchiveDb::init(tmp.path(), "personal")?;

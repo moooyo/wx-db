@@ -931,26 +931,13 @@ pub(super) fn upsert_message_tx(
             }
         };
 
-        let row_changed = merged_msg_key != old.msg_key
-            || merged_source_key != old.source_key
-            || merged_server_id != old.server_id
-            || merged_sender != old.sender
-            || merged_outgoing != old.outgoing
-            || merged_msg_type != old.msg_type
-            || merged_sub_type != old.sub_type
-            || merged_sent_ts != old.sent_ts
-            || merged_sort_seq != old.sort_seq
-            || merged_recalled != old.recalled
-            || merged_text != old.text
-            || merged_reply_to != old.reply_to_key.as_deref()
-            || merged_fwd != old.forwarded_json.as_deref()
-            || merged_meta != old.meta_json;
-
-        let search_changed = merged_sender != old.sender
-            || merged_text != old.text
-            || merged_fwd != old.forwarded_json.as_deref()
-            || merged_sent_ts != old.sent_ts
-            || merged_sort_seq != old.sort_seq;
+        let sender_changed = merged_sender != old.sender;
+        let text_changed = merged_text != old.text;
+        let forwarded_changed = merged_fwd != old.forwarded_json.as_deref();
+        let sent_ts_changed = merged_sent_ts != old.sent_ts;
+        let sort_seq_changed = merged_sort_seq != old.sort_seq;
+        let search_changed =
+            sender_changed || text_changed || forwarded_changed || sent_ts_changed || sort_seq_changed;
 
         if raw_changed {
             let compressed = compress_raw_json(&m.raw_json)?;
@@ -961,47 +948,52 @@ pub(super) fn upsert_message_tx(
             stmt.execute(params![old.id, compressed])?;
         }
 
-        if row_changed || (raw_changed && !old.raw_json.is_empty()) {
-            let next_inline_raw = if raw_changed { "" } else { old.raw_json.as_str() };
-            let mut stmt = tx.prepare_cached(
-                "UPDATE messages SET
-                   msg_key = ?2,
-                   source_key = ?3,
-                   server_id = ?4,
-                   sender = ?5,
-                   outgoing = ?6,
-                   msg_type = ?7,
-                   sub_type = ?8,
-                   sent_ts = ?9,
-                   sort_seq = ?10,
-                   recalled = ?11,
-                   text = ?12,
-                   reply_to_key = ?13,
-                   forwarded_json = ?14,
-                   meta_json = ?15,
-                   raw_json = ?16,
-                   updated_ms = ?17
-                 WHERE id = ?1",
-            )?;
-            stmt.execute(params![
-                old.id,
-                merged_msg_key,
-                merged_source_key,
-                merged_server_id,
-                merged_sender,
-                merged_outgoing,
-                merged_msg_type,
-                merged_sub_type,
-                merged_sent_ts,
-                merged_sort_seq,
-                merged_recalled,
-                merged_text,
-                merged_reply_to,
-                merged_fwd,
-                merged_meta,
-                next_inline_raw,
-                now
-            ])?;
+        // SQLite maintains indexes for columns named in SET even when their values are
+        // unchanged. Keep one UPDATE per message, but bind only the columns that changed.
+        let fields: [(&str, bool, &dyn rusqlite::ToSql); 15] = [
+            ("msg_key", merged_msg_key != old.msg_key, &merged_msg_key),
+            (
+                "source_key",
+                merged_source_key != old.source_key,
+                &merged_source_key,
+            ),
+            (
+                "server_id",
+                merged_server_id != old.server_id,
+                &merged_server_id,
+            ),
+            ("sender", sender_changed, &merged_sender),
+            ("outgoing", merged_outgoing != old.outgoing, &merged_outgoing),
+            ("msg_type", merged_msg_type != old.msg_type, &merged_msg_type),
+            ("sub_type", merged_sub_type != old.sub_type, &merged_sub_type),
+            ("sent_ts", sent_ts_changed, &merged_sent_ts),
+            ("sort_seq", sort_seq_changed, &merged_sort_seq),
+            ("recalled", merged_recalled != old.recalled, &merged_recalled),
+            ("text", text_changed, &merged_text),
+            (
+                "reply_to_key",
+                merged_reply_to != old.reply_to_key.as_deref(),
+                &merged_reply_to,
+            ),
+            ("forwarded_json", forwarded_changed, &merged_fwd),
+            ("meta_json", merged_meta != old.meta_json, &merged_meta),
+            ("raw_json", raw_changed && !old.raw_json.is_empty(), &""),
+        ];
+        if fields.iter().any(|(_, changed, _)| *changed) {
+            let mut sql = String::from("UPDATE messages SET updated_ms = ?");
+            let mut binds = Vec::<&dyn rusqlite::ToSql>::with_capacity(fields.len() + 2);
+            binds.push(&now);
+            for (column, changed, value) in fields {
+                if changed {
+                    sql.push_str(", ");
+                    sql.push_str(column);
+                    sql.push_str(" = ?");
+                    binds.push(value);
+                }
+            }
+            sql.push_str(" WHERE id = ?");
+            binds.push(&old.id);
+            tx.prepare_cached(&sql)?.execute(binds.as_slice())?;
         }
         (old.id, search_changed)
     } else {
