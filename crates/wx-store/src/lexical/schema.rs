@@ -12,8 +12,8 @@ use super::analyzer::{
 };
 use super::Document;
 
-/// Schema version committed into index metadata (v2 adds fast `sender_ord` for sender faceting).
-pub const SCHEMA_VERSION: u32 = 2;
+/// Schema version committed into index metadata (v3 adds indexed+fast `kind_mask` for single-pass kind faceting).
+pub const SCHEMA_VERSION: u32 = 3;
 
 pub const FIELD_ROOT_KEY: &str = "root_key";
 pub const FIELD_SEARCH_VERSION: &str = "search_version";
@@ -22,6 +22,7 @@ pub const FIELD_SENDER_ORD: &str = "sender_ord";
 pub const FIELD_EVENT_TIME: &str = "event_time";
 pub const FIELD_TIMELINE_ORDER: &str = "timeline_order";
 pub const FIELD_HAS_IMAGE: &str = "has_image";
+pub const FIELD_KIND_MASK: &str = "kind_mask";
 
 /// Supported passage source kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -132,6 +133,7 @@ pub struct SchemaFields {
     pub event_time: Field,
     pub timeline_order: Field,
     pub has_image: Field,
+    pub kind_mask: Field,
     pub pair_fields: [Field; 5],
     pub unit_fields: [Field; 5],
 }
@@ -166,7 +168,7 @@ fn unit_text_options() -> TextOptions {
     )
 }
 
-/// Builds the canonical V2 lexical schema and returns its resolved field handles.
+/// Builds the canonical V3 lexical schema and returns its resolved field handles.
 pub fn build_schema() -> (Schema, SchemaFields) {
     let mut builder = Schema::builder();
 
@@ -188,6 +190,10 @@ pub fn build_schema() -> (Schema, SchemaFields) {
     let timeline_order =
         builder.add_i64_field(FIELD_TIMELINE_ORDER, NumericOptions::default().set_fast());
     let has_image = builder.add_u64_field(FIELD_HAS_IMAGE, NumericOptions::default().set_indexed());
+    let kind_mask = builder.add_u64_field(
+        FIELD_KIND_MASK,
+        NumericOptions::default().set_indexed().set_fast(),
+    );
 
     let mut pair_fields = [root_key; 5];
     let mut unit_fields = [root_key; 5];
@@ -207,6 +213,7 @@ pub fn build_schema() -> (Schema, SchemaFields) {
         event_time,
         timeline_order,
         has_image,
+        kind_mask,
         pair_fields,
         unit_fields,
     };
@@ -245,6 +252,7 @@ pub fn validate_schema(schema: &Schema) -> Result<SchemaFields> {
     let event_time = check_field(FIELD_EVENT_TIME, Type::I64, true, false)?;
     let timeline_order = check_field(FIELD_TIMELINE_ORDER, Type::I64, true, false)?;
     let has_image = check_field(FIELD_HAS_IMAGE, Type::U64, false, true)?;
+    let kind_mask = check_field(FIELD_KIND_MASK, Type::U64, true, true)?;
 
     let mut pair_fields = [root_key; 5];
     let mut unit_fields = [root_key; 5];
@@ -261,6 +269,7 @@ pub fn validate_schema(schema: &Schema) -> Result<SchemaFields> {
         event_time,
         timeline_order,
         has_image,
+        kind_mask,
         pair_fields,
         unit_fields,
     })
@@ -292,6 +301,7 @@ pub fn build_tantivy_document(fields: &SchemaFields, doc: &Document) -> Result<T
     }
 
     let mut units_by_kind: [Vec<String>; 5] = Default::default();
+    let mut kind_mask: u64 = 0;
 
     for passage in &doc.passages {
         let kind = SourceKind::parse(&passage.kind)
@@ -299,16 +309,24 @@ pub fn build_tantivy_document(fields: &SchemaFields, doc: &Document) -> Result<T
         let analyzed = analyze_passage(&passage.text)
             .with_context(|| format!("failed to analyze passage in document key={}", doc.key))?;
 
-        if !analyzed.pair_tokens.is_empty() {
+        let has_pair = !analyzed.pair_tokens.is_empty();
+        let has_unit = !analyzed.unit_terms.is_empty();
+        if has_pair || has_unit {
+            kind_mask |= 1u64 << (kind as u32);
+        }
+
+        if has_pair {
             tdoc.add_pre_tokenized_text(
                 fields.pair(kind),
                 pair_pre_tokenized(analyzed.pair_tokens),
             );
         }
-        if !analyzed.unit_terms.is_empty() {
+        if has_unit {
             units_by_kind[kind as usize].extend(analyzed.unit_terms);
         }
     }
+
+    tdoc.add_u64(fields.kind_mask, kind_mask);
 
     for kind in SourceKind::ALL {
         let terms = std::mem::take(&mut units_by_kind[kind as usize]);

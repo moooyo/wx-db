@@ -17,8 +17,8 @@ use tantivy::columnar::Column;
 use tantivy::{DocId, Score, SegmentOrdinal, SegmentReader, TantivyError};
 
 use super::schema::{
-    FIELD_EVENT_TIME, FIELD_ROOM_ORD, FIELD_ROOT_KEY, FIELD_SEARCH_VERSION, FIELD_SENDER_ORD,
-    FIELD_TIMELINE_ORDER,
+    FIELD_EVENT_TIME, FIELD_KIND_MASK, FIELD_ROOM_ORD, FIELD_ROOT_KEY, FIELD_SEARCH_VERSION,
+    FIELD_SENDER_ORD, FIELD_TIMELINE_ORDER,
 };
 use super::{Hit, Results};
 
@@ -54,7 +54,8 @@ pub(crate) const FACET_NONE: u8 = 0;
 pub(crate) const FACET_ROOM: u8 = 1;
 pub(crate) const FACET_SENDER: u8 = 2;
 pub(crate) const FACET_MONTH: u8 = 4;
-pub(crate) const FACET_ALL: u8 = FACET_ROOM | FACET_SENDER | FACET_MONTH;
+pub(crate) const FACET_KIND: u8 = 8;
+pub(crate) const FACET_ALL: u8 = FACET_ROOM | FACET_SENDER | FACET_MONTH | FACET_KIND;
 
 /// Fast non-cryptographic hasher for `u64`/`i32` facet keys.
 #[derive(Default, Clone, Copy)]
@@ -399,6 +400,8 @@ pub struct SegmentFruit<M: OrderMode> {
     room_pairs: Vec<(u64, u64)>,
     sender_pairs: Vec<(u64, u64)>,
     month_pairs: Vec<(i32, u64)>,
+    single_kind_counts: [u64; 5],
+    multi_kind_mask: u8,
     winners: Vec<RankedWinner<M::ScoreKey>>,
 }
 
@@ -431,12 +434,15 @@ pub struct FacetSegmentCollector<M: OrderMode> {
     room_col: Option<Column<u64>>,
     sender_col: Option<Column<u64>>,
     time_col: Option<Column<i64>>,
+    kind_mask_col: Option<Column<u64>>,
     order_col: Column<i64>,
     key_col: Column<u64>,
     version_col: Column<u64>,
     counter: Option<RoomCounter>,
     sender_counts: HashMap<u64, u32, BuildFxHasher>,
     month_counts: HashMap<i32, u32, BuildFxHasher>,
+    single_kind_counts: [u64; 5],
+    multi_kind_mask: u8,
     total: u64,
     eligible_total: u64,
     heap: BinaryHeap<Reverse<RankedCandidate<M::ScoreKey>>>,
@@ -455,6 +461,7 @@ impl<M: OrderMode> Collector for FacetCollector<M> {
         let want_room = (self.facet_mask & FACET_ROOM) != 0;
         let want_sender = (self.facet_mask & FACET_SENDER) != 0;
         let want_month = (self.facet_mask & FACET_MONTH) != 0;
+        let want_kind = (self.facet_mask & FACET_KIND) != 0;
 
         let (room_col, counter) = if want_room {
             (Some(ff.u64(FIELD_ROOM_ORD)?), Some(RoomCounter::new(self.fixed_room)))
@@ -471,6 +478,11 @@ impl<M: OrderMode> Collector for FacetCollector<M> {
         } else {
             None
         };
+        let kind_mask_col = if want_kind {
+            Some(ff.u64(FIELD_KIND_MASK)?)
+        } else {
+            None
+        };
 
         Ok(FacetSegmentCollector {
             boundary: self.boundary,
@@ -479,12 +491,15 @@ impl<M: OrderMode> Collector for FacetCollector<M> {
             room_col,
             sender_col,
             time_col,
+            kind_mask_col,
             order_col: ff.i64(FIELD_TIMELINE_ORDER)?,
             key_col: ff.u64(FIELD_ROOT_KEY)?,
             version_col: ff.u64(FIELD_SEARCH_VERSION)?,
             counter,
             sender_counts: HashMap::with_hasher(BuildFxHasher),
             month_counts: HashMap::with_hasher(BuildFxHasher),
+            single_kind_counts: [0; 5],
+            multi_kind_mask: 0,
             total: 0,
             eligible_total: 0,
             heap: BinaryHeap::with_capacity(self.limit),
@@ -501,6 +516,8 @@ impl<M: OrderMode> Collector for FacetCollector<M> {
         let mut facets = BTreeMap::new();
         let mut sender_facets = BTreeMap::new();
         let mut month_facets = BTreeMap::new();
+        let mut single_kind_counts = [0u64; 5];
+        let mut multi_kind_mask = 0u8;
         let mut all_winners = Vec::with_capacity(self.limit.saturating_mul(segment_fruits.len()));
 
         for fruit in segment_fruits {
@@ -508,6 +525,10 @@ impl<M: OrderMode> Collector for FacetCollector<M> {
             merge_facets(&mut total, &mut facets, fruit.total, fruit.room_pairs)?;
             merge_u64_map(&mut sender_facets, fruit.sender_pairs)?;
             merge_month_map(&mut month_facets, fruit.month_pairs)?;
+            for (dst, src) in single_kind_counts.iter_mut().zip(fruit.single_kind_counts) {
+                *dst = dst.saturating_add(src);
+            }
+            multi_kind_mask |= fruit.multi_kind_mask;
             all_winners.extend(fruit.winners);
         }
 
@@ -539,6 +560,8 @@ impl<M: OrderMode> Collector for FacetCollector<M> {
             facets,
             sender_facets,
             month_facets,
+            single_kind_counts,
+            multi_kind_mask,
             hits,
             next_cursor,
         })
@@ -557,6 +580,16 @@ impl<M: OrderMode> SegmentCollector for FacetSegmentCollector<M> {
         if let Some(sender_col) = &self.sender_col {
             if let Some(sender) = sender_col.first(doc) {
                 *self.sender_counts.entry(sender).or_insert(0) += 1;
+            }
+        }
+        if let Some(kind_mask_col) = &self.kind_mask_col {
+            if let Some(km) = kind_mask_col.first(doc) {
+                let km = km & 0x1F;
+                if km.count_ones() == 1 {
+                    self.single_kind_counts[km.trailing_zeros() as usize] += 1;
+                } else if km > 0 {
+                    self.multi_kind_mask |= km as u8;
+                }
             }
         }
         let time = if let Some(time_col) = &self.time_col {
@@ -679,6 +712,8 @@ impl<M: OrderMode> SegmentCollector for FacetSegmentCollector<M> {
                 .into_iter()
                 .map(|(k, c)| (k, u64::from(c)))
                 .collect(),
+            single_kind_counts: self.single_kind_counts,
+            multi_kind_mask: self.multi_kind_mask,
             winners,
         }
     }

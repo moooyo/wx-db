@@ -7,6 +7,7 @@
 
 mod analyzer;
 pub(crate) use analyzer::passage_spans;
+pub use analyzer::{fts5_compile_match_expr, fts5_encode_passage};
 mod collector;
 mod schema;
 
@@ -30,8 +31,9 @@ use tantivy::{Index, IndexReader, IndexSettings, IndexWriter, ReloadPolicy, Sear
 
 use self::analyzer::{encode_pair, encode_unit, match_spans, parse_query_clauses, Unit};
 use self::collector::{ChronologicalFacetCollector, RelevanceFacetCollector};
+#[allow(unused_imports)]
 pub(crate) use self::collector::{
-    FACET_ALL, FACET_MONTH, FACET_NONE, FACET_ROOM, FACET_SENDER,
+    FACET_ALL, FACET_KIND, FACET_MONTH, FACET_NONE, FACET_ROOM, FACET_SENDER,
 };
 use self::schema::{
     build_schema, build_tantivy_document, validate_schema, CommitMeta, SchemaFields, SourceKind,
@@ -117,13 +119,17 @@ pub struct Hit {
     pub version: u64,
 }
 
-/// Exact search results, untruncated room/sender/month facets, and bounded top-K hits.
+/// Exact search results, untruncated room/sender/month/kind facets, and bounded top-K hits.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Results {
     pub total: usize,
     pub facets: BTreeMap<u64, usize>,
     pub sender_facets: BTreeMap<u64, usize>,
     pub month_facets: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub single_kind_counts: [u64; 5],
+    #[serde(default)]
+    pub multi_kind_mask: u8,
     pub hits: Vec<Hit>,
     pub next_cursor: Option<String>,
 }
@@ -257,6 +263,80 @@ fn open_or_create_writer(
     }
 }
 
+struct ApplyContext<'a> {
+    fields: &'a SchemaFields,
+    epoch: &'a str,
+    current_seq: u64,
+    is_empty_index: bool,
+}
+
+fn apply_ops_with_writer(
+    writer: &mut IndexWriter,
+    ctx: ApplyContext<'_>,
+    docs: &[Document],
+    removed: &[u64],
+    seq: u64,
+) -> Result<()> {
+    if seq < ctx.current_seq {
+        bail!(
+            "cannot regress lexical sequence from {} to {}",
+            ctx.current_seq,
+            seq
+        );
+    }
+
+    // Coalesce duplicate root keys within the batch (last occurrence wins) and validate all
+    // documents before mutating the writer so invalid inputs leave the index untouched.
+    let mut last_idx_by_key: HashMap<u64, usize> = HashMap::with_capacity(docs.len());
+    for (idx, doc) in docs.iter().enumerate() {
+        last_idx_by_key.insert(doc.key, idx);
+    }
+
+    let mut prepared_docs = Vec::with_capacity(last_idx_by_key.len());
+    for (idx, doc) in docs.iter().enumerate() {
+        if last_idx_by_key.get(&doc.key).copied() == Some(idx) {
+            let tdoc = build_tantivy_document(ctx.fields, doc)?;
+            prepared_docs.push((doc.key, tdoc));
+        }
+    }
+
+    let payload = serde_json::to_string(&CommitMeta::new(ctx.epoch.to_string(), seq))?;
+    let root_key_field = ctx.fields.root_key;
+
+    let commit_res: Result<()> = (|| {
+        if !ctx.is_empty_index {
+            let mut delete_keys: HashSet<u64> =
+                HashSet::with_capacity(removed.len() + prepared_docs.len());
+            for &key in removed {
+                if delete_keys.insert(key) {
+                    writer.delete_term(Term::from_field_u64(root_key_field, key));
+                }
+            }
+            for (key, _) in &prepared_docs {
+                if delete_keys.insert(*key) {
+                    writer.delete_term(Term::from_field_u64(root_key_field, *key));
+                }
+            }
+        }
+
+        for (_, tdoc) in prepared_docs {
+            writer.add_document(tdoc)?;
+        }
+
+        let mut prepared = writer.prepare_commit()?;
+        prepared.set_payload(&payload);
+        prepared.commit()?;
+        Ok(())
+    })();
+
+    if let Err(err) = commit_res {
+        let _ = writer.rollback();
+        return Err(err);
+    }
+
+    Ok(())
+}
+
 impl Lexical {
     /// Opens an existing scoped lexical index at `dir` or creates a new one bound to `epoch`.
     ///
@@ -330,68 +410,23 @@ impl Lexical {
     /// If any document fails validation, no changes are written to the index and the published
     /// snapshot remains unchanged.
     pub fn apply(&mut self, docs: &[Document], removed: &[u64], seq: u64) -> Result<()> {
-        if seq < self.published.seq {
-            bail!(
-                "cannot regress lexical sequence from {} to {}",
-                self.published.seq,
-                seq
-            );
-        }
-
-        // Coalesce duplicate root keys within the batch (last occurrence wins) and validate all
-        // documents before mutating the writer so invalid inputs leave the index untouched.
-        let mut last_idx_by_key: HashMap<u64, usize> = HashMap::with_capacity(docs.len());
-        for (idx, doc) in docs.iter().enumerate() {
-            last_idx_by_key.insert(doc.key, idx);
-        }
-
-        let mut prepared_docs = Vec::with_capacity(last_idx_by_key.len());
-        for (idx, doc) in docs.iter().enumerate() {
-            if last_idx_by_key.get(&doc.key).copied() == Some(idx) {
-                let tdoc = build_tantivy_document(&self.fields, doc)?;
-                prepared_docs.push((doc.key, tdoc));
-            }
-        }
-
-        let payload = serde_json::to_string(&CommitMeta::new(self.epoch.clone(), seq))?;
         let is_empty_index = self.published.searcher.num_docs() == 0;
-        let root_key_field = self.fields.root_key;
-
         let writer = self
             .writer
             .get_mut()
             .map_err(|_| anyhow!("lexical index writer mutex poisoned"))?;
-
-        let commit_res: Result<()> = (|| {
-            if !is_empty_index {
-                let mut delete_keys: HashSet<u64> =
-                    HashSet::with_capacity(removed.len() + prepared_docs.len());
-                for &key in removed {
-                    if delete_keys.insert(key) {
-                        writer.delete_term(Term::from_field_u64(root_key_field, key));
-                    }
-                }
-                for (key, _) in &prepared_docs {
-                    if delete_keys.insert(*key) {
-                        writer.delete_term(Term::from_field_u64(root_key_field, *key));
-                    }
-                }
-            }
-
-            for (_, tdoc) in prepared_docs {
-                writer.add_document(tdoc)?;
-            }
-
-            let mut prepared = writer.prepare_commit()?;
-            prepared.set_payload(&payload);
-            prepared.commit()?;
-            Ok(())
-        })();
-
-        if let Err(err) = commit_res {
-            let _ = writer.rollback();
-            return Err(err);
-        }
+        apply_ops_with_writer(
+            writer,
+            ApplyContext {
+                fields: &self.fields,
+                epoch: &self.epoch,
+                current_seq: self.published.seq,
+                is_empty_index,
+            },
+            docs,
+            removed,
+            seq,
+        )?;
 
         self.reader.reload()?;
         let new_searcher = self.reader.searcher();
@@ -560,68 +595,23 @@ impl LexicalWriter {
 
     /// Atomically applies replacements and tombstones and commits without reloading any reader.
     pub fn apply(&mut self, docs: &[Document], removed: &[u64], seq: u64) -> Result<()> {
-        if seq < self.seq {
-            bail!(
-                "cannot regress lexical sequence from {} to {}",
-                self.seq,
-                seq
-            );
-        }
-
-        let mut last_idx_by_key: HashMap<u64, usize> = HashMap::with_capacity(docs.len());
-        for (idx, doc) in docs.iter().enumerate() {
-            last_idx_by_key.insert(doc.key, idx);
-        }
-
-        let mut prepared_docs = Vec::with_capacity(last_idx_by_key.len());
-        for (idx, doc) in docs.iter().enumerate() {
-            if last_idx_by_key.get(&doc.key).copied() == Some(idx) {
-                let tdoc = build_tantivy_document(&self.fields, doc)?;
-                prepared_docs.push((doc.key, tdoc));
-            }
-        }
-
-        let payload = serde_json::to_string(&CommitMeta::new(self.epoch.clone(), seq))?;
         let is_empty_index = self
             .index
             .searchable_segment_metas()?
             .iter()
             .all(|m| m.num_docs() == 0);
-        let root_key_field = self.fields.root_key;
-
-        let commit_res: Result<()> = (|| {
-            if !is_empty_index {
-                let mut delete_keys: HashSet<u64> =
-                    HashSet::with_capacity(removed.len() + prepared_docs.len());
-                for &key in removed {
-                    if delete_keys.insert(key) {
-                        self.writer
-                            .delete_term(Term::from_field_u64(root_key_field, key));
-                    }
-                }
-                for (key, _) in &prepared_docs {
-                    if delete_keys.insert(*key) {
-                        self.writer
-                            .delete_term(Term::from_field_u64(root_key_field, *key));
-                    }
-                }
-            }
-
-            for (_, tdoc) in prepared_docs {
-                self.writer.add_document(tdoc)?;
-            }
-
-            let mut prepared = self.writer.prepare_commit()?;
-            prepared.set_payload(&payload);
-            prepared.commit()?;
-            Ok(())
-        })();
-
-        if let Err(err) = commit_res {
-            let _ = self.writer.rollback();
-            return Err(err);
-        }
-
+        apply_ops_with_writer(
+            &mut self.writer,
+            ApplyContext {
+                fields: &self.fields,
+                epoch: &self.epoch,
+                current_seq: self.seq,
+                is_empty_index,
+            },
+            docs,
+            removed,
+            seq,
+        )?;
         self.seq = seq;
         Ok(())
     }
@@ -858,6 +848,8 @@ impl LexicalReader {
                 facets: BTreeMap::new(),
                 sender_facets: BTreeMap::new(),
                 month_facets: BTreeMap::new(),
+                single_kind_counts: [0; 5],
+                multi_kind_mask: 0,
                 hits: Vec::new(),
                 next_cursor: None,
             });
@@ -2199,5 +2191,316 @@ mod tests {
                 .any(|m| m.id() == band1_seg_id),
             "Band-1 segment must not be rewritten when Band-0 compacts"
         );
+    }
+
+    #[test]
+    fn kind_mask_single_pass_faceting_across_segments_and_writer() {
+        let dir = TempDir::new().unwrap();
+        {
+            // Commit across multiple segments via LexicalWriter::apply to exercise both
+            // apply_ops_with_writer deduplication and cross-segment kind_mask merging.
+            let mut writer = Lexical::open_incremental(dir.path(), "kind-mask-epoch").unwrap();
+            let seg1 = vec![
+                // Single-kind Body (plus punctuation-only OCR passage that emits zero tokens ->
+                // must STILL be counted as single-kind Body only!).
+                Document {
+                    key: 1,
+                    version: 1,
+                    room: 1,
+                    sender: 1,
+                    time: 100,
+                    order: 1,
+                    has_image: true,
+                    passages: vec![
+                        Passage {
+                            kind: "body".into(),
+                            text: "报销发票".into(),
+                        },
+                        Passage {
+                            kind: "ocr".into(),
+                            text: "   ...!!!   ".into(),
+                        },
+                    ],
+                },
+                // Single-kind OCR
+                Document {
+                    key: 2,
+                    version: 1,
+                    room: 1,
+                    sender: 2,
+                    time: 101,
+                    order: 1,
+                    has_image: true,
+                    passages: vec![Passage {
+                        kind: "ocr".into(),
+                        text: "电子报销发票".into(),
+                    }],
+                },
+            ];
+            writer.apply(&seg1, &[], 1).unwrap();
+
+            let seg2 = vec![
+                // Single-kind Voice
+                Document {
+                    key: 3,
+                    version: 1,
+                    room: 2,
+                    sender: 1,
+                    time: 102,
+                    order: 1,
+                    has_image: false,
+                    passages: vec![Passage {
+                        kind: "voice".into(),
+                        text: "记得提交报销发票".into(),
+                    }],
+                },
+                // Single-kind File
+                Document {
+                    key: 4,
+                    version: 1,
+                    room: 2,
+                    sender: 2,
+                    time: 103,
+                    order: 1,
+                    has_image: false,
+                    passages: vec![Passage {
+                        kind: "file".into(),
+                        text: "2026报销发票.pdf".into(),
+                    }],
+                },
+            ];
+            writer.apply(&seg2, &[], 2).unwrap();
+
+            let seg3 = vec![
+                // Multi-kind Body + Forward
+                Document {
+                    key: 5,
+                    version: 1,
+                    room: 3,
+                    sender: 3,
+                    time: 104,
+                    order: 1,
+                    has_image: false,
+                    passages: vec![
+                        Passage {
+                            kind: "body".into(),
+                            text: "转发记录".into(),
+                        },
+                        Passage {
+                            kind: "forward".into(),
+                            text: "请查收报销发票".into(),
+                        },
+                    ],
+                },
+                // Single-kind Body (second body-only doc)
+                Document {
+                    key: 6,
+                    version: 1,
+                    room: 3,
+                    sender: 3,
+                    time: 105,
+                    order: 1,
+                    has_image: false,
+                    passages: vec![Passage {
+                        kind: "body".into(),
+                        text: "报销发票已收到".into(),
+                    }],
+                },
+            ];
+            writer.apply(&seg3, &[], 3).unwrap();
+            assert_eq!(writer.seq(), 3);
+        }
+
+        let ro = LexicalReadOnly::open(dir.path(), "kind-mask-epoch").unwrap();
+        assert_eq!(ro.seq(), 3);
+        assert_eq!(ro.num_docs(), 6);
+
+        let q = Query {
+            text: "报销发票".into(),
+            limit: 20,
+            ..Default::default()
+        };
+        let res = ro.search(&q).unwrap();
+        assert_eq!(res.total, 6);
+        // Body=0 (docs 1, 6), Ocr=1 (doc 2), Forward=2 (none single-kind), Voice=3 (doc 3), File=4 (doc 4).
+        assert_eq!(res.single_kind_counts, [2, 1, 0, 1, 1]);
+        // Only doc 5 is multi-kind (Body bit 0 | Forward bit 2 = 0b00101).
+        let expected_multi =
+            (1u8 << (SourceKind::Body as u8)) | (1u8 << (SourceKind::Forward as u8));
+        assert_eq!(res.multi_kind_mask, expected_multi);
+
+        // Relevance mode produces identical kind facets.
+        let rel = ro
+            .search(&Query {
+                relevance: true,
+                ..q.clone()
+            })
+            .unwrap();
+        assert_eq!(rel.single_kind_counts, res.single_kind_counts);
+        assert_eq!(rel.multi_kind_mask, res.multi_kind_mask);
+
+        // FACET_NONE skips reading kind_mask and leaves defaults.
+        let no_facets = ro.search_with_facets(&q, FACET_NONE).unwrap();
+        assert_eq!(no_facets.total, 6);
+        assert_eq!(no_facets.single_kind_counts, [0; 5]);
+        assert_eq!(no_facets.multi_kind_mask, 0);
+
+        // FACET_KIND alone computes kind facets without room/sender/month facets.
+        let kind_only = ro.search_with_facets(&q, FACET_KIND).unwrap();
+        assert_eq!(kind_only.total, 6);
+        assert!(kind_only.facets.is_empty());
+        assert!(kind_only.sender_facets.is_empty());
+        assert!(kind_only.month_facets.is_empty());
+        assert_eq!(kind_only.single_kind_counts, [2, 1, 0, 1, 1]);
+        assert_eq!(kind_only.multi_kind_mask, expected_multi);
+    }
+
+    #[test]
+    fn fts5_mixed_clause_v1_codec_and_sqlite_matching() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE t USING fts5(body_pair, body_unit, tokenize='ascii');",
+        )
+        .unwrap();
+
+        let passages = [
+            "星巴克咖啡热拿铁",                 // rowid 1: Chinese multi-char phrase
+            "喝茶聊天",                         // rowid 2: single-char Han unit `茶`
+            "在 A 座 101 室讨论 v2.1 发布草稿", // rowid 3: ASCII/number mixed + exclude target `草稿`
+            "在A座1010室讨论v2.1正式发布",      // rowid 4: `1010` must NOT match `101`
+            "星巴，巴克分离测试",               // rowid 5: hard boundary between `星巴` and `巴克`
+            "星巴克咖啡作废订单",               // rowid 6: exclude target `作废`
+        ];
+        for (idx, text) in passages.iter().enumerate() {
+            let (pair_s, unit_s) = fts5_encode_passage(text);
+            // Every encoded token must be pure lowercase ASCII alphanumeric.
+            for tok in pair_s.split_whitespace().chain(unit_s.split_whitespace()) {
+                assert!(
+                    tok.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()),
+                    "unexpected non-alnum FTS5 token {tok:?}"
+                );
+            }
+            conn.execute(
+                "INSERT INTO t(rowid, body_pair, body_unit) VALUES (?1, ?2, ?3)",
+                rusqlite::params![(idx + 1) as i64, pair_s, unit_s],
+            )
+            .unwrap();
+        }
+
+        let query_ids = |text: &str, exclude: Option<&str>| -> Vec<i64> {
+            let expr =
+                fts5_compile_match_expr(text, exclude, &["body_pair"], &["body_unit"]).unwrap();
+            let mut stmt = conn
+                .prepare("SELECT rowid FROM t WHERE t MATCH ?1 ORDER BY rowid")
+                .unwrap();
+            stmt.query_map([expr], |row| row.get::<_, i64>(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+
+        // 1. Multi-char Chinese phrase
+        assert_eq!(query_ids("星巴克咖啡", None), vec![1, 6]);
+        // 2. Single-char Han unit
+        assert_eq!(query_ids("茶", None), vec![2]);
+        // 3. Mixed ASCII + Han + digit bridged phrase and connector token `v2.1`
+        assert_eq!(query_ids("\"A 座 101\"", None), vec![3]);
+        assert_eq!(query_ids("101", None), vec![3]); // must NOT match 1010 in rowid 4!
+        assert_eq!(query_ids("v2.1", None), vec![3, 4]);
+        // 4. Hard boundary blocks cross-punctuation phrase but allows AND of separate clauses
+        assert_eq!(query_ids("星巴克", None), vec![1, 6]); // NOT rowid 5!
+        assert_eq!(query_ids("星巴 巴克", None), vec![1, 5, 6]);
+        // 5. NOT exclusions (single and multi-clause)
+        assert_eq!(query_ids("星巴克咖啡", Some("作废")), vec![1]);
+        assert_eq!(query_ids("v2.1", Some("作废 草稿")), vec![4]);
+        assert_eq!(query_ids("v2.1", Some("   ")), vec![3, 4]);
+
+        // 6. Multi-column filter `{title_pair body_pair}` / `{title_unit body_unit}`
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE tm USING fts5(title_pair, body_pair, title_unit, body_unit, tokenize='ascii');",
+        )
+        .unwrap();
+        let multi_rows = [
+            (1i64, "报销指南", "电子发票说明"),
+            (2i64, "星巴", "巴克"), // split across columns: must NOT match phrase `星巴克`!
+            (3i64, "杂项", "星巴克作废"),
+        ];
+        for (id, title, body) in multi_rows {
+            let (tp, tu) = fts5_encode_passage(title);
+            let (bp, bu) = fts5_encode_passage(body);
+            conn.execute(
+                "INSERT INTO tm(rowid, title_pair, body_pair, title_unit, body_unit) VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![id, tp, bp, tu, bu],
+            )
+            .unwrap();
+        }
+        let query_multi = |text: &str, exclude: Option<&str>| -> Vec<i64> {
+            let expr = fts5_compile_match_expr(
+                text,
+                exclude,
+                &["title_pair", "body_pair"],
+                &["title_unit", "body_unit"],
+            )
+            .unwrap();
+            let mut stmt = conn
+                .prepare("SELECT rowid FROM tm WHERE tm MATCH ?1 ORDER BY rowid")
+                .unwrap();
+            stmt.query_map([expr], |row| row.get::<_, i64>(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(query_multi("报销 发票", None), vec![1]);
+        assert_eq!(query_multi("星巴克", None), vec![3]);
+        assert_eq!(query_multi("星巴克", Some("作废")), Vec::<i64>::new());
+        assert_eq!(query_multi("杂", None), vec![3]);
+
+        // 7. Golden mixed-script fixture parity: every single clause in tantivy-mixed-fixtures.json
+        // must match the exact same document IDs in SQLite FTS5 as in Tantivy!
+        #[derive(Deserialize)]
+        struct MixedFixture {
+            passages: Vec<String>,
+            clauses: Vec<(String, Vec<usize>)>,
+        }
+        let fixture_json = include_str!("../../../docs/tantivy-mixed-fixtures.json");
+        let fixture: MixedFixture = serde_json::from_str(fixture_json).unwrap();
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE golden USING fts5(body_pair, body_unit, tokenize='ascii');",
+        )
+        .unwrap();
+        for (idx, p) in fixture.passages.iter().enumerate() {
+            let (pair_s, unit_s) = fts5_encode_passage(p);
+            conn.execute(
+                "INSERT INTO golden(rowid, body_pair, body_unit) VALUES (?1, ?2, ?3)",
+                rusqlite::params![idx as i64, pair_s, unit_s],
+            )
+            .unwrap();
+        }
+        for (clause, expected_ids) in &fixture.clauses {
+            let expr =
+                fts5_compile_match_expr(clause, None, &["body_pair"], &["body_unit"]).unwrap();
+            let mut stmt = conn
+                .prepare("SELECT rowid FROM golden WHERE golden MATCH ?1 ORDER BY rowid")
+                .unwrap();
+            let got: Vec<usize> = stmt
+                .query_map([expr], |row| row.get::<_, i64>(0))
+                .unwrap()
+                .map(|r| r.unwrap() as usize)
+                .collect();
+            assert_eq!(
+                &got, expected_ids,
+                "SQLite FTS5 mismatch vs golden fixture for clause {clause:?}"
+            );
+        }
+
+        // 8. Oversized token fallback keeps normal terms searchable.
+        let huge = format!(
+            "前缀报销 {} 后缀发票",
+            "x".repeat(MAX_ENCODED_TERM_BYTES + 200)
+        );
+        let (hp, hu) = fts5_encode_passage(&huge);
+        assert!(!hp.is_empty());
+        assert!(!hu.is_empty());
     }
 }

@@ -712,3 +712,185 @@ pub(crate) fn passage_spans(
 
     Ok(merged)
 }
+
+#[inline]
+fn push_fts5_token(out: &mut String, prefix: char, raw: &str) {
+    out.push(prefix);
+    out.push_str(&hex::encode(raw.as_bytes()));
+}
+
+/// Encodes `text` under `mixed-clause-v1` into `(pair_str, unit_str)` suitable for SQLite FTS5
+/// tables created with `tokenize='ascii'`.
+///
+/// Every token is pure lowercase `[a-z0-9]+`:
+/// - Pair tokens are encoded as `p<hex>` in exact positional order so adjacent pairs match FTS5
+///   phrase queries `"p<hex0> p<hex1> ..."`.
+/// - Hard boundaries between runs emit a sentinel `b` token in `pair_str` so phrase queries never
+///   cross punctuation/newline boundaries.
+/// - Deduplicated unit tokens are encoded as `u<hex>` in first-seen order.
+pub fn fts5_encode_passage(text: &str) -> (String, String) {
+    if let Ok(analyzed) = analyze_passage(text) {
+        let mut pair_str = String::new();
+        let mut prev_pos: Option<usize> = None;
+        for tok in &analyzed.pair_tokens {
+            if let Some(prev) = prev_pos {
+                if tok.position > prev + 1 {
+                    pair_str.push_str(" b");
+                }
+                pair_str.push(' ');
+            }
+            push_fts5_token(&mut pair_str, 'p', &tok.text);
+            prev_pos = Some(tok.position);
+        }
+
+        let mut unit_str = String::new();
+        let mut seen = HashSet::with_capacity(analyzed.unit_terms.len());
+        for term in &analyzed.unit_terms {
+            if seen.insert(term.as_str()) {
+                if !unit_str.is_empty() {
+                    unit_str.push(' ');
+                }
+                push_fts5_token(&mut unit_str, 'u', term);
+            }
+        }
+        return (pair_str, unit_str);
+    }
+
+    // Lenient fallback for oversized passages (e.g., an article containing a >1024-byte URL or
+    // base64 token): skip over-budget individual terms instead of dropping the entire passage.
+    let scan = scan_text(text);
+    let mut pair_str = String::new();
+    let mut unit_str = String::new();
+    let mut seen_units: HashSet<String> = HashSet::new();
+    let mut next_pair_pos: u32 = 0;
+    let mut prev_pair_pos: Option<u32> = None;
+
+    for run in &scan.runs {
+        for unit in run {
+            if let Ok(term) = encode_unit(unit) {
+                if seen_units.insert(term.to_owned()) {
+                    if !unit_str.is_empty() {
+                        unit_str.push(' ');
+                    }
+                    push_fts5_token(&mut unit_str, 'u', term);
+                }
+            }
+        }
+
+        if run.len() >= 2 && next_pair_pos <= MAX_POSITION {
+            for pair in run.windows(2) {
+                if next_pair_pos > MAX_POSITION {
+                    break;
+                }
+                if let Ok(encoded) = encode_pair(&pair[0], &pair[1]) {
+                    if let Some(prev) = prev_pair_pos {
+                        if next_pair_pos > prev + 1 {
+                            pair_str.push_str(" b");
+                        }
+                        pair_str.push(' ');
+                    }
+                    push_fts5_token(&mut pair_str, 'p', &encoded);
+                    prev_pair_pos = Some(next_pair_pos);
+                }
+                next_pair_pos = next_pair_pos.saturating_add(1);
+            }
+            next_pair_pos = next_pair_pos.saturating_add(1);
+        }
+    }
+
+    (pair_str, unit_str)
+}
+
+fn format_fts5_col_filter(cols: &[&str]) -> Result<Option<String>> {
+    if cols.is_empty() {
+        return Ok(None);
+    }
+    for &col in cols {
+        if col.is_empty() || !col.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            bail!("invalid FTS5 column name {col:?}");
+        }
+    }
+    if cols.len() == 1 {
+        Ok(Some(cols[0].to_string()))
+    } else {
+        Ok(Some(format!("{{{}}}", cols.join(" "))))
+    }
+}
+
+fn compile_fts5_clause(
+    units: &[Unit],
+    pair_filter: Option<&str>,
+    unit_filter: Option<&str>,
+) -> Result<String> {
+    match units.len() {
+        0 => bail!("cannot compile empty FTS5 clause"),
+        1 => {
+            let uf = unit_filter.ok_or_else(|| anyhow::anyhow!("unit_cols must not be empty"))?;
+            let raw = encode_unit(&units[0])?;
+            let mut expr = String::with_capacity(uf.len() + raw.len() * 2 + 8);
+            expr.push('(');
+            expr.push_str(uf);
+            expr.push_str(" : ");
+            push_fts5_token(&mut expr, 'u', raw);
+            expr.push(')');
+            Ok(expr)
+        }
+        _ => {
+            let pf = pair_filter.ok_or_else(|| anyhow::anyhow!("pair_cols must not be empty"))?;
+            let mut expr = String::new();
+            expr.push('(');
+            expr.push_str(pf);
+            expr.push_str(" : \"");
+            for (idx, pair) in units.windows(2).enumerate() {
+                if idx > 0 {
+                    expr.push(' ');
+                }
+                let raw = encode_pair(&pair[0], &pair[1])?;
+                push_fts5_token(&mut expr, 'p', &raw);
+            }
+            expr.push_str("\")");
+            Ok(expr)
+        }
+    }
+}
+
+/// Compiles `text` and optional `exclude` under `mixed-clause-v1` into a safe SQLite FTS5 `MATCH`
+/// expression targeting `pair_cols` (for 2+ unit pair phrases) and `unit_cols` (for single units).
+pub fn fts5_compile_match_expr(
+    text: &str,
+    exclude: Option<&str>,
+    pair_cols: &[&str],
+    unit_cols: &[&str],
+) -> Result<String> {
+    let pair_filter = format_fts5_col_filter(pair_cols)?;
+    let unit_filter = format_fts5_col_filter(unit_cols)?;
+
+    let positive_clauses = parse_query_clauses(text)?;
+    let negative_clauses = match exclude.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ex) => parse_query_clauses(ex)?,
+        None => Vec::new(),
+    };
+
+    let mut pos_parts = Vec::with_capacity(positive_clauses.len());
+    for clause in &positive_clauses {
+        pos_parts.push(compile_fts5_clause(
+            clause,
+            pair_filter.as_deref(),
+            unit_filter.as_deref(),
+        )?);
+    }
+
+    let mut expr = if pos_parts.len() == 1 {
+        pos_parts.pop().unwrap()
+    } else {
+        format!("({})", pos_parts.join(" AND "))
+    };
+
+    for clause in &negative_clauses {
+        let neg = compile_fts5_clause(clause, pair_filter.as_deref(), unit_filter.as_deref())?;
+        expr.push_str(" NOT ");
+        expr.push_str(&neg);
+    }
+
+    Ok(expr)
+}
