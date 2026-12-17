@@ -1,4 +1,4 @@
-import { useState } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import {
   ExternalLink,
   ChevronLeft,
@@ -7,7 +7,7 @@ import {
   Layers,
   FileText,
 } from 'lucide-preact';
-import { blobUrl, fmtBytes, fmtOffset, parseJsonSafe } from '../../lib/api';
+import { blobUrl, fmtBytes } from '../../lib/api';
 import { Popover } from './Primitives';
 
 function isSafeHttpUrl(url) {
@@ -253,13 +253,4 @@ export function ForwardPopover({
     </Popover>
   );
 }
-
-// ---- Liquid Glass Waveform Studio Player (clean-room, ref: apple-glass-waveform-trim) ----
-// 42 crisp amplitude bars, luminous active window, sweeping playhead,
-// draggable convex crystal scrub handle, centered frosted time pill, and synced Whisper segments.
-
-const WAVE_42 = [
-  24, 38, 52, 40, 74, 62, 88, 56, 36, 68, 92, 76, 48, 34, 64, 96, 80, 58, 42, 72, 86,
-  60, 44, 78, 90, 66, 38, 54, 84, 70, 46, 62, 88, 74, 52, 36, 66, 58, 42, 48, 34, 26,
-];
 

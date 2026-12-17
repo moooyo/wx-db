@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
-import { ExternalLink, Filter } from 'lucide-preact';
-import { apiJson, navigate } from '../../lib/api';
+import { Filter, Search, X } from 'lucide-preact';
+import { apiJson, navigate, parseJsonSafe } from '../../lib/api';
 import { Avatar } from '../Motion';
 import { Popover } from './Primitives';
 

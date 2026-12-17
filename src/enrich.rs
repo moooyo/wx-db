@@ -94,10 +94,14 @@ type CompletedWork = (String, WorkerResult);
 ///    `SEARCH_SYNC_BATCH_THRESHOLD` enriched blobs and once at the end of the run.
 pub async fn run_enrich_lock_free(root: &Path, opts: &EnrichOptions) -> Result<EnrichReport> {
     validate_options(opts)?;
-    let candidates = {
-        let ro = ArchiveDb::open_readonly(root)?;
-        select_candidates(&ro, opts)?
-    };
+    let root_ro = root.to_path_buf();
+    let opts_ro = opts.clone();
+    let candidates = tokio::task::spawn_blocking(move || -> Result<_> {
+        let ro = ArchiveDb::open_readonly(&root_ro)?;
+        select_candidates(&ro, &opts_ro)
+    })
+    .await
+    .context("enrich candidate snapshot task panicked")??;
 
     let mut report = EnrichReport {
         scanned: candidates.len(),
@@ -117,14 +121,25 @@ pub async fn run_enrich_lock_free(root: &Path, opts: &EnrichOptions) -> Result<E
                 pending_commit.push(item);
                 if pending_commit.len() >= COMMIT_BATCH_SIZE {
                     let batch = std::mem::take(&mut pending_commit);
-                    let mut db = ArchiveDb::open(root)?;
-                    let newly_enriched =
-                        commit_enrich_batch(&mut db, opts, batch, &mut report, false)?;
-                    enriched_since_search_sync += newly_enriched;
-                    if !opts.no_index && enriched_since_search_sync >= SEARCH_SYNC_BATCH_THRESHOLD {
-                        let _ = search::sync_dirty(&db)?;
-                        enriched_since_search_sync = 0;
-                    }
+                    let root_rw = root.to_path_buf();
+                    let opts_rw = opts.clone();
+                    let mut rep_in = report;
+                    let mut pending_sync = enriched_since_search_sync;
+                    let (rep_out, sync_out) = tokio::task::spawn_blocking(move || -> Result<_> {
+                        let mut db = ArchiveDb::open(&root_rw)?;
+                        let newly_enriched =
+                            commit_enrich_batch(&mut db, &opts_rw, batch, &mut rep_in, false)?;
+                        pending_sync += newly_enriched;
+                        if !opts_rw.no_index && pending_sync >= SEARCH_SYNC_BATCH_THRESHOLD {
+                            let _ = search::sync_dirty(&db)?;
+                            pending_sync = 0;
+                        }
+                        Ok((rep_in, pending_sync))
+                    })
+                    .await
+                    .context("enrich commit task panicked")??;
+                    report = rep_out;
+                    enriched_since_search_sync = sync_out;
                 }
             }
             Err(_) => {
@@ -134,14 +149,23 @@ pub async fn run_enrich_lock_free(root: &Path, opts: &EnrichOptions) -> Result<E
     }
 
     if !pending_commit.is_empty() || (!opts.no_index && enriched_since_search_sync > 0) {
-        let mut db = ArchiveDb::open(root)?;
-        if !pending_commit.is_empty() {
-            enriched_since_search_sync +=
-                commit_enrich_batch(&mut db, opts, pending_commit, &mut report, false)?;
-        }
-        if !opts.no_index && enriched_since_search_sync > 0 {
-            let _ = search::sync_dirty(&db)?;
-        }
+        let root_rw = root.to_path_buf();
+        let opts_rw = opts.clone();
+        let mut rep_in = report;
+        let mut pending_sync = enriched_since_search_sync;
+        report = tokio::task::spawn_blocking(move || -> Result<EnrichReport> {
+            let mut db = ArchiveDb::open(&root_rw)?;
+            if !pending_commit.is_empty() {
+                pending_sync +=
+                    commit_enrich_batch(&mut db, &opts_rw, pending_commit, &mut rep_in, false)?;
+            }
+            if !opts_rw.no_index && pending_sync > 0 {
+                let _ = search::sync_dirty(&db)?;
+            }
+            Ok(rep_in)
+        })
+        .await
+        .context("enrich final commit task panicked")??;
     }
 
     Ok(report)

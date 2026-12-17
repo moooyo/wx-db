@@ -349,26 +349,29 @@ impl ArchiveDb {
         let contacts: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM contacts", [], |r| r.get(0))?;
-        let mut blobs_present = 0i64;
+        let total_blobs: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM blobs", [], |r| r.get(0))?;
         let mut blobs_missing = 0i64;
         let mut blobs_purged = 0i64;
         {
-            // Pure covering scan over `idx_blobs_status`.
-            let mut st = self
-                .conn
-                .prepare("SELECT status, COUNT(*) FROM blobs GROUP BY status")?;
+            // Pure covering scan over the small partial index `idx_blobs_non_present`
+            // (`WHERE status != 'present'`), avoiding a full table scan over `blobs`.
+            let mut st = self.conn.prepare(
+                "SELECT status, COUNT(*) FROM blobs WHERE status != 'present' GROUP BY status",
+            )?;
             let mut rows = st.query([])?;
             while let Some(r) = rows.next()? {
                 let status: String = r.get(0)?;
                 let cnt: i64 = r.get(1)?;
                 match status.as_str() {
-                    "present" => blobs_present = cnt,
                     "missing" => blobs_missing = cnt,
                     "purged" => blobs_purged = cnt,
                     _ => {}
                 }
             }
         }
+        let blobs_present = (total_blobs - blobs_missing - blobs_purged).max(0);
         let (ocr_done, ocr_total, voice_done, voice_total) = self.enrich_coverage()?;
         let articles_total: i64 =
             self.conn

@@ -316,8 +316,13 @@ pub(super) async fn api_sync_upload_init(
     }
 
     let part_path = upload_part_path(&st.paths, &sha);
+    let sweep_paths = st.paths.clone();
     let total_bytes = body.total_bytes;
     let init_res = tokio::task::spawn_blocking(move || -> Result<u64> {
+        let _ = objects::maybe_sweep_stale_incoming(
+            &sweep_paths,
+            Duration::from_secs(7 * 24 * 3600),
+        );
         if let Some(parent) = part_path.parent() {
             fs::create_dir_all(parent)?;
         }

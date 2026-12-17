@@ -110,12 +110,20 @@ pub(super) async fn api_transfers(
         let limit = p.limit.unwrap_or(100).clamp(1, 500);
 
         let res = (|| -> Result<serde_json::Value> {
+            #[derive(Default, Serialize)]
+            struct CurrencySummary {
+                in_count: usize,
+                in_sum_cents: i64,
+                out_count: usize,
+                out_sum_cents: i64,
+            }
+
             let entries = st.cached_transfers(db)?;
             let mut total = 0usize;
             let mut in_count = 0usize;
-            let mut in_sum_cents = 0i64;
             let mut out_count = 0usize;
-            let mut out_sum_cents = 0i64;
+            let mut by_currency: std::collections::BTreeMap<String, CurrencySummary> =
+                std::collections::BTreeMap::new();
             let mut items: Vec<WebTransferRow> = Vec::with_capacity(limit);
 
             for e in entries.iter() {
@@ -149,10 +157,14 @@ pub(super) async fn api_transfers(
 
                 if e.direction == "in" {
                     in_count += 1;
-                    in_sum_cents += e.amount_cents.unwrap_or(0);
+                    let bucket = by_currency.entry(e.currency.clone()).or_default();
+                    bucket.in_count += 1;
+                    bucket.in_sum_cents += e.amount_cents.unwrap_or(0);
                 } else if e.direction == "out" {
                     out_count += 1;
-                    out_sum_cents += e.amount_cents.unwrap_or(0);
+                    let bucket = by_currency.entry(e.currency.clone()).or_default();
+                    bucket.out_count += 1;
+                    bucket.out_sum_cents += e.amount_cents.unwrap_or(0);
                 }
 
                 if total >= offset && items.len() < limit {
@@ -160,6 +172,10 @@ pub(super) async fn api_transfers(
                 }
                 total += 1;
             }
+
+            let cny = by_currency.get("CNY");
+            let in_sum_cents = cny.map_or(0, |b| b.in_sum_cents);
+            let out_sum_cents = cny.map_or(0, |b| b.out_sum_cents);
 
             let next_cursor = if offset + items.len() < total {
                 Some((offset + items.len()).to_string())
@@ -174,6 +190,7 @@ pub(super) async fn api_transfers(
                     "in_sum_cents": in_sum_cents,
                     "out_count": out_count,
                     "out_sum_cents": out_sum_cents,
+                    "by_currency": by_currency,
                 },
                 "next_cursor": next_cursor,
             }))

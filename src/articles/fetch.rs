@@ -165,12 +165,15 @@ pub async fn fetch_pending_lock_free(
     policy: &FetchPolicy,
     limit: usize,
 ) -> Result<FetchReport> {
-    let (paths, rows) = {
-        let ro = ArchiveDb::open_readonly(root)?;
+    let root_ro = root.to_path_buf();
+    let (paths, rows) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let ro = ArchiveDb::open_readonly(&root_ro)?;
         let paths = ro.paths().clone();
         let rows = query_pending_rows(&ro, limit)?;
-        (paths, rows)
-    };
+        Ok((paths, rows))
+    })
+    .await
+    .context("article fetch snapshot task panicked")??;
 
     if rows.is_empty() {
         return Ok(FetchReport::default());
@@ -178,8 +181,13 @@ pub async fn fetch_pending_lock_free(
 
     let outcome = execute_fetch_batch(&paths, policy, rows).await?;
 
-    let mut db = ArchiveDb::open(root)?;
-    commit_fetch_batch(&mut db, outcome)
+    let root_rw = root.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<FetchReport> {
+        let mut db = ArchiveDb::open(&root_rw)?;
+        commit_fetch_batch(&mut db, outcome)
+    })
+    .await
+    .context("article fetch commit task panicked")?
 }
 
 /// Fetch up to `limit` pending/partial/failed/blocked articles and persist offline HTML + images.

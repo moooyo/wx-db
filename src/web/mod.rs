@@ -938,6 +938,17 @@ pub fn build_router_with_config(root: PathBuf, config: WebConfig) -> Result<Rout
         }
     });
 
+    // Sweep abandoned chunked upload `.part` files (> 7 days old) on startup.
+    {
+        let sweep_paths = state.paths.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = objects::maybe_sweep_stale_incoming(
+                &sweep_paths,
+                Duration::from_secs(7 * 24 * 3600),
+            );
+        });
+    }
+
     // Background coalesced Tantivy flusher for `/api/sync/*` ingestion (plus periodic sweep for
     // `index_dirty` rows enqueued by external CLI jobs).
     if !state.search_flush_interval.is_zero() {

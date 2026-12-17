@@ -1904,6 +1904,8 @@ async fn group_transfers_exclude_third_party_from_ledger_and_enrich_chat_cards()
     assert_eq!(tr["summary"]["in_sum_cents"], 6000);
     assert_eq!(tr["summary"]["out_count"], 1);
     assert_eq!(tr["summary"]["out_sum_cents"], 1000);
+    assert_eq!(tr["summary"]["by_currency"]["CNY"]["in_sum_cents"], 6000);
+    assert_eq!(tr["summary"]["by_currency"]["CNY"]["out_sum_cents"], 1000);
 
     let items = tr["items"].as_array().unwrap();
     assert!(items.iter().all(|x| x["transfer_id"] != "tr_third_party"));

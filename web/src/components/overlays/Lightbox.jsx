@@ -5,8 +5,7 @@ import {
   ZoomIn,
   ZoomOut,
   CircleDot,
-  ChevronLeft,
-  ChevronRight,
+  ExternalLink,
 } from 'lucide-preact';
 import { blobUrl } from '../../lib/api';
 

@@ -515,13 +515,33 @@ export function LedgerPage({ subroute = 'entries', showToast }) {
               <div class="stat-card">
                 <div class="stat-k">收到（{transferData?.summary?.in_count || 0} 笔）</div>
                 <div class="stat-v jade">
-                  {fmtMinorMoney(transferData?.summary?.in_sum_cents || 0, 2, 'CNY')}
+                  {(() => {
+                    const bc = transferData?.summary?.by_currency;
+                    const parts = bc
+                      ? Object.entries(bc)
+                          .filter(([, v]) => v.in_sum_cents > 0)
+                          .map(([cur, v]) => fmtMinorMoney(v.in_sum_cents, 2, cur))
+                      : [];
+                    return parts.length
+                      ? parts.join(' + ')
+                      : fmtMinorMoney(transferData?.summary?.in_sum_cents || 0, 2, 'CNY');
+                  })()}
                 </div>
               </div>
               <div class="stat-card">
                 <div class="stat-k">转出（{transferData?.summary?.out_count || 0} 笔）</div>
                 <div class="stat-v">
-                  {fmtMinorMoney(transferData?.summary?.out_sum_cents || 0, 2, 'CNY')}
+                  {(() => {
+                    const bc = transferData?.summary?.by_currency;
+                    const parts = bc
+                      ? Object.entries(bc)
+                          .filter(([, v]) => v.out_sum_cents > 0)
+                          .map(([cur, v]) => fmtMinorMoney(v.out_sum_cents, 2, cur))
+                      : [];
+                    return parts.length
+                      ? parts.join(' + ')
+                      : fmtMinorMoney(transferData?.summary?.out_sum_cents || 0, 2, 'CNY');
+                  })()}
                 </div>
               </div>
             </div>

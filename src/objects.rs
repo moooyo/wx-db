@@ -814,4 +814,20 @@ mod tests {
         assert!(unrelated.exists(), "unrelated derivative must stay intact");
         Ok(())
     }
+
+    #[test]
+    fn sweep_stale_incoming_removes_abandoned_upload_parts() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = ArchivePaths::new(tmp.path());
+        let uploads_dir = paths.incoming_dir().join("uploads");
+        fs::create_dir_all(&uploads_dir)?;
+        let part = uploads_dir.join(format!("{}.part", "a".repeat(64)));
+        fs::write(&part, b"partial-upload")?;
+
+        // Zero max_age sweeps any existing `.part` file immediately.
+        let removed = sweep_stale_incoming(&paths, Duration::ZERO)?;
+        assert_eq!(removed, 1);
+        assert!(!part.exists());
+        Ok(())
+    }
 }
