@@ -45,6 +45,7 @@ collect.lock
 models/
 *.bin
 .claude/settings.local.json
+.claude/worktrees/
 
 # Web frontend build artifacts and dependencies
 web/node_modules/
