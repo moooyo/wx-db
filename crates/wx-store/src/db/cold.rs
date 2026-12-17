@@ -69,7 +69,6 @@ pub fn export_cold_year(snapshot: &Path, year: i32, output: &Path) -> Result<Col
         "expected archive snapshot schema {EXTENSIONS_VERSION}, got {version}"
     );
     tx.execute_batch(include_str!("cold.sql"))?;
-    tx.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
     tx.pragma_update(None, "user_version", COLD_SCHEMA_VERSION)?;
     tx.execute(
         "INSERT INTO cold_year (archive_uid, year, start_ts, end_ts)
@@ -95,22 +94,28 @@ pub fn export_cold_year(snapshot: &Path, year: i32, output: &Path) -> Result<Col
          FROM main.messages m CROSS JOIN source.message_raw r ON r.message_id = m.id",
         [],
     )?;
-    let attachments = tx.execute(
-        "INSERT INTO main.message_attachments
-         SELECT a.message_id, a.slot, a.role, a.quality, a.blob_sha256, a.thumb_sha256,
-                a.filename, a.duration_ms, a.width, a.height
-         FROM main.messages m CROSS JOIN source.message_attachments a ON a.message_id = m.id",
-        [],
-    )?;
+    // Copy parents first so foreign keys can be checked on insert. Deferred checks would
+    // rescan the growing destination attachment table for each blob inserted later.
     let blobs = tx.execute(
         "INSERT INTO main.blobs
          SELECT b.sha256, b.bytes, b.mime, b.media_kind, b.status, b.ocr_text, b.transcript_text,
                 b.transcript_segments_json, b.enrich_model, b.first_seen_ms, b.purged_ms, b.purge_reason
          FROM (
-             SELECT blob_sha256 AS sha FROM main.message_attachments WHERE blob_sha256 IS NOT NULL
+             SELECT a.blob_sha256 AS sha
+             FROM main.messages m CROSS JOIN source.message_attachments a ON a.message_id = m.id
+             WHERE a.blob_sha256 IS NOT NULL
              UNION
-             SELECT thumb_sha256 FROM main.message_attachments WHERE thumb_sha256 IS NOT NULL
+             SELECT a.thumb_sha256
+             FROM main.messages m CROSS JOIN source.message_attachments a ON a.message_id = m.id
+             WHERE a.thumb_sha256 IS NOT NULL
          ) refs CROSS JOIN source.blobs b ON b.sha256 = refs.sha",
+        [],
+    )?;
+    let attachments = tx.execute(
+        "INSERT INTO main.message_attachments
+         SELECT a.message_id, a.slot, a.role, a.quality, a.blob_sha256, a.thumb_sha256,
+                a.filename, a.duration_ms, a.width, a.height
+         FROM main.messages m CROSS JOIN source.message_attachments a ON a.message_id = m.id",
         [],
     )?;
     let tags = tx.execute(

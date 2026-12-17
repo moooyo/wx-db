@@ -164,6 +164,26 @@ fn cold_timeline_paginates_across_years_and_prefers_hot_rows() -> Result<()> {
 }
 
 #[test]
+fn missing_thumbnail_blob_does_not_publish_a_candidate() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    archive_snapshot(dir.path())?;
+    let snapshot = dir.path().join("source%?#.db");
+    let conn = Connection::open(&snapshot)?;
+    conn.execute_batch("PRAGMA foreign_keys = OFF; DELETE FROM blobs WHERE sha256 = 'thumb';")?;
+    drop(conn);
+
+    let output = dir.path().join("year-2024.db");
+    let err = export_cold_year(&snapshot, 2024, &output).unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<rusqlite::Error>(),
+        Some(rusqlite::Error::SqliteFailure(code, _))
+            if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY
+    ));
+    assert!(!output.exists());
+    Ok(())
+}
+
+#[test]
 fn invalid_snapshot_does_not_publish_a_candidate() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let snapshot = dir.path().join("invalid.db");
