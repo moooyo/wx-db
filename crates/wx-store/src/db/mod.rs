@@ -20,7 +20,7 @@ pub const SCHEMA_VERSION: i64 = 1;
 
 /// Default minimum blob size (10 KiB) eligible for automatic chat-image OCR and coverage metrics.
 pub const DEFAULT_OCR_MIN_BYTES: i64 = 10_240;
-const EXTENSIONS_VERSION: i64 = 9;
+const EXTENSIONS_VERSION: i64 = 10;
 const STALE_INCOMING_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
 mod maintenance;
@@ -33,7 +33,7 @@ mod tests;
 
 pub use types::*;
 pub use upserts::{is_group_room_id, parse_message_meta_rich};
-use schema::{ensure_extensions, SCHEMA};
+use schema::{ensure_extensions, INDEX_APPEND_SCHEMA, SCHEMA};
 use upserts::*;
 
 pub use wx_protocol::wire::now_ms;
@@ -177,6 +177,7 @@ impl ArchiveDb {
         let conn = Connection::open(paths.db_path())?;
         configure_conn(&conn, false)?;
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(INDEX_APPEND_SCHEMA)?;
         conn.pragma_update(None, "user_version", EXTENSIONS_VERSION)?;
 
         let meta = ArchiveMeta {
@@ -514,6 +515,7 @@ impl ArchiveDb {
         // 3. Apply each record monotonically (deferring unresolved article_refs until all
         //    messages in this batch have been inserted).
         let mut deferred_article_refs: Vec<(i64, String, i64)> = Vec::new();
+        let mut first_inserted_message = None::<i64>;
         for rec in records {
             match rec {
                 IngestRecord::Blob(b) => {
@@ -541,7 +543,10 @@ impl ArchiveDb {
                         stats.skipped_blocklisted += 1;
                         continue;
                     }
-                    upsert_message_tx(&tx, m, &blocked_blobs, now)?;
+                    if let Some(id) = upsert_message_tx(&tx, m, &blocked_blobs, now)? {
+                        first_inserted_message =
+                            Some(first_inserted_message.map_or(id, |first| first.min(id)));
+                    }
                     stats.messages_upserted += 1;
                 }
                 IngestRecord::Recall {
@@ -612,6 +617,15 @@ impl ArchiveDb {
                     stats.emoticons_upserted += 1;
                 }
             }
+        }
+
+        if let Some(first_id) = first_inserted_message {
+            tx.execute(
+                "INSERT INTO index_append (singleton, first_id) VALUES (1, ?1)
+                 ON CONFLICT(singleton) DO UPDATE SET first_id = excluded.first_id
+                 WHERE excluded.first_id < index_append.first_id",
+                [first_id],
+            )?;
         }
 
         for (article_id, ref_key, item_index) in deferred_article_refs {

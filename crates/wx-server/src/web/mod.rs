@@ -354,25 +354,15 @@ impl WebState {
     fn open(root: PathBuf, config: WebConfig) -> Result<Arc<Self>> {
         ArchiveDb::ensure_web_read_indexes(&root);
         let paths = ArchivePaths::new(&root);
-        // Drain any orphaned `index_dirty` rows left behind by a prior crash between SQLite
-        // commit and Tantivy commit (pure read-only check first; acquires write.lock only if dirty).
-        let needs_index_catchup = ArchiveDb::open_readonly(&root)
-            .ok()
-            .and_then(|ro| {
-                ro.conn()
-                    .query_row("SELECT EXISTS(SELECT 1 FROM index_dirty LIMIT 1)", [], |r| {
-                        r.get::<_, bool>(0)
-                    })
-                    .ok()
-            })
-            .unwrap_or(false);
-        if needs_index_catchup && paths.tantivy_link().exists() {
-            if let Ok(rw) = ArchiveDb::open(&root) {
-                let _ = search::sync_dirty(&rw);
+        let db = ArchiveDb::open_readonly(&root)?;
+        // Catch up before publishing the reader. A broken search index must not hide the archive.
+        if paths.tantivy_link().exists() && search::has_pending_messages(&db)? {
+            let catchup = ArchiveDb::open(&root).and_then(|rw| search::sync_dirty_opts(&rw, false));
+            if let Err(err) = catchup {
+                eprintln!("wx-db startup search catchup failed: {err:#}");
             }
         }
         let write_actor = WriteActor::spawn(root.clone())?;
-        let db = ArchiveDb::open_readonly(&root)?;
         let archive_uid = db.meta().archive_uid.clone();
         let search = SearchReader::open(&paths, &archive_uid).ok();
         let contacts = Arc::new(ContactIndex::load(db.conn())?);

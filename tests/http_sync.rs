@@ -84,6 +84,30 @@ fn make_event(id: i64, text: &str, blob: Option<&[u8]>) -> RealtimeEvent {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_publishes_pending_appends_without_dirty_rows() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    {
+        let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+        search::ensure_index_dir(db.paths(), &db.meta().archive_uid)?;
+        db.ingest_batch(&[make_event(1, "restartprobe", None).record])?;
+        let dirty: i64 = db
+            .conn()
+            .query_row("SELECT count(*) FROM index_dirty", [], |r| r.get(0))?;
+        assert_eq!(dirty, 0);
+    }
+    let (addr, handle) = spawn_server(tmp.path().to_path_buf(), None, None).await?;
+    let hit: serde_json::Value = reqwest::get(format!("http://{addr}/api/search?q=restartprobe"))
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(hit["total"], 1);
+    handle.abort();
+    let _ = handle.await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sync_token_isolation_and_fail_closed_when_unset() -> Result<()> {
     // 1. Server with only WX_DB_API_TOKEN (no WX_DB_SYNC_TOKEN) must fail closed on /api/sync/* (503).
     let tmp1 = tempfile::tempdir()?;

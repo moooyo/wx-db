@@ -384,9 +384,7 @@ impl ArchiveDb {
         let statements: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM statements", [], |r| r.get(0))?;
-        let index_dirty: i64 =
-            self.conn
-                .query_row("SELECT COUNT(*) FROM index_dirty", [], |r| r.get(0))?;
+        let index_dirty = crate::search::pending_message_count(self)?;
         let moments: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM moments", [], |r| r.get(0))

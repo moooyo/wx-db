@@ -791,7 +791,7 @@ pub(super) fn upsert_message_tx(
     m: &MessageInput,
     blocked_blobs: &BTreeSet<String>,
     now: i64,
-) -> Result<i64> {
+) -> Result<Option<i64>> {
     const MSG_SELECT_BY_KEY: &str = "SELECT id, msg_key, source_key, server_id, sender, outgoing, \
         msg_type, sub_type, sent_ts, sort_seq, recalled, text, reply_to_key, forwarded_json, meta_json, raw_json \
         FROM messages WHERE msg_key = ?1";
@@ -837,6 +837,7 @@ pub(super) fn upsert_message_tx(
         .recall_target_server_id
         .or_else(|| extract_recall_newmsgid(m.msg_type, &m.raw_json, &resolved_text));
 
+    let inserted = existing.is_none();
     let (msg_id, search_dirty) = if let Some(old) = existing {
         let incoming_is_recall = m.recalled
             || (!matches!(old.msg_type, 10000 | 10002) && matches!(m.msg_type, 10000 | 10002))
@@ -1034,14 +1035,14 @@ pub(super) fn upsert_message_tx(
             )?;
             stmt.execute(params![msg_id, compressed])?;
         }
-        (msg_id, true)
+        (msg_id, false)
     };
 
     let mut attachment_search_changed = false;
     for att in &m.attachments {
         attachment_search_changed |= upsert_attachment_tx(tx, msg_id, att, blocked_blobs)?;
     }
-    if search_dirty || attachment_search_changed {
+    if !inserted && (search_dirty || attachment_search_changed) {
         enqueue_dirty_tx(tx, "message", msg_id, "upsert")?;
     }
 
@@ -1050,7 +1051,7 @@ pub(super) fn upsert_message_tx(
         let _ = mark_recalled_by_server_id_tx(tx, &m.room_id, target_srv, now)?;
     }
 
-    Ok(msg_id)
+    Ok(inserted.then_some(msg_id))
 }
 
 pub(super) fn mark_recalled_by_server_id_tx(

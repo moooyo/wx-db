@@ -75,7 +75,7 @@ flowchart LR
 Mac-to-Linux HTTPS/2 delivery guarantees crash safety and zero steady-state disk writes on Mac:
 
 1. **Deduplication-Before-Spillover & Blob Upload**: Clients query `POST /api/sync/blobs/missing` with candidate SHA-256 digests before uploading or spilling to disk so already-archived blobs are dropped in RAM and never retransmitted or written locally. Small missing blobs (`<= 16 MiB` total) inline directly into `POST /api/sync/ingest-stream`; larger blobs (`> 16 MiB`) automatically switch to resumable 8 MiB chunked uploads (`POST /api/sync/uploads` -> `PATCH` with `X-Upload-Offset` & `X-Chunk-Sha256` -> `POST .../complete`).
-2. **Batched Object Persistence & Atomic Record Commit**: `POST /api/sync/ingest-stream` (framed `B / R / E` binary stream) and `POST /api/sync/batch` (JSONL with optional Zstd compression) stage and verify blobs outside `write.lock`, install newly arrived objects through `BatchSyncTracker` (using a single `syncfs(2)` durability barrier on Linux for multi-file batches instead of `2 * N` serial `fsync`s), refuse partial commits if a stream truncates before `E\n`, and hand validated records to the Single-Writer Actor. The actor commits SQLite, queues `index_dirty` rows for coalesced Tantivy flushing, and refreshes Web read caches. Local disk spool batches are deleted only after HTTP `200 OK`.
+2. **Batched Object Persistence & Atomic Record Commit**: `POST /api/sync/ingest-stream` (framed `B / R / E` binary stream) and `POST /api/sync/batch` (JSONL with optional Zstd compression) stage and verify blobs outside `write.lock`, install newly arrived objects through `BatchSyncTracker` (using a single `syncfs(2)` durability barrier on Linux for multi-file batches instead of `2 * N` serial `fsync`s), refuse partial commits if a stream truncates before `E\n`, and hand validated records to the Single-Writer Actor. The actor commits SQLite, records the pending append range and individual mutations for coalesced Tantivy flushing, and refreshes Web read caches. Local disk spool batches are deleted only after HTTP `200 OK`.
 
 ---
 
@@ -107,7 +107,8 @@ All tables use SQLite `STRICT` typing and foreign keys referencing `blobs(sha256
 - `meta` — singleton archive identity (`archive_uid`, `account`, `schema_ver`, `created_ms`).
 - `blobs` — content-addressed object inventory (`sha256`, `bytes`, `mime`, `media_kind`, `status` in `missing | present | purged`, `ocr_text`, `transcript_text`, `transcript_segments_json`, `enrich_model`, `first_seen_ms`, `purged_ms`, `purge_reason`).
 - `purge_blocklist` — one-way SHA-256 anti-resurrection hashes keyed by `(entity_kind, key_hash)`.
-- `index_dirty` — transactional dirty queue `(entity_kind, entity_id, op)` drained into Tantivy.
+- `index_append` — one transactional cursor for newly appended messages, acknowledged only after Tantivy commits.
+- `index_dirty` — transactional queue for individual message updates and deletes.
 - `entity_tags` — the sole tag store for messages, articles, and Moments. Reads and search indexing use these rows; `tags_json` in API responses is generated on read. Schema v9 leaves obsolete inline tag columns untouched in existing archives to avoid rewriting the message table.
 
 ### Contacts, Groups & Sessions

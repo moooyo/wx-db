@@ -439,6 +439,11 @@ CREATE VIRTUAL TABLE moments_fts USING fts5(
 "#;
 
 
+pub(super) const INDEX_APPEND_SCHEMA: &str = "CREATE TABLE index_append (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    first_id  INTEGER NOT NULL
+) STRICT;";
+
 pub(super) fn ensure_extensions(conn: &mut Connection) -> Result<()> {
     let cur_ver: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if cur_ver >= EXTENSIONS_VERSION {
@@ -492,6 +497,12 @@ pub(super) fn ensure_extensions(conn: &mut Connection) -> Result<()> {
         // v6 already populated entity_tags. Do not DROP COLUMN here: SQLite would rewrite
         // every row, including the message table. The obsolete columns are no longer used.
         conn.pragma_update(None, "user_version", 9)?;
+    }
+    if cur_ver < 10 {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(INDEX_APPEND_SCHEMA)?;
+        tx.pragma_update(None, "user_version", 10)?;
+        tx.commit()?;
     }
     Ok(())
 }

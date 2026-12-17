@@ -383,6 +383,7 @@ mod sysmsg_tests {
              INSERT INTO moments (tid, author, posted_ts, raw_xml, updated_ms)
              VALUES ('moment', 'alice', 1, '', 1);
              INSERT INTO entity_tags VALUES ('message', 1, 'realtag');
+             DROP TABLE index_append;
              PRAGMA user_version = 8;",
         )?;
         drop(db);
@@ -1683,6 +1684,7 @@ mod sysmsg_tests {
             "DROP TABLE article_assets;
              DROP TABLE moment_media;
              DROP TABLE entity_tags;
+             DROP TABLE index_append;
              PRAGMA user_version = 3;",
         )?;
         drop(db);

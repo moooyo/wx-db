@@ -211,86 +211,135 @@ pub fn resolve_active_dir(paths: &ArchivePaths) -> Result<PathBuf> {
 const INDEX_CHUNK_SIZE: usize = 50_000;
 const SQL_IN_CHUNK_SIZE: usize = 500;
 
-/// Drain all rows from `index_dirty` into Tantivy incrementally in bounded chunks (caller holds `write.lock`),
-/// running full multi-band segment compaction.
+/// Whether a flush has new messages or mutations to publish.
+pub fn has_pending_messages(db: &ArchiveDb) -> Result<bool> {
+    Ok(db.conn().query_row(
+        "SELECT EXISTS(SELECT 1 FROM index_dirty)
+             OR EXISTS(SELECT 1 FROM index_append)",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// Count pending message identities without double-counting edits to pending appends.
+pub(crate) fn pending_message_count(db: &ArchiveDb) -> Result<i64> {
+    Ok(db.conn().query_row(
+        "SELECT (SELECT COUNT(*) FROM messages WHERE id >= (SELECT first_id FROM index_append))
+              + (SELECT COUNT(*) FROM index_dirty d
+                 WHERE d.entity_kind = 'message'
+                   AND (NOT EXISTS (SELECT 1 FROM index_append WHERE first_id <= d.entity_id)
+                        OR NOT EXISTS (SELECT 1 FROM messages WHERE id = d.entity_id)))",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// Publish pending appends and mutations in bounded chunks (caller holds `write.lock`).
 pub fn sync_dirty(db: &ArchiveDb) -> Result<usize> {
     sync_dirty_opts(db, true)
 }
 
-/// Drain all rows from `index_dirty` into Tantivy using a lightweight single-thread incremental
-/// writer (15 MiB heap, no `IndexReader` open/reload). When `run_heavy_compaction` is false,
-/// only Band 0 tiny-segment compaction runs so synchronous HTTP flushes stay fast.
+/// Publish pending messages with the lightweight incremental writer. Live flushes limit
+/// compaction to small segments; explicit maintenance can use the full compaction policy.
 pub fn sync_dirty_opts(db: &ArchiveDb, run_heavy_compaction: bool) -> Result<usize> {
-    let epoch = &db.meta().archive_uid;
-    let dir = ensure_index_dir(db.paths(), epoch)?;
-    sync_dirty_into_dir(db, &dir, run_heavy_compaction)
+    let dir = ensure_index_dir(db.paths(), &db.meta().archive_uid)?;
+    sync_pending_into_dir(db, &dir, run_heavy_compaction, None)
 }
 
-fn sync_dirty_into_dir(db: &ArchiveDb, dir: &Path, run_heavy_compaction: bool) -> Result<usize> {
-    let epoch = &db.meta().archive_uid;
-    let mut total_processed = 0usize;
-
+/// For a staged rebuild, the appended prefix was already scanned and pending mutations must
+/// survive until the directory swap. For a live flush, acknowledge each durable commit.
+fn sync_pending_into_dir(
+    db: &ArchiveDb,
+    dir: &Path,
+    run_heavy_compaction: bool,
+    staged_through: Option<i64>,
+) -> Result<usize> {
+    let mut total_processed = 0;
+    let mut after = 0i64;
+    let first_id: Option<i64> = db
+        .conn()
+        .query_row(
+            "SELECT first_id FROM index_append WHERE singleton = 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let append_after = staged_through.unwrap_or(0);
     loop {
-        let dirty: Vec<(String, i64, String)> = {
-            let mut stmt = db.conn().prepare(
-                "SELECT entity_kind, entity_id, op FROM index_dirty
-                 ORDER BY entity_kind, entity_id
-                 LIMIT ?1",
+        let ids: Vec<i64> = {
+            // Bound each input before merging so SQLite never sorts the entire pending suffix.
+            let mut stmt = db.conn().prepare_cached(
+                "SELECT entity_id FROM (
+                     SELECT entity_id FROM index_dirty
+                     WHERE entity_kind = 'message' AND entity_id > ?1
+                     ORDER BY entity_id LIMIT ?4
+                 )
+                 UNION
+                 SELECT id FROM (
+                     SELECT id FROM messages WHERE id >= ?2 AND id > ?3
+                     ORDER BY id LIMIT ?4
+                 )
+                 ORDER BY 1 LIMIT ?4",
             )?;
-            let rows = stmt
-                .query_map([INDEX_CHUNK_SIZE as i64], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            rows
+            let rows = stmt.query_map(
+                params![
+                    after,
+                    staged_through.map(|_| 1).or(first_id),
+                    after.max(append_after),
+                    INDEX_CHUNK_SIZE as i64
+                ],
+                |r| r.get(0),
+            )?;
+            rows.collect::<rusqlite::Result<_>>()?
         };
-        if dirty.is_empty() {
-            break;
-        }
-
-        let mut msg_upsert_ids = Vec::new();
-        let mut msg_deletes = Vec::new();
-
-        for (kind, id, op) in &dirty {
-            match (kind.as_str(), op.as_str()) {
-                ("message", "delete") => msg_deletes.push(*id as u64),
-                ("message", _) => msg_upsert_ids.push(*id),
-                _ => {}
+        let Some(&last_id) = ids.last() else { break };
+        // A purged tail ID can be reused by SQLite before the next flush. Reconcile current
+        // existence instead of treating an older delete record as authoritative.
+        let mut loaded = load_message_docs_by_ids(db, &ids)?;
+        let mut upserts = Vec::with_capacity(loaded.len());
+        let mut deletes = Vec::new();
+        for id in &ids {
+            if let Some(doc) = loaded.remove(id) {
+                upserts.push(doc);
+            } else {
+                deletes.push(*id as u64);
             }
         }
-
-        let mut msg_upserts = Vec::with_capacity(msg_upsert_ids.len());
-        if !msg_upsert_ids.is_empty() {
-            let mut loaded = load_message_docs_by_ids(db, &msg_upsert_ids)?;
-            for id in msg_upsert_ids {
-                if let Some(doc) = loaded.remove(&id) {
-                    msg_upserts.push(doc);
+        let mut idx = Lexical::open_incremental(&dir.join("messages"), &db.meta().archive_uid)?;
+        let next_seq = idx.seq() + 1;
+        idx.apply(&upserts, &deletes, next_seq)?;
+        if staged_through.is_none() {
+            let tx = db.conn().unchecked_transaction()?;
+            tx.execute(
+                "DELETE FROM index_dirty WHERE entity_kind = 'message' AND entity_id <= ?1",
+                [last_id],
+            )?;
+            if first_id.is_some_and(|first| last_id >= first) {
+                let next: Option<i64> = tx.query_row(
+                    "SELECT MIN(id) FROM messages WHERE id > ?1",
+                    [last_id],
+                    |r| r.get(0),
+                )?;
+                if let Some(next) = next {
+                    tx.execute(
+                        "UPDATE index_append SET first_id = ?1 WHERE singleton = 1",
+                        [next],
+                    )?;
                 } else {
-                    msg_deletes.push(id as u64);
+                    tx.execute("DELETE FROM index_append WHERE singleton = 1", [])?;
                 }
             }
+            tx.commit()?;
         }
-
-        if !msg_upserts.is_empty() || !msg_deletes.is_empty() {
-            let mut idx = Lexical::open_incremental(&dir.join("messages"), epoch)?;
-            let next_seq = idx.seq() + 1;
-            idx.apply(&msg_upserts, &msg_deletes, next_seq)?;
-            let _ = idx.compact_small_segments(run_heavy_compaction)?;
-        }
-
-        // Remove processed chunk inside a single transaction.
-        let tx = db.conn().unchecked_transaction()?;
-        {
-            let mut del =
-                tx.prepare("DELETE FROM index_dirty WHERE entity_kind = ?1 AND entity_id = ?2")?;
-            for (kind, id, _) in &dirty {
-                del.execute(params![kind, id])?;
-            }
-        }
-        tx.commit()?;
-        total_processed += dirty.len();
+        let _ = idx.compact_small_segments(run_heavy_compaction)?;
+        after = last_id;
+        total_processed += ids.len();
     }
-
+    if staged_through.is_none() && first_id.is_some_and(|first| after < first) {
+        // Every remaining append was removed before it could be indexed.
+        db.conn()
+            .execute("DELETE FROM index_append WHERE singleton = 1", [])?;
+    }
     Ok(total_processed)
 }
 
@@ -303,7 +352,7 @@ pub fn rebuild(db: &ArchiveDb) -> Result<RebuildReport> {
     fs::create_dir_all(&views)?;
     let stamp = format!("tantivy-{}-{}", now_ms(), std::process::id());
     let staging = views.join(&stamp);
-    let messages_indexed = build_staging_from_db(db, &staging)?;
+    let messages_indexed = build_staging_from_db(db, &staging, i64::MAX)?;
     let (articles_indexed, moments_indexed) = db.rebuild_sqlite_fts()?;
     finalize_rebuild_swap(db, &views, &stamp)?;
     Ok(RebuildReport {
@@ -344,7 +393,7 @@ pub fn rebuild_stage_readonly(root: &Path) -> Result<StagedRebuild> {
     let snap_msg_max: i64 = ro
         .conn()
         .query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |r| r.get(0))?;
-    let counts = build_staging_from_db(&ro, &staging);
+    let counts = build_staging_from_db(&ro, &staging, snap_msg_max);
     let messages_indexed = match counts {
         Ok(c) => c,
         Err(e) => {
@@ -369,7 +418,7 @@ pub fn rebuild_stage_readonly(root: &Path) -> Result<StagedRebuild> {
 pub fn rebuild_finalize_commit(rw: &ArchiveDb, mut staged: StagedRebuild) -> Result<RebuildReport> {
     let epoch = rw.meta().archive_uid.clone();
     let cur_seq = read_active_messages_seq(rw.paths(), &epoch);
-    let _ = sync_dirty_into_dir(rw, &staged.staging, false)?;
+    let _ = sync_pending_into_dir(rw, &staged.staging, false, Some(staged.snap_msg_max))?;
     if cur_seq != staged.old_msg_seq {
         replay_concurrent_deltas(rw, &staged.staging, staged.snap_msg_max, staged.snap_wall_ms)?;
     }
@@ -413,31 +462,31 @@ fn replay_concurrent_deltas(
     snap_msg_max: i64,
     snap_wall_ms: i64,
 ) -> Result<()> {
-    let epoch = &db.meta().archive_uid;
-    let msg_ids: Vec<i64> = {
-        let mut st = db.conn().prepare(
-            "SELECT id FROM messages WHERE id > ?1 OR updated_ms >= ?2 ORDER BY id",
-        )?;
-        let out = st
-            .query_map(params![snap_msg_max, snap_wall_ms], |r| r.get(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        out
-    };
-    if !msg_ids.is_empty() {
-        let mut idx = Lexical::open_incremental(&staging.join("messages"), epoch)?;
-        for chunk in msg_ids.chunks(INDEX_CHUNK_SIZE) {
-            let mut loaded = load_message_docs_by_ids(db, chunk)?;
-            let docs: Vec<Document> = chunk.iter().filter_map(|id| loaded.remove(id)).collect();
-            if !docs.is_empty() {
-                let next_seq = idx.seq() + 1;
-                idx.apply(&docs, &[], next_seq)?;
-            }
-        }
+    let mut after = 0;
+    while after < snap_msg_max {
+        let ids = {
+            let mut stmt = db.conn().prepare_cached(
+                "SELECT id FROM messages WHERE id > ?1 AND id <= ?2 AND updated_ms >= ?3
+                 ORDER BY id LIMIT ?4",
+            )?;
+            let rows = stmt.query_map(
+                params![after, snap_msg_max, snap_wall_ms, INDEX_CHUNK_SIZE as i64],
+                |r| r.get::<_, i64>(0),
+            )?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let Some(&last_id) = ids.last() else { break };
+        after = last_id;
+        let mut loaded = load_message_docs_by_ids(db, &ids)?;
+        let docs: Vec<Document> = ids.iter().filter_map(|id| loaded.remove(id)).collect();
+        let mut idx = Lexical::open_incremental(&staging.join("messages"), &db.meta().archive_uid)?;
+        let next_seq = idx.seq() + 1;
+        idx.apply(&docs, &[], next_seq)?;
     }
     Ok(())
 }
 
-fn build_staging_from_db(db: &ArchiveDb, staging: &Path) -> Result<u64> {
+fn build_staging_from_db(db: &ArchiveDb, staging: &Path, through: i64) -> Result<u64> {
     let epoch = &db.meta().archive_uid;
     fs::create_dir_all(staging.join("messages"))?;
 
@@ -456,7 +505,8 @@ fn build_staging_from_db(db: &ArchiveDb, staging: &Path) -> Result<u64> {
     let mut last_id = 0i64;
     let mut chunk_docs = Vec::with_capacity(INDEX_CHUNK_SIZE);
     loop {
-        let next_last = load_message_docs_chunk(db, last_id, INDEX_CHUNK_SIZE, &mut chunk_docs)?;
+        let next_last =
+            load_message_docs_chunk(db, last_id, through, INDEX_CHUNK_SIZE, &mut chunk_docs)?;
         let Some(new_last) = next_last else {
             break;
         };
@@ -486,7 +536,10 @@ fn build_staging_from_db(db: &ArchiveDb, staging: &Path) -> Result<u64> {
 fn finalize_rebuild_swap(db: &ArchiveDb, views: &Path, stamp: &str) -> Result<()> {
     // Atomically swap symlink `views/tantivy -> <stamp>`.
     atomic_swap_symlink(&db.paths().tantivy_link(), Path::new(stamp))?;
-    db.conn().execute("DELETE FROM index_dirty", [])?;
+    let tx = db.conn().unchecked_transaction()?;
+    tx.execute("DELETE FROM index_dirty", [])?;
+    tx.execute("DELETE FROM index_append", [])?;
+    tx.commit()?;
 
     // Clean up older `views/tantivy-*` directories.
     if let Ok(entries) = fs::read_dir(views) {
@@ -1194,6 +1247,7 @@ struct AttDocPart {
 fn load_message_docs_chunk(
     db: &ArchiveDb,
     after_id: i64,
+    through: i64,
     limit: usize,
     out: &mut Vec<Document>,
 ) -> Result<Option<i64>> {
@@ -1202,12 +1256,12 @@ fn load_message_docs_chunk(
         let mut stmt = db.conn().prepare(
             "SELECT id, room_id, sender, sent_ts, sort_seq, text, forwarded_json, note, updated_ms
              FROM messages
-             WHERE id > ?1
+             WHERE id > ?1 AND id <= ?2
              ORDER BY id
-             LIMIT ?2",
+             LIMIT ?3",
         )?;
         let rows = stmt
-            .query_map(params![after_id, limit as i64], |r| {
+            .query_map(params![after_id, through, limit as i64], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     MsgDocRow {
@@ -2057,30 +2111,108 @@ mod tests {
     use super::*;
     use crate::db::{IngestRecord, MessageInput};
 
+    fn message(id: i64, text: &str) -> IngestRecord {
+        IngestRecord::Message(MessageInput {
+            msg_key: format!("srv:room:{id}"),
+            source_key: None,
+            room_id: "room".into(),
+            sender: "alice".into(),
+            server_id: Some(id),
+            msg_type: 1,
+            sub_type: 0,
+            sent_ts: id,
+            sort_seq: id,
+            outgoing: false,
+            recalled: false,
+            text: text.into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![],
+        })
+    }
+
+    fn hit_count(db: &ArchiveDb, text: &str) -> Result<usize> {
+        Ok(search_messages(
+            db,
+            &MessageSearchQuery {
+                text: text.into(),
+                skip_facets: true,
+                ..Default::default()
+            },
+        )?
+        .total)
+    }
+
+    #[test]
+    fn appends_use_one_cursor_and_replay_after_a_committed_index_write() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(dir.path(), "owner")?;
+        db.ingest_batch(&[message(1, "alpha"), message(2, "beta")])?;
+        db.ingest_batch(&[message(3, "gamma")])?;
+        let dirty: i64 = db
+            .conn()
+            .query_row("SELECT count(*) FROM index_dirty", [], |r| r.get(0))?;
+        let first: i64 = db
+            .conn()
+            .query_row("SELECT first_id FROM index_append", [], |r| r.get(0))?;
+        assert_eq!((dirty, first), (0, 1));
+        db.set_annotation("message", 1, None, Some(&["blue".into()]))?;
+        assert_eq!(db.status_summary()?.index_dirty, 3);
+
+        let target = ensure_index_dir(db.paths(), &db.meta().archive_uid)?;
+        {
+            let mut idx =
+                Lexical::open_incremental(&target.join("messages"), &db.meta().archive_uid)?;
+            let docs = load_message_docs_by_ids(&db, &[1])?;
+            // Simulate interruption after the first index commit but before the SQLite cursor update.
+            idx.apply(std::slice::from_ref(&docs[&1]), &[], 1)?;
+        }
+        drop(db);
+        let db = ArchiveDb::open(dir.path())?;
+        assert!(has_pending_messages(&db)?);
+        assert_eq!(sync_dirty(&db)?, 3);
+        assert_eq!(hit_count(&db, "alpha")?, 1);
+        assert_eq!(hit_count(&db, "blue")?, 1);
+        assert_eq!(hit_count(&db, "gamma")?, 1);
+        assert!(!has_pending_messages(&db)?);
+        Ok(())
+    }
+
+    #[test]
+    fn appended_messages_survive_rowid_reuse_and_staged_rebuild() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(dir.path(), "owner")?;
+        db.ingest_batch(&[message(1, "discarded")])?;
+        sync_dirty(&db)?;
+        db.purge_record("message", 1, false, false)?;
+        db.ingest_batch(&[message(2, "replacement")])?;
+        // SQLite reuses the deleted maximum ID; process its earlier delete and append together.
+        assert_eq!(db.get_message_by_id(1)?.unwrap().server_id, Some(2));
+        assert_eq!(sync_dirty(&db)?, 1);
+        assert_eq!(hit_count(&db, "discarded")?, 0);
+        assert_eq!(hit_count(&db, "replacement")?, 1);
+        drop(db);
+
+        let stage = rebuild_stage_readonly(dir.path())?;
+        let mut db = ArchiveDb::open(dir.path())?;
+        db.ingest_batch(&[message(3, "arrived")])?;
+        // The live flush clears its cursor while the staged index is still waiting to publish.
+        sync_dirty(&db)?;
+        let report = rebuild_finalize_commit(&db, stage)?;
+        assert_eq!(report.messages_indexed, 2);
+        assert_eq!(hit_count(&db, "arrived")?, 1);
+        assert!(!has_pending_messages(&db)?);
+        Ok(())
+    }
+
     #[test]
     fn rebuild_lock_free_streams_readonly_and_swaps_atomically() -> Result<()> {
         let dir = tempfile::tempdir()?;
         {
             let mut db = ArchiveDb::init(dir.path(), "owner")?;
-            db.ingest_batch(&[IngestRecord::Message(MessageInput {
-                msg_key: "srv:room_lf:1".into(),
-                source_key: None,
-                room_id: "room_lf".into(),
-                sender: "wxid_alice".into(),
-                server_id: Some(1),
-                msg_type: 1,
-                sub_type: 0,
-                sent_ts: 1_700_000_000,
-                sort_seq: 1,
-                outgoing: false,
-                recalled: false,
-                text: "lock_free_rebuild_probe".into(),
-                reply_to_key: None,
-                forwarded_json: None,
-                recall_target_server_id: None,
-                raw_json: "{}".into(),
-                attachments: vec![],
-            })])?;
+            db.ingest_batch(&[message(1, "lock_free_rebuild_probe")])?;
         }
 
         let rep = rebuild_lock_free(dir.path())?;
