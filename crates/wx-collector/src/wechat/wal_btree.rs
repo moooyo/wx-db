@@ -12,22 +12,17 @@
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     fs::File,
-    io::{BufReader, Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Instant, UNIX_EPOCH},
 };
 
 use anyhow::{bail, ensure, Context, Result};
-use wx_sqlcipher_vfs::{
-    parse_wal_header, scan_committed_wal, verify_wal_frame, WalFrameCheck, SQLITE_HEADER,
-    WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE,
-};
+use wx_sqlcipher_vfs::{scan_committed_wal, wal_page_offset, WalCursor, SQLITE_HEADER};
 
 use crate::wechat::crypto::{decrypt_page, DerivedKeyCache, PAGE_SIZE, SALT_SIZE};
 
-const WAL_FRAME_SIZE: usize = WAL_FRAME_HEADER_SIZE + PAGE_SIZE;
-const WAL_READ_BUF_BYTES: usize = 64 * 1024;
 const PAGE_CACHE_CAPACITY: usize = 256;
 const IDLE_REUSE_PEEK_MS: u128 = 2_000;
 const MAX_OVERFLOW_HOPS: usize = 4096;
@@ -158,10 +153,8 @@ pub struct WalDbReader {
     db_stamp: Option<FileStamp>,
     wal_stamp: Option<FileStamp>,
     last_idle_peek: Instant,
-    wal_salt: Option<([u8; 4], [u8; 4])>,
-    wal_big_endian_cksum: bool,
-    last_frame_cksum: (u32, u32),
-    last_committed_frame: usize,
+    /// File identity and cursor captured together at the last successful poll.
+    wal_cursor: (u64, WalCursor),
     /// Compact index of latest committed WAL frames (`1-based pgno -> 0-based frame_idx`).
     /// Keeps memory tiny (8B/page) instead of caching every 4 KiB WAL page in RAM.
     wal_frame_index: HashMap<u32, usize>,
@@ -245,10 +238,7 @@ impl WalDbReader {
             wal_file: None,
             crypto,
             usable_size,
-            wal_salt: None,
-            wal_big_endian_cksum: false,
-            last_frame_cksum: (0, 0),
-            last_committed_frame: 0,
+            wal_cursor: (0, WalCursor::default()),
             wal_frame_index: HashMap::new(),
             page_cache: HashMap::new(),
             page_cache_clock: 0,
@@ -330,7 +320,7 @@ impl WalDbReader {
                 // stamps so the next poll retries cleanly with a checkpoint reset.
                 self.db_stamp = None;
                 self.wal_stamp = None;
-                self.reset_wal_cursor();
+                self.wal_cursor.1.reset();
                 return Err(err);
             }
             return Ok(());
@@ -376,47 +366,13 @@ impl WalDbReader {
     pub fn poll_commits(&mut self) -> Result<Vec<WalCommit>> {
         let cur_db = file_stamp(&self.db_path);
         let cur_wal = file_stamp(&self.wal_path);
-        if cur_wal == self.wal_stamp && cur_db == self.db_stamp {
-            // Guard against SQLite same-size WAL reuse (PASSIVE/RESTART checkpoint) occurring
-            // within the same filesystem mtime tick: peek 32B WAL header + 24B next frame header
-            // via the kept-open WAL handle at most once every 2s while idle.
-            let mut reuse_detected = false;
-            if self.last_idle_peek.elapsed().as_millis() >= IDLE_REUSE_PEEK_MS {
-                self.last_idle_peek = Instant::now();
-                if let Some(ws) = cur_wal {
-                    if ws.size >= WAL_HEADER_SIZE as u64 {
-                        let expected_salt = self.wal_salt;
-                        let next_pos = (WAL_HEADER_SIZE
-                            + self.last_committed_frame * WAL_FRAME_SIZE)
-                            as u64;
-                        if let Some(wf) = self.ensure_wal_file(ws.ino) {
-                            let mut hdr = [0u8; WAL_HEADER_SIZE];
-                            if wf.seek(SeekFrom::Start(0)).is_ok()
-                                && wf.read_exact(&mut hdr).is_ok()
-                            {
-                                let s1: [u8; 4] = hdr[16..20].try_into().unwrap();
-                                let s2: [u8; 4] = hdr[20..24].try_into().unwrap();
-                                if expected_salt != Some((s1, s2)) {
-                                    reuse_detected = true;
-                                } else if next_pos + WAL_FRAME_HEADER_SIZE as u64 <= ws.size
-                                    && wf.seek(SeekFrom::Start(next_pos)).is_ok()
-                                {
-                                    let mut fh = [0u8; WAL_FRAME_HEADER_SIZE];
-                                    if wf.read_exact(&mut fh).is_ok()
-                                        && fh[8..12] == s1
-                                        && fh[12..16] == s2
-                                    {
-                                        reuse_detected = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if !reuse_detected {
-                return Ok(Vec::new());
-            }
+        // Recheck the WAL periodically even with unchanged metadata: SQLite can reuse a
+        // same-size WAL within one filesystem timestamp tick after a RESTART checkpoint.
+        if cur_wal == self.wal_stamp
+            && cur_db == self.db_stamp
+            && self.last_idle_peek.elapsed().as_millis() < IDLE_REUSE_PEEK_MS
+        {
+            return Ok(Vec::new());
         }
 
         let db_changed = cur_db != self.db_stamp;
@@ -432,153 +388,60 @@ impl WalDbReader {
         self.wal_stamp = cur_wal;
         self.last_idle_peek = Instant::now();
 
-        let Some(ws) = cur_wal else {
-            // WAL removed after checkpoint.
-            let was_active = self.wal_salt.is_some() || self.last_committed_frame > 0;
-            self.wal_file = None;
-            self.reset_wal_cursor();
-            if was_active || db_changed {
-                return Ok(vec![WalCommit {
-                    changed_pages: BTreeSet::new(),
-                    checkpoint_reset: true,
-                    pages: HashMap::new(),
-                }]);
-            }
-            return Ok(Vec::new());
-        };
-
-        if ws.size < WAL_HEADER_SIZE as u64 {
-            let was_active = self.wal_salt.is_some() || self.last_committed_frame > 0;
-            self.reset_wal_cursor();
-            if was_active || db_changed {
-                return Ok(vec![WalCommit {
-                    changed_pages: BTreeSet::new(),
-                    checkpoint_reset: true,
-                    pages: HashMap::new(),
-                }]);
-            }
-            return Ok(Vec::new());
-        }
-
-        let mut hdr = [0u8; WAL_HEADER_SIZE];
-        {
-            let Some(wf) = self.ensure_wal_file(ws.ino) else {
-                return Ok(Vec::new());
+        let mut commits = Vec::new();
+        let reset = if let Some(ws) = cur_wal {
+            // Stage cursor and page payloads together, so a failed poll cannot skip commits.
+            let (ino, previous) = self.wal_cursor;
+            let had_generation = previous.has_generation();
+            let replaced = ino != ws.ino && had_generation;
+            let mut cursor = if replaced {
+                WalCursor::default()
+            } else {
+                previous
             };
-            if wf.seek(SeekFrom::Start(0)).is_err() || wf.read_exact(&mut hdr).is_err() {
-                return Ok(Vec::new());
-            }
-        }
-        let wal_hdr = match parse_wal_header(&hdr) {
-            Ok(Some(h)) => h,
-            Ok(None) => return Ok(Vec::new()),
-            Err(_) => {
-                // WAL header is mid-reset by writer; retry next tick.
+            let crypto = self.crypto;
+            let Some(wal) = self.ensure_wal_file(ws.ino) else {
                 self.wal_stamp = None;
                 return Ok(Vec::new());
+            };
+            let poll = cursor.poll(
+                wal,
+                PAGE_SIZE,
+                |pgno, raw| Ok(Arc::new(decrypt_with_crypto(crypto, pgno - 1, raw.try_into()?)?)),
+                |commit| {
+                    let pages = std::mem::take(&mut commit.pages);
+                    commits.push(WalCommit {
+                        changed_pages: pages.keys().copied().collect(),
+                        checkpoint_reset: false,
+                        pages,
+                    });
+                },
+            );
+            if poll.as_ref().map_or(true, |result| result.retry) {
+                self.wal_stamp = None;
             }
+            let poll = poll?;
+            if poll.retry && !cursor.has_generation() {
+                return Ok(Vec::new());
+            }
+            self.wal_cursor = (ws.ino, cursor);
+            poll.reset || replaced || (db_changed && !had_generation)
+        } else {
+            self.wal_file = None;
+            self.wal_cursor.1.reset() || db_changed
         };
 
-        let new_salt = (wal_hdr.salt1, wal_hdr.salt2);
-
-        let mut checkpoint_reset = false;
-        let total_frames = ((ws.size as usize) - WAL_HEADER_SIZE) / WAL_FRAME_SIZE;
-        if self.wal_salt != Some(new_salt) || total_frames < self.last_committed_frame {
-            checkpoint_reset = self.wal_salt.is_some() || db_changed;
-            self.wal_salt = Some(new_salt);
-            self.wal_big_endian_cksum = wal_hdr.big_endian_cksum;
-            self.last_frame_cksum = wal_hdr.checksum;
-            self.last_committed_frame = 0;
-        }
-
-        if total_frames <= self.last_committed_frame {
-            if checkpoint_reset {
-                return Ok(vec![WalCommit {
+        if reset {
+            if let Some(first) = commits.first_mut() {
+                first.checkpoint_reset = true;
+            } else {
+                commits.push(WalCommit {
                     changed_pages: BTreeSet::new(),
                     checkpoint_reset: true,
                     pages: HashMap::new(),
-                }]);
-            }
-            return Ok(Vec::new());
-        }
-
-        let start_frame = self.last_committed_frame;
-        let seek_pos = (WAL_HEADER_SIZE + start_frame * WAL_FRAME_SIZE) as u64;
-        let crypto = self.crypto;
-
-        let mut commits: Vec<WalCommit> = Vec::new();
-        let mut pending_pages: HashMap<u32, (usize, Arc<[u8; PAGE_SIZE]>)> = HashMap::new();
-        let mut pending_changed: BTreeSet<u32> = BTreeSet::new();
-        let mut running_cksum = self.last_frame_cksum;
-        let mut committed_frame = start_frame;
-        let mut committed_cksum = running_cksum;
-        let mut first_commit_carries_reset = checkpoint_reset;
-        let mut clear_stamp_for_retry = false;
-
-        let mut frame_buf = vec![0u8; WAL_FRAME_SIZE];
-        if let Some(wf) = self.ensure_wal_file(ws.ino) {
-            if wf.seek(SeekFrom::Start(seek_pos)).is_err() {
-                return Ok(Vec::new());
-            }
-            let mut buffered = BufReader::with_capacity(WAL_READ_BUF_BYTES, wf);
-            for frame_idx in start_frame..total_frames {
-                if buffered.read_exact(&mut frame_buf).is_err() {
-                    clear_stamp_for_retry = true;
-                    break;
-                }
-                let meta = match verify_wal_frame(&frame_buf, &wal_hdr, running_cksum) {
-                    WalFrameCheck::Valid(m) => m,
-                    WalFrameCheck::SaltMismatch => break,
-                    WalFrameCheck::ChecksumMismatch => {
-                        clear_stamp_for_retry = true;
-                        break;
-                    }
-                };
-                running_cksum = meta.checksum;
-
-                if meta.pgno == 0 {
-                    continue;
-                }
-                let raw_page: &[u8; PAGE_SIZE] = frame_buf[WAL_FRAME_HEADER_SIZE..WAL_FRAME_SIZE]
-                    .try_into()
-                    .unwrap();
-                let plain = match decrypt_with_crypto(crypto, meta.pgno - 1, raw_page) {
-                    Ok(p) => Arc::new(p),
-                    Err(_) => {
-                        clear_stamp_for_retry = true;
-                        break;
-                    }
-                };
-                pending_pages.insert(meta.pgno, (frame_idx, plain));
-                pending_changed.insert(meta.pgno);
-
-                if meta.commit_size > 0 {
-                    committed_frame = frame_idx + 1;
-                    committed_cksum = running_cksum;
-                    commits.push(WalCommit {
-                        changed_pages: std::mem::take(&mut pending_changed),
-                        checkpoint_reset: first_commit_carries_reset,
-                        pages: std::mem::take(&mut pending_pages),
-                    });
-                    first_commit_carries_reset = false;
-                }
+                });
             }
         }
-
-        if clear_stamp_for_retry {
-            self.wal_stamp = None;
-        }
-        self.last_committed_frame = committed_frame;
-        self.last_frame_cksum = committed_cksum;
-
-        if commits.is_empty() && checkpoint_reset {
-            commits.push(WalCommit {
-                changed_pages: BTreeSet::new(),
-                checkpoint_reset: true,
-                pages: HashMap::new(),
-            });
-        }
-
         Ok(commits)
     }
 
@@ -594,8 +457,7 @@ impl WalDbReader {
 
         let crypto = self.crypto;
         if let Some(&frame_idx) = self.wal_frame_index.get(&pgno) {
-            let offset = (WAL_HEADER_SIZE + frame_idx * WAL_FRAME_SIZE + WAL_FRAME_HEADER_SIZE)
-                as u64;
+            let offset = wal_page_offset(frame_idx, PAGE_SIZE);
             let ino = self.wal_stamp.map(|s| s.ino).unwrap_or(0);
             let wal_res: Result<[u8; PAGE_SIZE]> = (|| {
                 let wf = self.ensure_wal_file(ino).ok_or_else(|| {
@@ -797,7 +659,7 @@ impl WalDbReader {
         let Some(ws) = cur_wal else {
             return Ok(());
         };
-        if ws.size < WAL_HEADER_SIZE as u64 {
+        if ws.size < wx_sqlcipher_vfs::WAL_HEADER_SIZE as u64 {
             return Ok(());
         }
         let Some(wf) = self.ensure_wal_file(ws.ino) else {
@@ -805,10 +667,7 @@ impl WalDbReader {
         };
         match scan_committed_wal(wf, PAGE_SIZE) {
             Ok(Some(idx)) => {
-                self.wal_salt = Some((idx.header.salt1, idx.header.salt2));
-                self.wal_big_endian_cksum = idx.header.big_endian_cksum;
-                self.last_committed_frame = idx.committed_frames;
-                self.last_frame_cksum = idx.committed_cksum;
+                self.wal_cursor = (ws.ino, idx.cursor);
                 self.wal_frame_index = idx.page_frames;
             }
             Ok(None) => {}
@@ -817,12 +676,6 @@ impl WalDbReader {
             }
         }
         Ok(())
-    }
-
-    fn reset_wal_cursor(&mut self) {
-        self.wal_salt = None;
-        self.last_committed_frame = 0;
-        self.last_frame_cksum = (0, 0);
     }
 
     fn insert_page_cache(&mut self, pgno: u32, page: Arc<[u8; PAGE_SIZE]>) {
@@ -1336,7 +1189,7 @@ mod tests {
     use super::*;
     use crate::wechat::crypto::{create_reserved_sqlite_db, encrypt_page};
     use rusqlite::Connection;
-    use wx_sqlcipher_vfs::wal_checksum;
+    use wx_sqlcipher_vfs::{wal_checksum, WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE};
 
     #[test]
     fn tails_plaintext_sqlite_wal_commits_in_order_including_overflow_and_recall() -> Result<()> {
