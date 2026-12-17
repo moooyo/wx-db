@@ -263,6 +263,8 @@ pub enum ServerCmd {
         #[arg(long)]
         vacuum: bool,
     },
+    /// Merge eligible existing message index segments without reindexing messages.
+    CompactIndex,
     /// Rebuild `views/tantivy` offline and atomically swap the active symlink.
     Rebuild,
     /// Re-parse existing archived rich XML messages (stickers, video channels, mini-programs, etc.) into readable text.
@@ -705,6 +707,11 @@ pub async fn dispatch(root: &Path, cmd: ServerCmd) -> Result<()> {
             let rep = db.purge_record(&kind, id, block_rescan, vacuum)?;
             let indexed = search::sync_dirty(&db)?;
             print_json(&serde_json::json!({ "purge": rep, "indexed_dirty": indexed }))
+        }
+        ServerCmd::CompactIndex => {
+            let db = ArchiveDb::open(root)?;
+            let merged_segments = search::compact_message_index(&db)?;
+            print_json(&serde_json::json!({ "merged_segments": merged_segments }))
         }
         ServerCmd::Rebuild => {
             let rep = search::rebuild_lock_free(root)?;

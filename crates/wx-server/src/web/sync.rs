@@ -569,7 +569,7 @@ async fn commit_sync_records(
             };
             let indexed = if !no_index && !records.is_empty() {
                 if st_w.should_flush_search_now(records_len, force_flush) {
-                    let n = search::sync_dirty_opts(db, false)?;
+                    let n = search::sync_dirty(db)?;
                     st_w.mark_search_flushed();
                     n
                 } else {

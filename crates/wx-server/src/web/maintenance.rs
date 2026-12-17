@@ -370,18 +370,24 @@ pub(super) async fn api_admin_flush_index(State(st): State<Arc<WebState>>) -> Re
     let res = st
         .write_actor
         .run(move |db| {
-            let n = search::sync_dirty_opts(db, true)?;
+            let indexed = search::sync_dirty(db)?;
             st_w.mark_search_flushed();
-            Ok(n)
+            let merged_segments = search::compact_message_index(db)?;
+            Ok((indexed, merged_segments))
         })
         .await;
     match res {
-        Ok(indexed) => {
-            MaintenanceRegistry::finish(&st, "flush-index", started, indexed > 0, None).await;
-            if indexed > 0 {
+        Ok((indexed, merged_segments)) => {
+            let changed = indexed > 0 || merged_segments > 0;
+            MaintenanceRegistry::finish(&st, "flush-index", started, changed, None).await;
+            if changed {
                 st.after_write(true).await;
             }
-            Json(serde_json::json!({ "indexed_dirty": indexed })).into_response()
+            Json(serde_json::json!({
+                "indexed_dirty": indexed,
+                "merged_segments": merged_segments,
+            }))
+            .into_response()
         }
         Err(e) => {
             MaintenanceRegistry::finish(&st, "flush-index", started, false, Some(format!("{e:#}")))

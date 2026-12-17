@@ -234,16 +234,18 @@ pub(crate) fn pending_message_count(db: &ArchiveDb) -> Result<i64> {
     )?)
 }
 
-/// Publish pending appends and mutations in bounded chunks (caller holds `write.lock`).
+/// Publish pending messages and combine only tiny segments (caller holds `write.lock`).
 pub fn sync_dirty(db: &ArchiveDb) -> Result<usize> {
-    sync_dirty_opts(db, true)
+    let dir = ensure_index_dir(db.paths(), &db.meta().archive_uid)?;
+    sync_pending_into_dir(db, &dir, None)
 }
 
-/// Publish pending messages with the lightweight incremental writer. Live flushes limit
-/// compaction to small segments; explicit maintenance can use the full compaction policy.
-pub fn sync_dirty_opts(db: &ArchiveDb, run_heavy_compaction: bool) -> Result<usize> {
-    let dir = ensure_index_dir(db.paths(), &db.meta().archive_uid)?;
-    sync_pending_into_dir(db, &dir, run_heavy_compaction, None)
+/// Run one full compaction pass over the active message index without rewriting base segments.
+/// Can run with no pending messages. The caller holds `write.lock`.
+pub fn compact_message_index(db: &ArchiveDb) -> Result<usize> {
+    let dir = resolve_active_dir(db.paths())?;
+    let mut writer = Lexical::open_incremental(&dir.join("messages"), &db.meta().archive_uid)?;
+    writer.compact_small_segments(true)
 }
 
 /// For a staged rebuild, the appended prefix was already scanned and pending mutations must
@@ -251,7 +253,6 @@ pub fn sync_dirty_opts(db: &ArchiveDb, run_heavy_compaction: bool) -> Result<usi
 fn sync_pending_into_dir(
     db: &ArchiveDb,
     dir: &Path,
-    run_heavy_compaction: bool,
     staged_through: Option<i64>,
 ) -> Result<usize> {
     let mut total_processed = 0;
@@ -331,7 +332,9 @@ fn sync_pending_into_dir(
             }
             tx.commit()?;
         }
-        let _ = idx.compact_small_segments(run_heavy_compaction)?;
+        if staged_through.is_none() {
+            let _ = idx.compact_small_segments(false)?;
+        }
         after = last_id;
         total_processed += ids.len();
     }
@@ -418,7 +421,7 @@ pub fn rebuild_stage_readonly(root: &Path) -> Result<StagedRebuild> {
 pub fn rebuild_finalize_commit(rw: &ArchiveDb, mut staged: StagedRebuild) -> Result<RebuildReport> {
     let epoch = rw.meta().archive_uid.clone();
     let cur_seq = read_active_messages_seq(rw.paths(), &epoch);
-    let _ = sync_pending_into_dir(rw, &staged.staging, false, Some(staged.snap_msg_max))?;
+    let _ = sync_pending_into_dir(rw, &staged.staging, Some(staged.snap_msg_max))?;
     if cur_seq != staged.old_msg_seq {
         replay_concurrent_deltas(rw, &staged.staging, staged.snap_msg_max, staged.snap_wall_ms)?;
     }
@@ -2143,6 +2146,34 @@ mod tests {
             },
         )?
         .total)
+    }
+
+    #[test]
+    fn routine_sync_leaves_larger_merges_for_explicit_maintenance() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(dir.path(), "owner")?;
+        for batch in 0..32 {
+            let records: Vec<_> = (1..=40)
+                .map(|n| message(batch * 40 + n, "compaction probe"))
+                .collect();
+            db.ingest_batch(&records)?;
+            assert_eq!(sync_dirty(&db)?, 40);
+        }
+        assert!(!has_pending_messages(&db)?);
+        let index = resolve_active_dir(db.paths())?.join("messages");
+        let segment_count = || -> Result<usize> {
+            Ok(tantivy::Index::open_in_dir(&index)?.searchable_segment_metas()?.len())
+        };
+        let epoch = &db.meta().archive_uid;
+        let sequence = LexicalReadOnly::open(&index, epoch)?.seq();
+        assert_eq!(segment_count()?, 32);
+        assert_eq!(hit_count(&db, "compaction")?, 1_280);
+        assert_eq!(compact_message_index(&db)?, 32);
+        assert_eq!(segment_count()?, 1);
+        assert_eq!(LexicalReadOnly::open(&index, epoch)?.seq(), sequence);
+        assert_eq!(hit_count(&db, "compaction")?, 1_280);
+        assert_eq!(compact_message_index(&db)?, 0);
+        Ok(())
     }
 
     #[test]

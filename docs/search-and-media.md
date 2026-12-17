@@ -31,8 +31,8 @@ Directly reuses the proven `src/lexical/{analyzer,collector,schema}.rs` implemen
   - `--same-image` (`same_image=true`) verifies that all positive OCR clauses match inside the **same** attachment blob rather than across two unrelated images on the same message, failing explicitly above the bounded candidate limit instead of returning partial counts.
 
 ### Incremental Updates & Rebuild
-- Every `ingest`, `fetch-articles`, `enrich`, note/tag edit, or `purge-*` appends `(entity_kind, entity_id, op)` to `index_dirty` in the same `archive.db` transaction.
-- At the end of the command (still under `write.lock`), `wx-db` applies delete-by-key + re-add for dirty rows, commits Tantivy, and deletes the processed rows from `index_dirty`.
+- New messages share a durable `index_append` cursor; searchable changes to existing messages and deletions use `index_dirty`. Both are recorded in the archive transaction and acknowledged after Tantivy commits.
+- Routine publishing, including CLI ingest and enrichment, combines only tiny segments (fewer than 32 documents). To run a full compaction pass independently of pending writes, use `wx-db compact-index` with the web service stopped, or call the authenticated `POST /api/admin/maintenance/flush-index` while it runs. The admin endpoint publishes pending messages and then compacts, even if the queue was empty. Existing large base segments are excluded from the merge policy.
 - Full `wx-db rebuild` builds into a sibling directory `views/tantivy-<ts>/`, verifies document counts against `archive.db`, atomically replaces the symlink `views/tantivy` via `rename()` (since POSIX `rename()` cannot atomically overwrite a non-empty directory), and removes the previous directory. `wx-db web` checks the symlink target on queries and runs a lightweight 60-second periodic `reload()` so deleted Tantivy segments release disk space promptly even while idle.
 
 ---

@@ -872,6 +872,7 @@ async fn zstd_ingest_stream_and_admin_maintenance_endpoints() -> Result<()> {
         .json()
         .await?;
     assert!(flush_resp["indexed_dirty"].as_u64().unwrap_or(0) >= 1);
+    assert_eq!(flush_resp["merged_segments"], 0);
 
     let search_hits: serde_json::Value = client
         .get(format!("{base_url}/api/search?q=zstd_stream_searchable_needle"))

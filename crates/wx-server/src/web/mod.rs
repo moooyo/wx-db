@@ -357,7 +357,7 @@ impl WebState {
         let db = ArchiveDb::open_readonly(&root)?;
         // Catch up before publishing the reader. A broken search index must not hide the archive.
         if paths.tantivy_link().exists() && search::has_pending_messages(&db)? {
-            let catchup = ArchiveDb::open(&root).and_then(|rw| search::sync_dirty_opts(&rw, false));
+            let catchup = ArchiveDb::open(&root).and_then(|rw| search::sync_dirty(&rw));
             if let Err(err) = catchup {
                 eprintln!("wx-db startup search catchup failed: {err:#}");
             }
@@ -930,7 +930,7 @@ fn build_router_and_state(root: PathBuf, config: WebConfig) -> Result<(Router, A
                         // Live coalesced flush runs Band 0 micro-segment compaction only to avoid
                         // multi-band LSM write amplification on active archives; heavy compaction
                         // runs on explicit `flush-index` / maintenance.
-                        let n = search::sync_dirty_opts(db, false)?;
+                        let n = search::sync_dirty(db)?;
                         flusher_w.mark_search_flushed();
                         Ok(n)
                     })
@@ -1218,7 +1218,7 @@ pub async fn serve(
         match state
             .write_actor
             .run(move |db| {
-                let n = search::sync_dirty_opts(db, false)?;
+                let n = search::sync_dirty(db)?;
                 st_flush.mark_search_flushed();
                 Ok(n)
             })
