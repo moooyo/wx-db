@@ -120,7 +120,21 @@ Because `wx-db` supports genuine owner deletion across both primary storage and 
 
 ---
 
-## 5. Offloaded Production Docker Builds & Deployment
+## 5. Cold Year Candidates
+
+Export one UTC year from an existing, standalone SQLite archive snapshot at the current schema version. Use a restored backup or a snapshot you already have; do not point this command at a live WAL database. The source is opened read-only, and the command does not create another full archive snapshot.
+
+```sh
+wx-db export-cold-year --year 2024 --snapshot /path/to/snapshot.db --output /private/staging/year-2024.db
+```
+
+The command writes only the selected year's messages and their dependent rows (compressed originals, attachments, referenced blob metadata, tags, and article links). Nonpositive timestamps are omitted. Blob bytes remain in `objects/`. The command builds the timeline index once, publishes the completed candidate read-only without replacing an existing file, and prints row counts and file size as JSON. Leave disk space for the candidate and SQLite's temporary work.
+
+A candidate is an independent private copy, not an active shard. Keep it outside the managed archive: the service, Restic job, and purge commands do not track it. No data is moved out of the hot database. Activation requires cross-shard reads and a cutover that preserves stable message identities, late updates, blob reference checks, and permanent deletion.
+
+---
+
+## 6. Offloaded Production Docker Builds & Deployment
 
 Production runtime hosts should **never** run `cargo build --release` or `docker compose build` directly: Rust release builds cause sharp RAM/CPU spikes and heavy Docker layer/build-cache churn on production disks.
 

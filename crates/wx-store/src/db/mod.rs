@@ -23,6 +23,7 @@ pub const DEFAULT_OCR_MIN_BYTES: i64 = 10_240;
 const EXTENSIONS_VERSION: i64 = 10;
 const STALE_INCOMING_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
+mod cold;
 mod maintenance;
 mod queries;
 mod schema;
@@ -31,6 +32,7 @@ mod upserts;
 #[cfg(test)]
 mod tests;
 
+pub use cold::{export_cold_year, ColdYearReport};
 pub use types::*;
 pub use upserts::{is_group_room_id, parse_message_meta_rich};
 use schema::{ensure_extensions, INDEX_APPEND_SCHEMA, SCHEMA};

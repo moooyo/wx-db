@@ -213,6 +213,17 @@ pub enum ServerCmd {
         #[arg(long)]
         corrupt_exclude: Option<PathBuf>,
     },
+    /// Copy one UTC year of messages from a SQLite snapshot into a read-only candidate database.
+    ExportColdYear {
+        #[arg(long)]
+        year: i32,
+        /// Existing standalone SQLite archive snapshot (not the live archive.db).
+        #[arg(long)]
+        snapshot: PathBuf,
+        /// New SQLite file to create; existing files are not replaced.
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Verify SHA-256 integrity of every present blob in `objects/`.
     Verify,
     /// Replace a missing or damaged blob with a verified copy from backup.
@@ -607,6 +618,11 @@ pub async fn dispatch(root: &Path, cmd: ServerCmd) -> Result<()> {
                 print_json(&rep)
             }
         }
+        ServerCmd::ExportColdYear {
+            year,
+            snapshot,
+            output,
+        } => print_json(&crate::db::export_cold_year(&snapshot, year, &output)?),
         ServerCmd::Verify => {
             let rep = objects::verify_all_lock_free(root)?;
             print_json(&rep)?;
