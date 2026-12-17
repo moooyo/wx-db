@@ -1,0 +1,1497 @@
+use super::*;
+
+mod sysmsg_tests {
+    use super::*;
+
+    #[test]
+    fn reparse_only_system_repairs_sysmsgtemplate_revokemsgcontent_and_wxid_placeholders() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+
+        // Seed contact for $wxid_...$ resolution
+        db.ingest_batch(&[IngestRecord::Contact(ContactInput {
+            handle: "wxid_alice01".into(),
+            kind: "person".into(),
+            nickname: Some("Alice".into()),
+            ..Default::default()
+        })])?;
+
+        // Seed broken legacy 10002 sysmsgtemplate + revokemsgcontent + 10000 hongbao wxid notice + normal text msg
+        let raw_tmpl = serde_json::json!({
+            "content": r#"<sysmsg type="sysmsgtemplate"><sysmsgtemplate><content_template type="tmpl_type_profile"><plain><![CDATA[]]></plain><template><![CDATA["$username$"修改群名为“$remark$”]]></template><link_list><link name="username" type="link_profile"><memberlist><member><username><![CDATA[wxid_alice01]]></username><nickname><![CDATA[Alice]]></nickname></member></memberlist></link><link name="remark" type="link_plain"><plain><![CDATA[已结算]]></plain></link></link_list></content_template></sysmsgtemplate></sysmsg>"#
+        })
+        .to_string();
+        let raw_revoke = serde_json::json!({
+            "content": r#"<sysmsg type="revokemsgcontent"><revokemsgcontent><link><isRead>1</isRead><scene>revokemsgcontent</scene><stringContent>&quot;Alice&quot; 撤回了一条消息</stringContent></link><text>&quot;Alice&quot; 撤回了一条消息</text></revokemsgcontent></sysmsg>"#
+        })
+        .to_string();
+        let raw_hongbao = serde_json::json!({
+            "content": r#"<img src="SystemMessages_HongbaoIcon.png"/> 你领取了$wxid_alice01$的<_wc_custom_link_ href="weixin://hb">红包</_wc_custom_link_>"#
+        })
+        .to_string();
+
+        // Insert directly with old broken texts to simulate pre-fix archive rows
+        db.conn().execute(
+            "INSERT INTO messages (msg_key, room_id, sender, msg_type, sub_type, sent_ts, sort_seq, outgoing, recalled, text, raw_json, updated_ms)
+             VALUES ('m1', '100@chatroom', '100@chatroom', 10002, 0, 1000, 1, 0, 0, '\"$username$\"修改群名为“$remark$” wxid_alice01 Alice 已结算', ?1, 1000)",
+            [&raw_tmpl],
+        )?;
+        db.conn().execute(
+            "INSERT INTO messages (msg_key, room_id, sender, msg_type, sub_type, sent_ts, sort_seq, outgoing, recalled, text, raw_json, updated_ms)
+             VALUES ('m2', '100@chatroom', '100@chatroom', 10002, 0, 1001, 2, 0, 0, '1revokemsgcontent\"Alice\" 撤回了一条消息\"Alice\" 撤回了一条消息', ?1, 1001)",
+            [&raw_revoke],
+        )?;
+        db.conn().execute(
+            "INSERT INTO messages (msg_key, room_id, sender, msg_type, sub_type, sent_ts, sort_seq, outgoing, recalled, text, raw_json, updated_ms)
+             VALUES ('m3', '100@chatroom', '100@chatroom', 10000, 0, 1002, 3, 0, 0, '你领取了$wxid_alice01$的红包', ?1, 1002)",
+            [&raw_hongbao],
+        )?;
+
+        let updated = db.reparse_existing_messages_scoped(ReparseScope::OnlySystem)?;
+        assert_eq!(updated, 3);
+
+        let t1: String = db
+            .conn()
+            .query_row("SELECT text FROM messages WHERE msg_key = 'm1'", [], |r| r.get(0))?;
+        let t2: String = db
+            .conn()
+            .query_row("SELECT text FROM messages WHERE msg_key = 'm2'", [], |r| r.get(0))?;
+        let t3: String = db
+            .conn()
+            .query_row("SELECT text FROM messages WHERE msg_key = 'm3'", [], |r| r.get(0))?;
+        assert_eq!(t1, "\"Alice\"修改群名为“已结算”");
+        assert_eq!(t2, "\"Alice\" 撤回了一条消息");
+        assert_eq!(t3, "你领取了Alice的红包");
+        Ok(())
+    }
+
+    #[test]
+    fn cross_shard_source_key_collision_never_overwrites_or_poisons_ingest() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+
+        // 1. Insert shard-0 message with colliding legacy source_key.
+        db.ingest_batch(&[IngestRecord::Message(MessageInput {
+            msg_key: "srv:roomA:100001".into(),
+            source_key: Some("b1:roomA:1".into()),
+            room_id: "roomA".into(),
+            sender: "alice".into(),
+            server_id: Some(100001),
+            msg_type: 1,
+            sub_type: 0,
+            sent_ts: 1_700_000_001,
+            sort_seq: 1,
+            outgoing: false,
+            recalled: false,
+            text: "shard 0 original message".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{\"v\":1}".into(),
+            attachments: vec![],
+        })])?;
+
+        // 2. Insert a DIFFERENT server message that collides on the same source_key:
+        //    must NOT overwrite 100001 and must NOT fail UNIQUE(source_key).
+        db.ingest_batch(&[IngestRecord::Message(MessageInput {
+            msg_key: "srv:roomA:200001".into(),
+            source_key: Some("b1:roomA:1".into()),
+            room_id: "roomA".into(),
+            sender: "bob".into(),
+            server_id: Some(200001),
+            msg_type: 1,
+            sub_type: 0,
+            sent_ts: 1_700_000_002,
+            sort_seq: 2,
+            outgoing: false,
+            recalled: false,
+            text: "shard 1 distinct message".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{\"v\":2}".into(),
+            attachments: vec![],
+        })])?;
+
+        // 3. Re-ingesting 200001 (which already exists by msg_key) with the colliding source_key
+        //    must ALSO succeed without triggering UNIQUE poison-pill.
+        db.ingest_batch(&[IngestRecord::Message(MessageInput {
+            msg_key: "srv:roomA:200001".into(),
+            source_key: Some("b1:roomA:1".into()),
+            room_id: "roomA".into(),
+            sender: "bob".into(),
+            server_id: Some(200001),
+            msg_type: 1,
+            sub_type: 0,
+            sent_ts: 1_700_000_002,
+            sort_seq: 2,
+            outgoing: false,
+            recalled: false,
+            text: "shard 1 distinct message".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{\"v\":2}".into(),
+            attachments: vec![],
+        })])?;
+
+        let count: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+        assert_eq!(count, 2, "both distinct server messages must survive");
+        let t1: String = db.conn().query_row(
+            "SELECT text FROM messages WHERE msg_key = 'srv:roomA:100001'",
+            [],
+            |r| r.get(0),
+        )?;
+        let t2: String = db.conn().query_row(
+            "SELECT text FROM messages WHERE msg_key = 'srv:roomA:200001'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(t1, "shard 0 original message");
+        assert_eq!(t2, "shard 1 distinct message");
+        Ok(())
+    }
+
+    #[test]
+    fn moment_rescan_preserves_archived_media_blob_sha256() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+
+        let sha1 = objects::sha256_bytes(b"moment-img-1");
+        let sha2 = objects::sha256_bytes(b"moment-vid-2");
+        let initial_media = serde_json::json!([
+            {
+                "kind": "image",
+                "md5": "abc123",
+                "url": "https://example.invalid/1.jpg",
+                "blob_sha256": sha1
+            },
+            {
+                "kind": "video",
+                "md5": "def456",
+                "url": "https://example.invalid/2.mp4",
+                "blob_sha256": sha2
+            }
+        ])
+        .to_string();
+
+        db.ingest_batch(&[IngestRecord::Moment(MomentInput {
+            tid: "sns_1".into(),
+            author: "alice".into(),
+            posted_ts: 1_700_000_100,
+            text: "hello moments".into(),
+            location: None,
+            link_title: None,
+            link_url: None,
+            media_json: Some(initial_media),
+            likes_json: None,
+            comments_json: None,
+            raw_xml: "<xml/>".into(),
+        })])?;
+
+        // Later rescan after WeChat evicted local cache/*/Sns/: blob_sha256 is absent/null.
+        let evicted_media = serde_json::json!([
+            {
+                "kind": "image",
+                "md5": "abc123",
+                "url": "https://example.invalid/1.jpg"
+            },
+            {
+                "kind": "video",
+                "md5": "def456",
+                "url": "https://example.invalid/2.mp4"
+            }
+        ])
+        .to_string();
+
+        db.ingest_batch(&[IngestRecord::Moment(MomentInput {
+            tid: "sns_1".into(),
+            author: "alice".into(),
+            posted_ts: 1_700_000_100,
+            text: "hello moments".into(),
+            location: None,
+            link_title: None,
+            link_url: None,
+            media_json: Some(evicted_media),
+            likes_json: Some("[{\"username\":\"bob\",\"nickname\":\"Bob\"}]".into()),
+            comments_json: None,
+            raw_xml: "<xml/>".into(),
+        })])?;
+
+        let saved_media: String = db.conn().query_row(
+            "SELECT media_json FROM moments WHERE tid = 'sns_1'",
+            [],
+            |r| r.get(0),
+        )?;
+        let parsed: Vec<serde_json::Value> = serde_json::from_str(&saved_media)?;
+        assert_eq!(parsed[0]["blob_sha256"], sha1);
+        assert_eq!(parsed[1]["blob_sha256"], sha2);
+        Ok(())
+    }
+
+    #[test]
+    fn identical_reingest_is_zero_write_and_enqueues_no_dirty_index_rows() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+
+        let batch = vec![
+            IngestRecord::Contact(ContactInput {
+                handle: "wxid_bob".into(),
+                kind: "person".into(),
+                nickname: Some("Bob".into()),
+                ..Default::default()
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "srv:wxid_bob:42".into(),
+                source_key: Some("b1:message_0.db:wxid_bob:1".into()),
+                room_id: "wxid_bob".into(),
+                sender: "wxid_bob".into(),
+                server_id: Some(42),
+                msg_type: 1,
+                sub_type: 0,
+                sent_ts: 1_700_000_050,
+                sort_seq: 100,
+                outgoing: false,
+                recalled: false,
+                text: "unchanged hello".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{\"k\":1}".into(),
+                attachments: vec![],
+            }),
+            IngestRecord::Moment(MomentInput {
+                tid: "sns_same".into(),
+                author: "wxid_bob".into(),
+                posted_ts: 1_700_000_060,
+                text: "same moment".into(),
+                location: None,
+                link_title: None,
+                link_url: None,
+                media_json: None,
+                likes_json: None,
+                comments_json: None,
+                raw_xml: "<m/>".into(),
+            }),
+            IngestRecord::Article(ArticleInput {
+                canonical_key: "mp:1:2:1".into(),
+                publisher_id: "gh_pub".into(),
+                publisher_name: Some("Pub".into()),
+                title: Some("Title".into()),
+                author: None,
+                published_ts: Some(1_700_000_070),
+                canonical_url: "https://mp.weixin.qq.com/s/test".into(),
+                capture_state: "pending".into(),
+                html_sha256: None,
+                body_text: String::new(),
+                assets: BTreeMap::new(),
+                force: false,
+                ref_msg_key: None,
+                ref_item_index: 0,
+            }),
+        ];
+
+        db.ingest_batch(&batch)?;
+        // Drain index_dirty to simulate completed search sync.
+        db.conn().execute("DELETE FROM index_dirty", [])?;
+
+        let changes_before = db.conn().total_changes();
+        let state_before = db.load_local_state()?;
+
+        // Re-ingest the exact same batch: must execute 0 SQLite row mutations and 0 dirty enqueues.
+        db.ingest_batch(&batch)?;
+        assert_eq!(
+            db.conn().total_changes(),
+            changes_before,
+            "identical re-ingest must perform zero SQLite row writes"
+        );
+        let dirty_count: i64 =
+            db.conn()
+                .query_row("SELECT COUNT(*) FROM index_dirty", [], |r| r.get(0))?;
+        assert_eq!(dirty_count, 0, "identical re-ingest must not enqueue index_dirty");
+        assert_eq!(
+            db.load_local_state()?.last_ingest_ms,
+            state_before.last_ingest_ms,
+            "no-op ingest must not rewrite local_state.json"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn article_before_message_in_same_batch_resolves_article_refs() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+
+        db.ingest_batch(&[
+            IngestRecord::Article(ArticleInput {
+                canonical_key: "mp:biz:99:1".into(),
+                publisher_id: "gh_pub".into(),
+                publisher_name: Some("Pub".into()),
+                title: Some("Article First".into()),
+                author: None,
+                published_ts: Some(1_700_000_070),
+                canonical_url: "https://mp.weixin.qq.com/s/first".into(),
+                capture_state: "pending".into(),
+                html_sha256: None,
+                body_text: String::new(),
+                assets: BTreeMap::new(),
+                force: false,
+                ref_msg_key: Some("srv:gh_pub:777".into()),
+                ref_item_index: 0,
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "srv:gh_pub:777".into(),
+                source_key: Some("b1:biz_message_0.db:gh_pub:1".into()),
+                room_id: "gh_pub".into(),
+                sender: "gh_pub".into(),
+                server_id: Some(777),
+                msg_type: 49,
+                sub_type: 0,
+                sent_ts: 1_700_000_070,
+                sort_seq: 1,
+                outgoing: false,
+                recalled: false,
+                text: "Article First".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![],
+            }),
+        ])?;
+
+        let refs: i64 =
+            db.conn()
+                .query_row("SELECT COUNT(*) FROM article_refs", [], |r| r.get(0))?;
+        assert_eq!(
+            refs, 1,
+            "deferred article_refs must link article to message in same batch"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn synthesizes_unnamed_group_and_system_box_titles_and_repairs_malformed() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+
+        db.ingest_batch(&[
+            IngestRecord::Contact(ContactInput {
+                handle: "wxid_a".into(),
+                kind: "person".into(),
+                nickname: Some("Alice".into()),
+                ..Default::default()
+            }),
+            IngestRecord::Contact(ContactInput {
+                handle: "wxid_b".into(),
+                kind: "person".into(),
+                nickname: Some("Bob".into()),
+                ..Default::default()
+            }),
+            IngestRecord::RoomMembers(RoomMembersInput {
+                room_id: "555@chatroom".into(),
+                members: vec![
+                    ("wxid_a".into(), Some("Alice".into())),
+                    ("wxid_b".into(), Some("Bob".into())),
+                ],
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "m_grp".into(),
+                source_key: None,
+                room_id: "555@chatroom".into(),
+                sender: "wxid_a".into(),
+                server_id: Some(1),
+                msg_type: 1,
+                sub_type: 0,
+                sent_ts: 1000,
+                sort_seq: 1,
+                outgoing: false,
+                recalled: false,
+                text: "hi".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![],
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "m_box".into(),
+                source_key: None,
+                room_id: "brandservicebox@hardcode".into(),
+                sender: "brandservicebox@hardcode".into(),
+                server_id: Some(2),
+                msg_type: 1,
+                sub_type: 0,
+                sent_ts: 1001,
+                sort_seq: 2,
+                outgoing: false,
+                recalled: false,
+                text: "notice".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![],
+            }),
+        ])?;
+
+        let (_, rooms) = db.list_rooms_page(None, false, 0, 20)?;
+        let grp = rooms.iter().find(|r| r.room_id == "555@chatroom").unwrap();
+        assert_eq!(grp.title, "Alice、Bob");
+        assert_eq!(grp.kind, "group");
+        let box_room = rooms
+            .iter()
+            .find(|r| r.room_id == "brandservicebox@hardcode")
+            .unwrap();
+        assert_eq!(box_room.title, "服务号");
+        assert_eq!(box_room.kind, "service");
+
+        // Malformed HTML link message repaired by ReparseScope::OnlyMalformed
+        let raw_link = serde_json::json!({
+            "content": r#"<msg><appmsg><title>通知</title><des><![CDATA[<a href="https://example.com">查看详情</a>]]></des><type>5</type></appmsg></msg>"#
+        })
+        .to_string();
+        db.conn().execute(
+            "INSERT INTO messages (msg_key, room_id, sender, msg_type, sub_type, sent_ts, sort_seq, outgoing, recalled, text, raw_json, updated_ms)
+             VALUES ('m_mal', '555@chatroom', 'wxid_a', 49, 5, 1002, 3, 0, 0, '[链接] 通知 — <a href=\"https://example.com\">查看详情</a>', ?1, 1002)",
+            [&raw_link],
+        )?;
+        let reparsed = db.reparse_existing_messages_scoped(ReparseScope::OnlyMalformed)?;
+        assert_eq!(reparsed, 1);
+        let cleaned: String = db
+            .conn()
+            .query_row("SELECT text FROM messages WHERE msg_key = 'm_mal'", [], |r| r.get(0))?;
+        assert_eq!(cleaned, "[链接] 通知 — 查看详情");
+        Ok(())
+    }
+
+    #[test]
+    fn media_upgrade_shell_before_main_message_backfills_sent_ts_and_room_stats() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+
+        // 1. Out-of-order MediaUpgrade arrives first with sent_ts = 0, sort_seq = 0.
+        db.ingest_batch(&[IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_m2:555".into(),
+            source_key: Some("b1:message_0.db:room_m2:10".into()),
+            room_id: "room_m2".into(),
+            sender: String::new(),
+            server_id: Some(555),
+            msg_type: 3,
+            sub_type: 0,
+            sent_ts: 0,
+            sort_seq: 0,
+            outgoing: false,
+            recalled: false,
+            text: String::new(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![],
+        })])?;
+
+        // 2. Real message arrives afterwards -> must backfill sent_ts, sort_seq, and room_stats.last_ts.
+        db.ingest_batch(&[IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_m2:555".into(),
+            source_key: Some("b1:message_0.db:room_m2:10".into()),
+            room_id: "room_m2".into(),
+            sender: "alice".into(),
+            server_id: Some(555),
+            msg_type: 3,
+            sub_type: 0,
+            sent_ts: 1_750_000_000,
+            sort_seq: 1_750_000_000_001,
+            outgoing: false,
+            recalled: false,
+            text: String::new(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{\"ok\":true}".into(),
+            attachments: vec![],
+        })])?;
+
+        let (ts, seq): (i64, i64) = db.conn().query_row(
+            "SELECT sent_ts, sort_seq FROM messages WHERE msg_key = 'srv:room_m2:555'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(ts, 1_750_000_000);
+        assert_eq!(seq, 1_750_000_000_001);
+        let last_ts: i64 = db.conn().query_row(
+            "SELECT last_ts FROM room_stats WHERE room_id = 'room_m2'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(last_ts, 1_750_000_000);
+        Ok(())
+    }
+
+    #[test]
+    fn contact_profile_uses_sender_ts_index_and_room_search_candidates_hydrate_subset() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+
+        db.ingest_batch(&[
+            IngestRecord::Contact(ContactInput {
+                handle: "wxid_alice".into(),
+                kind: "person".into(),
+                nickname: Some("Alice".into()),
+                ..Default::default()
+            }),
+            IngestRecord::Contact(ContactInput {
+                handle: "100@chatroom".into(),
+                kind: "group".into(),
+                nickname: Some("Alpha Group".into()),
+                ..Default::default()
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "dm1".into(),
+                source_key: None,
+                room_id: "wxid_alice".into(),
+                sender: "wxid_me".into(),
+                server_id: Some(1),
+                msg_type: 1,
+                sub_type: 0,
+                sent_ts: 1000,
+                sort_seq: 1,
+                outgoing: true,
+                recalled: false,
+                text: "hello dm".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![],
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "grp1".into(),
+                source_key: None,
+                room_id: "100@chatroom".into(),
+                sender: "wxid_alice".into(),
+                server_id: Some(2),
+                msg_type: 1,
+                sub_type: 0,
+                sent_ts: 2500,
+                sort_seq: 2,
+                outgoing: false,
+                recalled: false,
+                text: "hello group".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![],
+            }),
+        ])?;
+
+        // 1. Verify idx_messages_sender_ts is used as covering index for sender MIN/MAX lookups
+        let plan: String = db.conn().query_row(
+            "EXPLAIN QUERY PLAN SELECT MIN(sent_ts) FROM messages WHERE sender = 'wxid_alice'",
+            [],
+            |r| r.get(3),
+        )?;
+        assert!(
+            plan.contains("idx_messages_sender_ts"),
+            "expected idx_messages_sender_ts covering seek, got: {plan}"
+        );
+
+        // 2. Verify contact_profile merges DM (room_id=wxid_alice, ts=1000) and group (sender=wxid_alice, ts=2500)
+        let prof = db.contact_profile("wxid_alice")?.expect("profile exists");
+        assert_eq!(prof.dm_room_id.as_deref(), Some("wxid_alice"));
+        assert_eq!(prof.first_ts, Some(1000));
+        assert_eq!(prof.last_ts, Some(2500));
+
+        // 3. Verify two-phase room search candidates + targeted hydration
+        let cands = db.list_room_search_candidates(Some("group"), false)?;
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].room_id, "100@chatroom");
+        assert_eq!(cands[0].title, "Alpha Group");
+
+        let hydrated = db.load_room_summaries_by_ids(&["100@chatroom".to_string()])?;
+        let sum = hydrated.get("100@chatroom").expect("hydrated summary");
+        assert_eq!(sum.last_preview.as_deref(), Some("hello group"));
+        assert_eq!(sum.first_ts, Some(2500));
+        Ok(())
+    }
+
+    #[test]
+    fn list_room_media_filters_by_sender_and_paginates_without_gaps() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+
+        let mk_img = |slot: &str, name: &str| AttachmentInput {
+            slot: slot.into(),
+            role: "image".into(),
+            quality: "none".into(),
+            blob_sha256: None,
+            thumb_sha256: None,
+            bytes: None,
+            mime: Some("image/jpeg".into()),
+            filename: Some(name.into()),
+            duration_ms: None,
+            width: None,
+            height: None,
+        };
+
+        db.ingest_batch(&[
+            IngestRecord::Contact(ContactInput {
+                handle: "wxid_alice".into(),
+                kind: "person".into(),
+                nickname: Some("Alice".into()),
+                ..Default::default()
+            }),
+            IngestRecord::Contact(ContactInput {
+                handle: "200@chatroom".into(),
+                kind: "group".into(),
+                nickname: Some("Media Room".into()),
+                ..Default::default()
+            }),
+            IngestRecord::RoomMembers(RoomMembersInput {
+                room_id: "200@chatroom".into(),
+                members: vec![
+                    ("wxid_alice".into(), Some("AliceAlias".into())),
+                    ("wxid_bob".into(), Some("BobInGroup".into())),
+                ],
+            }),
+            // Equal sent_ts=2000 with different sort_seq to verify cursor stability
+            IngestRecord::Message(MessageInput {
+                msg_key: "m1".into(),
+                source_key: None,
+                room_id: "200@chatroom".into(),
+                sender: "wxid_me".into(),
+                server_id: Some(1),
+                msg_type: 3,
+                sub_type: 0,
+                sent_ts: 2000,
+                sort_seq: 10,
+                outgoing: true,
+                recalled: false,
+                text: "[图片]".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![mk_img("img1", "me_1.jpg"), mk_img("img2", "me_2.jpg")],
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "m2".into(),
+                source_key: None,
+                room_id: "200@chatroom".into(),
+                sender: "wxid_alice".into(),
+                server_id: Some(2),
+                msg_type: 3,
+                sub_type: 0,
+                sent_ts: 2000,
+                sort_seq: 5,
+                outgoing: false,
+                recalled: false,
+                text: "[图片]".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![mk_img("img1", "alice_1.jpg")],
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "m3".into(),
+                source_key: None,
+                room_id: "200@chatroom".into(),
+                sender: "wxid_bob".into(),
+                server_id: Some(3),
+                msg_type: 3,
+                sub_type: 0,
+                sent_ts: 1500,
+                sort_seq: 1,
+                outgoing: false,
+                recalled: false,
+                text: "[图片]".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![mk_img("img1", "bob_1.jpg")],
+            }),
+            // Link messages from self and Alice
+            IngestRecord::Message(MessageInput {
+                msg_key: "l1".into(),
+                source_key: None,
+                room_id: "200@chatroom".into(),
+                sender: "wxid_me".into(),
+                server_id: Some(4),
+                msg_type: 49,
+                sub_type: 5,
+                sent_ts: 3000,
+                sort_seq: 2,
+                outgoing: true,
+                recalled: false,
+                text: "[链接] Self Link".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![],
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "l2".into(),
+                source_key: None,
+                room_id: "200@chatroom".into(),
+                sender: "wxid_alice".into(),
+                server_id: Some(5),
+                msg_type: 49,
+                sub_type: 5,
+                sent_ts: 3000,
+                sort_seq: 1,
+                outgoing: false,
+                recalled: false,
+                text: "[链接] Alice Link".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![],
+            }),
+        ])?;
+
+        // 1. Page through all 4 images with limit=1 (covers equal sent_ts and multi-slot message)
+        let mut collected = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut page_idx = 0;
+        loop {
+            let page =
+                db.list_room_media("200@chatroom", "image", cursor.as_deref(), 1, None, true)?;
+            if page_idx == 0 {
+                assert_eq!(page.total, Some(4));
+            } else {
+                assert_eq!(
+                    page.total, None,
+                    "paginated cursor requests skip COUNT(*)"
+                );
+            }
+            for it in page.items {
+                collected.push(it.filename.unwrap());
+            }
+            page_idx += 1;
+            if page.next_cursor.is_none() {
+                break;
+            }
+            cursor = page.next_cursor;
+            assert!(page_idx <= 5, "cursor loop must terminate");
+        }
+        assert_eq!(
+            collected,
+            vec!["me_2.jpg", "me_1.jpg", "alice_1.jpg", "bob_1.jpg"]
+        );
+
+        // 1b. include_total=false skips COUNT(*) when has_more is true, returns exact len when !has_more
+        let fast_p1 = db.list_room_media("200@chatroom", "image", None, 1, None, false)?;
+        assert_eq!(fast_p1.total, None);
+        assert!(fast_p1.next_cursor.is_some());
+
+        // 1c. Separate senders aggregation endpoint returns room_nickname and exact counts
+        let img_senders = db.list_room_media_senders("200@chatroom", "image")?;
+        assert_eq!(img_senders.total, 4);
+        assert_eq!(img_senders.senders.len(), 3);
+        assert_eq!(img_senders.senders[0].handle, "wxid_me");
+        assert!(img_senders.senders[0].is_self);
+        assert_eq!(img_senders.senders[0].count, 2);
+        let alice = img_senders
+            .senders
+            .iter()
+            .find(|s| s.handle == "wxid_alice")
+            .expect("alice sender");
+        assert_eq!(alice.display_name, "Alice");
+        assert_eq!(alice.room_nickname.as_deref(), Some("AliceAlias"));
+        let bob = img_senders
+            .senders
+            .iter()
+            .find(|s| s.handle == "wxid_bob")
+            .expect("bob sender");
+        assert_eq!(bob.display_name, "BobInGroup");
+        assert_eq!(bob.room_nickname.as_deref(), Some("BobInGroup"));
+        assert_eq!(bob.count, 1);
+        assert_eq!(img_senders.filtered_total(Some("self")), 2);
+        assert_eq!(img_senders.filtered_total(Some("other")), 2);
+        assert_eq!(img_senders.filtered_total(Some("wxid_bob")), 1);
+
+        // 2. Filter images by self, other, and specific handle
+        let self_page =
+            db.list_room_media("200@chatroom", "image", None, 10, Some("self"), false)?;
+        assert_eq!(self_page.total, Some(2));
+        assert!(self_page.items.iter().all(|it| it.outgoing));
+
+        let other_page =
+            db.list_room_media("200@chatroom", "image", None, 10, Some("other"), false)?;
+        assert_eq!(other_page.total, Some(2));
+        assert!(other_page.items.iter().all(|it| !it.outgoing));
+
+        let bob_page =
+            db.list_room_media("200@chatroom", "image", None, 10, Some("wxid_bob"), false)?;
+        assert_eq!(bob_page.total, Some(1));
+        assert_eq!(bob_page.items[0].filename.as_deref(), Some("bob_1.jpg"));
+        assert_eq!(bob_page.items[0].sender_name, "BobInGroup");
+
+        // 3. Links: filter, paginate, and verify covering index + article_refs index usage
+        let l_p1 = db.list_room_media("200@chatroom", "link", None, 1, None, true)?;
+        assert_eq!(l_p1.total, Some(2));
+        assert_eq!(l_p1.items[0].link_title.as_deref(), Some("[链接] Self Link"));
+        let l_p2 = db.list_room_media(
+            "200@chatroom",
+            "link",
+            l_p1.next_cursor.as_deref(),
+            1,
+            None,
+            true,
+        )?;
+        assert_eq!(l_p2.total, None);
+        assert_eq!(l_p2.items.len(), 1);
+        assert_eq!(l_p2.items[0].link_title.as_deref(), Some("[链接] Alice Link"));
+        assert!(l_p2.next_cursor.is_none());
+
+        let l_alice =
+            db.list_room_media("200@chatroom", "link", None, 10, Some("wxid_alice"), false)?;
+        assert_eq!(l_alice.total, Some(1));
+        assert_eq!(l_alice.items[0].sender, "wxid_alice");
+
+        let link_senders = db.list_room_media_senders("200@chatroom", "link")?;
+        assert_eq!(link_senders.total, 2);
+        assert_eq!(link_senders.senders.len(), 2);
+
+        // Populate sqlite_stat1 so SQLite's cost planner sees partial-index selectivity.
+        db.conn().execute("ANALYZE", [])?;
+        // Verify query plans use the new indexes (no full table scan on article_refs or messages)
+        let ar_plan: String = db.conn().query_row(
+            "EXPLAIN QUERY PLAN SELECT article_id FROM article_refs WHERE message_id = 1",
+            [],
+            |r| r.get(3),
+        )?;
+        assert!(
+            ar_plan.contains("idx_article_refs_msg"),
+            "expected idx_article_refs_msg, got: {ar_plan}"
+        );
+        let link_plan: String = db.conn().query_row(
+            "EXPLAIN QUERY PLAN SELECT id, sender, outgoing FROM messages
+             WHERE room_id = '200@chatroom'
+               AND msg_type = 49 AND sub_type IN (3, 4, 5, 24, 44, 53, 68, 92, 135)
+             ORDER BY sent_ts DESC, sort_seq DESC, id DESC LIMIT 10",
+            [],
+            |r| r.get(3),
+        )?;
+        assert!(
+            link_plan.contains("idx_messages_room_link"),
+            "expected idx_messages_room_link, got: {link_plan}"
+        );
+
+        // Verify room_media PK scan avoids touching messages table
+        let mut senders_plan_lines = Vec::new();
+        {
+            let mut st = db.conn().prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT rm.sender, rm.outgoing, COUNT(*)
+                 FROM room_media rm
+                 WHERE rm.room_id = '200@chatroom' AND rm.role = 'image'
+                 GROUP BY rm.outgoing, rm.sender",
+            )?;
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                senders_plan_lines.push(r.get::<_, String>(3)?);
+            }
+        }
+        let senders_plan = senders_plan_lines.join(" | ");
+        assert!(
+            senders_plan.contains("USING PRIMARY KEY") && !senders_plan.contains("messages"),
+            "expected room_media PK scan without touching messages, got: {senders_plan}"
+        );
+
+        // Verify WHEN guard prevents unnecessary room_media delete+reinsert when unrelated columns change
+        let changes_before_noop = db.conn().total_changes();
+        db.conn().execute(
+            "UPDATE messages SET recalled = 1, sender = sender, sent_ts = sent_ts, sort_seq = sort_seq, outgoing = outgoing WHERE id = ?1",
+            [bob_page.items[0].message_id],
+        )?;
+        assert_eq!(
+            db.conn().total_changes() - changes_before_noop,
+            1,
+            "WHEN guard must prevent trg_msg_au_room_media from rewriting room_media when key fields are unchanged"
+        );
+
+        // Verify triggers keep room_media consistent on message UPDATE, attachment role UPDATE, and DELETE
+        let bob_msg_id = bob_page.items[0].message_id;
+        db.conn().execute(
+            "UPDATE messages SET sender = 'wxid_alice', sent_ts = 2500 WHERE id = ?1",
+            [bob_msg_id],
+        )?;
+        let after_upd = db.list_room_media_senders("200@chatroom", "image")?;
+        assert_eq!(after_upd.filtered_total(Some("wxid_bob")), 0);
+        assert_eq!(after_upd.filtered_total(Some("wxid_alice")), 2);
+        let newest_img = db.list_room_media("200@chatroom", "image", None, 1, None, false)?;
+        assert_eq!(newest_img.items[0].message_id, bob_msg_id);
+        assert_eq!(newest_img.items[0].sent_ts, 2500);
+
+        db.conn().execute(
+            "UPDATE message_attachments SET role = 'video' WHERE message_id = ?1",
+            [bob_msg_id],
+        )?;
+        assert_eq!(
+            db.list_room_media_senders("200@chatroom", "image")?.total,
+            3
+        );
+        assert_eq!(
+            db.list_room_media_senders("200@chatroom", "video")?.total,
+            1
+        );
+
+        db.conn()
+            .execute("DELETE FROM messages WHERE id = ?1", [bob_msg_id])?;
+        assert_eq!(
+            db.list_room_media_senders("200@chatroom", "video")?.total,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn room_media_exposes_video_quality_and_mime_for_thumb_vs_original() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(dir.path(), "wxid_me")?;
+        let thumb_bytes = b"\xFF\xD8\xFF\xE0thumb-jpeg-bytes".to_vec();
+        let mp4_bytes = b"\x00\x00\x00\x18ftypisomvideo-bytes".to_vec();
+        let thumb_sha = objects::put_bytes(db.paths(), &thumb_bytes)?.0;
+        let mp4_sha = objects::put_bytes(db.paths(), &mp4_bytes)?.0;
+
+        let batch = vec![
+            IngestRecord::Message(MessageInput {
+                msg_key: "v_thumb".into(),
+                source_key: None,
+                room_id: "300@chatroom".into(),
+                sender: "wxid_alice".into(),
+                server_id: None,
+                msg_type: 43,
+                sub_type: 0,
+                sent_ts: 1000,
+                sort_seq: 1,
+                outgoing: false,
+                recalled: false,
+                text: String::new(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![AttachmentInput {
+                    slot: "main".into(),
+                    role: "video".into(),
+                    quality: "thumb".into(),
+                    blob_sha256: Some(thumb_sha.clone()),
+                    thumb_sha256: Some(thumb_sha.clone()),
+                    bytes: Some(thumb_bytes.len() as u64),
+                    mime: Some("image/jpeg".into()),
+                    filename: None,
+                    duration_ms: None,
+                    width: None,
+                    height: None,
+                }],
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "v_orig".into(),
+                source_key: None,
+                room_id: "300@chatroom".into(),
+                sender: "wxid_alice".into(),
+                server_id: None,
+                msg_type: 43,
+                sub_type: 0,
+                sent_ts: 2000,
+                sort_seq: 2,
+                outgoing: false,
+                recalled: false,
+                text: String::new(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![AttachmentInput {
+                    slot: "main".into(),
+                    role: "video".into(),
+                    quality: "original".into(),
+                    blob_sha256: Some(mp4_sha.clone()),
+                    thumb_sha256: Some(thumb_sha.clone()),
+                    bytes: Some(mp4_bytes.len() as u64),
+                    mime: Some("video/mp4".into()),
+                    filename: None,
+                    duration_ms: Some(12_000),
+                    width: None,
+                    height: None,
+                }],
+            }),
+        ];
+        db.ingest_batch(&batch)?;
+
+        let page = db.list_room_media("300@chatroom", "video", None, 10, None, false)?;
+        assert_eq!(page.items.len(), 2);
+        // Ordered newest first: original MP4, then thumb-only JPEG cover.
+        assert_eq!(page.items[0].quality.as_deref(), Some("original"));
+        assert_eq!(page.items[0].mime.as_deref(), Some("video/mp4"));
+        assert_eq!(page.items[0].blob_status.as_deref(), Some("present"));
+        assert_eq!(page.items[1].quality.as_deref(), Some("thumb"));
+        assert_eq!(page.items[1].mime.as_deref(), Some("image/jpeg"));
+        assert_eq!(page.items[1].blob_status.as_deref(), Some("present"));
+
+        // Verify find_thumb_upgrade_targets returns only non-original matches for the requested role.
+        let targets = db.find_thumb_upgrade_targets(&[
+            ThumbUpgradeQuery {
+                thumb_sha256: thumb_sha.clone(),
+                role: "video".into(),
+            },
+            ThumbUpgradeQuery {
+                thumb_sha256: thumb_sha.clone(),
+                role: "image".into(),
+            },
+        ])?;
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].msg_key, "v_thumb");
+        assert_eq!(targets[0].slot, "main");
+        assert_eq!(targets[0].role, "video");
+        assert_eq!(targets[0].room_id, "300@chatroom");
+        assert_eq!(targets[0].msg_type, 43);
+        Ok(())
+    }
+
+    #[test]
+    fn external_link_card_meta_hydrates_messages_and_room_media_links() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(dir.path(), "wxid_me")?;
+
+        let xhs_raw = serde_json::json!({
+            "msg_type": 49,
+            "sub_type": 4,
+            "content": "<msg><appmsg><title>Hotel Review</title><des>Great view</des><type>4</type><url>https://www.example.com/item/42?a=1&amp;b=2</url></appmsg><appinfo><appname>ExampleApp</appname></appinfo></msg>"
+        })
+        .to_string();
+        let stub_raw = serde_json::json!({
+            "msg_type": 49,
+            "sub_type": 24,
+            "content": "<msg><appmsg><title>Note</title><type>24</type><url>https://support.weixin.qq.com/update/</url></appmsg></msg>"
+        })
+        .to_string();
+        let article_raw = serde_json::json!({
+            "msg_type": 49,
+            "sub_type": 5,
+            "content": "<msg><appmsg><title>MP Post</title><type>5</type><url>https://mp.weixin.qq.com/s/demo123</url></appmsg></msg>"
+        })
+        .to_string();
+
+        let batch = vec![
+            IngestRecord::Message(MessageInput {
+                msg_key: "m_video_link".into(),
+                source_key: None,
+                room_id: "300@chatroom".into(),
+                sender: "wxid_alice".into(),
+                server_id: None,
+                msg_type: 49,
+                sub_type: 4,
+                sent_ts: 1000,
+                sort_seq: 1,
+                outgoing: false,
+                recalled: false,
+                text: "[视频链接] Hotel Review — Great view".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: xhs_raw,
+                attachments: vec![],
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "m_note_stub".into(),
+                source_key: None,
+                room_id: "300@chatroom".into(),
+                sender: "wxid_alice".into(),
+                server_id: None,
+                msg_type: 49,
+                sub_type: 24,
+                sent_ts: 1100,
+                sort_seq: 1,
+                outgoing: false,
+                recalled: false,
+                text: "[笔记] Note".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: stub_raw,
+                attachments: vec![],
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "m_article".into(),
+                source_key: None,
+                room_id: "300@chatroom".into(),
+                sender: "wxid_alice".into(),
+                server_id: None,
+                msg_type: 49,
+                sub_type: 5,
+                sent_ts: 1200,
+                sort_seq: 1,
+                outgoing: false,
+                recalled: false,
+                text: "[链接] MP Post".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: article_raw,
+                attachments: vec![],
+            }),
+            IngestRecord::Article(ArticleInput {
+                canonical_key: "mp:s:demo123".into(),
+                publisher_id: "gh_demo".into(),
+                publisher_name: Some("DemoPub".into()),
+                title: Some("MP Post".into()),
+                author: None,
+                published_ts: Some(1200),
+                canonical_url: "https://mp.weixin.qq.com/s/demo123".into(),
+                capture_state: "complete".into(),
+                html_sha256: None,
+                body_text: String::new(),
+                assets: BTreeMap::new(),
+                force: false,
+                ref_msg_key: Some("m_article".into()),
+                ref_item_index: 0,
+            }),
+        ];
+        db.ingest_batch(&batch)?;
+
+        // Timeline hydration: external video link gets url + source; stub gets none; archived article stays in amap
+        let rows = db.room_messages_filtered("300@chatroom", None, None, 10)?;
+        let amap = db.message_article_refs(&rows)?;
+        let lmap = db.message_link_meta(&rows, &amap)?;
+
+        let video_row = rows.iter().find(|r| r.msg_key == "m_video_link").unwrap();
+        let stub_row = rows.iter().find(|r| r.msg_key == "m_note_stub").unwrap();
+        let art_row = rows.iter().find(|r| r.msg_key == "m_article").unwrap();
+
+        assert_eq!(
+            lmap.get(&video_row.id).and_then(|m| m.url.as_deref()),
+            Some("https://www.example.com/item/42?a=1&b=2")
+        );
+        assert_eq!(
+            lmap.get(&video_row.id).and_then(|m| m.source.as_deref()),
+            Some("ExampleApp")
+        );
+        assert!(lmap.get(&stub_row.id).is_none());
+        assert!(lmap.get(&art_row.id).is_none());
+        assert!(amap.contains_key(&art_row.id));
+
+        // InfoPane "link" tab hydration
+        let media = db.list_room_media("300@chatroom", "link", None, 10, None, true)?;
+        assert_eq!(media.items.len(), 3);
+        let m_art = media
+            .items
+            .iter()
+            .find(|it| it.message_id == art_row.id)
+            .unwrap();
+        assert!(m_art.article_id.is_some());
+        assert_eq!(
+            m_art.link_url.as_deref(),
+            Some("https://mp.weixin.qq.com/s/demo123")
+        );
+
+        let m_vid = media
+            .items
+            .iter()
+            .find(|it| it.message_id == video_row.id)
+            .unwrap();
+        assert!(m_vid.article_id.is_none());
+        assert_eq!(
+            m_vid.link_url.as_deref(),
+            Some("https://www.example.com/item/42?a=1&b=2")
+        );
+        assert_eq!(m_vid.link_source.as_deref(), Some("ExampleApp"));
+
+        let m_stub = media
+            .items
+            .iter()
+            .find(|it| it.message_id == stub_row.id)
+            .unwrap();
+        assert!(m_stub.article_id.is_none());
+        assert!(m_stub.link_url.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_to_writer_streams_consistent_db_while_allowing_concurrent_writes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(dir.path(), "wxid_owner")?;
+        db.ingest_batch(&[IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_snap:1".into(),
+            source_key: None,
+            room_id: "room_snap".into(),
+            sender: "wxid_alice".into(),
+            server_id: Some(1),
+            msg_type: 1,
+            sub_type: 0,
+            sent_ts: 1000,
+            sort_seq: 1,
+            outgoing: false,
+            recalled: false,
+            text: "before snapshot".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![],
+        })])?;
+        drop(db);
+
+        // Writer that triggers a concurrent write on the first write() call to verify `write.lock`
+        // has already been released and WAL READ_LOCK(0) keeps the streamed DB snapshot pristine.
+        struct ConcurrentWriter {
+            root: PathBuf,
+            triggered: bool,
+            buf: Vec<u8>,
+        }
+        impl Write for ConcurrentWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                if !self.triggered {
+                    self.triggered = true;
+                    let mut live = ArchiveDb::open(&self.root)
+                        .map_err(|e| io::Error::other(format!("{e:#}")))?;
+                    live.ingest_batch(&[IngestRecord::Message(MessageInput {
+                        msg_key: "srv:room_snap:2".into(),
+                        source_key: None,
+                        room_id: "room_snap".into(),
+                        sender: "wxid_bob".into(),
+                        server_id: Some(2),
+                        msg_type: 1,
+                        sub_type: 0,
+                        sent_ts: 2000,
+                        sort_seq: 1,
+                        outgoing: false,
+                        recalled: false,
+                        text: "during snapshot".into(),
+                        reply_to_key: None,
+                        forwarded_json: None,
+                        recall_target_server_id: None,
+                        raw_json: "{}".into(),
+                        attachments: vec![],
+                    })])
+                    .map_err(|e| io::Error::other(format!("{e:#}")))?;
+                }
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut cw = ConcurrentWriter {
+            root: dir.path().to_path_buf(),
+            triggered: false,
+            buf: Vec::new(),
+        };
+        let excl = dir.path().join("corrupt.exclude");
+        let rep = ArchiveDb::snapshot_to_writer(dir.path(), &mut cw, Some(&excl))?;
+        assert!(cw.triggered);
+        assert_eq!(rep.bytes as usize, cw.buf.len());
+        assert!(excl.exists());
+
+        // Write streamed bytes to a standalone SQLite file and verify integrity + point-in-time isolation.
+        let restored = dir.path().join("restored.db");
+        fs::write(&restored, &cw.buf)?;
+        let rconn = Connection::open(&restored)?;
+        let check: String = rconn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        assert_eq!(check, "ok");
+        let snap_count: i64 =
+            rconn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+        assert_eq!(snap_count, 1, "snapshot must isolate concurrent post-pin writes");
+
+        // Live archive must have both messages intact.
+        let live_ro = ArchiveDb::open_readonly(dir.path())?;
+        let live_count: i64 =
+            live_ro
+                .conn()
+                .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+        assert_eq!(live_count, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn ingest_skips_local_state_write_and_recall_skips_index_dirty() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(dir.path(), "self_acc")?;
+        let state_before = db.load_local_state()?;
+        assert_eq!(state_before.last_ingest_ms, None);
+
+        db.ingest_batch(&[IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_wa:100".into(),
+            source_key: None,
+            room_id: "room_wa".into(),
+            sender: "wxid_alice".into(),
+            server_id: Some(100),
+            msg_type: 1,
+            sub_type: 0,
+            sent_ts: 1_700_000_000,
+            sort_seq: 1,
+            outgoing: false,
+            recalled: false,
+            text: "hello world".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![],
+        })])?;
+        assert_eq!(
+            db.load_local_state()?.last_ingest_ms,
+            None,
+            "ingest_batch must not rewrite local_state.json to avoid write amplification"
+        );
+        assert!(
+            db.status_summary()?.last_ingest_ms.is_some(),
+            "status_summary must still derive last_ingest_ms from SQLite"
+        );
+
+        // Drain index_dirty, then ingest an independent recall notice targeting server_id 100.
+        db.conn().execute("DELETE FROM index_dirty", [])?;
+        db.ingest_batch(&[IngestRecord::Recall {
+            room_id: "room_wa".into(),
+            target_server_id: 100,
+        }])?;
+        let recalled: i64 = db.conn().query_row(
+            "SELECT recalled FROM messages WHERE msg_key = 'srv:room_wa:100'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(recalled, 1);
+        let dirty_count: i64 =
+            db.conn()
+                .query_row("SELECT COUNT(*) FROM index_dirty", [], |r| r.get(0))?;
+        assert_eq!(
+            dirty_count, 0,
+            "toggling recalled must not enqueue redundant Tantivy index_dirty writes"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn schema_v4_cold_message_raw_write_time_meta_and_v3_migration() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(dir.path(), "self_acc")?;
+
+        let art_sha = objects::sha256_bytes(b"article-img");
+        let mom_sha = objects::sha256_bytes(b"moment-img");
+        let link_raw = serde_json::json!({
+            "msg_type": 49,
+            "sub_type": 5,
+            "content": "<msg><appmsg><title>Card</title><url>https://example.com/a</url></appmsg><appinfo><appname>DemoApp</appname></appinfo></msg>"
+        })
+        .to_string();
+
+        db.ingest_batch(&[
+            IngestRecord::Message(MessageInput {
+                msg_key: "loc:b1:room_v4:1".into(),
+                source_key: Some("b1:room_v4:1".into()),
+                room_id: "room_v4".into(),
+                sender: "wxid_alice".into(),
+                server_id: None,
+                msg_type: 49,
+                sub_type: 5,
+                sent_ts: 1_700_000_000,
+                sort_seq: 1,
+                outgoing: false,
+                recalled: false,
+                text: "Card".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: link_raw.clone(),
+                attachments: vec![],
+            }),
+            IngestRecord::Article(ArticleInput {
+                canonical_key: "mp:biz:1:0".into(),
+                publisher_id: "gh_test".into(),
+                publisher_name: None,
+                title: Some("Art".into()),
+                author: None,
+                published_ts: Some(1_700_000_000),
+                canonical_url: "https://mp.weixin.qq.com/s/test".into(),
+                capture_state: "complete".into(),
+                html_sha256: None,
+                body_text: "body".into(),
+                assets: BTreeMap::from([("https://mmbiz.qpic.cn/1".into(), art_sha.clone())]),
+                force: false,
+                ref_msg_key: None,
+                ref_item_index: 0,
+            }),
+            IngestRecord::Moment(MomentInput {
+                tid: "mom_1".into(),
+                author: "wxid_alice".into(),
+                posted_ts: 1_700_000_010,
+                text: "nice photo".into(),
+                location: None,
+                link_title: None,
+                link_url: None,
+                media_json: Some(
+                    serde_json::json!([{"blob_sha256": mom_sha}]).to_string(),
+                ),
+                likes_json: None,
+                comments_json: None,
+                raw_xml: "<TimelineObject/>".into(),
+            }),
+        ])?;
+
+        // 1. Hot messages.raw_json is empty, cold message_raw holds zstd bytes, and meta_json is populated.
+        let (mid, inline_raw, meta_json): (i64, String, Option<String>) = db.conn().query_row(
+            "SELECT id, raw_json, meta_json FROM messages WHERE source_key = 'b1:room_v4:1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(inline_raw, "");
+        assert!(meta_json.as_deref().unwrap_or("").contains("https://example.com/a"));
+        assert_eq!(db.load_message_raw_json(mid)?.as_deref(), Some(link_raw.as_str()));
+
+        // Link card meta resolves directly from meta_json even if message_raw is deleted.
+        db.conn()
+            .execute("DELETE FROM message_raw WHERE message_id = ?1", [mid])?;
+        let rows = db.room_messages("room_v4", None, 10)?;
+        let links = db.message_link_meta(&rows, &HashMap::new())?;
+        assert_eq!(
+            links.get(&mid).and_then(|l| l.url.as_deref()),
+            Some("https://example.com/a")
+        );
+
+        // 2. Normalized child tables power indexed blob_refs and blob_refs_batch.
+        let mrefs = db.blob_refs(&mom_sha)?;
+        assert_eq!(mrefs.len(), 1);
+        assert_eq!(mrefs[0].kind, "moment");
+        let batch_refs = db.blob_refs_batch(&[mom_sha.clone()])?;
+        assert_eq!(batch_refs.get(&mom_sha).map(Vec::len), Some(1));
+
+        // 3. Simulate a v3 database (drop v4 child tables & set user_version = 3) and confirm
+        //    ArchiveDb::open cleanly migrates and backfills both child tables atomically.
+        db.conn().execute_batch(
+            "DROP TABLE article_assets;
+             DROP TABLE moment_media;
+             PRAGMA user_version = 3;",
+        )?;
+        drop(db);
+
+        let reopened = ArchiveDb::open(dir.path())?;
+        let ver: i64 = reopened
+            .conn()
+            .pragma_query_value(None, "user_version", |r| r.get(0))?;
+        assert_eq!(ver, 4);
+        let art_cnt: i64 = reopened.conn().query_row(
+            "SELECT COUNT(*) FROM article_assets WHERE blob_sha256 = ?1",
+            [&art_sha],
+            |r| r.get(0),
+        )?;
+        let mom_cnt: i64 = reopened.conn().query_row(
+            "SELECT COUNT(*) FROM moment_media WHERE blob_sha256 = ?1",
+            [&mom_sha],
+            |r| r.get(0),
+        )?;
+        assert_eq!(art_cnt, 1);
+        assert_eq!(mom_cnt, 1);
+        Ok(())
+    }
+}

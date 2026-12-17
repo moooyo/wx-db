@@ -1,0 +1,1184 @@
+//! Authoritative 11-table `archive.db`, single global `write.lock`, `local_state.json`,
+//! monotonic upserts, snapshot export, and true deletion (`purge`).
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use fs4::FileExt;
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::objects;
+
+pub const SCHEMA_VERSION: i64 = 1;
+
+/// Default minimum blob size (10 KiB) eligible for automatic chat-image OCR and coverage metrics.
+pub const DEFAULT_OCR_MIN_BYTES: i64 = 10_240;
+const EXTENSIONS_VERSION: i64 = 4;
+const STALE_INCOMING_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+
+mod maintenance;
+mod queries;
+mod schema;
+mod types;
+mod upserts;
+#[cfg(test)]
+mod tests;
+
+pub use types::*;
+pub use upserts::is_group_room_id;
+use schema::{ensure_extensions, SCHEMA};
+use upserts::*;
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+/// Canonical directory layout for a single-account archive root.
+#[derive(Debug, Clone)]
+pub struct ArchivePaths {
+    root: PathBuf,
+}
+
+impl ArchivePaths {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.root.join("archive.db")
+    }
+
+    pub fn objects_dir(&self) -> PathBuf {
+        self.root.join("objects")
+    }
+
+    pub fn incoming_dir(&self) -> PathBuf {
+        self.root.join("incoming")
+    }
+
+    pub fn views_dir(&self) -> PathBuf {
+        self.root.join("views")
+    }
+
+    pub fn tantivy_link(&self) -> PathBuf {
+        self.views_dir().join("tantivy")
+    }
+
+    pub fn derivatives_dir(&self) -> PathBuf {
+        self.views_dir().join("derivatives")
+    }
+
+    pub fn local_state_path(&self) -> PathBuf {
+        self.root.join("local_state.json")
+    }
+
+    pub fn write_lock_path(&self) -> PathBuf {
+        self.root.join("write.lock")
+    }
+}
+
+/// Snapshot of purged and blocklisted blob digests for fast O(1) sync filtering.
+#[derive(Debug, Clone, Default)]
+pub struct BlockedBlobFilter {
+    blocklist_hashes: HashSet<String>,
+    purged_shas: HashSet<String>,
+}
+
+impl BlockedBlobFilter {
+    pub fn is_blocked(&self, sha256: &str) -> bool {
+        if self.purged_shas.contains(sha256) {
+            return true;
+        }
+        !self.blocklist_hashes.is_empty()
+            && self
+                .blocklist_hashes
+                .contains(&objects::sha256_bytes(sha256.as_bytes()))
+    }
+}
+
+/// Host-local operational state (never backed up; recreated cleanly on a new machine).
+/// Kept tiny (<1 KiB); per-blob enrichment attempts live in SQLite `enrich_attempts`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LocalState {
+    #[serde(default)]
+    pub last_verify_ms: Option<i64>,
+    #[serde(default)]
+    pub last_backup_ms: Option<i64>,
+    #[serde(default)]
+    pub last_ingest_ms: Option<i64>,
+    #[serde(default)]
+    pub corrupt_blobs: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchiveMeta {
+    pub archive_uid: String,
+    pub account: String,
+    pub schema_ver: i64,
+    pub created_ms: i64,
+}
+
+/// Handle to `archive.db`. Read-write instances hold the single global `write.lock`.
+pub struct ArchiveDb {
+    paths: ArchivePaths,
+    conn: Connection,
+    meta: ArchiveMeta,
+    _lock: Option<File>,
+}
+
+impl ArchiveDb {
+    /// Initialize a brand-new archive root. Refuses to overwrite an existing `archive.db`.
+    pub fn init(root: &Path, account: &str) -> Result<Self> {
+        ensure!(!account.trim().is_empty(), "account name must not be empty");
+        let paths = ArchivePaths::new(root);
+        ensure!(
+            !paths.db_path().exists(),
+            "archive already exists at {}",
+            paths.db_path().display()
+        );
+        fs::create_dir_all(paths.objects_dir())?;
+        fs::create_dir_all(paths.incoming_dir())?;
+        fs::create_dir_all(paths.derivatives_dir())?;
+
+        let lock = acquire_write_lock(&paths)?;
+        let conn = Connection::open(paths.db_path())?;
+        configure_conn(&conn, false)?;
+        conn.execute_batch(SCHEMA)?;
+        conn.pragma_update(None, "user_version", EXTENSIONS_VERSION)?;
+
+        let meta = ArchiveMeta {
+            archive_uid: Uuid::new_v4().to_string(),
+            account: account.trim().to_string(),
+            schema_ver: SCHEMA_VERSION,
+            created_ms: now_ms(),
+        };
+        conn.execute(
+            "INSERT INTO meta (singleton, archive_uid, account, schema_ver, created_ms)
+             VALUES (1, ?1, ?2, ?3, ?4)",
+            params![
+                meta.archive_uid,
+                meta.account,
+                meta.schema_ver,
+                meta.created_ms
+            ],
+        )?;
+
+        let db = Self {
+            paths,
+            conn,
+            meta,
+            _lock: Some(lock),
+        };
+        db.save_local_state(&LocalState::default())?;
+        Ok(db)
+    }
+
+    /// Open an existing archive read-write under the single global `write.lock`.
+    pub fn open(root: &Path) -> Result<Self> {
+        let paths = ArchivePaths::new(root);
+        ensure!(
+            paths.db_path().exists(),
+            "archive not found at {} (run `wx-db init` first)",
+            paths.db_path().display()
+        );
+        let lock = acquire_write_lock(&paths)?;
+        let mut conn = Connection::open(paths.db_path())?;
+        configure_conn(&conn, false)?;
+        let meta = load_meta(&conn)?;
+        ensure!(
+            meta.schema_ver == SCHEMA_VERSION,
+            "unsupported archive.db schema_ver {} (expected {})",
+            meta.schema_ver,
+            SCHEMA_VERSION
+        );
+        ensure_extensions(&mut conn)?;
+        Ok(Self {
+            paths,
+            conn,
+            meta,
+            _lock: Some(lock),
+        })
+    }
+
+    /// Open an existing archive strictly read-only without acquiring `write.lock`.
+    pub fn open_readonly(root: &Path) -> Result<Self> {
+        let paths = ArchivePaths::new(root);
+        ensure!(
+            paths.db_path().exists(),
+            "archive not found at {}",
+            paths.db_path().display()
+        );
+        let conn = Connection::open_with_flags(
+            paths.db_path(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        configure_conn(&conn, true)?;
+        let meta = load_meta(&conn)?;
+        ensure!(
+            meta.schema_ver == SCHEMA_VERSION,
+            "unsupported archive.db schema_ver {} (expected {})",
+            meta.schema_ver,
+            SCHEMA_VERSION
+        );
+        Ok(Self {
+            paths,
+            conn,
+            meta,
+            _lock: None,
+        })
+    }
+
+    pub fn paths(&self) -> &ArchivePaths {
+        &self.paths
+    }
+
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub fn meta(&self) -> &ArchiveMeta {
+        &self.meta
+    }
+
+    /// Return SQLite's `PRAGMA data_version`, which increments whenever any other connection
+    /// (including external CLI processes) commits a write transaction to `archive.db`.
+    pub fn data_version(&self) -> Result<i64> {
+        self.conn
+            .pragma_query_value(None, "data_version", |r| r.get(0))
+            .map_err(Into::into)
+    }
+
+    /// Load a single message's archival raw JSON, transparently decoding zstd bytes from cold
+    /// `message_raw` when present or falling back to legacy inline `messages.raw_json`.
+    pub fn load_message_raw_json(&self, message_id: i64) -> Result<Option<String>> {
+        let row: Option<(String, Option<Vec<u8>>)> = self
+            .conn
+            .query_row(
+                "SELECT m.raw_json, mr.raw_zstd
+                 FROM messages m
+                 LEFT JOIN message_raw mr ON mr.message_id = m.id
+                 WHERE m.id = ?1",
+                [message_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(legacy, zstd_blob)| resolve_raw_json(legacy, zstd_blob.as_deref())))
+    }
+
+    /// Load all archival raw JSON payloads for messages of a given `msg_type` (e.g. `47` stickers).
+    pub fn load_raw_json_by_msg_type(&self, msg_type: i64) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.raw_json, mr.raw_zstd
+             FROM messages m
+             LEFT JOIN message_raw mr ON mr.message_id = m.id
+             WHERE m.msg_type = ?1",
+        )?;
+        let rows = stmt
+            .query_map([msg_type], |r| {
+                let legacy: String = r.get(0)?;
+                let zstd_blob: Option<Vec<u8>> = r.get(1)?;
+                Ok(resolve_raw_json(legacy, zstd_blob.as_deref()))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Resolve the archive owner's real WeChat handle (e.g. `wxid_...`).
+    /// `meta.account` often stores a logical archive label such as `"personal"`,
+    /// so prefer the first outgoing non-group message's `sender` and fall back to `meta.account`.
+    pub fn self_wxid(&self) -> Option<String> {
+        if let Ok(sender) = self.conn.query_row(
+            "SELECT sender FROM messages
+             WHERE outgoing = 1
+               AND length(sender) > 0
+               AND sender NOT LIKE '%@chatroom'
+               AND sender NOT LIKE '%@im.chatroom'
+             LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0),
+        ) {
+            let trimmed = sender.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        let acct = self.meta.account.trim();
+        if !acct.is_empty() {
+            Some(acct.to_string())
+        } else {
+            None
+        }
+    }
+
+    pub fn load_local_state(&self) -> Result<LocalState> {
+        let p = self.paths.local_state_path();
+        if !p.exists() {
+            return Ok(LocalState::default());
+        }
+        let raw =
+            fs::read_to_string(&p).with_context(|| format!("failed to read {}", p.display()))?;
+        Ok(serde_json::from_str(&raw).unwrap_or_default())
+    }
+
+    pub fn save_local_state(&self, state: &LocalState) -> Result<()> {
+        self.save_local_state_opts(state, true)
+    }
+
+    pub fn save_local_state_opts(&self, state: &LocalState, durable: bool) -> Result<()> {
+        let p = self.paths.local_state_path();
+        let parent = p.parent().expect("root dir");
+        fs::create_dir_all(parent)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        let body = serde_json::to_vec_pretty(state)?;
+        tmp.write_all(&body)?;
+        if durable {
+            tmp.as_file().sync_all()?;
+        }
+        tmp.persist(&p)?;
+        Ok(())
+    }
+
+    /// Apply a batch of records with monotonic upsert semantics in a single SQLite transaction.
+    pub fn ingest_batch(&mut self, records: &[IngestRecord]) -> Result<IngestStats> {
+        let mut stats = IngestStats::default();
+        if records.is_empty() {
+            return Ok(stats);
+        }
+
+        // 1. Collect all referenced blob hashes and inspect incoming/ outside the write transaction.
+        let mut referenced_blobs: BTreeMap<String, BlobHint> = BTreeMap::new();
+        for rec in records {
+            rec.collect_blob_hints(&mut referenced_blobs);
+        }
+
+        let mut blocked_blobs: BTreeSet<String> = BTreeSet::new();
+        let mut candidate_shas: Vec<String> = Vec::with_capacity(referenced_blobs.len());
+
+        // Preload all purge_blocklist entries (by entity_kind) & purged blob hashes in 2 queries
+        // instead of per-record SHA-256 + SQLite point lookups inside the write transaction.
+        let blocklist_by_kind: HashMap<String, HashSet<String>> = {
+            let mut st = self
+                .conn
+                .prepare("SELECT entity_kind, key_hash FROM purge_blocklist")?;
+            let mut rows = st.query([])?;
+            let mut map: HashMap<String, HashSet<String>> = HashMap::new();
+            while let Some(r) = rows.next()? {
+                let kind: String = r.get(0)?;
+                let hash: String = r.get(1)?;
+                map.entry(kind).or_default().insert(hash);
+            }
+            map
+        };
+        let is_in_blocklist = |kind: &str, key: &str| -> bool {
+            blocklist_by_kind.get(kind).is_some_and(|set| {
+                !set.is_empty() && set.contains(&objects::sha256_bytes(key.as_bytes()))
+            })
+        };
+        let purged_shas: BTreeSet<String> = {
+            let mut st = self
+                .conn
+                .prepare("SELECT sha256 FROM blobs WHERE status = 'purged'")?;
+            let rows = st
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<BTreeSet<_>, _>>()?;
+            rows
+        };
+
+        for sha in referenced_blobs.keys() {
+            objects::validate_sha256(sha)?;
+            let is_blocked = is_in_blocklist("blob", sha) || purged_shas.contains(sha);
+            if is_blocked {
+                objects::remove_incoming(&self.paths, sha);
+                blocked_blobs.insert(sha.clone());
+                stats.skipped_blocklisted += 1;
+                continue;
+            }
+            candidate_shas.push(sha.clone());
+        }
+
+        let install_res = objects::install_batch_from_incoming(&self.paths, &candidate_shas)?;
+        let installed_blobs = install_res.present;
+        let newly_installed_from_incoming = install_res.newly_installed;
+        stats.blobs_installed = installed_blobs.len();
+
+        let now = now_ms();
+        let tx = self.conn.transaction()?;
+
+        // 2. Upsert all referenced blobs FIRST so PRAGMA foreign_keys = ON always succeeds.
+        for (sha, hint) in &referenced_blobs {
+            if blocked_blobs.contains(sha) {
+                continue;
+            }
+            let (status, bytes) = if let Some(&len) = installed_blobs.get(sha) {
+                ("present", len as i64)
+            } else {
+                ("missing", hint.bytes.unwrap_or(0) as i64)
+            };
+            upsert_blob_tx(
+                &tx,
+                sha,
+                bytes,
+                hint.mime.as_deref(),
+                hint.media_kind.as_deref(),
+                status,
+                now,
+            )?;
+        }
+
+        // 3. Apply each record monotonically (deferring unresolved article_refs until all
+        //    messages in this batch have been inserted).
+        let mut deferred_article_refs: Vec<(i64, String, i64)> = Vec::new();
+        for rec in records {
+            match rec {
+                IngestRecord::Blob(b) => {
+                    if blocked_blobs.contains(&b.sha256) {
+                        continue;
+                    }
+                    if b.ocr_text.is_some() || b.transcript_text.is_some() {
+                        update_blob_enrichment_tx(
+                            &tx,
+                            &b.sha256,
+                            b.ocr_text.as_deref(),
+                            b.transcript_text.as_deref(),
+                            b.transcript_segments_json.as_deref(),
+                            b.enrich_model.as_deref(),
+                            true,
+                        )?;
+                    }
+                }
+                IngestRecord::Contact(c) => {
+                    upsert_contact_tx(&tx, c, &blocked_blobs, now)?;
+                    stats.contacts_upserted += 1;
+                }
+                IngestRecord::Message(m) => {
+                    if is_in_blocklist("message", &m.msg_key) {
+                        stats.skipped_blocklisted += 1;
+                        continue;
+                    }
+                    upsert_message_tx(&tx, m, &blocked_blobs, now)?;
+                    stats.messages_upserted += 1;
+                }
+                IngestRecord::Recall {
+                    room_id,
+                    target_server_id,
+                } => {
+                    if mark_recalled_by_server_id_tx(&tx, room_id, *target_server_id, now)? {
+                        stats.recalls_applied += 1;
+                    }
+                }
+                IngestRecord::Article(a) => {
+                    if is_in_blocklist("article", &a.canonical_key) {
+                        stats.skipped_blocklisted += 1;
+                        continue;
+                    }
+                    let (art_id, unresolved_ref) = upsert_article_tx(&tx, a, &blocked_blobs, now)?;
+                    if let Some((ref_key, item_idx)) = unresolved_ref {
+                        deferred_article_refs.push((art_id, ref_key, item_idx));
+                    }
+                    stats.articles_upserted += 1;
+                }
+                IngestRecord::Statement(s) => {
+                    if blocked_blobs.contains(&s.blob_sha256) {
+                        stats.skipped_blocklisted += 1;
+                        continue;
+                    }
+                    upsert_statement_tx(&tx, s, now)?;
+                    stats.statements_upserted += 1;
+                }
+                IngestRecord::Moment(m) => {
+                    if is_in_blocklist("moment", &m.tid) {
+                        stats.skipped_blocklisted += 1;
+                        continue;
+                    }
+                    upsert_moment_tx(&tx, m, now)?;
+                    stats.moments_upserted += 1;
+                }
+                IngestRecord::Transfer(t) => {
+                    upsert_transfer_tx(&tx, t, now)?;
+                    stats.transfers_upserted += 1;
+                }
+                IngestRecord::RoomMembers(rm) => {
+                    upsert_room_members_tx(&tx, rm, now)?;
+                    stats.room_members_upserted += rm.members.len();
+                }
+                IngestRecord::SessionMeta(sm) => {
+                    upsert_session_meta_tx(&tx, sm, now)?;
+                    stats.sessions_upserted += 1;
+                }
+                IngestRecord::FriendRequest(fr) => {
+                    upsert_friend_request_tx(&tx, fr, now)?;
+                    stats.friend_requests_upserted += 1;
+                }
+                IngestRecord::MomentNotification(mn) => {
+                    upsert_moment_notification_tx(&tx, mn, now)?;
+                    stats.moment_notifications_upserted += 1;
+                }
+                IngestRecord::Solitaire(sol) => {
+                    upsert_solitaire_tx(&tx, sol, now)?;
+                    stats.solitaires_upserted += 1;
+                }
+                IngestRecord::EmoticonPackage(ep) => {
+                    upsert_emoticon_package_tx(&tx, ep, now)?;
+                    stats.emoticon_packages_upserted += 1;
+                }
+                IngestRecord::Emoticon(em) => {
+                    upsert_emoticon_tx(&tx, em, &blocked_blobs, now)?;
+                    stats.emoticons_upserted += 1;
+                }
+            }
+        }
+
+        for (article_id, ref_key, item_index) in deferred_article_refs {
+            let msg_row: Option<(i64, String)> = tx
+                .query_row(
+                    "SELECT id, room_id FROM messages WHERE msg_key = ?1",
+                    [&ref_key],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((mid, m_room_id)) = msg_row {
+                tx.execute(
+                    "INSERT OR IGNORE INTO article_refs (article_id, message_id, item_index, room_id)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![article_id, mid, item_index, m_room_id],
+                )?;
+            }
+        }
+
+        tx.commit()?;
+
+        // Best-effort cleanup of stale unreferenced incoming/ orphans (> 7 days) only when
+        // this batch actually moved newly uploaded files out of `incoming/` (rate-limited).
+        if newly_installed_from_incoming > 0 {
+            let _ = objects::maybe_sweep_stale_incoming(&self.paths, STALE_INCOMING_AGE);
+        }
+
+        Ok(stats)
+    }
+
+    /// Import a local billing CSV directly into `objects/` and `statements`.
+    pub fn import_csv(
+        &mut self,
+        path: &Path,
+        source: &str,
+        period_start: Option<i64>,
+        period_end: Option<i64>,
+        note: Option<String>,
+    ) -> Result<StatementImportReport> {
+        let (sha256, bytes) = objects::put_file(&self.paths, path)?;
+        let filename = path.file_name().map(|s| s.to_string_lossy().to_string());
+        let rec = IngestRecord::Statement(StatementInput {
+            blob_sha256: sha256.clone(),
+            bytes: Some(bytes),
+            source: source.to_string(),
+            period_start,
+            period_end,
+            filename,
+            note,
+        });
+        let stats = self.ingest_batch(&[rec])?;
+        Ok(StatementImportReport {
+            sha256,
+            bytes,
+            inserted: stats.statements_upserted,
+        })
+    }
+
+    /// Import raw billing CSV bytes directly into `objects/` and `statements`.
+    pub fn import_csv_bytes(
+        &mut self,
+        raw: &[u8],
+        filename: Option<String>,
+        source: &str,
+        note: Option<String>,
+    ) -> Result<StatementImportReport> {
+        let (sha256, bytes) = objects::put_bytes(&self.paths, raw)?;
+        let rec = IngestRecord::Statement(StatementInput {
+            blob_sha256: sha256.clone(),
+            bytes: Some(bytes),
+            source: source.to_string(),
+            period_start: None,
+            period_end: None,
+            filename,
+            note,
+        });
+        let stats = self.ingest_batch(&[rec])?;
+        Ok(StatementImportReport {
+            sha256,
+            bytes,
+            inserted: stats.statements_upserted,
+        })
+    }
+
+    /// Update owner note and/or tags on a message or article and enqueue `index_dirty`.
+    pub fn set_annotation(
+        &mut self,
+        entity_kind: &str,
+        id: i64,
+        note: Option<Option<&str>>,
+        tags: Option<&[String]>,
+    ) -> Result<()> {
+        ensure!(
+            matches!(entity_kind, "message" | "article"),
+            "entity_kind must be 'message' or 'article'"
+        );
+        if note.is_none() && tags.is_none() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        let now = now_ms();
+        let tags_json = tags.map(serde_json::to_string).transpose()?;
+        let table = if entity_kind == "message" {
+            "messages"
+        } else {
+            "articles"
+        };
+        let changed = match (note, tags_json) {
+            (Some(note_opt), Some(tj)) => tx.execute(
+                &format!(
+                    "UPDATE {table}
+                     SET note = ?1, tags_json = ?2, updated_ms = ?3
+                     WHERE id = ?4 AND (note IS NOT ?1 OR tags_json IS NOT ?2)"
+                ),
+                params![note_opt, tj, now, id],
+            )?,
+            (Some(note_opt), None) => tx.execute(
+                &format!(
+                    "UPDATE {table}
+                     SET note = ?1, updated_ms = ?2
+                     WHERE id = ?3 AND note IS NOT ?1"
+                ),
+                params![note_opt, now, id],
+            )?,
+            (None, Some(tj)) => tx.execute(
+                &format!(
+                    "UPDATE {table}
+                     SET tags_json = ?1, updated_ms = ?2
+                     WHERE id = ?3 AND tags_json IS NOT ?1"
+                ),
+                params![tj, now, id],
+            )?,
+            (None, None) => unreachable!(),
+        };
+        if changed == 0 {
+            let exists: Option<i64> = tx
+                .query_row(
+                    &format!("SELECT 1 FROM {table} WHERE id = ?1"),
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            ensure!(exists.is_some(), "{entity_kind} {id} not found");
+        } else {
+            enqueue_dirty_tx(&tx, entity_kind, id, "upsert")?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Export a consistent portable SQLite snapshot via the SQLite Online Backup API into a
+    /// sibling temp file + atomic rename (preserving page layout for Restic chunk deduplication
+    /// and avoiding full index rebuild / temp sort writes), and optionally write known corrupt
+    /// object paths for `restic backup --exclude-file`.
+    pub fn snapshot(&self, dest: &Path, corrupt_exclude: Option<&Path>) -> Result<SnapshotReport> {
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+
+        let tmp_name = format!(
+            ".archive-snapshot-{}-{}.db",
+            std::process::id(),
+            Uuid::new_v4()
+        );
+        let tmp_path = parent.join(tmp_name);
+        let backup_res = (|| -> Result<()> {
+            let mut dst_conn = Connection::open(&tmp_path)?;
+            dst_conn.execute_batch(
+                "PRAGMA journal_mode = OFF;
+                 PRAGMA synchronous = OFF;
+                 PRAGMA temp_store = MEMORY;",
+            )?;
+            let backup = rusqlite::backup::Backup::new(&self.conn, &mut dst_conn)?;
+            backup.run_to_completion(4096, Duration::ZERO, None)?;
+            Ok(())
+        })();
+        if let Err(err) = backup_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        File::open(&tmp_path)?.sync_all()?;
+        fs::rename(&tmp_path, dest)?;
+
+        let bytes = fs::metadata(dest)?.len();
+        let state = self.load_local_state()?;
+        let corrupt_count = state.corrupt_blobs.len();
+
+        write_corrupt_exclude_file(&state, corrupt_exclude)?;
+
+        let mut updated = state;
+        updated.last_backup_ms = Some(now_ms());
+        let _ = self.save_local_state(&updated);
+
+        Ok(SnapshotReport {
+            dest: dest.display().to_string(),
+            bytes,
+            corrupt_excluded: corrupt_count,
+        })
+    }
+
+    /// Stream a consistent SQLite snapshot directly into `writer` (e.g. `stdout` piped to
+    /// `restic backup --stdin --stdin-filename archive.db`) with zero temporary DB disk writes.
+    ///
+    /// Briefly acquires `write.lock` to run `PRAGMA wal_checkpoint(TRUNCATE)`, opens a read-only
+    /// transaction pinning WAL `READ_LOCK(0)` so concurrent writers append to `-wal` without
+    /// modifying `archive.db`, releases `write.lock`, and streams `archive.db` lock-free.
+    /// Falls back to an online backup into an ephemeral temp file only if active readers prevent
+    /// WAL truncation.
+    pub fn snapshot_to_writer<W: Write>(
+        root: &Path,
+        writer: &mut W,
+        corrupt_exclude: Option<&Path>,
+    ) -> Result<SnapshotReport> {
+        let db = Self::open(root)?;
+        let paths = db.paths().clone();
+        let state = db.load_local_state()?;
+        let corrupt_count = state.corrupt_blobs.len();
+        write_corrupt_exclude_file(&state, corrupt_exclude)?;
+
+        // Attempt up to ~1s to truncate WAL so the main `archive.db` file is a complete snapshot.
+        let mut wal_truncated = false;
+        for attempt in 0..10 {
+            let (busy, log_frames, _ckpt): (i64, i64, i64) = db.conn.query_row(
+                "PRAGMA wal_checkpoint(TRUNCATE)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            if busy == 0 && log_frames == 0 {
+                wal_truncated = true;
+                break;
+            }
+            if attempt + 1 < 10 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+
+        let mut updated = state;
+        updated.last_backup_ms = Some(now_ms());
+        let _ = db.save_local_state(&updated);
+
+        let bytes = if wal_truncated {
+            // Pin WAL READ_LOCK(0) before releasing `write.lock` so concurrent writers only
+            // append to `-wal` and cannot checkpoint over `archive.db` while we stream it.
+            let pin_conn = Connection::open_with_flags(
+                paths.db_path(),
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            pin_conn.execute_batch("PRAGMA query_only = ON; BEGIN DEFERRED;")?;
+            let _: i64 = pin_conn.query_row(
+                "SELECT singleton FROM meta WHERE singleton = 1",
+                [],
+                |r| r.get(0),
+            )?;
+            // Release `write.lock` immediately; streaming now runs completely lock-free.
+            drop(db);
+
+            let mut src = File::open(paths.db_path())?;
+            let mut buf = vec![0u8; 256 * 1024];
+            let mut total = 0u64;
+            loop {
+                let n = src.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                writer.write_all(&buf[..n])?;
+                total += n as u64;
+            }
+            writer.flush()?;
+            let _ = pin_conn.execute_batch("COMMIT;");
+            drop(pin_conn);
+            total
+        } else {
+            // Fallback when a long-lived external reader blocks WAL truncation: run a fast
+            // no-journal online backup to a temp file (preferring `/dev/shm` on Linux), drop
+            // `write.lock`, stream it out, and immediately delete the temp file.
+            let fallback_dir = {
+                #[cfg(target_os = "linux")]
+                {
+                    let shm = Path::new("/dev/shm");
+                    if shm.is_dir() {
+                        shm.to_path_buf()
+                    } else {
+                        std::env::temp_dir()
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    std::env::temp_dir()
+                }
+            };
+            let tmp_path = fallback_dir.join(format!(
+                ".wx-db-stream-snap-{}-{}.db",
+                std::process::id(),
+                Uuid::new_v4()
+            ));
+            let backup_res = (|| -> Result<()> {
+                let mut dst_conn = Connection::open(&tmp_path)?;
+                dst_conn.execute_batch(
+                    "PRAGMA journal_mode = OFF;
+                     PRAGMA synchronous = OFF;
+                     PRAGMA temp_store = MEMORY;",
+                )?;
+                let backup = rusqlite::backup::Backup::new(&db.conn, &mut dst_conn)?;
+                backup.run_to_completion(4096, Duration::ZERO, None)?;
+                Ok(())
+            })();
+            drop(db);
+            if let Err(err) = backup_res {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+            let stream_res = (|| -> Result<u64> {
+                let mut src = File::open(&tmp_path)?;
+                let mut total = io::copy(&mut src, writer)?;
+                writer.flush()?;
+                let _ = &mut total;
+                Ok(total)
+            })();
+            let _ = fs::remove_file(&tmp_path);
+            stream_res?
+        };
+
+        Ok(SnapshotReport {
+            dest: "-".to_string(),
+            bytes,
+            corrupt_excluded: corrupt_count,
+        })
+    }
+
+    /// Delete a blob's physical bytes while keeping message text; marks `blobs.status = 'purged'`.
+    pub fn purge_blob(
+        &mut self,
+        sha256: &str,
+        reason: &str,
+        block_rescan: bool,
+    ) -> Result<PurgeBlobReport> {
+        objects::validate_sha256(sha256)?;
+        let now = now_ms();
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE blobs SET status = 'purged', purged_ms = ?1, purge_reason = ?2 WHERE sha256 = ?3",
+            params![now, reason, sha256],
+        )?;
+        ensure!(changed == 1, "blob {sha256} not found in archive.db");
+        if block_rescan {
+            insert_blocklist_tx(&tx, "blob", sha256, now)?;
+        }
+        tx.commit()?;
+
+        objects::remove_object_and_derivatives(&self.paths, sha256)?;
+        objects::remove_incoming(&self.paths, sha256);
+
+        let mut state = self.load_local_state()?;
+        state.corrupt_blobs.remove(sha256);
+        self.save_local_state(&state)?;
+
+        let rel = format!("objects/{}/{}", &sha256[..2], sha256);
+        Ok(PurgeBlobReport {
+            sha256: sha256.to_string(),
+            restic_command: format!(
+                "restic rewrite --exclude \"{rel}\" && restic forget --tag rewrite --prune"
+            ),
+        })
+    }
+
+    /// Completely erase a message or article, enqueue Tantivy deletion, and delete any blobs
+    /// that have zero remaining references across all six reference sites.
+    pub fn purge_record(
+        &mut self,
+        entity_kind: &str,
+        id: i64,
+        block_rescan: bool,
+        vacuum: bool,
+    ) -> Result<PurgeRecordReport> {
+        ensure!(
+            matches!(entity_kind, "message" | "article"),
+            "entity_kind must be 'message' or 'article'"
+        );
+        let now = now_ms();
+        let tx = self.conn.transaction()?;
+
+        let mut candidate_blobs: BTreeSet<String> = BTreeSet::new();
+        let record_key: String;
+
+        if entity_kind == "message" {
+            record_key = tx
+                .query_row("SELECT msg_key FROM messages WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .ok_or_else(|| anyhow!("message {id} not found"))?;
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT blob_sha256, thumb_sha256 FROM message_attachments WHERE message_id = ?1",
+                )?;
+                let mut rows = stmt.query([id])?;
+                while let Some(r) = rows.next()? {
+                    if let Some(s) = r.get::<_, Option<String>>(0)? {
+                        candidate_blobs.insert(s);
+                    }
+                    if let Some(s) = r.get::<_, Option<String>>(1)? {
+                        candidate_blobs.insert(s);
+                    }
+                }
+            }
+            tx.execute("DELETE FROM messages WHERE id = ?1", [id])?;
+        } else {
+            let (ck, html, assets): (String, Option<String>, Option<String>) = tx
+                .query_row(
+                    "SELECT canonical_key, html_sha256, assets_json FROM articles WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?
+                .ok_or_else(|| anyhow!("article {id} not found"))?;
+            record_key = ck;
+            if let Some(h) = html {
+                candidate_blobs.insert(h);
+            }
+            if let Some(ajson) = assets {
+                if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&ajson) {
+                    for v in map.into_values() {
+                        if objects::validate_sha256(&v).is_ok() {
+                            candidate_blobs.insert(v);
+                        }
+                    }
+                }
+            }
+            tx.execute("DELETE FROM articles WHERE id = ?1", [id])?;
+        }
+
+        enqueue_dirty_tx(&tx, entity_kind, id, "delete")?;
+        if block_rescan {
+            insert_blocklist_tx(&tx, entity_kind, &record_key, now)?;
+        }
+
+        // Check ALL 6 blob reference sites before deleting any physical file!
+        let mut deleted_blobs = Vec::new();
+        for sha in candidate_blobs {
+            if blob_ref_count_tx(&tx, &sha)? == 0 {
+                tx.execute("DELETE FROM blobs WHERE sha256 = ?1", [&sha])?;
+                deleted_blobs.push(sha);
+            }
+        }
+
+        tx.commit()?;
+
+        if !deleted_blobs.is_empty() {
+            let mut state = self.load_local_state()?;
+            let mut state_dirty = false;
+            for sha in &deleted_blobs {
+                objects::remove_object_and_derivatives(&self.paths, sha)?;
+                if state.corrupt_blobs.remove(sha) {
+                    state_dirty = true;
+                }
+            }
+            if state_dirty {
+                self.save_local_state(&state)?;
+            }
+        }
+
+        if vacuum {
+            self.conn.execute("VACUUM", [])?;
+        }
+
+        Ok(PurgeRecordReport {
+            entity_kind: entity_kind.to_string(),
+            id,
+            deleted_blobs,
+            blocklisted: block_rescan,
+        })
+    }
+
+    pub fn list_present_blobs(&self) -> Result<Vec<(String, u64)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT sha256, bytes FROM blobs WHERE status = 'present' ORDER BY sha256")?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let sha: String = r.get(0)?;
+            let len: i64 = r.get(1)?;
+            out.push((sha, len as u64));
+        }
+        Ok(out)
+    }
+
+    pub fn blob_status_and_len(&self, sha256: &str) -> Result<Option<(String, u64)>> {
+        let res = self
+            .conn
+            .query_row(
+                "SELECT status, bytes FROM blobs WHERE sha256 = ?1",
+                [sha256],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)),
+            )
+            .optional()?;
+        Ok(res)
+    }
+
+    pub fn update_blob_enrichment(
+        &mut self,
+        sha256: &str,
+        ocr_text: Option<&str>,
+        transcript_text: Option<&str>,
+        transcript_segments_json: Option<&str>,
+        enrich_model: Option<&str>,
+    ) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let affected = update_blob_enrichment_tx(
+            &tx,
+            sha256,
+            ocr_text,
+            transcript_text,
+            transcript_segments_json,
+            enrich_model,
+            true,
+        )?;
+        tx.commit()?;
+        Ok(affected)
+    }
+
+    /// Apply multiple blob enrichments in a single SQLite transaction (1 fsync per batch instead of N).
+    pub fn update_blob_enrichments_batch(
+        &mut self,
+        items: &[BlobEnrichBatchItem],
+        enrich_model: Option<&str>,
+    ) -> Result<usize> {
+        self.update_blob_enrichments_batch_opts(items, enrich_model, true)
+    }
+
+    pub fn update_blob_enrichments_batch_opts(
+        &mut self,
+        items: &[BlobEnrichBatchItem],
+        enrich_model: Option<&str>,
+        enqueue_dirty: bool,
+    ) -> Result<usize> {
+        self.commit_enrich_batch_opts(items, "", &[], enrich_model, enqueue_dirty)
+    }
+
+    /// Atomically commit enriched blob texts AND non-ok `enrich_attempts` (`empty` / `err:...`)
+    /// in a single SQLite transaction without rewriting `local_state.json`.
+    pub fn commit_enrich_batch_opts(
+        &mut self,
+        items: &[BlobEnrichBatchItem],
+        kind: &str,
+        non_ok_attempts: &[(String, String)],
+        enrich_model: Option<&str>,
+        enqueue_dirty: bool,
+    ) -> Result<usize> {
+        if items.is_empty() && non_ok_attempts.is_empty() {
+            return Ok(0);
+        }
+        let now = now_ms();
+        let tx = self.conn.transaction()?;
+        let mut total_affected = 0usize;
+        for item in items {
+            total_affected += update_blob_enrichment_tx(
+                &tx,
+                &item.sha256,
+                item.ocr_text.as_deref(),
+                item.transcript_text.as_deref(),
+                item.transcript_segments_json.as_deref(),
+                enrich_model,
+                enqueue_dirty,
+            )?;
+            if !kind.is_empty() {
+                tx.execute(
+                    "DELETE FROM enrich_attempts WHERE kind = ?1 AND blob_sha256 = ?2",
+                    params![kind, item.sha256],
+                )?;
+            }
+        }
+        if !kind.is_empty() && !non_ok_attempts.is_empty() {
+            let mut stmt = tx.prepare(
+                "INSERT INTO enrich_attempts (kind, blob_sha256, outcome, model, attempted_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(kind, blob_sha256) DO UPDATE SET
+                   outcome = excluded.outcome,
+                   model = excluded.model,
+                   attempted_ms = excluded.attempted_ms",
+            )?;
+            for (sha, outcome) in non_ok_attempts {
+                stmt.execute(params![kind, sha, outcome, enrich_model, now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(total_affected)
+    }
+
+    pub fn is_blocklisted(&self, entity_kind: &str, key: &str) -> Result<bool> {
+        is_blocklisted_tx(&self.conn, entity_kind, key)
+    }
+
+    /// Returns `true` if `sha256` was previously purged (`blobs.status = 'purged'`) or appears in
+    /// `purge_blocklist` under `entity_kind = 'blob'`.
+    pub fn is_blob_blocked(&self, sha256: &str) -> Result<bool> {
+        if is_blocklisted_tx(&self.conn, "blob", sha256)? {
+            return Ok(true);
+        }
+        let purged: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM blobs WHERE sha256 = ?1 AND status = 'purged'",
+                [sha256],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(purged.is_some())
+    }
+
+    /// Snapshot all purged and blocklisted blob SHA-256 digests so sync endpoints can filter
+    /// candidate uploads in O(1) without per-hash SQLite queries.
+    pub fn blocked_blob_filter(&self) -> Result<BlockedBlobFilter> {
+        let mut blocklist_hashes = HashSet::new();
+        {
+            let mut st = self
+                .conn
+                .prepare("SELECT key_hash FROM purge_blocklist WHERE entity_kind = 'blob'")?;
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                blocklist_hashes.insert(r.get::<_, String>(0)?);
+            }
+        }
+        let mut purged_shas = HashSet::new();
+        {
+            let mut st = self
+                .conn
+                .prepare("SELECT sha256 FROM blobs WHERE status = 'purged'")?;
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                purged_shas.insert(r.get::<_, String>(0)?);
+            }
+        }
+        Ok(BlockedBlobFilter {
+            blocklist_hashes,
+            purged_shas,
+        })
+    }
+
+}
