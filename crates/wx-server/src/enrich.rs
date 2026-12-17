@@ -1333,8 +1333,8 @@ mod tests {
         }
         let pcm16 = resample_pcm24k_to_16k_mono(&pcm24);
         assert_eq!(pcm16.len(), 1600 * 2);
-        for chunk in pcm16.chunks_exact(2) {
-            let s = i16::from_le_bytes([chunk[0], chunk[1]]);
+        for chunk in pcm16.as_chunks::<2>().0 {
+            let s = i16::from_le_bytes(*chunk);
             assert_eq!(s, 1000);
         }
     }
