@@ -7,7 +7,7 @@
 //! Single-Writer Actor (`WriteActor`) that holds a warm `ArchiveDb` connection across bursts and
 //! releases `write.lock` after brief idleness so offline CLI tools never stall.
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{HashMap, VecDeque},
     fs::{self, File, OpenOptions},
     io::{BufReader, Write as _},
     net::SocketAddr,
@@ -37,7 +37,6 @@ use crate::{
     articles::{import as article_import, render as article_render},
     contacts::ContactIndex,
     db::{ArchiveDb, ArchivePaths, IngestRecord, IngestStats, MessageRow, MomentRow, RoomMatchInfo},
-    lexical,
     media::{self, DerivativeCache},
     objects,
     search::{self, ArticleSearchQuery, MessageSearchQuery, MomentSearchQuery, SearchReader},

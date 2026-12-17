@@ -240,85 +240,27 @@ pub(super) async fn api_ledger_summary(
                     }
                 }
 
-                let mut months_set: BTreeSet<String> = BTreeSet::new();
-                let mut currencies_set: BTreeSet<String> = BTreeSet::new();
-                for s in &report.confirmed_settlements {
-                    if let Some(m) = s.occurred_at.and_then(lexical::unix_secs_to_month_string) {
-                        months_set.insert(m);
-                    }
-                    currencies_set.insert(s.amount.currency.clone());
-                }
-                let months: Vec<String> = months_set.into_iter().rev().collect();
-                let currencies: Vec<String> = if currencies_set.is_empty() {
-                    vec!["CNY".to_string()]
-                } else {
-                    currencies_set.into_iter().collect()
-                };
-
-                let target_currency = p
-                    .currency
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_uppercase)
-                    .unwrap_or_else(|| currencies[0].clone());
-                let target_month = p
-                    .month
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && *s != "all");
-
-                let mut expense_minor = 0i64;
-                let mut income_minor = 0i64;
-                let mut refund_minor = 0i64;
-                let mut scale = 2u8;
-                let mut matched_count = 0usize;
-
-                for s in &report.confirmed_settlements {
-                    if s.amount.currency != target_currency {
-                        continue;
-                    }
-                    if let Some(tm) = target_month {
-                        if s.occurred_at
-                            .and_then(lexical::unix_secs_to_month_string)
-                            .as_deref()
-                            != Some(tm)
-                        {
-                            continue;
-                        }
-                    }
-                    scale = s.amount.scale;
-                    matched_count += 1;
-                    match s.tx_kind {
-                        wx_ledger::TxKind::Expense => expense_minor += s.amount.minor,
-                        wx_ledger::TxKind::Income => income_minor += s.amount.minor,
-                        wx_ledger::TxKind::Refund => refund_minor += s.amount.minor,
-                        _ => {}
-                    }
-                }
+                let summary = report.period_summary(p.month.as_deref(), p.currency.as_deref());
 
                 Ok(serde_json::json!({
                     "enabled": true,
-                    "currency": target_currency,
-                    "scale": scale,
-                    "month": target_month,
-                    "months": months,
-                    "currencies": currencies,
-                    "expense_minor": expense_minor,
-                    "income_minor": income_minor,
-                    "refund_minor": refund_minor,
-                    "net_expense_minor": expense_minor - refund_minor,
-                    "matched_count": matched_count,
+                    "currency": summary.currency,
+                    "scale": summary.scale,
+                    "month": summary.month,
+                    "months": summary.months,
+                    "currencies": summary.currencies,
+                    "expense_minor": summary.expense_minor,
+                    "income_minor": summary.income_minor,
+                    "refund_minor": summary.refund_minor,
+                    "net_expense_minor": summary.net_expense_minor,
+                    "matched_count": summary.matched_count,
                     "counts": {
-                        "entries": report.confirmed_settlements.len(),
+                        "entries": summary.total_confirmed,
                         "transfers": transfers_count,
                         "red_packets": red_packets_count,
-                        "issues": report.issues.len()
-                            + report.pending_refund_allocations.len()
-                            + report.match_candidates.len()
-                            + report.parse_issues.len(),
+                        "issues": summary.issue_count,
                     },
-                    "balance_verified": report.balance_verified,
+                    "balance_verified": summary.balance_verified,
                 }))
             })();
             match res {
@@ -344,58 +286,11 @@ pub(super) async fn api_ledger_entries(
         run_read(st, move |st, db| {
             let res = (|| -> Result<serde_json::Value> {
                 let report = st.cached_ledger_report(db)?;
-                let target_month = p
-                    .month
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && *s != "all");
-                let target_currency = p
-                    .currency
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && *s != "all")
-                    .map(str::to_uppercase);
-                let q_low = p
-                    .q
-                    .as_deref()
-                    .map(|s| s.trim().to_lowercase())
-                    .unwrap_or_default();
-
-                let mut matched: Vec<&wx_ledger::Settlement> = report
-                    .confirmed_settlements
-                    .iter()
-                    .filter(|s| {
-                        if let Some(ref cur) = target_currency {
-                            if &s.amount.currency != cur {
-                                return false;
-                            }
-                        }
-                        if let Some(tm) = target_month {
-                            if s.occurred_at
-                                .and_then(lexical::unix_secs_to_month_string)
-                                .as_deref()
-                                != Some(tm)
-                            {
-                                return false;
-                            }
-                        }
-                        if !q_low.is_empty() {
-                            let amt = wx_ledger::format_minor_amount(s.amount.minor, s.amount.scale);
-                            let cp = s.counterparty.as_deref().unwrap_or("").to_lowercase();
-                            let cat = s.category.as_deref().unwrap_or("").to_lowercase();
-                            let kind = s.tx_kind.as_str();
-                            if !(cp.contains(&q_low)
-                                || cat.contains(&q_low)
-                                || amt.contains(&q_low)
-                                || kind.contains(&q_low))
-                            {
-                                return false;
-                            }
-                        }
-                        true
-                    })
-                    .collect();
-                matched.sort_by(|a, b| b.occurred_at.cmp(&a.occurred_at).then_with(|| a.id.cmp(&b.id)));
+                let matched = report.filter_settlements(
+                    p.month.as_deref(),
+                    p.currency.as_deref(),
+                    p.q.as_deref(),
+                );
 
                 let total = matched.len();
                 let offset = p.cursor.unwrap_or(0);
@@ -549,24 +444,7 @@ pub(super) async fn api_ledger_export(
                 let cached = st.cached_ledger_report(db)?;
                 let filtered_report: wx_ledger::Report;
                 let report_ref: &wx_ledger::Report = if p.from.is_some() || p.to.is_some() {
-                    let mut r = (*cached).clone();
-                    let mut keep_ids = BTreeSet::new();
-                    r.confirmed_settlements.retain(|s| {
-                        let ok_from = p.from.is_none_or(|f| s.occurred_at.is_some_and(|ts| ts >= f));
-                        let ok_to = p.to.is_none_or(|t| s.occurred_at.is_some_and(|ts| ts < t));
-                        if ok_from && ok_to {
-                            keep_ids.insert(s.id.clone());
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                    r.journal_entries.retain(|je| {
-                        je.settlement_id
-                            .as_deref()
-                            .is_some_and(|sid| keep_ids.contains(sid))
-                    });
-                    filtered_report = r;
+                    filtered_report = cached.slice_time_range(p.from, p.to);
                     &filtered_report
                 } else {
                     cached.as_ref()

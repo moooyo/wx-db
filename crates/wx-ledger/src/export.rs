@@ -678,51 +678,8 @@ mod tests {
         ScopedId, TxKind, WECHAT_PAY_PROVIDER,
     };
 
-    /// Minimal strict RFC-4180 parser for round-trip verification in tests.
     fn parse_rfc4180(input: &str) -> Vec<Vec<String>> {
-        let mut records = Vec::new();
-        let mut row = Vec::new();
-        let mut field = String::new();
-        let mut in_quotes = false;
-        let mut chars = input.chars().peekable();
-
-        while let Some(ch) = chars.next() {
-            if in_quotes {
-                if ch == '"' {
-                    if chars.peek() == Some(&'"') {
-                        chars.next();
-                        field.push('"');
-                    } else {
-                        in_quotes = false;
-                    }
-                } else {
-                    field.push(ch);
-                }
-            } else {
-                match ch {
-                    '"' if field.is_empty() => in_quotes = true,
-                    ',' => row.push(std::mem::take(&mut field)),
-                    '\r' => {
-                        if chars.peek() == Some(&'\n') {
-                            chars.next();
-                        }
-                        row.push(std::mem::take(&mut field));
-                        records.push(std::mem::take(&mut row));
-                    }
-                    '\n' => {
-                        row.push(std::mem::take(&mut field));
-                        records.push(std::mem::take(&mut row));
-                    }
-                    other => field.push(other),
-                }
-            }
-        }
-        assert!(!in_quotes, "unterminated quoted field in CSV output");
-        if !field.is_empty() || !row.is_empty() {
-            row.push(field);
-            records.push(row);
-        }
-        records
+        crate::csv::parse_rfc4180_records(input)
     }
 
     #[allow(clippy::too_many_arguments)]

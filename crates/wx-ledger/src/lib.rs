@@ -80,6 +80,7 @@ pub mod export;
 pub mod ids;
 pub mod model;
 pub mod money;
+pub mod query;
 pub mod reconcile;
 
 #[cfg(test)]
@@ -97,4 +98,5 @@ pub use model::{
     StatementControlBucket, StatementControlReport, StatusRecord, TxKind,
 };
 pub use money::{currency_scale, format_minor_amount, Money, MoneyError};
+pub use query::{unix_secs_to_month_utc, PeriodSummary};
 pub use reconcile::reconcile;
