@@ -2,7 +2,7 @@ use std::{fs, path::Path, process::Command};
 
 use anyhow::Result;
 use rusqlite::{Connection, OpenFlags};
-use wx_db::db::{export_cold_year, ArchiveDb};
+use wx_db::db::{export_cold_year, ArchiveDb, ColdTimeline, MessageRow, TimelinePage};
 
 fn archive_snapshot(dir: &Path) -> Result<()> {
     let db = ArchiveDb::init(dir, "owner")?;
@@ -93,6 +93,73 @@ fn exports_one_year_with_references_through_the_cli() -> Result<()> {
         .conn()
         .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))?;
     assert_eq!(count, 4);
+    Ok(())
+}
+
+#[test]
+fn cold_timeline_paginates_across_years_and_prefers_hot_rows() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    archive_snapshot(dir.path())?;
+    let root = dir.path();
+    let snapshot = root.join("source%?#.db");
+    let older = root.join("year-2023.db");
+    let newer = root.join("year-2024.db");
+    export_cold_year(&snapshot, 2023, &older)?;
+    export_cold_year(&snapshot, 2024, &newer)?;
+    let db = ArchiveDb::open(root)?;
+    // Exercise both overlap and cold-only reads without moving anything in a live archive.
+    db.conn().execute_batch(
+        "DELETE FROM messages WHERE id IN (1, 3);
+         UPDATE messages SET text = 'edited', sender = 'updated' WHERE id = 2;",
+    )?;
+    drop(db);
+    let mut timeline = ColdTimeline::open(root, &[newer.clone(), older])?;
+    let ids = |rows: &[MessageRow]| rows.iter().map(|row| row.id).collect::<Vec<_>>();
+    let key = |row: &MessageRow| (row.sent_ts, row.sort_seq, row.id);
+    let latest = timeline.room_messages("room", None, TimelinePage::Latest, 2)?;
+    assert_eq!(ids(&latest), [3, 4]);
+    assert_eq!(
+        latest[0].attachments[0].ocr_text.as_deref(),
+        Some("image text")
+    );
+    let previous =
+        timeline.room_messages("room", None, TimelinePage::Before(key(&latest[0])), 2)?;
+    assert_eq!(ids(&previous), [1, 2]);
+    assert_eq!(previous[1].text, "edited");
+    assert_eq!(previous[1].tags_json.as_deref(), Some("[\"keep\"]"));
+    assert_eq!(
+        ids(&timeline.room_messages("room", None, TimelinePage::After(key(&previous[1])), 2)?),
+        [3, 4]
+    );
+    let filtered = timeline.room_messages(
+        "room",
+        Some("sender"),
+        TimelinePage::Before(key(&latest[0])),
+        1,
+    )?;
+    assert_eq!(ids(&filtered), [1]);
+    assert!(ColdTimeline::open(root, &[newer.clone(), newer.clone()]).is_err());
+    let foreign = tempfile::tempdir()?;
+    ArchiveDb::init(foreign.path(), "another archive")?;
+    assert!(ColdTimeline::open(foreign.path(), std::slice::from_ref(&newer)).is_err());
+
+    let (ts, seq, id) = key(&latest[1]);
+    let result = Command::new(env!("CARGO_BIN_EXE_wx-db"))
+        .arg("--root")
+        .arg(root)
+        .args(["cold-timeline", "room", "--limit", "1", "--before"])
+        .arg(format!("{ts}:{seq}:{id}"))
+        .arg("--cold")
+        .arg(newer)
+        .output()?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], 3);
     Ok(())
 }
 

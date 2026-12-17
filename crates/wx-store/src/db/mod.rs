@@ -32,7 +32,7 @@ mod upserts;
 #[cfg(test)]
 mod tests;
 
-pub use cold::{export_cold_year, ColdYearReport};
+pub use cold::{export_cold_year, ColdTimeline, ColdYearReport, TimelineKey, TimelinePage};
 pub use types::*;
 pub use upserts::{is_group_room_id, parse_message_meta_rich};
 use schema::{ensure_extensions, INDEX_APPEND_SCHEMA, SCHEMA};

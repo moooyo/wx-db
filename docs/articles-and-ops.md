@@ -130,7 +130,13 @@ wx-db export-cold-year --year 2024 --snapshot /path/to/snapshot.db --output /pri
 
 The command writes only the selected year's messages and their dependent rows (compressed originals, attachments, referenced blob metadata, tags, and article links). Nonpositive timestamps are omitted. Blob bytes remain in `objects/`. The command builds the timeline index once, publishes the completed candidate read-only without replacing an existing file, and prints row counts and file size as JSON. Leave disk space for the candidate and SQLite's temporary work.
 
-A candidate is an independent private copy, not an active shard. Keep it outside the managed archive: the service, Restic job, and purge commands do not track it. No data is moved out of the hot database. Activation requires cross-shard reads and a cutover that preserves stable message identities, late updates, blob reference checks, and permanent deletion.
+Preview a room using explicit candidates from the same snapshot. The command returns a JSON array in chronological order. Repeat `--cold` to include additional years; use `--before` with the first row's `sent_ts:sort_seq:id` for an older page or `--after` with the last row's key for a newer page. Existing live rows take precedence by message ID, including when a live edit changes a row's position or sender.
+
+```sh
+wx-db --root /path/to/archive cold-timeline ROOM --cold /private/staging/year-2024.db --limit 50
+```
+
+A candidate is an independent private copy, not an active shard. Keep it outside the managed archive: the service, Restic job, and purge commands do not track it. The preview can show an old copy of a message that was subsequently purged; discard or regenerate candidates after purges or ID reuse. No data is moved out of the hot database. Production activation still requires a cutover that preserves stable identities, late updates, blob reference checks, and permanent deletion.
 
 ---
 

@@ -187,6 +187,23 @@ pub enum ServerCmd {
         #[arg(long, default_value_t = 20)]
         after: usize,
     },
+    /// Preview a room timeline across the archive and explicitly supplied cold candidates.
+    ColdTimeline {
+        room: String,
+        /// Read-only candidate from export-cold-year. Repeat for multiple years.
+        #[arg(long = "cold", required = true)]
+        candidates: Vec<PathBuf>,
+        #[arg(long)]
+        sender: Option<String>,
+        /// Exclusive cursor as sent_ts:sort_seq:id, for an older page.
+        #[arg(long, value_parser = parse_timeline_key, conflicts_with = "after")]
+        before: Option<crate::db::TimelineKey>,
+        /// Exclusive cursor as sent_ts:sort_seq:id, for a newer page.
+        #[arg(long, value_parser = parse_timeline_key)]
+        after: Option<crate::db::TimelineKey>,
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=200))]
+        limit: u32,
+    },
     /// Search contacts and historical aliases (literal, full pinyin, initials).
     Contacts {
         query: String,
@@ -275,6 +292,16 @@ pub enum ServerCmd {
 pub enum LedgerFormat {
     Csv,
     Beancount,
+}
+
+fn parse_timeline_key(input: &str) -> Result<crate::db::TimelineKey> {
+    let mut parts = input.split(':');
+    let (Some(ts), Some(seq), Some(id), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        anyhow::bail!("expected a cursor in sent_ts:sort_seq:id format");
+    };
+    Ok((ts.parse()?, seq.parse()?, id.parse()?))
 }
 
 pub fn print_json<T: Serialize>(v: &T) -> Result<()> {
@@ -573,6 +600,25 @@ pub async fn dispatch(root: &Path, cmd: ServerCmd) -> Result<()> {
             let db = ArchiveDb::open_readonly(root)?;
             let rows = db.message_context(message_id, before, after)?;
             print_json(&rows)
+        }
+        ServerCmd::ColdTimeline {
+            room,
+            candidates,
+            sender,
+            before,
+            after,
+            limit,
+        } => {
+            use crate::db::{ColdTimeline, TimelinePage};
+            let page = if let Some(key) = before {
+                TimelinePage::Before(key)
+            } else if let Some(key) = after {
+                TimelinePage::After(key)
+            } else {
+                TimelinePage::Latest
+            };
+            let mut timeline = ColdTimeline::open(root, &candidates)?;
+            print_json(&timeline.room_messages(&room, sender.as_deref(), page, limit as usize)?)
         }
         ServerCmd::Contacts { query, room, limit } => {
             let db = ArchiveDb::open_readonly(root)?;
