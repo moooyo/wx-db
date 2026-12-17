@@ -1,12 +1,18 @@
-//! In-process lock-free maintenance scheduler & owner-authenticated admin endpoints.
+//! Single-writer in-process maintenance scheduler & owner-authenticated admin endpoints.
 //!
-//! Scheduled background tasks are opt-in via environment variables (unset or `0` = disabled):
-//! - `WX_DB_AUTO_FETCH_ARTICLES_SECS`: run `articles::fetch::fetch_pending_lock_free`
-//! - `WX_DB_AUTO_VERIFY_SECS`: run `objects::verify_all_lock_free`
-//! - `WX_DB_AUTO_ENRICH_SECS` (+ `WX_DB_ENRICH_ENDPOINT`): run OCR & voice `enrich::run_enrich_lock_free`
+//! All heavy I/O (HTTP article/emoticon fetches, parallel SHA-256 verification, AI inference,
+//! Tantivy rebuild staging) runs lock-free outside `WriteActor`, while every Phase-3 SQLite/Tantivy
+//! commit routes exclusively through `WebState::write_actor` — eliminating `write.lock` contention
+//! and persisting job execution history in SQLite `maintenance_jobs`.
 //!
-//! Owner-only (`WX_DB_API_TOKEN`) endpoints under `/api/admin/maintenance/*` allow on-demand
-//! triggering of `flush-index`, `verify`, `rebuild`, and `fetch-articles` with singleflight guards.
+//! Scheduled background tasks are configured via environment variables (unset or `0` = disabled):
+//! - `WX_DB_AUTO_FETCH_ARTICLES_SECS`
+//! - `WX_DB_AUTO_FETCH_EMOTICONS_SECS`
+//! - `WX_DB_AUTO_VERIFY_SECS`
+//! - `WX_DB_AUTO_ENRICH_SECS` (+ `WX_DB_ENRICH_ENDPOINT`)
+//!
+//! Owner-only (`WX_DB_API_TOKEN`) endpoints under `/api/admin/maintenance/*` support `?async=1`
+//! (`202 Accepted`) for reverse-proxy-safe background execution, or synchronous JSON reports when omitted.
 use super::*;
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -14,34 +20,78 @@ pub(super) struct MaintenanceJobState {
     pub(super) running: bool,
     pub(super) last_run_ms: Option<i64>,
     pub(super) last_error: Option<String>,
+    pub(super) run_count: i64,
 }
 
 #[derive(Default)]
 pub(super) struct MaintenanceRegistry {
-    jobs: Mutex<HashMap<&'static str, MaintenanceJobState>>,
+    jobs: Mutex<HashMap<String, MaintenanceJobState>>,
 }
 
 impl MaintenanceRegistry {
-    fn try_start(&self, name: &'static str) -> bool {
+    pub(super) fn from_persisted(rows: Vec<crate::db::MaintenanceJobRow>) -> Self {
+        let mut map = HashMap::new();
+        for r in rows {
+            map.insert(
+                r.name,
+                MaintenanceJobState {
+                    running: false,
+                    last_run_ms: r.last_finished_ms,
+                    last_error: r.last_error,
+                    run_count: r.run_count,
+                },
+            );
+        }
+        Self {
+            jobs: Mutex::new(map),
+        }
+    }
+
+    fn try_start(&self, name: &str) -> Option<i64> {
         let mut guard = self.jobs.lock().expect("maintenance jobs lock");
-        let entry = guard.entry(name).or_default();
+        let entry = guard.entry(name.to_string()).or_default();
         if entry.running {
-            return false;
+            return None;
         }
         entry.running = true;
-        true
+        Some(crate::db::now_ms())
     }
 
-    fn finish(&self, name: &'static str, err: Option<String>) {
-        let mut guard = self.jobs.lock().expect("maintenance jobs lock");
-        let entry = guard.entry(name).or_default();
-        entry.running = false;
-        entry.last_run_ms = Some(crate::db::now_ms());
-        entry.last_error = err;
+    async fn finish(st: &Arc<WebState>, name: &'static str, started_ms: i64, err: Option<String>) {
+        let finished_ms = crate::db::now_ms();
+        {
+            let mut guard = st.maintenance.jobs.lock().expect("maintenance jobs lock");
+            let entry = guard.entry(name.to_string()).or_default();
+            entry.running = false;
+            entry.last_run_ms = Some(finished_ms);
+            entry.last_error = err.clone();
+            entry.run_count = entry.run_count.saturating_add(1);
+        }
+        let _ = st
+            .write_actor
+            .run(move |db| {
+                db.record_maintenance_job_finish(name, started_ms, finished_ms, err.as_deref())
+            })
+            .await;
     }
 
-    fn snapshot(&self) -> HashMap<&'static str, MaintenanceJobState> {
+    fn snapshot(&self) -> HashMap<String, MaintenanceJobState> {
         self.jobs.lock().expect("maintenance jobs lock").clone()
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct AdminJobQuery {
+    #[serde(default, rename = "async")]
+    run_async: Option<String>,
+}
+
+impl AdminJobQuery {
+    fn is_async(&self) -> bool {
+        matches!(
+            self.run_async.as_deref().map(str::trim),
+            Some("1" | "true" | "yes")
+        )
     }
 }
 
@@ -51,7 +101,122 @@ fn env_interval_secs(var: &str) -> Option<Duration> {
     (secs > 0).then(|| Duration::from_secs(secs))
 }
 
-/// Spawn optional in-process lock-free background maintenance loops when configured via env vars.
+async fn run_verify_job(st: &Arc<WebState>) -> Result<objects::VerifyReport> {
+    let root = st.paths.root().to_path_buf();
+    let rep = tokio::task::spawn_blocking(move || objects::verify_blobs_readonly(&root))
+        .await
+        .map_err(|e| anyhow::anyhow!("verify task panicked: {e}"))??;
+    let rep_commit = rep.clone();
+    st.write_actor
+        .run(move |db| objects::commit_verify_report(db, &rep_commit))
+        .await?;
+    st.after_write(false).await;
+    Ok(rep)
+}
+
+async fn run_rebuild_job(st: &Arc<WebState>) -> Result<search::RebuildReport> {
+    let root = st.paths.root().to_path_buf();
+    let staged = tokio::task::spawn_blocking(move || search::rebuild_stage_readonly(&root))
+        .await
+        .map_err(|e| anyhow::anyhow!("rebuild staging task panicked: {e}"))??;
+    let rep = st
+        .write_actor
+        .run(move |db| search::rebuild_finalize_commit(db, staged))
+        .await?;
+    st.mark_search_flushed();
+    st.after_write(true).await;
+    Ok(rep)
+}
+
+async fn run_fetch_articles_job(
+    st: &Arc<WebState>,
+    limit: usize,
+) -> Result<crate::articles::fetch::FetchReport> {
+    let root = st.paths.root().to_path_buf();
+    let policy = crate::articles::fetch::FetchPolicy::default();
+    let wa = st.write_actor.clone();
+    let rep = crate::articles::fetch::fetch_pending_with_commit(&root, &policy, limit, move |apply| {
+        async move { wa.run(apply).await }
+    })
+    .await?;
+    if rep.completed > 0 || rep.partial > 0 {
+        st.after_write(true).await;
+    }
+    Ok(rep)
+}
+
+async fn run_fetch_emoticons_job(
+    st: &Arc<WebState>,
+    limit: usize,
+) -> Result<crate::emoticons::EmoticonFetchReport> {
+    let root = st.paths.root().to_path_buf();
+    let policy = crate::emoticons::EmoticonFetchPolicy::default();
+    let wa = st.write_actor.clone();
+    let rep = crate::emoticons::fetch_pending_with_commit(&root, &policy, limit, move |apply| {
+        async move { wa.run(apply).await }
+    })
+    .await?;
+    if rep.downloaded > 0 {
+        st.after_write(false).await;
+    }
+    Ok(rep)
+}
+
+async fn run_enrich_job(st: &Arc<WebState>, endpoint: &str) -> Result<serde_json::Value> {
+    let root = st.paths.root().to_path_buf();
+    let mut any_enriched = false;
+    let mut reports = serde_json::Map::new();
+    let mut first_err: Option<String> = None;
+
+    for (kind, model, concurrency) in [("ocr", "pp-ocr", 4usize), ("transcript", "whisper", 1usize)]
+    {
+        let opts = crate::enrich::EnrichOptions {
+            kind: kind.into(),
+            cmd: None,
+            endpoint: Some(endpoint.to_string()),
+            model: model.into(),
+            since: None,
+            room: None,
+            limit: 200,
+            force: false,
+            retry_errors: false,
+            retry_stale_empty: false,
+            min_bytes: crate::db::DEFAULT_OCR_MIN_BYTES as u64,
+            concurrency,
+            no_index: false,
+        };
+        let wa = st.write_actor.clone();
+        match crate::enrich::run_enrich_with_commit(&root, &opts, move |apply| {
+            let wa = wa.clone();
+            async move { wa.run(apply).await }
+        })
+        .await
+        {
+            Ok(rep) => {
+                if rep.enriched > 0 {
+                    any_enriched = true;
+                }
+                reports.insert(kind.into(), serde_json::to_value(&rep).unwrap_or_default());
+            }
+            Err(e) => {
+                let msg = format!("{kind}: {e:#}");
+                if first_err.is_none() {
+                    first_err = Some(msg.clone());
+                }
+                reports.insert(kind.into(), serde_json::json!({ "error": msg }));
+            }
+        }
+    }
+    if any_enriched {
+        st.after_write(true).await;
+    }
+    if let Some(err) = first_err {
+        anyhow::bail!("{err}");
+    }
+    Ok(serde_json::Value::Object(reports))
+}
+
+/// Spawn optional in-process single-writer background maintenance loops when configured via env vars.
 pub(super) fn spawn_background_maintenance(state: &Arc<WebState>) {
     if let Some(interval) = env_interval_secs("WX_DB_AUTO_FETCH_ARTICLES_SECS") {
         let st = Arc::clone(state);
@@ -60,22 +225,30 @@ pub(super) fn spawn_background_maintenance(state: &Arc<WebState>) {
             tick.tick().await;
             loop {
                 tick.tick().await;
-                if st.maintenance.try_start("fetch-articles") {
-                    let root = st.paths.root().to_path_buf();
-                    let policy = crate::articles::fetch::FetchPolicy::default();
-                    let res =
-                        crate::articles::fetch::fetch_pending_lock_free(&root, &policy, 50).await;
-                    match res {
-                        Ok(rep) => {
-                            st.maintenance.finish("fetch-articles", None);
-                            if rep.completed > 0 || rep.partial > 0 {
-                                st.after_write(true).await;
-                            }
-                        }
-                        Err(e) => st
-                            .maintenance
-                            .finish("fetch-articles", Some(format!("{e:#}"))),
-                    }
+                if let Some(started) = st.maintenance.try_start("fetch-articles") {
+                    let err = run_fetch_articles_job(&st, 50)
+                        .await
+                        .err()
+                        .map(|e| format!("{e:#}"));
+                    MaintenanceRegistry::finish(&st, "fetch-articles", started, err).await;
+                }
+            }
+        });
+    }
+
+    if let Some(interval) = env_interval_secs("WX_DB_AUTO_FETCH_EMOTICONS_SECS") {
+        let st = Arc::clone(state);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(interval);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                if let Some(started) = st.maintenance.try_start("fetch-emoticons") {
+                    let err = run_fetch_emoticons_job(&st, 100)
+                        .await
+                        .err()
+                        .map(|e| format!("{e:#}"));
+                    MaintenanceRegistry::finish(&st, "fetch-emoticons", started, err).await;
                 }
             }
         });
@@ -88,20 +261,9 @@ pub(super) fn spawn_background_maintenance(state: &Arc<WebState>) {
             tick.tick().await;
             loop {
                 tick.tick().await;
-                if st.maintenance.try_start("verify") {
-                    let root = st.paths.root().to_path_buf();
-                    let res =
-                        tokio::task::spawn_blocking(move || objects::verify_all_lock_free(&root))
-                            .await
-                            .map_err(|e| anyhow::anyhow!("verify task panicked: {e}"))
-                            .and_then(|r| r);
-                    match res {
-                        Ok(_) => {
-                            st.maintenance.finish("verify", None);
-                            st.after_write(false).await;
-                        }
-                        Err(e) => st.maintenance.finish("verify", Some(format!("{e:#}"))),
-                    }
+                if let Some(started) = st.maintenance.try_start("verify") {
+                    let err = run_verify_job(&st).await.err().map(|e| format!("{e:#}"));
+                    MaintenanceRegistry::finish(&st, "verify", started, err).await;
                 }
             }
         });
@@ -119,43 +281,12 @@ pub(super) fn spawn_background_maintenance(state: &Arc<WebState>) {
                 tick.tick().await;
                 loop {
                     tick.tick().await;
-                    if st.maintenance.try_start("enrich") {
-                        let root = st.paths.root().to_path_buf();
-                        let mut any_enriched = false;
-                        let mut last_err = None;
-                        for (kind, model, concurrency) in
-                            [("ocr", "pp-ocr", 4usize), ("transcript", "whisper", 1usize)]
-                        {
-                            let opts = crate::enrich::EnrichOptions {
-                                kind: kind.into(),
-                                cmd: None,
-                                endpoint: Some(endpoint.clone()),
-                                model: model.into(),
-                                since: None,
-                                room: None,
-                                limit: 200,
-                                force: false,
-                                retry_errors: false,
-                                retry_stale_empty: false,
-                                min_bytes: crate::db::DEFAULT_OCR_MIN_BYTES as u64,
-                                concurrency,
-                                no_index: false,
-                            };
-                            match crate::enrich::run_enrich_lock_free(&root, &opts).await {
-                                Ok(rep) => {
-                                    if rep.enriched > 0 {
-                                        any_enriched = true;
-                                    }
-                                }
-                                Err(e) => {
-                                    last_err = Some(format!("{kind}: {e:#}"));
-                                }
-                            }
-                        }
-                        st.maintenance.finish("enrich", last_err);
-                        if any_enriched {
-                            st.after_write(true).await;
-                        }
+                    if let Some(started) = st.maintenance.try_start("enrich") {
+                        let err = run_enrich_job(&st, &endpoint)
+                            .await
+                            .err()
+                            .map(|e| format!("{e:#}"));
+                        MaintenanceRegistry::finish(&st, "enrich", started, err).await;
                     }
                 }
             });
@@ -171,9 +302,9 @@ pub(super) async fn api_admin_maintenance_status(State(st): State<Arc<WebState>>
 }
 
 pub(super) async fn api_admin_flush_index(State(st): State<Arc<WebState>>) -> Response {
-    if !st.maintenance.try_start("flush-index") {
+    let Some(started) = st.maintenance.try_start("flush-index") else {
         return (StatusCode::CONFLICT, "flush-index already running").into_response();
-    }
+    };
     let st_w = Arc::clone(&st);
     let res = st
         .write_actor
@@ -185,83 +316,191 @@ pub(super) async fn api_admin_flush_index(State(st): State<Arc<WebState>>) -> Re
         .await;
     match res {
         Ok(indexed) => {
-            st.maintenance.finish("flush-index", None);
+            MaintenanceRegistry::finish(&st, "flush-index", started, None).await;
             if indexed > 0 {
                 st.after_write(true).await;
             }
             Json(serde_json::json!({ "indexed_dirty": indexed })).into_response()
         }
         Err(e) => {
-            st.maintenance
-                .finish("flush-index", Some(format!("{e:#}")));
+            MaintenanceRegistry::finish(&st, "flush-index", started, Some(format!("{e:#}"))).await;
             err_resp(e)
         }
     }
 }
 
-pub(super) async fn api_admin_verify(State(st): State<Arc<WebState>>) -> Response {
-    if !st.maintenance.try_start("verify") {
+pub(super) async fn api_admin_verify(
+    State(st): State<Arc<WebState>>,
+    AxumQuery(q): AxumQuery<AdminJobQuery>,
+) -> Response {
+    let Some(started) = st.maintenance.try_start("verify") else {
         return (StatusCode::CONFLICT, "verify already running").into_response();
+    };
+    if q.is_async() {
+        let st_bg = Arc::clone(&st);
+        tokio::spawn(async move {
+            let err = run_verify_job(&st_bg).await.err().map(|e| format!("{e:#}"));
+            MaintenanceRegistry::finish(&st_bg, "verify", started, err).await;
+        });
+        return (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "accepted": true, "job": "verify" })),
+        )
+            .into_response();
     }
-    let root = st.paths.root().to_path_buf();
-    let res = tokio::task::spawn_blocking(move || objects::verify_all_lock_free(&root))
-        .await
-        .map_err(|e| anyhow::anyhow!("verify task panicked: {e}"))
-        .and_then(|r| r);
-    match res {
+    match run_verify_job(&st).await {
         Ok(rep) => {
-            st.maintenance.finish("verify", None);
-            st.after_write(false).await;
+            MaintenanceRegistry::finish(&st, "verify", started, None).await;
             Json(rep).into_response()
         }
         Err(e) => {
-            st.maintenance.finish("verify", Some(format!("{e:#}")));
+            MaintenanceRegistry::finish(&st, "verify", started, Some(format!("{e:#}"))).await;
             err_resp(e)
         }
     }
 }
 
-pub(super) async fn api_admin_rebuild(State(st): State<Arc<WebState>>) -> Response {
-    if !st.maintenance.try_start("rebuild") {
+pub(super) async fn api_admin_rebuild(
+    State(st): State<Arc<WebState>>,
+    AxumQuery(q): AxumQuery<AdminJobQuery>,
+) -> Response {
+    let Some(started) = st.maintenance.try_start("rebuild") else {
         return (StatusCode::CONFLICT, "rebuild already running").into_response();
+    };
+    if q.is_async() {
+        let st_bg = Arc::clone(&st);
+        tokio::spawn(async move {
+            let err = run_rebuild_job(&st_bg).await.err().map(|e| format!("{e:#}"));
+            MaintenanceRegistry::finish(&st_bg, "rebuild", started, err).await;
+        });
+        return (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "accepted": true, "job": "rebuild" })),
+        )
+            .into_response();
     }
-    let root = st.paths.root().to_path_buf();
-    let res = tokio::task::spawn_blocking(move || search::rebuild_lock_free(&root))
-        .await
-        .map_err(|e| anyhow::anyhow!("rebuild task panicked: {e}"))
-        .and_then(|r| r);
-    match res {
+    match run_rebuild_job(&st).await {
         Ok(rep) => {
-            st.maintenance.finish("rebuild", None);
-            st.mark_search_flushed();
-            st.after_write(true).await;
+            MaintenanceRegistry::finish(&st, "rebuild", started, None).await;
             Json(rep).into_response()
         }
         Err(e) => {
-            st.maintenance.finish("rebuild", Some(format!("{e:#}")));
+            MaintenanceRegistry::finish(&st, "rebuild", started, Some(format!("{e:#}"))).await;
             err_resp(e)
         }
     }
 }
 
-pub(super) async fn api_admin_fetch_articles(State(st): State<Arc<WebState>>) -> Response {
-    if !st.maintenance.try_start("fetch-articles") {
+pub(super) async fn api_admin_fetch_articles(
+    State(st): State<Arc<WebState>>,
+    AxumQuery(q): AxumQuery<AdminJobQuery>,
+) -> Response {
+    let Some(started) = st.maintenance.try_start("fetch-articles") else {
         return (StatusCode::CONFLICT, "fetch-articles already running").into_response();
+    };
+    if q.is_async() {
+        let st_bg = Arc::clone(&st);
+        tokio::spawn(async move {
+            let err = run_fetch_articles_job(&st_bg, 50)
+                .await
+                .err()
+                .map(|e| format!("{e:#}"));
+            MaintenanceRegistry::finish(&st_bg, "fetch-articles", started, err).await;
+        });
+        return (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "accepted": true, "job": "fetch-articles" })),
+        )
+            .into_response();
     }
-    let root = st.paths.root().to_path_buf();
-    let policy = crate::articles::fetch::FetchPolicy::default();
-    let res = crate::articles::fetch::fetch_pending_lock_free(&root, &policy, 50).await;
-    match res {
+    match run_fetch_articles_job(&st, 50).await {
         Ok(rep) => {
-            st.maintenance.finish("fetch-articles", None);
-            if rep.completed > 0 || rep.partial > 0 {
-                st.after_write(true).await;
-            }
+            MaintenanceRegistry::finish(&st, "fetch-articles", started, None).await;
             Json(rep).into_response()
         }
         Err(e) => {
-            st.maintenance
-                .finish("fetch-articles", Some(format!("{e:#}")));
+            MaintenanceRegistry::finish(&st, "fetch-articles", started, Some(format!("{e:#}")))
+                .await;
+            err_resp(e)
+        }
+    }
+}
+
+pub(super) async fn api_admin_fetch_emoticons(
+    State(st): State<Arc<WebState>>,
+    AxumQuery(q): AxumQuery<AdminJobQuery>,
+) -> Response {
+    let Some(started) = st.maintenance.try_start("fetch-emoticons") else {
+        return (StatusCode::CONFLICT, "fetch-emoticons already running").into_response();
+    };
+    if q.is_async() {
+        let st_bg = Arc::clone(&st);
+        tokio::spawn(async move {
+            let err = run_fetch_emoticons_job(&st_bg, 100)
+                .await
+                .err()
+                .map(|e| format!("{e:#}"));
+            MaintenanceRegistry::finish(&st_bg, "fetch-emoticons", started, err).await;
+        });
+        return (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "accepted": true, "job": "fetch-emoticons" })),
+        )
+            .into_response();
+    }
+    match run_fetch_emoticons_job(&st, 100).await {
+        Ok(rep) => {
+            MaintenanceRegistry::finish(&st, "fetch-emoticons", started, None).await;
+            Json(rep).into_response()
+        }
+        Err(e) => {
+            MaintenanceRegistry::finish(&st, "fetch-emoticons", started, Some(format!("{e:#}")))
+                .await;
+            err_resp(e)
+        }
+    }
+}
+
+pub(super) async fn api_admin_enrich(
+    State(st): State<Arc<WebState>>,
+    AxumQuery(q): AxumQuery<AdminJobQuery>,
+) -> Response {
+    let endpoint = std::env::var("WX_DB_ENRICH_ENDPOINT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let Some(endpoint) = endpoint else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "WX_DB_ENRICH_ENDPOINT is not configured",
+        )
+            .into_response();
+    };
+    let Some(started) = st.maintenance.try_start("enrich") else {
+        return (StatusCode::CONFLICT, "enrich already running").into_response();
+    };
+    if q.is_async() {
+        let st_bg = Arc::clone(&st);
+        tokio::spawn(async move {
+            let err = run_enrich_job(&st_bg, &endpoint)
+                .await
+                .err()
+                .map(|e| format!("{e:#}"));
+            MaintenanceRegistry::finish(&st_bg, "enrich", started, err).await;
+        });
+        return (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "accepted": true, "job": "enrich" })),
+        )
+            .into_response();
+    }
+    match run_enrich_job(&st, &endpoint).await {
+        Ok(rep) => {
+            MaintenanceRegistry::finish(&st, "enrich", started, None).await;
+            Json(rep).into_response()
+        }
+        Err(e) => {
+            MaintenanceRegistry::finish(&st, "enrich", started, Some(format!("{e:#}"))).await;
             err_resp(e)
         }
     }

@@ -162,19 +162,28 @@ fn count_remaining_emoticons(db: &ArchiveDb) -> usize {
 
 /// Lock-free three-phase emoticon downloader:
 /// 1. Read-only snapshot of pending emoticons (zero `write.lock`; returns early if empty).
-/// 2. Polite HTTP downloads + batched object sync via `BatchSyncTracker` (zero `write.lock`).
-/// 3. Brief `write.lock` acquisition solely when committing newly downloaded blob bindings.
-pub async fn fetch_pending_lock_free(
+///
+/// Accepts an async commit callback so `wx-server` routes Phase-3 commits through its persistent
+/// `WriteActor` without acquiring a second `write.lock`.
+pub async fn fetch_pending_with_commit<F, Fut>(
     root: &Path,
     policy: &EmoticonFetchPolicy,
     limit: usize,
-) -> Result<EmoticonFetchReport> {
-    let (paths, candidates) = {
-        let ro = ArchiveDb::open_readonly(root)?;
+    commit: F,
+) -> Result<EmoticonFetchReport>
+where
+    F: FnOnce(Box<dyn FnOnce(&mut ArchiveDb) -> Result<EmoticonFetchReport> + Send + 'static>) -> Fut,
+    Fut: std::future::Future<Output = Result<EmoticonFetchReport>>,
+{
+    let root_ro = root.to_path_buf();
+    let (paths, candidates) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let ro = ArchiveDb::open_readonly(&root_ro)?;
         let paths = ro.paths().clone();
         let candidates = query_pending_emoticons(&ro, limit)?;
-        (paths, candidates)
-    };
+        Ok((paths, candidates))
+    })
+    .await
+    .context("emoticon snapshot task panicked")??;
 
     if candidates.is_empty() {
         return Ok(EmoticonFetchReport::default());
@@ -183,15 +192,41 @@ pub async fn fetch_pending_lock_free(
     let mut outcome = execute_emoticon_fetch_batch(&paths, policy, candidates).await?;
 
     if !outcome.db_updates.is_empty() {
-        let mut db = ArchiveDb::open(root)?;
-        db.set_emoticon_blobs_batch(&outcome.db_updates)?;
-        outcome.report.remaining = count_remaining_emoticons(&db);
+        commit(Box::new(move |db| {
+            db.set_emoticon_blobs_batch(&outcome.db_updates)?;
+            outcome.report.remaining = count_remaining_emoticons(db);
+            Ok(outcome.report)
+        }))
+        .await
     } else {
-        let ro = ArchiveDb::open_readonly(root)?;
-        outcome.report.remaining = count_remaining_emoticons(&ro);
+        let root_ro2 = root.to_path_buf();
+        outcome.report.remaining = tokio::task::spawn_blocking(move || -> Result<usize> {
+            let ro = ArchiveDb::open_readonly(&root_ro2)?;
+            Ok(count_remaining_emoticons(&ro))
+        })
+        .await
+        .context("emoticon count task panicked")??;
+        Ok(outcome.report)
     }
+}
 
-    Ok(outcome.report)
+/// 2. Polite HTTP downloads + batched object sync via `BatchSyncTracker` (zero `write.lock`).
+/// 3. Brief `write.lock` acquisition solely when committing newly downloaded blob bindings.
+pub async fn fetch_pending_lock_free(
+    root: &Path,
+    policy: &EmoticonFetchPolicy,
+    limit: usize,
+) -> Result<EmoticonFetchReport> {
+    let root_rw = root.to_path_buf();
+    fetch_pending_with_commit(root, policy, limit, move |apply| async move {
+        tokio::task::spawn_blocking(move || -> Result<EmoticonFetchReport> {
+            let mut db = ArchiveDb::open(&root_rw)?;
+            apply(&mut db)
+        })
+        .await
+        .context("emoticon commit task panicked")?
+    })
+    .await
 }
 
 /// Download pending emoticon originals from allowlisted WeChat CDN hosts into `objects/`.

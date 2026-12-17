@@ -389,11 +389,13 @@ CREATE TABLE saved_searches (
 ) STRICT;
 
 CREATE TABLE enrich_attempts (
-    kind         TEXT NOT NULL,
-    blob_sha256  TEXT NOT NULL,
-    outcome      TEXT NOT NULL,
-    model        TEXT,
-    attempted_ms INTEGER NOT NULL,
+    kind          TEXT NOT NULL,
+    blob_sha256   TEXT NOT NULL,
+    outcome       TEXT NOT NULL,
+    model         TEXT,
+    attempted_ms  INTEGER NOT NULL,
+    attempts      INTEGER NOT NULL DEFAULT 1,
+    next_retry_ms INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (kind, blob_sha256)
 ) STRICT, WITHOUT ROWID;
 
@@ -401,6 +403,21 @@ CREATE TABLE article_fetch_state (
     article_id    INTEGER PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE,
     attempts      INTEGER NOT NULL DEFAULT 0,
     next_retry_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE maintenance_jobs (
+    name             TEXT PRIMARY KEY,
+    last_started_ms  INTEGER,
+    last_finished_ms INTEGER,
+    last_error       TEXT,
+    run_count        INTEGER NOT NULL DEFAULT 0,
+    updated_ms       INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE local_ops (
+    key        TEXT PRIMARY KEY,
+    val        TEXT NOT NULL,
+    updated_ms INTEGER NOT NULL
 ) STRICT;
 "#;
 
@@ -420,6 +437,12 @@ pub(super) fn ensure_extensions(conn: &mut Connection) -> Result<()> {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         migrate_to_v4(&tx)?;
         tx.pragma_update(None, "user_version", 4)?;
+        tx.commit()?;
+    }
+    if cur_ver < 5 {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        migrate_to_v5(&tx)?;
+        tx.pragma_update(None, "user_version", 5)?;
         tx.commit()?;
     }
     Ok(())
@@ -856,6 +879,52 @@ pub(super) fn migrate_to_v4(tx: &Transaction<'_>) -> Result<()> {
         sync_moment_media_tx(tx, mom_id, Some(&raw))?;
     }
 
+    Ok(())
+}
+
+pub(super) fn migrate_to_v5(tx: &Transaction<'_>) -> Result<()> {
+    let mut has_attempts = false;
+    let mut has_next_retry = false;
+    {
+        let mut st = tx.prepare("PRAGMA table_info(enrich_attempts)")?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let col: String = r.get(1)?;
+            if col == "attempts" {
+                has_attempts = true;
+            } else if col == "next_retry_ms" {
+                has_next_retry = true;
+            }
+        }
+    }
+    if !has_attempts {
+        tx.execute(
+            "ALTER TABLE enrich_attempts ADD COLUMN attempts INTEGER NOT NULL DEFAULT 1",
+            [],
+        )?;
+    }
+    if !has_next_retry {
+        tx.execute(
+            "ALTER TABLE enrich_attempts ADD COLUMN next_retry_ms INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS maintenance_jobs (
+             name             TEXT PRIMARY KEY,
+             last_started_ms  INTEGER,
+             last_finished_ms INTEGER,
+             last_error       TEXT,
+             run_count        INTEGER NOT NULL DEFAULT 0,
+             updated_ms       INTEGER NOT NULL
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS local_ops (
+             key        TEXT PRIMARY KEY,
+             val        TEXT NOT NULL,
+             updated_ms INTEGER NOT NULL
+         ) STRICT;",
+    )?;
     Ok(())
 }
 

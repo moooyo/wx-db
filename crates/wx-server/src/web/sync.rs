@@ -222,23 +222,15 @@ pub(super) async fn api_sync_blob_put(
         return err_resp(e.into());
     }
     let std_file = tmp_file.into_std().await;
+    let paths_install = st.paths.clone();
+    let sha_install = sha.clone();
     let install_res = tokio::task::spawn_blocking(move || -> Result<bool> {
         std_file.sync_all()?;
         drop(std_file);
-        if dst.exists() {
-            return Ok(true);
-        }
-        match fs::rename(tmp_guard.path(), &dst) {
-            Ok(()) => {
-                tmp_guard.disarm();
-                if let Ok(dir_f) = File::open(&parent) {
-                    let _ = dir_f.sync_all();
-                }
-                Ok(false)
-            }
-            Err(_) if dst.exists() => Ok(true),
-            Err(e) => Err(e.into()),
-        }
+        let existed = dst.exists();
+        objects::install_verified_blob_file(&paths_install, &sha_install, tmp_guard.path())?;
+        tmp_guard.disarm();
+        Ok(existed)
     })
     .await;
 
@@ -477,6 +469,7 @@ pub(super) async fn api_sync_upload_complete(
     }
 
     let sha_bg = sha.clone();
+    let paths_bg = st.paths.clone();
     let complete_res = tokio::task::spawn_blocking(
         move || -> std::result::Result<u64, (StatusCode, String)> {
             if dst.exists() {
@@ -499,22 +492,11 @@ pub(super) async fn api_sync_upload_complete(
                     format!("completed upload SHA-256 mismatch (expected {sha_bg}, got {actual})"),
                 ));
             }
-            let parent = dst.parent().expect("object shard dir");
-            fs::create_dir_all(parent)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
             File::open(&part_path)
                 .and_then(|f| f.sync_all())
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
-            if let Err(e) = fs::rename(&part_path, &dst) {
-                if dst.exists() {
-                    let _ = fs::remove_file(&part_path);
-                } else {
-                    return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")));
-                }
-            }
-            if let Ok(dir_f) = File::open(parent) {
-                let _ = dir_f.sync_all();
-            }
+            objects::install_verified_blob_file(&paths_bg, &sha_bg, &part_path)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
             Ok(len)
         },
     )

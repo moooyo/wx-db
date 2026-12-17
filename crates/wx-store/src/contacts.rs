@@ -80,6 +80,8 @@ pub struct ContactIndex {
     /// Inverted index: `handle -> indices into aliases`.
     aliases_by_handle: HashMap<String, Vec<usize>>,
     profiles: HashMap<String, ProfileMeta>,
+    /// Prebuilt `handle -> (display_name, avatar_sha256)` map shared with Web handlers.
+    display_map: HashMap<String, (String, Option<String>)>,
     /// `member_id -> Vec<(room_id, Option<room_nickname>)>`
     member_rooms: HashMap<String, Vec<(String, Option<String>)>>,
     /// Inverted index: `room_id -> Vec<(member_id, Option<room_nickname>)>`
@@ -287,10 +289,16 @@ impl ContactIndex {
             }
         }
 
+        let display_map: HashMap<String, (String, Option<String>)> = profiles
+            .iter()
+            .map(|(h, p)| (h.clone(), (p.display_name.clone(), p.avatar_sha256.clone())))
+            .collect();
+
         Ok(Self {
             aliases,
             aliases_by_handle,
             profiles,
+            display_map,
             member_rooms,
             room_members_by_room,
             room_member_counts,
@@ -301,6 +309,11 @@ impl ContactIndex {
 
     pub fn max_updated_ms(&self) -> i64 {
         self.max_updated_ms
+    }
+
+    /// Borrow the prebuilt `handle -> (display_name, avatar_sha256)` lookup table.
+    pub fn display_map(&self) -> &HashMap<String, (String, Option<String>)> {
+        &self.display_map
     }
 
     /// Search contacts by literal substring, full pinyin, or pinyin initials.

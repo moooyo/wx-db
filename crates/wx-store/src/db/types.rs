@@ -464,3 +464,12 @@ pub struct StatusSummary {
     pub voice_total: i64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct MaintenanceJobRow {
+    pub name: String,
+    pub last_started_ms: Option<i64>,
+    pub last_finished_ms: Option<i64>,
+    pub last_error: Option<String>,
+    pub run_count: i64,
+}
+

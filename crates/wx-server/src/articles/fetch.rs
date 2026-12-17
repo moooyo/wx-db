@@ -156,15 +156,18 @@ fn query_pending_rows(db: &ArchiveDb, limit: usize) -> Result<Vec<PendingRow>> {
     Ok(collected)
 }
 
-/// Lock-free three-phase article fetcher:
-/// 1. Read-only query of pending candidates (zero `write.lock`; returns early if empty).
-/// 2. Polite HTTP fetches + bounded concurrent image downloads + batched object sync (zero `write.lock`).
-/// 3. Brief `write.lock` acquisition solely to commit DB records, backoff state, and dirty index updates.
-pub async fn fetch_pending_lock_free(
+/// Three-phase article fetcher accepting an async commit callback so long-running `wx-server`
+/// routes Phase-3 commits through its persistent `WriteActor` without acquiring a second `write.lock`.
+pub async fn fetch_pending_with_commit<F, Fut>(
     root: &Path,
     policy: &FetchPolicy,
     limit: usize,
-) -> Result<FetchReport> {
+    commit: F,
+) -> Result<FetchReport>
+where
+    F: FnOnce(Box<dyn FnOnce(&mut ArchiveDb) -> Result<FetchReport> + Send + 'static>) -> Fut,
+    Fut: std::future::Future<Output = Result<FetchReport>>,
+{
     let root_ro = root.to_path_buf();
     let (paths, rows) = tokio::task::spawn_blocking(move || -> Result<_> {
         let ro = ArchiveDb::open_readonly(&root_ro)?;
@@ -180,14 +183,28 @@ pub async fn fetch_pending_lock_free(
     }
 
     let outcome = execute_fetch_batch(&paths, policy, rows).await?;
+    commit(Box::new(move |db| commit_fetch_batch(db, outcome))).await
+}
 
+/// Lock-free three-phase article fetcher:
+/// 1. Read-only query of pending candidates (zero `write.lock`; returns early if empty).
+/// 2. Polite HTTP fetches + bounded concurrent image downloads + batched object sync (zero `write.lock`).
+/// 3. Brief `write.lock` acquisition solely to commit DB records, backoff state, and dirty index updates.
+pub async fn fetch_pending_lock_free(
+    root: &Path,
+    policy: &FetchPolicy,
+    limit: usize,
+) -> Result<FetchReport> {
     let root_rw = root.to_path_buf();
-    tokio::task::spawn_blocking(move || -> Result<FetchReport> {
-        let mut db = ArchiveDb::open(&root_rw)?;
-        commit_fetch_batch(&mut db, outcome)
+    fetch_pending_with_commit(root, policy, limit, move |apply| async move {
+        tokio::task::spawn_blocking(move || -> Result<FetchReport> {
+            let mut db = ArchiveDb::open(&root_rw)?;
+            apply(&mut db)
+        })
+        .await
+        .context("article fetch commit task panicked")?
     })
     .await
-    .context("article fetch commit task panicked")?
 }
 
 /// Fetch up to `limit` pending/partial/failed/blocked articles and persist offline HTML + images.
@@ -415,28 +432,22 @@ async fn fetch_one(
     row: &PendingRow,
 ) -> std::result::Result<(String, IngestRecord), FetchOneError> {
     // If partial and HTML already exists on disk, reuse saved HTML and retry only missing images!
-    let (html_bytes, existing_html_sha) = if row.capture_state == "partial" {
+    let cached_html = if row.capture_state == "partial" {
         if let Some(sha) = &row.html_sha256 {
             let path = objects::object_path(paths, sha).map_err(|_| FetchOneError::Transient)?;
-            match tokio::fs::read(&path).await {
-                Ok(bytes) => (bytes, Some(sha.clone())),
-                Err(_) => {
-                    let bytes = fetch_bounded(
-                        client,
-                        policy,
-                        &row.canonical_url,
-                        MAX_HTML_BYTES,
-                        policy.page_timeout,
-                    )
-                    .await
-                    .map_err(|e| match e {
-                        FetchErr::Oversize => FetchOneError::Permanent,
-                        FetchErr::Other => FetchOneError::Transient,
-                    })?;
-                    (bytes, None)
-                }
-            }
+            tokio::fs::read(&path)
+                .await
+                .ok()
+                .map(|bytes| (bytes, Some(sha.clone())))
         } else {
+            None
+        }
+    } else {
+        None
+    };
+    let (html_bytes, existing_html_sha) = match cached_html {
+        Some(hit) => hit,
+        None => {
             let bytes = fetch_bounded(
                 client,
                 policy,
@@ -451,20 +462,6 @@ async fn fetch_one(
             })?;
             (bytes, None)
         }
-    } else {
-        let bytes = fetch_bounded(
-            client,
-            policy,
-            &row.canonical_url,
-            MAX_HTML_BYTES,
-            policy.page_timeout,
-        )
-        .await
-        .map_err(|e| match e {
-            FetchErr::Oversize => FetchOneError::Permanent,
-            FetchErr::Other => FetchOneError::Transient,
-        })?;
-        (bytes, None)
     };
 
     // Classify HTML BEFORE writing to objects/ so dynamic captcha/error pages never leak orphan blobs.

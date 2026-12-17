@@ -269,41 +269,50 @@ pub fn put_file(paths: &ArchivePaths, src: &Path) -> Result<(String, u64)> {
     }
 }
 
-/// Verify an uploaded file in `incoming/<xx>/<sha256>` and atomically move it into `objects/`.
-///
-/// Returns `Ok(Some(bytes))` if the blob is present in `objects/` (already existed or newly
-/// verified & moved), or `Ok(None)` if not present in either `objects/` or `incoming/`.
-/// Returns an error if the incoming file exists but fails SHA-256 verification (the corrupt
-/// incoming file is left out of `objects/`).
-pub fn install_from_incoming(paths: &ArchivePaths, sha256: &str) -> Result<Option<u64>> {
+/// Atomically install a pre-verified temporary file into `objects/<xx>/<sha256>` with read-only
+/// permissions (`0444` on Unix) and durable parent-directory sync.
+pub fn install_verified_blob_file(
+    paths: &ArchivePaths,
+    sha256: &str,
+    tmp_path: &Path,
+) -> Result<()> {
     validate_sha256(sha256)?;
     let dst = object_path(paths, sha256)?;
-    let src = incoming_path(paths, sha256)?;
-
     if dst.exists() {
-        let meta = fs::metadata(&dst)?;
-        let _ = fs::remove_file(&src);
-        return Ok(Some(meta.len()));
-    }
-    if !src.exists() {
-        return Ok(None);
-    }
-
-    let (actual, len) = sha256_file(&src)?;
-    if actual != sha256 {
-        bail!(
-            "incoming blob {} failed SHA-256 check (got {})",
-            sha256,
-            actual
-        );
+        let _ = fs::remove_file(tmp_path);
+        return Ok(());
     }
     let parent = dst.parent().expect("shard dir");
     fs::create_dir_all(parent)?;
-    File::open(&src)?.sync_all()?;
-    fs::rename(&src, &dst)
-        .with_context(|| format!("failed to install {} into objects/", sha256))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(tmp_path, fs::Permissions::from_mode(0o444));
+    }
+    fs::rename(tmp_path, &dst)
+        .with_context(|| format!("failed to install {sha256} into objects/"))?;
     sync_dir(parent)?;
-    Ok(Some(len))
+    Ok(())
+}
+
+/// True only if `incoming/` contains at least one legacy 2-hex shard directory (ignoring
+/// `incoming/uploads`), so steady-state HTTPS sync skips extra `stat()` syscalls per blob.
+fn has_incoming_hex_shards(incoming_root: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(incoming_root) else {
+        return false;
+    };
+    for ent in entries.flatten() {
+        let name = ent.file_name();
+        if let Some(s) = name.to_str() {
+            if s.len() == 2
+                && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && ent.path().is_dir()
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Outcome of [`install_batch_from_incoming`], separating objects already present in `objects/`
@@ -314,9 +323,10 @@ pub struct InstallBatchResult {
     pub newly_installed: usize,
 }
 
-/// Parallel batch version of `install_from_incoming`: checks already-present objects without
-/// spawning threads for small batches, verifies and moves any newly arrived files from
-/// `incoming/` into `objects/`, and issues a single batched durability flush.
+/// Parallel batch presence check & optional legacy `incoming/<xx>/<sha>` installation.
+///
+/// In steady-state HTTPS sync (`incoming/` has no 2-hex shard directories), performs strictly one
+/// `stat()` per referenced blob against `objects/<xx>/<sha>`.
 pub fn install_batch_from_incoming(
     paths: &ArchivePaths,
     shas: &[String],
@@ -327,7 +337,7 @@ pub fn install_batch_from_incoming(
     for s in shas {
         validate_sha256(s)?;
     }
-    let has_incoming_root = paths.incoming_dir().is_dir();
+    let has_incoming_root = has_incoming_hex_shards(&paths.incoming_dir());
 
     type WorkerOut = Result<(Vec<(String, u64)>, Vec<PathBuf>, HashSet<String>)>;
 
@@ -592,17 +602,18 @@ pub fn verify_blobs_parallel(
 }
 
 /// Lock-free three-phase archive integrity verification:
-/// 1. Read-only snapshot of `present` blobs (zero `write.lock`).
-/// 2. Parallel SHA-256 verification across CPU cores (zero `write.lock`).
-/// 3. Brief `write.lock` acquisition to persist `last_verify_ms` and `corrupt_blobs`.
-pub fn verify_all_lock_free(root: &Path) -> Result<VerifyReport> {
+/// Phase 1+2 of lock-free verification: snapshot `present` blobs read-only and hash them in parallel
+/// without acquiring `write.lock`.
+pub fn verify_blobs_readonly(root: &Path) -> Result<VerifyReport> {
     let ro = ArchiveDb::open_readonly(root)?;
     let paths = ro.paths().clone();
     let blobs = ro.list_present_blobs()?;
     drop(ro);
+    verify_blobs_parallel(&paths, &blobs)
+}
 
-    let rep = verify_blobs_parallel(&paths, &blobs)?;
-
+/// Phase 3 of verification: persist `last_verify_ms` and `corrupt_blobs` into `archive.db`.
+pub fn commit_verify_report(db: &ArchiveDb, rep: &VerifyReport) -> Result<()> {
     let mut bad_set = BTreeSet::new();
     for s in &rep.missing {
         bad_set.insert(s.clone());
@@ -611,33 +622,29 @@ pub fn verify_all_lock_free(root: &Path) -> Result<VerifyReport> {
         bad_set.insert(s.clone());
     }
 
-    let db = ArchiveDb::open(root)?;
     let mut state = db.load_local_state()?;
     state.last_verify_ms = Some(now_ms());
     state.corrupt_blobs = bad_set;
     db.save_local_state(&state)?;
+    Ok(())
+}
 
+/// 1. Read-only snapshot of `present` blobs (zero `write.lock`).
+/// 2. Parallel SHA-256 verification across CPU cores (zero `write.lock`).
+/// 3. Brief `write.lock` acquisition to persist `last_verify_ms` and `corrupt_blobs`.
+pub fn verify_all_lock_free(root: &Path) -> Result<VerifyReport> {
+    let rep = verify_blobs_readonly(root)?;
+    let db = ArchiveDb::open(root)?;
+    commit_verify_report(&db, &rep)?;
     Ok(rep)
 }
 
 /// Walk all `present` blobs in `archive.db`, verify SHA-256 on disk, and persist corrupt/missing
-/// hashes into `local_state.json`.
+/// hashes into `archive.db`.
 pub fn verify_all(db: &ArchiveDb) -> Result<VerifyReport> {
     let blobs = db.list_present_blobs()?;
     let rep = verify_blobs_parallel(db.paths(), &blobs)?;
-    let mut bad_set = BTreeSet::new();
-    for s in &rep.missing {
-        bad_set.insert(s.clone());
-    }
-    for s in &rep.corrupt {
-        bad_set.insert(s.clone());
-    }
-
-    let mut state = db.load_local_state()?;
-    state.last_verify_ms = Some(now_ms());
-    state.corrupt_blobs = bad_set;
-    db.save_local_state(&state)?;
-
+    commit_verify_report(db, &rep)?;
     Ok(rep)
 }
 

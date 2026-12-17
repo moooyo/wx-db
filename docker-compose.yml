@@ -18,8 +18,13 @@ services:
       # Least-privilege token exclusively protecting `/api/sync/*` HTTPS ingestion endpoints.
       # Leave unset to keep `/api/sync/*` disabled (503 Service Unavailable).
       - WX_DB_SYNC_TOKEN=${WX_DB_SYNC_TOKEN:-}
-    # Optional: run as non-root UID:GID matching /data/wx-db ownership:
-    # user: "${WX_DB_UID:-1000}:${WX_DB_GID:-1000}"
+      # In-process single-writer maintenance scheduler (override to `0` to disable any job).
+      - WX_DB_ENRICH_ENDPOINT=${WX_DB_ENRICH_ENDPOINT:-http://wx-db-enrich:8788}
+      - WX_DB_AUTO_FETCH_ARTICLES_SECS=${WX_DB_AUTO_FETCH_ARTICLES_SECS:-3600}
+      - WX_DB_AUTO_FETCH_EMOTICONS_SECS=${WX_DB_AUTO_FETCH_EMOTICONS_SECS:-21600}
+      - WX_DB_AUTO_VERIFY_SECS=${WX_DB_AUTO_VERIFY_SECS:-2592000}
+      - WX_DB_AUTO_ENRICH_SECS=${WX_DB_AUTO_ENRICH_SECS:-1800}
+    user: "${WX_DB_UID:-1000}:${WX_DB_GID:-1000}"
     command: ["web", "--bind", "0.0.0.0:8787"]
 
   wx-db-enrich:
@@ -32,7 +37,7 @@ services:
     volumes:
       - /data/wx-db/models:/models:ro
     environment:
-      - WHISPER_MODEL=/models/ggml-small-q5_1.bin
-      - WHISPER_LANG=zh
-      - WHISPER_THREADS=6
-      - OCR_WORKERS=10
+      - WHISPER_MODEL=${WHISPER_MODEL:-/models/ggml-large-v3-turbo-q5_0.bin}
+      - WHISPER_LANG=${WHISPER_LANG:-zh}
+      - WHISPER_THREADS=${WHISPER_THREADS:-6}
+      - OCR_CONCURRENCY=${OCR_CONCURRENCY:-4}

@@ -1479,7 +1479,12 @@ mod sysmsg_tests {
         let ver: i64 = reopened
             .conn()
             .pragma_query_value(None, "user_version", |r| r.get(0))?;
-        assert_eq!(ver, 4);
+        assert_eq!(ver, EXTENSIONS_VERSION);
+        reopened.record_maintenance_job_finish("verify", 1000, 1200, None)?;
+        let jobs = reopened.list_maintenance_jobs()?;
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].name, "verify");
+        assert_eq!(jobs[0].run_count, 1);
         let art_cnt: i64 = reopened.conn().query_row(
             "SELECT COUNT(*) FROM article_assets WHERE blob_sha256 = ?1",
             [&art_sha],

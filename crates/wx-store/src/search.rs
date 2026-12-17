@@ -354,79 +354,107 @@ pub fn rebuild(db: &ArchiveDb) -> Result<RebuildReport> {
     })
 }
 
-/// Lock-free two-phase rebuild: streams the full SQLite WAL snapshot into `views/tantivy-<ts>/`
-/// strictly read-only (zero `write.lock` held during multi-minute indexing so live `/api/sync/*`
-/// and Web UI writes never stall), then briefly acquires `write.lock` only to replay any delta
-/// writes and atomically swap the `views/tantivy` symlink.
-pub fn rebuild_lock_free(root: &Path) -> Result<RebuildReport> {
+/// Staged Tantivy rebuild produced lock-free by [`rebuild_stage_readonly`], ready to be committed
+/// inside a single-writer transaction via [`rebuild_finalize_commit`].
+pub struct StagedRebuild {
+    views: PathBuf,
+    stamp: String,
+    staging: PathBuf,
+    old_seqs: (Option<u64>, Option<u64>, Option<u64>),
+    snap_msg_max: i64,
+    snap_art_max: i64,
+    snap_mom_max: i64,
+    snap_wall_ms: i64,
+    rep_counts: (u64, u64, u64),
+}
+
+/// Phase 1 (lock-free, read-only WAL snapshot): build `views/tantivy-<ts>/` without holding `write.lock`.
+pub fn rebuild_stage_readonly(root: &Path) -> Result<StagedRebuild> {
     let paths = ArchivePaths::new(root);
     let views = paths.views_dir();
     fs::create_dir_all(&views)?;
     let stamp = format!("tantivy-{}-{}", now_ms(), std::process::id());
     let staging = views.join(&stamp);
 
-    // Phase 1 (lock-free, read-only WAL snapshot): build staging directory without holding write.lock.
-    let (old_seqs, snap_msg_max, snap_art_max, snap_mom_max, snap_wall_ms, mut rep_counts) = {
-        let ro = ArchiveDb::open_readonly(root)?;
-        let epoch = ro.meta().archive_uid.clone();
-        let old_seqs = read_active_tantivy_seqs(ro.paths(), &epoch);
-        let snap_wall_ms = now_ms().saturating_sub(5_000);
-        // Acquire a consistent WAL read snapshot across all three sub-indexes.
-        ro.conn().execute_batch("BEGIN DEFERRED;")?;
-        let snap_msg_max: i64 = ro
-            .conn()
-            .query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |r| r.get(0))?;
-        let snap_art_max: i64 = ro
-            .conn()
-            .query_row("SELECT COALESCE(MAX(id), 0) FROM articles", [], |r| r.get(0))?;
-        let snap_mom_max: i64 = ro
-            .conn()
-            .query_row("SELECT COALESCE(MAX(id), 0) FROM moments", [], |r| r.get(0))?;
-        let counts = build_staging_from_db(&ro, &staging);
-        let _ = ro.conn().execute_batch("COMMIT;");
-        match counts {
-            Ok(c) => (old_seqs, snap_msg_max, snap_art_max, snap_mom_max, snap_wall_ms, c),
-            Err(e) => {
-                let _ = fs::remove_dir_all(&staging);
-                return Err(e);
-            }
+    let ro = ArchiveDb::open_readonly(root)?;
+    let epoch = ro.meta().archive_uid.clone();
+    let old_seqs = read_active_tantivy_seqs(ro.paths(), &epoch);
+    let snap_wall_ms = now_ms().saturating_sub(5_000);
+    ro.conn().execute_batch("BEGIN DEFERRED;")?;
+    let snap_msg_max: i64 = ro
+        .conn()
+        .query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |r| r.get(0))?;
+    let snap_art_max: i64 = ro
+        .conn()
+        .query_row("SELECT COALESCE(MAX(id), 0) FROM articles", [], |r| r.get(0))?;
+    let snap_mom_max: i64 = ro
+        .conn()
+        .query_row("SELECT COALESCE(MAX(id), 0) FROM moments", [], |r| r.get(0))?;
+    let counts = build_staging_from_db(&ro, &staging);
+    let _ = ro.conn().execute_batch("COMMIT;");
+    let rep_counts = match counts {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(e);
         }
     };
 
-    // Phase 2 (brief write.lock): catch up concurrent writes & atomically swap symlink.
-    let rw = ArchiveDb::open(root)?;
+    Ok(StagedRebuild {
+        views,
+        stamp,
+        staging,
+        old_seqs,
+        snap_msg_max,
+        snap_art_max,
+        snap_mom_max,
+        snap_wall_ms,
+        rep_counts,
+    })
+}
+
+/// Phase 2 (under writer ownership): replay concurrent deltas and atomically swap `views/tantivy`.
+pub fn rebuild_finalize_commit(rw: &ArchiveDb, mut staged: StagedRebuild) -> Result<RebuildReport> {
     let epoch = rw.meta().archive_uid.clone();
     let cur_seqs = read_active_tantivy_seqs(rw.paths(), &epoch);
-    let _ = sync_dirty_into_dir(&rw, &staging, false)?;
-    if cur_seqs != old_seqs {
-        // Another writer (e.g. `wx-db web` background flusher) drained `index_dirty` into the
-        // old index mid-rebuild: replay any rows inserted/updated since our Phase 1 snapshot.
+    let _ = sync_dirty_into_dir(rw, &staged.staging, false)?;
+    if cur_seqs != staged.old_seqs {
         replay_concurrent_deltas(
-            &rw,
-            &staging,
-            snap_msg_max,
-            snap_art_max,
-            snap_mom_max,
-            snap_wall_ms,
+            rw,
+            &staged.staging,
+            staged.snap_msg_max,
+            staged.snap_art_max,
+            staged.snap_mom_max,
+            staged.snap_wall_ms,
         )?;
     }
-    if let Ok(r) = LexicalReadOnly::open(&staging.join("messages"), &epoch) {
-        rep_counts.0 = r.num_docs();
+    if let Ok(r) = LexicalReadOnly::open(&staged.staging.join("messages"), &epoch) {
+        staged.rep_counts.0 = r.num_docs();
     }
-    if let Ok(r) = LexicalReadOnly::open(&staging.join("articles"), &epoch) {
-        rep_counts.1 = r.num_docs();
+    if let Ok(r) = LexicalReadOnly::open(&staged.staging.join("articles"), &epoch) {
+        staged.rep_counts.1 = r.num_docs();
     }
-    if let Ok(r) = LexicalReadOnly::open(&staging.join("moments"), &epoch) {
-        rep_counts.2 = r.num_docs();
+    if let Ok(r) = LexicalReadOnly::open(&staged.staging.join("moments"), &epoch) {
+        staged.rep_counts.2 = r.num_docs();
     }
 
-    finalize_rebuild_swap(&rw, &views, &stamp)?;
+    finalize_rebuild_swap(rw, &staged.views, &staged.stamp)?;
     Ok(RebuildReport {
-        target_dir: staging.display().to_string(),
-        messages_indexed: rep_counts.0,
-        articles_indexed: rep_counts.1,
-        moments_indexed: rep_counts.2,
+        target_dir: staged.staging.display().to_string(),
+        messages_indexed: staged.rep_counts.0,
+        articles_indexed: staged.rep_counts.1,
+        moments_indexed: staged.rep_counts.2,
     })
+}
+
+/// Lock-free two-phase rebuild: streams the full SQLite WAL snapshot into `views/tantivy-<ts>/`
+/// strictly read-only (zero `write.lock` held during multi-minute indexing so live `/api/sync/*`
+/// and Web UI writes never stall), then briefly acquires `write.lock` only to replay any delta
+/// writes and atomically swap the `views/tantivy` symlink.
+pub fn rebuild_lock_free(root: &Path) -> Result<RebuildReport> {
+    let staged = rebuild_stage_readonly(root)?;
+    let rw = ArchiveDb::open(root)?;
+    rebuild_finalize_commit(&rw, staged)
 }
 
 fn read_active_tantivy_seqs(paths: &ArchivePaths, epoch: &str) -> (Option<u64>, Option<u64>, Option<u64>) {

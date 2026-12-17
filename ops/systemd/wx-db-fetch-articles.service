@@ -1,8 +1,9 @@
 [Unit]
-Description=wx-db polite official-account offline article fetcher
-After=network-online.target
+Description=wx-db polite official-account offline article fetcher (via live daemon API)
+After=network-online.target wx-db-web.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/wx-db --root /data/wx-db fetch-articles --limit 20
+EnvironmentFile=-/etc/wx-db/env
+ExecStart=/usr/bin/curl -fsS -X POST -H "Authorization: Bearer ${WX_DB_API_TOKEN}" "http://127.0.0.1:8787/api/admin/maintenance/fetch-articles?async=1"
 Nice=10

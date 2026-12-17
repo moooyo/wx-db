@@ -86,9 +86,6 @@ const COMPRESS_MAX_BYTES: usize = 16 * 1024 * 1024;
 const COMPRESS_OFFLOAD_MIN_BYTES: usize = 32 * 1024;
 const STATIC_COMPRESS_CACHE_CAP: usize = 64;
 const FACET_TITLES_TOP_N: usize = 64;
-const WRITE_ACTOR_IDLE_RELEASE: Duration = Duration::from_millis(200);
-const WRITE_ACTOR_MAX_HOLD: Duration = Duration::from_secs(2);
-const EXTERNAL_DIRTY_SWEEP_SECS: u64 = 300;
 const MAX_SYNC_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CHUNKED_UPLOAD_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_UPLOAD_CHUNK_BYTES: usize = 16 * 1024 * 1024;
@@ -98,6 +95,18 @@ const MAX_MISSING_CHECK_SHAS: usize = 10_000;
 const MAX_UPGRADE_TARGET_QUERIES: usize = 128;
 
 type ContactDisplayMap = HashMap<String, (String, Option<String>)>;
+
+/// Zero-copy view of `ContactIndex::display_map()` so handlers share the single `ContactIndex`
+/// cache instead of maintaining a redundant second `contacts` full-table cache.
+struct ContactDisplayRef(Arc<ContactIndex>);
+
+impl std::ops::Deref for ContactDisplayRef {
+    type Target = ContactDisplayMap;
+    fn deref(&self) -> &Self::Target {
+        self.0.display_map()
+    }
+}
+
 type CachedMediaSenders = (i64, i64, Arc<crate::db::RoomMediaSendersPage>);
 type WriteJob = Box<dyn FnOnce(std::result::Result<&mut ArchiveDb, &str>) + Send + 'static>;
 
@@ -248,10 +257,9 @@ struct CachedTransfers {
     entries: Arc<Vec<CachedTransferEntry>>,
 }
 
-/// Dedicated single-writer OS thread serializing all HTTP mutations and sync commits.
-/// Keeps `ArchiveDb` + `write.lock` warm across back-to-back writes (200ms idle grace), then
-/// releases `write.lock` so offline CLI jobs (`enrich`, `fetch-articles`, `rebuild`, `snapshot`)
-/// can run without blocking.
+/// Dedicated single-writer OS thread serializing all HTTP mutations, sync commits, and in-process
+/// maintenance commits. Keeps one persistent warm `ArchiveDb` handle (preserving SQLite's 32 MiB
+/// page cache and prepared statements) for the lifetime of the server daemon.
 #[derive(Clone)]
 struct WriteActor {
     tx: std::sync::mpsc::SyncSender<WriteJob>,
@@ -263,26 +271,11 @@ impl WriteActor {
         std::thread::Builder::new()
             .name("wx-db-writer".into())
             .spawn(move || {
-                let mut db: Option<(ArchiveDb, Instant)> = None;
-                loop {
-                    let job = if db.is_some() {
-                        match rx.recv_timeout(WRITE_ACTOR_IDLE_RELEASE) {
-                            Ok(j) => j,
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                                db = None;
-                                continue;
-                            }
-                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                        }
-                    } else {
-                        match rx.recv() {
-                            Ok(j) => j,
-                            Err(_) => break,
-                        }
-                    };
+                let mut db: Option<ArchiveDb> = None;
+                while let Ok(job) = rx.recv() {
                     if db.is_none() {
                         match ArchiveDb::open(&root) {
-                            Ok(opened) => db = Some((opened, Instant::now())),
+                            Ok(opened) => db = Some(opened),
                             Err(e) => {
                                 let msg = format!("{e:#}");
                                 job(Err(&msg));
@@ -290,17 +283,8 @@ impl WriteActor {
                             }
                         }
                     }
-                    let mut should_yield = false;
-                    if let Some((conn, acquired_at)) = db.as_mut() {
+                    if let Some(conn) = db.as_mut() {
                         job(Ok(conn));
-                        if acquired_at.elapsed() >= WRITE_ACTOR_MAX_HOLD {
-                            should_yield = true;
-                        }
-                    }
-                    // Yield `write.lock` periodically under sustained bursts so external CLIs
-                    // (`enrich`, `fetch-articles`, `rebuild`, `snapshot`) never starve.
-                    if should_yield {
-                        db = None;
                     }
                 }
             })
@@ -346,7 +330,6 @@ struct WebState {
     search_refreshed_at: Mutex<Instant>,
     contacts: RwLock<Arc<ContactIndex>>,
     contacts_refreshing: Mutex<()>,
-    contact_display_cache: RwLock<(i64, Arc<ContactDisplayMap>)>,
     ord_maps_cache: RwLock<(i64, Arc<search::OrdMaps>)>,
     transfers_cache: RwLock<Option<CachedTransfers>>,
     media_senders_cache: RwLock<HashMap<(String, String), CachedMediaSenders>>,
@@ -394,9 +377,9 @@ impl WebState {
         let search = SearchReader::open(&paths, &archive_uid).ok();
         let contacts = Arc::new(ContactIndex::load(db.conn())?);
         let contact_max_ms = contacts.max_updated_ms();
-        let cmap = Arc::new(db.contact_display_map().unwrap_or_default());
         let ord_maps = Arc::new(search::load_ord_maps_fast(&db).unwrap_or_default());
         let self_wxid = db.self_wxid();
+        let persisted_jobs = db.list_maintenance_jobs().unwrap_or_default();
         // Retain this already-warmed read-only handle in `ReadPool` so WAL stays coalesced
         // immediately on startup and the first request avoids a cold SQLite open.
         let read_pool = ReadPool::new(root, db);
@@ -433,7 +416,6 @@ impl WebState {
             search_refreshed_at: Mutex::new(Instant::now()),
             contacts: RwLock::new(contacts),
             contacts_refreshing: Mutex::new(()),
-            contact_display_cache: RwLock::new((contact_max_ms, cmap)),
             ord_maps_cache: RwLock::new((contact_max_ms, ord_maps)),
             transfers_cache: RwLock::new(None),
             media_senders_cache: RwLock::new(HashMap::new()),
@@ -448,7 +430,7 @@ impl WebState {
             sync_token: cleaned_sync,
             no_auth,
             login_failures: Mutex::new(VecDeque::new()),
-            maintenance: MaintenanceRegistry::default(),
+            maintenance: MaintenanceRegistry::from_persisted(persisted_jobs),
             ffmpeg_available,
             silk_decoder_available,
         }))
@@ -666,28 +648,12 @@ impl WebState {
         Ok(fresh)
     }
 
-    fn cached_contact_display_map(&self, db: &ArchiveDb) -> Arc<ContactDisplayMap> {
-        let latest = Self::contacts_latest_ms(db);
-        self.cached_contact_display_map_at(db, latest)
+    fn cached_contact_display_map(&self, db: &ArchiveDb) -> ContactDisplayRef {
+        ContactDisplayRef(self.get_contacts(db, None))
     }
 
-    fn cached_contact_display_map_at(&self, db: &ArchiveDb, latest: i64) -> Arc<ContactDisplayMap> {
-        {
-            let guard = self
-                .contact_display_cache
-                .read()
-                .expect("contact_display_cache read lock");
-            if guard.0 == latest {
-                return Arc::clone(&guard.1);
-            }
-        }
-        let fresh = Arc::new(db.contact_display_map().unwrap_or_default());
-        let mut guard = self
-            .contact_display_cache
-            .write()
-            .expect("contact_display_cache write lock");
-        *guard = (latest, Arc::clone(&fresh));
-        fresh
+    fn cached_contact_display_map_at(&self, db: &ArchiveDb, latest: i64) -> ContactDisplayRef {
+        ContactDisplayRef(self.get_contacts(db, Some(latest)))
     }
 
     fn cached_ord_maps_at(&self, db: &ArchiveDb, latest: i64) -> Arc<search::OrdMaps> {
@@ -928,17 +894,6 @@ pub fn build_router_with_config(root: PathBuf, config: WebConfig) -> Result<Rout
         }
     });
 
-    // Periodic 60-second lightweight reload to release deleted Tantivy segments even while idle.
-    let bg = Arc::clone(&state);
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(60));
-        loop {
-            tick.tick().await;
-            let bg2 = Arc::clone(&bg);
-            let _ = tokio::task::spawn_blocking(move || bg2.force_refresh_search()).await;
-        }
-    });
-
     // Sweep abandoned chunked upload `.part` files (> 7 days old) on startup.
     {
         let sweep_paths = state.paths.clone();
@@ -950,39 +905,19 @@ pub fn build_router_with_config(root: PathBuf, config: WebConfig) -> Result<Rout
         });
     }
 
-    // Background coalesced Tantivy flusher for `/api/sync/*` ingestion (plus periodic sweep for
-    // `index_dirty` rows enqueued by external CLI jobs).
+    // Background coalesced Tantivy flusher for `/api/sync/*` ingestion.
+    // All live writes route through `WriteActor`, so `dirty_pending` tracks pending index updates
+    // deterministically without periodic external DB polling.
     if !state.search_flush_interval.is_zero() {
         let flusher = Arc::clone(&state);
         tokio::spawn(async move {
             let tick_dur = Duration::from_secs(SEARCH_FLUSH_TICK_SECS)
                 .min(flusher.search_flush_interval.max(Duration::from_secs(1)));
             let mut tick = tokio::time::interval(tick_dur);
-            let mut last_ext_sweep = Instant::now();
             tick.tick().await; // skip immediate first tick
             loop {
                 tick.tick().await;
-                let mut should_flush = flusher.dirty_pending.load(Ordering::Acquire) > 0;
-                if !should_flush && last_ext_sweep.elapsed() >= Duration::from_secs(EXTERNAL_DIRTY_SWEEP_SECS) {
-                    last_ext_sweep = Instant::now();
-                    if let Ok(db) = flusher.read_db().await {
-                        let has_ext_dirty = tokio::task::spawn_blocking(move || {
-                            db.conn()
-                                .query_row(
-                                    "SELECT EXISTS(SELECT 1 FROM index_dirty LIMIT 1)",
-                                    [],
-                                    |r| r.get::<_, bool>(0),
-                                )
-                                .unwrap_or(false)
-                        })
-                        .await
-                        .unwrap_or(false);
-                        if has_ext_dirty {
-                            should_flush = true;
-                        }
-                    }
-                }
-                if !should_flush {
+                if flusher.dirty_pending.load(Ordering::Acquire) == 0 {
                     continue;
                 }
                 let elapsed = flusher
@@ -1112,6 +1047,11 @@ pub fn build_router_with_config(root: PathBuf, config: WebConfig) -> Result<Rout
             "/api/admin/maintenance/fetch-articles",
             post(api_admin_fetch_articles),
         )
+        .route(
+            "/api/admin/maintenance/fetch-emoticons",
+            post(api_admin_fetch_emoticons),
+        )
+        .route("/api/admin/maintenance/enrich", post(api_admin_enrich))
         .route(
             "/api/sync/batch",
             post(api_sync_batch).layer(DefaultBodyLimit::disable()),

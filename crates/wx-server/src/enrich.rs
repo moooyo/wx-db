@@ -92,7 +92,18 @@ type CompletedWork = (String, WorkerResult);
 ///    `write.lock` immediately so live `ingest` / `ingest-stream` is never blocked by inference.
 ///    Tantivy `sync_dirty` is decoupled from SQLite commit batches and runs only every
 ///    `SEARCH_SYNC_BATCH_THRESHOLD` enriched blobs and once at the end of the run.
-pub async fn run_enrich_lock_free(root: &Path, opts: &EnrichOptions) -> Result<EnrichReport> {
+///
+/// Accepts an async commit callback so `wx-server` routes all SQLite + Tantivy commit batches
+/// through its persistent `WriteActor` without acquiring a second `write.lock`.
+pub async fn run_enrich_with_commit<F, Fut>(
+    root: &Path,
+    opts: &EnrichOptions,
+    mut commit: F,
+) -> Result<EnrichReport>
+where
+    F: FnMut(Box<dyn FnOnce(&mut ArchiveDb) -> Result<(EnrichReport, usize)> + Send + 'static>) -> Fut,
+    Fut: std::future::Future<Output = Result<(EnrichReport, usize)>>,
+{
     validate_options(opts)?;
     let root_ro = root.to_path_buf();
     let opts_ro = opts.clone();
@@ -121,23 +132,20 @@ pub async fn run_enrich_lock_free(root: &Path, opts: &EnrichOptions) -> Result<E
                 pending_commit.push(item);
                 if pending_commit.len() >= COMMIT_BATCH_SIZE {
                     let batch = std::mem::take(&mut pending_commit);
-                    let root_rw = root.to_path_buf();
                     let opts_rw = opts.clone();
                     let mut rep_in = report;
                     let mut pending_sync = enriched_since_search_sync;
-                    let (rep_out, sync_out) = tokio::task::spawn_blocking(move || -> Result<_> {
-                        let mut db = ArchiveDb::open(&root_rw)?;
+                    let (rep_out, sync_out) = commit(Box::new(move |db| {
                         let newly_enriched =
-                            commit_enrich_batch(&mut db, &opts_rw, batch, &mut rep_in, false)?;
+                            commit_enrich_batch(db, &opts_rw, batch, &mut rep_in, false)?;
                         pending_sync += newly_enriched;
                         if !opts_rw.no_index && pending_sync >= SEARCH_SYNC_BATCH_THRESHOLD {
-                            let _ = search::sync_dirty(&db)?;
+                            let _ = search::sync_dirty(db)?;
                             pending_sync = 0;
                         }
                         Ok((rep_in, pending_sync))
-                    })
-                    .await
-                    .context("enrich commit task panicked")??;
+                    }))
+                    .await?;
                     report = rep_out;
                     enriched_since_search_sync = sync_out;
                 }
@@ -149,26 +157,40 @@ pub async fn run_enrich_lock_free(root: &Path, opts: &EnrichOptions) -> Result<E
     }
 
     if !pending_commit.is_empty() || (!opts.no_index && enriched_since_search_sync > 0) {
-        let root_rw = root.to_path_buf();
         let opts_rw = opts.clone();
         let mut rep_in = report;
         let mut pending_sync = enriched_since_search_sync;
-        report = tokio::task::spawn_blocking(move || -> Result<EnrichReport> {
-            let mut db = ArchiveDb::open(&root_rw)?;
+        let (rep_out, _) = commit(Box::new(move |db| {
             if !pending_commit.is_empty() {
                 pending_sync +=
-                    commit_enrich_batch(&mut db, &opts_rw, pending_commit, &mut rep_in, false)?;
+                    commit_enrich_batch(db, &opts_rw, pending_commit, &mut rep_in, false)?;
             }
             if !opts_rw.no_index && pending_sync > 0 {
-                let _ = search::sync_dirty(&db)?;
+                let _ = search::sync_dirty(db)?;
             }
-            Ok(rep_in)
-        })
-        .await
-        .context("enrich final commit task panicked")??;
+            Ok((rep_in, 0))
+        }))
+        .await?;
+        report = rep_out;
     }
 
     Ok(report)
+}
+
+pub async fn run_enrich_lock_free(root: &Path, opts: &EnrichOptions) -> Result<EnrichReport> {
+    let root_buf = root.to_path_buf();
+    run_enrich_with_commit(root, opts, move |apply| {
+        let root_rw = root_buf.clone();
+        async move {
+            tokio::task::spawn_blocking(move || -> Result<(EnrichReport, usize)> {
+                let mut db = ArchiveDb::open(&root_rw)?;
+                apply(&mut db)
+            })
+            .await
+            .context("enrich commit task panicked")?
+        }
+    })
+    .await
 }
 
 pub async fn run_enrich(db: &mut ArchiveDb, opts: &EnrichOptions) -> Result<EnrichReport> {
@@ -222,6 +244,23 @@ fn select_candidates(db: &ArchiveDb, opts: &EnrichOptions) -> Result<Vec<(String
         [],
         |r| r.get(0),
     )?;
+    let has_next_retry_col: bool = if has_attempts_table {
+        db.conn()
+            .prepare("PRAGMA table_info(enrich_attempts)")
+            .and_then(|mut st| {
+                let mut rows = st.query([])?;
+                while let Some(r) = rows.next()? {
+                    if r.get::<_, String>(1)? == "next_retry_ms" {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    let now = crate::db::now_ms();
 
     let shas: Vec<String> = if opts.retry_errors || opts.retry_stale_empty {
         if !has_attempts_table {
@@ -340,21 +379,38 @@ fn select_candidates(db: &ArchiveDb, opts: &EnrichOptions) -> Result<Vec<(String
         if !opts.force {
             sql.push_str(&format!(" AND {null_col} IS NULL"));
             if has_attempts_table {
-                sql.push_str(
-                    " AND NOT EXISTS (SELECT 1 FROM enrich_attempts ea \
-                       WHERE ea.kind = ?3 AND ea.blob_sha256 = b.sha256)",
-                );
+                if has_next_retry_col {
+                    sql.push_str(
+                        " AND NOT EXISTS (SELECT 1 FROM enrich_attempts ea \
+                           WHERE ea.kind = ?3 AND ea.blob_sha256 = b.sha256 \
+                             AND (ea.next_retry_ms = 0 OR ea.next_retry_ms > ?4))",
+                    );
+                } else {
+                    sql.push_str(
+                        " AND NOT EXISTS (SELECT 1 FROM enrich_attempts ea \
+                           WHERE ea.kind = ?3 AND ea.blob_sha256 = b.sha256)",
+                    );
+                }
             }
         }
         sql.push_str(" ORDER BY ma.message_id DESC");
 
         let mut stmt = db.conn().prepare(&sql)?;
         let mut rows = if !opts.force && has_attempts_table {
-            stmt.query(rusqlite::params![
-                opts.min_bytes as i64,
-                role_filter,
-                opts.kind
-            ])?
+            if has_next_retry_col {
+                stmt.query(rusqlite::params![
+                    opts.min_bytes as i64,
+                    role_filter,
+                    opts.kind,
+                    now
+                ])?
+            } else {
+                stmt.query(rusqlite::params![
+                    opts.min_bytes as i64,
+                    role_filter,
+                    opts.kind
+                ])?
+            }
         } else {
             stmt.query(rusqlite::params![opts.min_bytes as i64, role_filter])?
         };
@@ -385,32 +441,60 @@ fn select_candidates(db: &ArchiveDb, opts: &EnrichOptions) -> Result<Vec<(String
         if !opts.force {
             sql.push_str(&format!(" AND {null_col} IS NULL"));
             if has_attempts_table {
-                sql.push_str(
-                    " AND NOT EXISTS (SELECT 1 FROM enrich_attempts ea \
-                       WHERE ea.kind = ?5 AND ea.blob_sha256 = b.sha256)",
-                );
+                if has_next_retry_col {
+                    sql.push_str(
+                        " AND NOT EXISTS (SELECT 1 FROM enrich_attempts ea \
+                           WHERE ea.kind = ?5 AND ea.blob_sha256 = b.sha256 \
+                             AND (ea.next_retry_ms = 0 OR ea.next_retry_ms > ?6))",
+                    );
+                } else {
+                    sql.push_str(
+                        " AND NOT EXISTS (SELECT 1 FROM enrich_attempts ea \
+                           WHERE ea.kind = ?5 AND ea.blob_sha256 = b.sha256)",
+                    );
+                }
             }
         }
         if !opts.force && has_attempts_table {
-            sql.push_str(" GROUP BY b.sha256 ORDER BY MAX(m.sent_ts) DESC LIMIT ?6");
+            if has_next_retry_col {
+                sql.push_str(" GROUP BY b.sha256 ORDER BY MAX(m.sent_ts) DESC LIMIT ?7");
+            } else {
+                sql.push_str(" GROUP BY b.sha256 ORDER BY MAX(m.sent_ts) DESC LIMIT ?6");
+            }
         } else {
             sql.push_str(" GROUP BY b.sha256 ORDER BY MAX(m.sent_ts) DESC LIMIT ?5");
         }
 
         let mut stmt = db.conn().prepare(&sql)?;
         if !opts.force && has_attempts_table {
-            let rows = stmt.query_map(
-                rusqlite::params![
-                    opts.min_bytes as i64,
-                    role_filter,
-                    opts.since.unwrap_or(0),
-                    opts.room.as_deref().unwrap_or(""),
-                    opts.kind,
-                    opts.limit as i64,
-                ],
-                |r| r.get::<_, String>(0),
-            )?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()?
+            if has_next_retry_col {
+                let rows = stmt.query_map(
+                    rusqlite::params![
+                        opts.min_bytes as i64,
+                        role_filter,
+                        opts.since.unwrap_or(0),
+                        opts.room.as_deref().unwrap_or(""),
+                        opts.kind,
+                        now,
+                        opts.limit as i64,
+                    ],
+                    |r| r.get::<_, String>(0),
+                )?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            } else {
+                let rows = stmt.query_map(
+                    rusqlite::params![
+                        opts.min_bytes as i64,
+                        role_filter,
+                        opts.since.unwrap_or(0),
+                        opts.room.as_deref().unwrap_or(""),
+                        opts.kind,
+                        opts.limit as i64,
+                    ],
+                    |r| r.get::<_, String>(0),
+                )?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            }
         } else {
             let rows = stmt.query_map(
                 rusqlite::params![
@@ -575,22 +659,14 @@ async fn process_one_candidate(
         let prepared = tokio::task::spawn_blocking(
             move || -> std::result::Result<(PathBuf, Option<tempfile::NamedTempFile>), String> {
                 match fmt {
-                    DetectedFormat::Silk => match decode_silk_to_wav16k_file(&decode_path) {
-                        Ok(tmp) => {
-                            let p = tmp.path().to_path_buf();
-                            Ok((p, Some(tmp)))
-                        }
-                        Err(err) => Err(format!("err:silk-decode:{err}")),
-                    },
-                    DetectedFormat::OpusRawV1 => {
-                        match decode_opus_raw_v1_to_wav16k_file(&decode_path) {
-                            Ok(tmp) => {
-                                let p = tmp.path().to_path_buf();
-                                Ok((p, Some(tmp)))
-                            }
-                            Err(err) => Err(format!("err:opus-raw-decode:{err}")),
-                        }
-                    }
+                    DetectedFormat::Silk => decode_silk_to_wav16k_bytes(&decode_path)
+                        .and_then(|b| write_bytes_to_scratch_file(".wav", &b))
+                        .map(|tmp| (tmp.path().to_path_buf(), Some(tmp)))
+                        .map_err(|err| format!("err:silk-decode:{err}")),
+                    DetectedFormat::OpusRawV1 => decode_opus_raw_v1_to_wav16k_bytes(&decode_path)
+                        .and_then(|b| write_bytes_to_scratch_file(".wav", &b))
+                        .map(|tmp| (tmp.path().to_path_buf(), Some(tmp)))
+                        .map_err(|err| format!("err:opus-raw-decode:{err}")),
                     DetectedFormat::RawHevc | DetectedFormat::Heic => {
                         if let Some(cand) =
                             cached_webp_derivative_path(&decode_path).filter(|p| p.is_file())
@@ -598,13 +674,10 @@ async fn process_one_candidate(
                             Ok((cand, None))
                         } else {
                             let is_raw_hevc = matches!(fmt, DetectedFormat::RawHevc);
-                            match decode_image_to_png_file(&decode_path, is_raw_hevc) {
-                                Ok(tmp) => {
-                                    let p = tmp.path().to_path_buf();
-                                    Ok((p, Some(tmp)))
-                                }
-                                Err(err) => Err(format!("err:img-decode:{err}")),
-                            }
+                            decode_image_to_png_bytes(&decode_path, is_raw_hevc)
+                                .and_then(|b| write_bytes_to_scratch_file(".png", &b))
+                                .map(|tmp| (tmp.path().to_path_buf(), Some(tmp)))
+                                .map_err(|err| format!("err:img-decode:{err}"))
                         }
                     }
                     DetectedFormat::Plain => Ok((decode_path, None)),
@@ -936,58 +1009,49 @@ fn decode_silk_to_pcm24k_scratch(src: &Path) -> Result<tempfile::NamedTempFile> 
     crate::media::decode_silk_to_pcm24k_scratch(src)
 }
 
-fn decode_silk_to_wav16k_bytes(src: &Path) -> Result<Vec<u8>> {
-    let pcm_tmp = decode_silk_to_pcm24k_scratch(src)?;
-    let out = Command::new("ffmpeg")
-        .args([
-            "-loglevel",
-            "error",
-            "-f",
-            "s16le",
-            "-ar",
-            "24000",
-            "-ac",
-            "1",
-            "-i",
-        ])
-        .arg(pcm_tmp.path())
-        .args(["-ar", "16000", "-ac", "1", "-f", "s16le", "pipe:1"])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .context("failed to invoke ffmpeg")?;
-    ensure!(
-        out.status.success(),
-        "ffmpeg WAV conversion exited with {}: {}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    pcm16le_mono_to_wav(16_000, &out.stdout)
+fn write_bytes_to_scratch_file(suffix: &str, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
+    use std::io::Write as _;
+    let mut tmp = new_scratch_tempfile(suffix)?;
+    tmp.write_all(bytes)?;
+    tmp.flush()?;
+    Ok(tmp)
 }
 
-fn decode_silk_to_wav16k_file(src: &Path) -> Result<tempfile::NamedTempFile> {
+/// Pure-Rust anti-aliased 3:2 polyphase downsampler (24 kHz mono s16le -> 16 kHz mono s16le),
+/// eliminating the extra `ffmpeg` subprocess per SILK voice note.
+fn resample_pcm24k_to_16k_mono(pcm24: &[u8]) -> Vec<u8> {
+    let n = pcm24.len() / 2;
+    if n == 0 {
+        return Vec::new();
+    }
+    let sample = |idx: isize| -> i32 {
+        let clamped = idx.clamp(0, (n as isize) - 1) as usize;
+        i16::from_le_bytes([pcm24[clamped * 2], pcm24[clamped * 2 + 1]]) as i32
+    };
+    let out_samples = (n * 2).div_ceil(3);
+    let mut out = Vec::with_capacity(out_samples * 2);
+    for k in 0..out_samples {
+        let m = (k / 2) as isize;
+        let base = m * 3;
+        let val = if k % 2 == 0 {
+            // Centered at 3m: 0.25*s[3m-1] + 0.5*s[3m] + 0.25*s[3m+1]
+            (sample(base - 1) + 2 * sample(base) + sample(base + 1) + 2) >> 2
+        } else {
+            // Centered at 3m+1.5: 0.125*s[3m] + 0.375*s[3m+1] + 0.375*s[3m+2] + 0.125*s[3m+3]
+            (sample(base) + 3 * sample(base + 1) + 3 * sample(base + 2) + sample(base + 3) + 4) >> 3
+        };
+        let s16 = val.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        out.extend_from_slice(&s16.to_le_bytes());
+    }
+    out
+}
+
+fn decode_silk_to_wav16k_bytes(src: &Path) -> Result<Vec<u8>> {
     let pcm_tmp = decode_silk_to_pcm24k_scratch(src)?;
-    let wav_tmp = new_scratch_tempfile(".wav")?;
-    let ff = Command::new("ffmpeg")
-        .args([
-            "-y",
-            "-loglevel",
-            "error",
-            "-f",
-            "s16le",
-            "-ar",
-            "24000",
-            "-ac",
-            "1",
-            "-i",
-        ])
-        .arg(pcm_tmp.path())
-        .args(["-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"])
-        .arg(wav_tmp.path())
-        .status()
-        .context("failed to invoke ffmpeg")?;
-    ensure!(ff.success(), "ffmpeg WAV conversion exited with {ff}");
-    Ok(wav_tmp)
+    let pcm24 = fs::read(pcm_tmp.path()).context("failed to read decoded SILK 24kHz PCM")?;
+    ensure!(!pcm24.is_empty(), "silk-v3-decoder produced empty PCM audio");
+    let pcm16 = resample_pcm24k_to_16k_mono(&pcm24);
+    pcm16le_mono_to_wav(16_000, &pcm16)
 }
 
 fn decode_opus_raw_v1_to_wav16k_bytes(src: &Path) -> Result<Vec<u8>> {
@@ -1044,32 +1108,6 @@ fn decode_opus_raw_v1_to_wav16k_bytes(src: &Path) -> Result<Vec<u8>> {
         String::from_utf8_lossy(&out.stderr)
     );
     pcm16le_mono_to_wav(16_000, &out.stdout)
-}
-
-fn decode_opus_raw_v1_to_wav16k_file(src: &Path) -> Result<tempfile::NamedTempFile> {
-    use std::io::Write as _;
-    let raw = fs::read(src)?;
-    let ogg_bytes = crate::media::remux_opus_raw_v1_to_ogg(&raw)?;
-    let wav_tmp = new_scratch_tempfile(".wav")?;
-    // Pipe in-memory Ogg directly to ffmpeg stdin so no intermediate `.ogg` temp file hits disk.
-    let mut child = Command::new("ffmpeg")
-        .args(["-y", "-loglevel", "error", "-f", "ogg", "-i", "pipe:0"])
-        .args(["-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"])
-        .arg(wav_tmp.path())
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .context("failed to invoke ffmpeg for OPUS_RAW_V1")?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&ogg_bytes)?;
-    }
-    let ff = child.wait().context("failed to wait for ffmpeg")?;
-    ensure!(
-        ff.success(),
-        "ffmpeg OPUS_RAW_V1 -> WAV conversion exited with {ff}"
-    );
-    Ok(wav_tmp)
 }
 
 fn decode_image_to_png_bytes(src: &Path, is_raw_hevc: bool) -> Result<Vec<u8>> {
@@ -1157,51 +1195,6 @@ fn decode_image_to_png_bytes(src: &Path, is_raw_hevc: bool) -> Result<Vec<u8>> {
     );
     ensure!(!out.stdout.is_empty(), "ffmpeg produced empty PNG output");
     Ok(out.stdout)
-}
-
-fn decode_image_to_png_file(src: &Path, is_raw_hevc: bool) -> Result<tempfile::NamedTempFile> {
-    use std::io::Write as _;
-    let png_tmp = new_scratch_tempfile(".png")?;
-    if is_raw_hevc {
-        let mut head = [0u8; 11];
-        let head_len = fs::File::open(src)
-            .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
-            .unwrap_or(0);
-        if crate::media::raw_hevc_head_needs_reslice(&head[..head_len]) {
-            let raw = fs::read(src)?;
-            if let Some(pos) = crate::media::raw_hevc_nal_offset(&raw).filter(|&p| p > 0) {
-                let mut child = Command::new("ffmpeg")
-                    .args(["-y", "-loglevel", "error", "-f", "hevc", "-i", "pipe:0"])
-                    .args(["-frames:v", "1", "-update", "1"])
-                    .arg(png_tmp.path())
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .context("failed to invoke ffmpeg")?;
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(&raw[pos..]);
-                }
-                let ff = child.wait().context("failed to wait for ffmpeg")?;
-                ensure!(ff.success(), "ffmpeg PNG conversion exited with {ff}");
-                return Ok(png_tmp);
-            }
-        }
-    }
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-y", "-loglevel", "error"]);
-    if is_raw_hevc {
-        cmd.args(["-f", "hevc"]);
-    }
-    let ff = cmd
-        .arg("-i")
-        .arg(src)
-        .args(["-frames:v", "1", "-update", "1"])
-        .arg(png_tmp.path())
-        .status()
-        .context("failed to invoke ffmpeg")?;
-    ensure!(ff.success(), "ffmpeg PNG conversion exited with {ff}");
-    Ok(png_tmp)
 }
 
 #[cfg(test)]
@@ -1324,13 +1317,26 @@ mod tests {
         )?;
         assert_eq!(ocr_text.as_deref(), Some("锁外识别结果"));
 
-        // Verify local_state.json stayed tiny (no enrich_attempts map stored in JSON).
-        let local_raw = fs::read_to_string(ro.paths().local_state_path())?;
+        // Verify no out-of-band `local_state.json` file is created (state lives in SQLite `local_ops`).
         assert!(
-            !local_raw.contains("enrich_attempts"),
-            "enrich_attempts must live in SQLite, not local_state.json"
+            !ro.paths().local_state_path().exists(),
+            "local state must live in SQLite local_ops, not local_state.json"
         );
         Ok(())
+    }
+
+    #[test]
+    fn resample_pcm24k_to_16k_mono_preserves_dc_and_length_ratio() {
+        let mut pcm24 = Vec::with_capacity(2400 * 2);
+        for _ in 0..2400 {
+            pcm24.extend_from_slice(&1000i16.to_le_bytes());
+        }
+        let pcm16 = resample_pcm24k_to_16k_mono(&pcm24);
+        assert_eq!(pcm16.len(), 1600 * 2);
+        for chunk in pcm16.chunks_exact(2) {
+            let s = i16::from_le_bytes([chunk[0], chunk[1]]);
+            assert_eq!(s, 1000);
+        }
     }
 
     #[tokio::test]

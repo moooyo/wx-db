@@ -1,8 +1,10 @@
 [Unit]
-Description=wx-db monthly blob SHA-256 integrity verification
+Description=wx-db monthly blob SHA-256 integrity verification (via live daemon API)
+After=wx-db-web.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/wx-db --root /data/wx-db verify
+EnvironmentFile=-/etc/wx-db/env
+ExecStart=/usr/bin/curl -fsS -X POST -H "Authorization: Bearer ${WX_DB_API_TOKEN}" "http://127.0.0.1:8787/api/admin/maintenance/verify?async=1"
 Nice=15
 IOSchedulingClass=idle

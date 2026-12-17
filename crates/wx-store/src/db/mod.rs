@@ -1,5 +1,5 @@
-//! Authoritative 11-table `archive.db`, single global `write.lock`, `local_state.json`,
-//! monotonic upserts, snapshot export, and true deletion (`purge`).
+//! Authoritative SQLite `archive.db`, single global `write.lock`, monotonic upserts,
+//! snapshot export, persistent maintenance job state, and true deletion (`purge`).
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File, OpenOptions},
@@ -20,7 +20,7 @@ pub const SCHEMA_VERSION: i64 = 1;
 
 /// Default minimum blob size (10 KiB) eligible for automatic chat-image OCR and coverage metrics.
 pub const DEFAULT_OCR_MIN_BYTES: i64 = 10_240;
-const EXTENSIONS_VERSION: i64 = 4;
+const EXTENSIONS_VERSION: i64 = 5;
 const STALE_INCOMING_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
 mod maintenance;
@@ -320,6 +320,19 @@ impl ArchiveDb {
     }
 
     pub fn load_local_state(&self) -> Result<LocalState> {
+        let from_db: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT val FROM local_ops WHERE key = 'local_state'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        if let Some(raw) = from_db {
+            return Ok(serde_json::from_str(&raw).unwrap_or_default());
+        }
+        // Fallback for pre-v5 archives that still have an unmigrated `local_state.json`.
         let p = self.paths.local_state_path();
         if !p.exists() {
             return Ok(LocalState::default());
@@ -330,21 +343,61 @@ impl ArchiveDb {
     }
 
     pub fn save_local_state(&self, state: &LocalState) -> Result<()> {
-        self.save_local_state_opts(state, true)
+        let body = serde_json::to_string(state)?;
+        let now = now_ms();
+        self.conn.execute(
+            "INSERT INTO local_ops (key, val, updated_ms)
+             VALUES ('local_state', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET val = excluded.val, updated_ms = excluded.updated_ms",
+            params![body, now],
+        )?;
+        Ok(())
     }
 
-    pub fn save_local_state_opts(&self, state: &LocalState, durable: bool) -> Result<()> {
-        let p = self.paths.local_state_path();
-        let parent = p.parent().expect("root dir");
-        fs::create_dir_all(parent)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-        let body = serde_json::to_vec_pretty(state)?;
-        tmp.write_all(&body)?;
-        if durable {
-            tmp.as_file().sync_all()?;
-        }
-        tmp.persist(&p)?;
+    /// Record completion of a named maintenance job in the persistent `maintenance_jobs` table.
+    pub fn record_maintenance_job_finish(
+        &self,
+        name: &str,
+        started_ms: i64,
+        finished_ms: i64,
+        last_error: Option<&str>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO maintenance_jobs (name, last_started_ms, last_finished_ms, last_error, run_count, updated_ms)
+             VALUES (?1, ?2, ?3, ?4, 1, ?3)
+             ON CONFLICT(name) DO UPDATE SET
+               last_started_ms = excluded.last_started_ms,
+               last_finished_ms = excluded.last_finished_ms,
+               last_error = excluded.last_error,
+               run_count = maintenance_jobs.run_count + 1,
+               updated_ms = excluded.updated_ms",
+            params![name, started_ms, finished_ms, last_error],
+        )?;
         Ok(())
+    }
+
+    /// Load all persisted maintenance job history rows from `maintenance_jobs`.
+    pub fn list_maintenance_jobs(&self) -> Result<Vec<MaintenanceJobRow>> {
+        let mut st = match self.conn.prepare(
+            "SELECT name, last_started_ms, last_finished_ms, last_error, run_count
+             FROM maintenance_jobs
+             ORDER BY name ASC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Ok(Vec::new()),
+        };
+        let rows = st
+            .query_map([], |r| {
+                Ok(MaintenanceJobRow {
+                    name: r.get(0)?,
+                    last_started_ms: r.get(1)?,
+                    last_finished_ms: r.get(2)?,
+                    last_error: r.get(3)?,
+                    run_count: r.get(4)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// Apply a batch of records with monotonic upsert semantics in a single SQLite transaction.
@@ -1110,16 +1163,52 @@ impl ArchiveDb {
             }
         }
         if !kind.is_empty() && !non_ok_attempts.is_empty() {
+            let mut prev_stmt = tx.prepare(
+                "SELECT attempts FROM enrich_attempts WHERE kind = ?1 AND blob_sha256 = ?2",
+            )?;
             let mut stmt = tx.prepare(
-                "INSERT INTO enrich_attempts (kind, blob_sha256, outcome, model, attempted_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO enrich_attempts (kind, blob_sha256, outcome, model, attempted_ms, attempts, next_retry_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(kind, blob_sha256) DO UPDATE SET
                    outcome = excluded.outcome,
                    model = excluded.model,
-                   attempted_ms = excluded.attempted_ms",
+                   attempted_ms = excluded.attempted_ms,
+                   attempts = excluded.attempts,
+                   next_retry_ms = excluded.next_retry_ms",
             )?;
             for (sha, outcome) in non_ok_attempts {
-                stmt.execute(params![kind, sha, outcome, enrich_model, now])?;
+                let prev_attempts: i64 = prev_stmt
+                    .query_row(params![kind, sha], |r| r.get(0))
+                    .optional()?
+                    .unwrap_or(0);
+                let next_attempts = prev_attempts.saturating_add(1);
+                // Permanent non-retryable outcomes (`empty`, `err:missing_file`, `err:decode:...`)
+                // stay at `next_retry_ms = 0`; transient engine/HTTP failures get exponential
+                // backoff (5m -> 15m -> 1h -> 6h -> 24h) up to 5 automatic retries.
+                let is_transient = outcome.starts_with("err:")
+                    && !outcome.starts_with("err:missing_file")
+                    && !outcome.starts_with("err:decode:");
+                let next_retry_ms = if is_transient && next_attempts <= 5 {
+                    let backoff_secs: i64 = match next_attempts {
+                        1 => 5 * 60,
+                        2 => 15 * 60,
+                        3 => 60 * 60,
+                        4 => 6 * 3600,
+                        _ => 24 * 3600,
+                    };
+                    now.saturating_add(backoff_secs * 1000)
+                } else {
+                    0
+                };
+                stmt.execute(params![
+                    kind,
+                    sha,
+                    outcome,
+                    enrich_model,
+                    now,
+                    next_attempts,
+                    next_retry_ms
+                ])?;
             }
         }
         tx.commit()?;
