@@ -6,6 +6,8 @@
 
 FROM debian:bookworm-slim AS whisper-builder
 
+ARG WHISPER_CPP_REF=master
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     cmake \
@@ -14,7 +16,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     make \
     && rm -rf /var/lib/apt/lists/*
 
-RUN git clone --depth 1 https://github.com/ggml-org/whisper.cpp.git /tmp/whisper.cpp \
+RUN git init /tmp/whisper.cpp \
+    && git -C /tmp/whisper.cpp remote add origin https://github.com/ggml-org/whisper.cpp.git \
+    && git -C /tmp/whisper.cpp fetch --depth 1 origin "${WHISPER_CPP_REF}" \
+    && git -C /tmp/whisper.cpp checkout --detach FETCH_HEAD \
     && cmake -S /tmp/whisper.cpp -B /tmp/whisper.cpp/build \
        -DCMAKE_BUILD_TYPE=Release \
        -DBUILD_SHARED_LIBS=OFF \
@@ -60,12 +65,14 @@ ENV WHISPER_MODEL=/models/ggml-large-v3-turbo-q5_0.bin \
     WHISPER_LANG=zh \
     WHISPER_THREADS=6 \
     OCR_VERSION=PP-OCRv6 \
-    OCR_WORKERS=10 \
+    OCR_INSTANCES=1 \
+    OCR_CONCURRENCY=10 \
     OCR_INTRA_THREADS=1 \
     PORT=8788
 
 USER wxdb
 VOLUME ["/models"]
 EXPOSE 8788
+STOPSIGNAL SIGTERM
 
 CMD ["python3", "-u", "/app/server.py"]

@@ -14,15 +14,14 @@ use anyhow::{anyhow, Result};
 
 use crate::ids::{deterministic_id, IdKind, ScopedId};
 use crate::model::{
-    AllocationSource, AnchorRef, CurrencyBalanceCheck, CurrencySummary, DecisionOutcome,
-    DecisionStatus, Direction, Issue, IssueKind, JournalEntry, ManualRevision, ManualRevisionOp,
-    MatchCandidate, MatchCandidateKind, Observation, ObservationKind, ObservationStatus,
-    ParseIssueRecord, PendingRefundAllocation, PendingRefundStatus, Posting, ReconcileStats,
-    RefundAllocation, RejectedMatch, RejectedMatchReason, Report, Settlement, SettlementStatus,
-    StatementControl, StatementControlBucket, StatementControlReport, StatusRecord, TxKind,
+    AllocationSource, CurrencyBalanceCheck, CurrencySummary, Direction, Issue, IssueKind,
+    JournalEntry, MatchCandidate, MatchCandidateKind, Observation, ObservationKind,
+    ObservationStatus, ParseIssueRecord, PendingRefundAllocation, PendingRefundStatus, Posting,
+    ReconcileStats, RefundAllocation, RejectedMatch, RejectedMatchReason, Report, Settlement,
+    SettlementStatus, StatementControl, StatementControlBucket, StatementControlReport,
+    StatusRecord, TxKind,
 };
 use crate::money::{currency_scale, Money};
-
 
 mod journal;
 mod refunds;
@@ -31,6 +30,7 @@ mod settlements;
 use journal::*;
 use refunds::*;
 use settlements::*;
+
 /// Reconcile a slice of immutable [`Observation`] records into a deterministic V2 [`Report`].
 ///
 /// This function is pure (no I/O, no wall-clock calls, no random IDs) and invariant under
@@ -49,7 +49,6 @@ pub fn reconcile(observations: &[Observation]) -> Result<Report> {
     let mut duplicate_uid_deliveries = 0usize;
     let mut issues: Vec<Issue> = Vec::new();
     let mut financial_all: Vec<&Observation> = Vec::new();
-    let mut revision_all: Vec<(&Observation, &ManualRevision)> = Vec::new();
     let mut statement_controls_by_file: BTreeMap<String, StatementControl> = BTreeMap::new();
     let mut control_conflicts: BTreeSet<String> = BTreeSet::new();
 
@@ -88,21 +87,6 @@ pub fn reconcile(observations: &[Observation]) -> Result<Report> {
 
         match first.kind {
             ObservationKind::Financial => financial_all.push(first),
-            ObservationKind::ManualRevision => {
-                if let Some(ref rev) = first.manual_revision {
-                    revision_all.push((first, rev));
-                } else {
-                    issues.push(make_issue(
-                        IssueKind::ConflictingDecision,
-                        format!("manual revision observation '{uid}' is missing manual_revision payload"),
-                        vec![(*uid).to_string()],
-                        vec![],
-                        None,
-                        None,
-                        None,
-                    ));
-                }
-            }
             ObservationKind::StatementControl => {}
         }
     }
@@ -174,258 +158,7 @@ pub fn reconcile(observations: &[Observation]) -> Result<Report> {
     }
 
     // -------------------------------------------------------------------------
-    // Step 3: Evaluate manual revision supersession and structural decisions
-    // -------------------------------------------------------------------------
-    let rev_map: BTreeMap<String, (&Observation, &ManualRevision)> = revision_all
-        .iter()
-        .map(|&(obs, rev)| (obs.uid.clone(), (obs, rev)))
-        .collect();
-
-    let mut decision_outcomes: BTreeMap<String, DecisionOutcome> = BTreeMap::new();
-    let mut superseded_uids: BTreeSet<String> = BTreeSet::new();
-    let mut cycle_uids: BTreeSet<String> = BTreeSet::new();
-
-    for (uid, (_, rev)) in &rev_map {
-        if let Some(ref target_uid) = rev.supersedes {
-            if !rev_map.contains_key(target_uid) {
-                decision_outcomes.insert(
-                    uid.clone(),
-                    DecisionOutcome {
-                        revision_uid: uid.clone(),
-                        status: DecisionStatus::Pending,
-                        resolved_settlement_ids: vec![],
-                        detail: Some(format!(
-                            "superseded revision '{target_uid}' not present in input"
-                        )),
-                    },
-                );
-                continue;
-            }
-            // Detect supersession cycle.
-            let mut cursor = Some(target_uid.as_str());
-            let mut visited = BTreeSet::new();
-            visited.insert(uid.as_str());
-            let mut has_cycle = false;
-            while let Some(curr) = cursor {
-                if !visited.insert(curr) {
-                    has_cycle = true;
-                    break;
-                }
-                cursor = rev_map.get(curr).and_then(|(_, r)| r.supersedes.as_deref());
-            }
-            if has_cycle {
-                for v in visited {
-                    cycle_uids.insert(v.to_string());
-                }
-            } else {
-                superseded_uids.insert(target_uid.clone());
-            }
-        }
-    }
-
-    for uid in &cycle_uids {
-        decision_outcomes.insert(
-            uid.clone(),
-            DecisionOutcome {
-                revision_uid: uid.clone(),
-                status: DecisionStatus::Conflict,
-                resolved_settlement_ids: vec![],
-                detail: Some("manual revision supersession cycle detected".to_string()),
-            },
-        );
-        issues.push(make_issue(
-            IssueKind::ConflictingDecision,
-            format!("manual revision '{uid}' participates in a supersession cycle"),
-            vec![uid.clone()],
-            vec![],
-            None,
-            None,
-            None,
-        ));
-    }
-
-    for uid in &superseded_uids {
-        if !decision_outcomes.contains_key(uid) {
-            decision_outcomes.insert(
-                uid.clone(),
-                DecisionOutcome {
-                    revision_uid: uid.clone(),
-                    status: DecisionStatus::Superseded,
-                    resolved_settlement_ids: vec![],
-                    detail: Some("explicitly superseded by a later manual revision".to_string()),
-                },
-            );
-        }
-    }
-
-    let active_revisions: Vec<(&str, &ManualRevision)> = rev_map
-        .iter()
-        .filter(|(uid, _)| !decision_outcomes.contains_key(*uid))
-        .map(|(uid, (_, rev))| (uid.as_str(), *rev))
-        .collect();
-
-    // Evaluate MergeTargets and SplitTargets before clustering.
-    let mut candidate_merges: Vec<(String, BTreeSet<String>)> = Vec::new();
-    let mut candidate_splits: Vec<(String, Vec<BTreeSet<String>>)> = Vec::new();
-
-    for &(rev_uid, rev) in &active_revisions {
-        match &rev.op {
-            ManualRevisionOp::MergeTargets { targets, .. } => {
-                if targets.len() < 2 {
-                    decision_outcomes.insert(
-                        rev_uid.to_string(),
-                        DecisionOutcome {
-                            revision_uid: rev_uid.to_string(),
-                            status: DecisionStatus::Rejected,
-                            resolved_settlement_ids: vec![],
-                            detail: Some(
-                                "MergeTargets requires at least two target anchors".to_string(),
-                            ),
-                        },
-                    );
-                    continue;
-                }
-                let mut missing = false;
-                let mut resolved_obs = BTreeSet::new();
-                for anchor in targets {
-                    let hits = resolve_anchor_to_obs(anchor, &valid_financial);
-                    if hits.is_empty() {
-                        missing = true;
-                        break;
-                    }
-                    resolved_obs.extend(hits);
-                }
-                if missing {
-                    // Atomic rule: never partially apply a merge when any target anchor is absent.
-                    decision_outcomes.insert(
-                        rev_uid.to_string(),
-                        DecisionOutcome {
-                            revision_uid: rev_uid.to_string(),
-                            status: DecisionStatus::Pending,
-                            resolved_settlement_ids: vec![],
-                            detail: Some(
-                                "one or more target anchors not present; merge held pending atomically"
-                                    .to_string(),
-                            ),
-                        },
-                    );
-                } else {
-                    candidate_merges.push((rev_uid.to_string(), resolved_obs));
-                }
-            }
-            ManualRevisionOp::SplitTargets { targets, .. } => {
-                if targets.len() < 2 {
-                    decision_outcomes.insert(
-                        rev_uid.to_string(),
-                        DecisionOutcome {
-                            revision_uid: rev_uid.to_string(),
-                            status: DecisionStatus::Rejected,
-                            resolved_settlement_ids: vec![],
-                            detail: Some(
-                                "SplitTargets requires at least two target anchors".to_string(),
-                            ),
-                        },
-                    );
-                    continue;
-                }
-                let mut missing = false;
-                let mut groups = Vec::new();
-                for anchor in targets {
-                    let hits = resolve_anchor_to_obs(anchor, &valid_financial);
-                    if hits.is_empty() {
-                        missing = true;
-                        break;
-                    }
-                    groups.push(hits);
-                }
-                if missing {
-                    decision_outcomes.insert(
-                        rev_uid.to_string(),
-                        DecisionOutcome {
-                            revision_uid: rev_uid.to_string(),
-                            status: DecisionStatus::Pending,
-                            resolved_settlement_ids: vec![],
-                            detail: Some(
-                                "one or more target anchors not present; split held pending"
-                                    .to_string(),
-                            ),
-                        },
-                    );
-                } else {
-                    candidate_splits.push((rev_uid.to_string(), groups));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // Check contradictions between active MergeTargets and SplitTargets.
-    let mut conflicting_struct_revs: BTreeSet<String> = BTreeSet::new();
-    for (merge_uid, merge_set) in &candidate_merges {
-        for (split_uid, split_groups) in &candidate_splits {
-            if split_forbids_merge(split_groups, merge_set) {
-                conflicting_struct_revs.insert(merge_uid.clone());
-                conflicting_struct_revs.insert(split_uid.clone());
-            }
-        }
-    }
-
-    for uid in &conflicting_struct_revs {
-        decision_outcomes.insert(
-            uid.clone(),
-            DecisionOutcome {
-                revision_uid: uid.clone(),
-                status: DecisionStatus::Conflict,
-                resolved_settlement_ids: vec![],
-                detail: Some(
-                    "contradictory merge and split decisions on overlapping targets".to_string(),
-                ),
-            },
-        );
-        issues.push(make_issue(
-            IssueKind::ConflictingDecision,
-            format!("manual revision '{uid}' conflicts with an opposing merge/split decision"),
-            vec![uid.clone()],
-            vec![],
-            None,
-            None,
-            None,
-        ));
-    }
-
-    let mut forced_splits: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut applied_split_revs: Vec<(String, BTreeSet<String>)> = Vec::new();
-    for (split_uid, groups) in &candidate_splits {
-        if conflicting_struct_revs.contains(split_uid) {
-            continue;
-        }
-        let mut touched = BTreeSet::new();
-        for i in 0..groups.len() {
-            for j in (i + 1)..groups.len() {
-                for a in &groups[i] {
-                    for b in &groups[j] {
-                        if a != b {
-                            forced_splits.insert(ordered_pair(a, b));
-                            touched.insert(a.clone());
-                            touched.insert(b.clone());
-                        }
-                    }
-                }
-            }
-        }
-        applied_split_revs.push((split_uid.clone(), touched));
-    }
-
-    let mut applied_merge_revs: Vec<(String, BTreeSet<String>)> = Vec::new();
-    for (merge_uid, merge_set) in &candidate_merges {
-        if conflicting_struct_revs.contains(merge_uid) {
-            continue;
-        }
-        applied_merge_revs.push((merge_uid.clone(), merge_set.clone()));
-    }
-
-    // -------------------------------------------------------------------------
-    // Step 4: Deterministic clustering into economic settlement components
+    // Step 3: Deterministic clustering into economic settlement components
     // -------------------------------------------------------------------------
     let obs_uids: Vec<String> = valid_financial.keys().cloned().collect();
     let mut adjacency: BTreeMap<String, BTreeSet<String>> = obs_uids
@@ -443,17 +176,11 @@ pub fn reconcile(observations: &[Observation]) -> Result<Report> {
         }
     }
 
-    let mut owner_split_pairs: BTreeSet<(String, String)> = BTreeSet::new();
-
     for uids in by_auth_id.values() {
         for i in 0..uids.len() {
             for j in (i + 1)..uids.len() {
                 let a = &uids[i];
                 let b = &uids[j];
-                if forced_splits.contains(&ordered_pair(a, b)) {
-                    owner_split_pairs.insert(ordered_pair(a, b));
-                    continue;
-                }
                 let obs_a = valid_financial[a];
                 let obs_b = valid_financial[b];
                 if has_conflicting_authoritative_ids(obs_a, obs_b) {
@@ -461,21 +188,6 @@ pub fn reconcile(observations: &[Observation]) -> Result<Report> {
                 }
                 adjacency.entry(a.clone()).or_default().insert(b.clone());
                 adjacency.entry(b.clone()).or_default().insert(a.clone());
-            }
-        }
-    }
-
-    // Add edges from valid active MergeTargets.
-    for (_, merge_set) in &applied_merge_revs {
-        let members: Vec<&String> = merge_set.iter().collect();
-        for i in 0..members.len() {
-            for j in (i + 1)..members.len() {
-                let a = members[i];
-                let b = members[j];
-                if !forced_splits.contains(&ordered_pair(a, b)) {
-                    adjacency.entry(a.clone()).or_default().insert(b.clone());
-                    adjacency.entry(b.clone()).or_default().insert(a.clone());
-                }
             }
         }
     }
@@ -505,303 +217,21 @@ pub fn reconcile(observations: &[Observation]) -> Result<Report> {
     }
 
     // -------------------------------------------------------------------------
-    // Step 5: Project each cluster into a Settlement with evidence & revisions
+    // Step 4: Project each cluster into a Settlement
     // -------------------------------------------------------------------------
-    let mut obs_to_settlement: BTreeMap<String, String> = BTreeMap::new();
     let mut settlements_by_id: BTreeMap<String, Settlement> = BTreeMap::new();
-
-    // First compute stable SettlementIds for every cluster.
-    let mut cluster_entries: Vec<(String, Vec<&Observation>)> = Vec::new();
     for comp in &clusters {
         let comp_obs: Vec<&Observation> = comp.iter().map(|u| valid_financial[u]).collect();
-        let was_split = comp
-            .iter()
-            .any(|u| forced_splits.iter().any(|(x, y)| x == u || y == u));
-        let settlement_id = compute_settlement_id(&comp_obs, was_split);
-        for u in comp {
-            obs_to_settlement.insert(u.clone(), settlement_id.clone());
-        }
-        cluster_entries.push((settlement_id, comp_obs));
-    }
-
-    // Record outcomes for applied MergeTargets and SplitTargets now that SettlementIds exist.
-    for (merge_uid, merge_set) in &applied_merge_revs {
-        let sids: BTreeSet<String> = merge_set
-            .iter()
-            .filter_map(|u| obs_to_settlement.get(u).cloned())
-            .collect();
-        decision_outcomes.insert(
-            merge_uid.clone(),
-            DecisionOutcome {
-                revision_uid: merge_uid.clone(),
-                status: DecisionStatus::Applied,
-                resolved_settlement_ids: sids.into_iter().collect(),
-                detail: Some("observations atomically merged into settlement".to_string()),
-            },
-        );
-    }
-    for (split_uid, touched) in &applied_split_revs {
-        let sids: BTreeSet<String> = touched
-            .iter()
-            .filter_map(|u| obs_to_settlement.get(u).cloned())
-            .collect();
-        decision_outcomes.insert(
-            split_uid.clone(),
-            DecisionOutcome {
-                revision_uid: split_uid.clone(),
-                status: DecisionStatus::Applied,
-                resolved_settlement_ids: sids.into_iter().collect(),
-                detail: Some("negative split assertion enforced".to_string()),
-            },
-        );
-    }
-
-    // Collect settlement-targeted revisions: ResolveConflict, ConfirmCandidate, SetCategory.
-    let mut resolve_conflict_by_stl: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    let mut confirm_candidate_by_stl: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut set_category_by_stl: BTreeMap<String, Vec<CategoryOverride>> = BTreeMap::new();
-
-    for &(rev_uid, rev) in &active_revisions {
-        match &rev.op {
-            ManualRevisionOp::ResolveConflict {
-                target,
-                chosen_observation_uid,
-                ..
-            } => {
-                let sids =
-                    resolve_anchor_to_settlements(target, &valid_financial, &obs_to_settlement);
-                if sids.is_empty() {
-                    decision_outcomes.insert(
-                        rev_uid.to_string(),
-                        DecisionOutcome {
-                            revision_uid: rev_uid.to_string(),
-                            status: DecisionStatus::Pending,
-                            resolved_settlement_ids: vec![],
-                            detail: Some(
-                                "target anchor not found; revision held pending".to_string(),
-                            ),
-                        },
-                    );
-                } else if sids.len() > 1 {
-                    decision_outcomes.insert(
-                        rev_uid.to_string(),
-                        DecisionOutcome {
-                            revision_uid: rev_uid.to_string(),
-                            status: DecisionStatus::Conflict,
-                            resolved_settlement_ids: sids.into_iter().collect(),
-                            detail: Some(
-                                "ResolveConflict target matched multiple settlements".to_string(),
-                            ),
-                        },
-                    );
-                } else {
-                    let sid = sids.into_iter().next().unwrap();
-                    resolve_conflict_by_stl
-                        .entry(sid)
-                        .or_default()
-                        .push((rev_uid.to_string(), chosen_observation_uid.clone()));
-                }
-            }
-            ManualRevisionOp::ConfirmCandidate { target, .. } => {
-                let sids =
-                    resolve_anchor_to_settlements(target, &valid_financial, &obs_to_settlement);
-                if sids.is_empty() {
-                    decision_outcomes.insert(
-                        rev_uid.to_string(),
-                        DecisionOutcome {
-                            revision_uid: rev_uid.to_string(),
-                            status: DecisionStatus::Pending,
-                            resolved_settlement_ids: vec![],
-                            detail: Some(
-                                "target anchor not found; confirmation held pending".to_string(),
-                            ),
-                        },
-                    );
-                } else if sids.len() > 1 {
-                    decision_outcomes.insert(
-                        rev_uid.to_string(),
-                        DecisionOutcome {
-                            revision_uid: rev_uid.to_string(),
-                            status: DecisionStatus::Conflict,
-                            resolved_settlement_ids: sids.into_iter().collect(),
-                            detail: Some(
-                                "ConfirmCandidate target matched multiple settlements".to_string(),
-                            ),
-                        },
-                    );
-                } else {
-                    let sid = sids.into_iter().next().unwrap();
-                    confirm_candidate_by_stl
-                        .entry(sid)
-                        .or_default()
-                        .push(rev_uid.to_string());
-                }
-            }
-            ManualRevisionOp::SetCategory {
-                target,
-                category,
-                tags,
-            } => {
-                let sids =
-                    resolve_anchor_to_settlements(target, &valid_financial, &obs_to_settlement);
-                if sids.is_empty() {
-                    decision_outcomes.insert(
-                        rev_uid.to_string(),
-                        DecisionOutcome {
-                            revision_uid: rev_uid.to_string(),
-                            status: DecisionStatus::Pending,
-                            resolved_settlement_ids: vec![],
-                            detail: Some(
-                                "target anchor not found; category revision held pending"
-                                    .to_string(),
-                            ),
-                        },
-                    );
-                } else if sids.len() > 1 {
-                    decision_outcomes.insert(
-                        rev_uid.to_string(),
-                        DecisionOutcome {
-                            revision_uid: rev_uid.to_string(),
-                            status: DecisionStatus::Conflict,
-                            resolved_settlement_ids: sids.into_iter().collect(),
-                            detail: Some(
-                                "SetCategory target matched multiple settlements".to_string(),
-                            ),
-                        },
-                    );
-                } else {
-                    let sid = sids.into_iter().next().unwrap();
-                    let mut sorted_tags = tags.clone();
-                    sorted_tags.sort();
-                    sorted_tags.dedup();
-                    set_category_by_stl.entry(sid).or_default().push((
-                        rev_uid.to_string(),
-                        category.clone(),
-                        sorted_tags,
-                    ));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    for (settlement_id, comp_obs) in cluster_entries {
-        let mut applied_revision_uids: Vec<String> = Vec::new();
-        for (merge_uid, merge_set) in &applied_merge_revs {
-            if comp_obs.iter().any(|o| merge_set.contains(&o.uid)) {
-                applied_revision_uids.push(merge_uid.clone());
-            }
-        }
-
-        // Check ResolveConflict overrides on this settlement.
-        let mut chosen_override: Option<&Observation> = None;
-        if let Some(rc_list) = resolve_conflict_by_stl.get(&settlement_id) {
-            let distinct_choices: BTreeSet<&str> =
-                rc_list.iter().map(|(_, c)| c.as_str()).collect();
-            if distinct_choices.len() > 1 {
-                for (rev_uid, _) in rc_list {
-                    decision_outcomes.insert(
-                        rev_uid.clone(),
-                        DecisionOutcome {
-                            revision_uid: rev_uid.clone(),
-                            status: DecisionStatus::Conflict,
-                            resolved_settlement_ids: vec![settlement_id.clone()],
-                            detail: Some(
-                                "contradictory ResolveConflict decisions choose different observations"
-                                    .to_string(),
-                            ),
-                        },
-                    );
-                    issues.push(make_issue(
-                        IssueKind::ConflictingDecision,
-                        format!("contradictory ResolveConflict revision '{rev_uid}' on '{settlement_id}'"),
-                        vec![rev_uid.clone()],
-                        vec![settlement_id.clone()],
-                        None,
-                        None,
-                        None,
-                    ));
-                }
-            } else {
-                let chosen_uid = distinct_choices.into_iter().next().unwrap();
-                if let Some(found) = comp_obs.iter().copied().find(|o| o.uid == chosen_uid) {
-                    chosen_override = Some(found);
-                    for (rev_uid, _) in rc_list {
-                        applied_revision_uids.push(rev_uid.clone());
-                        decision_outcomes.insert(
-                            rev_uid.clone(),
-                            DecisionOutcome {
-                                revision_uid: rev_uid.clone(),
-                                status: DecisionStatus::Applied,
-                                resolved_settlement_ids: vec![settlement_id.clone()],
-                                detail: Some(format!(
-                                    "conflict resolved using observation '{chosen_uid}'"
-                                )),
-                            },
-                        );
-                    }
-                } else {
-                    for (rev_uid, _) in rc_list {
-                        decision_outcomes.insert(
-                            rev_uid.clone(),
-                            DecisionOutcome {
-                                revision_uid: rev_uid.clone(),
-                                status: DecisionStatus::Rejected,
-                                resolved_settlement_ids: vec![settlement_id.clone()],
-                                detail: Some(format!(
-                                    "chosen_observation_uid '{chosen_uid}' is not a member of settlement '{settlement_id}'"
-                                )),
-                            },
-                        );
-                    }
-                }
-            }
-        }
-
-        let confirm_revs = confirm_candidate_by_stl
-            .get(&settlement_id)
-            .cloned()
-            .unwrap_or_default();
-
-        let settlement = build_settlement(
-            &settlement_id,
-            &comp_obs,
-            chosen_override,
-            &confirm_revs,
-            set_category_by_stl.get(&settlement_id),
-            &mut applied_revision_uids,
-            &mut decision_outcomes,
-            &mut issues,
-        );
-
+        let settlement_id = compute_settlement_id(&comp_obs);
+        let settlement = build_settlement(&settlement_id, &comp_obs, &mut issues);
         settlements_by_id.insert(settlement_id, settlement);
     }
 
     // -------------------------------------------------------------------------
-    // Step 5b: Visible rejected merges & uncertain review candidates
+    // Step 4b: Visible rejected merges & uncertain review candidates
     // -------------------------------------------------------------------------
     let mut rejected_matches: Vec<RejectedMatch> = Vec::new();
     let mut match_candidates: Vec<MatchCandidate> = Vec::new();
-
-    // Record explicit owner splits that actually separated shared authoritative IDs.
-    let mut seen_split_stl_pairs: BTreeSet<(String, String)> = BTreeSet::new();
-    for (a, b) in &owner_split_pairs {
-        if let (Some(sa), Some(sb)) = (obs_to_settlement.get(a), obs_to_settlement.get(b)) {
-            if sa != sb {
-                let pair = ordered_pair(sa, sb);
-                if seen_split_stl_pairs.insert(pair.clone()) {
-                    rejected_matches.push(RejectedMatch {
-                        left_settlement_id: pair.0,
-                        right_settlement_id: pair.1,
-                        shared_raw_order_id: None,
-                        reason: RejectedMatchReason::ExplicitOwnerSplit,
-                        detail: "merge prevented by durable owner SplitTargets assertion"
-                            .to_string(),
-                    });
-                }
-            }
-        }
-    }
 
     // Detect R15-style negative matches: distinct authoritative payment IDs sharing a raw merchant order value.
     let settlement_ids: Vec<String> = settlements_by_id.keys().cloned().collect();
@@ -826,7 +256,7 @@ pub fn reconcile(observations: &[Observation]) -> Result<Report> {
                 }
             }
 
-            // Detect uncertain fuzzy match between an Unconfirmed/Pending candidate (without authoritative ID)
+            // Detect uncertain fuzzy match between an Unconfirmed candidate (without authoritative ID)
             // and a Confirmed settlement.
             maybe_push_fuzzy_settlement_candidate(s1, s2, &mut match_candidates);
             maybe_push_fuzzy_settlement_candidate(s2, s1, &mut match_candidates);
@@ -834,245 +264,12 @@ pub fn reconcile(observations: &[Observation]) -> Result<Report> {
     }
 
     // -------------------------------------------------------------------------
-    // Step 6: Explicit refund allocations with cumulative limits & no arrival-order bias
+    // Step 5: Explicit refund allocations with cumulative limits & no arrival-order bias
     // -------------------------------------------------------------------------
     let mut purchase_allocated: BTreeMap<String, i64> = BTreeMap::new();
-    let mut refund_allocated: BTreeMap<String, i64> = BTreeMap::new();
     let mut raw_allocations: Vec<RawAllocation> = Vec::new();
     let mut pending_refund_allocations: Vec<PendingRefundAllocation> = Vec::new();
 
-    for s in settlements_by_id.values() {
-        if s.status == SettlementStatus::Confirmed {
-            if s.tx_kind == TxKind::Expense {
-                purchase_allocated.insert(s.id.clone(), 0);
-            } else if s.tx_kind == TxKind::Refund {
-                refund_allocated.insert(s.id.clone(), 0);
-            }
-        }
-    }
-
-    // Phase 6a: Explicit owner LinkRefund revisions (sorted deterministically by rev_uid).
-    for &(rev_uid, rev) in &active_revisions {
-        let ManualRevisionOp::LinkRefund {
-            refund_target,
-            purchase_target,
-            amount_minor,
-        } = &rev.op
-        else {
-            continue;
-        };
-
-        let r_sids =
-            resolve_anchor_to_settlements(refund_target, &valid_financial, &obs_to_settlement);
-        let p_sids =
-            resolve_anchor_to_settlements(purchase_target, &valid_financial, &obs_to_settlement);
-
-        if r_sids.is_empty() || p_sids.is_empty() {
-            decision_outcomes.insert(
-                rev_uid.to_string(),
-                DecisionOutcome {
-                    revision_uid: rev_uid.to_string(),
-                    status: DecisionStatus::Pending,
-                    resolved_settlement_ids: vec![],
-                    detail: Some(
-                        "refund or purchase target not present; link held pending".to_string(),
-                    ),
-                },
-            );
-            continue;
-        }
-        if r_sids.len() > 1 || p_sids.len() > 1 {
-            let mut all_sids: Vec<String> = r_sids.into_iter().chain(p_sids).collect();
-            all_sids.sort();
-            all_sids.dedup();
-            decision_outcomes.insert(
-                rev_uid.to_string(),
-                DecisionOutcome {
-                    revision_uid: rev_uid.to_string(),
-                    status: DecisionStatus::Conflict,
-                    resolved_settlement_ids: all_sids,
-                    detail: Some("LinkRefund anchor matched multiple settlements".to_string()),
-                },
-            );
-            continue;
-        }
-
-        let r_id = r_sids.into_iter().next().unwrap();
-        let p_id = p_sids.into_iter().next().unwrap();
-        let r_stl = &settlements_by_id[&r_id];
-        let p_stl = &settlements_by_id[&p_id];
-
-        if r_stl.status != SettlementStatus::Confirmed
-            || p_stl.status != SettlementStatus::Confirmed
-            || r_stl.tx_kind != TxKind::Refund
-            || p_stl.tx_kind != TxKind::Expense
-        {
-            decision_outcomes.insert(
-                rev_uid.to_string(),
-                DecisionOutcome {
-                    revision_uid: rev_uid.to_string(),
-                    status: DecisionStatus::Rejected,
-                    resolved_settlement_ids: vec![r_id, p_id],
-                    detail: Some(
-                        "LinkRefund requires a confirmed refund settlement and a confirmed expense settlement"
-                            .to_string(),
-                    ),
-                },
-            );
-            continue;
-        }
-
-        if !r_stl.amount.is_compatible(&p_stl.amount) {
-            decision_outcomes.insert(
-                rev_uid.to_string(),
-                DecisionOutcome {
-                    revision_uid: rev_uid.to_string(),
-                    status: DecisionStatus::Rejected,
-                    resolved_settlement_ids: vec![r_id.clone(), p_id.clone()],
-                    detail: Some(format!(
-                        "incompatible currencies: refund {} vs purchase {}",
-                        r_stl.amount.currency, p_stl.amount.currency
-                    )),
-                },
-            );
-            issues.push(make_issue(
-                IssueKind::CurrencyMismatchRefund,
-                format!(
-                    "manual refund link '{rev_uid}' rejected: refund currency {} != purchase currency {}",
-                    r_stl.amount.currency, p_stl.amount.currency
-                ),
-                vec![rev_uid.to_string()],
-                vec![r_id, p_id],
-                Some(r_stl.amount.currency.clone()),
-                None,
-                None,
-            ));
-            continue;
-        }
-
-        let alloc_minor = amount_minor.unwrap_or(r_stl.amount.minor);
-        if alloc_minor <= 0 {
-            decision_outcomes.insert(
-                rev_uid.to_string(),
-                DecisionOutcome {
-                    revision_uid: rev_uid.to_string(),
-                    status: DecisionStatus::Rejected,
-                    resolved_settlement_ids: vec![r_id.clone(), p_id.clone()],
-                    detail: Some(
-                        "refund allocation magnitude must be strictly positive".to_string(),
-                    ),
-                },
-            );
-            issues.push(make_issue(
-                IssueKind::InvalidAmount,
-                format!(
-                    "manual refund link '{rev_uid}' rejected: non-positive amount {alloc_minor}"
-                ),
-                vec![rev_uid.to_string()],
-                vec![r_id, p_id],
-                Some(r_stl.amount.currency.clone()),
-                None,
-                Some(alloc_minor),
-            ));
-            continue;
-        }
-
-        let cur_p = purchase_allocated[&p_id];
-        let cur_r = refund_allocated[&r_id];
-        let new_p = checked_add_i64(cur_p, alloc_minor, "manual refund purchase limit")?;
-        let new_r = checked_add_i64(cur_r, alloc_minor, "manual refund source limit")?;
-
-        if new_p > p_stl.amount.minor {
-            let excess = checked_sub_i64(new_p, p_stl.amount.minor, "manual refund excess")?;
-            decision_outcomes.insert(
-                rev_uid.to_string(),
-                DecisionOutcome {
-                    revision_uid: rev_uid.to_string(),
-                    status: DecisionStatus::Rejected,
-                    resolved_settlement_ids: vec![r_id.clone(), p_id.clone()],
-                    detail: Some(format!(
-                        "allocation of {alloc_minor} exceeds purchase limit {} (already allocated {}, excess {excess})",
-                        p_stl.amount.minor, cur_p
-                    )),
-                },
-            );
-            issues.push(make_issue(
-                IssueKind::ExcessRefundAllocation,
-                format!(
-                    "manual refund link '{rev_uid}' rejected: cumulative allocation {new_p} exceeds purchase limit {} {}",
-                    p_stl.amount.minor, p_stl.amount.currency
-                ),
-                vec![rev_uid.to_string()],
-                vec![r_id, p_id],
-                Some(p_stl.amount.currency.clone()),
-                Some(p_stl.amount.minor),
-                Some(new_p),
-            ));
-            continue;
-        }
-        if new_r > r_stl.amount.minor {
-            let excess = checked_sub_i64(new_r, r_stl.amount.minor, "manual refund own excess")?;
-            decision_outcomes.insert(
-                rev_uid.to_string(),
-                DecisionOutcome {
-                    revision_uid: rev_uid.to_string(),
-                    status: DecisionStatus::Rejected,
-                    resolved_settlement_ids: vec![r_id.clone(), p_id.clone()],
-                    detail: Some(format!(
-                        "allocation of {alloc_minor} exceeds refund amount {} (already allocated {}, excess {excess})",
-                        r_stl.amount.minor, cur_r
-                    )),
-                },
-            );
-            issues.push(make_issue(
-                IssueKind::ExcessRefundAllocation,
-                format!(
-                    "manual refund link '{rev_uid}' rejected: cumulative allocation {new_r} exceeds refund amount {} {}",
-                    r_stl.amount.minor, r_stl.amount.currency
-                ),
-                vec![rev_uid.to_string()],
-                vec![r_id, p_id],
-                Some(r_stl.amount.currency.clone()),
-                Some(r_stl.amount.minor),
-                Some(new_r),
-            ));
-            continue;
-        }
-
-        purchase_allocated.insert(p_id.clone(), new_p);
-        refund_allocated.insert(r_id.clone(), new_r);
-
-        let alloc_id = deterministic_id(
-            "alloc",
-            "wx-db:ledger:v2:allocation:manual",
-            &[rev_uid, &r_id, &p_id, &alloc_minor.to_string()],
-        );
-        raw_allocations.push(RawAllocation {
-            id: alloc_id,
-            refund_settlement_id: r_id.clone(),
-            purchase_settlement_id: p_id.clone(),
-            allocated: Money {
-                currency: r_stl.amount.currency.clone(),
-                scale: r_stl.amount.scale,
-                minor: alloc_minor,
-            },
-            source: AllocationSource::ManualRevision {
-                revision_uid: rev_uid.to_string(),
-            },
-        });
-
-        decision_outcomes.insert(
-            rev_uid.to_string(),
-            DecisionOutcome {
-                revision_uid: rev_uid.to_string(),
-                status: DecisionStatus::Applied,
-                resolved_settlement_ids: vec![r_id, p_id],
-                detail: Some(format!("allocated {alloc_minor} minor units")),
-            },
-        );
-    }
-
-    // Phase 6b: Automatic deterministic matching for confirmed refunds without manual allocation.
     let confirmed_purchases: Vec<&Settlement> = settlements_by_id
         .values()
         .filter(|s| s.status == SettlementStatus::Confirmed && s.tx_kind == TxKind::Expense)
@@ -1082,32 +279,16 @@ pub fn reconcile(observations: &[Observation]) -> Result<Report> {
         .filter(|s| s.status == SettlementStatus::Confirmed && s.tx_kind == TxKind::Refund)
         .collect();
 
+    for p in &confirmed_purchases {
+        purchase_allocated.insert(p.id.clone(), 0);
+    }
+
     // Group single-candidate automatic requests by purchase_id to enforce cumulative limits
     // without arrival-order bias.
     let mut auto_requests_by_purchase: BTreeMap<String, Vec<(&Settlement, ScopedId)>> =
         BTreeMap::new();
 
     for refund in &confirmed_refunds {
-        let already = refund_allocated[&refund.id];
-        if already >= refund.amount.minor {
-            continue;
-        }
-        // If partially allocated by manual revision, leave remaining unallocated explicitly pending.
-        if already > 0 {
-            let unallocated = checked_sub_i64(refund.amount.minor, already, "refund remaining")?;
-            pending_refund_allocations.push(PendingRefundAllocation {
-                refund_settlement_id: refund.id.clone(),
-                refund_amount: refund.amount.clone(),
-                unallocated_minor: unallocated,
-                status: PendingRefundStatus::PendingPurchase,
-                candidate_purchase_ids: vec![],
-                reason:
-                    "refund partially allocated via manual revision; remainder awaits allocation"
-                        .to_string(),
-            });
-            continue;
-        }
-
         let hard_matches = find_hard_purchase_candidates(refund, &confirmed_purchases);
 
         match hard_matches.len() {
@@ -1174,7 +355,7 @@ pub fn reconcile(observations: &[Observation]) -> Result<Report> {
                 }
             }
             _ => {
-                // Ambiguous: multiple confirmed purchases matched! Never pick by arrival order.
+                // Ambiguous: multiple confirmed purchases matched; never pick by arrival order.
                 let mut cand_ids: Vec<String> =
                     hard_matches.iter().map(|(p, _)| p.id.clone()).collect();
                 cand_ids.sort();
@@ -1212,7 +393,7 @@ pub fn reconcile(observations: &[Observation]) -> Result<Report> {
                 issues.push(make_issue(
                     IssueKind::AmbiguousRefundTarget,
                     format!(
-                        "confirmed refund '{}' ({}) matched multiple purchases; requires explicit manual LinkRefund",
+                        "confirmed refund '{}' ({}) matched multiple purchases",
                         refund.id, refund.amount
                     ),
                     refund.supporting_observation_uids.clone(),
@@ -1229,9 +410,7 @@ pub fn reconcile(observations: &[Observation]) -> Result<Report> {
     for (p_id, mut group) in auto_requests_by_purchase {
         group.sort_by(|(a, _), (b, _)| a.id.cmp(&b.id));
         let p_stl = &settlements_by_id[&p_id];
-        let already = purchase_allocated[&p_id];
-        let remaining_limit =
-            checked_sub_i64(p_stl.amount.minor, already, "purchase remaining limit")?;
+        let limit = p_stl.amount.minor;
 
         let mut requested_total = 0_i64;
         for (r_stl, _) in &group {
@@ -1242,11 +421,10 @@ pub fn reconcile(observations: &[Observation]) -> Result<Report> {
             )?;
         }
 
-        if requested_total <= remaining_limit {
-            let mut running = already;
+        if requested_total <= limit {
+            let mut running = 0_i64;
             for (r_stl, via) in group {
                 running = checked_add_i64(running, r_stl.amount.minor, "apply automatic refund")?;
-                refund_allocated.insert(r_stl.id.clone(), r_stl.amount.minor);
                 let alloc_id = deterministic_id(
                     "alloc",
                     "wx-db:ledger:v2:allocation:auto",
@@ -1262,8 +440,8 @@ pub fn reconcile(observations: &[Observation]) -> Result<Report> {
             }
             purchase_allocated.insert(p_id.clone(), running);
         } else {
-            // Reject over-limit automatic batch deterministically with zero arrival-order bias!
-            let excess = checked_sub_i64(requested_total, remaining_limit, "excess refund")?;
+            // Reject over-limit automatic batch deterministically with zero arrival-order bias.
+            let excess = checked_sub_i64(requested_total, limit, "excess refund")?;
             let mut involved_stls = vec![p_id.clone()];
             let mut involved_obs: BTreeSet<String> =
                 p_stl.supporting_observation_uids.iter().cloned().collect();
@@ -1278,7 +456,7 @@ pub fn reconcile(observations: &[Observation]) -> Result<Report> {
                     status: PendingRefundStatus::ExcessRejected,
                     candidate_purchase_ids: vec![p_id.clone()],
                     reason: format!(
-                        "cumulative requested refunds ({requested_total}) exceed remaining purchase limit ({remaining_limit}) by {excess} minor units"
+                        "cumulative requested refunds ({requested_total}) exceed remaining purchase limit ({limit}) by {excess} minor units"
                     ),
                 });
             }
@@ -1290,14 +468,14 @@ pub fn reconcile(observations: &[Observation]) -> Result<Report> {
                     p_id,
                     requested_total,
                     p_stl.amount.currency,
-                    remaining_limit,
+                    limit,
                     p_stl.amount.currency,
                     excess
                 ),
                 involved_obs.into_iter().collect(),
                 involved_stls,
                 Some(p_stl.amount.currency.clone()),
-                Some(remaining_limit),
+                Some(limit),
                 Some(requested_total),
             ));
         }
@@ -1350,7 +528,7 @@ pub fn reconcile(observations: &[Observation]) -> Result<Report> {
     }
 
     // -------------------------------------------------------------------------
-    // Step 7: Generate balanced double-entry journal entries & per-currency totals
+    // Step 6: Generate balanced double-entry journal entries & per-currency totals
     // -------------------------------------------------------------------------
     let mut confirmed_settlements: Vec<Settlement> = Vec::new();
     let mut non_confirmed_settlements: Vec<Settlement> = Vec::new();
@@ -1378,136 +556,9 @@ pub fn reconcile(observations: &[Observation]) -> Result<Report> {
         journal_entries.push(entry);
     }
 
-    // Process active ManualRevision::PostAdjustment commands.
-    for &(rev_uid, rev) in &active_revisions {
-        let ManualRevisionOp::PostAdjustment {
-            description,
-            occurred_at,
-            source_tz_offset,
-            postings,
-        } = &rev.op
-        else {
-            continue;
-        };
-
-        if postings.is_empty() {
-            decision_outcomes.insert(
-                rev_uid.to_string(),
-                DecisionOutcome {
-                    revision_uid: rev_uid.to_string(),
-                    status: DecisionStatus::Rejected,
-                    resolved_settlement_ids: vec![],
-                    detail: Some(
-                        "manual adjustment must contain at least two postings".to_string(),
-                    ),
-                },
-            );
-            issues.push(make_issue(
-                IssueKind::UnbalancedManualEntry,
-                format!("manual adjustment '{rev_uid}' rejected: empty postings"),
-                vec![rev_uid.to_string()],
-                vec![],
-                None,
-                None,
-                None,
-            ));
-            continue;
-        }
-
-        let mut valid_money = true;
-        for p in postings {
-            if let Err(err) = p.amount.validate() {
-                valid_money = false;
-                decision_outcomes.insert(
-                    rev_uid.to_string(),
-                    DecisionOutcome {
-                        revision_uid: rev_uid.to_string(),
-                        status: DecisionStatus::Rejected,
-                        resolved_settlement_ids: vec![],
-                        detail: Some(format!("invalid money in manual posting: {err}")),
-                    },
-                );
-                issues.push(make_issue(
-                    IssueKind::InvalidAmount,
-                    format!("manual adjustment '{rev_uid}' rejected: {err}"),
-                    vec![rev_uid.to_string()],
-                    vec![],
-                    Some(p.amount.currency.clone()),
-                    None,
-                    Some(p.amount.minor),
-                ));
-                break;
-            }
-        }
-        if !valid_money {
-            continue;
-        }
-
-        let balance_by_currency = compute_posting_balance(postings)?;
-        let unbalanced: Vec<(&String, &i64)> = balance_by_currency
-            .iter()
-            .filter(|(_, &sum)| sum != 0)
-            .collect();
-
-        if !unbalanced.is_empty() {
-            let summary_str: Vec<String> = unbalanced
-                .iter()
-                .map(|(cur, sum)| format!("{cur}={sum}"))
-                .collect();
-            decision_outcomes.insert(
-                rev_uid.to_string(),
-                DecisionOutcome {
-                    revision_uid: rev_uid.to_string(),
-                    status: DecisionStatus::Rejected,
-                    resolved_settlement_ids: vec![],
-                    detail: Some(format!(
-                        "unbalanced manual adjustment rejected (never auto-balanced): {}",
-                        summary_str.join(", ")
-                    )),
-                },
-            );
-            issues.push(make_issue(
-                IssueKind::UnbalancedManualEntry,
-                format!(
-                    "manual adjustment '{rev_uid}' rejected: postings do not balance to zero ({})",
-                    summary_str.join(", ")
-                ),
-                vec![rev_uid.to_string()],
-                vec![],
-                unbalanced.first().map(|(c, _)| (*c).clone()),
-                Some(0),
-                unbalanced.first().map(|(_, s)| **s),
-            ));
-            continue;
-        }
-
-        let je_id = deterministic_id("je", "wx-db:ledger:v2:journal:adjustment", &[rev_uid]);
-        journal_entries.push(JournalEntry {
-            id: je_id,
-            settlement_id: None,
-            occurred_at: Some(*occurred_at),
-            source_tz_offset: *source_tz_offset,
-            description: description.clone(),
-            supporting_observation_uids: vec![rev_uid.to_string()],
-            applied_revision_uids: vec![rev_uid.to_string()],
-            postings: postings.clone(),
-            balance_by_currency,
-        });
-
-        decision_outcomes.insert(
-            rev_uid.to_string(),
-            DecisionOutcome {
-                revision_uid: rev_uid.to_string(),
-                status: DecisionStatus::Applied,
-                resolved_settlement_ids: vec![],
-                detail: Some("balanced manual adjustment posted".to_string()),
-            },
-        );
-    }
-
     journal_entries.sort_by(|a, b| (a.occurred_at, &a.id).cmp(&(b.occurred_at, &b.id)));
 
-    // Compute per-currency totals and journal balance checks (strictly separated by currency!).
+    // Compute per-currency totals and journal balance checks (strictly separated by currency).
     let mut totals_by_currency: BTreeMap<String, CurrencySummary> = BTreeMap::new();
 
     for s in &confirmed_settlements {
@@ -1568,13 +619,6 @@ pub fn reconcile(observations: &[Observation]) -> Result<Report> {
         if let Some(ref f) = s.fee {
             entry.confirmed_fee_minor =
                 checked_add_i64(entry.confirmed_fee_minor, f.minor, "confirmed fee sum")?;
-        }
-        if let Some(ref fx) = s.fx_leg {
-            ensure_currency_summary(
-                &mut totals_by_currency,
-                &fx.target_amount.currency,
-                fx.target_amount.scale,
-            );
         }
     }
 
@@ -1638,7 +682,7 @@ pub fn reconcile(observations: &[Observation]) -> Result<Report> {
     let balance_verified = all_entries_balanced && all_currencies_balanced;
 
     // -------------------------------------------------------------------------
-    // Step 8: Statement control total verification
+    // Step 7: Statement control total verification
     // -------------------------------------------------------------------------
     let mut statement_controls: Vec<StatementControlReport> = Vec::new();
     for (file_id, ctrl) in &statement_controls_by_file {
@@ -1671,8 +715,6 @@ pub fn reconcile(observations: &[Observation]) -> Result<Report> {
         .sort_by(|a, b| (&a.locator, &a.observation_uid).cmp(&(&b.locator, &b.observation_uid)));
     issues.sort_by(|a, b| (a.kind, &a.id).cmp(&(b.kind, &b.id)));
     issues.dedup_by(|a, b| a.id == b.id);
-
-    let decisions: Vec<DecisionOutcome> = decision_outcomes.into_values().collect();
 
     let pending_settlements = non_confirmed_settlements
         .iter()
@@ -1718,15 +760,12 @@ pub fn reconcile(observations: &[Observation]) -> Result<Report> {
         journal_entries,
         totals_by_currency,
         balance_verified,
-        decisions,
         parse_issues,
         statement_controls,
         issues,
         stats,
     })
 }
-
-type CategoryOverride = (String, Option<String>, Vec<String>);
 
 struct RawAllocation {
     id: String,
@@ -1784,81 +823,8 @@ fn validate_observation_money(obs: &Observation) -> Result<(), String> {
             ));
         }
     }
-    if let Some(ref fx) = obs.fx_leg {
-        fx.target_amount
-            .validate()
-            .map_err(|e| format!("observation '{}' invalid fx target amount: {e}", obs.uid))?;
-        if fx.target_amount.minor <= 0 {
-            return Err(format!(
-                "observation '{}' fx target amount must be positive",
-                obs.uid
-            ));
-        }
-    }
     Ok(())
 }
-
-fn resolve_anchor_to_obs(
-    anchor: &AnchorRef,
-    valid_financial: &BTreeMap<String, &Observation>,
-) -> BTreeSet<String> {
-    let mut hits = BTreeSet::new();
-    match anchor {
-        AnchorRef::ObservationUid(uid) => {
-            if valid_financial.contains_key(uid) {
-                hits.insert(uid.clone());
-            }
-        }
-        AnchorRef::ScopedId(target_sid) => {
-            for (uid, obs) in valid_financial {
-                if obs.identifiers.iter().any(|sid| sid == target_sid) {
-                    hits.insert(uid.clone());
-                }
-            }
-        }
-        AnchorRef::SourceLocator(target_loc) => {
-            for (uid, obs) in valid_financial {
-                if obs.locator.as_ref() == Some(target_loc) {
-                    hits.insert(uid.clone());
-                }
-            }
-        }
-    }
-    hits
-}
-
-fn resolve_anchor_to_settlements(
-    anchor: &AnchorRef,
-    valid_financial: &BTreeMap<String, &Observation>,
-    obs_to_settlement: &BTreeMap<String, String>,
-) -> BTreeSet<String> {
-    resolve_anchor_to_obs(anchor, valid_financial)
-        .into_iter()
-        .filter_map(|uid| obs_to_settlement.get(&uid).cloned())
-        .collect()
-}
-
-fn split_forbids_merge(split_groups: &[BTreeSet<String>], merge_set: &BTreeSet<String>) -> bool {
-    let mut matched_groups = 0usize;
-    for group in split_groups {
-        if group.iter().any(|u| merge_set.contains(u)) {
-            matched_groups += 1;
-            if matched_groups >= 2 {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn ordered_pair(a: &str, b: &str) -> (String, String) {
-    if a <= b {
-        (a.to_string(), b.to_string())
-    } else {
-        (b.to_string(), a.to_string())
-    }
-}
-
 
 fn make_issue(
     kind: IssueKind,

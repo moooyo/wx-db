@@ -31,20 +31,18 @@ pub(super) fn has_conflicting_authoritative_ids(a: &Observation, b: &Observation
     false
 }
 
-pub(super) fn compute_settlement_id(comp_obs: &[&Observation], was_split: bool) -> String {
-    if !was_split {
-        let mut auth_keys: Vec<String> = comp_obs
-            .iter()
-            .flat_map(|o| o.identifiers.iter())
-            .filter(|sid| sid.is_authoritative() && !sid.value.is_empty())
-            .map(ScopedId::canonical_key)
-            .collect();
-        auth_keys.sort();
-        auth_keys.dedup();
-        if !auth_keys.is_empty() {
-            let refs: Vec<&str> = auth_keys.iter().map(String::as_str).collect();
-            return deterministic_id("stl", "wx-db:ledger:v2:settlement:auth_id", &refs);
-        }
+pub(super) fn compute_settlement_id(comp_obs: &[&Observation]) -> String {
+    let mut auth_keys: Vec<String> = comp_obs
+        .iter()
+        .flat_map(|o| o.identifiers.iter())
+        .filter(|sid| sid.is_authoritative() && !sid.value.is_empty())
+        .map(ScopedId::canonical_key)
+        .collect();
+    auth_keys.sort();
+    auth_keys.dedup();
+    if !auth_keys.is_empty() {
+        let refs: Vec<&str> = auth_keys.iter().map(String::as_str).collect();
+        return deterministic_id("stl", "wx-db:ledger:v2:settlement:auth_id", &refs);
     }
 
     let mut uids: Vec<&str> = comp_obs.iter().map(|o| o.uid.as_str()).collect();
@@ -53,15 +51,9 @@ pub(super) fn compute_settlement_id(comp_obs: &[&Observation], was_split: bool) 
     deterministic_id("stl", "wx-db:ledger:v2:settlement:obs", &uids)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn build_settlement(
     settlement_id: &str,
     comp_obs: &[&Observation],
-    chosen_override: Option<&Observation>,
-    confirm_revs: &[String],
-    category_revs: Option<&Vec<CategoryOverride>>,
-    applied_revision_uids: &mut Vec<String>,
-    decision_outcomes: &mut BTreeMap<String, DecisionOutcome>,
     issues: &mut Vec<Issue>,
 ) -> Settlement {
     let supporting_observation_uids: Vec<String> = comp_obs.iter().map(|o| o.uid.clone()).collect();
@@ -95,71 +87,8 @@ pub(super) fn build_settlement(
         comp_obs
     };
 
-    let (status, rep_obs) = if let Some(chosen) = chosen_override {
-        let st = match chosen.status {
-            ObservationStatus::Confirmed => SettlementStatus::Confirmed,
-            ObservationStatus::Pending => SettlementStatus::Pending,
-            ObservationStatus::Failed => SettlementStatus::Failed,
-            ObservationStatus::Unconfirmed | ObservationStatus::Unparseable => {
-                SettlementStatus::Unconfirmed
-            }
-        };
-        (st, chosen)
-    } else {
-        evaluate_cluster_evidence(settlement_id, preferred, has_authoritative, issues)
-    };
-
-    // Apply ConfirmCandidate revisions if present.
-    let mut final_status = status;
-    if !confirm_revs.is_empty() {
-        match final_status {
-            SettlementStatus::Unconfirmed | SettlementStatus::Pending => {
-                final_status = SettlementStatus::Confirmed;
-                for rev_uid in confirm_revs {
-                    applied_revision_uids.push(rev_uid.clone());
-                    decision_outcomes.insert(
-                        rev_uid.clone(),
-                        DecisionOutcome {
-                            revision_uid: rev_uid.clone(),
-                            status: DecisionStatus::Applied,
-                            resolved_settlement_ids: vec![settlement_id.to_string()],
-                            detail: Some("candidate explicitly confirmed by owner".to_string()),
-                        },
-                    );
-                }
-            }
-            SettlementStatus::Confirmed => {
-                for rev_uid in confirm_revs {
-                    applied_revision_uids.push(rev_uid.clone());
-                    decision_outcomes.insert(
-                        rev_uid.clone(),
-                        DecisionOutcome {
-                            revision_uid: rev_uid.clone(),
-                            status: DecisionStatus::Applied,
-                            resolved_settlement_ids: vec![settlement_id.to_string()],
-                            detail: Some("settlement already confirmed".to_string()),
-                        },
-                    );
-                }
-            }
-            SettlementStatus::Failed | SettlementStatus::Disputed => {
-                for rev_uid in confirm_revs {
-                    decision_outcomes.insert(
-                        rev_uid.clone(),
-                        DecisionOutcome {
-                            revision_uid: rev_uid.clone(),
-                            status: DecisionStatus::Rejected,
-                            resolved_settlement_ids: vec![settlement_id.to_string()],
-                            detail: Some(
-                                "ConfirmCandidate cannot override a failed or disputed settlement; use ResolveConflict"
-                                    .to_string(),
-                            ),
-                        },
-                    );
-                }
-            }
-        }
-    }
+    let (final_status, rep_obs) =
+        evaluate_cluster_evidence(settlement_id, preferred, has_authoritative, issues);
 
     if final_status == SettlementStatus::Unconfirmed {
         issues.push(make_issue(
@@ -209,13 +138,8 @@ pub(super) fn build_settlement(
         .fee
         .clone()
         .or_else(|| preferred.iter().find_map(|o| o.fee.clone()));
-    let fx_leg = rep_obs
-        .fx_leg
-        .clone()
-        .or_else(|| preferred.iter().find_map(|o| o.fx_leg.clone()));
 
-    // Default category/tags from observations, then apply owner SetCategory overrides.
-    let mut category = preferred
+    let category = preferred
         .iter()
         .find_map(|o| o.category.clone())
         .or_else(|| comp_obs.iter().find_map(|o| o.category.clone()));
@@ -225,59 +149,6 @@ pub(super) fn build_settlement(
         .collect();
     tags.sort();
     tags.dedup();
-
-    if let Some(cat_list) = category_revs {
-        let distinct_targets: BTreeSet<(&Option<String>, &Vec<String>)> =
-            cat_list.iter().map(|(_, c, t)| (c, t)).collect();
-        if distinct_targets.len() > 1 {
-            for (rev_uid, _, _) in cat_list {
-                decision_outcomes.insert(
-                    rev_uid.clone(),
-                    DecisionOutcome {
-                        revision_uid: rev_uid.clone(),
-                        status: DecisionStatus::Conflict,
-                        resolved_settlement_ids: vec![settlement_id.to_string()],
-                        detail: Some(
-                            "contradictory SetCategory revisions on same settlement without explicit supersession"
-                                .to_string(),
-                        ),
-                    },
-                );
-                issues.push(make_issue(
-                    IssueKind::ConflictingDecision,
-                    format!(
-                        "contradictory SetCategory revision '{rev_uid}' on settlement '{settlement_id}'"
-                    ),
-                    vec![rev_uid.clone()],
-                    vec![settlement_id.to_string()],
-                    None,
-                    None,
-                    None,
-                ));
-            }
-        } else if let Some((_, chosen_cat, chosen_tags)) = cat_list.first() {
-            category = chosen_cat.clone();
-            tags = chosen_tags.clone();
-            for (rev_uid, _, _) in cat_list {
-                applied_revision_uids.push(rev_uid.clone());
-                decision_outcomes.insert(
-                    rev_uid.clone(),
-                    DecisionOutcome {
-                        revision_uid: rev_uid.clone(),
-                        status: DecisionStatus::Applied,
-                        resolved_settlement_ids: vec![settlement_id.to_string()],
-                        detail: Some(match chosen_cat {
-                            Some(c) => format!("category set to '{c}'"),
-                            None => "category explicitly cleared".to_string(),
-                        }),
-                    },
-                );
-            }
-        }
-    }
-
-    applied_revision_uids.sort();
-    applied_revision_uids.dedup();
 
     Settlement {
         id: settlement_id.to_string(),
@@ -289,7 +160,6 @@ pub(super) fn build_settlement(
         amount: rep_obs.amount.clone().unwrap(),
         discount,
         fee,
-        fx_leg,
         counterparty,
         description,
         pay_method,
@@ -298,7 +168,6 @@ pub(super) fn build_settlement(
         remark,
         identifiers,
         supporting_observation_uids,
-        applied_revision_uids: applied_revision_uids.clone(),
         status_history,
     }
 }
@@ -375,7 +244,7 @@ pub(super) fn evaluate_cluster_evidence<'a>(
             issues.push(make_issue(
                 IssueKind::AmountContradiction,
                 format!(
-                    "settlement '{settlement_id}' has contradictory confirmed observations (amounts/kinds differ); requires ResolveConflict"
+                    "settlement '{settlement_id}' has contradictory confirmed observations (amounts/kinds differ)"
                 ),
                 all_uids,
                 vec![settlement_id.to_string()],
@@ -387,7 +256,7 @@ pub(super) fn evaluate_cluster_evidence<'a>(
         }
 
         if !has_authoritative {
-            // Contextual-only observations cannot auto-confirm without owner ConfirmCandidate.
+            // Contextual-only observations cannot auto-confirm.
             return (SettlementStatus::Unconfirmed, rep);
         }
 

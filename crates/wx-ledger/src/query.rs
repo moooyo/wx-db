@@ -192,11 +192,8 @@ impl Report {
                 false
             }
         });
-        r.journal_entries.retain(|je| {
-            je.settlement_id
-                .as_deref()
-                .is_some_and(|sid| keep_ids.contains(sid))
-        });
+        r.journal_entries
+            .retain(|je| keep_ids.contains(&je.settlement_id));
         r
     }
 }

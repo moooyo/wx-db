@@ -4,18 +4,25 @@ for `wx-db enrich --endpoint`.
 
 Features:
 - Persistent `whisper-server` child process (keeps model resident in GPU/RAM with zero cold-start
-  reload per request), with Simplified Chinese punctuation prompt support and fallback to `whisper-cli`.
-- Thread-safe pool of RapidOCR v3 workers (PP-OCRv6 SMALL on ONNX Runtime by default,
-  configurable via `OCR_VERSION`) with explicit ONNX Runtime intra/inter op thread limits.
+  reload per request) with persistent HTTP/1.1 connection reuse, Simplified Chinese punctuation
+  prompt support, and fallback to `whisper-cli`.
+- Shared thread-safe RapidOCR v3 engine(s) (PP-OCRv6 SMALL on ONNX Runtime by default,
+  configurable via `OCR_VERSION` and `OCR_INSTANCES`, defaulting to 1 instance) bounded by a
+  concurrency semaphore (`OCR_CONCURRENCY`), cutting OCR model RAM usage by ~90%.
+- Bounded `ThreadPoolExecutor` HTTP/1.1 server with keep-alive socket timeouts and graceful
+  `SIGTERM`/`SIGINT` shutdown so PID 1 cleans up `whisper-server` reliably.
 """
 
 import atexit
+from concurrent.futures import ThreadPoolExecutor
 import http.client
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
+import itertools
 import json
 import logging
 import os
-import queue
+import signal
 import socket
 import subprocess
 import sys
@@ -23,7 +30,6 @@ import tempfile
 import threading
 import time
 import uuid
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cv2
 import numpy as np
@@ -59,20 +65,32 @@ WHISPER_PROMPT = os.environ.get(
 )
 
 OCR_VERSION_STR = os.environ.get("OCR_VERSION", "PP-OCRv6").strip()
-OCR_WORKERS = max(1, int(os.environ.get("OCR_WORKERS", "10")))
+OCR_CONCURRENCY = max(
+    1, int(os.environ.get("OCR_CONCURRENCY", os.environ.get("OCR_WORKERS", "10")))
+)
+OCR_INSTANCES = max(1, int(os.environ.get("OCR_INSTANCES", "1")))
 OCR_INTRA_THREADS = max(1, int(os.environ.get("OCR_INTRA_THREADS", "1")))
 OCR_MAX_SIDE = max(0, int(os.environ.get("OCR_MAX_SIDE", "2560")))
 OCR_PREWARM = os.environ.get("OCR_PREWARM", "1") != "0"
 
+HTTP_MAX_WORKERS = max(
+    4, int(os.environ.get("HTTP_MAX_WORKERS", str(max(16, OCR_CONCURRENCY + 8))))
+)
+HTTP_KEEPALIVE_TIMEOUT = max(1.0, float(os.environ.get("HTTP_KEEPALIVE_TIMEOUT", "30")))
+
 BIND_ADDR = os.environ.get("ENRICH_BIND", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8788"))
 
-_ocr_pool_lock = threading.Lock()
-_ocr_pool = None
+_ocr_init_lock = threading.Lock()
+_ocr_engines = None
+_ocr_semaphore = threading.Semaphore(OCR_CONCURRENCY)
+_ocr_rr_counter = itertools.count()
 
 _whisper_lock = threading.Lock()
 _whisper_infer_lock = threading.Lock()
+_whisper_conn_lock = threading.Lock()
 _whisper_proc = None
+_whisper_conn = None
 
 
 class TransientError(RuntimeError):
@@ -105,28 +123,26 @@ def _build_ocr_engine():
     )
 
 
-def _get_ocr_pool():
-    global _ocr_pool
-    if _ocr_pool is None:
-        with _ocr_pool_lock:
-            if _ocr_pool is None:
-                pool = queue.Queue(maxsize=OCR_WORKERS)
-                for _ in range(OCR_WORKERS):
-                    pool.put(_build_ocr_engine())
-                _ocr_pool = pool
-    return _ocr_pool
+def _get_ocr_engines():
+    global _ocr_engines
+    if _ocr_engines is None:
+        with _ocr_init_lock:
+            if _ocr_engines is None:
+                _ocr_engines = [_build_ocr_engine() for _ in range(OCR_INSTANCES)]
+    return _ocr_engines
 
 
-def _prewarm_ocr_pool():
+def _prewarm_ocr_engines():
     try:
         t0 = time.monotonic()
-        _get_ocr_pool()
+        _get_ocr_engines()
         print(
-            f"ocr pool prewarmed ({OCR_WORKERS} workers in {time.monotonic() - t0:.2f}s)",
+            f"ocr engine prewarmed ({OCR_INSTANCES} instance(s), concurrency={OCR_CONCURRENCY} "
+            f"in {time.monotonic() - t0:.2f}s)",
             flush=True,
         )
     except Exception as exc:
-        print(f"ocr pool prewarm failed: {exc}", file=sys.stderr, flush=True)
+        print(f"ocr engine prewarm failed: {exc}", file=sys.stderr, flush=True)
 
 
 def run_ocr(raw_bytes: bytes) -> dict:
@@ -149,12 +165,10 @@ def run_ocr(raw_bytes: bytes) -> dict:
                 interpolation=cv2.INTER_AREA,
             )
 
-    pool = _get_ocr_pool()
-    engine = pool.get()
-    try:
+    engines = _get_ocr_engines()
+    engine = engines[0] if len(engines) == 1 else engines[next(_ocr_rr_counter) % len(engines)]
+    with _ocr_semaphore:
         res = engine(rgb)
-    finally:
-        pool.put(engine)
 
     txts = getattr(res, "txts", None)
     if not txts:
@@ -180,6 +194,41 @@ def _port_open(host: str, port: int, timeout: float = 0.5) -> bool:
         return False
 
 
+def _close_whisper_conn():
+    global _whisper_conn
+    with _whisper_conn_lock:
+        conn = _whisper_conn
+        _whisper_conn = None
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _take_whisper_conn() -> tuple[http.client.HTTPConnection, bool]:
+    global _whisper_conn
+    with _whisper_conn_lock:
+        conn = _whisper_conn
+        _whisper_conn = None
+    if conn is not None:
+        return conn, True
+    return http.client.HTTPConnection("127.0.0.1", WHISPER_SERVER_PORT, timeout=180), False
+
+
+def _return_whisper_conn(conn: http.client.HTTPConnection):
+    global _whisper_conn
+    replaced = None
+    with _whisper_conn_lock:
+        replaced = _whisper_conn
+        _whisper_conn = conn
+    if replaced is not None:
+        try:
+            replaced.close()
+        except Exception:
+            pass
+
+
 def _ensure_whisper_server() -> bool:
     global _whisper_proc
     if not _can_use_whisper_server():
@@ -187,6 +236,7 @@ def _ensure_whisper_server() -> bool:
     with _whisper_lock:
         if _whisper_proc is not None and _whisper_proc.poll() is None:
             return True
+        _close_whisper_conn()
         cmd = [
             WHISPER_SERVER_BIN,
             "-m",
@@ -235,8 +285,10 @@ def _ensure_whisper_server() -> bool:
 
 def _stop_whisper_server():
     global _whisper_proc
-    proc = _whisper_proc
-    _whisper_proc = None
+    _close_whisper_conn()
+    with _whisper_lock:
+        proc = _whisper_proc
+        _whisper_proc = None
     if proc is not None and proc.poll() is None:
         proc.terminate()
         try:
@@ -292,35 +344,55 @@ def _parse_whisper_server_json(data: dict) -> dict:
 
 def _run_transcribe_server(raw_bytes: bytes) -> dict:
     body, content_type = _encode_multipart(raw_bytes)
+    headers = {
+        "Content-Type": content_type,
+        "Content-Length": str(len(body)),
+        "Connection": "keep-alive",
+    }
     with _whisper_infer_lock:
-        conn = http.client.HTTPConnection("127.0.0.1", WHISPER_SERVER_PORT, timeout=180)
-        try:
-            conn.request(
-                "POST",
-                "/inference",
-                body=body,
-                headers={
-                    "Content-Type": content_type,
-                    "Content-Length": str(len(body)),
-                },
-            )
-            resp = conn.getresponse()
-            payload = resp.read()
-            if resp.status >= 500 or resp.status == 429:
-                raise TransientError(
-                    f"whisper-server HTTP {resp.status}: {payload.decode('utf-8', 'replace')[:300]}"
-                )
-            if resp.status != 200:
-                raise RuntimeError(
-                    f"whisper-server HTTP {resp.status}: {payload.decode('utf-8', 'replace')[:300]}"
-                )
-        except (OSError, TimeoutError, http.client.HTTPException) as exc:
-            # Reset crashed/wedged child so the next retry restarts whisper-server cleanly.
-            with _whisper_lock:
+        payload = None
+        for _ in range(2):
+            conn, reused = _take_whisper_conn()
+            keep_conn = False
+            try:
+                conn.request("POST", "/inference", body=body, headers=headers)
+                resp = conn.getresponse()
+                payload = resp.read()
+                keep_conn = not resp.will_close
+                if resp.status >= 500 or resp.status == 429:
+                    raise TransientError(
+                        f"whisper-server HTTP {resp.status}: {payload.decode('utf-8', 'replace')[:300]}"
+                    )
+                if resp.status != 200:
+                    raise RuntimeError(
+                        f"whisper-server HTTP {resp.status}: {payload.decode('utf-8', 'replace')[:300]}"
+                    )
+                break
+            except (
+                http.client.RemoteDisconnected,
+                http.client.BadStatusLine,
+                BrokenPipeError,
+                ConnectionResetError,
+            ) as exc:
+                keep_conn = False
+                if reused:
+                    # Stale keep-alive socket; retry once on a fresh connection.
+                    continue
                 _stop_whisper_server()
-            raise TransientError(f"whisper-server connection failed: {exc}") from exc
-        finally:
-            conn.close()
+                raise TransientError(f"whisper-server connection failed: {exc}") from exc
+            except (OSError, TimeoutError, http.client.HTTPException) as exc:
+                keep_conn = False
+                # Reset crashed/wedged child so the next retry restarts whisper-server cleanly.
+                _stop_whisper_server()
+                raise TransientError(f"whisper-server connection failed: {exc}") from exc
+            finally:
+                if keep_conn:
+                    _return_whisper_conn(conn)
+                else:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
     return _parse_whisper_server_json(json.loads(payload.decode("utf-8")))
 
 
@@ -366,14 +438,38 @@ def run_transcribe(raw_bytes: bytes) -> dict:
     return _run_transcribe_cli(raw_bytes)
 
 
-class EnrichHTTPServer(ThreadingHTTPServer):
-    daemon_threads = True
+class EnrichHTTPServer(HTTPServer):
     allow_reuse_address = True
     request_queue_size = 128
+
+    def __init__(self, server_address, RequestHandlerClass, max_workers: int = HTTP_MAX_WORKERS):
+        self._executor = ThreadPoolExecutor(
+            max_workers=max_workers, thread_name_prefix="enrich-http"
+        )
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request(self, request, client_address):
+        try:
+            self._executor.submit(self._process_request_thread, request, client_address)
+        except RuntimeError:
+            self.shutdown_request(request)
+
+    def _process_request_thread(self, request, client_address):
+        try:
+            self.finish_request(request, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            self.shutdown_request(request)
+
+    def server_close(self):
+        super().server_close()
+        self._executor.shutdown(wait=True, cancel_futures=False)
 
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = HTTP_KEEPALIVE_TIMEOUT
 
     def log_message(self, fmt, *args):
         pass
@@ -407,8 +503,11 @@ class Handler(BaseHTTPRequestHandler):
                     "whisper_backend": "server" if server_ready else "cli",
                     "ocr_version": OCR_VERSION_STR,
                     "ocr_engine": "onnxruntime",
-                    "ocr_workers": OCR_WORKERS,
+                    "ocr_instances": OCR_INSTANCES,
+                    "ocr_concurrency": OCR_CONCURRENCY,
+                    "ocr_workers": OCR_CONCURRENCY,
                     "ocr_max_side": OCR_MAX_SIDE,
+                    "http_max_workers": HTTP_MAX_WORKERS,
                 },
             )
         else:
@@ -435,22 +534,52 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._send_json(404, {"error": "unknown endpoint"})
         except (TransientError, subprocess.TimeoutExpired) as exc:
-            print(f"wx-db-enrich transient error on {self.path}: {exc}", file=sys.stderr, flush=True)
+            print(
+                f"wx-db-enrich transient error on {self.path}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
             self._send_json(503, {"error": str(exc)[:300]})
         except Exception as exc:
             print(f"wx-db-enrich error on {self.path}: {exc}", file=sys.stderr, flush=True)
             self._send_json(500, {"error": f"processing failed: {exc}"[:300]})
 
 
-if __name__ == "__main__":
+def main():
     if _can_use_whisper_server():
         _ensure_whisper_server()
     if OCR_PREWARM:
-        threading.Thread(target=_prewarm_ocr_pool, name="ocr-prewarm", daemon=True).start()
+        threading.Thread(target=_prewarm_ocr_engines, name="ocr-prewarm", daemon=True).start()
+
+    server = EnrichHTTPServer((BIND_ADDR, PORT), Handler, max_workers=HTTP_MAX_WORKERS)
+    shutdown_started = threading.Event()
+
+    def _handle_shutdown_signal(signum, _frame):
+        if shutdown_started.is_set():
+            return
+        shutdown_started.set()
+        sig_name = signal.Signals(signum).name
+        print(f"wx-db-enrich received {sig_name}, shutting down gracefully", flush=True)
+        # server.shutdown() must run off the main serve_forever() thread to avoid deadlock.
+        threading.Thread(target=server.shutdown, name="http-shutdown", daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _handle_shutdown_signal)
+    signal.signal(signal.SIGINT, _handle_shutdown_signal)
+
     print(
         f"wx-db-enrich listening on {BIND_ADDR}:{PORT} "
-        f"(ocr={OCR_VERSION_STR}, ocr_workers={OCR_WORKERS}, ocr_intra_threads={OCR_INTRA_THREADS}, "
-        f"ocr_max_side={OCR_MAX_SIDE})",
+        f"(ocr={OCR_VERSION_STR}, ocr_instances={OCR_INSTANCES}, "
+        f"ocr_concurrency={OCR_CONCURRENCY}, ocr_intra_threads={OCR_INTRA_THREADS}, "
+        f"ocr_max_side={OCR_MAX_SIDE}, http_max_workers={HTTP_MAX_WORKERS})",
         flush=True,
     )
-    EnrichHTTPServer((BIND_ADDR, PORT), Handler).serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        _stop_whisper_server()
+        print("wx-db-enrich stopped", flush=True)
+
+
+if __name__ == "__main__":
+    main()

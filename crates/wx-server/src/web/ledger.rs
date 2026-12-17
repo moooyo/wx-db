@@ -49,14 +49,34 @@ impl CachedTransferEntry {
     }
 }
 
+#[cfg(feature = "ledger")]
 pub(super) fn parse_amount_cents(amount: Option<&str>) -> (Option<i64>, String) {
     let Some(raw) = amount.map(str::trim).filter(|s| !s.is_empty()) else {
         return (None, "CNY".to_string());
     };
-    let (currency, rest) = if let Some(s) = raw.strip_prefix('$') {
-        ("USD", s)
-    } else if let Some(s) = raw.strip_prefix("HK$") {
+    match wx_ledger::money::parse_money(raw) {
+        Ok(m) => {
+            let cents = match m.scale {
+                2 => Some(m.minor),
+                0 => m.minor.checked_mul(100),
+                1 => m.minor.checked_mul(10),
+                s => 10_i64.checked_pow((s - 2) as u32).map(|div| m.minor / div),
+            };
+            (cents, m.currency)
+        }
+        Err(_) => (None, "CNY".to_string()),
+    }
+}
+
+#[cfg(not(feature = "ledger"))]
+pub(super) fn parse_amount_cents(amount: Option<&str>) -> (Option<i64>, String) {
+    let Some(raw) = amount.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, "CNY".to_string());
+    };
+    let (currency, rest) = if let Some(s) = raw.strip_prefix("HK$") {
         ("HKD", s)
+    } else if let Some(s) = raw.strip_prefix('$') {
+        ("USD", s)
     } else if let Some(s) = raw.strip_prefix('¥').or_else(|| raw.strip_prefix('￥')) {
         ("CNY", s)
     } else {
@@ -513,3 +533,19 @@ pub(super) async fn api_ledger_export(
 
 // ============================================================================
 // Blobs & Owner Mutations (B-9)
+
+#[cfg(test)]
+mod tests {
+    use super::parse_amount_cents;
+
+    #[test]
+    fn parse_amount_cents_handles_currencies_and_empty_inputs() {
+        assert_eq!(parse_amount_cents(None), (None, "CNY".to_string()));
+        assert_eq!(parse_amount_cents(Some("  ")), (None, "CNY".to_string()));
+        assert_eq!(parse_amount_cents(Some("¥86.00")), (Some(8600), "CNY".to_string()));
+        assert_eq!(parse_amount_cents(Some("￥1,234.5")), (Some(123_450), "CNY".to_string()));
+        assert_eq!(parse_amount_cents(Some("$12.34")), (Some(1234), "USD".to_string()));
+        assert_eq!(parse_amount_cents(Some("HK$50.00")), (Some(5000), "HKD".to_string()));
+        assert_eq!(parse_amount_cents(Some("100")), (Some(10_000), "CNY".to_string()));
+    }
+}

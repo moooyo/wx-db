@@ -1,5 +1,11 @@
 //! Safe, 100%-offline HTML renderer for archived articles (zero external requests).
-use std::{collections::BTreeMap, fmt::Write as _, fs};
+use std::{
+    collections::BTreeMap,
+    fmt::Write as _,
+    fs,
+    io::{Read as _, Write as _},
+    path::PathBuf,
+};
 
 use anyhow::{anyhow, Result};
 use rusqlite::OptionalExtension;
@@ -10,9 +16,69 @@ use crate::{
         extract::{self, NodeKind},
         mhtml,
     },
-    db::ArchiveDb,
+    db::{ArchiveDb, ArchivePaths},
     objects,
 };
+
+const ARTICLE_DOC_DERIVATIVE_SUFFIX: &str = "article-doc.v1.zst";
+const MAX_ARTICLE_DOC_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Content-addressed derivative path for a cached extracted [`extract::Document`] AST:
+/// `views/derivatives/<xx>/<html_sha256>.article-doc.v1.zst`.
+pub(crate) fn article_doc_cache_path(paths: &ArchivePaths, html_sha256: &str) -> Result<PathBuf> {
+    objects::validate_sha256(html_sha256)?;
+    Ok(paths
+        .derivatives_dir()
+        .join(&html_sha256[..2])
+        .join(format!("{html_sha256}.{ARTICLE_DOC_DERIVATIVE_SUFFIX}")))
+}
+
+/// Read a cached extracted [`extract::Document`] AST if present, valid, and matching
+/// [`extract::PARSER_VERSION`].
+pub(crate) fn read_cached_article_doc(
+    paths: &ArchivePaths,
+    html_sha256: &str,
+) -> Option<extract::Document> {
+    let path = article_doc_cache_path(paths, html_sha256).ok()?;
+    let compressed = fs::read(&path).ok()?;
+    let decoder = zstd::stream::read::Decoder::new(compressed.as_slice()).ok()?;
+    let mut raw = Vec::new();
+    decoder
+        .take((MAX_ARTICLE_DOC_CACHE_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() > MAX_ARTICLE_DOC_CACHE_BYTES {
+        return None;
+    }
+    let doc: extract::Document = serde_json::from_slice(&raw).ok()?;
+    if doc.parser_version != extract::PARSER_VERSION {
+        return None;
+    }
+    Some(doc)
+}
+
+/// Atomically persist a zstd-compressed JSON copy of `doc` under
+/// `views/derivatives/<xx>/<html_sha256>.article-doc.v1.zst`.
+pub(crate) fn write_cached_article_doc(
+    paths: &ArchivePaths,
+    html_sha256: &str,
+    doc: &extract::Document,
+) -> Result<PathBuf> {
+    let dst = article_doc_cache_path(paths, html_sha256)?;
+    let json = serde_json::to_vec(doc)?;
+    let compressed = zstd::bulk::compress(&json, 3)?;
+    let parent = dst
+        .parent()
+        .ok_or_else(|| anyhow!("missing derivative shard directory"))?;
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".tmp-article-doc-")
+        .suffix(".zst")
+        .tempfile_in(parent)?;
+    tmp.write_all(&compressed)?;
+    tmp.persist(&dst).map_err(|e| e.error)?;
+    Ok(dst)
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ArticleRefInfo {
@@ -120,19 +186,26 @@ where
         hit
     } else {
         let rendered = if let Some(sha) = &row.html_sha256 {
-            let p = objects::object_path(db.paths(), sha)?;
-            if p.exists() {
-                let raw = fs::read(&p)?;
-                let html = match mhtml::parse_html_only(&raw) {
-                    Ok(html) => html,
-                    Err(_) => raw,
-                };
-                match extract::extract(&html) {
-                    Ok(doc) => render_document_with_stats(&doc, &assets),
-                    Err(_) => (render_fallback_text(&row.body_text), 0),
-                }
+            if let Some(doc) = read_cached_article_doc(db.paths(), sha) {
+                render_document_with_stats(&doc, &assets)
             } else {
-                (render_fallback_text(&row.body_text), 0)
+                let p = objects::object_path(db.paths(), sha)?;
+                if p.exists() {
+                    let raw = fs::read(&p)?;
+                    let html = match mhtml::parse_html_only(&raw) {
+                        Ok(html) => html,
+                        Err(_) => raw,
+                    };
+                    match extract::extract(&html) {
+                        Ok(doc) => {
+                            let _ = write_cached_article_doc(db.paths(), sha, &doc);
+                            render_document_with_stats(&doc, &assets)
+                        }
+                        Err(_) => (render_fallback_text(&row.body_text), 0),
+                    }
+                } else {
+                    (render_fallback_text(&row.body_text), 0)
+                }
             }
         } else {
             (render_fallback_text(&row.body_text), 0)
@@ -329,6 +402,7 @@ pub fn escape_html(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::{ArticleInput, IngestRecord};
 
     #[test]
     fn render_document_rejects_malicious_asset_hash() {
@@ -342,5 +416,73 @@ mod tests {
         let rendered = render_document(&doc, &assets);
         assert!(!rendered.contains("onerror"));
         assert!(rendered.contains("Image unavailable offline"));
+    }
+
+    #[test]
+    fn render_offline_writes_and_reuses_article_doc_derivative_cache() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+        let html = br#"<!DOCTYPE html><html><head><title>Cached AST Test</title></head><body><div id="js_content"><h2>Section One</h2><p>Paragraph from cached AST.</p></div></body></html>"#;
+        let (sha, _) = objects::put_bytes(db.paths(), html)?;
+
+        db.ingest_batch(&[IngestRecord::Article(ArticleInput {
+            canonical_key: "mp:test-cached-ast".to_string(),
+            publisher_id: "pub-1".to_string(),
+            publisher_name: Some("Test Pub".to_string()),
+            title: Some("Cached AST Test".to_string()),
+            author: None,
+            published_ts: None,
+            canonical_url: "https://mp.weixin.qq.com/s/test-cached-ast".to_string(),
+            capture_state: "complete".to_string(),
+            html_sha256: Some(sha.clone()),
+            body_text: "fallback plain text".to_string(),
+            assets: BTreeMap::new(),
+            force: true,
+            ref_msg_key: None,
+            ref_item_index: 0,
+        })])?;
+        let article_id: i64 = db.conn().query_row(
+            "SELECT id FROM articles WHERE canonical_key = 'mp:test-cached-ast'",
+            [],
+            |r| r.get(0),
+        )?;
+
+        let cache_path = article_doc_cache_path(db.paths(), &sha)?;
+        assert!(
+            !cache_path.exists(),
+            "derivative must not exist before first render"
+        );
+
+        // 1. First render parses raw HTML and writes the `.article-doc.v1.zst` derivative.
+        let first = render_offline(&db, article_id)?;
+        assert!(first.safe_html.contains("<h2>Section One</h2>"));
+        assert!(first.safe_html.contains("<p>Paragraph from cached AST.</p>"));
+        assert!(
+            cache_path.is_file(),
+            "first render must populate {}",
+            cache_path.display()
+        );
+
+        // 2. Remove raw object blob to prove subsequent renders read strictly from the cached AST.
+        let obj_path = objects::object_path(db.paths(), &sha)?;
+        fs::remove_file(&obj_path)?;
+        assert!(!obj_path.exists());
+
+        let second = render_offline(&db, article_id)?;
+        assert_eq!(second.safe_html, first.safe_html);
+
+        // 3. Stale parser_version in cache is ignored and refreshed from raw HTML when restored.
+        let mut stale_doc = read_cached_article_doc(db.paths(), &sha).expect("cached doc");
+        stale_doc.parser_version = "stale_parser_v0".to_string();
+        write_cached_article_doc(db.paths(), &sha, &stale_doc)?;
+        assert!(read_cached_article_doc(db.paths(), &sha).is_none());
+
+        objects::put_bytes(db.paths(), html)?;
+        let third = render_offline(&db, article_id)?;
+        assert_eq!(third.safe_html, first.safe_html);
+        let refreshed = read_cached_article_doc(db.paths(), &sha).expect("refreshed doc");
+        assert_eq!(refreshed.parser_version, extract::PARSER_VERSION);
+
+        Ok(())
     }
 }

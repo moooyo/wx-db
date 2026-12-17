@@ -33,7 +33,6 @@
 //!         { "provider": "wechat_pay", "scope": "merchant:Merchant Alpha", "kind": "merchant_order_id", "value": "ORD-SHARED-1" }
 //!       ],
 //!       "supporting_observation_uids": ["obs:..."],
-//!       "applied_revision_uids": [],
 //!       "status_history": [{ "observation_uid": "obs:...", "status": "confirmed", "raw_status": "支付成功", "authoritative_source": true }]
 //!     }
 //!   ],
@@ -65,7 +64,6 @@
 //!     }
 //!   },
 //!   "balance_verified": true,
-//!   "decisions": [],
 //!   "parse_issues": [],
 //!   "statement_controls": [],
 //!   "issues": [],
@@ -89,14 +87,13 @@ mod tests;
 pub use csv::{parse_statement, PARSER_VERSION, WECHAT_CSV_TZ_OFFSET_SECS, WECHAT_PAY_PROVIDER};
 pub use ids::{deterministic_id, merchant_scope, IdKind, ScopedId};
 pub use model::{
-    AllocationSource, AnchorRef, CurrencyBalanceCheck, CurrencySummary, DecisionOutcome,
-    DecisionStatus, Direction, FxLeg, Issue, IssueKind, JournalEntry, ManualRevision,
-    ManualRevisionOp, MatchCandidate, MatchCandidateKind, Observation, ObservationKind,
+    AllocationSource, CurrencyBalanceCheck, CurrencySummary, Direction, Issue, IssueKind,
+    JournalEntry, MatchCandidate, MatchCandidateKind, Observation, ObservationKind,
     ObservationStatus, ParseIssue, ParseIssueCode, ParseIssueRecord, PendingRefundAllocation,
     PendingRefundStatus, Posting, ReconcileStats, RefundAllocation, RejectedMatch,
     RejectedMatchReason, Report, Settlement, SettlementStatus, SourceLocator, StatementControl,
     StatementControlBucket, StatementControlReport, StatusRecord, TxKind,
 };
-pub use money::{currency_scale, format_minor_amount, Money, MoneyError};
+pub use money::{currency_scale, format_minor_amount, parse_money, Money, MoneyError};
 pub use query::{unix_secs_to_month_utc, PeriodSummary};
 pub use reconcile::reconcile;

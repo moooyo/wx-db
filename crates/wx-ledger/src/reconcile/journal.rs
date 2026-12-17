@@ -21,247 +21,192 @@ pub(super) fn build_journal_entry_for_settlement(
 
     let mut postings: Vec<Posting> = Vec::new();
 
-    if let Some(ref fx) = s.fx_leg {
-        // Explicit multi-currency exchange balanced independently per currency via Equity:CurrencyConversion.
-        let total_out = checked_add_i64(net, fee, "fx total outflow")?;
-        let neg_out = total_out
-            .checked_neg()
-            .ok_or_else(|| anyhow!("overflow negating fx outflow"))?;
-        let neg_target = fx
-            .target_amount
-            .minor
-            .checked_neg()
-            .ok_or_else(|| anyhow!("overflow negating fx target"))?;
+    match s.tx_kind {
+        TxKind::Expense => {
+            let gross = checked_add_i64(net, discount, "expense gross")?;
+            let total_out = checked_add_i64(net, fee, "expense asset outflow")?;
+            let neg_out = total_out
+                .checked_neg()
+                .ok_or_else(|| anyhow!("overflow negating expense outflow"))?;
 
-        postings.push(Posting {
-            account: "Equity:CurrencyConversion".to_string(),
-            amount: Money {
-                currency: currency.clone(),
-                scale,
-                minor: net,
-            },
-        });
-        if fee > 0 {
             postings.push(Posting {
-                account: "Expenses:Fees".to_string(),
+                account: format!("Expenses:{category_seg}"),
                 amount: Money {
                     currency: currency.clone(),
                     scale,
-                    minor: fee,
+                    minor: gross,
+                },
+            });
+            if discount > 0 {
+                let neg_disc = discount
+                    .checked_neg()
+                    .ok_or_else(|| anyhow!("overflow negating discount"))?;
+                postings.push(Posting {
+                    account: "Income:Coupons:InstantDiscount".to_string(),
+                    amount: Money {
+                        currency: currency.clone(),
+                        scale,
+                        minor: neg_disc,
+                    },
+                });
+            }
+            if fee > 0 {
+                postings.push(Posting {
+                    account: "Expenses:Fees".to_string(),
+                    amount: Money {
+                        currency: currency.clone(),
+                        scale,
+                        minor: fee,
+                    },
+                });
+            }
+            postings.push(Posting {
+                account: asset,
+                amount: Money {
+                    currency: currency.clone(),
+                    scale,
+                    minor: neg_out,
                 },
             });
         }
-        postings.push(Posting {
-            account: asset,
-            amount: Money {
-                currency: currency.clone(),
-                scale,
-                minor: neg_out,
-            },
-        });
-        postings.push(Posting {
-            account: fx
-                .target_account
-                .clone()
-                .unwrap_or_else(|| format!("Assets:Fx:{}", fx.target_amount.currency)),
-            amount: fx.target_amount.clone(),
-        });
-        postings.push(Posting {
-            account: "Equity:CurrencyConversion".to_string(),
-            amount: Money {
-                currency: fx.target_amount.currency.clone(),
-                scale: fx.target_amount.scale,
-                minor: neg_target,
-            },
-        });
-    } else {
-        match s.tx_kind {
-            TxKind::Expense => {
-                let gross = checked_add_i64(net, discount, "expense gross")?;
-                let total_out = checked_add_i64(net, fee, "expense asset outflow")?;
-                let neg_out = total_out
-                    .checked_neg()
-                    .ok_or_else(|| anyhow!("overflow negating expense outflow"))?;
+        TxKind::Income => {
+            let gross_income = checked_add_i64(net, fee, "income gross")?;
+            let neg_income = gross_income
+                .checked_neg()
+                .ok_or_else(|| anyhow!("overflow negating income"))?;
 
+            postings.push(Posting {
+                account: asset,
+                amount: Money {
+                    currency: currency.clone(),
+                    scale,
+                    minor: net,
+                },
+            });
+            if fee > 0 {
                 postings.push(Posting {
-                    account: format!("Expenses:{category_seg}"),
+                    account: "Expenses:Fees".to_string(),
                     amount: Money {
                         currency: currency.clone(),
                         scale,
-                        minor: gross,
-                    },
-                });
-                if discount > 0 {
-                    let neg_disc = discount
-                        .checked_neg()
-                        .ok_or_else(|| anyhow!("overflow negating discount"))?;
-                    postings.push(Posting {
-                        account: "Income:Coupons:InstantDiscount".to_string(),
-                        amount: Money {
-                            currency: currency.clone(),
-                            scale,
-                            minor: neg_disc,
-                        },
-                    });
-                }
-                if fee > 0 {
-                    postings.push(Posting {
-                        account: "Expenses:Fees".to_string(),
-                        amount: Money {
-                            currency: currency.clone(),
-                            scale,
-                            minor: fee,
-                        },
-                    });
-                }
-                postings.push(Posting {
-                    account: asset,
-                    amount: Money {
-                        currency: currency.clone(),
-                        scale,
-                        minor: neg_out,
+                        minor: fee,
                     },
                 });
             }
-            TxKind::Income => {
-                let gross_income = checked_add_i64(net, fee, "income gross")?;
-                let neg_income = gross_income
-                    .checked_neg()
-                    .ok_or_else(|| anyhow!("overflow negating income"))?;
-
+            postings.push(Posting {
+                account: format!("Income:{category_seg}"),
+                amount: Money {
+                    currency: currency.clone(),
+                    scale,
+                    minor: neg_income,
+                },
+            });
+        }
+        TxKind::Refund => {
+            let neg_net = net
+                .checked_neg()
+                .ok_or_else(|| anyhow!("overflow negating refund"))?;
+            postings.push(Posting {
+                account: asset,
+                amount: Money {
+                    currency: currency.clone(),
+                    scale,
+                    minor: net,
+                },
+            });
+            postings.push(Posting {
+                account: format!("Expenses:{category_seg}"),
+                amount: Money {
+                    currency: currency.clone(),
+                    scale,
+                    minor: neg_net,
+                },
+            });
+        }
+        TxKind::InternalTransfer => {
+            let total_out = checked_add_i64(net, fee, "transfer outflow")?;
+            let neg_out = total_out
+                .checked_neg()
+                .ok_or_else(|| anyhow!("overflow negating transfer"))?;
+            postings.push(Posting {
+                account: "Assets:InternalTransfer".to_string(),
+                amount: Money {
+                    currency: currency.clone(),
+                    scale,
+                    minor: net,
+                },
+            });
+            if fee > 0 {
                 postings.push(Posting {
-                    account: asset,
+                    account: "Expenses:Fees".to_string(),
                     amount: Money {
                         currency: currency.clone(),
                         scale,
-                        minor: net,
-                    },
-                });
-                if fee > 0 {
-                    postings.push(Posting {
-                        account: "Expenses:Fees".to_string(),
-                        amount: Money {
-                            currency: currency.clone(),
-                            scale,
-                            minor: fee,
-                        },
-                    });
-                }
-                postings.push(Posting {
-                    account: format!("Income:{category_seg}"),
-                    amount: Money {
-                        currency: currency.clone(),
-                        scale,
-                        minor: neg_income,
-                    },
-                });
-            }
-            TxKind::Refund => {
-                let neg_net = net
-                    .checked_neg()
-                    .ok_or_else(|| anyhow!("overflow negating refund"))?;
-                postings.push(Posting {
-                    account: asset,
-                    amount: Money {
-                        currency: currency.clone(),
-                        scale,
-                        minor: net,
-                    },
-                });
-                postings.push(Posting {
-                    account: format!("Expenses:{category_seg}"),
-                    amount: Money {
-                        currency: currency.clone(),
-                        scale,
-                        minor: neg_net,
-                    },
-                });
-            }
-            TxKind::InternalTransfer => {
-                let total_out = checked_add_i64(net, fee, "transfer outflow")?;
-                let neg_out = total_out
-                    .checked_neg()
-                    .ok_or_else(|| anyhow!("overflow negating transfer"))?;
-                postings.push(Posting {
-                    account: "Assets:InternalTransfer".to_string(),
-                    amount: Money {
-                        currency: currency.clone(),
-                        scale,
-                        minor: net,
-                    },
-                });
-                if fee > 0 {
-                    postings.push(Posting {
-                        account: "Expenses:Fees".to_string(),
-                        amount: Money {
-                            currency: currency.clone(),
-                            scale,
-                            minor: fee,
-                        },
-                    });
-                }
-                postings.push(Posting {
-                    account: asset,
-                    amount: Money {
-                        currency: currency.clone(),
-                        scale,
-                        minor: neg_out,
+                        minor: fee,
                     },
                 });
             }
-            TxKind::Investment => {
-                let total_out = checked_add_i64(net, fee, "investment outflow")?;
-                let neg_out = total_out
-                    .checked_neg()
-                    .ok_or_else(|| anyhow!("overflow negating investment"))?;
+            postings.push(Posting {
+                account: asset,
+                amount: Money {
+                    currency: currency.clone(),
+                    scale,
+                    minor: neg_out,
+                },
+            });
+        }
+        TxKind::Investment => {
+            let total_out = checked_add_i64(net, fee, "investment outflow")?;
+            let neg_out = total_out
+                .checked_neg()
+                .ok_or_else(|| anyhow!("overflow negating investment"))?;
+            postings.push(Posting {
+                account: "Assets:Investments".to_string(),
+                amount: Money {
+                    currency: currency.clone(),
+                    scale,
+                    minor: net,
+                },
+            });
+            if fee > 0 {
                 postings.push(Posting {
-                    account: "Assets:Investments".to_string(),
+                    account: "Expenses:Fees".to_string(),
                     amount: Money {
                         currency: currency.clone(),
                         scale,
-                        minor: net,
-                    },
-                });
-                if fee > 0 {
-                    postings.push(Posting {
-                        account: "Expenses:Fees".to_string(),
-                        amount: Money {
-                            currency: currency.clone(),
-                            scale,
-                            minor: fee,
-                        },
-                    });
-                }
-                postings.push(Posting {
-                    account: asset,
-                    amount: Money {
-                        currency: currency.clone(),
-                        scale,
-                        minor: neg_out,
-                    },
-                });
-            }
-            TxKind::Reversal => {
-                let neg_net = net
-                    .checked_neg()
-                    .ok_or_else(|| anyhow!("overflow negating reversal"))?;
-                postings.push(Posting {
-                    account: asset,
-                    amount: Money {
-                        currency: currency.clone(),
-                        scale,
-                        minor: net,
-                    },
-                });
-                postings.push(Posting {
-                    account: "Expenses:Reversals".to_string(),
-                    amount: Money {
-                        currency: currency.clone(),
-                        scale,
-                        minor: neg_net,
+                        minor: fee,
                     },
                 });
             }
+            postings.push(Posting {
+                account: asset,
+                amount: Money {
+                    currency: currency.clone(),
+                    scale,
+                    minor: neg_out,
+                },
+            });
+        }
+        TxKind::Reversal => {
+            let neg_net = net
+                .checked_neg()
+                .ok_or_else(|| anyhow!("overflow negating reversal"))?;
+            postings.push(Posting {
+                account: asset,
+                amount: Money {
+                    currency: currency.clone(),
+                    scale,
+                    minor: net,
+                },
+            });
+            postings.push(Posting {
+                account: "Expenses:Reversals".to_string(),
+                amount: Money {
+                    currency: currency.clone(),
+                    scale,
+                    minor: neg_net,
+                },
+            });
         }
     }
 
@@ -275,12 +220,11 @@ pub(super) fn build_journal_entry_for_settlement(
 
     Ok(JournalEntry {
         id: je_id,
-        settlement_id: Some(s.id.clone()),
+        settlement_id: s.id.clone(),
         occurred_at: s.occurred_at,
         source_tz_offset: s.source_tz_offset,
         description,
         supporting_observation_uids: s.supporting_observation_uids.clone(),
-        applied_revision_uids: s.applied_revision_uids.clone(),
         postings,
         balance_by_currency,
     })

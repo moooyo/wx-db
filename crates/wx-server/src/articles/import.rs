@@ -14,6 +14,7 @@ use crate::{
         extract::{self, DocumentKind},
         mhtml,
         push::normalize_article_url,
+        render,
     },
     db::{ArchiveDb, ArticleInput, IngestRecord},
     media_http::is_valid_raster_image,
@@ -127,6 +128,9 @@ pub fn import_bytes(
 
     // Flush container + all newly staged images in a single durability barrier before DB commit.
     tracker.flush(db.paths())?;
+
+    // Best-effort pre-population of the cached extracted Document AST derivative.
+    let _ = render::write_cached_article_doc(db.paths(), &container_sha, &doc);
 
     let capture_state = if missing == 0 { "complete" } else { "partial" };
     let pub_id = publisher_id

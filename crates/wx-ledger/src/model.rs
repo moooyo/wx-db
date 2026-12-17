@@ -1,4 +1,4 @@
-//! Domain types for V2 ledger observations, owner revisions, and reconciliation reports.
+//! Domain types for V2 ledger observations and reconciliation reports.
 //!
 //! All types are pure data structures with deterministic serialization and zero I/O.
 
@@ -18,8 +18,6 @@ pub enum ObservationKind {
     /// A financial observation from a statement, payment receipt, or contextual message.
     #[default]
     Financial,
-    /// An explicit owner decision or manual revision bound to stable anchors.
-    ManualRevision,
     /// File-level statement control totals without an attached row (used when a statement has zero rows).
     StatementControl,
 }
@@ -94,25 +92,6 @@ pub struct SourceLocator {
     pub row_no: usize,
 }
 
-/// Explicit foreign-exchange target leg for a multi-currency conversion settlement.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct FxLeg {
-    /// Settled target amount in destination currency.
-    pub target_amount: Money,
-    /// Optional target asset account name.
-    #[serde(default)]
-    pub target_account: Option<String>,
-    /// Versioned exchange rate string (e.g. `"7.2500"`).
-    pub rate: String,
-    /// Effective date of the rate (e.g. `"2025-03-15"`).
-    pub rate_date: String,
-    /// Rate source identifier (e.g. `"wechat_fx_settlement"`).
-    pub rate_source: String,
-    /// Optional rounding policy label (e.g. `"half_even"`).
-    #[serde(default)]
-    pub rounding_policy: Option<String>,
-}
-
 /// Typed code for a row-level parse failure preserved rather than silently dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -153,85 +132,6 @@ pub struct StatementControl {
     pub declared_neutral: Option<StatementControlBucket>,
 }
 
-/// Stable anchor reference used by owner manual revisions.
-///
-/// Anchors never depend on rebuild-local IDs, parser versions, or arrival order.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(tag = "anchor_type", content = "value", rename_all = "snake_case")]
-pub enum AnchorRef {
-    /// Targets a specific immutable observation UID.
-    ObservationUid(String),
-    /// Targets every observation carrying this typed scoped identifier.
-    ScopedId(ScopedId),
-    /// Targets a specific statement file and row coordinate.
-    SourceLocator(SourceLocator),
-}
-
-/// Owner-authored revision operation persisted independently of parser interpretations.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum ManualRevisionOp {
-    /// Assign or explicitly clear (`category: None`) the category and tags for a target.
-    SetCategory {
-        target: AnchorRef,
-        category: Option<String>,
-        #[serde(default)]
-        tags: Vec<String>,
-    },
-    /// Explicitly confirm an unconfirmed or anonymous candidate so it enters confirmed totals.
-    ConfirmCandidate {
-        target: AnchorRef,
-        #[serde(default)]
-        note: Option<String>,
-    },
-    /// Atomically merge multiple target anchors into one settlement.
-    /// Remains pending if any target is missing; never partially applies.
-    MergeTargets {
-        targets: Vec<AnchorRef>,
-        #[serde(default)]
-        note: Option<String>,
-    },
-    /// Durable negative assertion preventing the named targets from being merged.
-    SplitTargets {
-        targets: Vec<AnchorRef>,
-        #[serde(default)]
-        note: Option<String>,
-    },
-    /// Explicitly allocate a refund (full or partial nonnegative amount) to a purchase settlement.
-    LinkRefund {
-        refund_target: AnchorRef,
-        purchase_target: AnchorRef,
-        /// Optional partial allocation in minor units; defaults to the full refund amount.
-        #[serde(default)]
-        amount_minor: Option<i64>,
-    },
-    /// Resolve a contradictory/disputed cluster by selecting the authoritative observation UID.
-    ResolveConflict {
-        target: AnchorRef,
-        chosen_observation_uid: String,
-        #[serde(default)]
-        note: Option<String>,
-    },
-    /// Post an explicit manual journal adjustment entry. Must balance to zero per currency.
-    PostAdjustment {
-        description: String,
-        occurred_at: i64,
-        #[serde(default)]
-        source_tz_offset: i32,
-        postings: Vec<Posting>,
-    },
-}
-
-/// Envelope for an owner manual revision, supporting explicit supersession without wall-clock guesses.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct ManualRevision {
-    /// Optional UID of an earlier manual revision explicitly superseded by this command.
-    #[serde(default)]
-    pub supersedes: Option<String>,
-    /// Owner command operation.
-    pub op: ManualRevisionOp,
-}
-
 fn default_true() -> bool {
     true
 }
@@ -241,7 +141,7 @@ fn default_true() -> bool {
 pub struct Observation {
     /// Immutable unique observation identifier.
     pub uid: String,
-    /// Financial observation vs. manual revision vs. standalone statement control.
+    /// Financial observation vs. standalone statement control.
     #[serde(default)]
     pub kind: ObservationKind,
     /// Version of the parser/adapter that produced this observation (provenance only).
@@ -283,9 +183,6 @@ pub struct Observation {
     /// Optional explicit service / withdrawal fee (same currency, nonnegative).
     #[serde(default)]
     pub fee: Option<Money>,
-    /// Optional foreign-exchange target leg.
-    #[serde(default)]
-    pub fx_leg: Option<FxLeg>,
     /// Typed, provider- and scope-qualified external identifiers.
     #[serde(default)]
     pub identifiers: Vec<ScopedId>,
@@ -317,9 +214,6 @@ pub struct Observation {
     /// File-level control total metadata attached from the source statement preamble.
     #[serde(default)]
     pub statement_control: Option<StatementControl>,
-    /// Manual revision payload when `kind == ObservationKind::ManualRevision`.
-    #[serde(default)]
-    pub manual_revision: Option<ManualRevision>,
 }
 
 impl Observation {
@@ -341,7 +235,6 @@ impl Observation {
             raw_amount: None,
             discount: None,
             fee: None,
-            fx_leg: None,
             identifiers: Vec::new(),
             counterparty: None,
             description: None,
@@ -352,20 +245,7 @@ impl Observation {
             authoritative_source: true,
             parse_issue: None,
             statement_control: None,
-            manual_revision: None,
         }
-    }
-
-    /// Construct an owner manual-revision [`Observation`].
-    pub fn manual_revision(
-        uid: impl Into<String>,
-        op: ManualRevisionOp,
-        supersedes: Option<String>,
-    ) -> Self {
-        let mut obs = Self::financial(uid);
-        obs.kind = ObservationKind::ManualRevision;
-        obs.manual_revision = Some(ManualRevision { supersedes, op });
-        obs
     }
 }
 
@@ -404,8 +284,6 @@ pub struct Settlement {
     pub discount: Option<Money>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fee: Option<Money>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fx_leg: Option<FxLeg>,
     pub counterparty: Option<String>,
     pub description: Option<String>,
     pub pay_method: Option<String>,
@@ -414,7 +292,6 @@ pub struct Settlement {
     pub remark: Option<String>,
     pub identifiers: Vec<ScopedId>,
     pub supporting_observation_uids: Vec<String>,
-    pub applied_revision_uids: Vec<String>,
     pub status_history: Vec<StatusRecord>,
 }
 
@@ -424,8 +301,6 @@ pub struct Settlement {
 pub enum AllocationSource {
     /// Matched deterministically via typed scoped identifier (e.g. `OriginalPaymentId` or merchant-scoped `MerchantOrderId`).
     DeterministicIdMatch { via: ScopedId },
-    /// Explicitly linked by an owner `ManualRevision::LinkRefund`.
-    ManualRevision { revision_uid: String },
 }
 
 /// Typed, nonnegative, currency-compatible allocation linking a confirmed refund to a confirmed purchase.
@@ -497,8 +372,6 @@ pub struct MatchCandidate {
 pub enum RejectedMatchReason {
     /// Distinct authoritative provider payment IDs act as a negative match despite shared raw order string.
     DistinctAuthoritativePaymentIds,
-    /// Owner recorded a durable `SplitTargets` negative assertion.
-    ExplicitOwnerSplit,
 }
 
 /// Visible record of a rejected merge (e.g. R15 same raw merchant order across distinct payment IDs).
@@ -518,19 +391,17 @@ pub struct Posting {
     pub amount: Money,
 }
 
-/// Balanced double-entry journal entry projected from a confirmed settlement or manual adjustment.
+/// Balanced double-entry journal entry projected from a confirmed settlement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JournalEntry {
     /// Deterministic journal entry identifier.
     pub id: String,
-    /// Source settlement ID (`None` for standalone manual adjustments).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub settlement_id: Option<String>,
+    /// Source settlement ID.
+    pub settlement_id: String,
     pub occurred_at: Option<i64>,
     pub source_tz_offset: i32,
     pub description: String,
     pub supporting_observation_uids: Vec<String>,
-    pub applied_revision_uids: Vec<String>,
     pub postings: Vec<Posting>,
     /// Per-currency sum of postings in minor units (every entry MUST be `0`).
     pub balance_by_currency: BTreeMap<String, i64>,
@@ -573,26 +444,6 @@ pub struct CurrencySummary {
     pub journal_balance: CurrencyBalanceCheck,
 }
 
-/// Resolution lifecycle status of an owner manual revision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DecisionStatus {
-    Applied,
-    Pending,
-    Superseded,
-    Conflict,
-    Rejected,
-}
-
-/// Outcome recorded for every owner manual revision in the input.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DecisionOutcome {
-    pub revision_uid: String,
-    pub status: DecisionStatus,
-    pub resolved_settlement_ids: Vec<String>,
-    pub detail: Option<String>,
-}
-
 /// Typed classification for reconciliation issues, conflicts, and unresolved differences.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -607,8 +458,6 @@ pub enum IssueKind {
     AmbiguousRefundTarget,
     CurrencyMismatchRefund,
     PendingRefundAllocation,
-    ConflictingDecision,
-    UnbalancedManualEntry,
     StatementControlMismatch,
 }
 
@@ -692,8 +541,6 @@ pub struct Report {
     pub totals_by_currency: BTreeMap<String, CurrencySummary>,
     /// `true` if and only if every journal entry and every currency balances exactly to zero.
     pub balance_verified: bool,
-    /// Lifecycle outcomes of all owner manual revisions.
-    pub decisions: Vec<DecisionOutcome>,
     /// Preserved row-level parse issues (e.g. unsupported currency precision).
     pub parse_issues: Vec<ParseIssueRecord>,
     /// Verification against file-level statement control totals when declared.

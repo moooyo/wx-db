@@ -31,9 +31,6 @@ pub const CSV_HEADERS: &[&str] = &[
     "amount_minor",
     "discount",
     "fee",
-    "fx_target_currency",
-    "fx_target_amount",
-    "fx_rate",
     "counterparty",
     "description",
     "pay_method",
@@ -43,7 +40,6 @@ pub const CSV_HEADERS: &[&str] = &[
     "identifiers",
     "refund_links",
     "observation_uids",
-    "revision_uids",
 ];
 
 /// Export all confirmed settlements from `report` as strictly quoted RFC-4180 CSV.
@@ -95,12 +91,6 @@ pub fn write_csv(report: &super::Report, mut out: impl std::io::Write) -> anyhow
                 );
             }
         }
-        if let Some(ref fx) = s.fx_leg {
-            validate_canonical_money(
-                &fx.target_amount,
-                &format!("settlement '{}' fx target amount", s.id),
-            )?;
-        }
 
         let occurred_at_iso = match s.occurred_at {
             Some(ts) => format_iso8601(ts, s.source_tz_offset)
@@ -126,14 +116,6 @@ pub fn write_csv(report: &super::Report, mut out: impl std::io::Write) -> anyhow
             .as_ref()
             .map(|m| format_minor_amount(m.minor, m.scale))
             .unwrap_or_default();
-        let (fx_target_currency, fx_target_amount, fx_rate) = match &s.fx_leg {
-            Some(fx) => (
-                fx.target_amount.currency.as_str(),
-                format_minor_amount(fx.target_amount.minor, fx.target_amount.scale),
-                fx.rate.as_str(),
-            ),
-            None => ("", String::new(), ""),
-        };
 
         let tags = join_sorted_unique(&s.tags);
         let identifiers = format_identifiers(s);
@@ -142,9 +124,8 @@ pub fn write_csv(report: &super::Report, mut out: impl std::io::Write) -> anyhow
             .map(|v| v.join(";"))
             .unwrap_or_default();
         let obs_uids = join_sorted_unique(&s.supporting_observation_uids);
-        let rev_uids = join_sorted_unique(&s.applied_revision_uids);
 
-        let fields: [&str; 24] = [
+        let fields: [&str; 20] = [
             s.id.as_str(),
             journal_entry_id.as_str(),
             occurred_at_iso.as_str(),
@@ -156,9 +137,6 @@ pub fn write_csv(report: &super::Report, mut out: impl std::io::Write) -> anyhow
             amount_minor_str.as_str(),
             discount_str.as_str(),
             fee_str.as_str(),
-            fx_target_currency,
-            fx_target_amount.as_str(),
-            fx_rate,
             s.counterparty.as_deref().unwrap_or(""),
             s.description.as_deref().unwrap_or(""),
             s.pay_method.as_deref().unwrap_or(""),
@@ -168,7 +146,6 @@ pub fn write_csv(report: &super::Report, mut out: impl std::io::Write) -> anyhow
             identifiers.as_str(),
             links.as_str(),
             obs_uids.as_str(),
-            rev_uids.as_str(),
         ];
         write_csv_record(&mut buf, fields);
     }
@@ -237,14 +214,12 @@ pub fn write_beancount(report: &super::Report, mut out: impl std::io::Write) -> 
     let mut rendered_entries: Vec<RenderedEntry> = Vec::with_capacity(entries.len());
 
     for je in entries {
-        if let Some(ref sid) = je.settlement_id {
-            if non_confirmed_ids.contains(sid.as_str()) {
-                bail!(
-                    "journal entry '{}' references non-confirmed settlement '{}'",
-                    je.id,
-                    sid
-                );
-            }
+        if non_confirmed_ids.contains(je.settlement_id.as_str()) {
+            bail!(
+                "journal entry '{}' references non-confirmed settlement '{}'",
+                je.id,
+                je.settlement_id
+            );
         }
 
         let Some(occurred_at) = je.occurred_at else {
@@ -313,10 +288,7 @@ pub fn write_beancount(report: &super::Report, mut out: impl std::io::Write) -> 
             );
         }
 
-        let linked_settlement = je
-            .settlement_id
-            .as_deref()
-            .and_then(|sid| confirmed_by_id.get(sid).copied());
+        let linked_settlement = confirmed_by_id.get(je.settlement_id.as_str()).copied();
 
         let payee = linked_settlement
             .and_then(|s| s.counterparty.as_deref())
@@ -337,18 +309,12 @@ pub fn write_beancount(report: &super::Report, mut out: impl std::io::Write) -> 
         }
 
         write_beancount_meta(&mut block, "journal_entry_id", &je.id, &je.id)?;
-        if let Some(ref sid) = je.settlement_id {
-            write_beancount_meta(&mut block, "settlement_id", sid, &je.id)?;
-        }
+        write_beancount_meta(&mut block, "settlement_id", &je.settlement_id, &je.id)?;
         write_beancount_meta(&mut block, "occurred_at", &occurred_at_iso, &je.id)?;
 
         if !je.supporting_observation_uids.is_empty() {
             let obs_joined = join_sorted_unique(&je.supporting_observation_uids);
             write_beancount_meta(&mut block, "observations", &obs_joined, &je.id)?;
-        }
-        if !je.applied_revision_uids.is_empty() {
-            let rev_joined = join_sorted_unique(&je.applied_revision_uids);
-            write_beancount_meta(&mut block, "revisions", &rev_joined, &je.id)?;
         }
 
         if let Some(s) = linked_settlement {
@@ -364,14 +330,6 @@ pub fn write_beancount(report: &super::Report, mut out: impl std::io::Write) -> 
             if let Some(links) = refund_links.get(s.id.as_str()) {
                 let links_joined = links.join(";");
                 write_beancount_meta(&mut block, "refund_links", &links_joined, &je.id)?;
-            }
-            if let Some(ref fx) = s.fx_leg {
-                write_beancount_meta(&mut block, "fx_rate", &fx.rate, &je.id)?;
-                write_beancount_meta(&mut block, "fx_rate_date", &fx.rate_date, &je.id)?;
-                write_beancount_meta(&mut block, "fx_rate_source", &fx.rate_source, &je.id)?;
-                if let Some(ref policy) = fx.rounding_policy {
-                    write_beancount_meta(&mut block, "fx_rounding_policy", policy, &je.id)?;
-                }
             }
         }
 
@@ -532,9 +490,9 @@ fn write_csv_record<'a>(buf: &mut String, fields: impl IntoIterator<Item = &'a s
 fn index_journal_entries_by_settlement(entries: &[JournalEntry]) -> BTreeMap<&str, Vec<&str>> {
     let mut map: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for je in entries {
-        if let Some(ref sid) = je.settlement_id {
-            map.entry(sid.as_str()).or_default().insert(je.id.as_str());
-        }
+        map.entry(je.settlement_id.as_str())
+            .or_default()
+            .insert(je.id.as_str());
     }
     map.into_iter()
         .map(|(sid, ids)| (sid, ids.into_iter().collect()))
@@ -674,8 +632,7 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
 mod tests {
     use super::*;
     use crate::{
-        reconcile, AnchorRef, FxLeg, ManualRevisionOp, Observation, ObservationStatus, Posting,
-        ScopedId, TxKind, WECHAT_PAY_PROVIDER,
+        reconcile, Observation, ObservationStatus, ScopedId, TxKind, WECHAT_PAY_PROVIDER,
     };
 
     fn parse_rfc4180(input: &str) -> Vec<Vec<String>> {
@@ -734,6 +691,8 @@ mod tests {
         purchase.description = Some("Latte,\n\"Large\" cup".to_string());
         purchase.discount = Some(Money::new("CNY", 500).unwrap());
         purchase.fee = Some(Money::new("CNY", 100).unwrap());
+        purchase.category = Some("Food:Coffee".into());
+        purchase.tags = vec!["work".into(), "morning".into()];
         purchase.remark = Some("client, \"VIP\"".to_string());
 
         let refund = make_obs(
@@ -774,17 +733,7 @@ mod tests {
         );
         failed.status = ObservationStatus::Failed;
 
-        let cat_rev = Observation::manual_revision(
-            "rev:cat-1",
-            ManualRevisionOp::SetCategory {
-                target: AnchorRef::ScopedId(ScopedId::payment_id(WECHAT_PAY_PROVIDER, "WX-P-1")),
-                category: Some("Food:Coffee".into()),
-                tags: vec!["work".into(), "morning".into()],
-            },
-            None,
-        );
-
-        let report = reconcile(&[purchase, refund, jpy_expense, failed, cat_rev]).unwrap();
+        let report = reconcile(&[purchase, refund, jpy_expense, failed]).unwrap();
         assert_eq!(report.confirmed_settlements.len(), 3);
         assert_eq!(report.non_confirmed_settlements.len(), 1);
 
@@ -804,7 +753,7 @@ mod tests {
             assert_eq!(rows[0][i], *h);
         }
 
-        // Row 1: purchase with special characters, discount, fee, category, tags, revision & refund link.
+        // Row 1: purchase with special characters, discount, fee, category, tags & refund link.
         let p_row = &rows[1];
         assert!(p_row[0].starts_with("stl:"));
         assert!(p_row[1].starts_with("je:"));
@@ -817,24 +766,23 @@ mod tests {
         assert_eq!(p_row[8], "10000");
         assert_eq!(p_row[9], "5.00");
         assert_eq!(p_row[10], "1.00");
-        assert_eq!(p_row[14], "Cafe \"Alpha\", Inc.");
-        assert_eq!(p_row[15], "Latte,\n\"Large\" cup");
-        assert_eq!(p_row[17], "Food:Coffee");
-        assert_eq!(p_row[18], "morning;work");
-        assert_eq!(p_row[19], "client, \"VIP\"");
-        assert!(p_row[20].contains("wechat_pay|provider|payment_id|WX-P-1"));
-        assert!(p_row[21].starts_with("refund:stl:"));
-        assert!(p_row[21].ends_with(":30.00 CNY"));
-        assert_eq!(p_row[22], "obs:p1");
-        assert_eq!(p_row[23], "rev:cat-1");
+        assert_eq!(p_row[11], "Cafe \"Alpha\", Inc.");
+        assert_eq!(p_row[12], "Latte,\n\"Large\" cup");
+        assert_eq!(p_row[14], "Food:Coffee");
+        assert_eq!(p_row[15], "morning;work");
+        assert_eq!(p_row[16], "client, \"VIP\"");
+        assert!(p_row[17].contains("wechat_pay|provider|payment_id|WX-P-1"));
+        assert!(p_row[18].starts_with("refund:stl:"));
+        assert!(p_row[18].ends_with(":30.00 CNY"));
+        assert_eq!(p_row[19], "obs:p1");
 
         // Row 2: refund links back to purchase settlement ID.
         let r_row = &rows[2];
         assert_eq!(r_row[4], "refund");
         assert_eq!(r_row[6], "CNY");
         assert_eq!(r_row[7], "30.00");
-        assert!(r_row[21].starts_with(&format!("purchase:{}:alloc:", p_row[0])));
-        assert!(r_row[21].ends_with(":30.00 CNY"));
+        assert!(r_row[18].starts_with(&format!("purchase:{}:alloc:", p_row[0])));
+        assert!(r_row[18].ends_with(":30.00 CNY"));
 
         // Row 3: 0-decimal JPY exact formatting.
         let jpy_row = &rows[3];
@@ -844,30 +792,22 @@ mod tests {
     }
 
     #[test]
-    fn beancount_exports_balanced_entries_fx_escaping_and_manual_adjustment() {
+    fn beancount_exports_balanced_entries_multi_currency_and_escaping() {
         // 2025-03-14 23:30:00 UTC == 2025-03-15 07:30:00 +08:00 (verifies local date boundary)
-        let mut fx_obs = make_obs(
-            "obs:fx",
+        let mut cny_obs = make_obs(
+            "obs:cny",
             TxKind::Expense,
             Direction::Outflow,
-            "FX \"Desk\" \\ Ltd",
-            "WX-FX-1",
+            "Coffee \"Desk\" \\ Ltd",
+            "WX-CNY-1",
             None,
             "CNY",
             72_500,
             1_741_995_000,
         );
-        fx_obs.description = Some("Buy USD\n\"spot\"\tsettlement".to_string());
-        fx_obs.fee = Some(Money::new("CNY", 500).unwrap());
-        fx_obs.pay_method = Some("招商银行储蓄卡".to_string());
-        fx_obs.fx_leg = Some(FxLeg {
-            target_amount: Money::new("USD", 10_000).unwrap(),
-            target_account: Some("Assets:Bank:USD".to_string()),
-            rate: "7.2500".to_string(),
-            rate_date: "2025-03-15".to_string(),
-            rate_source: "wechat_fx".to_string(),
-            rounding_policy: Some("half_even".to_string()),
-        });
+        cny_obs.description = Some("Buy beans\n\"roast\"\torder".to_string());
+        cny_obs.fee = Some(Money::new("CNY", 500).unwrap());
+        cny_obs.pay_method = Some("招商银行储蓄卡".to_string());
 
         let kwd_obs = make_obs(
             "obs:kwd",
@@ -881,27 +821,19 @@ mod tests {
             1_742_004_000,
         );
 
-        let adj = Observation::manual_revision(
-            "rev:adj-1",
-            ManualRevisionOp::PostAdjustment {
-                description: "Reclassify cash \"float\"".to_string(),
-                occurred_at: 1_742_090_400, // 2025-03-16 10:00:00 +08:00
-                source_tz_offset: 28_800,
-                postings: vec![
-                    Posting {
-                        account: "Assets:Cash:Petty-Cash".to_string(),
-                        amount: Money::new("JPY", 5_000).unwrap(),
-                    },
-                    Posting {
-                        account: "Assets:WeChat:Wallet".to_string(),
-                        amount: Money::new("JPY", -5_000).unwrap(),
-                    },
-                ],
-            },
+        let jpy_obs = make_obs(
+            "obs:jpy",
+            TxKind::Expense,
+            Direction::Outflow,
+            "Tokyo Ramen",
+            "WX-JPY-1",
             None,
+            "JPY",
+            5_000,
+            1_742_090_400, // 2025-03-16 10:00:00 +08:00
         );
 
-        let report = reconcile(&[fx_obs, kwd_obs, adj]).unwrap();
+        let report = reconcile(&[cny_obs, kwd_obs, jpy_obs]).unwrap();
         assert!(report.balance_verified);
         assert_eq!(report.journal_entries.len(), 3);
 
@@ -911,32 +843,25 @@ mod tests {
 
         // Open directives emitted for every used account at earliest date.
         assert!(text.contains("2025-03-15 open Assets:Bank:CMB\n"));
-        assert!(text.contains("2025-03-15 open Assets:Bank:USD\n"));
-        assert!(text.contains("2025-03-15 open Equity:CurrencyConversion\n"));
         assert!(text.contains("2025-03-15 open Expenses:Fees\n"));
         assert!(text.contains("2025-03-15 open Expenses:Uncategorized\n"));
         assert!(text.contains("2025-03-15 open Assets:WeChat:Wallet\n"));
-        assert!(text.contains("2025-03-16 open Assets:Cash:Petty-Cash\n"));
 
-        // Local date boundary + escaped payee & narration + FX metadata + exact postings.
+        // Local date boundary + escaped payee & narration + exact postings.
         assert!(text.contains(
-            "2025-03-15 * \"FX \\\"Desk\\\" \\\\ Ltd\" \"Buy USD\\n\\\"spot\\\"\\tsettlement\"\n"
+            "2025-03-15 * \"Coffee \\\"Desk\\\" \\\\ Ltd\" \"Buy beans\\n\\\"roast\\\"\\torder\"\n"
         ));
-        assert!(text.contains("  fx_rate: \"7.2500\"\n"));
-        assert!(text.contains("  fx_rounding_policy: \"half_even\"\n"));
-        assert!(text.contains("  Equity:CurrencyConversion  725.00 CNY\n"));
+        assert!(text.contains("  Expenses:Uncategorized  725.00 CNY\n"));
         assert!(text.contains("  Expenses:Fees  5.00 CNY\n"));
         assert!(text.contains("  Assets:Bank:CMB  -730.00 CNY\n"));
-        assert!(text.contains("  Assets:Bank:USD  100.00 USD\n"));
-        assert!(text.contains("  Equity:CurrencyConversion  -100.00 USD\n"));
 
         // 3-decimal KWD exact formatting.
         assert!(text.contains("  Expenses:Uncategorized  1.250 KWD\n"));
         assert!(text.contains("  Assets:WeChat:Wallet  -1.250 KWD\n"));
 
-        // Standalone manual adjustment (narration only, 0-decimal JPY).
-        assert!(text.contains("2025-03-16 * \"Reclassify cash \\\"float\\\"\"\n"));
-        assert!(text.contains("  Assets:Cash:Petty-Cash  5000 JPY\n"));
+        // 0-decimal JPY exact formatting on next day.
+        assert!(text.contains("2025-03-16 * \"Tokyo Ramen\" \"Tokyo Ramen item\"\n"));
+        assert!(text.contains("  Expenses:Uncategorized  5000 JPY\n"));
         assert!(text.contains("  Assets:WeChat:Wallet  -5000 JPY\n"));
     }
 

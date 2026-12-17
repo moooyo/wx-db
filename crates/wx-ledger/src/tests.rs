@@ -2,10 +2,9 @@
 //! multi-currency posting balance, and permutation invariance.
 
 use crate::{
-    parse_statement, reconcile, AnchorRef, DecisionStatus, Direction, FxLeg, IdKind, IssueKind,
-    ManualRevisionOp, MatchCandidateKind, Money, MoneyError, Observation, ObservationStatus,
-    ParseIssueCode, PendingRefundStatus, Posting, RejectedMatchReason, ScopedId, SettlementStatus,
-    TxKind, WECHAT_PAY_PROVIDER,
+    parse_statement, reconcile, Direction, IdKind, IssueKind, MatchCandidateKind, Money,
+    MoneyError, Observation, ObservationStatus, ParseIssueCode, PendingRefundStatus,
+    RejectedMatchReason, ScopedId, SettlementStatus, TxKind, WECHAT_PAY_PROVIDER,
 };
 
 fn all_permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
@@ -283,48 +282,6 @@ fn r16_excess_refund_allocations_rejected_without_arrival_order_bias() {
                 && i.actual_minor == Some(11_000)));
         assert!(rep.balance_verified);
     }
-
-    // Explicit manual LinkRefund can allocate refund1 (60) and partial 40 of refund2,
-    // while a manual attempt to allocate 50 of refund2 is rejected by cumulative limit.
-    let link1 = Observation::manual_revision(
-        "rev:link1",
-        ManualRevisionOp::LinkRefund {
-            refund_target: AnchorRef::ObservationUid("obs:r1".into()),
-            purchase_target: AnchorRef::ObservationUid("obs:p1".into()),
-            amount_minor: Some(6_000),
-        },
-        None,
-    );
-    let link2_excess = Observation::manual_revision(
-        "rev:link2",
-        ManualRevisionOp::LinkRefund {
-            refund_target: AnchorRef::ObservationUid("obs:r2".into()),
-            purchase_target: AnchorRef::ObservationUid("obs:p1".into()),
-            amount_minor: Some(5_000),
-        },
-        None,
-    );
-    let rep_manual = reconcile(&[purchase, refund1, refund2, link1, link2_excess]).unwrap();
-    assert_eq!(rep_manual.refund_allocations.len(), 1);
-    assert_eq!(rep_manual.refund_allocations[0].allocated.minor, 6_000);
-    assert_eq!(
-        rep_manual
-            .decisions
-            .iter()
-            .find(|d| d.revision_uid == "rev:link1")
-            .unwrap()
-            .status,
-        DecisionStatus::Applied
-    );
-    assert_eq!(
-        rep_manual
-            .decisions
-            .iter()
-            .find(|d| d.revision_uid == "rev:link2")
-            .unwrap()
-            .status,
-        DecisionStatus::Rejected
-    );
 }
 
 #[test]
@@ -539,35 +496,6 @@ fn r17_multi_currency_separate_totals_balanced_postings_and_precision_rejection(
         rep_bad.parse_issues[1].raw_amount.as_deref(),
         Some("JPY 1000.5")
     );
-
-    // Explicit FX leg balances independently in both currencies.
-    let mut fx_obs = make_expense(
-        "obs:fx",
-        "FxDesk",
-        "WX-FX-1",
-        None,
-        "CNY",
-        72_500,
-        1_742_000_500,
-    );
-    fx_obs.fx_leg = Some(FxLeg {
-        target_amount: Money::new("USD", 10_000).unwrap(),
-        target_account: Some("Assets:Bank:USD".into()),
-        rate: "7.2500".into(),
-        rate_date: "2025-03-15".into(),
-        rate_source: "wechat_fx".into(),
-        rounding_policy: Some("half_even".into()),
-    });
-    let rep_fx = reconcile(&[fx_obs]).unwrap();
-    assert!(rep_fx.balance_verified);
-    assert_eq!(
-        rep_fx.journal_entries[0].balance_by_currency.get("CNY"),
-        Some(&0)
-    );
-    assert_eq!(
-        rep_fx.journal_entries[0].balance_by_currency.get("USD"),
-        Some(&0)
-    );
 }
 
 #[test]
@@ -588,10 +516,10 @@ fn r17_checked_arithmetic_detects_overflow() {
 
 // =============================================================================
 // R18: Repeated & overlapping statements, failed payments, anonymous candidates,
-// contradictory evidence, and manual revisions surviving parser upgrades.
+// contradictory evidence, and settlement ID stability across parser upgrades.
 // =============================================================================
 #[test]
-fn r18_overlapping_statements_failed_anonymous_and_revisions_surviving_parser_upgrade() {
+fn r18_overlapping_statements_failed_anonymous_and_stable_settlement_ids() {
     let march_csv = concat!(
         "\u{FEFF}微信支付账单明细,,,,,,,,\r\n",
         "交易时间,交易类型,交易对方,商品,收/支,金额(元),支付方式,当前状态,交易单号,商户单号,备注\r\n",
@@ -622,61 +550,6 @@ fn r18_overlapping_statements_failed_anonymous_and_revisions_surviving_parser_up
     anon.counterparty = None;
     obs.push(anon);
 
-    // Manual category override anchored by stable ScopedId (NOT parser version or row index).
-    let set_cat_v1 = Observation::manual_revision(
-        "rev:cat1",
-        ManualRevisionOp::SetCategory {
-            target: AnchorRef::ScopedId(ScopedId::payment_id(WECHAT_PAY_PROVIDER, "4200009901")),
-            category: Some("Food:Drinks".into()),
-            tags: vec!["old".into()],
-        },
-        None,
-    );
-    let set_cat_v2 = Observation::manual_revision(
-        "rev:cat2",
-        ManualRevisionOp::SetCategory {
-            target: AnchorRef::ScopedId(ScopedId::payment_id(WECHAT_PAY_PROVIDER, "4200009901")),
-            category: Some("Food:Coffee".into()),
-            tags: vec!["work".into(), "morning".into()],
-        },
-        Some("rev:cat1".into()),
-    );
-    // Pending manual revision whose target does not exist yet.
-    let pending_rev = Observation::manual_revision(
-        "rev:future",
-        ManualRevisionOp::SetCategory {
-            target: AnchorRef::ScopedId(ScopedId::payment_id(WECHAT_PAY_PROVIDER, "NONEXISTENT")),
-            category: Some("Travel".into()),
-            tags: vec![],
-        },
-        None,
-    );
-    // Unbalanced manual adjustment must be rejected visibly (never auto-balanced).
-    let bad_adj = Observation::manual_revision(
-        "rev:bad-adj",
-        ManualRevisionOp::PostAdjustment {
-            description: "Unbalanced edit".into(),
-            occurred_at: 1_742_030_000,
-            source_tz_offset: 28_800,
-            postings: vec![
-                Posting {
-                    account: "Expenses:Misc".into(),
-                    amount: Money::new("CNY", 500).unwrap(),
-                },
-                Posting {
-                    account: "Assets:WeChat:Wallet".into(),
-                    amount: Money::new("CNY", -400).unwrap(),
-                },
-            ],
-        },
-        None,
-    );
-
-    obs.push(set_cat_v1);
-    obs.push(set_cat_v2);
-    obs.push(pending_rev);
-    obs.push(bad_adj);
-
     let report_v2 = reconcile(&obs).unwrap();
 
     // 1. Overlapping + duplicate statements counted ONCE (CNY 33.00), both file UIDs preserved in provenance.
@@ -706,66 +579,15 @@ fn r18_overlapping_statements_failed_anonymous_and_revisions_surviving_parser_up
         .match_candidates
         .iter()
         .any(|c| c.kind == MatchCandidateKind::UnconfirmedToConfirmed));
-
-    // 4. Manual revision lifecycle: superseded, applied, pending, unbalanced rejected.
-    assert_eq!(
-        report_v2.confirmed_settlements[0].category.as_deref(),
-        Some("Food:Coffee")
-    );
-    assert_eq!(
-        report_v2.confirmed_settlements[0].tags,
-        vec!["morning".to_string(), "work".to_string()]
-    );
-    assert_eq!(
-        report_v2
-            .decisions
-            .iter()
-            .find(|d| d.revision_uid == "rev:cat1")
-            .unwrap()
-            .status,
-        DecisionStatus::Superseded
-    );
-    assert_eq!(
-        report_v2
-            .decisions
-            .iter()
-            .find(|d| d.revision_uid == "rev:cat2")
-            .unwrap()
-            .status,
-        DecisionStatus::Applied
-    );
-    assert_eq!(
-        report_v2
-            .decisions
-            .iter()
-            .find(|d| d.revision_uid == "rev:future")
-            .unwrap()
-            .status,
-        DecisionStatus::Pending
-    );
-    assert_eq!(
-        report_v2
-            .decisions
-            .iter()
-            .find(|d| d.revision_uid == "rev:bad-adj")
-            .unwrap()
-            .status,
-        DecisionStatus::Rejected
-    );
-    assert!(report_v2
-        .issues
-        .iter()
-        .any(|i| i.kind == IssueKind::UnbalancedManualEntry));
     assert!(report_v2.balance_verified);
 
-    // 5. Simulate parser upgrade (wxcsv-v2 -> wxcsv-v3 with altered default descriptions/categories):
-    //    Settlement ID and applied manual revisions MUST survive intact!
+    // 4. Simulate parser upgrade (wxcsv-v2 -> wxcsv-v3 with altered descriptions):
+    //    Settlement ID derived from authoritative payment ID MUST survive intact.
     let mut upgraded_obs = obs.clone();
     for o in &mut upgraded_obs {
         if o.parser_version == "wxcsv-v2" {
             o.parser_version = "wxcsv-v3".to_string();
             o.description = Some("Upgraded Parser Description".to_string());
-            o.category = Some("AutoGuessed:Other".to_string());
         }
     }
     let report_v3 = reconcile(&upgraded_obs).unwrap();
@@ -773,19 +595,11 @@ fn r18_overlapping_statements_failed_anonymous_and_revisions_surviving_parser_up
         report_v3.confirmed_settlements[0].id,
         report_v2.confirmed_settlements[0].id
     );
-    assert_eq!(
-        report_v3.confirmed_settlements[0].category.as_deref(),
-        Some("Food:Coffee")
-    );
-    assert_eq!(
-        report_v3.confirmed_settlements[0].applied_revision_uids,
-        vec!["rev:cat2".to_string()]
-    );
     assert!(report_v3.balance_verified);
 }
 
 #[test]
-fn r18_conflicting_uid_contradictory_amounts_atomic_merge_and_split() {
+fn r18_conflicting_uid_and_contradictory_amounts_are_surfaced() {
     // Same UID with differing payload -> explicit ConflictingObservationUid.
     let o1 = make_expense(
         "obs:same-uid",
@@ -812,7 +626,7 @@ fn r18_conflicting_uid_contradictory_amounts_atomic_merge_and_split() {
         .iter()
         .any(|i| i.kind == IssueKind::ConflictingObservationUid));
 
-    // Different UIDs, same authoritative PaymentId, contradictory amounts -> Disputed until ResolveConflict.
+    // Different UIDs, same authoritative PaymentId, contradictory amounts -> Disputed.
     let c1 = make_expense(
         "obs:c1",
         "Shop",
@@ -831,86 +645,13 @@ fn r18_conflicting_uid_contradictory_amounts_atomic_merge_and_split() {
         1_200,
         1_742_000_000,
     );
-    let rep_disputed = reconcile(&[c1.clone(), c2.clone()]).unwrap();
+    let rep_disputed = reconcile(&[c1, c2]).unwrap();
     assert!(rep_disputed.confirmed_settlements.is_empty());
     assert_eq!(rep_disputed.totals_by_currency["CNY"].disputed_minor, 1_000);
     assert!(rep_disputed
         .issues
         .iter()
         .any(|i| i.kind == IssueKind::AmountContradiction));
-
-    let resolve = Observation::manual_revision(
-        "rev:resolve",
-        ManualRevisionOp::ResolveConflict {
-            target: AnchorRef::ScopedId(ScopedId::payment_id(WECHAT_PAY_PROVIDER, "WX-CONFLICT")),
-            chosen_observation_uid: "obs:c2".into(),
-            note: Some("verified against bank receipt".into()),
-        },
-        None,
-    );
-    let rep_resolved = reconcile(&[c1, c2, resolve]).unwrap();
-    assert_eq!(rep_resolved.confirmed_settlements.len(), 1);
-    assert_eq!(rep_resolved.confirmed_settlements[0].amount.minor, 1_200);
-
-    // Atomic MergeTargets: 3 anchors with 1 missing stays Pending, never partially merges 2.
-    let m1 = make_expense("obs:m1", "Shop", "WX-M1", None, "CNY", 500, 1_742_000_000);
-    let m2 = make_expense("obs:m2", "Shop", "WX-M2", None, "CNY", 500, 1_742_000_001);
-    let partial_merge = Observation::manual_revision(
-        "rev:merge3",
-        ManualRevisionOp::MergeTargets {
-            targets: vec![
-                AnchorRef::ObservationUid("obs:m1".into()),
-                AnchorRef::ObservationUid("obs:m2".into()),
-                AnchorRef::ObservationUid("obs:m3-missing".into()),
-            ],
-            note: None,
-        },
-        None,
-    );
-    let rep_merge = reconcile(&[m1, m2, partial_merge]).unwrap();
-    assert_eq!(rep_merge.confirmed_settlements.len(), 2);
-    assert_eq!(rep_merge.decisions[0].status, DecisionStatus::Pending);
-
-    // Durable SplitTargets prevents merging observations that share an authoritative PaymentId.
-    let s1 = make_expense(
-        "obs:s1",
-        "Shop",
-        "WX-SHARED",
-        None,
-        "CNY",
-        500,
-        1_742_000_000,
-    );
-    let s2 = make_expense(
-        "obs:s2",
-        "Shop",
-        "WX-SHARED",
-        None,
-        "CNY",
-        500,
-        1_742_000_001,
-    );
-    let split = Observation::manual_revision(
-        "rev:split",
-        ManualRevisionOp::SplitTargets {
-            targets: vec![
-                AnchorRef::ObservationUid("obs:s1".into()),
-                AnchorRef::ObservationUid("obs:s2".into()),
-            ],
-            note: Some("two separate charges sharing reused ID".into()),
-        },
-        None,
-    );
-    let rep_split = reconcile(&[s1, s2, split]).unwrap();
-    assert_eq!(rep_split.confirmed_settlements.len(), 2);
-    assert_eq!(
-        rep_split.totals_by_currency["CNY"].confirmed_expense_minor,
-        1_000
-    );
-    assert!(rep_split
-        .rejected_matches
-        .iter()
-        .any(|r| r.reason == RejectedMatchReason::ExplicitOwnerSplit));
 }
 
 #[test]

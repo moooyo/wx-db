@@ -123,6 +123,11 @@ pub fn format_minor_amount(minor: i64, scale: u8) -> String {
     }
 }
 
+/// Strictly parse a monetary string (defaulting bare numeric strings to `"CNY"`).
+pub fn parse_money(raw: &str) -> Result<Money, MoneyError> {
+    Money::parse(raw)
+}
+
 impl Money {
     /// Construct a [`Money`] value using the currency's canonical ISO-4217 scale.
     pub fn new(currency: &str, minor: i64) -> Result<Self, MoneyError> {
