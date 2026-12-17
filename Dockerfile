@@ -10,13 +10,13 @@ RUN npm run build
 FROM rust:1-slim-bookworm AS builder
 
 WORKDIR /src
-COPY Cargo.toml Cargo.lock build.rs ./
+COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY src ./src
 COPY docs ./docs
 COPY --from=web-builder /web/dist ./web/dist
 
-RUN cargo build --release --locked --bin wx-db
+RUN cargo build --release --locked -p wx-server --bin wx-db-server
 
 FROM debian:bookworm-slim AS silk-builder
 
@@ -45,16 +45,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     ffmpeg \
     restic \
-    rsync \
     sqlite3 \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /src/target/release/wx-db /usr/local/bin/wx-db
+COPY --from=builder /src/target/release/wx-db-server /usr/local/bin/wx-db
 COPY --from=silk-builder /usr/local/bin/silk-v3-decoder /usr/local/bin/silk-v3-decoder
 COPY ops/backup-restic.sh /usr/local/bin/wx-db-backup-restic.sh
 RUN chmod +x /usr/local/bin/wx-db /usr/local/bin/wx-db-backup-restic.sh \
-    && useradd --system --create-home --uid 1000 --shell /usr/sbin/nologin wxdb
+    && useradd --system --create-home --uid 1000 --shell /usr/sbin/nologin wxdb \
+    && mkdir -p /data/wx-db \
+    && chown wxdb:wxdb /data/wx-db
 
+USER wxdb
 VOLUME ["/data/wx-db"]
 EXPOSE 8787
 

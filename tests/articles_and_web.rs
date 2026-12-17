@@ -24,9 +24,9 @@ use wx_db::{
         EmoticonPackageInput, FriendRequestInput, IngestRecord, MessageInput, MomentInput,
         MomentNotificationInput, RoomMembersInput, SolitaireInput, TransferInput,
     },
+    emoticons::{self as em_fetch, EmoticonFetchPolicy},
     enrich::{self, EnrichOptions},
     objects, search, web,
-    wechat::emoticons::{self as em_fetch, EmoticonFetchPolicy},
 };
 
 fn minimal_png() -> Vec<u8> {

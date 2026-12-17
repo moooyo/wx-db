@@ -1,20 +1,16 @@
-//! Local-first single-owner personal archive (`archive.db` + `objects/` + unified Tantivy).
+//! Umbrella facade composing `wx-protocol`, `wx-store`, `wx-server`, and `wx-collector`.
+//!
+//! Production deployments build focused platform binaries directly:
+//! - Linux archive server: `cargo build --release -p wx-server --bin wx-db-server`
+//! - macOS collector app:  `cargo build --release -p wx-collector --bin wx-db-sync`
 #![forbid(unsafe_code)]
 
-pub mod articles;
-pub mod contacts;
-pub mod db;
-pub mod enrich;
-pub mod lexical;
-pub mod media;
-pub mod media_http;
-pub mod net_guard;
-pub mod objects;
-pub mod search;
-pub mod web;
-pub mod wechat;
+pub use wx_collector::wechat;
+pub use wx_protocol as protocol;
+pub use wx_server::{articles, emoticons, enrich, media, media_http, net_guard, web};
+pub use wx_store::{contacts, db, lexical, objects, search};
 
 #[cfg(feature = "ledger")]
 pub use wx_ledger as ledger;
 
-pub use db::{ArchiveDb, ArchivePaths, IngestRecord};
+pub use wx_store::{ArchiveDb, ArchivePaths, IngestRecord};

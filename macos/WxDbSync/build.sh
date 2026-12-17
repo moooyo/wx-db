@@ -18,14 +18,14 @@ else
   echo "1. Skipping Swift unit tests (SKIP_TESTS=1)..."
 fi
 
-echo "2. Ensuring release wx-db CLI binary is built..."
+echo "2. Ensuring release wx-db-sync collector binary is built..."
 export PATH="$HOME/.cargo/bin:$PATH"
-(cd "$ROOT_DIR" && cargo build --release --locked --offline --bin wx-db)
+(cd "$ROOT_DIR" && cargo build --release --locked --offline -p wx-collector --bin wx-db-sync)
 
 APP_BUNDLE="$STAGE_DIR/WxDbSync.app"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 cp "$APP_SRC/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
-install -m 755 "$ROOT_DIR/target/release/wx-db" "$APP_BUNDLE/Contents/MacOS/wx-db"
+install -m 755 "$ROOT_DIR/target/release/wx-db-sync" "$APP_BUNDLE/Contents/MacOS/wx-db"
 
 echo "3. Compiling macOS 26 Light/Dark AppIcon (.icon) and Assets.car..."
 ICON_BUNDLE="$STAGE_DIR/AppIcon.icon"

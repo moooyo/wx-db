@@ -1,0 +1,33 @@
+[package]
+name = "wx-store"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT"
+description = "Authoritative SQLite archive storage, content-addressed blob store, contacts index, and Tantivy search for wx-db"
+
+[features]
+default = ["ledger"]
+ledger = ["dep:wx-ledger"]
+
+[dependencies]
+anyhow = "1"
+fs4 = "=0.8.4"
+hex = "0.4"
+pinyin = { version = "=0.10.0", default-features = false, features = ["with_tone"] }
+rusqlite = { version = "0.32", features = ["bundled", "backup", "hooks"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tantivy = "=0.22.1"
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }
+wx-ledger = { path = "../wx-ledger", optional = true }
+wx-protocol = { path = "../wx-protocol" }
+zstd = { version = "0.13.6", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", default-features = false, features = ["fs"] }
+
+[dev-dependencies]
+regex = "1"

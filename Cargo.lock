@@ -3157,43 +3157,65 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
-name = "wx-db"
+name = "wx-collector"
 version = "0.2.0"
 dependencies = [
  "aes",
  "anyhow",
- "axum",
  "base64 0.22.1",
  "cbc",
  "clap",
- "ego-tree",
  "flate2",
  "fs4",
- "futures-util",
  "hex",
  "hmac",
  "image",
  "md-5",
  "notify",
  "pbkdf2",
- "pinyin",
  "quick-xml",
  "regex",
  "reqwest",
  "rusqlite",
- "rustix 1.1.6",
- "scraper",
  "serde",
  "serde_json",
  "sha2",
- "tantivy",
  "tempfile",
  "tokio",
  "tokio-util",
  "url",
  "uuid",
- "wx-ledger",
+ "wx-protocol",
  "wx-sqlcipher-vfs",
+ "wx-store",
+ "zstd",
+]
+
+[[package]]
+name = "wx-db"
+version = "0.2.0"
+dependencies = [
+ "aes",
+ "anyhow",
+ "axum",
+ "cbc",
+ "clap",
+ "flate2",
+ "hex",
+ "image",
+ "md-5",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "wx-collector",
+ "wx-ledger",
+ "wx-protocol",
+ "wx-server",
+ "wx-store",
  "zstd",
 ]
 
@@ -3210,11 +3232,81 @@ dependencies = [
 ]
 
 [[package]]
+name = "wx-protocol"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "quick-xml",
+ "serde",
+ "serde_json",
+ "sha2",
+ "url",
+]
+
+[[package]]
+name = "wx-server"
+version = "0.2.0"
+dependencies = [
+ "aes",
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "cbc",
+ "clap",
+ "ego-tree",
+ "flate2",
+ "futures-util",
+ "hex",
+ "image",
+ "quick-xml",
+ "regex",
+ "reqwest",
+ "rusqlite",
+ "scraper",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "url",
+ "uuid",
+ "wx-ledger",
+ "wx-protocol",
+ "wx-store",
+ "zstd",
+]
+
+[[package]]
 name = "wx-sqlcipher-vfs"
 version = "0.2.0"
 dependencies = [
  "anyhow",
  "rusqlite",
+]
+
+[[package]]
+name = "wx-store"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "fs4",
+ "hex",
+ "pinyin",
+ "regex",
+ "rusqlite",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tantivy",
+ "tempfile",
+ "uuid",
+ "wx-ledger",
+ "wx-protocol",
+ "zstd",
 ]
 
 [[package]]

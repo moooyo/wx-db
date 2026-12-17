@@ -1,0 +1,45 @@
+[package]
+name = "wx-server"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT"
+description = "HTTP/2 archive web server, embedded Web UI, article fetcher, AI enrichment runner, and Linux server CLI for wx-db"
+
+[features]
+default = ["ledger"]
+ledger = ["wx-store/ledger", "dep:wx-ledger"]
+
+[dependencies]
+aes = "0.8"
+anyhow = "1"
+axum = { version = "0.8", features = ["http2"] }
+base64 = "=0.22.1"
+bytes = "1"
+cbc = "0.1"
+clap = { version = "4", features = ["derive"] }
+ego-tree = "=0.10.0"
+flate2 = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+hex = "0.4"
+image = { version = "=0.25.8", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+quick-xml = "=0.37.5"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "http2"] }
+rusqlite = { version = "0.32", features = ["bundled", "backup", "hooks"] }
+scraper = { version = "=0.24.0", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal", "sync", "fs", "io-util", "process", "time", "io-std"] }
+tokio-util = { version = "0.7", features = ["io"] }
+url = "=2.5.9"
+uuid = { version = "1", features = ["v4"] }
+wx-ledger = { path = "../wx-ledger", optional = true }
+wx-protocol = { path = "../wx-protocol" }
+wx-store = { path = "../wx-store", default-features = false }
+zstd = { version = "0.13.6", default-features = false }
+
+[build-dependencies]
+zstd = { version = "0.13.6", default-features = false }
