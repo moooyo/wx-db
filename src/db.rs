@@ -20,7 +20,7 @@ pub const SCHEMA_VERSION: i64 = 1;
 
 /// Default minimum blob size (10 KiB) eligible for automatic chat-image OCR and coverage metrics.
 pub const DEFAULT_OCR_MIN_BYTES: i64 = 10_240;
-const EXTENSIONS_VERSION: i64 = 3;
+const EXTENSIONS_VERSION: i64 = 4;
 const STALE_INCOMING_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
 const SCHEMA: &str = r#"
@@ -78,6 +78,7 @@ CREATE TABLE contacts (
     updated_ms          INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX idx_contacts_updated_ms ON contacts (updated_ms);
+CREATE INDEX idx_contacts_avatar ON contacts (avatar_sha256) WHERE avatar_sha256 IS NOT NULL;
 
 CREATE TABLE room_members (
     room_id      TEXT NOT NULL,
@@ -115,8 +116,13 @@ CREATE TABLE messages (
     forwarded_json TEXT,
     note           TEXT,
     tags_json      TEXT,
+    meta_json      TEXT,
     raw_json       TEXT NOT NULL,
     updated_ms     INTEGER NOT NULL
+) STRICT;
+CREATE TABLE message_raw (
+    message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    raw_zstd   BLOB NOT NULL
 ) STRICT;
 CREATE INDEX idx_messages_timeline ON messages (room_id, sent_ts, sort_seq, id);
 CREATE INDEX idx_messages_sender_ts ON messages (sender, sent_ts);
@@ -137,6 +143,12 @@ CREATE TRIGGER trg_messages_ai_room_stats AFTER INSERT ON messages BEGIN
     ON CONFLICT(room_id) DO UPDATE SET
         msg_count = msg_count + 1,
         last_ts = MAX(last_ts, excluded.last_ts);
+END;
+CREATE TRIGGER trg_messages_au_room_stats AFTER UPDATE OF sent_ts ON messages
+WHEN NEW.sent_ts > OLD.sent_ts BEGIN
+    UPDATE room_stats
+    SET last_ts = MAX(last_ts, NEW.sent_ts)
+    WHERE room_id = NEW.room_id;
 END;
 CREATE TRIGGER trg_messages_ad_room_stats AFTER DELETE ON messages BEGIN
     UPDATE room_stats
@@ -232,6 +244,15 @@ CREATE TABLE articles (
 ) STRICT;
 CREATE INDEX idx_articles_state ON articles (capture_state, updated_ms);
 CREATE INDEX idx_articles_updated ON articles (updated_ms DESC, id DESC);
+CREATE INDEX idx_articles_html ON articles (html_sha256) WHERE html_sha256 IS NOT NULL;
+
+CREATE TABLE article_assets (
+    article_id  INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+    url         TEXT NOT NULL,
+    blob_sha256 TEXT NOT NULL REFERENCES blobs(sha256),
+    PRIMARY KEY (article_id, url)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX idx_article_assets_blob ON article_assets (blob_sha256);
 
 CREATE TABLE article_refs (
     article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
@@ -272,6 +293,14 @@ CREATE TABLE moments (
     updated_ms    INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX idx_moments_time ON moments (posted_ts DESC, id DESC);
+
+CREATE TABLE moment_media (
+    moment_id   INTEGER NOT NULL REFERENCES moments(id) ON DELETE CASCADE,
+    idx         INTEGER NOT NULL,
+    blob_sha256 TEXT NOT NULL REFERENCES blobs(sha256),
+    PRIMARY KEY (moment_id, idx)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX idx_moment_media_blob ON moment_media (blob_sha256);
 
 CREATE TABLE transfers (
     transfer_id   TEXT PRIMARY KEY,
@@ -355,6 +384,7 @@ CREATE TABLE emoticons (
 ) STRICT;
 CREATE INDEX idx_emoticons_pkg ON emoticons (package_id) WHERE package_id IS NOT NULL;
 CREATE INDEX idx_emoticons_blob_upd ON emoticons (updated_ms DESC) WHERE blob_sha256 IS NOT NULL;
+CREATE INDEX idx_emoticons_blob ON emoticons (blob_sha256) WHERE blob_sha256 IS NOT NULL;
 CREATE INDEX idx_emoticons_null_blob_upd ON emoticons (updated_ms DESC) WHERE blob_sha256 IS NULL;
 
 CREATE TABLE purge_blocklist (
@@ -557,7 +587,7 @@ impl ArchiveDb {
             paths.db_path().display()
         );
         let lock = acquire_write_lock(&paths)?;
-        let conn = Connection::open(paths.db_path())?;
+        let mut conn = Connection::open(paths.db_path())?;
         configure_conn(&conn, false)?;
         let meta = load_meta(&conn)?;
         ensure!(
@@ -566,7 +596,7 @@ impl ArchiveDb {
             meta.schema_ver,
             SCHEMA_VERSION
         );
-        ensure_extensions(&conn)?;
+        ensure_extensions(&mut conn)?;
         Ok(Self {
             paths,
             conn,
@@ -613,6 +643,49 @@ impl ArchiveDb {
 
     pub fn meta(&self) -> &ArchiveMeta {
         &self.meta
+    }
+
+    /// Return SQLite's `PRAGMA data_version`, which increments whenever any other connection
+    /// (including external CLI processes) commits a write transaction to `archive.db`.
+    pub fn data_version(&self) -> Result<i64> {
+        self.conn
+            .pragma_query_value(None, "data_version", |r| r.get(0))
+            .map_err(Into::into)
+    }
+
+    /// Load a single message's archival raw JSON, transparently decoding zstd bytes from cold
+    /// `message_raw` when present or falling back to legacy inline `messages.raw_json`.
+    pub fn load_message_raw_json(&self, message_id: i64) -> Result<Option<String>> {
+        let row: Option<(String, Option<Vec<u8>>)> = self
+            .conn
+            .query_row(
+                "SELECT m.raw_json, mr.raw_zstd
+                 FROM messages m
+                 LEFT JOIN message_raw mr ON mr.message_id = m.id
+                 WHERE m.id = ?1",
+                [message_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(legacy, zstd_blob)| resolve_raw_json(legacy, zstd_blob.as_deref())))
+    }
+
+    /// Load all archival raw JSON payloads for messages of a given `msg_type` (e.g. `47` stickers).
+    pub fn load_raw_json_by_msg_type(&self, msg_type: i64) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.raw_json, mr.raw_zstd
+             FROM messages m
+             LEFT JOIN message_raw mr ON mr.message_id = m.id
+             WHERE m.msg_type = ?1",
+        )?;
+        let rows = stmt
+            .query_map([msg_type], |r| {
+                let legacy: String = r.get(0)?;
+                let zstd_blob: Option<Vec<u8>> = r.get(1)?;
+                Ok(resolve_raw_json(legacy, zstd_blob.as_deref()))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// Resolve the archive owner's real WeChat handle (e.g. `wxid_...`).
@@ -2138,16 +2211,6 @@ impl ArchiveDb {
         Ok(out)
     }
 
-    fn has_room_stats(&self) -> bool {
-        self.conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='room_stats')",
-                [],
-                |r| r.get::<_, bool>(0),
-            )
-            .unwrap_or(false)
-    }
-
     /// Best-effort creation/cleanup of read-performance indexes on startup when the archive is
     /// writable. Checks `PRAGMA user_version` read-only first so up-to-date archives take zero
     /// write locks.
@@ -2176,20 +2239,6 @@ impl ArchiveDb {
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != "all");
         let pinned_flag: i64 = if pinned_only { 1 } else { 0 };
-
-        if !self.has_room_stats() {
-            let (_, rooms) = self.list_rooms_page(kind, pinned_only, 0, 50_000)?;
-            return Ok(rooms
-                .into_iter()
-                .map(|r| RoomSearchCandidate {
-                    room_id: r.room_id,
-                    title: r.title,
-                    kind: r.kind,
-                    pinned_ts: r.pinned_ts,
-                    last_ts: r.last_ts,
-                })
-                .collect());
-        }
 
         let sql = "SELECT rs.room_id,
                           COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), rs.room_id) AS title,
@@ -2268,16 +2317,6 @@ impl ArchiveDb {
     ) -> Result<HashMap<String, RoomSummary>> {
         let mut map = HashMap::with_capacity(room_ids.len());
         if room_ids.is_empty() {
-            return Ok(map);
-        }
-        if !self.has_room_stats() {
-            let want: std::collections::HashSet<&str> =
-                room_ids.iter().map(String::as_str).collect();
-            for r in self.list_rooms(50_000)? {
-                if want.contains(r.room_id.as_str()) {
-                    map.insert(r.room_id.clone(), r);
-                }
-            }
             return Ok(map);
         }
 
@@ -2380,10 +2419,9 @@ impl ArchiveDb {
             .filter(|s| !s.is_empty() && *s != "all");
         let pinned_flag: i64 = if pinned_only { 1 } else { 0 };
 
-        if self.has_room_stats() {
-            let total: usize = self
-                .conn
-                .query_row(
+        let total: usize = self
+            .conn
+            .query_row(
                     "SELECT COUNT(*)
                      FROM room_stats rs
                      LEFT JOIN contacts c ON c.handle = rs.room_id
@@ -2491,77 +2529,7 @@ impl ArchiveDb {
             ])?;
             let mut items = collect_room_summaries(&mut rows)?;
             self.enrich_room_display_titles(&mut items);
-            return Ok((total, items));
-        }
-
-        // Legacy fallback when `room_stats` table does not exist.
-        let sql = "SELECT m.room_id,
-                COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.room_id) AS title,
-                COALESCE(c.kind,
-                  CASE
-                    WHEN m.room_id LIKE '%@chatroom' OR m.room_id LIKE '%@im.chatroom' THEN 'group'
-                    WHEN m.room_id LIKE 'gh_%' THEN 'biz'
-                    WHEN m.room_id IN ('brandservicebox@hardcode', 'brandprivatemsg@hardcode', 'notifymessage', 'weixin', 'fmessage') THEN 'service'
-                    ELSE 'person'
-                  END) AS kind,
-                c.avatar_sha256,
-                c.announcement,
-                c.announcement_editor,
-                c.announcement_ts,
-                c.owner,
-                c.signature,
-                c.region,
-                c.labels_json,
-                c.pinned_ts,
-                COALESCE(c.is_hidden, 0) AS is_hidden,
-                c.draft,
-                (SELECT COUNT(*) FROM room_members rm WHERE rm.room_id = m.room_id) AS member_count,
-                COUNT(*) AS msg_count,
-                MIN(m.sent_ts) AS first_ts,
-                MAX(m.sent_ts) AS last_ts,
-                (SELECT CASE
-                          WHEN lm.text != '' THEN lm.text
-                          ELSE (SELECT CASE ma.role
-                                  WHEN 'image' THEN '[图片]'
-                                  WHEN 'voice' THEN '[语音]'
-                                  WHEN 'video' THEN '[视频]'
-                                  WHEN 'file'  THEN COALESCE('[文件] ' || ma.filename, '[文件]')
-                                  ELSE ''
-                                END
-                                FROM message_attachments ma
-                                WHERE ma.message_id = lm.id
-                                ORDER BY ma.slot LIMIT 1)
-                        END
-                 FROM messages lm
-                 WHERE lm.room_id = m.room_id
-                 ORDER BY lm.sent_ts DESC, lm.sort_seq DESC, lm.id DESC
-                 LIMIT 1) AS last_preview,
-                (SELECT COALESCE(NULLIF(sc.remark,''), NULLIF(sc.nickname,''), lm.sender)
-                 FROM messages lm
-                 LEFT JOIN contacts sc ON sc.handle = lm.sender
-                 WHERE lm.room_id = m.room_id
-                 ORDER BY lm.sent_ts DESC, lm.sort_seq DESC, lm.id DESC
-                 LIMIT 1) AS last_sender_name,
-                (SELECT lm.msg_type
-                 FROM messages lm
-                 WHERE lm.room_id = m.room_id
-                 ORDER BY lm.sent_ts DESC, lm.sort_seq DESC, lm.id DESC
-                 LIMIT 1) AS last_msg_type
-         FROM messages m
-         LEFT JOIN contacts c ON c.handle = m.room_id
-         WHERE (?1 IS NULL OR COALESCE(c.kind, 'person') = ?1)
-           AND (?2 = 0 OR (c.pinned_ts IS NOT NULL AND c.pinned_ts > 0))
-         GROUP BY m.room_id
-         ORDER BY (CASE WHEN c.pinned_ts IS NOT NULL AND c.pinned_ts > 0 THEN 1 ELSE 0 END) DESC,
-                  last_ts DESC,
-                  m.room_id ASC";
-        let mut stmt = self.conn.prepare(sql)?;
-        let mut rows = stmt.query(params![kind_filter, pinned_flag])?;
-        let all = collect_room_summaries(&mut rows)?;
-        let total = all.len();
-        let mut page: Vec<_> = all.into_iter().skip(offset).take(limit).collect();
-        self.enrich_room_display_titles(&mut page);
-        Ok((total, page))
+            Ok((total, items))
     }
 
     pub fn set_room_pinned(&mut self, room_id: &str, pinned: bool) -> Result<Option<i64>> {
@@ -2660,25 +2628,15 @@ impl ArchiveDb {
         let shared_rooms: Vec<(String, String)> = stmt
             .query_map([&handle], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let has_dm: bool = if self.has_room_stats() {
-            self.conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM room_stats WHERE room_id = ?1 AND msg_count > 0)",
-                    [&handle],
-                    |r| r.get::<_, i64>(0),
-                )
-                .unwrap_or(0)
-                != 0
-        } else {
-            self.conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM messages WHERE room_id = ?1 LIMIT 1)",
-                    [&handle],
-                    |r| r.get::<_, i64>(0),
-                )
-                .unwrap_or(0)
-                != 0
-        };
+        let has_dm: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM room_stats WHERE room_id = ?1 AND msg_count > 0)",
+                [&handle],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            != 0;
         let dm_room_id = has_dm.then(|| handle.clone());
         // Split `WHERE sender = ?1 OR room_id = ?1` into separate single-seek MIN/MAX index lookups
         // (`idx_messages_timeline` for `room_id`, `idx_messages_sender_ts` for `sender`) to avoid
@@ -2836,12 +2794,32 @@ impl ArchiveDb {
         let mut xml_by_id = HashMap::with_capacity(sub2000_ids.len());
         for chunk in sub2000_ids.chunks(500) {
             let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-            let sql = format!("SELECT id, raw_json FROM messages WHERE id IN ({placeholders})");
+            let sql = format!(
+                "SELECT m.id, m.meta_json, m.raw_json, mr.raw_zstd
+                 FROM messages m
+                 LEFT JOIN message_raw mr ON mr.message_id = m.id
+                 WHERE m.id IN ({placeholders})"
+            );
             let mut raw_stmt = self.conn.prepare(&sql)?;
             let mut qrows = raw_stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
             while let Some(r) = qrows.next()? {
                 let id: i64 = r.get(0)?;
-                let raw: String = r.get(1)?;
+                let meta_json: Option<String> = r.get(1)?;
+                if let Some(meta) = parse_message_meta(meta_json.as_deref()) {
+                    xml_by_id.insert(
+                        id,
+                        crate::wechat::rich::ParsedTransfer {
+                            amount: meta.transfer_amount,
+                            memo: meta.transfer_memo,
+                            pay_subtype: meta.pay_subtype,
+                            transfer_id: meta.transfer_id,
+                            payer: meta.transfer_payer,
+                            receiver: meta.transfer_receiver,
+                        },
+                    );
+                    continue;
+                }
+                let raw = resolve_raw_json(r.get(2)?, r.get::<_, Option<Vec<u8>>>(3)?.as_deref());
                 if let Some(c) = extract_raw_json_content(&raw) {
                     xml_by_id.insert(id, crate::wechat::rich::extract_transfer_details(&c));
                 }
@@ -2953,21 +2931,28 @@ impl ArchiveDb {
         let mut seen_md5s: HashSet<String> = HashSet::with_capacity(sticker_ids.len());
         for chunk in sticker_ids.chunks(500) {
             let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-            let sql = format!("SELECT id, raw_json FROM messages WHERE id IN ({placeholders})");
+            let sql = format!(
+                "SELECT m.id, m.meta_json, m.raw_json, mr.raw_zstd
+                 FROM messages m
+                 LEFT JOIN message_raw mr ON mr.message_id = m.id
+                 WHERE m.id IN ({placeholders})"
+            );
             let mut raw_stmt = self.conn.prepare(&sql)?;
             let mut qrows = raw_stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
             while let Some(r) = qrows.next()? {
                 let id: i64 = r.get(0)?;
-                let raw: String = r.get(1)?;
-                let body = serde_json::from_str::<serde_json::Value>(&raw)
-                    .ok()
-                    .and_then(|v| {
-                        v.get("content")
-                            .and_then(|c| c.as_str())
-                            .map(str::to_string)
-                    })
-                    .unwrap_or(raw);
-                if let Some(md5) = crate::wechat::emoticons::extract_xml_attr(&body, "md5") {
+                let meta_json: Option<String> = r.get(1)?;
+                let md5 = parse_message_meta(meta_json.as_deref())
+                    .and_then(|m| m.sticker_md5)
+                    .or_else(|| {
+                        let raw = resolve_raw_json(
+                            r.get(2).ok()?,
+                            r.get::<_, Option<Vec<u8>>>(3).ok()?.as_deref(),
+                        );
+                        let body = extract_raw_json_content(&raw).unwrap_or(raw);
+                        crate::wechat::emoticons::extract_xml_attr(&body, "md5")
+                    });
+                if let Some(md5) = md5 {
                     let low = md5.to_ascii_lowercase();
                     if seen_md5s.insert(low.clone()) {
                         unique_md5s.push(low.clone());
@@ -3050,15 +3035,29 @@ impl ArchiveDb {
             return Ok(HashMap::new());
         }
         let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!("SELECT id, raw_json FROM messages WHERE id IN ({placeholders})");
+        let sql = format!(
+            "SELECT m.id, m.meta_json, m.raw_json, mr.raw_zstd
+             FROM messages m
+             LEFT JOIN message_raw mr ON mr.message_id = m.id
+             WHERE m.id IN ({placeholders})"
+        );
         let mut stmt = self.conn.prepare(&sql)?;
         let mut qrows = stmt.query(rusqlite::params_from_iter(ids.iter()))?;
         let mut out = HashMap::new();
         while let Some(r) = qrows.next()? {
             let msg_id: i64 = r.get(0)?;
-            let raw_json: String = r.get(1)?;
-            let body = extract_raw_json_content(&raw_json).unwrap_or(raw_json);
-            let meta = crate::wechat::rich::extract_link_card_meta(&body);
+            let meta_json: Option<String> = r.get(1)?;
+            let meta = if let Some(parsed) = parse_message_meta(meta_json.as_deref()) {
+                crate::wechat::rich::LinkCardMeta {
+                    url: parsed.link_url,
+                    source: parsed.link_source,
+                }
+            } else {
+                let raw_json =
+                    resolve_raw_json(r.get(2)?, r.get::<_, Option<Vec<u8>>>(3)?.as_deref());
+                let body = extract_raw_json_content(&raw_json).unwrap_or(raw_json);
+                crate::wechat::rich::extract_link_card_meta(&body)
+            };
             if meta.url.is_some() || meta.source.is_some() {
                 out.insert(msg_id, meta);
             }
@@ -3153,20 +3152,31 @@ impl ArchiveDb {
             HashMap::with_capacity(need_raw_ids.len());
         for chunk in need_raw_ids.chunks(500) {
             let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-            let sql = format!("SELECT id, raw_json FROM messages WHERE id IN ({placeholders})");
+            let sql = format!(
+                "SELECT m.id, m.meta_json, m.raw_json, mr.raw_zstd
+                 FROM messages m
+                 LEFT JOIN message_raw mr ON mr.message_id = m.id
+                 WHERE m.id IN ({placeholders})"
+            );
             let mut raw_stmt = self.conn.prepare(&sql)?;
             let mut qrows = raw_stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
             while let Some(r) = qrows.next()? {
                 let id: i64 = r.get(0)?;
-                let raw: String = r.get(1)?;
-                let body = serde_json::from_str::<serde_json::Value>(&raw)
-                    .ok()
-                    .and_then(|v| {
-                        v.get("content")
-                            .and_then(|c| c.as_str())
-                            .map(str::to_string)
-                    })
-                    .unwrap_or(raw);
+                let meta_json: Option<String> = r.get(1)?;
+                if let Some(parsed) = parse_message_meta(meta_json.as_deref()) {
+                    if parsed.reply_sender.is_some() || parsed.reply_text.is_some() {
+                        xml_previews.insert(
+                            id,
+                            (
+                                parsed.reply_sender.unwrap_or_default(),
+                                parsed.reply_text.unwrap_or_default(),
+                            ),
+                        );
+                        continue;
+                    }
+                }
+                let raw = resolve_raw_json(r.get(2)?, r.get::<_, Option<Vec<u8>>>(3)?.as_deref());
+                let body = extract_raw_json_content(&raw).unwrap_or(raw);
                 if let Some(preview) = crate::wechat::rich::extract_reply_preview(&body) {
                     xml_previews.insert(id, preview);
                 }
@@ -3473,26 +3483,15 @@ impl ArchiveDb {
     /// - any other handle -> exact match on `m.sender`
     /// O(1) lookup of a conversation's latest message timestamp from `room_stats` for cache freshness.
     pub fn room_last_ts(&self, room_id: &str) -> Result<i64> {
-        if self.has_room_stats() {
-            Ok(self
-                .conn
-                .query_row(
-                    "SELECT last_ts FROM room_stats WHERE room_id = ?1",
-                    [room_id],
-                    |r| r.get::<_, i64>(0),
-                )
-                .optional()?
-                .unwrap_or(0))
-        } else {
-            Ok(self
-                .conn
-                .query_row(
-                    "SELECT COALESCE(MAX(sent_ts), 0) FROM messages WHERE room_id = ?1",
-                    [room_id],
-                    |r| r.get::<_, i64>(0),
-                )
-                .unwrap_or(0))
-        }
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT last_ts FROM room_stats WHERE room_id = ?1",
+                [room_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or(0))
     }
 
     /// Paginated media/files/links belonging to a conversation for the chat InfoPane (B-6).
@@ -4078,18 +4077,18 @@ impl ArchiveDb {
             }
         }
         {
-            let pat = format!("%{sha256}%");
             let mut stmt = self.conn.prepare(
-                "SELECT m.id,
+                "SELECT DISTINCT m.id,
                         COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author) AS sender_name,
                         m.posted_ts
-                 FROM moments m
+                 FROM moment_media mm
+                 JOIN moments m ON m.id = mm.moment_id
                  LEFT JOIN contacts c ON c.handle = m.author
-                 WHERE m.media_json LIKE ?1
+                 WHERE mm.blob_sha256 = ?1
                  ORDER BY m.posted_ts ASC
                  LIMIT 100",
             )?;
-            let mut rows = stmt.query([pat])?;
+            let mut rows = stmt.query([sha256])?;
             while let Some(r) = rows.next()? {
                 out.push(BlobRefItem {
                     kind: "moment".into(),
@@ -4164,48 +4163,41 @@ impl ArchiveDb {
             }
         }
 
-        // 2. Single pass over moments matching any requested SHA-256.
+        // 2. Indexed lookup over `moment_media` for all requested SHA-256 digests.
         {
-            let like_conds = (1..=unique.len())
-                .map(|i| format!("m.media_json LIKE ?{i}"))
+            let ph = (1..=unique.len())
+                .map(|i| format!("?{i}"))
                 .collect::<Vec<_>>()
-                .join(" OR ");
-            let pats: Vec<String> = unique.iter().map(|s| format!("%{s}%")).collect();
+                .join(",");
             let sql = format!(
-                "SELECT m.id,
+                "SELECT DISTINCT mm.blob_sha256,
+                        m.id,
                         COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author) AS sender_name,
-                        m.posted_ts,
-                        m.media_json
-                 FROM moments m
+                        m.posted_ts
+                 FROM moment_media mm
+                 JOIN moments m ON m.id = mm.moment_id
                  LEFT JOIN contacts c ON c.handle = m.author
-                 WHERE {like_conds}
-                 ORDER BY m.posted_ts ASC"
+                 WHERE mm.blob_sha256 IN ({ph})
+                 ORDER BY mm.blob_sha256 ASC, m.posted_ts ASC"
             );
-            let mut moment_counts: HashMap<&str, usize> = HashMap::new();
+            let mut moment_counts: HashMap<String, usize> = HashMap::new();
             let mut stmt = self.conn.prepare(&sql)?;
-            let mut rows = stmt.query(rusqlite::params_from_iter(pats.iter()))?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(unique.iter()))?;
             while let Some(r) = rows.next()? {
-                let id: i64 = r.get(0)?;
-                let sender_name: String = r.get(1)?;
-                let ts: i64 = r.get(2)?;
-                let media_json: String = r.get(3)?;
-                for sha in &unique {
-                    if media_json.contains(sha.as_str()) {
-                        let cnt = moment_counts.entry(sha.as_str()).or_insert(0);
-                        if *cnt < 100 {
-                            *cnt += 1;
-                            if let Some(list) = out.get_mut(sha) {
-                                list.push(BlobRefItem {
-                                    kind: "moment".into(),
-                                    id,
-                                    room_id: None,
-                                    room_title: None,
-                                    sender_name: sender_name.clone(),
-                                    ts,
-                                    role: "moment".into(),
-                                });
-                            }
-                        }
+                let sha: String = r.get(0)?;
+                let cnt = moment_counts.entry(sha.clone()).or_insert(0);
+                if *cnt < 100 {
+                    *cnt += 1;
+                    if let Some(list) = out.get_mut(&sha) {
+                        list.push(BlobRefItem {
+                            kind: "moment".into(),
+                            id: r.get(1)?,
+                            room_id: None,
+                            room_title: None,
+                            sender_name: r.get(2)?,
+                            ts: r.get(3)?,
+                            role: "moment".into(),
+                        });
                     }
                 }
             }
@@ -4730,12 +4722,13 @@ impl ArchiveDb {
         let sql = format!(
             "SELECT t.transfer_id, t.kind, t.room_id, t.payer, t.receiver, t.server_id,
                     t.status_code, t.begin_ts, t.modified_ts,
-                    m.id, m.outgoing, m.text, m.raw_json, m.sender
+                    m.id, m.outgoing, m.text, m.meta_json, m.raw_json, mr.raw_zstd, m.sender
              FROM transfers t
              LEFT JOIN messages m
                ON t.room_id IS NOT NULL
               AND t.server_id IS NOT NULL
               AND m.msg_key = 'srv:' || t.room_id || ':' || t.server_id
+             LEFT JOIN message_raw mr ON mr.message_id = m.id
              WHERE {where_sql}
              ORDER BY t.begin_ts DESC
              LIMIT ?{}",
@@ -4752,22 +4745,56 @@ impl ArchiveDb {
             let message_id: Option<i64> = r.get(9)?;
             let outgoing: Option<bool> = r.get::<_, Option<i64>>(10)?.map(|v| v != 0);
             let msg_text: Option<String> = r.get(11)?;
-            let msg_raw_json: Option<String> = r.get(12)?;
-            let msg_sender = non_empty_opt(r.get(13)?)
+            let msg_meta_json: Option<String> = r.get(12)?;
+            let msg_legacy_raw: Option<String> = r.get(13)?;
+            let msg_raw_zstd: Option<Vec<u8>> = r.get(14)?;
+            let msg_sender = non_empty_opt(r.get(15)?)
                 .filter(|s| !is_group_room_id(s));
-            let extracted = extract_transfer_msg_fields(
-                &kind,
-                msg_text.as_deref(),
-                msg_raw_json.as_deref(),
-            );
+
+            let (extracted, is_group_split) = if let Some(meta) =
+                parse_message_meta(msg_meta_json.as_deref())
+            {
+                let xml_status_code = crate::wechat::rich::transfer_status_code_from_subtype(
+                    meta.pay_subtype.as_deref(),
+                );
+                let mut ex = ExtractedTransferFields {
+                    amount: meta.transfer_amount,
+                    memo: meta.transfer_memo,
+                    payer: meta.transfer_payer,
+                    receiver: meta.transfer_receiver,
+                    xml_status_code,
+                };
+                if ex.amount.is_none() || ex.memo.is_none() {
+                    let fb = extract_transfer_msg_fields(&kind, msg_text.as_deref(), None);
+                    if ex.amount.is_none() {
+                        ex.amount = fb.amount;
+                    }
+                    if ex.memo.is_none() {
+                        ex.memo = fb.memo;
+                    }
+                }
+                (
+                    ex,
+                    kind == "red_envelope" && meta.is_group_split.unwrap_or(false),
+                )
+            } else {
+                let msg_raw_json = msg_legacy_raw
+                    .map(|legacy| resolve_raw_json(legacy, msg_raw_zstd.as_deref()));
+                let ex = extract_transfer_msg_fields(
+                    &kind,
+                    msg_text.as_deref(),
+                    msg_raw_json.as_deref(),
+                );
+                let gs = kind == "red_envelope"
+                    && msg_raw_json
+                        .as_deref()
+                        .is_some_and(crate::wechat::rich::is_group_split_xml);
+                (ex, gs)
+            };
             let payer = db_payer.or(extracted.payer).or(msg_sender);
             let receiver = db_receiver.or(extracted.receiver);
             let status_code =
                 refine_transfer_status_code(&kind, db_status_code, extracted.xml_status_code);
-            let is_group_split = kind == "red_envelope"
-                && msg_raw_json
-                    .as_deref()
-                    .is_some_and(crate::wechat::rich::is_group_split_xml);
             out.push(TransferRow {
                 transfer_id: r.get(0)?,
                 kind,
@@ -4840,38 +4867,43 @@ impl ArchiveDb {
             text: String,
             reply_to_key: Option<String>,
             forwarded_json: Option<String>,
+            meta_json: Option<String>,
             raw_json: String,
         }
         let empty_caps = HashMap::new();
         let select_sql = match scope {
             ReparseScope::OnlyForwards => {
-                "SELECT id, room_id, sender, msg_type, sub_type, text, reply_to_key, forwarded_json, raw_json
-                 FROM messages
-                 WHERE id > ?1 AND msg_type = 49 AND sub_type = 19
-                 ORDER BY id ASC
+                "SELECT m.id, m.room_id, m.sender, m.msg_type, m.sub_type, m.text, m.reply_to_key, m.forwarded_json, m.meta_json, m.raw_json, mr.raw_zstd
+                 FROM messages m
+                 LEFT JOIN message_raw mr ON mr.message_id = m.id
+                 WHERE m.id > ?1 AND m.msg_type = 49 AND m.sub_type = 19
+                 ORDER BY m.id ASC
                  LIMIT ?2"
             }
             ReparseScope::OnlySystem => {
-                "SELECT id, room_id, sender, msg_type, sub_type, text, reply_to_key, forwarded_json, raw_json
-                 FROM messages
-                 WHERE id > ?1 AND msg_type IN (10000, 10002)
-                 ORDER BY id ASC
+                "SELECT m.id, m.room_id, m.sender, m.msg_type, m.sub_type, m.text, m.reply_to_key, m.forwarded_json, m.meta_json, m.raw_json, mr.raw_zstd
+                 FROM messages m
+                 LEFT JOIN message_raw mr ON mr.message_id = m.id
+                 WHERE m.id > ?1 AND m.msg_type IN (10000, 10002)
+                 ORDER BY m.id ASC
                  LIMIT ?2"
             }
             ReparseScope::OnlyMalformed => {
-                "SELECT id, room_id, sender, msg_type, sub_type, text, reply_to_key, forwarded_json, raw_json
-                 FROM messages
-                 WHERE id > ?1
-                   AND msg_type IN (3, 42, 43, 47, 48, 49, 50, 62, 66, 67, 10000, 10002)
-                   AND (text LIKE '%<%' OR text LIKE '%$wxid_%' OR (msg_type = 49 AND sub_type = 2001 AND raw_json LIKE '%newaa_3x%'))
-                 ORDER BY id ASC
+                "SELECT m.id, m.room_id, m.sender, m.msg_type, m.sub_type, m.text, m.reply_to_key, m.forwarded_json, m.meta_json, m.raw_json, mr.raw_zstd
+                 FROM messages m
+                 LEFT JOIN message_raw mr ON mr.message_id = m.id
+                 WHERE m.id > ?1
+                   AND m.msg_type IN (3, 42, 43, 47, 48, 49, 50, 62, 66, 67, 10000, 10002)
+                   AND (m.text LIKE '%<%' OR m.text LIKE '%$wxid_%' OR (m.msg_type = 49 AND m.sub_type = 2001))
+                 ORDER BY m.id ASC
                  LIMIT ?2"
             }
             ReparseScope::All => {
-                "SELECT id, room_id, sender, msg_type, sub_type, text, reply_to_key, forwarded_json, raw_json
-                 FROM messages
-                 WHERE id > ?1 AND msg_type IN (3, 42, 43, 47, 48, 49, 50, 62, 66, 67, 10000, 10002)
-                 ORDER BY id ASC
+                "SELECT m.id, m.room_id, m.sender, m.msg_type, m.sub_type, m.text, m.reply_to_key, m.forwarded_json, m.meta_json, m.raw_json, mr.raw_zstd
+                 FROM messages m
+                 LEFT JOIN message_raw mr ON mr.message_id = m.id
+                 WHERE m.id > ?1 AND m.msg_type IN (3, 42, 43, 47, 48, 49, 50, 62, 66, 67, 10000, 10002)
+                 ORDER BY m.id ASC
                  LIMIT ?2"
             }
         };
@@ -4884,6 +4916,8 @@ impl ArchiveDb {
                 let mut stmt = self.conn.prepare(select_sql)?;
                 let rows = stmt
                     .query_map(params![after_id, CHUNK], |r| {
+                        let legacy_raw: String = r.get(9)?;
+                        let zstd_blob: Option<Vec<u8>> = r.get(10)?;
                         Ok(ReparseRow {
                             id: r.get(0)?,
                             room_id: r.get(1)?,
@@ -4893,7 +4927,8 @@ impl ArchiveDb {
                             text: r.get(5)?,
                             reply_to_key: r.get(6)?,
                             forwarded_json: r.get(7)?,
-                            raw_json: r.get(8)?,
+                            meta_json: r.get(8)?,
+                            raw_json: resolve_raw_json(legacy_raw, zstd_blob.as_deref()),
                         })
                     })?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -4915,9 +4950,17 @@ impl ArchiveDb {
                 text: old_text,
                 reply_to_key: old_reply,
                 forwarded_json: old_fwd,
+                meta_json: old_meta,
                 raw_json,
             } in candidates
             {
+                let new_meta = extract_message_meta(msg_type, sub_type, &raw_json);
+                if new_meta != old_meta && new_meta.is_some() {
+                    tx.execute(
+                        "UPDATE messages SET meta_json = ?1 WHERE id = ?2",
+                        params![new_meta, id],
+                    )?;
+                }
                 let body = serde_json::from_str::<serde_json::Value>(&raw_json)
                     .ok()
                     .and_then(|v| {
@@ -5041,17 +5084,8 @@ impl ArchiveDb {
                 continue;
             };
             let magic = &hdr[..n];
-            let detected_img = if magic.starts_with(&[0xFF, 0xD8, 0xFF]) {
-                Some("image/jpeg")
-            } else if magic.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
-                Some("image/png")
-            } else if magic.starts_with(b"GIF8") {
-                Some("image/gif")
-            } else if magic.len() >= 12 && &magic[..4] == b"RIFF" && &magic[8..12] == b"WEBP" {
-                Some("image/webp")
-            } else {
-                None
-            };
+            let detected_img = crate::media_http::sniff_image_mime(magic)
+                .filter(|m| matches!(*m, "image/jpeg" | "image/png" | "image/gif" | "image/webp"));
             if let Some(img_mime) = detected_img {
                 updates.push((sha, old_mime, img_mime));
             }
@@ -5088,17 +5122,23 @@ impl ArchiveDb {
     pub fn repair_article_urls(&mut self) -> Result<usize> {
         let candidates: Vec<(i64, String, String, String)> = {
             let mut stmt = self.conn.prepare(
-                "SELECT DISTINCT a.id, a.canonical_key, a.canonical_url, m.raw_json
+                "SELECT DISTINCT a.id, a.canonical_key, a.canonical_url, m.raw_json, mr.raw_zstd
                  FROM articles a
                  JOIN article_refs r ON r.article_id = a.id
                  JOIN messages m ON m.id = r.message_id
+                 LEFT JOIN message_raw mr ON mr.message_id = m.id
                  WHERE a.canonical_url LIKE '%/s?%'
-                   AND a.canonical_url NOT LIKE '%chksm=%'
-                   AND m.raw_json LIKE '%chksm=%'",
+                   AND a.canonical_url NOT LIKE '%chksm=%'",
             )?;
-            let out = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut out = Vec::new();
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let raw_json =
+                    resolve_raw_json(r.get(3)?, r.get::<_, Option<Vec<u8>>>(4)?.as_deref());
+                if raw_json.contains("chksm=") {
+                    out.push((r.get(0)?, r.get(1)?, r.get(2)?, raw_json));
+                }
+            }
             out
         };
 
@@ -5138,21 +5178,11 @@ impl ArchiveDb {
     }
 
     pub fn status_summary(&self) -> Result<StatusSummary> {
-        let (messages, last_message_ts): (i64, Option<i64>) = if self.has_room_stats() {
-            self.conn.query_row(
-                "SELECT COALESCE(SUM(msg_count), 0), MAX(last_ts) FROM room_stats WHERE msg_count > 0",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?
-        } else {
-            let m: i64 = self
-                .conn
-                .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
-            let ts: Option<i64> =
-                self.conn
-                    .query_row("SELECT MAX(sent_ts) FROM messages", [], |r| r.get(0))?;
-            (m, ts)
-        };
+        let (messages, last_message_ts): (i64, Option<i64>) = self.conn.query_row(
+            "SELECT COALESCE(SUM(msg_count), 0), MAX(last_ts) FROM room_stats WHERE msg_count > 0",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         let contacts: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM contacts", [], |r| r.get(0))?;
@@ -6768,6 +6798,147 @@ fn lookup_contact_display_tx(tx: &Transaction<'_>, handle: &str) -> Option<Strin
     .filter(|s| !s.trim().is_empty())
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+struct MessageMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sticker_md5: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    link_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    link_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transfer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pay_subtype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transfer_payer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transfer_receiver: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transfer_amount: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transfer_memo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    is_group_split: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reply_sender: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reply_text: Option<String>,
+}
+
+impl MessageMeta {
+    fn is_empty(&self) -> bool {
+        self.sticker_md5.is_none()
+            && self.link_url.is_none()
+            && self.link_source.is_none()
+            && self.transfer_id.is_none()
+            && self.pay_subtype.is_none()
+            && self.transfer_payer.is_none()
+            && self.transfer_receiver.is_none()
+            && self.transfer_amount.is_none()
+            && self.transfer_memo.is_none()
+            && self.is_group_split.is_none()
+            && self.reply_sender.is_none()
+            && self.reply_text.is_none()
+    }
+}
+
+fn parse_message_meta(meta_json: Option<&str>) -> Option<MessageMeta> {
+    let raw = meta_json?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    serde_json::from_str(raw).ok()
+}
+
+/// Extract compact read-path metadata from `raw_json` once at ingest/reparse time so hot chat
+/// page loads do not need to decompress cold `message_raw` or re-parse XML.
+fn extract_message_meta(msg_type: i64, sub_type: i64, raw_json: &str) -> Option<String> {
+    if raw_json.len() <= 2 {
+        return None;
+    }
+    let is_sticker = msg_type == 47 || (msg_type == 49 && sub_type == 8);
+    let is_link = msg_type == 49 && crate::wechat::rich::is_link_card_sub_type(sub_type);
+    let is_transfer = msg_type == 49 && sub_type == 2000;
+    let is_red_packet = msg_type == 49 && sub_type == 2001;
+    let is_quote = msg_type == 49 && sub_type == 57;
+    if !(is_sticker || is_link || is_transfer || is_red_packet || is_quote) {
+        return None;
+    }
+    let body = extract_raw_json_content(raw_json).unwrap_or_else(|| raw_json.to_string());
+    let mut meta = MessageMeta::default();
+    if is_sticker {
+        meta.sticker_md5 = crate::wechat::emoticons::extract_xml_attr(&body, "md5")
+            .map(|s| s.to_ascii_lowercase());
+    }
+    if is_link {
+        let lm = crate::wechat::rich::extract_link_card_meta(&body);
+        meta.link_url = lm.url;
+        meta.link_source = lm.source;
+    }
+    if is_transfer {
+        let p = crate::wechat::rich::extract_transfer_details(&body);
+        meta.transfer_id = p.transfer_id;
+        meta.pay_subtype = p.pay_subtype;
+        meta.transfer_payer = p.payer;
+        meta.transfer_receiver = p.receiver;
+        meta.transfer_amount = p.amount.map(|a| a.replace('￥', "¥"));
+        meta.transfer_memo = p.memo;
+    }
+    if is_red_packet {
+        meta.transfer_memo = crate::wechat::rich::extract_red_envelope_wish(&body);
+        if crate::wechat::rich::is_group_split_xml(&body) {
+            meta.is_group_split = Some(true);
+        }
+    }
+    if is_quote {
+        if let Some((sender, text)) = crate::wechat::rich::extract_reply_preview(&body) {
+            if !sender.is_empty() {
+                meta.reply_sender = Some(sender);
+            }
+            if !text.is_empty() {
+                meta.reply_text = Some(text);
+            }
+        }
+    }
+    if meta.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&meta).ok()
+    }
+}
+
+fn compress_raw_json(raw: &str) -> Result<Vec<u8>> {
+    zstd::bulk::compress(raw.as_bytes(), 3).context("zstd compress message_raw failed")
+}
+
+fn resolve_raw_json(legacy_raw: String, raw_zstd: Option<&[u8]>) -> String {
+    if let Some(blob) = raw_zstd {
+        if let Ok(decompressed) = zstd::bulk::decompress(blob, 16 * 1024 * 1024) {
+            if let Ok(s) = String::from_utf8(decompressed) {
+                return s;
+            }
+        }
+    }
+    legacy_raw
+}
+
+fn load_single_message_raw_tx(
+    tx: &Transaction<'_>,
+    msg_id: i64,
+    legacy_raw: &str,
+) -> Result<String> {
+    let zstd_blob: Option<Vec<u8>> = {
+        let mut stmt =
+            tx.prepare_cached("SELECT raw_zstd FROM message_raw WHERE message_id = ?1")?;
+        stmt.query_row([msg_id], |r| r.get(0)).optional()?
+    };
+    Ok(resolve_raw_json(
+        legacy_raw.to_string(),
+        zstd_blob.as_deref(),
+    ))
+}
+
 struct ExistingMessageRow {
     id: i64,
     msg_key: String,
@@ -6783,6 +6954,7 @@ struct ExistingMessageRow {
     text: String,
     reply_to_key: Option<String>,
     forwarded_json: Option<String>,
+    meta_json: Option<String>,
     raw_json: String,
 }
 
@@ -6808,7 +6980,8 @@ fn fetch_existing_message_tx(
             text: r.get(11)?,
             reply_to_key: r.get(12)?,
             forwarded_json: r.get(13)?,
-            raw_json: r.get(14)?,
+            meta_json: r.get(14)?,
+            raw_json: r.get(15)?,
         })
     })
     .optional()
@@ -6832,10 +7005,10 @@ fn upsert_message_tx(
     now: i64,
 ) -> Result<i64> {
     const MSG_SELECT_BY_KEY: &str = "SELECT id, msg_key, source_key, server_id, sender, outgoing, \
-        msg_type, sub_type, sent_ts, sort_seq, recalled, text, reply_to_key, forwarded_json, raw_json \
+        msg_type, sub_type, sent_ts, sort_seq, recalled, text, reply_to_key, forwarded_json, meta_json, raw_json \
         FROM messages WHERE msg_key = ?1";
     const MSG_SELECT_BY_SRC: &str = "SELECT id, msg_key, source_key, server_id, sender, outgoing, \
-        msg_type, sub_type, sent_ts, sort_seq, recalled, text, reply_to_key, forwarded_json, raw_json \
+        msg_type, sub_type, sent_ts, sort_seq, recalled, text, reply_to_key, forwarded_json, meta_json, raw_json \
         FROM messages WHERE source_key = ?1";
 
     // 1. Resolve existing message by msg_key, or fallback to source_key for late server_id backfill
@@ -6930,11 +7103,6 @@ fn upsert_message_tx(
             m.forwarded_json.as_deref().or(old.forwarded_json.as_deref())
         };
         let preserve_raw = incoming_is_recall || m.raw_json.len() <= 2;
-        let merged_raw = if preserve_raw && old.raw_json.len() > 2 {
-            old.raw_json.as_str()
-        } else {
-            m.raw_json.as_str()
-        };
 
         // If a MediaUpgrade placeholder arrived before the main message (`sent_ts == 0`), backfill
         // the true timestamp, sort_seq, msg_type, and sub_type once the real message arrives.
@@ -6947,6 +7115,21 @@ fn upsert_message_tx(
         };
         let merged_msg_type = if backfill_shell { m.msg_type } else { old.msg_type };
         let merged_sub_type = if backfill_shell { m.sub_type } else { old.sub_type };
+
+        // Only read/update cold `message_raw` when an actual non-trivial raw payload arrived
+        // (never rewrite cold XML on server_id backfill, recall toggles, or identical re-ingest).
+        let (raw_changed, merged_meta) = if preserve_raw {
+            (false, old.meta_json.clone())
+        } else {
+            let existing_raw = load_single_message_raw_tx(tx, old.id, &old.raw_json)?;
+            if m.raw_json == existing_raw {
+                (false, old.meta_json.clone())
+            } else {
+                let next_meta = extract_message_meta(merged_msg_type, merged_sub_type, &m.raw_json)
+                    .or_else(|| old.meta_json.clone());
+                (true, next_meta)
+            }
+        };
 
         let row_changed = merged_msg_key != old.msg_key
             || merged_source_key != old.source_key
@@ -6961,7 +7144,7 @@ fn upsert_message_tx(
             || merged_text != old.text
             || merged_reply_to != old.reply_to_key.as_deref()
             || merged_fwd != old.forwarded_json.as_deref()
-            || merged_raw != old.raw_json;
+            || merged_meta != old.meta_json;
 
         let search_changed = merged_sender != old.sender
             || merged_text != old.text
@@ -6969,62 +7152,67 @@ fn upsert_message_tx(
             || merged_sent_ts != old.sent_ts
             || merged_sort_seq != old.sort_seq;
 
-        if row_changed {
-            {
-                let mut stmt = tx.prepare_cached(
-                    "UPDATE messages SET
-                       msg_key = ?2,
-                       source_key = ?3,
-                       server_id = ?4,
-                       sender = ?5,
-                       outgoing = ?6,
-                       msg_type = ?7,
-                       sub_type = ?8,
-                       sent_ts = ?9,
-                       sort_seq = ?10,
-                       recalled = ?11,
-                       text = ?12,
-                       reply_to_key = ?13,
-                       forwarded_json = ?14,
-                       raw_json = ?15,
-                       updated_ms = ?16
-                     WHERE id = ?1",
-                )?;
-                stmt.execute(params![
-                    old.id,
-                    merged_msg_key,
-                    merged_source_key,
-                    merged_server_id,
-                    merged_sender,
-                    merged_outgoing,
-                    merged_msg_type,
-                    merged_sub_type,
-                    merged_sent_ts,
-                    merged_sort_seq,
-                    merged_recalled,
-                    merged_text,
-                    merged_reply_to,
-                    merged_fwd,
-                    merged_raw,
-                    now
-                ])?;
-            }
-            if backfill_shell {
-                let mut stmt = tx.prepare_cached(
-                    "UPDATE room_stats SET last_ts = MAX(last_ts, ?2) WHERE room_id = ?1",
-                )?;
-                stmt.execute(params![m.room_id, merged_sent_ts])?;
-            }
+        if raw_changed {
+            let compressed = compress_raw_json(&m.raw_json)?;
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO message_raw (message_id, raw_zstd) VALUES (?1, ?2)
+                 ON CONFLICT(message_id) DO UPDATE SET raw_zstd = excluded.raw_zstd",
+            )?;
+            stmt.execute(params![old.id, compressed])?;
+        }
+
+        if row_changed || (raw_changed && !old.raw_json.is_empty()) {
+            let next_inline_raw = if raw_changed { "" } else { old.raw_json.as_str() };
+            let mut stmt = tx.prepare_cached(
+                "UPDATE messages SET
+                   msg_key = ?2,
+                   source_key = ?3,
+                   server_id = ?4,
+                   sender = ?5,
+                   outgoing = ?6,
+                   msg_type = ?7,
+                   sub_type = ?8,
+                   sent_ts = ?9,
+                   sort_seq = ?10,
+                   recalled = ?11,
+                   text = ?12,
+                   reply_to_key = ?13,
+                   forwarded_json = ?14,
+                   meta_json = ?15,
+                   raw_json = ?16,
+                   updated_ms = ?17
+                 WHERE id = ?1",
+            )?;
+            stmt.execute(params![
+                old.id,
+                merged_msg_key,
+                merged_source_key,
+                merged_server_id,
+                merged_sender,
+                merged_outgoing,
+                merged_msg_type,
+                merged_sub_type,
+                merged_sent_ts,
+                merged_sort_seq,
+                merged_recalled,
+                merged_text,
+                merged_reply_to,
+                merged_fwd,
+                merged_meta,
+                next_inline_raw,
+                now
+            ])?;
         }
         (old.id, search_changed)
     } else {
-        {
+        let meta_json = extract_message_meta(m.msg_type, m.sub_type, &m.raw_json);
+        let msg_id = {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO messages (
                    msg_key, source_key, room_id, sender, server_id, msg_type, sub_type,
                    sent_ts, sort_seq, outgoing, recalled, text, reply_to_key, forwarded_json,
-                   raw_json, updated_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                   meta_json, raw_json, updated_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, '', ?16)",
             )?;
             stmt.execute(params![
                 m.msg_key,
@@ -7041,11 +7229,19 @@ fn upsert_message_tx(
                 resolved_text.as_ref(),
                 m.reply_to_key,
                 m.forwarded_json,
-                m.raw_json,
+                meta_json,
                 now
             ])?;
+            tx.last_insert_rowid()
+        };
+        if m.raw_json.len() > 2 {
+            let compressed = compress_raw_json(&m.raw_json)?;
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO message_raw (message_id, raw_zstd) VALUES (?1, ?2)",
+            )?;
+            stmt.execute(params![msg_id, compressed])?;
         }
-        (tx.last_insert_rowid(), true)
+        (msg_id, true)
     };
 
     let mut att_changed = false;
@@ -7387,6 +7583,9 @@ fn upsert_article_tx(
                         now
                     ],
                 )?;
+                if new_assets != old_assets_json.as_deref() {
+                    sync_article_assets_tx(tx, id, &merged_assets)?;
+                }
             }
             (id, searchable_changed)
         } else {
@@ -7445,7 +7644,11 @@ fn upsert_article_tx(
                 now
             ],
         )?;
-        (tx.last_insert_rowid(), true)
+        let new_id = tx.last_insert_rowid();
+        if !filtered_assets.is_empty() {
+            sync_article_assets_tx(tx, new_id, &filtered_assets)?;
+        }
+        (new_id, true)
     };
 
     let mut unresolved_ref = None;
@@ -7501,11 +7704,27 @@ fn upsert_statement_tx(tx: &Transaction<'_>, s: &StatementInput, now: i64) -> Re
     Ok(())
 }
 
-fn ensure_extensions(conn: &Connection) -> Result<()> {
+fn ensure_extensions(conn: &mut Connection) -> Result<()> {
     let cur_ver: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if cur_ver >= EXTENSIONS_VERSION {
         return Ok(());
     }
+    if cur_ver < 3 {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        migrate_to_v3(&tx)?;
+        tx.pragma_update(None, "user_version", 3)?;
+        tx.commit()?;
+    }
+    if cur_ver < 4 {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        migrate_to_v4(&tx)?;
+        tx.pragma_update(None, "user_version", 4)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+fn migrate_to_v3(conn: &Transaction<'_>) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS moments (
             id            INTEGER PRIMARY KEY,
@@ -7854,7 +8073,88 @@ fn ensure_extensions(conn: &Connection) -> Result<()> {
             )?;
         }
     }
-    conn.pragma_update(None, "user_version", EXTENSIONS_VERSION)?;
+    Ok(())
+}
+
+fn migrate_to_v4(tx: &Transaction<'_>) -> Result<()> {
+    let has_meta_col: bool = {
+        let mut st = tx.prepare("PRAGMA table_info(messages)")?;
+        let mut rows = st.query([])?;
+        let mut found = false;
+        while let Some(r) = rows.next()? {
+            if r.get::<_, String>(1)? == "meta_json" {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if !has_meta_col {
+        tx.execute("ALTER TABLE messages ADD COLUMN meta_json TEXT", [])?;
+    }
+
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS message_raw (
+             message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+             raw_zstd   BLOB NOT NULL
+         ) STRICT;
+         CREATE TRIGGER IF NOT EXISTS trg_messages_au_room_stats AFTER UPDATE OF sent_ts ON messages
+         WHEN NEW.sent_ts > OLD.sent_ts BEGIN
+             UPDATE room_stats
+             SET last_ts = MAX(last_ts, NEW.sent_ts)
+             WHERE room_id = NEW.room_id;
+         END;
+         CREATE TABLE IF NOT EXISTS article_assets (
+             article_id  INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+             url         TEXT NOT NULL,
+             blob_sha256 TEXT NOT NULL REFERENCES blobs(sha256),
+             PRIMARY KEY (article_id, url)
+         ) STRICT, WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS idx_article_assets_blob ON article_assets (blob_sha256);
+         CREATE TABLE IF NOT EXISTS moment_media (
+             moment_id   INTEGER NOT NULL REFERENCES moments(id) ON DELETE CASCADE,
+             idx         INTEGER NOT NULL,
+             blob_sha256 TEXT NOT NULL REFERENCES blobs(sha256),
+             PRIMARY KEY (moment_id, idx)
+         ) STRICT, WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS idx_moment_media_blob ON moment_media (blob_sha256);
+         CREATE INDEX IF NOT EXISTS idx_contacts_avatar ON contacts (avatar_sha256) WHERE avatar_sha256 IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_emoticons_blob ON emoticons (blob_sha256) WHERE blob_sha256 IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_articles_html ON articles (html_sha256) WHERE html_sha256 IS NOT NULL;",
+    )?;
+
+    // One-time backfill of `article_assets` from existing `articles.assets_json` (only valid blobs).
+    let art_rows: Vec<(i64, String)> = {
+        let mut st = tx.prepare(
+            "SELECT id, assets_json FROM articles
+             WHERE assets_json IS NOT NULL AND assets_json != '' AND assets_json != '{}'",
+        )?;
+        let out = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        out
+    };
+    for (art_id, raw) in art_rows {
+        if let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&raw) {
+            sync_article_assets_tx(tx, art_id, &map)?;
+        }
+    }
+
+    // One-time backfill of `moment_media` from existing `moments.media_json` (only valid blobs).
+    let mom_rows: Vec<(i64, String)> = {
+        let mut st = tx.prepare(
+            "SELECT id, media_json FROM moments
+             WHERE media_json IS NOT NULL AND media_json != '' AND media_json != '[]'",
+        )?;
+        let out = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        out
+    };
+    for (mom_id, raw) in mom_rows {
+        sync_moment_media_tx(tx, mom_id, Some(&raw))?;
+    }
+
     Ok(())
 }
 
@@ -8059,6 +8359,9 @@ fn upsert_moment_tx(tx: &Transaction<'_>, m: &MomentInput, now: i64) -> Result<i
                 new_raw_xml,
                 now
             ])?;
+            if new_media != old_media {
+                sync_moment_media_tx(tx, id, new_media.as_deref())?;
+            }
         }
         (id, row_changed)
     } else {
@@ -8084,7 +8387,11 @@ fn upsert_moment_tx(tx: &Transaction<'_>, m: &MomentInput, now: i64) -> Result<i
                 now
             ])?;
         }
-        (tx.last_insert_rowid(), true)
+        let new_id = tx.last_insert_rowid();
+        if m.media_json.is_some() {
+            sync_moment_media_tx(tx, new_id, m.media_json.as_deref())?;
+        }
+        (new_id, true)
     };
     if changed {
         enqueue_dirty_tx(tx, "moment", id, "upsert")?;
@@ -8385,7 +8692,58 @@ fn upsert_emoticon_tx(
     Ok(())
 }
 
-/// Count references to `sha256` across ALL reference sites in `archive.db` (including moments & emoticons).
+fn sync_article_assets_tx(
+    tx: &Transaction<'_>,
+    article_id: i64,
+    assets: &BTreeMap<String, String>,
+) -> Result<()> {
+    tx.execute(
+        "DELETE FROM article_assets WHERE article_id = ?1",
+        [article_id],
+    )?;
+    if assets.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = tx.prepare_cached(
+        "INSERT OR REPLACE INTO article_assets (article_id, url, blob_sha256)
+         SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM blobs WHERE sha256 = ?3)",
+    )?;
+    for (url, sha) in assets {
+        stmt.execute(params![article_id, url, sha])?;
+    }
+    Ok(())
+}
+
+fn sync_moment_media_tx(
+    tx: &Transaction<'_>,
+    moment_id: i64,
+    media_json: Option<&str>,
+) -> Result<()> {
+    tx.execute(
+        "DELETE FROM moment_media WHERE moment_id = ?1",
+        [moment_id],
+    )?;
+    let Some(raw) = media_json else {
+        return Ok(());
+    };
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Ok(());
+    };
+    let mut stmt = tx.prepare_cached(
+        "INSERT OR REPLACE INTO moment_media (moment_id, idx, blob_sha256)
+         SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM blobs WHERE sha256 = ?3)",
+    )?;
+    for (idx, item) in items.iter().enumerate() {
+        if let Some(sha) = item.get("blob_sha256").and_then(|v| v.as_str()) {
+            if sha.len() == 64 {
+                stmt.execute(params![moment_id, idx as i64, sha])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Count references to `sha256` across ALL 8 indexed reference sites in `archive.db`.
 fn blob_ref_count_tx(tx: &Transaction<'_>, sha256: &str) -> Result<i64> {
     let count: i64 = tx.query_row(
         "SELECT
@@ -8394,11 +8752,8 @@ fn blob_ref_count_tx(tx: &Transaction<'_>, sha256: &str) -> Result<i64> {
            (SELECT COUNT(*) FROM contacts WHERE avatar_sha256 = ?1) +
            (SELECT COUNT(*) FROM emoticons WHERE blob_sha256 = ?1) +
            (SELECT COUNT(*) FROM articles WHERE html_sha256 = ?1) +
-           (SELECT COUNT(*) FROM articles, json_each(articles.assets_json)
-             WHERE articles.assets_json IS NOT NULL AND json_each.value = ?1) +
-           (SELECT COUNT(*) FROM moments, json_each(moments.media_json)
-             WHERE moments.media_json IS NOT NULL
-               AND json_extract(json_each.value, '$.blob_sha256') = ?1) +
+           (SELECT COUNT(*) FROM article_assets WHERE blob_sha256 = ?1) +
+           (SELECT COUNT(*) FROM moment_media WHERE blob_sha256 = ?1) +
            (SELECT COUNT(*) FROM statements WHERE blob_sha256 = ?1)",
         [sha256],
         |r| r.get(0),
@@ -9267,6 +9622,8 @@ mod sysmsg_tests {
         assert_eq!(link_senders.total, 2);
         assert_eq!(link_senders.senders.len(), 2);
 
+        // Populate sqlite_stat1 so SQLite's cost planner sees partial-index selectivity.
+        db.conn().execute("ANALYZE", [])?;
         // Verify query plans use the new indexes (no full table scan on article_refs or messages)
         let ar_plan: String = db.conn().query_row(
             "EXPLAIN QUERY PLAN SELECT article_id FROM article_refs WHERE message_id = 1",
@@ -9774,6 +10131,129 @@ mod sysmsg_tests {
             dirty_count, 0,
             "toggling recalled must not enqueue redundant Tantivy index_dirty writes"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn schema_v4_cold_message_raw_write_time_meta_and_v3_migration() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(dir.path(), "self_acc")?;
+
+        let art_sha = objects::sha256_bytes(b"article-img");
+        let mom_sha = objects::sha256_bytes(b"moment-img");
+        let link_raw = serde_json::json!({
+            "msg_type": 49,
+            "sub_type": 5,
+            "content": "<msg><appmsg><title>Card</title><url>https://example.com/a</url></appmsg><appinfo><appname>DemoApp</appname></appinfo></msg>"
+        })
+        .to_string();
+
+        db.ingest_batch(&[
+            IngestRecord::Message(MessageInput {
+                msg_key: "loc:b1:room_v4:1".into(),
+                source_key: Some("b1:room_v4:1".into()),
+                room_id: "room_v4".into(),
+                sender: "wxid_alice".into(),
+                server_id: None,
+                msg_type: 49,
+                sub_type: 5,
+                sent_ts: 1_700_000_000,
+                sort_seq: 1,
+                outgoing: false,
+                recalled: false,
+                text: "Card".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: link_raw.clone(),
+                attachments: vec![],
+            }),
+            IngestRecord::Article(ArticleInput {
+                canonical_key: "mp:biz:1:0".into(),
+                publisher_id: "gh_test".into(),
+                publisher_name: None,
+                title: Some("Art".into()),
+                author: None,
+                published_ts: Some(1_700_000_000),
+                canonical_url: "https://mp.weixin.qq.com/s/test".into(),
+                capture_state: "complete".into(),
+                html_sha256: None,
+                body_text: "body".into(),
+                assets: BTreeMap::from([("https://mmbiz.qpic.cn/1".into(), art_sha.clone())]),
+                force: false,
+                ref_msg_key: None,
+                ref_item_index: 0,
+            }),
+            IngestRecord::Moment(MomentInput {
+                tid: "mom_1".into(),
+                author: "wxid_alice".into(),
+                posted_ts: 1_700_000_010,
+                text: "nice photo".into(),
+                location: None,
+                link_title: None,
+                link_url: None,
+                media_json: Some(
+                    serde_json::json!([{"blob_sha256": mom_sha}]).to_string(),
+                ),
+                likes_json: None,
+                comments_json: None,
+                raw_xml: "<TimelineObject/>".into(),
+            }),
+        ])?;
+
+        // 1. Hot messages.raw_json is empty, cold message_raw holds zstd bytes, and meta_json is populated.
+        let (mid, inline_raw, meta_json): (i64, String, Option<String>) = db.conn().query_row(
+            "SELECT id, raw_json, meta_json FROM messages WHERE source_key = 'b1:room_v4:1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(inline_raw, "");
+        assert!(meta_json.as_deref().unwrap_or("").contains("https://example.com/a"));
+        assert_eq!(db.load_message_raw_json(mid)?.as_deref(), Some(link_raw.as_str()));
+
+        // Link card meta resolves directly from meta_json even if message_raw is deleted.
+        db.conn()
+            .execute("DELETE FROM message_raw WHERE message_id = ?1", [mid])?;
+        let rows = db.room_messages("room_v4", None, 10)?;
+        let links = db.message_link_meta(&rows, &HashMap::new())?;
+        assert_eq!(
+            links.get(&mid).and_then(|l| l.url.as_deref()),
+            Some("https://example.com/a")
+        );
+
+        // 2. Normalized child tables power indexed blob_refs and blob_refs_batch.
+        let mrefs = db.blob_refs(&mom_sha)?;
+        assert_eq!(mrefs.len(), 1);
+        assert_eq!(mrefs[0].kind, "moment");
+        let batch_refs = db.blob_refs_batch(&[mom_sha.clone()])?;
+        assert_eq!(batch_refs.get(&mom_sha).map(Vec::len), Some(1));
+
+        // 3. Simulate a v3 database (drop v4 child tables & set user_version = 3) and confirm
+        //    ArchiveDb::open cleanly migrates and backfills both child tables atomically.
+        db.conn().execute_batch(
+            "DROP TABLE article_assets;
+             DROP TABLE moment_media;
+             PRAGMA user_version = 3;",
+        )?;
+        drop(db);
+
+        let reopened = ArchiveDb::open(dir.path())?;
+        let ver: i64 = reopened
+            .conn()
+            .pragma_query_value(None, "user_version", |r| r.get(0))?;
+        assert_eq!(ver, 4);
+        let art_cnt: i64 = reopened.conn().query_row(
+            "SELECT COUNT(*) FROM article_assets WHERE blob_sha256 = ?1",
+            [&art_sha],
+            |r| r.get(0),
+        )?;
+        let mom_cnt: i64 = reopened.conn().query_row(
+            "SELECT COUNT(*) FROM moment_media WHERE blob_sha256 = ?1",
+            [&mom_sha],
+            |r| r.get(0),
+        )?;
+        assert_eq!(art_cnt, 1);
+        assert_eq!(mom_cnt, 1);
         Ok(())
     }
 }

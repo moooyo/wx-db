@@ -886,19 +886,21 @@ fn in_place_recall_overwrite_preserves_original_content_and_metadata() -> Result
         independent_notice,
     ])?;
 
-    let (m1_text, m1_recalled, m1_sender, m1_raw): (String, i64, String, String) = db
-        .conn()
-        .query_row(
-        "SELECT text, recalled, sender, raw_json FROM messages WHERE msg_key = 'srv:room_r:1001'",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-    )?;
+    let (m1_id, m1_text, m1_recalled, m1_sender, m1_inline_raw): (i64, String, i64, String, String) =
+        db.conn().query_row(
+            "SELECT id, text, recalled, sender, raw_json FROM messages WHERE msg_key = 'srv:room_r:1001'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
     assert_eq!(m1_text, "机密报价 8800 元");
     assert_eq!(m1_recalled, 1);
     assert_eq!(m1_sender, "wxid_alice");
+    assert_eq!(m1_inline_raw, "", "hot messages.raw_json must stay empty");
+    let m1_raw = db.load_message_raw_json(m1_id)?.unwrap_or_default();
     assert!(m1_raw.contains("机密报价 8800 元"));
 
-    let (m2_key, m2_text, m2_recalled, m2_sender, m2_outgoing, m2_raw): (
+    let (m2_id, m2_key, m2_text, m2_recalled, m2_sender, m2_outgoing, m2_inline_raw): (
+        i64,
         String,
         String,
         i64,
@@ -906,9 +908,9 @@ fn in_place_recall_overwrite_preserves_original_content_and_metadata() -> Result
         i64,
         String,
     ) = db.conn().query_row(
-        "SELECT msg_key, text, recalled, sender, outgoing, raw_json FROM messages WHERE source_key = 'b1:room_r:2'",
+        "SELECT id, msg_key, text, recalled, sender, outgoing, raw_json FROM messages WHERE source_key = 'b1:room_r:2'",
         [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
     )?;
     assert_eq!(
         m2_key, "srv:room_r:1002",
@@ -918,6 +920,8 @@ fn in_place_recall_overwrite_preserves_original_content_and_metadata() -> Result
     assert_eq!(m2_recalled, 1);
     assert_eq!(m2_sender, "wxid_me");
     assert_eq!(m2_outgoing, 1);
+    assert_eq!(m2_inline_raw, "");
+    let m2_raw = db.load_message_raw_json(m2_id)?.unwrap_or_default();
     assert!(m2_raw.contains("我发的待撤回消息"));
 
     let (m3_id, m3_text, m3_recalled): (i64, String, i64) = db.conn().query_row(

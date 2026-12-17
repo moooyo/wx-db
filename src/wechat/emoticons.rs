@@ -66,15 +66,7 @@ pub struct EmoticonFetchReport {
 /// Seed any `<emoji md5="..." cdnurl="...">` found in archived `msg_type = 47` messages into `emoticons`
 /// so chat stickers from friends can also be archived offline alongside `emoticon.db`.
 pub fn seed_from_messages(db: &mut ArchiveDb) -> Result<usize> {
-    let rows: Vec<String> = {
-        let mut stmt = db
-            .conn()
-            .prepare("SELECT raw_json FROM messages WHERE msg_type = 47")?;
-        let out = stmt
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        out
-    };
+    let rows = db.load_raw_json_by_msg_type(47)?;
     let mut records = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for raw in rows {
