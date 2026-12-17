@@ -309,7 +309,6 @@ struct ModelsAndFormatTests {
         #expect(Format.intervalLabel(45) == "45 秒")
         #expect(Format.countdownMMSS(until: base.addingTimeInterval(472), now: base) == "07:52")
         #expect(Format.offlineDuration(since: base.addingTimeInterval(-372), now: base) == "6 分 12 秒")
-        #expect(Format.offlineShortMinutes(since: base.addingTimeInterval(-372), now: base) == "6 分钟")
         #expect(Format.relativeAgo(base.addingTimeInterval(-10), now: base) == "刚刚")
         #expect(Format.relativeAgo(base.addingTimeInterval(-125), now: base) == "2 分钟前")
         #expect(Format.refreshAgo(nil, now: base) == "尚未刷新")
@@ -357,29 +356,6 @@ struct HeadlessViewRenderingTests {
                 #expect((rep?.pixelsWide ?? 0) >= 1280)
                 #expect((rep?.pixelsHigh ?? 0) >= 760)
             }
-        }
-    }
-
-    @Test("MenuBarPopoverView renders offscreen across all 5 AppHealth states")
-    func menuBarAllStates() {
-        let states: [(String, (SyncManager) -> Void)] = [
-            ("healthy", { _ in }),
-            ("syncing", { $0.isSyncing = true; $0.activeSyncStartedAt = Date().addingTimeInterval(-6) }),
-            ("offline", { $0.remoteError = "timed out"; $0.offlineSince = Date().addingTimeInterval(-360) }),
-            ("authError", { $0.remoteHTTPStatus = 401; $0.remoteError = "401 Unauthorized" }),
-            ("setupRequired", { $0.hasFullDiskAccess = false }),
-        ]
-
-        for (_, mutate) in states {
-            let m = makeConfiguredManager()
-            mutate(m)
-            let rep = renderHeadless(
-                MenuBarPopoverView(manager: m, openMainWindow: {}, openSettings: { _ in }, openOnboarding: {}),
-                size: NSSize(width: 340, height: 420),
-                dark: false
-            )
-            #expect(rep != nil)
-            #expect((rep?.pixelsWide ?? 0) >= 340)
         }
     }
 

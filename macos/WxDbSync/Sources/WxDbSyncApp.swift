@@ -5,64 +5,34 @@ import SwiftUI
 struct WxDbSyncApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var manager = SyncManager()
+    @State private var checkedInitialSetup = false
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
     @Environment(\.openSettings) private var openSettings
 
     var body: some Scene {
-        // 1. Always-resident Menu Bar Extra (primary daily entry)
-        MenuBarExtra {
-            MenuBarPopoverView(
-                manager: manager,
-                openMainWindow: {
-                    presentMainWindow()
-                },
-                openSettings: { tab in
-                    presentSettings(tab: tab)
-                },
-                openOnboarding: {
-                    presentOnboarding()
-                }
-            )
-            .onAppear {
-                wireAppDelegate()
-            }
-        } label: {
-            MenuBarStatusIcon(manager: manager)
-                .onAppear {
-                    wireAppDelegate()
-                    if manager.shouldPresentOnboardingOnLaunch {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                            if manager.shouldPresentOnboardingOnLaunch {
-                                presentOnboarding()
-                            }
-                        }
-                    }
-                }
-        }
-        .menuBarExtraStyle(.window)
-
-        // 2. Main Window (NavigationSplitView, floating Liquid Glass sidebar, no toolbar/title)
         Window("WxDbSync", id: "main") {
             MainWindowView(
                 manager: manager,
                 openSettingsServer: {
-                    presentSettings(tab: .server)
+                    manager.selectedSettingsTab = .server
+                    openSettings()
                 },
-                openOnboarding: {
-                    presentOnboarding()
-                }
+                openOnboarding: { openWindow(id: "onboarding") }
             )
             .frame(minWidth: 960, minHeight: 640)
             .background(WindowAccessor { window in
-                configureMainWindow(window)
+                window.tabbingMode = .disallowed
             })
             .onAppear {
-                wireAppDelegate()
-                WindowPolicyCoordinator.shared.markWindowVisible()
+                appDelegate.reopenMainWindow = { [openWindow] in openWindow(id: "main") }
             }
-            .onDisappear {
-                WindowPolicyCoordinator.shared.reevaluateActivationPolicy()
+            .task {
+                guard !checkedInitialSetup else { return }
+                checkedInitialSetup = true
+                if manager.shouldPresentOnboardingOnLaunch {
+                    openWindow(id: "onboarding")
+                }
             }
         }
         .windowStyle(.hiddenTitleBar)
@@ -70,7 +40,7 @@ struct WxDbSyncApp: App {
         .commands {
             CommandGroup(after: .newItem) {
                 Button("打开主窗口") {
-                    presentMainWindow()
+                    openWindow(id: "main")
                 }
                 .keyboardShortcut("o", modifiers: .command)
 
@@ -82,170 +52,40 @@ struct WxDbSyncApp: App {
             }
         }
 
-        // 3. Settings Window (⌘, — toolbar Liquid Glass tabs, grouped Form, dynamic per-tab height)
         Settings {
             SettingsWindowView(manager: manager)
-                .background(WindowAccessor { window in
-                    WindowPolicyCoordinator.shared.track(window: window)
-                })
-                .onAppear {
-                    WindowPolicyCoordinator.shared.markWindowVisible()
-                }
-                .onDisappear {
-                    WindowPolicyCoordinator.shared.reevaluateActivationPolicy()
-                }
         }
 
-        // 4. First-Run Onboarding Window (760×566, non-resizable, titlebar-only)
         Window("欢迎使用 WxDbSync", id: "onboarding") {
             OnboardingWindowView(
                 manager: manager,
-                onDismiss: {
-                    dismissWindow(id: "onboarding")
-                    WindowPolicyCoordinator.shared.reevaluateActivationPolicy()
-                }
+                onDismiss: { dismissWindow(id: "onboarding") }
             )
             .background(WindowAccessor { window in
-                configureOnboardingWindow(window)
+                window.isMovableByWindowBackground = true
             })
-            .onAppear {
-                WindowPolicyCoordinator.shared.markWindowVisible()
-            }
-            .onDisappear {
-                WindowPolicyCoordinator.shared.reevaluateActivationPolicy()
-            }
         }
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentSize)
         .defaultPosition(.center)
-    }
-
-    // MARK: - Scene Presentation Helpers
-
-    private func wireAppDelegate() {
-        appDelegate.onReopenMainWindow = { [openWindow] in
-            WindowPolicyCoordinator.shared.markWindowVisible()
-            openWindow(id: "main")
-            NSApp.activate(ignoringOtherApps: true)
-        }
-    }
-
-    private func presentMainWindow() {
-        WindowPolicyCoordinator.shared.markWindowVisible()
-        openWindow(id: "main")
-        NSApp.activate(ignoringOtherApps: true)
-    }
-
-    private func presentSettings(tab: SettingsTab?) {
-        if let tab {
-            manager.selectedSettingsTab = tab
-        }
-        WindowPolicyCoordinator.shared.markWindowVisible()
-        openSettings()
-        NSApp.activate(ignoringOtherApps: true)
-    }
-
-    private func presentOnboarding() {
-        WindowPolicyCoordinator.shared.markWindowVisible()
-        openWindow(id: "onboarding")
-        NSApp.activate(ignoringOtherApps: true)
-    }
-
-    // MARK: - Minimal AppKit Window Refinements
-
-    private func configureMainWindow(_ window: NSWindow) {
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.isMovableByWindowBackground = false
-        window.tabbingMode = .disallowed
-        WindowPolicyCoordinator.shared.track(window: window)
-    }
-
-    private func configureOnboardingWindow(_ window: NSWindow) {
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.isMovableByWindowBackground = true
-        WindowPolicyCoordinator.shared.track(window: window)
+        .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
     }
 }
-
-// MARK: - AppDelegate & Menu Bar Agent Activation Policy
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    var onReopenMainWindow: (() -> Void)?
+    var reopenMainWindow: (() -> Void)?
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        if NSApp.activationPolicy() != .accessory {
-            NSApp.setActivationPolicy(.accessory)
-        }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
     }
 
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag {
-            onReopenMainWindow?()
-        } else {
-            NSApp.activate(ignoringOtherApps: true)
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if !hasVisibleWindows {
+            reopenMainWindow?()
         }
         return true
-    }
-}
-
-@MainActor
-final class WindowPolicyCoordinator {
-    static let shared = WindowPolicyCoordinator()
-
-    private var trackedWindowNumbers: Set<Int> = []
-    private var observedWindowNumbers: Set<Int> = []
-
-    func track(window: NSWindow) {
-        let num = window.windowNumber
-        trackedWindowNumbers.insert(num)
-        if !observedWindowNumbers.contains(num) {
-            observedWindowNumbers.insert(num)
-            NotificationCenter.default.addObserver(
-                forName: NSWindow.willCloseNotification,
-                object: window,
-                queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.trackedWindowNumbers.remove(num)
-                    self?.observedWindowNumbers.remove(num)
-                    DispatchQueue.main.async {
-                        self?.reevaluateActivationPolicy()
-                    }
-                }
-            }
-        }
-        markWindowVisible()
-    }
-
-    func markWindowVisible() {
-        if NSApp.activationPolicy() != .regular {
-            NSApp.setActivationPolicy(.regular)
-        }
-    }
-
-    func reevaluateActivationPolicy() {
-        let hasVisibleAppWindow = NSApp.windows.contains { win in
-            guard win.isVisible, !win.isMiniaturized else { return false }
-            if win is NSPanel { return false }
-            let className = NSStringFromClass(type(of: win))
-            if className.contains("StatusBar") || className.contains("MenuBarExtra") || className.contains("Popover") {
-                return false
-            }
-            return trackedWindowNumbers.contains(win.windowNumber) || win.canBecomeMain
-        }
-
-        if hasVisibleAppWindow {
-            if NSApp.activationPolicy() != .regular {
-                NSApp.setActivationPolicy(.regular)
-            }
-        } else {
-            if NSApp.activationPolicy() != .accessory {
-                NSApp.setActivationPolicy(.accessory)
-            }
-        }
     }
 }
 
@@ -254,17 +94,17 @@ private struct WindowAccessor: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
-        DispatchQueue.main.async {
-            if let window = view.window {
-                configure(window)
-            }
-        }
+        configureWhenAttached(view)
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
+        configureWhenAttached(nsView)
+    }
+
+    private func configureWhenAttached(_ view: NSView) {
         DispatchQueue.main.async {
-            if let window = nsView.window {
+            if let window = view.window {
                 configure(window)
             }
         }

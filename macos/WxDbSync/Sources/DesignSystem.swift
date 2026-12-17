@@ -297,108 +297,12 @@ struct AppLogoView: View {
     }
 }
 
-// MARK: - Menu Bar Icon Composer (Template + Colored Badge Dot)
-
-enum MenuBarIconRenderer {
-    enum BadgeKind {
-        case none
-        case orange
-        case red
-    }
-
-    static func templateImage() -> NSImage? {
-        if let img = NSImage(named: "MenuBarIconTemplate") {
-            img.isTemplate = true
-            img.size = NSSize(width: 19, height: 16)
-            return img
-        }
-        if let url = Bundle.main.url(forResource: "MenuBarIconTemplate", withExtension: "png"),
-           let img = NSImage(contentsOf: url)
-        {
-            img.isTemplate = true
-            img.size = NSSize(width: 19, height: 16)
-            return img
-        }
-        return nil
-    }
-
-    static func renderedIcon(badge: BadgeKind, dimmed: Bool, isDarkMenuBar: Bool) -> NSImage {
-        guard let base = templateImage() else {
-            let fallback = NSImage(systemSymbolName: "icloud.and.arrow.up", accessibilityDescription: "WxDbSync") ?? NSImage()
-            fallback.isTemplate = true
-            return fallback
-        }
-        if badge == .none && !dimmed {
-            return base
-        }
-
-        let canvasSize = NSSize(width: 22, height: 18)
-        let img = NSImage(size: canvasSize, flipped: false) { _ in
-            let glyphRect = NSRect(x: 0.5, y: 1.0, width: 19, height: 16)
-            let glyphTint: NSColor = isDarkMenuBar
-                ? NSColor.white.withAlphaComponent(dimmed ? 0.45 : 0.94)
-                : NSColor.black.withAlphaComponent(dimmed ? 0.42 : 0.86)
-
-            if let cgBase = base.cgImage(forProposedRect: nil, context: nil, hints: nil),
-               let ctx = NSGraphicsContext.current?.cgContext
-            {
-                ctx.saveGState()
-                ctx.clip(to: glyphRect, mask: cgBase)
-                ctx.setFillColor(glyphTint.cgColor)
-                ctx.fill(glyphRect)
-                ctx.restoreGState()
-
-                if badge != .none {
-                    let dotDiameter: CGFloat = 7.0
-                    let haloWidth: CGFloat = 1.5
-                    let dotRect = NSRect(
-                        x: canvasSize.width - dotDiameter - 0.5,
-                        y: 0.5,
-                        width: dotDiameter,
-                        height: dotDiameter
-                    )
-                    let haloRect = dotRect.insetBy(dx: -haloWidth, dy: -haloWidth)
-
-                    ctx.saveGState()
-                    ctx.setBlendMode(.clear)
-                    ctx.fillEllipse(in: haloRect)
-                    ctx.restoreGState()
-
-                    let dotColor: NSColor = switch badge {
-                    case .orange:
-                        isDarkMenuBar
-                            ? NSColor(srgbRed: 1.0, green: 0x92 / 255.0, blue: 0x30 / 255.0, alpha: 1.0)
-                            : NSColor(srgbRed: 1.0, green: 0x8D / 255.0, blue: 0x28 / 255.0, alpha: 1.0)
-                    case .red:
-                        isDarkMenuBar
-                            ? NSColor(srgbRed: 1.0, green: 0x42 / 255.0, blue: 0x45 / 255.0, alpha: 1.0)
-                            : NSColor(srgbRed: 1.0, green: 0x38 / 255.0, blue: 0x3C / 255.0, alpha: 1.0)
-                    case .none:
-                        .clear
-                    }
-                    ctx.setFillColor(dotColor.cgColor)
-                    ctx.fillEllipse(in: dotRect)
-                }
-            }
-            return true
-        }
-        img.isTemplate = false
-        return img
-    }
-}
-
 // MARK: - Formatting Utilities
 
 enum Format {
     private static let timeHMSFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
-        return f
-    }()
-
-    private static let timeHMFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm"
         return f
     }()
 
@@ -438,10 +342,6 @@ enum Format {
 
     static func hms(_ date: Date) -> String {
         timeHMSFormatter.string(from: date)
-    }
-
-    static func hm(_ date: Date) -> String {
-        timeHMFormatter.string(from: date)
     }
 
     static func hmsMillis(_ date: Date) -> String {
@@ -494,13 +394,6 @@ enum Format {
         }
         let hrs = mins / 60
         return "\(hrs) 小时 \(mins % 60) 分"
-    }
-
-    static func offlineShortMinutes(since date: Date, now: Date = Date()) -> String {
-        let total = max(0, Int(now.timeIntervalSince(date)))
-        if total < 60 { return "\(total) 秒" }
-        if total < 3600 { return "\(total / 60) 分钟" }
-        return "\(total / 3600) 小时"
     }
 
     static func intervalLabel(_ seconds: Int) -> String {
