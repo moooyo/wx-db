@@ -32,9 +32,9 @@ const WAL_FRAME_SIZE: usize = WAL_FRAME_HEADER_SIZE + PAGE_SIZE;
 
 const IN_MEMORY_DECRYPT_RETRIES: usize = 3;
 
-/// Open a SQLCipher 4.x (or plaintext) `.db` + `-wal` pair strictly in memory via pure-safe
-/// [`crate::wechat::wal_btree::WalDbReader`] with **ZERO** temporary disk writes, hydrating
-/// its tables into a transient `Connection::open_in_memory()` so all SQL extractors run untouched.
+/// Open a SQLCipher 4.x (or plaintext) `.db` + `-wal` pair strictly read-only via the
+/// on-demand [`wx_sqlcipher_vfs`] `sqlite3_vfs` with **ZERO** temporary disk writes and **ZERO**
+/// full-table RAM hydration (bounded ~1 MiB LRU page cache per connection).
 ///
 /// Retries up to 3 times (50ms backoff) on transient concurrent WeChat WAL checkpoint tears.
 pub fn open_decrypted_db_ro(
@@ -80,92 +80,156 @@ pub fn open_wal_reader_retry(
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to open {}", db_path.display())))
 }
 
+fn scan_committed_wal_for_vfs(
+    wal_path: &Path,
+) -> Result<Option<(File, HashMap<u32, u64>, Option<u32>)>> {
+    use crate::wechat::wal_btree::wal_checksum;
+    use std::io::BufReader;
+
+    let Ok(mut wf) = File::open(wal_path) else {
+        return Ok(None);
+    };
+    let len = wf.metadata()?.len() as usize;
+    if len < WAL_HEADER_SIZE + WAL_FRAME_SIZE {
+        return Ok(None);
+    }
+    let mut hdr = [0u8; WAL_HEADER_SIZE];
+    if wf.read_exact(&mut hdr).is_err() {
+        return Ok(None);
+    }
+    let magic = u32::from_be_bytes(hdr[0..4].try_into().unwrap());
+    let big_endian_cksum = match magic {
+        0x377f_0682 => false,
+        0x377f_0683 => true,
+        _ => return Ok(None),
+    };
+    let hdr_cksum = wal_checksum(&hdr[..24], (0, 0), big_endian_cksum);
+    let stored_hdr_cksum = (
+        u32::from_be_bytes(hdr[24..28].try_into().unwrap()),
+        u32::from_be_bytes(hdr[28..32].try_into().unwrap()),
+    );
+    if hdr_cksum != stored_hdr_cksum {
+        bail!("WAL header checksum mismatch for {}", wal_path.display());
+    }
+    let salt1 = &hdr[16..20];
+    let salt2 = &hdr[20..24];
+    let total_frames = (len - WAL_HEADER_SIZE) / WAL_FRAME_SIZE;
+
+    let mut running_cksum = hdr_cksum;
+    let mut pending: Vec<(u32, u64)> = Vec::new();
+    let mut committed: HashMap<u32, u64> = HashMap::new();
+    let mut committed_db_pages: Option<u32> = None;
+    let mut frame_buf = vec![0u8; WAL_FRAME_SIZE];
+    {
+        let mut buffered = BufReader::with_capacity(64 * 1024, &mut wf);
+        for frame_idx in 0..total_frames {
+            if buffered.read_exact(&mut frame_buf).is_err() {
+                break;
+            }
+            if &frame_buf[8..12] != salt1 || &frame_buf[12..16] != salt2 {
+                break;
+            }
+            let pgno = u32::from_be_bytes(frame_buf[0..4].try_into().unwrap());
+            let commit_size = u32::from_be_bytes(frame_buf[4..8].try_into().unwrap());
+            let stored_s0 = u32::from_be_bytes(frame_buf[16..20].try_into().unwrap());
+            let stored_s1 = u32::from_be_bytes(frame_buf[20..24].try_into().unwrap());
+            let c1 = wal_checksum(&frame_buf[0..8], running_cksum, big_endian_cksum);
+            let c2 = wal_checksum(
+                &frame_buf[WAL_FRAME_HEADER_SIZE..WAL_FRAME_SIZE],
+                c1,
+                big_endian_cksum,
+            );
+            if c2 != (stored_s0, stored_s1) {
+                break;
+            }
+            running_cksum = c2;
+            if pgno > 0 {
+                let page_off =
+                    (WAL_HEADER_SIZE + frame_idx * WAL_FRAME_SIZE + WAL_FRAME_HEADER_SIZE) as u64;
+                pending.push((pgno - 1, page_off));
+            }
+            if commit_size > 0 {
+                committed_db_pages = Some(commit_size);
+                for (p0, off) in pending.drain(..) {
+                    committed.insert(p0, off);
+                }
+            }
+        }
+    }
+    if committed.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((wf, committed, committed_db_pages)))
+}
+
 fn open_decrypted_db_ro_once(
     db_path: &Path,
     raw_key: &[u8; 32],
     cache: &mut DerivedKeyCache,
 ) -> Result<rusqlite::Connection> {
-    use crate::wechat::wal_btree::{SqlValue, WalDbReader};
+    let mut db_file = File::open(db_path)
+        .with_context(|| format!("failed to open {}", db_path.display()))?;
+    let file_len = db_file.metadata()?.len() as usize;
+    ensure!(
+        file_len >= PAGE_SIZE && file_len.is_multiple_of(PAGE_SIZE),
+        "unexpected database length {file_len} for {}",
+        db_path.display()
+    );
+    let main_pages = (file_len / PAGE_SIZE) as u32;
 
-    let mut reader = WalDbReader::open(db_path, raw_key, cache, None)?;
-    let mut conn = rusqlite::Connection::open_in_memory()?;
-    conn.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA synchronous = OFF;")?;
+    let mut page0 = [0u8; PAGE_SIZE];
+    db_file
+        .read_exact(&mut page0)
+        .with_context(|| format!("failed to read page 0 of {}", db_path.display()))?;
 
-    let schemas: Vec<_> = reader.schemas().values().cloned().collect();
-    let tx = conn.transaction()?;
-    for schema in schemas {
-        let name = &schema.name;
-        if name.starts_with("sqlite_") || schema.columns.is_empty() {
-            continue;
-        }
-        // Skip FTS shadow/internal tables that are never queried by wx-db extractors.
-        if name.ends_with("_content")
-            || name.ends_with("_segments")
-            || name.ends_with("_segdir")
-            || name.ends_with("_docsize")
-            || name.ends_with("_stat")
-            || name.ends_with("_data")
-            || name.ends_with("_idx")
-            || name.ends_with("_config")
-        {
-            continue;
-        }
-
-        let q_tbl = name.replace('"', "\"\"");
-        let col_list: Vec<String> = schema
-            .columns
-            .iter()
-            .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
-            .collect();
-        let create_sql = format!("CREATE TABLE \"{q_tbl}\" ({})", col_list.join(", "));
-        if tx.execute(&create_sql, []).is_err() {
-            continue;
-        }
-
-        let rows = reader.read_table_rows(name)?;
-        if rows.is_empty() {
-            continue;
-        }
-
-        let has_rowid_alias = schema.rowid_alias_col.is_some();
-        let insert_sql = if has_rowid_alias {
-            let ph: Vec<&str> = vec!["?"; schema.columns.len()];
-            format!(
-                "INSERT INTO \"{q_tbl}\" ({}) VALUES ({})",
-                col_list.join(", "),
-                ph.join(", ")
-            )
+    let (decrypt_fn, plain0): (Option<wx_sqlcipher_vfs::PageDecryptFn>, [u8; PAGE_SIZE]) =
+        if &page0[..16] == SQLITE_HEADER {
+            (None, page0)
         } else {
-            let ph: Vec<&str> = vec!["?"; schema.columns.len() + 1];
-            format!(
-                "INSERT INTO \"{q_tbl}\" (rowid, {}) VALUES ({})",
-                col_list.join(", "),
-                ph.join(", ")
-            )
+            let salt: [u8; SALT_SIZE] = page0[..SALT_SIZE].try_into().expect("16B salt");
+            let (enc_key, mac_key) = cache.get_or_derive(raw_key, &salt);
+            let dec0 = decrypt_page(&enc_key, &mac_key, 0, &page0)
+                .with_context(|| format!("failed to decrypt page 0 of {}", db_path.display()))?;
+            ensure!(
+                &dec0[..16] == SQLITE_HEADER,
+                "decrypted page 0 of {} is not a valid SQLite header",
+                db_path.display()
+            );
+            let f: wx_sqlcipher_vfs::PageDecryptFn =
+                Box::new(move |pgno, raw| decrypt_page(&enc_key, &mac_key, pgno, raw));
+            (Some(f), dec0)
         };
-        let mut stmt = tx.prepare(&insert_sql)?;
-        let ncols = schema.columns.len();
-        let mut params_buf: Vec<rusqlite::types::Value> =
-            Vec::with_capacity(ncols + usize::from(!has_rowid_alias));
-        for row in rows {
-            params_buf.clear();
-            if !has_rowid_alias {
-                params_buf.push(rusqlite::types::Value::Integer(row.rowid));
-            }
-            for i in 0..ncols {
-                let v = match row.values.get(i) {
-                    Some(SqlValue::Int(n)) => rusqlite::types::Value::Integer(*n),
-                    Some(SqlValue::Float(f)) => rusqlite::types::Value::Real(*f),
-                    Some(SqlValue::Text(s)) => rusqlite::types::Value::Text(s.clone()),
-                    Some(SqlValue::Blob(b)) => rusqlite::types::Value::Blob(b.clone()),
-                    Some(SqlValue::Null) | None => rusqlite::types::Value::Null,
-                };
-                params_buf.push(v);
-            }
-            let _ = stmt.execute(rusqlite::params_from_iter(params_buf.iter()));
-        }
+
+    let raw_ps = u16::from_be_bytes([plain0[16], plain0[17]]);
+    let page_size = if raw_ps == 1 { 65536 } else { raw_ps as usize };
+    ensure!(
+        page_size == PAGE_SIZE,
+        "unsupported SQLite page_size={page_size} in {} (expected {PAGE_SIZE})",
+        db_path.display()
+    );
+
+    let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+    let (wal_file, wal_offsets, wal_db_pages) = match scan_committed_wal_for_vfs(&wal_path)? {
+        Some((wf, map, sz)) => (Some(wf), map, sz),
+        None => (None, HashMap::new(), None),
+    };
+    let mut total_pages = wal_db_pages.unwrap_or(main_pages).max(1);
+    if let Some(&max_pg) = wal_offsets.keys().max() {
+        total_pages = total_pages.max(max_pg.saturating_add(1));
     }
-    tx.commit()?;
+
+    let conn = wx_sqlcipher_vfs::open_readonly_with_wal(
+        db_file,
+        wal_file,
+        wal_offsets,
+        total_pages,
+        decrypt_fn,
+    )?;
+    // Touch sqlite_master immediately so any concurrent WeChat checkpoint tear surfaces inside
+    // `open_decrypted_db_ro`'s retry loop.
+    let _: i64 = conn
+        .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
+        .with_context(|| format!("sqlite_master verification failed for {}", db_path.display()))?;
     Ok(conn)
 }
 

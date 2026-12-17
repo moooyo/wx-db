@@ -3193,6 +3193,7 @@ dependencies = [
  "url",
  "uuid",
  "wx-ledger",
+ "wx-sqlcipher-vfs",
  "zstd",
 ]
 
@@ -3206,6 +3207,14 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "wx-sqlcipher-vfs"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "rusqlite",
 ]
 
 [[package]]
