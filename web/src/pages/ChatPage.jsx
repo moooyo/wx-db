@@ -463,6 +463,10 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
   const mediaReqSeqRef = useRef(0);
   const sendersReqSeqRef = useRef(0);
   const loadingMoreMediaRef = useRef(false);
+  const loadingOlderRef = useRef(false);
+  const loadingNewerRef = useRef(false);
+  const activeRoomIdRef = useRef(roomId);
+  activeRoomIdRef.current = roomId;
 
   const mediaSenderParam =
     mediaSender.mode === 'self'
@@ -716,6 +720,8 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
     setMediaPage({ total: null, items: [], next_cursor: null });
     setMediaError(false);
     loadingMoreMediaRef.current = false;
+    loadingOlderRef.current = false;
+    loadingNewerRef.current = false;
     setLoadingMoreMedia(false);
     lastInfoFetchKeyRef.current = '';
     lastSendersFetchKeyRef.current = '';
@@ -870,8 +876,10 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
   };
 
   const loadOlder = async () => {
-    if (loadingOlder || !hasOlder || !roomId || messages.length === 0) return;
+    if (loadingOlderRef.current || loadingOlder || !hasOlder || !roomId || messages.length === 0) return;
+    const reqRoom = roomId;
     const first = messages[0];
+    loadingOlderRef.current = true;
     setLoadingOlder(true);
     const p = new URLSearchParams({
       limit: '50',
@@ -881,22 +889,30 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
     });
     if (senderFilter?.handle) p.set('sender', senderFilter.handle);
     try {
-      const older = await apiJson(`/api/rooms/${encodeURIComponent(roomId)}/messages?${p.toString()}`);
+      const older = await apiJson(`/api/rooms/${encodeURIComponent(reqRoom)}/messages?${p.toString()}`);
+      if (activeRoomIdRef.current !== reqRoom) return;
       if (!older || older.length === 0) {
         setHasOlder(false);
       } else {
         if (timelineRef.current) preserveScrollRef.current = timelineRef.current.scrollHeight;
-        setMessages((prev) => [...older, ...prev]);
+        setMessages((prev) => {
+          const seen = new Set(prev.map((m) => m.id));
+          const uniqueOlder = older.filter((m) => !seen.has(m.id));
+          return uniqueOlder.length ? [...uniqueOlder, ...prev] : prev;
+        });
         if (older.length < 50) setHasOlder(false);
       }
     } finally {
-      setLoadingOlder(false);
+      loadingOlderRef.current = false;
+      if (activeRoomIdRef.current === reqRoom) setLoadingOlder(false);
     }
   };
 
   const loadNewer = async () => {
-    if (!hasNewer || !roomId || messages.length === 0) return;
+    if (loadingNewerRef.current || !hasNewer || !roomId || messages.length === 0) return;
+    const reqRoom = roomId;
     const last = messages[messages.length - 1];
+    loadingNewerRef.current = true;
     const p = new URLSearchParams({
       limit: '50',
       after_ts: String(last.sent_ts),
@@ -904,12 +920,21 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }) {
       after_id: String(last.id),
     });
     if (senderFilter?.handle) p.set('sender', senderFilter.handle);
-    const newer = await apiJson(`/api/rooms/${encodeURIComponent(roomId)}/messages?${p.toString()}`);
-    if (!newer || newer.length === 0) {
-      setHasNewer(false);
-    } else {
-      setMessages((prev) => [...prev, ...newer]);
-      if (newer.length < 50) setHasNewer(false);
+    try {
+      const newer = await apiJson(`/api/rooms/${encodeURIComponent(reqRoom)}/messages?${p.toString()}`);
+      if (activeRoomIdRef.current !== reqRoom) return;
+      if (!newer || newer.length === 0) {
+        setHasNewer(false);
+      } else {
+        setMessages((prev) => {
+          const seen = new Set(prev.map((m) => m.id));
+          const uniqueNewer = newer.filter((m) => !seen.has(m.id));
+          return uniqueNewer.length ? [...prev, ...uniqueNewer] : prev;
+        });
+        if (newer.length < 50) setHasNewer(false);
+      }
+    } finally {
+      loadingNewerRef.current = false;
     }
   };
 

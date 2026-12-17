@@ -2224,10 +2224,11 @@ fn process_msg_rows(
         let msg_type = local_type & 0xFFFF_FFFF;
         let sub_type = (local_type >> 32) & 0xFFFF_FFFF;
 
+        let is_group = is_chatroom(room_id);
         let (mut sender, mut outgoing, body_raw) =
             if let Some(real_name) = real_sender_id.and_then(|id| id_to_name.get(&id)) {
                 let is_self = !self_wxid.is_empty() && real_name == self_wxid;
-                let body = if room_id.ends_with("@chatroom") && !is_self {
+                let body = if is_group && !is_self {
                     if let Some(stripped) = content_raw.strip_prefix(&format!("{real_name}:\n")) {
                         stripped.to_string()
                     } else {
@@ -2246,9 +2247,9 @@ fn process_msg_rows(
             };
         // Older chatroom video messages sometimes store the chatroom ID in `real_sender_id`
         // while carrying the true sender in `<videomsg fromusername = "..." />`.
-        if room_id.ends_with("@chatroom") && sender == room_id && msg_type == 43 {
+        if is_group && sender == room_id && msg_type == 43 {
             if let Some(from_u) = crate::wechat::rich::extract_xml_attr(&body_raw, "fromusername") {
-                if !from_u.ends_with("@chatroom") {
+                if !is_chatroom(&from_u) {
                     outgoing = !self_wxid.is_empty() && from_u == self_wxid;
                     sender = from_u;
                 }
@@ -3454,8 +3455,12 @@ fn read_content_string(val: rusqlite::types::ValueRef<'_>, is_zstd: bool) -> Res
     }
 }
 
+pub(crate) fn is_chatroom(room_id: &str) -> bool {
+    room_id.ends_with("@chatroom") || room_id.ends_with("@im.chatroom")
+}
+
 pub(crate) fn split_group_sender(room_id: &str, content: &str, status: i64) -> (String, String) {
-    if room_id.ends_with("@chatroom") && status != 2 {
+    if is_chatroom(room_id) && status != 2 {
         if let Some(idx) = content.find(":\n") {
             let candidate = &content[..idx];
             if !candidate.is_empty() && candidate.len() <= 64 && !candidate.contains(' ') {

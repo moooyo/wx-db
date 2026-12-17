@@ -460,7 +460,7 @@ pub fn remove_incoming(paths: &ArchivePaths, sha256: &str) {
     }
 }
 
-/// Delete a blob and any cached derivatives from disk.
+/// Delete a blob and any cached derivatives from disk (including `.thumb-*` variants).
 pub fn remove_object_and_derivatives(paths: &ArchivePaths, sha256: &str) -> Result<()> {
     let dst = object_path(paths, sha256)?;
     if dst.exists() {
@@ -468,10 +468,16 @@ pub fn remove_object_and_derivatives(paths: &ArchivePaths, sha256: &str) -> Resu
     }
     let deriv_shard = paths.derivatives_dir().join(&sha256[..2]);
     if deriv_shard.is_dir() {
-        for ext in ["ogg", "webp", "jpg", "mp4"] {
-            let candidate = deriv_shard.join(format!("{sha256}.{ext}"));
-            if candidate.exists() {
-                let _ = fs::remove_file(candidate);
+        let prefix = format!("{sha256}.");
+        if let Ok(entries) = fs::read_dir(&deriv_shard) {
+            for entry in entries.flatten() {
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(&prefix))
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
             }
         }
     }
@@ -769,6 +775,43 @@ mod tests {
         assert_eq!(res2.present.len(), 2);
         assert_eq!(res2.newly_installed, 1);
         assert!(!inc.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn remove_object_and_derivatives_deletes_all_thumb_variants() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = ArchivePaths::new(tmp.path());
+        fs::create_dir_all(paths.objects_dir())?;
+
+        let (sha, _) = put_bytes(&paths, b"sensitive-image")?;
+        let (other_sha, _) = put_bytes(&paths, b"other-image")?;
+        let deriv_dir = paths.derivatives_dir().join(&sha[..2]);
+        fs::create_dir_all(&deriv_dir)?;
+
+        let victim_files = [
+            format!("{sha}.webp"),
+            format!("{sha}.ogg"),
+            format!("{sha}.thumb-240.v2.jpg"),
+            format!("{sha}.thumb-480.v2.webp"),
+            format!("{sha}.thumb-800.v2.jpg"),
+        ];
+        for name in &victim_files {
+            fs::write(deriv_dir.join(name), b"cached")?;
+        }
+        let unrelated = deriv_dir.join(format!("{other_sha}.thumb-240.v2.jpg"));
+        fs::write(&unrelated, b"keep-me")?;
+
+        remove_object_and_derivatives(&paths, &sha)?;
+
+        assert!(!object_path(&paths, &sha)?.exists());
+        for name in &victim_files {
+            assert!(
+                !deriv_dir.join(name).exists(),
+                "expected derivative {name} to be deleted on purge"
+            );
+        }
+        assert!(unrelated.exists(), "unrelated derivative must stay intact");
         Ok(())
     }
 }

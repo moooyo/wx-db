@@ -133,7 +133,14 @@ function parseLocationDisplay(text) {
 
 function parseMusicDisplay(text) {
   const clean = (text || '').replace(/^\[音乐\]\s*/, '').trim();
-  const [title, artist] = clean.split(/\s*-\s*/);
+  const sepIdx = clean.indexOf(' — ');
+  if (sepIdx !== -1) {
+    return {
+      title: clean.slice(0, sepIdx).trim() || '音乐',
+      artist: clean.slice(sepIdx + 3).trim() || '音频分享',
+    };
+  }
+  const [title, artist] = clean.split(/\s*[—–-]\s*/);
   return { title: title || clean || '音乐', artist: artist || '音频分享' };
 }
 
@@ -285,9 +292,13 @@ export function RichMessageBody({
       );
     }
 
-    // 4. Red Packet -> Spatial Tilt Vermilion Foil Pass (49, 2001/2003)
+    // 4. Red Packet & Group Split Bill -> Spatial Tilt Vermilion Foil Pass (49, 2001/2003)
     if (m.msg_type === 49 && (m.sub_type === 2001 || m.sub_type === 2003)) {
-      const wish = (m.text || '').replace(/^\[(?:微信)?红包\]\s*/, '') || '恭喜发财，大吉大利';
+      const isGroupSplit = /^\[群收款\]/.test(m.text || '');
+      const wish = isGroupSplit
+        ? (m.text || '').replace(/^\[群收款\]\s*/, '') || '群收款'
+        : (m.text || '').replace(/^\[(?:微信)?红包\]\s*/, '') || '恭喜发财，大吉大利';
+      const cardLabel = isGroupSplit ? '群收款' : '微信红包';
       return (
         <SheenCard className="rm-redpacket" onClick={() => navigate('/ledger/red-packets')}>
           <div class="rm-redpacket-body">
@@ -297,12 +308,12 @@ export function RichMessageBody({
             <div style={{ flex: 1, minWidth: 0 }}>
               <div style={{ fontSize: 'var(--fs-h2)', fontWeight: 600 }}>{wish}</div>
               <div style={{ fontSize: 'var(--fs-meta)', opacity: .82, marginTop: '2px' }}>
-                {m.transfer_status || '微信红包'}
+                {m.transfer_status || cardLabel}
               </div>
             </div>
           </div>
           <div class="rm-redpacket-foot">
-            <span>微信红包</span>
+            <span>{cardLabel}</span>
             <span>{m.outgoing ? '我发出' : '查看详情 ↗'}</span>
           </div>
         </SheenCard>
@@ -335,10 +346,10 @@ export function RichMessageBody({
       );
     }
 
-    // 6. Personal Contact Card (42, 0) & WeCom Contact Card (66, 0) -> Spatial Contact Pass
-    if (m.msg_type === 42 || m.msg_type === 66) {
-      const isWecom = m.msg_type === 66;
-      const cleanName = (m.text || '').replace(/^\[(?:企业微信)?名片\]\s*/, '') || '联系人';
+    // 6. Personal Contact Card (42, 0) & WeCom / Kefu Contact Card (66|67, 0) -> Spatial Contact Pass
+    if (m.msg_type === 42 || m.msg_type === 66 || m.msg_type === 67) {
+      const isWecom = m.msg_type === 66 || m.msg_type === 67;
+      const cleanName = (m.text || '').replace(/^\[(?:企业微信|微信客服)?名片\]\s*/, '') || '联系人';
       return (
         <SheenCard as="div" className="rm-contact">
           <div class="rm-contact-top">
@@ -406,8 +417,10 @@ export function RichMessageBody({
 
     // 9. Mini-Program (49, 33 | 36) -> Fluid Bento Card
     if (m.msg_type === 49 && (m.sub_type === 33 || m.sub_type === 36)) {
-      const clean = (m.text || '').replace(/^\[小程序\]\s*/, '') || '小程序';
-      const [appName, desc] = clean.split(/\s*·\s*/);
+      const raw = (m.text || '').trim();
+      const matched = /^\[小程序(?:\s*·\s*([^\]]+))?\]\s*(.*)$/.exec(raw);
+      const appName = (matched && matched[1] ? matched[1].trim() : '') || '小程序';
+      const desc = matched ? (matched[2] || '').trim() : raw;
       return (
         <SheenCard as="div" className="rm-miniapp">
           <div style={{ display: 'flex', alignItems: 'center', gap: '7px', fontSize: 'var(--fs-meta)', color: 'var(--subtle)' }}>

@@ -491,7 +491,10 @@ fn detect_format(head: &[u8], kind: &str) -> DetectedFormat {
         }
         if head.len() >= 12
             && &head[4..8] == b"ftyp"
-            && matches!(&head[8..12], b"heic" | b"heix" | b"mif1")
+            && matches!(
+                &head[8..12],
+                b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1"
+            )
         {
             return DetectedFormat::Heic;
         }
@@ -690,6 +693,7 @@ fn commit_enrich_batch(
     for (sha, outcome) in batch {
         match outcome {
             WorkerResult::MissingFile => {
+                non_ok_attempts.push((sha, "err:missing_file".into()));
                 report.failed += 1;
             }
             WorkerResult::DecodeErr(msg) | WorkerResult::EngineErr(msg) => {
@@ -869,36 +873,8 @@ fn parse_engine_payload(raw: &[u8]) -> Result<(String, Option<String>)> {
     Ok((String::from_utf8_lossy(raw).into_owned(), None))
 }
 
-fn scratch_temp_dir() -> Option<&'static Path> {
-    #[cfg(target_os = "linux")]
-    {
-        static SHM_WRITABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let ok = *SHM_WRITABLE.get_or_init(|| {
-            let shm = Path::new("/dev/shm");
-            shm.is_dir() && tempfile::NamedTempFile::new_in(shm).is_ok()
-        });
-        if ok {
-            return Some(Path::new("/dev/shm"));
-        }
-    }
-    None
-}
-
 fn new_scratch_tempfile(suffix: &str) -> std::io::Result<tempfile::NamedTempFile> {
-    if let Some(dir) = scratch_temp_dir() {
-        let mut b = tempfile::Builder::new();
-        if !suffix.is_empty() {
-            b.suffix(suffix);
-        }
-        if let Ok(f) = b.tempfile_in(dir) {
-            return Ok(f);
-        }
-    }
-    let mut b = tempfile::Builder::new();
-    if !suffix.is_empty() {
-        b.suffix(suffix);
-    }
-    b.tempfile()
+    crate::media::new_scratch_tempfile(suffix)
 }
 
 /// Wrap raw 16-bit signed little-endian mono PCM samples in a standard 44-byte RIFF/WAV header.
@@ -2069,6 +2045,66 @@ mod tests {
         assert!(
             chain.len() > "err:enrich HTTP request failed: ".len() + 10,
             "expected underlying transport cause in: {chain}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_file_attempt_is_recorded_to_prevent_infinite_rescan() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(dir.path(), "self_acc")?;
+        let sha = crate::objects::sha256_bytes(b"ghost-image-payload");
+        db.conn().execute(
+            "INSERT INTO blobs (sha256, bytes, mime, media_kind, status, first_seen_ms)
+             VALUES (?1, 20000, 'image/jpeg', 'image', 'present', 1000)",
+            [&sha],
+        )?;
+        db.conn().execute(
+            "INSERT INTO messages (msg_key, room_id, sender, msg_type, sub_type, sent_ts, sort_seq, outgoing, recalled, text, raw_json, updated_ms)
+             VALUES ('srv:r:1', 'r', 'alice', 3, 0, 1000, 1, 0, 0, '', '{}', 1000)",
+            [],
+        )?;
+        let mid: i64 = db
+            .conn()
+            .query_row("SELECT id FROM messages WHERE msg_key = 'srv:r:1'", [], |r| r.get(0))?;
+        db.conn().execute(
+            "INSERT INTO message_attachments (message_id, slot, role, quality, blob_sha256)
+             VALUES (?1, 'main', 'image', 'original', ?2)",
+            rusqlite::params![mid, &sha],
+        )?;
+
+        let opts = EnrichOptions {
+            kind: "ocr".into(),
+            cmd: None,
+            endpoint: None,
+            model: "test-ocr".into(),
+            since: None,
+            room: None,
+            limit: 10,
+            force: false,
+            retry_errors: false,
+            retry_stale_empty: false,
+            min_bytes: 0,
+            concurrency: 1,
+            no_index: true,
+        };
+        let cands_before = select_candidates(&db, &opts)?;
+        assert_eq!(cands_before.len(), 1);
+
+        let mut report = EnrichReport::default();
+        commit_enrich_batch(
+            &mut db,
+            &opts,
+            vec![(sha.clone(), WorkerResult::MissingFile)],
+            &mut report,
+            false,
+        )?;
+        assert_eq!(report.failed, 1);
+
+        let cands_after = select_candidates(&db, &opts)?;
+        assert!(
+            cands_after.is_empty(),
+            "missing file must be recorded in enrich_attempts instead of looping forever"
         );
         Ok(())
     }

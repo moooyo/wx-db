@@ -424,6 +424,42 @@ async fn detect_needs_transcode_async(path: &Path) -> Option<TranscodeKind> {
     detect_needs_transcode_bytes(&head[..n])
 }
 
+/// Pick an in-memory scratch directory (`/dev/shm` on Linux when writable) to avoid SSD write
+/// amplification for transient transcoding tempfiles.
+fn scratch_temp_dir() -> Option<&'static Path> {
+    #[cfg(target_os = "linux")]
+    {
+        static SHM_WRITABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let ok = *SHM_WRITABLE.get_or_init(|| {
+            let shm = Path::new("/dev/shm");
+            shm.is_dir() && tempfile::NamedTempFile::new_in(shm).is_ok()
+        });
+        if ok {
+            return Some(Path::new("/dev/shm"));
+        }
+    }
+    None
+}
+
+/// Create a transient scratch tempfile in `/dev/shm` when available on Linux, falling back to the
+/// system temporary directory.
+pub fn new_scratch_tempfile(suffix: &str) -> std::io::Result<tempfile::NamedTempFile> {
+    if let Some(dir) = scratch_temp_dir() {
+        let mut b = tempfile::Builder::new();
+        if !suffix.is_empty() {
+            b.suffix(suffix);
+        }
+        if let Ok(f) = b.tempfile_in(dir) {
+            return Ok(f);
+        }
+    }
+    let mut b = tempfile::Builder::new();
+    if !suffix.is_empty() {
+        b.suffix(suffix);
+    }
+    b.tempfile()
+}
+
 fn detect_needs_transcode_bytes(h: &[u8]) -> Option<TranscodeKind> {
     // WeChat SILK v3 (optional leading 0x02 byte followed by "#!SILK_V3")
     if h.starts_with(b"\x02#!SILK_V3") || h.starts_with(b"#!SILK_V3") {
@@ -433,11 +469,15 @@ fn detect_needs_transcode_bytes(h: &[u8]) -> Option<TranscodeKind> {
     if is_opus_raw_v1_bytes(h) {
         return Some(TranscodeKind::OpusRawV1ToOgg);
     }
-    // Raw Annex-B HEVC from WXGF or HEIC ftyp box.
+    // Raw Annex-B HEVC (4-byte or 3-byte start code) from WXGF or HEIC ftyp box.
     if h.starts_with(&[0x00, 0x00, 0x00, 0x01])
+        || h.starts_with(&[0x00, 0x00, 0x01])
         || (h.len() >= 12
             && &h[4..8] == b"ftyp"
-            && matches!(&h[8..12], b"heic" | b"heix" | b"mif1"))
+            && matches!(
+                &h[8..12],
+                b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1"
+            ))
     {
         return Some(TranscodeKind::HevcOrHeicToWebp);
     }
@@ -449,7 +489,7 @@ fn transcode_silk_to_opus(src: &Path, dst: &Path) -> Result<()> {
     let raw = fs::read(src)?;
     let _stripped_guard;
     let dec_input: &Path = if raw.starts_with(b"\x02#!SILK_V3") {
-        let mut f = tempfile::NamedTempFile::new()?;
+        let mut f = new_scratch_tempfile(".silk")?;
         std::io::Write::write_all(&mut f, &raw[1..])?;
         _stripped_guard = Some(f);
         _stripped_guard.as_ref().unwrap().path()
@@ -458,7 +498,7 @@ fn transcode_silk_to_opus(src: &Path, dst: &Path) -> Result<()> {
         src
     };
 
-    let pcm_tmp = tempfile::NamedTempFile::new()?;
+    let pcm_tmp = new_scratch_tempfile(".pcm")?;
     let dec = Command::new("silk-v3-decoder")
         .arg(dec_input)
         .arg(pcm_tmp.path())
@@ -816,5 +856,23 @@ mod tests {
         ]);
         assert!(raw_hevc_head_needs_reslice(&dual_plane[..11]));
         assert_eq!(raw_hevc_nal_offset(&dual_plane), Some(177));
+    }
+
+    #[test]
+    fn detect_needs_transcode_accepts_3byte_hevc_and_all_heic_brands() {
+        assert_eq!(
+            detect_needs_transcode_bytes(&[0x00, 0x00, 0x01, 0x40, 0x01]),
+            Some(TranscodeKind::HevcOrHeicToWebp)
+        );
+        for brand in [b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1"] {
+            let mut hdr = Vec::from(&b"\x00\x00\x00\x18ftyp"[..]);
+            hdr.extend_from_slice(brand);
+            assert_eq!(
+                detect_needs_transcode_bytes(&hdr),
+                Some(TranscodeKind::HevcOrHeicToWebp),
+                "expected HEIC brand {:?} to trigger WebP transcode",
+                std::str::from_utf8(brand)
+            );
+        }
     }
 }

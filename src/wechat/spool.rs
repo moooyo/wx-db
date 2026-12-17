@@ -649,9 +649,23 @@ pub fn write_ingest_stream<W: Write>(
 /// them into `objects/` WITHOUT acquiring `write.lock`. Returns `(blobs_received, records)` ONLY
 /// if the terminating `E\n` marker was cleanly received.
 pub fn parse_and_stage_ingest_stream<R: BufRead>(
-    mut r: R,
+    r: R,
     paths: &ArchivePaths,
 ) -> Result<(usize, Vec<IngestRecord>)> {
+    parse_and_stage_ingest_stream_with_filter(r, paths, |_| false)
+}
+
+/// Like [`parse_and_stage_ingest_stream`], but skips writing any blob for which `is_blocked(sha)`
+/// returns `true` (e.g., `purge_blocklist` / purged blobs) while still validating frame integrity.
+pub fn parse_and_stage_ingest_stream_with_filter<R, F>(
+    mut r: R,
+    paths: &ArchivePaths,
+    is_blocked: F,
+) -> Result<(usize, Vec<IngestRecord>)>
+where
+    R: BufRead,
+    F: Fn(&str) -> bool,
+{
     let mut blobs_received = 0usize;
     let mut tracker = objects::BatchSyncTracker::new();
     let mut records: Vec<IngestRecord> = Vec::new();
@@ -698,8 +712,10 @@ pub fn parse_and_stage_ingest_stream<R: BufRead>(
                 actual.eq_ignore_ascii_case(sha),
                 "blob sha256 mismatch (header={sha}, actual={actual})"
             );
-            tracker.put_bytes_with_verified_sha_staged(paths, &actual, &buf)?;
-            blobs_received += 1;
+            if !is_blocked(&actual) {
+                tracker.put_bytes_with_verified_sha_staged(paths, &actual, &buf)?;
+                blobs_received += 1;
+            }
         } else if let Some(rest) = trimmed.strip_prefix("R ") {
             let len: usize = rest.trim().parse().context("invalid R length")?;
             ensure!(

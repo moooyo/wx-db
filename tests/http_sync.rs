@@ -568,3 +568,167 @@ async fn historical_media_auto_upgrade_is_event_driven_and_idempotent() -> Resul
     server_handle.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn purged_blobs_cannot_resurrect_via_sync_and_ord_maps_stay_fresh() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let archive_root = tmp.path().join("archive");
+    {
+        let mut db = ArchiveDb::init(&archive_root, "wxid_owner")?;
+        let (purged_sha, _) = objects::put_bytes(db.paths(), b"secret-to-purge")?;
+        db.ingest_batch(&[IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_init:1".into(),
+            source_key: None,
+            room_id: "room_init".into(),
+            sender: "wxid_init".into(),
+            server_id: Some(1),
+            msg_type: 3,
+            sub_type: 0,
+            sent_ts: 1_700_000_001,
+            sort_seq: 1,
+            outgoing: false,
+            recalled: false,
+            text: "initial message".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![AttachmentInput {
+                slot: "main".into(),
+                role: "image".into(),
+                quality: "original".into(),
+                blob_sha256: Some(purged_sha.clone()),
+                thumb_sha256: None,
+                bytes: Some(15),
+                mime: Some("image/jpeg".into()),
+                filename: None,
+                duration_ms: None,
+                width: None,
+                height: None,
+            }],
+        })])?;
+        db.purge_blob(&purged_sha, "privacy", true)?;
+        assert!(!objects::object_path(db.paths(), &purged_sha)?.exists());
+        search::rebuild(&mut db)?;
+    }
+
+    let (addr, server_handle) = spawn_server(
+        archive_root.clone(),
+        Some("api-tok".into()),
+        Some("sync-tok".into()),
+    )
+    .await?;
+    let base_url = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // Wait briefly so the background ord_maps startup warmup populates `is_complete = true`.
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    let purged_bytes = b"secret-to-purge";
+    let purged_sha = objects::sha256_bytes(purged_bytes);
+    let fresh_sha = objects::sha256_bytes(b"brand-new-blob");
+
+    // 1. /api/sync/blobs/missing must NOT request the purged/blocklisted SHA.
+    let miss_resp: serde_json::Value = client
+        .post(format!("{base_url}/api/sync/blobs/missing"))
+        .bearer_auth("sync-tok")
+        .json(&serde_json::json!({ "sha256": [&purged_sha, &fresh_sha] }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(miss_resp["missing"], serde_json::json!([fresh_sha]));
+
+    // 2. Direct PUT of purged SHA must succeed idempotently without recreating the file.
+    let put_resp: serde_json::Value = client
+        .put(format!("{base_url}/api/sync/blobs/{purged_sha}"))
+        .bearer_auth("sync-tok")
+        .body(purged_bytes.to_vec())
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(put_resp["skipped_blocklisted"], serde_json::json!(true));
+
+    // 3. Chunked upload init for purged SHA must short-circuit as complete/skipped.
+    let init_resp: serde_json::Value = client
+        .post(format!("{base_url}/api/sync/uploads"))
+        .bearer_auth("sync-tok")
+        .json(&serde_json::json!({ "sha256": &purged_sha, "total_bytes": purged_bytes.len() }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(init_resp["status"], serde_json::json!("complete"));
+    assert_eq!(init_resp["skipped_blocklisted"], serde_json::json!(true));
+
+    // 4. Ingest-stream B frame with purged SHA must NOT write to objects/, while new room/sender
+    //    records commit and resolve cleanly in search facets (no frozen ord:<u64>).
+    let new_msg = IngestRecord::Message(MessageInput {
+        msg_key: "srv:room_brand_new:42".into(),
+        source_key: None,
+        room_id: "room_brand_new".into(),
+        sender: "wxid_newcomer".into(),
+        server_id: Some(42),
+        msg_type: 1,
+        sub_type: 0,
+        sent_ts: 1_700_000_999,
+        sort_seq: 1,
+        outgoing: false,
+        recalled: false,
+        text: "phoenix_fresh_facet_token".into(),
+        reply_to_key: None,
+        forwarded_json: None,
+        recall_target_server_id: None,
+        raw_json: "{}".into(),
+        attachments: vec![],
+    });
+    let mut blobs_map = HashMap::new();
+    blobs_map.insert(purged_sha.clone(), purged_bytes.to_vec());
+    let mut wire = Vec::new();
+    wx_db::wechat::spool::write_ingest_stream_raw(
+        &mut wire,
+        &blobs_map,
+        &[serde_json::to_vec(&new_msg)?],
+    )?;
+    let ingest_resp = client
+        .post(format!("{base_url}/api/sync/ingest-stream?flush_index=1"))
+        .bearer_auth("sync-tok")
+        .body(wire)
+        .send()
+        .await?;
+    assert_eq!(ingest_resp.status(), reqwest::StatusCode::OK);
+
+    let ro = ArchiveDb::open_readonly(&archive_root)?;
+    assert!(
+        !objects::object_path(ro.paths(), &purged_sha)?.exists(),
+        "purged blob must never resurrect in objects/"
+    );
+
+    // Search for the newly synced message and confirm room & sender facets are resolved names,
+    // NOT frozen `ord:<u64>` placeholders.
+    let search_resp: serde_json::Value = client
+        .get(format!("{base_url}/api/search?q=phoenix_fresh_facet_token"))
+        .bearer_auth("api-tok")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let room_facets = search_resp["facets"]["room"].as_object().unwrap();
+    let sender_facets = search_resp["facets"]["sender"].as_object().unwrap();
+    assert!(
+        room_facets.contains_key("room_brand_new"),
+        "expected resolved room facet, got {room_facets:?}"
+    );
+    assert!(
+        sender_facets.contains_key("wxid_newcomer"),
+        "expected resolved sender facet, got {sender_facets:?}"
+    );
+
+    server_handle.abort();
+    Ok(())
+}

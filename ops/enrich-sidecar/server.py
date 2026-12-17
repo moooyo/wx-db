@@ -71,7 +71,12 @@ _ocr_pool_lock = threading.Lock()
 _ocr_pool = None
 
 _whisper_lock = threading.Lock()
+_whisper_infer_lock = threading.Lock()
 _whisper_proc = None
+
+
+class TransientError(RuntimeError):
+    """Retryable upstream/subprocess failure mapped to HTTP 503."""
 
 
 def _resolve_ocr_version():
@@ -287,25 +292,35 @@ def _parse_whisper_server_json(data: dict) -> dict:
 
 def _run_transcribe_server(raw_bytes: bytes) -> dict:
     body, content_type = _encode_multipart(raw_bytes)
-    conn = http.client.HTTPConnection("127.0.0.1", WHISPER_SERVER_PORT, timeout=180)
-    try:
-        conn.request(
-            "POST",
-            "/inference",
-            body=body,
-            headers={
-                "Content-Type": content_type,
-                "Content-Length": str(len(body)),
-            },
-        )
-        resp = conn.getresponse()
-        payload = resp.read()
-        if resp.status != 200:
-            raise RuntimeError(
-                f"whisper-server HTTP {resp.status}: {payload.decode('utf-8', 'replace')[:300]}"
+    with _whisper_infer_lock:
+        conn = http.client.HTTPConnection("127.0.0.1", WHISPER_SERVER_PORT, timeout=180)
+        try:
+            conn.request(
+                "POST",
+                "/inference",
+                body=body,
+                headers={
+                    "Content-Type": content_type,
+                    "Content-Length": str(len(body)),
+                },
             )
-    finally:
-        conn.close()
+            resp = conn.getresponse()
+            payload = resp.read()
+            if resp.status >= 500 or resp.status == 429:
+                raise TransientError(
+                    f"whisper-server HTTP {resp.status}: {payload.decode('utf-8', 'replace')[:300]}"
+                )
+            if resp.status != 200:
+                raise RuntimeError(
+                    f"whisper-server HTTP {resp.status}: {payload.decode('utf-8', 'replace')[:300]}"
+                )
+        except (OSError, TimeoutError, http.client.HTTPException) as exc:
+            # Reset crashed/wedged child so the next retry restarts whisper-server cleanly.
+            with _whisper_lock:
+                _stop_whisper_server()
+            raise TransientError(f"whisper-server connection failed: {exc}") from exc
+        finally:
+            conn.close()
     return _parse_whisper_server_json(json.loads(payload.decode("utf-8")))
 
 
@@ -419,9 +434,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, run_transcribe(raw))
             else:
                 self._send_json(404, {"error": "unknown endpoint"})
+        except (TransientError, subprocess.TimeoutExpired) as exc:
+            print(f"wx-db-enrich transient error on {self.path}: {exc}", file=sys.stderr, flush=True)
+            self._send_json(503, {"error": str(exc)[:300]})
         except Exception as exc:
             print(f"wx-db-enrich error on {self.path}: {exc}", file=sys.stderr, flush=True)
-            self._send_json(500, {"error": "processing failed"})
+            self._send_json(500, {"error": f"processing failed: {exc}"[:300]})
 
 
 if __name__ == "__main__":

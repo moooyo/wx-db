@@ -1382,11 +1382,12 @@ impl RealtimeCollector {
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_else(|| md5_hex(&room_id));
 
+        let is_group = crate::wechat::extract::is_chatroom(&room_id);
         let (mut sender, mut outgoing, body_raw) = if let Some(real_name) =
             row.real_sender_id.and_then(|id| id_to_name.get(&id))
         {
             let is_self = !self.wxid.is_empty() && real_name == &self.wxid;
-            let body = if room_id.ends_with("@chatroom") && !is_self {
+            let body = if is_group && !is_self {
                 if let Some(stripped) = row.content_raw.strip_prefix(&format!("{real_name}:\n")) {
                     stripped.to_string()
                 } else {
@@ -1405,9 +1406,9 @@ impl RealtimeCollector {
             (fallback_sender, is_self, body)
         };
 
-        if room_id.ends_with("@chatroom") && sender == room_id && row.msg_type == 43 {
+        if is_group && sender == room_id && row.msg_type == 43 {
             if let Some(from_u) = crate::wechat::rich::extract_xml_attr(&body_raw, "fromusername") {
-                if !from_u.ends_with("@chatroom") {
+                if !crate::wechat::extract::is_chatroom(&from_u) {
                     outgoing = !self.wxid.is_empty() && from_u == self.wxid;
                     sender = from_u;
                 }

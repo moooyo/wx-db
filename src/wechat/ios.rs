@@ -2488,6 +2488,7 @@ fn extract_ios_chat_table(
             }
         }
 
+        let mut pending_articles: Vec<IngestRecord> = Vec::new();
         if msg_type == 49 {
             if sub_type == 6 {
                 let title = extract_appmsg_title(&body_raw);
@@ -2538,9 +2539,10 @@ fn extract_ios_chat_table(
                 }
             }
 
+            let mut deferred_articles: Vec<IngestRecord> = Vec::new();
             if is_biz || sub_type == 5 {
                 for item in extract_push_articles(&body_raw) {
-                    out.push(IngestRecord::Article(ArticleInput {
+                    deferred_articles.push(IngestRecord::Article(ArticleInput {
                         canonical_key: item.canonical_key,
                         publisher_id: room_id.to_string(),
                         publisher_name: None,
@@ -2557,6 +2559,9 @@ fn extract_ios_chat_table(
                         ref_item_index: item.item_index,
                     }));
                 }
+            }
+            if !deferred_articles.is_empty() {
+                pending_articles.extend(deferred_articles);
             }
         }
 
@@ -2596,6 +2601,9 @@ fn extract_ios_chat_table(
             raw_json,
             attachments,
         }));
+        // Emit articles AFTER the referencing message so `article_refs` resolves even across
+        // outbox batch boundaries (matching macOS `extract.rs` and `realtime.rs`).
+        out.extend(pending_articles);
         stats.messages += 1;
 
         if out.len() >= batch_record_limit || sink.batch_bytes() >= batch_byte_limit {

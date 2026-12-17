@@ -643,20 +643,29 @@ impl WebState {
                 .ord_maps_cache
                 .read()
                 .expect("ord_maps_cache read lock");
-            if guard.0 == latest || guard.1.is_complete {
+            if guard.0 == latest {
                 return Arc::clone(&guard.1);
             }
         }
-        let fresh = Arc::new(search::load_ord_maps_fast(db).unwrap_or_default());
+        let fresh = search::load_ord_maps_fast(db).unwrap_or_default();
         let mut guard = self
             .ord_maps_cache
             .write()
             .expect("ord_maps_cache write lock");
-        if guard.1.is_complete {
+        if guard.0 == latest {
             return Arc::clone(&guard.1);
         }
-        *guard = (latest, Arc::clone(&fresh));
-        fresh
+        // Preserve previously-discovered non-contact ordinals when refreshing on a contacts update.
+        let merged = if guard.1.is_complete {
+            let mut m = (*guard.1).clone();
+            m.room_map.extend(fresh.room_map);
+            m.sender_map.extend(fresh.sender_map);
+            Arc::new(m)
+        } else {
+            Arc::new(fresh)
+        };
+        *guard = (latest, Arc::clone(&merged));
+        merged
     }
 
     fn store_complete_ord_maps(&self, latest: i64, full: &search::OrdMaps) {
@@ -1134,9 +1143,48 @@ async fn compression_middleware(req: Request, next: Next) -> Response {
         }
     }
 
+    if resp
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .is_some_and(|len| len > COMPRESS_MAX_BYTES)
+    {
+        return resp;
+    }
+
     let (mut parts, body) = resp.into_parts();
-    let Ok(bytes) = body::to_bytes(body, COMPRESS_MAX_BYTES).await else {
-        return Response::from_parts(parts, Body::empty());
+    let mut stream = body.into_data_stream();
+    let mut chunks: Vec<Bytes> = Vec::new();
+    let mut total: usize = 0;
+    while let Some(chunk_res) = stream.next().await {
+        match chunk_res {
+            Ok(chunk) => {
+                total = total.saturating_add(chunk.len());
+                chunks.push(chunk);
+                if total > COMPRESS_MAX_BYTES {
+                    let prefix = futures_util::stream::iter(
+                        chunks.into_iter().map(Ok::<Bytes, axum::Error>),
+                    );
+                    return Response::from_parts(parts, Body::from_stream(prefix.chain(stream)));
+                }
+            }
+            Err(_) => {
+                let prefix = futures_util::stream::iter(
+                    chunks.into_iter().map(Ok::<Bytes, axum::Error>),
+                );
+                return Response::from_parts(parts, Body::from_stream(prefix.chain(stream)));
+            }
+        }
+    }
+    let bytes: Bytes = if chunks.len() == 1 {
+        chunks.pop().unwrap()
+    } else {
+        let mut buf = Vec::with_capacity(total);
+        for c in chunks {
+            buf.extend_from_slice(&c);
+        }
+        Bytes::from(buf)
     };
     if bytes.len() < COMPRESS_MIN_BYTES {
         parts
@@ -4299,7 +4347,12 @@ async fn api_sync_blobs_missing(
             .into_response();
     }
     let paths = st.paths.clone();
+    let db = match st.read_db().await {
+        Ok(d) => d,
+        Err(e) => return err_resp(e),
+    };
     run_blocking(move || {
+        let blocked = db.blocked_blob_filter().unwrap_or_default();
         let mut missing = Vec::new();
         for sha in &body.sha256 {
             let lower = sha.trim().to_ascii_lowercase();
@@ -4310,7 +4363,8 @@ async fn api_sync_blobs_missing(
                 )
                     .into_response();
             };
-            if !dst.exists() {
+            // Never ask clients to re-upload purged or blocklisted blobs.
+            if !blocked.is_blocked(&lower) && !dst.exists() {
                 missing.push(lower);
             }
         }
@@ -4366,6 +4420,22 @@ async fn api_sync_blob_put(
             "existed": true,
         }))
         .into_response();
+    }
+    if let Ok(db) = st.read_db().await {
+        let sha_check = sha.clone();
+        let is_blocked = tokio::task::spawn_blocking(move || db.is_blob_blocked(&sha_check))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(false);
+        if is_blocked {
+            return Json(serde_json::json!({
+                "sha256": sha,
+                "bytes": 0,
+                "skipped_blocklisted": true,
+            }))
+            .into_response();
+        }
     }
 
     let parent = dst.parent().expect("object shard dir").to_path_buf();
@@ -4503,6 +4573,24 @@ async fn api_sync_upload_init(
             "chunk_size": spool::UPLOAD_CHUNK_BYTES,
         }))
         .into_response();
+    }
+    if let Ok(db) = st.read_db().await {
+        let sha_check = sha.clone();
+        let is_blocked = tokio::task::spawn_blocking(move || db.is_blob_blocked(&sha_check))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(false);
+        if is_blocked {
+            return Json(serde_json::json!({
+                "status": "complete",
+                "sha256": sha,
+                "offset": body.total_bytes,
+                "chunk_size": spool::UPLOAD_CHUNK_BYTES,
+                "skipped_blocklisted": true,
+            }))
+            .into_response();
+        }
     }
 
     let part_path = upload_part_path(&st.paths, &sha);
@@ -4642,6 +4730,25 @@ async fn api_sync_upload_complete(
     let _guard = lock.lock().await;
     let part_path = upload_part_path(&st.paths, &sha);
 
+    if let Ok(db) = st.read_db().await {
+        let sha_check = sha.clone();
+        let is_blocked = tokio::task::spawn_blocking(move || db.is_blob_blocked(&sha_check))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(false);
+        if is_blocked {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Json(serde_json::json!({
+                "sha256": sha,
+                "bytes": 0,
+                "status": "complete",
+                "skipped_blocklisted": true,
+            }))
+            .into_response();
+        }
+    }
+
     let sha_bg = sha.clone();
     let complete_res = tokio::task::spawn_blocking(
         move || -> std::result::Result<u64, (StatusCode, String)> {
@@ -4737,10 +4844,22 @@ async fn api_sync_ingest_stream(
     };
 
     // Phase 1 (outside Single-Writer Actor): parse stream frames, verify SHA-256 of every B
-    // blob, install immutable blobs into `objects/`, and enforce mandatory `E\n` terminator.
+    // blob, install unblocked immutable blobs into `objects/`, and enforce mandatory `E\n` terminator.
     let paths = st.paths.clone();
+    let blocked = match st.read_db().await {
+        Ok(db) => tokio::task::spawn_blocking(move || db.blocked_blob_filter())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default(),
+        Err(_) => Default::default(),
+    };
     let staged = tokio::task::spawn_blocking(move || {
-        spool::parse_and_stage_ingest_stream(BufReader::new(raw.as_ref()), &paths)
+        spool::parse_and_stage_ingest_stream_with_filter(
+            BufReader::new(raw.as_ref()),
+            &paths,
+            |sha| blocked.is_blocked(sha),
+        )
     })
     .await;
 
@@ -4933,5 +5052,63 @@ mod slow_log_tests {
         );
         let u3: Uri = "/api/status".parse().unwrap();
         assert_eq!(sanitize_uri_for_log(&u3), "/api/status");
+    }
+
+    #[tokio::test]
+    async fn compression_middleware_passes_through_oversized_streaming_body_intact() {
+        use super::{compression_middleware, COMPRESS_MAX_BYTES};
+        use axum::{
+            body::{Body, Bytes},
+            http::{header, StatusCode},
+            middleware,
+            response::Response,
+            routing::get,
+            Router,
+        };
+
+        let total_size = COMPRESS_MAX_BYTES + 128 * 1024;
+        let chunk_size = 1024 * 1024;
+        let app = Router::new()
+            .route(
+                "/big",
+                get(move || async move {
+                    let mut remaining = total_size;
+                    let mut chunks = Vec::new();
+                    while remaining > 0 {
+                        let n = remaining.min(chunk_size);
+                        chunks.push(Ok::<Bytes, std::io::Error>(Bytes::from(vec![b'a'; n])));
+                        remaining -= n;
+                    }
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                        .body(Body::from_stream(futures_util::stream::iter(chunks)))
+                        .unwrap()
+                }),
+            )
+            .layer(middleware::from_fn(compression_middleware));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("http://{addr}/big"))
+            .header(header::ACCEPT_ENCODING, "zstd, gzip")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert!(resp.headers().get(header::CONTENT_ENCODING).is_none());
+        let body = resp.bytes().await.unwrap();
+        assert_eq!(
+            body.len(),
+            total_size,
+            "oversized body must pass through intact instead of returning empty 200 OK"
+        );
+        srv.abort();
     }
 }

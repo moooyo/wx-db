@@ -21,7 +21,6 @@ pub const SCHEMA_VERSION: i64 = 1;
 /// Default minimum blob size (10 KiB) eligible for automatic chat-image OCR and coverage metrics.
 pub const DEFAULT_OCR_MIN_BYTES: i64 = 10_240;
 const EXTENSIONS_VERSION: i64 = 3;
-const LOCAL_STATE_INGEST_THROTTLE_MS: i64 = 60_000;
 const STALE_INCOMING_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
 const SCHEMA: &str = r#"
@@ -453,6 +452,25 @@ impl ArchivePaths {
     }
 }
 
+/// Snapshot of purged and blocklisted blob digests for fast O(1) sync filtering.
+#[derive(Debug, Clone, Default)]
+pub struct BlockedBlobFilter {
+    blocklist_hashes: HashSet<String>,
+    purged_shas: HashSet<String>,
+}
+
+impl BlockedBlobFilter {
+    pub fn is_blocked(&self, sha256: &str) -> bool {
+        if self.purged_shas.contains(sha256) {
+            return true;
+        }
+        !self.blocklist_hashes.is_empty()
+            && self
+                .blocklist_hashes
+                .contains(&objects::sha256_bytes(sha256.as_bytes()))
+    }
+}
+
 /// Host-local operational state (never backed up; recreated cleanly on a new machine).
 /// Kept tiny (<1 KiB); per-blob enrichment attempts live in SQLite `enrich_attempts`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -716,7 +734,6 @@ impl ArchiveDb {
         stats.blobs_installed = installed_blobs.len();
 
         let now = now_ms();
-        let changes_before = self.conn.total_changes();
         let tx = self.conn.transaction()?;
 
         // 2. Upsert all referenced blobs FIRST so PRAGMA foreign_keys = ON always succeeds.
@@ -861,19 +878,6 @@ impl ArchiveDb {
         }
 
         tx.commit()?;
-        let db_mutated = self.conn.total_changes() > changes_before;
-
-        if db_mutated {
-            if let Ok(mut local) = self.load_local_state() {
-                let should_persist = local
-                    .last_ingest_ms
-                    .is_none_or(|prev| now.saturating_sub(prev) >= LOCAL_STATE_INGEST_THROTTLE_MS);
-                if should_persist {
-                    local.last_ingest_ms = Some(now);
-                    let _ = self.save_local_state_opts(&local, false);
-                }
-            }
-        }
 
         // Best-effort cleanup of stale unreferenced incoming/ orphans (> 7 days) only when
         // this batch actually moved newly uploaded files out of `incoming/` (rate-limited).
@@ -1447,6 +1451,52 @@ impl ArchiveDb {
 
     pub fn is_blocklisted(&self, entity_kind: &str, key: &str) -> Result<bool> {
         is_blocklisted_tx(&self.conn, entity_kind, key)
+    }
+
+    /// Returns `true` if `sha256` was previously purged (`blobs.status = 'purged'`) or appears in
+    /// `purge_blocklist` under `entity_kind = 'blob'`.
+    pub fn is_blob_blocked(&self, sha256: &str) -> Result<bool> {
+        if is_blocklisted_tx(&self.conn, "blob", sha256)? {
+            return Ok(true);
+        }
+        let purged: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM blobs WHERE sha256 = ?1 AND status = 'purged'",
+                [sha256],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(purged.is_some())
+    }
+
+    /// Snapshot all purged and blocklisted blob SHA-256 digests so sync endpoints can filter
+    /// candidate uploads in O(1) without per-hash SQLite queries.
+    pub fn blocked_blob_filter(&self) -> Result<BlockedBlobFilter> {
+        let mut blocklist_hashes = HashSet::new();
+        {
+            let mut st = self
+                .conn
+                .prepare("SELECT key_hash FROM purge_blocklist WHERE entity_kind = 'blob'")?;
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                blocklist_hashes.insert(r.get::<_, String>(0)?);
+            }
+        }
+        let mut purged_shas = HashSet::new();
+        {
+            let mut st = self
+                .conn
+                .prepare("SELECT sha256 FROM blobs WHERE status = 'purged'")?;
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                purged_shas.insert(r.get::<_, String>(0)?);
+            }
+        }
+        Ok(BlockedBlobFilter {
+            blocklist_hashes,
+            purged_shas,
+        })
     }
 
     /// Fetch conversation context around `message_id` (up to `before` earlier and `after` later).
@@ -5151,6 +5201,20 @@ impl ArchiveDb {
             .unwrap_or(0);
         let local = self.load_local_state()?;
 
+        // Derive last_ingest_ms from O(1) rightmost index/PK probes (plus any legacy
+        // local_state.json value) so ingest_batch never rewrites local_state.json on disk.
+        let mut derived_ingest_ms = local.last_ingest_ms;
+        for sql in [
+            "SELECT updated_ms FROM messages ORDER BY id DESC LIMIT 1",
+            "SELECT updated_ms FROM contacts ORDER BY updated_ms DESC LIMIT 1",
+            "SELECT updated_ms FROM articles ORDER BY updated_ms DESC LIMIT 1",
+            "SELECT updated_ms FROM moments ORDER BY id DESC LIMIT 1",
+        ] {
+            if let Ok(Some(ts)) = self.conn.query_row(sql, [], |r| r.get::<_, i64>(0)).optional() {
+                derived_ingest_ms = Some(derived_ingest_ms.map_or(ts, |prev| prev.max(ts)));
+            }
+        }
+
         Ok(StatusSummary {
             archive_uid: self.meta.archive_uid.clone(),
             account: self.meta.account.clone(),
@@ -5166,7 +5230,7 @@ impl ArchiveDb {
             statements,
             index_dirty,
             last_message_ts,
-            last_ingest_ms: local.last_ingest_ms,
+            last_ingest_ms: derived_ingest_ms,
             last_verify_ms: local.last_verify_ms,
             last_backup_ms: local.last_backup_ms,
             corrupt_blobs: local.corrupt_blobs.len(),
@@ -7022,9 +7086,8 @@ fn mark_recalled_by_server_id_tx(
         )?;
         stmt.execute(params![now, id])?
     };
-    if changed > 0 {
-        enqueue_dirty_tx(tx, "message", id, "upsert")?;
-    }
+    // `recalled` is not indexed in Tantivy (build_message_document), so toggling it must not
+    // enqueue a redundant index_dirty rewrite.
     Ok(changed > 0)
 }
 
@@ -9653,6 +9716,64 @@ mod sysmsg_tests {
                 .conn()
                 .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
         assert_eq!(live_count, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn ingest_skips_local_state_write_and_recall_skips_index_dirty() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(dir.path(), "self_acc")?;
+        let state_before = db.load_local_state()?;
+        assert_eq!(state_before.last_ingest_ms, None);
+
+        db.ingest_batch(&[IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_wa:100".into(),
+            source_key: None,
+            room_id: "room_wa".into(),
+            sender: "wxid_alice".into(),
+            server_id: Some(100),
+            msg_type: 1,
+            sub_type: 0,
+            sent_ts: 1_700_000_000,
+            sort_seq: 1,
+            outgoing: false,
+            recalled: false,
+            text: "hello world".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![],
+        })])?;
+        assert_eq!(
+            db.load_local_state()?.last_ingest_ms,
+            None,
+            "ingest_batch must not rewrite local_state.json to avoid write amplification"
+        );
+        assert!(
+            db.status_summary()?.last_ingest_ms.is_some(),
+            "status_summary must still derive last_ingest_ms from SQLite"
+        );
+
+        // Drain index_dirty, then ingest an independent recall notice targeting server_id 100.
+        db.conn().execute("DELETE FROM index_dirty", [])?;
+        db.ingest_batch(&[IngestRecord::Recall {
+            room_id: "room_wa".into(),
+            target_server_id: 100,
+        }])?;
+        let recalled: i64 = db.conn().query_row(
+            "SELECT recalled FROM messages WHERE msg_key = 'srv:room_wa:100'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(recalled, 1);
+        let dirty_count: i64 =
+            db.conn()
+                .query_row("SELECT COUNT(*) FROM index_dirty", [], |r| r.get(0))?;
+        assert_eq!(
+            dirty_count, 0,
+            "toggling recalled must not enqueue redundant Tantivy index_dirty writes"
+        );
         Ok(())
     }
 }

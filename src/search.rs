@@ -804,9 +804,8 @@ fn execute_message_search(
                 &owned_maps
             }
         };
-        let missing_any = !maps.is_complete
-            && (room_raw.keys().any(|k| !maps.room_map.contains_key(k))
-                || sender_raw.keys().any(|k| !maps.sender_map.contains_key(k)));
+        let missing_any = room_raw.keys().any(|k| !maps.room_map.contains_key(k))
+            || sender_raw.keys().any(|k| !maps.sender_map.contains_key(k));
         let fallback_maps;
         let resolved_maps = if missing_any {
             fallback_maps = load_ord_maps_full(db)?;
