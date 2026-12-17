@@ -12,7 +12,6 @@ import {
   ExternalLink,
 } from 'lucide-preact';
 import {
-  apiBlobRefsBatch,
   apiJson,
   blobUrl,
   cachedApiJson,
@@ -95,13 +94,11 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
   const [histYear, setHistYear] = useState(() => String(new Date().getFullYear()));
   const [ctxDrawer, setCtxDrawer] = useState(null); // { hit, rows }
   const [sameImgDrawer, setSameImgDrawer] = useState(null); // { sha256, refs }
-  const [blobRefCounts, setBlobRefCounts] = useState({});
 
   const inputRef = useRef(null);
   const searchReqSeqRef = useRef(0);
   const loadingMoreRef = useRef(false);
   const loadMoreAbortRef = useRef(null);
-  const blobRefCountsRef = useRef({});
 
   useEffect(() => {
     setInputVal(urlQ);
@@ -155,32 +152,6 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
   const hasCriteria = Boolean(
     inputVal.trim() || urlRoom || urlSender || urlMonth || urlAfter || urlBefore || urlKind || urlHasImage
   );
-
-  const fetchMissingBlobRefCounts = (hits, signal) => {
-    const shas = [];
-    const seen = new Set();
-    for (const h of (hits || []).slice(0, 12)) {
-      const sha = h.attachment?.blob_sha256;
-      if (sha && !seen.has(sha) && blobRefCountsRef.current[sha] == null) {
-        seen.add(sha);
-        shas.push(sha);
-      }
-    }
-    if (shas.length === 0) return;
-    apiBlobRefsBatch(shas, { signal })
-      .then((res) => {
-        if (signal?.aborted) return;
-        const refsMap = res?.refs || {};
-        const patch = {};
-        for (const sha of shas) {
-          const cnt = (refsMap[sha] || []).length;
-          blobRefCountsRef.current[sha] = cnt;
-          patch[sha] = cnt;
-        }
-        setBlobRefCounts((prev) => ({ ...prev, ...patch }));
-      })
-      .catch(() => {});
-  };
 
   // Sync typed input into URL with 220ms debounce, paused during IME composition
   useEffect(() => {
@@ -308,7 +279,6 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
           setMomRes(ov.moments || null);
           setArtRes(ov.articles || null);
           setLedRes(ov.ledger || { transfers: [], entries: [] });
-          fetchMissingBlobRefCounts(ov.images?.hits, signal);
         })
         .catch((e) => {
           if (alive && e?.name !== 'AbortError' && e.status === 503) setIndexUnavailable(true);
@@ -363,7 +333,6 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
           .then((r) => {
             if (!alive) return;
             setImgRes(r);
-            fetchMissingBlobRefCounts(r?.hits, signal);
           })
           .catch(() => {})
       );
@@ -593,7 +562,6 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
         );
         if (reqSeq !== searchReqSeqRef.current) return;
         setImgRes((prev) => mergeHits(prev, more));
-        fetchMissingBlobRefCounts(more?.hits, signal);
       } else if (scope === 'files') {
         const more = await apiJson(
           `/api/search${qs({
@@ -1454,7 +1422,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }) {
                   <div class="card-grid-3">
                     {imgRes.hits.map((h) => {
                       const sha = h.attachment?.blob_sha256;
-                      const refCnt = sha ? blobRefCounts[sha] : null;
+                      const refCnt = h.attachment?.blob_ref_count ?? null;
                       return (
                         <div key={h.id} class="card" style={{ overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
                           {sha && (

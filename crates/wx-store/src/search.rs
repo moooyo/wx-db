@@ -58,6 +58,7 @@ pub struct OrdMaps {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Snippet {
     pub kind: String,
     pub text: String,
@@ -67,6 +68,7 @@ pub struct Snippet {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct SearchHitAttachment {
     pub blob_sha256: Option<String>,
     pub thumb_sha256: Option<String>,
@@ -75,9 +77,12 @@ pub struct SearchHitAttachment {
     pub mime: Option<String>,
     pub width: Option<i64>,
     pub height: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blob_ref_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct MessageHit {
     pub id: i64,
     pub msg_key: String,
@@ -93,6 +98,7 @@ pub struct MessageHit {
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct StructuredFacets {
     pub room: BTreeMap<String, usize>,
     pub sender: BTreeMap<String, usize>,
@@ -101,6 +107,7 @@ pub struct StructuredFacets {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct MessageSearchResponse {
     pub total: usize,
     pub facets: StructuredFacets,
@@ -122,6 +129,7 @@ pub struct ArticleSearchQuery {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ArticleHit {
     pub id: i64,
     pub canonical_key: String,
@@ -134,6 +142,7 @@ pub struct ArticleHit {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ArticleSearchResponse {
     pub total: usize,
     pub hits: Vec<ArticleHit>,
@@ -752,6 +761,7 @@ fn execute_message_search(
                 }
             }
         }
+        populate_hit_blob_ref_counts(db, &mut verified_hits);
         return Ok(MessageSearchResponse {
             total: total_verified,
             facets,
@@ -1486,6 +1496,7 @@ fn hydrate_message_hits_batch(
                 mime: a.mime.clone(),
                 width: a.width,
                 height: a.height,
+                blob_ref_count: None,
             };
             if allow("ocr") {
                 if let Some(ocr) = att.ocr_text.as_deref().filter(|s| !s.is_empty()) {
@@ -1559,7 +1570,29 @@ fn hydrate_message_hits_batch(
         });
     }
 
+    populate_hit_blob_ref_counts(db, &mut hits);
     Ok(hits)
+}
+
+pub(crate) fn populate_hit_blob_ref_counts(db: &ArchiveDb, hits: &mut [MessageHit]) {
+    let shas: Vec<String> = hits
+        .iter()
+        .filter_map(|h| h.attachment.as_ref()?.blob_sha256.clone())
+        .collect();
+    if shas.is_empty() {
+        return;
+    }
+    if let Ok(counts) = db.blob_ref_counts_batch(&shas) {
+        for h in hits {
+            if let Some(att) = h.attachment.as_mut() {
+                if let Some(sha) = att.blob_sha256.as_deref() {
+                    if let Some(&cnt) = counts.get(sha) {
+                        att.blob_ref_count = Some(cnt);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn find_voice_segment_offset(segments_json: Option<&str>, query_text: &str) -> Option<i64> {
@@ -1620,6 +1653,7 @@ fn verify_and_hydrate_same_image(
                         mime: att.mime.clone(),
                         width: att.width,
                         height: att.height,
+                        blob_ref_count: None,
                     });
                 }
                 matching_snippets.push(Snippet {

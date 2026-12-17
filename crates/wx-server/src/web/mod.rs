@@ -1067,6 +1067,92 @@ pub fn build_router_with_config(root: PathBuf, config: WebConfig) -> Result<Rout
         .with_state(state))
 }
 
+#[cfg(all(test, feature = "ts"))]
+mod ts_bindings_tests {
+    use super::handlers::{WebMessageRow, WebMessageTransferInfo, WebSearchHit};
+    use super::maintenance::MaintenanceJobState;
+    use std::path::PathBuf;
+    use ts_rs::TS;
+
+    /// Render the canonical `web/src/lib/types.d.ts` contract directly from Rust DTOs via `ts-rs`.
+    /// Because all HTTP payloads cross JSON (where 64-bit integers deserialize to JS `number`),
+    /// `bigint` emitted by `ts-rs` for `i64`/`u64` is normalized to `number`.
+    fn render_ts_contract() -> String {
+        let cfg = ts_rs::Config::default();
+        let decls: Vec<String> = vec![
+            wx_protocol::RichPayload::decl(&cfg),
+            crate::db::AttachmentRow::decl(&cfg),
+            crate::db::ReplyPreview::decl(&cfg),
+            crate::db::MessageArticleRef::decl(&cfg),
+            crate::db::MessageRow::decl(&cfg),
+            WebMessageTransferInfo::decl(&cfg),
+            WebMessageRow::decl(&cfg),
+            crate::db::RoomLastMessage::decl(&cfg),
+            crate::db::RoomMatchInfo::decl(&cfg),
+            crate::db::RoomSummary::decl(&cfg),
+            crate::db::RoomMediaItem::decl(&cfg),
+            crate::db::RoomMediaSender::decl(&cfg),
+            crate::db::RoomMediaSendersPage::decl(&cfg),
+            crate::db::RoomMediaPage::decl(&cfg),
+            crate::db::RoomMemberRow::decl(&cfg),
+            crate::db::ContactProfile::decl(&cfg),
+            crate::db::BlobRefItem::decl(&cfg),
+            crate::db::TagCountRow::decl(&cfg),
+            crate::db::SavedSearchRow::decl(&cfg),
+            crate::db::MomentNotificationRow::decl(&cfg),
+            crate::db::MomentNotificationPage::decl(&cfg),
+            crate::db::MomentRow::decl(&cfg),
+            crate::search::Snippet::decl(&cfg),
+            crate::search::SearchHitAttachment::decl(&cfg),
+            crate::search::MessageHit::decl(&cfg),
+            WebSearchHit::decl(&cfg),
+            crate::search::StructuredFacets::decl(&cfg),
+            crate::search::MessageSearchResponse::decl(&cfg),
+            crate::search::ArticleHit::decl(&cfg),
+            crate::search::ArticleSearchResponse::decl(&cfg),
+            MaintenanceJobState::decl(&cfg),
+        ];
+
+        let mut out = String::from(
+            "// AUTO-GENERATED from Rust Web API DTOs via `ts-rs`.\n\
+             // Do not hand-edit. Regenerate with:\n\
+             //   UPDATE_TS_BINDINGS=1 cargo test -p wx-server --features ts --lib export_ts_types\n\n",
+        );
+        for decl in decls {
+            // Normalize `ts-rs` `bigint` -> JSON `number`, and ensure every top-level type is exported.
+            let normalized = decl.replace("bigint", "number");
+            if normalized.starts_with("export ") {
+                out.push_str(&normalized);
+            } else {
+                out.push_str("export ");
+                out.push_str(&normalized);
+            }
+            out.push_str("\n\n");
+        }
+        out.push_str(
+            "export type WebMessage = WebMessageRow;\n\n\
+             export type MaintenanceStatusResponse = { jobs: Record<string, MaintenanceJobState> };\n",
+        );
+        out
+    }
+
+    #[test]
+    fn export_ts_types() {
+        let rendered = render_ts_contract();
+        let target = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../web/src/lib/types.d.ts");
+        if std::env::var("UPDATE_TS_BINDINGS").as_deref() == Ok("1") {
+            std::fs::write(&target, &rendered).expect("write web/src/lib/types.d.ts");
+            return;
+        }
+        let existing = std::fs::read_to_string(&target).unwrap_or_default();
+        assert_eq!(
+            existing, rendered,
+            "web/src/lib/types.d.ts drifted from Rust DTOs; run:\n  UPDATE_TS_BINDINGS=1 cargo test -p wx-server --features ts --lib export_ts_types"
+        );
+    }
+}
+
 
 /// Start `wx-db web` on a local loopback or LAN address (default `127.0.0.1:8787`).
 pub async fn serve(

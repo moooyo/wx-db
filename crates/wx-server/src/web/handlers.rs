@@ -1665,6 +1665,7 @@ pub(super) async fn api_blob_refs_batch(
 }
 
 #[derive(Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub(super) struct WebMessageTransferInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) payer_name: Option<String>,
@@ -1679,6 +1680,7 @@ pub(super) struct WebMessageTransferInfo {
 }
 
 #[derive(Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub(super) struct WebMessageRow {
     #[serde(flatten)]
     pub(super) msg: MessageRow,
@@ -1698,9 +1700,12 @@ pub(super) struct WebMessageRow {
     pub(super) link_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) link_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) rich: Option<wx_protocol::RichPayload>,
 }
 
 #[derive(Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub(super) struct WebSearchHit {
     #[serde(flatten)]
     pub(super) hit: search::MessageHit,
@@ -1857,6 +1862,34 @@ pub(super) fn enrich_messages(
             let link_meta = lmap.get(&msg.id);
             let link_url = link_meta.and_then(|m| m.url.clone());
             let link_source = link_meta.and_then(|m| m.source.clone());
+            let mut rich = crate::db::parse_message_meta_rich(msg.meta_json.as_deref())
+                .or_else(|| {
+                    wx_protocol::rich::derive_rich_payload_from_text(
+                        msg.msg_type,
+                        msg.sub_type,
+                        &msg.text,
+                        link_url.as_deref(),
+                        link_source.as_deref(),
+                    )
+                });
+            // Keep link_url/link_source & service-notice sender classification in sync.
+            if let Some(wx_protocol::RichPayload::LinkCard {
+                ref mut url,
+                ref mut source,
+                ref mut is_service_notice,
+                ..
+            }) = rich
+            {
+                if url.is_none() {
+                    *url = link_url.clone();
+                }
+                if source.is_none() {
+                    *source = link_source.clone();
+                }
+                if !*is_service_notice && wx_protocol::rich::is_service_notice_sender(&msg.sender) {
+                    *is_service_notice = true;
+                }
+            }
             WebMessageRow {
                 msg,
                 sender_name,
@@ -1868,6 +1901,7 @@ pub(super) fn enrich_messages(
                 articles,
                 link_url,
                 link_source,
+                rich,
             }
         })
         .collect()

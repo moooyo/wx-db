@@ -388,6 +388,7 @@ impl ArchiveDb {
             mime: a.mime.clone(),
             width: a.width,
             height: a.height,
+            blob_ref_count: None,
         };
         for r in raw_rows {
             let id = r.id;
@@ -500,6 +501,8 @@ impl ArchiveDb {
                 forward_title,
             });
         }
+
+        crate::search::populate_hit_blob_ref_counts(self, &mut hits);
 
         let next_cursor = if has_more {
             last_cursor_tuple.map(|(ts, seq, id)| format!("s:{ts}:{seq}:{id}"))
@@ -2815,6 +2818,59 @@ impl ArchiveDb {
 
         for list in out.values_mut() {
             list.sort_by_key(|it| it.ts);
+        }
+        Ok(out)
+    }
+
+    /// Fast batched reference count per SHA-256 across messages & moments for search result cards,
+    /// eliminating follow-up `/api/blobs/refs-batch` client waterfalls.
+    pub fn blob_ref_counts_batch(&self, shas: &[String]) -> Result<HashMap<String, usize>> {
+        let mut out: HashMap<String, usize> = HashMap::new();
+        let mut unique: Vec<&str> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for sha in shas {
+            let trimmed = sha.trim();
+            if objects::validate_sha256(trimmed).is_ok() && seen.insert(trimmed) {
+                unique.push(trimmed);
+                out.insert(trimmed.to_string(), 0);
+            }
+        }
+        if unique.is_empty() {
+            return Ok(out);
+        }
+        for chunk in unique.chunks(400) {
+            let ph = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let msg_sql = format!(
+                "SELECT sha, COUNT(*) FROM (
+                     SELECT blob_sha256 AS sha, message_id FROM message_attachments WHERE blob_sha256 IN ({ph})
+                     UNION
+                     SELECT thumb_sha256 AS sha, message_id FROM message_attachments WHERE thumb_sha256 IN ({ph})
+                 ) GROUP BY sha"
+            );
+            let mut stmt = self.conn.prepare(&msg_sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+            while let Some(r) = rows.next()? {
+                let sha: String = r.get(0)?;
+                let cnt = r.get::<_, i64>(1)?.max(0) as usize;
+                *out.entry(sha).or_default() += cnt;
+            }
+
+            let mom_sql = format!(
+                "SELECT blob_sha256, COUNT(DISTINCT moment_id)
+                 FROM moment_media
+                 WHERE blob_sha256 IN ({ph})
+                 GROUP BY blob_sha256"
+            );
+            let mut stmt = self.conn.prepare(&mom_sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+            while let Some(r) = rows.next()? {
+                let sha: String = r.get(0)?;
+                let cnt = r.get::<_, i64>(1)?.max(0) as usize;
+                *out.entry(sha).or_default() += cnt;
+            }
         }
         Ok(out)
     }

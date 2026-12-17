@@ -9,6 +9,7 @@ description = "Authoritative SQLite archive storage, content-addressed blob stor
 [features]
 default = ["ledger"]
 ledger = ["dep:wx-ledger"]
+ts = ["dep:ts-rs", "wx-protocol/ts"]
 
 [dependencies]
 anyhow = "1"
@@ -21,6 +22,7 @@ serde_json = "1"
 sha2 = "0.10"
 tantivy = "=0.22.1"
 tempfile = "3"
+ts-rs = { version = "12", optional = true }
 uuid = { version = "1", features = ["v4"] }
 wx-ledger = { path = "../wx-ledger", optional = true }
 wx-protocol = { path = "../wx-protocol" }

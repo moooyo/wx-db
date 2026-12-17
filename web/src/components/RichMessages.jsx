@@ -113,37 +113,6 @@ function LivePhotoCard({ imageSha, liveVideoSha, onOpenLightbox }) {
   );
 }
 
-function parseTransferDisplay(text) {
-  const m = /^\[([^\]]+)\]\s*(.*)$/.exec(text || '');
-  if (!m) return { amount: text || '转账', memo: '' };
-  const inner = m[1];
-  const amtMatch = /[¥￥$][\d.,]+/.exec(inner);
-  return {
-    amount: amtMatch ? amtMatch[0].replace('￥', '¥') : inner,
-    memo: m[2] || '',
-  };
-}
-
-function parseLocationDisplay(text) {
-  const clean = (text || '').replace(/^\[位置(?:共享)?\]\s*/, '').trim();
-  const m = /^(.+?)\s*\((.+)\)$/.exec(clean);
-  if (m) return { poi: m[1].trim(), addr: m[2].trim() };
-  return { poi: clean || '位置信息', addr: '' };
-}
-
-function parseMusicDisplay(text) {
-  const clean = (text || '').replace(/^\[音乐\]\s*/, '').trim();
-  const sepIdx = clean.indexOf(' — ');
-  if (sepIdx !== -1) {
-    return {
-      title: clean.slice(0, sepIdx).trim() || '音乐',
-      artist: clean.slice(sepIdx + 3).trim() || '音频分享',
-    };
-  }
-  const [title, artist] = clean.split(/\s*[—–-]\s*/);
-  return { title: title || clean || '音乐', artist: artist || '音频分享' };
-}
-
 export function RichMessageBody({
   message,
   roomId,
@@ -154,17 +123,19 @@ export function RichMessageBody({
   onJumpToMessage,
 }) {
   const m = message;
+  const rich = m.rich || null;
   const fwd = parseJsonSafe(m.forwarded_json, null);
   const fwdItems = Array.isArray(fwd) ? fwd : fwd?.items || [];
 
   const renderPrimary = () => {
     // 1. Sticker / Emoticon (47, _) | (49, 8)
     if (m.sticker_sha256) {
+      const stickerAlt = (rich?.kind === 'sticker' && rich.caption) || m.text || '表情';
       return (
         <div style={{ marginTop: '4px', display: 'inline-flex', flexDirection: 'column', gap: '4px' }}>
           <img
             src={blobUrl(m.sticker_sha256)}
-            alt={m.text || '表情'}
+            alt={stickerAlt}
             loading="lazy"
             style={{
               width: '108px',
@@ -220,8 +191,9 @@ export function RichMessageBody({
     }
 
     // 3. Transfer -> Apple Cash / Wire Transfer Flow Card (49, 2000)
-    if (m.msg_type === 49 && m.sub_type === 2000) {
-      const { amount, memo } = parseTransferDisplay(m.text);
+    if (rich?.kind === 'transfer' || (m.msg_type === 49 && m.sub_type === 2000)) {
+      const amount = (rich?.kind === 'transfer' && rich.amount) || m.text || '转账';
+      const memo = (rich?.kind === 'transfer' && rich.memo) || '';
       const info = m.transfer_info;
       const dir = info?.direction || (m.outgoing ? 'out' : 'in');
       const statusText = info?.status_text || m.transfer_status;
@@ -293,11 +265,11 @@ export function RichMessageBody({
     }
 
     // 4. Red Packet & Group Split Bill -> Spatial Tilt Vermilion Foil Pass (49, 2001/2003)
-    if (m.msg_type === 49 && (m.sub_type === 2001 || m.sub_type === 2003)) {
-      const isGroupSplit = /^\[群收款\]/.test(m.text || '');
-      const wish = isGroupSplit
-        ? (m.text || '').replace(/^\[群收款\]\s*/, '') || '群收款'
-        : (m.text || '').replace(/^\[(?:微信)?红包\]\s*/, '') || '恭喜发财，大吉大利';
+    if (rich?.kind === 'red_packet' || (m.msg_type === 49 && (m.sub_type === 2001 || m.sub_type === 2003))) {
+      const isGroupSplit = rich?.kind === 'red_packet' ? rich.is_group_split : false;
+      const wish =
+        (rich?.kind === 'red_packet' && rich.wish) ||
+        (isGroupSplit ? '群收款' : '恭喜发财，大吉大利');
       const cardLabel = isGroupSplit ? '群收款' : '微信红包';
       return (
         <SheenCard className="rm-redpacket" onClick={() => navigate('/ledger/red-packets')}>
@@ -321,9 +293,11 @@ export function RichMessageBody({
     }
 
     // 5. Location (48, 0) & Live Location Share (49, 17) -> Apple Maps Pin / Live Route Card
-    if (m.msg_type === 48 || (m.msg_type === 49 && m.sub_type === 17)) {
+    if (rich?.kind === 'location' || m.msg_type === 48 || (m.msg_type === 49 && m.sub_type === 17)) {
       const isLive = m.msg_type === 49 && m.sub_type === 17;
-      const { poi, addr } = parseLocationDisplay(m.text);
+      const locRich = rich?.kind === 'location' ? rich : null;
+      const poi = locRich?.poi || locRich?.label || m.text || '位置信息';
+      const addr = locRich?.poi && locRich?.label && locRich.label !== locRich.poi ? locRich.label : '';
       return (
         <div class="rm-map">
           <div class="rm-map-canvas">
@@ -347,9 +321,9 @@ export function RichMessageBody({
     }
 
     // 6. Personal Contact Card (42, 0) & WeCom / Kefu Contact Card (66|67, 0) -> Spatial Contact Pass
-    if (m.msg_type === 42 || m.msg_type === 66 || m.msg_type === 67) {
+    if (rich?.kind === 'contact_card' || m.msg_type === 42 || m.msg_type === 66 || m.msg_type === 67) {
       const isWecom = m.msg_type === 66 || m.msg_type === 67;
-      const cleanName = (m.text || '').replace(/^\[(?:企业微信|微信客服)?名片\]\s*/, '') || '联系人';
+      const cleanName = (rich?.kind === 'contact_card' && rich.nickname) || m.text || '联系人';
       return (
         <SheenCard as="div" className="rm-contact">
           <div class="rm-contact-top">
@@ -375,8 +349,8 @@ export function RichMessageBody({
     }
 
     // 7. VoIP Call (50, 0) -> Liquid Glass Incoming Call Pill
-    if (m.msg_type === 50) {
-      const label = (m.text || '').replace(/^\[语音\/视频通话\]\s*/, '') || '语音/视频通话';
+    if (rich?.kind === 'voip_call' || m.msg_type === 50) {
+      const label = (rich?.kind === 'voip_call' && rich.text) || m.text || '语音/视频通话';
       return (
         <div class="rm-call-pill">
           <span class="rm-call-icon">
@@ -388,9 +362,13 @@ export function RichMessageBody({
     }
 
     // 8. Channels Video (49, 51) & Channels Live (49, 63) -> Cinema Viewport Card
-    if (m.msg_type === 49 && (m.sub_type === 51 || m.sub_type === 63)) {
-      const isLive = m.sub_type === 63;
-      const clean = (m.text || '').replace(/^\[视频号(?:直播)?\]\s*/, '') || '视频号内容';
+    if (rich?.kind === 'channels' || (m.msg_type === 49 && (m.sub_type === 51 || m.sub_type === 63))) {
+      const chRich = rich?.kind === 'channels' ? rich : null;
+      const isLive = chRich ? chRich.is_live : m.sub_type === 63;
+      const clean =
+        chRich && chRich.author && chRich.title
+          ? `${chRich.author} · ${chRich.title}`
+          : chRich?.title || chRich?.author || m.text || '视频号内容';
       return (
         <SheenCard as="div" className="rm-finder">
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
@@ -416,11 +394,9 @@ export function RichMessageBody({
     }
 
     // 9. Mini-Program (49, 33 | 36) -> Fluid Bento Card
-    if (m.msg_type === 49 && (m.sub_type === 33 || m.sub_type === 36)) {
-      const raw = (m.text || '').trim();
-      const matched = /^\[小程序(?:\s*·\s*([^\]]+))?\]\s*(.*)$/.exec(raw);
-      const appName = (matched && matched[1] ? matched[1].trim() : '') || '小程序';
-      const desc = matched ? (matched[2] || '').trim() : raw;
+    if (rich?.kind === 'mini_program' || (m.msg_type === 49 && (m.sub_type === 33 || m.sub_type === 36))) {
+      const appName = (rich?.kind === 'mini_program' && rich.app_name) || '小程序';
+      const desc = (rich?.kind === 'mini_program' && rich.title) || '';
       return (
         <SheenCard as="div" className="rm-miniapp">
           <div style={{ display: 'flex', alignItems: 'center', gap: '7px', fontSize: 'var(--fs-meta)', color: 'var(--subtle)' }}>
@@ -436,9 +412,11 @@ export function RichMessageBody({
     }
 
     // 10. Music Card (49, 3) -> Tactile Vinyl Deck
-    if (m.msg_type === 49 && m.sub_type === 3) {
-      const { title, artist } = parseMusicDisplay(m.text);
-      const musicUrl = m.link_url || null;
+    if (rich?.kind === 'music' || (m.msg_type === 49 && m.sub_type === 3)) {
+      const title = (rich?.kind === 'music' && rich.title) || m.text || '音乐';
+      const artist = (rich?.kind === 'music' && rich.artist) || '音频分享';
+      const musicUrl = (rich?.kind === 'music' && rich.url) || m.link_url || null;
+      const musicSource = m.link_source || null;
       const musicCardProps = musicUrl
         ? {
             as: 'a',
@@ -461,7 +439,7 @@ export function RichMessageBody({
             <div class="subtle truncate" style={{ fontSize: 'var(--fs-meta)', display: 'flex', alignItems: 'center', gap: '4px' }}>
               <Music2 size={12} aria-hidden="true" />
               {artist}
-              {m.link_source && artist !== m.link_source ? ` · ${m.link_source}` : ''}
+              {musicSource && artist !== musicSource ? ` · ${musicSource}` : ''}
             </div>
           </div>
           {musicUrl && <ArrowUpRight size={14} class="subtle" style={{ flex: '0 0 auto' }} aria-hidden="true" />}
@@ -470,8 +448,8 @@ export function RichMessageBody({
     }
 
     // 11. Group Announcement Card (49, 87) -> Editorial Banner
-    if (m.msg_type === 49 && m.sub_type === 87) {
-      const clean = (m.text || '').replace(/^\[群公告\]\s*/, '');
+    if (rich?.kind === 'announcement' || (m.msg_type === 49 && m.sub_type === 87)) {
+      const clean = (rich?.kind === 'announcement' ? rich.text : m.text) || '';
       return (
         <div class="rm-announce">
           <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: 'var(--fs-micro)', fontWeight: 600, color: 'var(--jade-ink)' }}>
@@ -484,8 +462,8 @@ export function RichMessageBody({
     }
 
     // 12. WeChat Gift (49, 124) -> Warm Foil Gift Pass
-    if (m.msg_type === 49 && m.sub_type === 124) {
-      const clean = (m.text || '').replace(/^\[微信礼物\]\s*/, '') || '收到一份微信礼物';
+    if (rich?.kind === 'gift' || (m.msg_type === 49 && m.sub_type === 124)) {
+      const clean = (rich?.kind === 'gift' && rich.title) || m.text || '收到一份微信礼物';
       return (
         <SheenCard as="div" className="rm-gift">
           <span class="rm-gift-icon">
@@ -499,9 +477,10 @@ export function RichMessageBody({
       );
     }
 
-    // 13. Article / Subscription Feed Push (single or multi-article via m.articles, or 49 link subtypes)
+    // 13. Article / Subscription Feed Push (single or multi-article via m.articles, or LinkCard rich payload)
     if (
       (m.articles && m.articles.length > 0) ||
+      rich?.kind === 'link_card' ||
       (m.msg_type === 49 && [4, 5, 24, 44, 53, 68, 92, 135].includes(m.sub_type))
     ) {
       const arts = m.articles || [];
@@ -550,23 +529,11 @@ export function RichMessageBody({
       const st = single
         ? ARTICLE_STATE_CHIP[single.capture_state] || { label: single.capture_state, cls: '' }
         : null;
-      const externalUrl = !single ? m.link_url || null : null;
-      const rawCardText = stripLinkCardPrefix(m.text);
-      const isServiceNotice =
-        !single &&
-        (m.sender === 'notifymessage' ||
-          m.sender === 'gh_3dfda90e39d6' ||
-          m.sender?.endsWith('@hardcode') ||
-          rawCardText.includes('交易提醒') ||
-          rawCardText.includes('支付') ||
-          rawCardText.includes('通知'));
-      let cardTitle = single?.title || rawCardText || '链接';
-      let cardDigest = single?.digest || '';
-      if (!single && rawCardText.includes(' — ')) {
-        const sepIdx = rawCardText.indexOf(' — ');
-        cardTitle = rawCardText.slice(0, sepIdx).trim();
-        cardDigest = rawCardText.slice(sepIdx + 3).trim();
-      }
+      const linkRich = rich?.kind === 'link_card' ? rich : null;
+      const externalUrl = !single ? linkRich?.url || m.link_url || null : null;
+      const isServiceNotice = !single && Boolean(linkRich?.is_service_notice);
+      const cardTitle = single?.title || linkRich?.title || stripLinkCardPrefix(m.text) || '链接';
+      const cardDigest = single?.digest || linkRich?.desc || '';
       const fallbackSource =
         m.sub_type === 4
           ? '视频链接'
@@ -577,7 +544,7 @@ export function RichMessageBody({
               : isServiceNotice
                 ? '服务通知'
                 : '链接卡片';
-      const cardSource = single?.publisher_name || m.link_source || fallbackSource;
+      const cardSource = single?.publisher_name || linkRich?.source || m.link_source || fallbackSource;
       const externalHost = externalUrl ? extractUrlHost(externalUrl) : '';
       const cardProps = single
         ? {

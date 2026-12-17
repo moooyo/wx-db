@@ -592,6 +592,8 @@ pub(super) struct MessageMeta {
     pub(super) reply_sender: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) reply_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) rich: Option<wx_protocol::RichPayload>,
 }
 
 impl MessageMeta {
@@ -608,6 +610,7 @@ impl MessageMeta {
             && self.is_group_split.is_none()
             && self.reply_sender.is_none()
             && self.reply_text.is_none()
+            && self.rich.is_none()
     }
 }
 
@@ -619,55 +622,72 @@ pub(super) fn parse_message_meta(meta_json: Option<&str>) -> Option<MessageMeta>
     serde_json::from_str(raw).ok()
 }
 
-/// Extract compact read-path metadata from `raw_json` once at ingest/reparse time so hot chat
-/// page loads do not need to decompress cold `message_raw` or re-parse XML.
-pub(super) fn extract_message_meta(msg_type: i64, sub_type: i64, raw_json: &str) -> Option<String> {
-    if raw_json.len() <= 2 {
-        return None;
-    }
+/// Extract pre-computed structured [`wx_protocol::RichPayload`] from `messages.meta_json` if present.
+pub fn parse_message_meta_rich(meta_json: Option<&str>) -> Option<wx_protocol::RichPayload> {
+    parse_message_meta(meta_json).and_then(|m| m.rich)
+}
+
+/// Extract compact read-path metadata (including structured [`wx_protocol::RichPayload`]) from
+/// `raw_json` once at ingest/reparse time so hot chat page loads do not need to decompress cold
+/// `message_raw` or re-parse XML.
+pub(super) fn extract_message_meta(
+    msg_type: i64,
+    sub_type: i64,
+    raw_json: &str,
+    display_text: &str,
+) -> Option<String> {
     let is_sticker = msg_type == 47 || (msg_type == 49 && sub_type == 8);
     let is_link = msg_type == 49 && wx_protocol::rich::is_link_card_sub_type(sub_type);
     let is_transfer = msg_type == 49 && sub_type == 2000;
-    let is_red_packet = msg_type == 49 && sub_type == 2001;
+    let is_red_packet = msg_type == 49 && matches!(sub_type, 2001 | 2003);
     let is_quote = msg_type == 49 && sub_type == 57;
-    if !(is_sticker || is_link || is_transfer || is_red_packet || is_quote) {
+    let is_other_rich = matches!(msg_type, 42 | 48 | 50 | 66 | 67 | 10000 | 10002)
+        || (msg_type == 49 && matches!(sub_type, 3 | 17 | 33 | 36 | 51 | 62 | 63 | 87 | 124));
+    if !(is_sticker || is_link || is_transfer || is_red_packet || is_quote || is_other_rich) {
         return None;
     }
-    let body = extract_raw_json_content(raw_json).unwrap_or_else(|| raw_json.to_string());
+    let body = if raw_json.len() > 2 {
+        extract_raw_json_content(raw_json).unwrap_or_else(|| raw_json.to_string())
+    } else {
+        String::new()
+    };
     let mut meta = MessageMeta::default();
-    if is_sticker {
-        meta.sticker_md5 = wx_protocol::rich::extract_xml_attr(&body, "md5")
-            .map(|s| s.to_ascii_lowercase());
-    }
-    if is_link {
-        let lm = wx_protocol::rich::extract_link_card_meta(&body);
-        meta.link_url = lm.url;
-        meta.link_source = lm.source;
-    }
-    if is_transfer {
-        let p = wx_protocol::rich::extract_transfer_details(&body);
-        meta.transfer_id = p.transfer_id;
-        meta.pay_subtype = p.pay_subtype;
-        meta.transfer_payer = p.payer;
-        meta.transfer_receiver = p.receiver;
-        meta.transfer_amount = p.amount.map(|a| a.replace('￥', "¥"));
-        meta.transfer_memo = p.memo;
-    }
-    if is_red_packet {
-        meta.transfer_memo = wx_protocol::rich::extract_red_envelope_wish(&body);
-        if wx_protocol::rich::is_group_split_xml(&body) {
-            meta.is_group_split = Some(true);
+    if !body.is_empty() {
+        if is_sticker {
+            meta.sticker_md5 = wx_protocol::rich::extract_xml_attr(&body, "md5")
+                .map(|s| s.to_ascii_lowercase());
         }
-    }
-    if is_quote {
-        if let Some((sender, text)) = wx_protocol::rich::extract_reply_preview(&body) {
-            if !sender.is_empty() {
-                meta.reply_sender = Some(sender);
-            }
-            if !text.is_empty() {
-                meta.reply_text = Some(text);
+        if is_link {
+            let lm = wx_protocol::rich::extract_link_card_meta(&body);
+            meta.link_url = lm.url;
+            meta.link_source = lm.source;
+        }
+        if is_transfer {
+            let p = wx_protocol::rich::extract_transfer_details(&body);
+            meta.transfer_id = p.transfer_id;
+            meta.pay_subtype = p.pay_subtype;
+            meta.transfer_payer = p.payer;
+            meta.transfer_receiver = p.receiver;
+            meta.transfer_amount = p.amount.map(|a| a.replace('￥', "¥"));
+            meta.transfer_memo = p.memo;
+        }
+        if is_red_packet {
+            meta.transfer_memo = wx_protocol::rich::extract_red_envelope_wish(&body);
+            if wx_protocol::rich::is_group_split_xml(&body) {
+                meta.is_group_split = Some(true);
             }
         }
+        if is_quote {
+            if let Some((sender, text)) = wx_protocol::rich::extract_reply_preview(&body) {
+                if !sender.is_empty() {
+                    meta.reply_sender = Some(sender);
+                }
+                if !text.is_empty() {
+                    meta.reply_text = Some(text);
+                }
+            }
+        }
+        meta.rich = wx_protocol::rich::extract_rich_payload(msg_type, sub_type, &body, display_text);
     }
     if meta.is_empty() {
         None
@@ -893,8 +913,13 @@ pub(super) fn upsert_message_tx(
             if m.raw_json == existing_raw {
                 (false, old.meta_json.clone())
             } else {
-                let next_meta = extract_message_meta(merged_msg_type, merged_sub_type, &m.raw_json)
-                    .or_else(|| old.meta_json.clone());
+                let next_meta = extract_message_meta(
+                    merged_msg_type,
+                    merged_sub_type,
+                    &m.raw_json,
+                    merged_text,
+                )
+                .or_else(|| old.meta_json.clone());
                 (true, next_meta)
             }
         };
@@ -973,7 +998,7 @@ pub(super) fn upsert_message_tx(
         }
         (old.id, search_changed)
     } else {
-        let meta_json = extract_message_meta(m.msg_type, m.sub_type, &m.raw_json);
+        let meta_json = extract_message_meta(m.msg_type, m.sub_type, &m.raw_json, &m.text);
         let msg_id = {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO messages (

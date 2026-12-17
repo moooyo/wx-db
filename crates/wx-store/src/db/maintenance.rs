@@ -117,7 +117,7 @@ impl ArchiveDb {
                 raw_json,
             } in candidates
             {
-                let new_meta = extract_message_meta(msg_type, sub_type, &raw_json);
+                let new_meta = extract_message_meta(msg_type, sub_type, &raw_json, &old_text);
                 if new_meta != old_meta && new_meta.is_some() {
                     tx.execute(
                         "UPDATE messages SET meta_json = ?1 WHERE id = ?2",

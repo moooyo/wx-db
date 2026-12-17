@@ -1,114 +1,73 @@
-// Shared TypeScript/JSDoc API contracts mirroring Rust `src/web/` JSON payloads.
+// AUTO-GENERATED from Rust Web API DTOs via `ts-rs`.
+// Do not hand-edit. Regenerate with:
+//   UPDATE_TS_BINDINGS=1 cargo test -p wx-server --features ts --lib export_ts_types
 
-export interface AttachmentRow {
-  slot: string;
-  role: string;
-  quality: string;
-  blob_sha256: string | null;
-  thumb_sha256: string | null;
-  bytes: number | null;
-  mime: string | null;
-  filename: string | null;
-  duration_ms: number | null;
-  width: number | null;
-  height: number | null;
-}
+export type RichPayload = { "kind": "transfer", amount?: string | null, memo?: string | null, pay_subtype?: string | null, transfer_id?: string | null, payer?: string | null, receiver?: string | null, } | { "kind": "red_packet", wish?: string | null, is_group_split: boolean, } | { "kind": "location", poi?: string | null, label?: string | null, lat?: string | null, lng?: string | null, } | { "kind": "contact_card", nickname: string, alias?: string | null, username?: string | null, } | { "kind": "voip_call", 
+/**
+ * `"video"` or `"voice"`.
+ */
+media_type: string, text: string, } | { "kind": "channels", author?: string | null, title?: string | null, is_live: boolean, } | { "kind": "mini_program", app_name?: string | null, title?: string | null, } | { "kind": "music", title: string, artist?: string | null, url?: string | null, } | { "kind": "announcement", text: string, } | { "kind": "gift", title: string, } | { "kind": "link_card", title: string, desc?: string | null, url?: string | null, source?: string | null, is_service_notice: boolean, } | { "kind": "sticker", md5?: string | null, caption?: string | null, } | { "kind": "system", text: string, };
 
-export interface MessageMeta {
-  link_title?: string;
-  link_desc?: string;
-  link_url?: string;
-  link_thumb_url?: string;
-  link_kind?: string;
-  payment_kind?: string;
-  payment_amount?: string;
-  payment_note?: string;
-  payment_status?: string;
-  red_envelope_wish?: string;
-}
+export type AttachmentRow = { slot: string, role: string, quality: string, blob_sha256: string | null, thumb_sha256: string | null, filename: string | null, duration_ms: number | null, width: number | null, height: number | null, blob_status: string | null, mime: string | null, bytes: number | null, enrich_model: string | null, ocr_text: string | null, transcript_text: string | null, transcript_segments_json: string | null, };
 
-export interface WebMessage {
-  id: number;
-  msg_key: string;
-  room_id: string;
-  sender: string;
-  sender_name: string;
-  sender_avatar: string | null;
-  server_id: number | null;
-  msg_type: number;
-  sub_type: number;
-  sent_ts: number;
-  sort_seq: number;
-  outgoing: boolean;
-  recalled: boolean;
-  text: string;
-  note: string | null;
-  tags: string[];
-  attachments: AttachmentRow[];
-  meta?: MessageMeta | null;
-}
+export type ReplyPreview = { msg_id: number | null, sender_name: string, text: string, };
 
-export interface RoomSummary {
-  room_id: string;
-  title: string;
-  kind: string;
-  avatar_sha256: string | null;
-  message_count: number;
-  last_ts: number;
-  pinned_ts: number | null;
-  last_preview?: string;
-  last_message?: { preview?: string } | null;
-}
+export type MessageArticleRef = { article_id: number, item_index: number, title: string, author: string | null, publisher_name: string | null, canonical_url: string, capture_state: string, };
 
-export interface SearchCounts {
-  messages: number;
-  contacts: number;
-  images: number;
-  files: number;
-  moments: number;
-  articles: number;
-  ledger: number;
-}
+export type MessageRow = { id: number, msg_key: string, room_id: string, sender: string, server_id: number | null, msg_type: number, sub_type: number, sent_ts: number, sort_seq: number, outgoing: boolean, recalled: boolean, text: string, reply_to_key: string | null, forwarded_json: string | null, note: string | null, tags_json: string | null, attachments: Array<AttachmentRow>, };
 
-export interface MessageSearchResponse {
-  total: number;
-  hits: Array<{
-    id: number;
-    msg_key: string;
-    room_id: string;
-    sender: string;
-    sender_name: string;
-    sender_avatar: string | null;
-    room_title: string;
-    room_avatar: string | null;
-    sent_ts: number;
-    recalled: boolean;
-    snippets: Array<{ kind: string; text: string; spans: [number, number][] }>;
-    attachment?: AttachmentRow | null;
-    forward_title?: string | null;
-  }>;
-  facets: Record<string, Record<string, number>>;
-  facet_titles: Record<string, string>;
-  next_cursor: string | null;
-}
+export type WebMessageTransferInfo = { payer_name: string | null, receiver_name: string | null, payer_is_self: boolean, receiver_is_self: boolean, direction: string, status_text: string, pay_subtype: string | null, };
 
-export interface SearchOverviewResponse {
-  counts: SearchCounts;
-  messages: MessageSearchResponse;
-  directory: { people: any[]; rooms: any[] };
-  images: MessageSearchResponse;
-  files: MessageSearchResponse;
-  moments: { total: number; hits: any[]; next_cursor: string | null };
-  articles: { total: number; hits: any[]; next_cursor: string | null };
-  ledger: { transfers: any[]; entries: any[] };
-}
+export type WebMessageRow = { sender_name: string, sender_avatar: string | null, transfer_status: string | null, transfer_info: WebMessageTransferInfo | null, sticker_sha256: string | null, reply_preview: ReplyPreview | null, articles: Array<MessageArticleRef>, link_url: string | null, link_source: string | null, rich: RichPayload | null, id: number, msg_key: string, room_id: string, sender: string, server_id: number | null, msg_type: number, sub_type: number, sent_ts: number, sort_seq: number, outgoing: boolean, recalled: boolean, text: string, reply_to_key: string | null, forwarded_json: string | null, note: string | null, tags_json: string | null, attachments: Array<AttachmentRow>, };
 
-export interface MaintenanceJobState {
-  running: boolean;
-  last_run_ms: number | null;
-  last_error: string | null;
-}
+export type RoomLastMessage = { sender_name: string, preview: string, msg_type: number, sent_ts: number, };
 
-export interface MaintenanceStatusResponse {
-  jobs: Record<string, MaintenanceJobState>;
-}
+export type RoomMatchInfo = { field: string, text: string, };
+
+export type RoomSummary = { room_id: string, title: string, kind: string, avatar_sha256: string | null, announcement: string | null, announcement_editor: string | null, announcement_ts: number | null, owner: string | null, signature: string | null, region: string | null, labels_json: string | null, pinned_ts: number | null, is_hidden: boolean, draft: string | null, member_count: number, message_count: number, first_ts: number | null, last_ts: number, last_preview: string | null, last_message: RoomLastMessage | null, match: RoomMatchInfo | null, };
+
+export type RoomMediaItem = { message_id: number, sent_ts: number, sender: string, outgoing: boolean, sender_name: string, blob_sha256: string | null, thumb_sha256: string | null, filename: string | null, size_bytes: number | null, duration_ms: number | null, width: number | null, height: number | null, link_title: string | null, link_url: string | null, link_source: string | null, article_id: number | null, capture_state: string | null, quality: string | null, mime: string | null, blob_status: string | null, };
+
+export type RoomMediaSender = { handle: string, display_name: string, room_nickname: string | null, avatar_sha256: string | null, is_self: boolean, count: number, };
+
+export type RoomMediaSendersPage = { total: number, senders: Array<RoomMediaSender>, };
+
+export type RoomMediaPage = { total: number | null, items: Array<RoomMediaItem>, next_cursor: string | null, };
+
+export type RoomMemberRow = { member_id: string, display_name: string, room_nickname: string | null, avatar_sha256: string | null, is_owner: boolean, };
+
+export type ContactProfile = { handle: string, kind: string, alias_id: string | null, nickname: string | null, remark: string | null, avatar_sha256: string | null, signature: string | null, region: string | null, labels_json: string | null, extra_json: string | null, dm_room_id: string | null, first_ts: number | null, last_ts: number | null, shared_rooms: Array<[string, string]>, };
+
+export type BlobRefItem = { kind: string, id: number, room_id: string | null, room_title: string | null, sender_name: string, ts: number, role: string, };
+
+export type TagCountRow = { tag: string, count: number, };
+
+export type SavedSearchRow = { id: number, name: string, q: string, filters_json: string, last_seen_ts: number, created_ms: number, updated_ms: number, };
+
+export type MomentNotificationRow = { id: number, local_id: number, feed_id: string | null, notif_type: number | null, ts: number, from_user: string | null, from_nick: string | null, to_user: string | null, to_nick: string | null, content: string | null, };
+
+export type MomentNotificationPage = { total: number, items: Array<MomentNotificationRow>, next_cursor: string | null, };
+
+export type MomentRow = { id: number, tid: string, author: string, author_name: string, author_avatar: string | null, posted_ts: number, text: string, location: string | null, link_title: string | null, link_url: string | null, media_json: string | null, likes_json: string | null, comments_json: string | null, note: string | null, tags_json: string | null, };
+
+export type Snippet = { kind: string, text: string, spans: Array<[number, number]>, offset_ms: number | null, };
+
+export type SearchHitAttachment = { blob_sha256: string | null, thumb_sha256: string | null, filename: string | null, size_bytes: number | null, mime: string | null, width: number | null, height: number | null, blob_ref_count: number | null, };
+
+export type MessageHit = { id: number, msg_key: string, room_id: string, sender: string, sent_ts: number, recalled: boolean, snippets: Array<Snippet>, attachment: SearchHitAttachment | null, forward_title: string | null, };
+
+export type WebSearchHit = { sender_name: string, sender_avatar: string | null, room_title: string, room_avatar: string | null, id: number, msg_key: string, room_id: string, sender: string, sent_ts: number, recalled: boolean, snippets: Array<Snippet>, attachment: SearchHitAttachment | null, forward_title: string | null, };
+
+export type StructuredFacets = { room: { [key in string]: number }, sender: { [key in string]: number }, kind: { [key in string]: number }, month: { [key in string]: number }, };
+
+export type MessageSearchResponse = { total: number, facets: StructuredFacets, hits: Array<MessageHit>, next_cursor: string | null, };
+
+export type ArticleHit = { id: number, canonical_key: string, publisher_id: string, publisher_name: string | null, title: string | null, published_ts: number | null, capture_state: string, snippets: Array<Snippet>, };
+
+export type ArticleSearchResponse = { total: number, hits: Array<ArticleHit>, next_cursor: string | null, state_counts: { [key in string]: number }, };
+
+export type MaintenanceJobState = { running: boolean, last_run_ms: number | null, last_error: string | null, run_count: number, };
+
+export type WebMessage = WebMessageRow;
+
+export type MaintenanceStatusResponse = { jobs: Record<string, MaintenanceJobState> };

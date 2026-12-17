@@ -32,7 +32,7 @@ mod upserts;
 mod tests;
 
 pub use types::*;
-pub use upserts::is_group_room_id;
+pub use upserts::{is_group_room_id, parse_message_meta_rich};
 use schema::{ensure_extensions, SCHEMA};
 use upserts::*;
 

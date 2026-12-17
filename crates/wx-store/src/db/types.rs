@@ -52,6 +52,7 @@ pub struct PurgeRecordReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct AttachmentRow {
     pub slot: String,
     pub role: String,
@@ -72,6 +73,7 @@ pub struct AttachmentRow {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ReplyPreview {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub msg_id: Option<i64>,
@@ -80,6 +82,7 @@ pub struct ReplyPreview {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct MessageArticleRef {
     pub article_id: i64,
     pub item_index: i64,
@@ -93,6 +96,7 @@ pub struct MessageArticleRef {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct MessageRow {
     pub id: i64,
     pub msg_key: String,
@@ -111,6 +115,7 @@ pub struct MessageRow {
     pub note: Option<String>,
     pub tags_json: Option<String>,
     #[serde(skip_serializing)]
+    #[cfg_attr(feature = "ts", ts(skip))]
     pub meta_json: Option<String>,
     pub attachments: Vec<AttachmentRow>,
 }
@@ -125,6 +130,7 @@ pub struct RoomSearchCandidate {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct RoomSummary {
     pub room_id: String,
     pub title: String,
@@ -152,6 +158,7 @@ pub struct RoomSummary {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct RoomLastMessage {
     pub sender_name: String,
     pub preview: String,
@@ -160,12 +167,14 @@ pub struct RoomLastMessage {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct RoomMatchInfo {
     pub field: String,
     pub text: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct RoomMediaItem {
     pub message_id: i64,
     pub sent_ts: i64,
@@ -196,6 +205,7 @@ pub struct RoomMediaItem {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct RoomMediaSender {
     pub handle: String,
     pub display_name: String,
@@ -208,6 +218,7 @@ pub struct RoomMediaSender {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct RoomMediaSendersPage {
     pub total: usize,
     pub senders: Vec<RoomMediaSender>,
@@ -240,6 +251,7 @@ impl RoomMediaSendersPage {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct RoomMediaPage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total: Option<usize>,
@@ -249,6 +261,7 @@ pub struct RoomMediaPage {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct BlobRefItem {
     pub kind: String,
     pub id: i64,
@@ -262,12 +275,14 @@ pub struct BlobRefItem {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct TagCountRow {
     pub tag: String,
     pub count: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct SavedSearchRow {
     pub id: i64,
     pub name: String,
@@ -279,6 +294,7 @@ pub struct SavedSearchRow {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct MomentNotificationPage {
     pub total: usize,
     pub items: Vec<MomentNotificationRow>,
@@ -287,6 +303,7 @@ pub struct MomentNotificationPage {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct RoomMemberRow {
     pub member_id: String,
     pub display_name: String,
@@ -296,6 +313,7 @@ pub struct RoomMemberRow {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ContactProfile {
     pub handle: String,
     pub kind: String,
@@ -364,6 +382,7 @@ pub struct FriendRequestRow {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct MomentNotificationRow {
     pub id: i64,
     pub local_id: i64,
@@ -378,6 +397,7 @@ pub struct MomentNotificationRow {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct MomentRow {
     pub id: i64,
     pub tid: String,

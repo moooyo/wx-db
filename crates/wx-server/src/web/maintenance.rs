@@ -16,6 +16,7 @@
 use super::*;
 
 #[derive(Debug, Clone, Default, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub(super) struct MaintenanceJobState {
     pub(super) running: bool,
     pub(super) last_run_ms: Option<i64>,
