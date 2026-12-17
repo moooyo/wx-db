@@ -115,13 +115,8 @@ export async function apiJson<T = unknown>(url: string, opts: ApiJsonOptions = {
   } else {
     body = opts.body as BodyInit | null | undefined;
   }
-  const method = (opts.method || 'GET').toUpperCase();
   const resp = await apiFetch(url, { ...opts, headers, body });
-  const data = (await resp.json()) as T;
-  if (method !== 'GET' && method !== 'HEAD' && url !== '/api/blobs/refs-batch') {
-    queryClient.invalidate();
-  }
-  return data;
+  return (await resp.json()) as T;
 }
 
 export function apiPost<T = unknown>(

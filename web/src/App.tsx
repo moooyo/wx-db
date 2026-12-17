@@ -5,6 +5,7 @@ import {
   setUnauthorizedHandler,
   useLocation,
 } from './lib/api';
+import { queryClient } from './lib/query';
 import type {
   AnchorRect,
   AppRoute,
@@ -134,6 +135,7 @@ export function App() {
 
   const handleLogout = async () => {
     await apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+    queryClient.clear();
     returnToRef.current = '/chat';
     navigate('/login', { replace: true });
   };

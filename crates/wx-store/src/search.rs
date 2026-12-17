@@ -326,7 +326,10 @@ pub struct StagedRebuild {
     messages_indexed: u64,
 }
 
-/// Phase 1 (lock-free, read-only WAL snapshot): build `views/tantivy-<ts>/messages/` without holding `write.lock`.
+/// Phase 1 (lock-free, short chunked read-only scans): build `views/tantivy-<ts>/messages/`
+/// without holding `write.lock` or a long-lived WAL read transaction (preventing WAL growth and
+/// backup checkpoint starvation on multi-10M-row archives). Concurrent inserts/updates after
+/// `snap_msg_max` / `snap_wall_ms` are replayed during `rebuild_finalize_commit`.
 pub fn rebuild_stage_readonly(root: &Path) -> Result<StagedRebuild> {
     let paths = ArchivePaths::new(root);
     let views = paths.views_dir();
@@ -338,12 +341,10 @@ pub fn rebuild_stage_readonly(root: &Path) -> Result<StagedRebuild> {
     let epoch = ro.meta().archive_uid.clone();
     let old_msg_seq = read_active_messages_seq(ro.paths(), &epoch);
     let snap_wall_ms = now_ms().saturating_sub(5_000);
-    ro.conn().execute_batch("BEGIN DEFERRED;")?;
     let snap_msg_max: i64 = ro
         .conn()
         .query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |r| r.get(0))?;
     let counts = build_staging_from_db(&ro, &staging);
-    let _ = ro.conn().execute_batch("COMMIT;");
     let messages_indexed = match counts {
         Ok(c) => c,
         Err(e) => {
@@ -585,6 +586,16 @@ impl SearchReader {
 
     /// Count-only fast query against the message lexical index.
     pub fn count_messages(&self, q: &MessageSearchQuery) -> Result<usize> {
+        let has_filter = q.room.is_some()
+            || q.sender.is_some()
+            || q.after.is_some()
+            || q.before.is_some()
+            || q.kind.is_some()
+            || q.has_image
+            || q.same_image;
+        if q.text.trim().is_empty() && !has_filter {
+            return Ok(0);
+        }
         let lex_q = Query {
             text: q.text.clone(),
             room: q.room.as_deref().map(stable_ord),
@@ -610,6 +621,11 @@ pub fn search_messages(db: &ArchiveDb, q: &MessageSearchQuery) -> Result<Message
 /// One-shot read-only article search via transactional SQLite FTS5 (`articles_fts`).
 pub fn search_articles(db: &ArchiveDb, q: &ArticleSearchQuery) -> Result<ArticleSearchResponse> {
     execute_article_search_fts(db, q)
+}
+
+/// One-shot read-only moments search via transactional SQLite FTS5 (`moments_fts`).
+pub fn search_moments_query(db: &ArchiveDb, q: &MomentSearchQuery) -> Result<MomentSearchResponse> {
+    execute_moment_search_fts(db, q)
 }
 
 /// Count-only SQLite FTS5 query for articles matching `q`.
@@ -689,6 +705,22 @@ fn execute_message_search(
         );
     }
 
+    let has_filter = q.room.is_some()
+        || q.sender.is_some()
+        || q.after.is_some()
+        || q.before.is_some()
+        || q.kind.is_some()
+        || q.has_image
+        || q.same_image;
+    if q.text.trim().is_empty() && !has_filter {
+        return Ok(MessageSearchResponse {
+            total: 0,
+            facets: StructuredFacets::default(),
+            hits: Vec::new(),
+            next_cursor: None,
+        });
+    }
+
     let lex_q = Query {
         text: q.text.clone(),
         room: q.room.as_deref().map(stable_ord),
@@ -707,7 +739,11 @@ fn execute_message_search(
         } else {
             limit
         },
-        relevance: q.relevance,
+        relevance: if q.text.trim().is_empty() {
+            false
+        } else {
+            q.relevance
+        },
     };
 
     let main_facet_mask = if q.same_image || q.skip_facets {
@@ -773,14 +809,44 @@ fn execute_message_search(
     let facets = if q.skip_facets {
         StructuredFacets::default()
     } else {
+        let is_unfiltered = |fq: &Query| {
+            fq.text.trim().is_empty()
+                && fq.room.is_none()
+                && fq.sender.is_none()
+                && fq.after.is_none()
+                && fq.before.is_none()
+                && fq.kind.is_none()
+                && !fq.has_image
+                && fq.exclude.as_deref().is_none_or(|s| s.trim().is_empty())
+        };
         // Disjunctive faceting: each facet dimension drops its own active filter so users
         // can switch rooms/senders/months/kinds without clearing first.
+        let mut precomputed_room_facets: Option<BTreeMap<String, usize>> = None;
         let room_raw = if lex_q.room.is_some() {
             let mut fq = lex_q.clone();
             fq.room = None;
             fq.limit = 0;
             fq.relevance = false;
-            reader.search_with_facets(&fq, FACET_ROOM)?.facets
+            if is_unfiltered(&fq) {
+                // Fast O(rooms) lookup from pre-aggregated `room_stats` instead of scanning all docs.
+                let mut rooms = BTreeMap::new();
+                if let Ok(mut stmt) = db
+                    .conn()
+                    .prepare("SELECT room_id, msg_count FROM room_stats WHERE msg_count > 0")
+                {
+                    if let Ok(mut rows) = stmt.query([]) {
+                        while let Ok(Some(r)) = rows.next() {
+                            if let (Ok(rid), Ok(cnt)) = (r.get::<_, String>(0), r.get::<_, i64>(1)) {
+                                rooms.insert(rid, cnt.max(0) as usize);
+                            }
+                        }
+                    }
+                }
+                precomputed_room_facets = Some(rooms);
+                BTreeMap::new()
+            } else {
+                reader.search_with_facets_allow_all(&fq, FACET_ROOM)?.facets
+            }
         } else {
             res.facets
         };
@@ -789,7 +855,9 @@ fn execute_message_search(
             fq.sender = None;
             fq.limit = 0;
             fq.relevance = false;
-            reader.search_with_facets(&fq, FACET_SENDER)?.sender_facets
+            reader
+                .search_with_facets_allow_all(&fq, FACET_SENDER)?
+                .sender_facets
         } else {
             res.sender_facets
         };
@@ -799,7 +867,9 @@ fn execute_message_search(
             fq.before = None;
             fq.limit = 0;
             fq.relevance = false;
-            reader.search_with_facets(&fq, FACET_MONTH)?.month_facets
+            reader
+                .search_with_facets_allow_all(&fq, FACET_MONTH)?
+                .month_facets
         } else {
             res.month_facets
         };
@@ -812,7 +882,7 @@ fn execute_message_search(
             fq.kind = None;
             fq.limit = 0;
             fq.relevance = false;
-            let kr = reader.search_with_facets(&fq, FACET_KIND)?;
+            let kr = reader.search_with_facets_allow_all(&fq, FACET_KIND)?;
             (kr.single_kind_counts, kr.multi_kind_mask)
         } else {
             (res.single_kind_counts, res.multi_kind_mask)
@@ -861,15 +931,20 @@ fn execute_message_search(
             maps
         };
 
-        let mut room_facets = BTreeMap::new();
-        for (ord, count) in room_raw {
-            let room_name = resolved_maps
-                .room_map
-                .get(&ord)
-                .cloned()
-                .unwrap_or_else(|| format!("ord:{ord}"));
-            room_facets.insert(room_name, count);
-        }
+        let room_facets = if let Some(pre) = precomputed_room_facets {
+            pre
+        } else {
+            let mut rf = BTreeMap::new();
+            for (ord, count) in room_raw {
+                let room_name = resolved_maps
+                    .room_map
+                    .get(&ord)
+                    .cloned()
+                    .unwrap_or_else(|| format!("ord:{ord}"));
+                rf.insert(room_name, count);
+            }
+            rf
+        };
         let mut sender_facets = BTreeMap::new();
         for (ord, count) in sender_raw {
             let sender_name = resolved_maps

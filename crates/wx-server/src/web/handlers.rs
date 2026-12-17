@@ -314,27 +314,28 @@ pub(super) async fn api_search(
             skip_facets,
         };
 
-        let result = if text.trim().is_empty() {
-            db.filter_messages(&q)
+        st.refresh_search();
+        let ord_maps = if skip_facets {
+            None
         } else {
-            st.refresh_search();
-            let ord_maps = if skip_facets {
-                None
-            } else {
-                Some(st.cached_ord_maps_at(db, contact_ms))
-            };
-            let guard = st.search.read().expect("search read lock");
-            let Some(reader) = guard.as_ref() else {
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "search index unavailable; run rebuild",
-                )
-                    .into_response();
-            };
+            Some(st.cached_ord_maps_at(db, contact_ms))
+        };
+        let guard = st.search.read().expect("search read lock");
+        let result = if let Some(reader) = guard.as_ref() {
+            // Route both text and filter-only queries through Tantivy's columnar fast fields so
+            // multi-10M-row archives never fall back to full-table SQL `GROUP BY` facet scans.
             let mut on_full = |full: &search::OrdMaps| {
                 st.store_complete_ord_maps(contact_ms, full);
             };
             reader.search_messages_with_maps(db, &q, ord_maps.as_deref(), Some(&mut on_full))
+        } else if text.trim().is_empty() {
+            db.filter_messages(&q)
+        } else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "search index unavailable; run rebuild",
+            )
+                .into_response();
         };
 
         match result {
@@ -404,35 +405,41 @@ pub(super) async fn api_search_counts(
             skip_facets: true,
         };
 
-        // 1. Messages, Images, Files counts
-        let (messages, images, files) = if trimmed.is_empty() {
-            let msgs = db.filter_messages(&base_q).map(|r| r.total).unwrap_or(0);
-            let mut img_q = base_q.clone();
-            img_q.kind = None;
-            img_q.has_image = true;
-            let imgs = db.filter_messages(&img_q).map(|r| r.total).unwrap_or(0);
-            let mut file_q = base_q.clone();
-            file_q.kind = Some("file".into());
-            let fls = db.filter_messages(&file_q).map(|r| r.total).unwrap_or(0);
-            (msgs, imgs, fls)
-        } else {
-            st.refresh_search();
+        // 1. Messages, Images, Files counts (prefer Tantivy for both text and filter-only queries)
+        st.refresh_search();
+        let (messages, images, files) = {
             let guard = st.search.read().expect("search read lock");
-            let Some(reader) = guard.as_ref() else {
+            if let Some(reader) = guard.as_ref() {
+                let msgs = reader.count_messages(&base_q).unwrap_or(0);
+                let mut img_q = base_q.clone();
+                if trimmed.is_empty() {
+                    img_q.kind = None;
+                    img_q.has_image = true;
+                } else {
+                    img_q.kind = Some("ocr".into());
+                }
+                let imgs = reader.count_messages(&img_q).unwrap_or(0);
+                let mut file_q = base_q.clone();
+                file_q.kind = Some("file".into());
+                let fls = reader.count_messages(&file_q).unwrap_or(0);
+                (msgs, imgs, fls)
+            } else if trimmed.is_empty() {
+                let msgs = db.filter_messages(&base_q).map(|r| r.total).unwrap_or(0);
+                let mut img_q = base_q.clone();
+                img_q.kind = None;
+                img_q.has_image = true;
+                let imgs = db.filter_messages(&img_q).map(|r| r.total).unwrap_or(0);
+                let mut file_q = base_q.clone();
+                file_q.kind = Some("file".into());
+                let fls = db.filter_messages(&file_q).map(|r| r.total).unwrap_or(0);
+                (msgs, imgs, fls)
+            } else {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
                     "search index unavailable; run rebuild",
                 )
                     .into_response();
-            };
-            let msgs = reader.count_messages(&base_q).unwrap_or(0);
-            let mut img_q = base_q.clone();
-            img_q.kind = Some("ocr".into());
-            let imgs = reader.count_messages(&img_q).unwrap_or(0);
-            let mut file_q = base_q.clone();
-            file_q.kind = Some("file".into());
-            let fls = reader.count_messages(&file_q).unwrap_or(0);
-            (msgs, imgs, fls)
+            }
         };
 
         // 2. Contacts count
@@ -616,62 +623,63 @@ pub(super) async fn api_search_overview(
         file_q.limit = 4;
         file_q.kind = Some("file".into());
 
-        // 1. Messages, Images, Files previews + exact totals
-        let (msg_res, img_res, file_res) = if trimmed.is_empty() {
-            let m = db.filter_messages(&base_q).unwrap_or_else(|_| search::MessageSearchResponse {
-                total: 0,
-                facets: Default::default(),
-                hits: vec![],
-                next_cursor: None,
-            });
-            let i = db.filter_messages(&img_q).unwrap_or_else(|_| search::MessageSearchResponse {
-                total: 0,
-                facets: Default::default(),
-                hits: vec![],
-                next_cursor: None,
-            });
-            let f = db.filter_messages(&file_q).unwrap_or_else(|_| search::MessageSearchResponse {
-                total: 0,
-                facets: Default::default(),
-                hits: vec![],
-                next_cursor: None,
-            });
-            (m, i, f)
-        } else {
-            st.refresh_search();
+        // 1. Messages, Images, Files previews + exact totals (prefer Tantivy even for empty-text filters)
+        st.refresh_search();
+        let (msg_res, img_res, file_res) = {
             let guard = st.search.read().expect("search read lock");
-            let Some(reader) = guard.as_ref() else {
+            if let Some(reader) = guard.as_ref() {
+                let m = reader
+                    .search_messages_with_maps(db, &base_q, None, None)
+                    .unwrap_or_else(|_| search::MessageSearchResponse {
+                        total: 0,
+                        facets: Default::default(),
+                        hits: vec![],
+                        next_cursor: None,
+                    });
+                let i = reader
+                    .search_messages_with_maps(db, &img_q, None, None)
+                    .unwrap_or_else(|_| search::MessageSearchResponse {
+                        total: 0,
+                        facets: Default::default(),
+                        hits: vec![],
+                        next_cursor: None,
+                    });
+                let f = reader
+                    .search_messages_with_maps(db, &file_q, None, None)
+                    .unwrap_or_else(|_| search::MessageSearchResponse {
+                        total: 0,
+                        facets: Default::default(),
+                        hits: vec![],
+                        next_cursor: None,
+                    });
+                (m, i, f)
+            } else if trimmed.is_empty() {
+                let m = db.filter_messages(&base_q).unwrap_or_else(|_| search::MessageSearchResponse {
+                    total: 0,
+                    facets: Default::default(),
+                    hits: vec![],
+                    next_cursor: None,
+                });
+                let i = db.filter_messages(&img_q).unwrap_or_else(|_| search::MessageSearchResponse {
+                    total: 0,
+                    facets: Default::default(),
+                    hits: vec![],
+                    next_cursor: None,
+                });
+                let f = db.filter_messages(&file_q).unwrap_or_else(|_| search::MessageSearchResponse {
+                    total: 0,
+                    facets: Default::default(),
+                    hits: vec![],
+                    next_cursor: None,
+                });
+                (m, i, f)
+            } else {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
                     "search index unavailable; run rebuild",
                 )
                     .into_response();
-            };
-            let m = reader
-                .search_messages_with_maps(db, &base_q, None, None)
-                .unwrap_or_else(|_| search::MessageSearchResponse {
-                    total: 0,
-                    facets: Default::default(),
-                    hits: vec![],
-                    next_cursor: None,
-                });
-            let i = reader
-                .search_messages_with_maps(db, &img_q, None, None)
-                .unwrap_or_else(|_| search::MessageSearchResponse {
-                    total: 0,
-                    facets: Default::default(),
-                    hits: vec![],
-                    next_cursor: None,
-                });
-            let f = reader
-                .search_messages_with_maps(db, &file_q, None, None)
-                .unwrap_or_else(|_| search::MessageSearchResponse {
-                    total: 0,
-                    facets: Default::default(),
-                    hits: vec![],
-                    next_cursor: None,
-                });
-            (m, i, f)
+            }
         };
 
         // 2. Contacts / Directory
@@ -747,28 +755,23 @@ pub(super) async fn api_search_overview(
             }
             (total, hits, None::<String>)
         } else {
-            let guard = st.search.read().expect("search read lock");
-            if let Some(reader) = guard.as_ref() {
-                match reader.search_moments_query(
-                    db,
-                    &MomentSearchQuery {
-                        text: text.clone(),
-                        author: p.sender.clone(),
-                        after: p.after,
-                        before: p.before,
-                        cursor: None,
-                        limit: 4,
-                    },
-                ) {
-                    Ok(v) => (
-                        v.total,
-                        v.hits.into_iter().map(|m| enrich_moment(m, &cmap)).collect(),
-                        v.next_cursor,
-                    ),
-                    Err(_) => (0, Vec::new(), None),
-                }
-            } else {
-                (0, Vec::new(), None)
+            match search::search_moments_query(
+                db,
+                &MomentSearchQuery {
+                    text: text.clone(),
+                    author: p.sender.clone(),
+                    after: p.after,
+                    before: p.before,
+                    cursor: None,
+                    limit: 4,
+                },
+            ) {
+                Ok(v) => (
+                    v.total,
+                    v.hits.into_iter().map(|m| enrich_moment(m, &cmap)).collect(),
+                    v.next_cursor,
+                ),
+                Err(_) => (0, Vec::new(), None),
             }
         };
 
@@ -822,26 +825,21 @@ pub(super) async fn api_search_overview(
             }
             (total, hits, None::<String>)
         } else {
-            let guard = st.search.read().expect("search read lock");
-            if let Some(reader) = guard.as_ref() {
-                match reader.search_articles(
-                    db,
-                    &ArticleSearchQuery {
-                        text: text.clone(),
-                        publisher: None,
-                        state: None,
-                        after: p.after,
-                        before: p.before,
-                        cursor: None,
-                        limit: 4,
-                        relevance: p.relevance.unwrap_or(false),
-                    },
-                ) {
-                    Ok(v) => (v.total, v.hits, v.next_cursor),
-                    Err(_) => (0, Vec::new(), None),
-                }
-            } else {
-                (0, Vec::new(), None)
+            match search::search_articles(
+                db,
+                &ArticleSearchQuery {
+                    text: text.clone(),
+                    publisher: None,
+                    state: None,
+                    after: p.after,
+                    before: p.before,
+                    cursor: None,
+                    limit: 4,
+                    relevance: p.relevance.unwrap_or(false),
+                },
+            ) {
+                Ok(v) => (v.total, v.hits, v.next_cursor),
+                Err(_) => (0, Vec::new(), None),
             }
         };
 
@@ -1071,10 +1069,10 @@ pub(super) async fn api_saved_searches_list(State(st): State<Arc<WebState>>) -> 
                     cursor: None,
                     skip_facets: true,
                 };
-                let new_count = if row.q.trim().is_empty() {
-                    db.filter_messages(&mq).map(|r| r.total).unwrap_or(0)
-                } else if let Some(rd) = reader {
+                let new_count = if let Some(rd) = reader {
                     rd.count_messages(&mq).unwrap_or(0)
+                } else if row.q.trim().is_empty() {
+                    db.filter_messages(&mq).map(|r| r.total).unwrap_or(0)
                 } else {
                     0
                 };
@@ -1332,11 +1330,6 @@ pub(super) async fn api_article_search(
             };
         }
 
-        st.refresh_search();
-        let guard = st.search.read().expect("search read lock");
-        let Some(reader) = guard.as_ref() else {
-            return (StatusCode::SERVICE_UNAVAILABLE, "search index unavailable").into_response();
-        };
         let q = ArticleSearchQuery {
             text,
             publisher: p.publisher,
@@ -1347,7 +1340,7 @@ pub(super) async fn api_article_search(
             limit: p.limit.unwrap_or(20),
             relevance: p.relevance.unwrap_or(false),
         };
-        match reader.search_articles(db, &q) {
+        match search::search_articles(db, &q) {
             Ok(mut v) => {
                 let cmap = st.cached_contact_display_map(db);
                 for h in &mut v.hits {
@@ -2283,11 +2276,6 @@ pub(super) async fn api_moments_search(
             };
         }
 
-        st.refresh_search();
-        let guard = st.search.read().expect("search read lock");
-        let Some(reader) = guard.as_ref() else {
-            return (StatusCode::SERVICE_UNAVAILABLE, "search index unavailable").into_response();
-        };
         let mq = MomentSearchQuery {
             text,
             author: p.author,
@@ -2296,7 +2284,7 @@ pub(super) async fn api_moments_search(
             cursor: p.cursor,
             limit: p.limit.unwrap_or(30),
         };
-        match reader.search_moments_query(db, &mq) {
+        match search::search_moments_query(db, &mq) {
             Ok(v) => {
                 let cmap = st.cached_contact_display_map(db);
                 let hits: Vec<WebMomentRow> = v

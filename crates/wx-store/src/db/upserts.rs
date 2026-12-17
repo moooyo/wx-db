@@ -2103,19 +2103,35 @@ pub(super) fn sync_moment_fts_tx(tx: &Transaction<'_>, moment_id: i64) -> Result
         Option<String>,
         Option<String>,
         Option<String>,
+        Option<String>,
     );
     tx.execute("DELETE FROM moments_fts WHERE rowid = ?1", [moment_id])?;
     let row: Option<MomentFtsRow> = tx
         .query_row(
-            "SELECT text, location, link_title, note, comments_json FROM moments WHERE id = ?1",
+            "SELECT text, location, link_title, note, tags_json, comments_json FROM moments WHERE id = ?1",
             [moment_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((text, location, link_title, note, comments_json)) = row else {
+    let Some((text, location, link_title, note, tags_json, comments_json)) = row else {
         return Ok(());
     };
-    let mut body_parts: Vec<&str> = Vec::with_capacity(4);
+    let mut tags_joined = String::new();
+    if let Some(tj) = tags_json.as_deref() {
+        if let Ok(tags) = serde_json::from_str::<Vec<String>>(tj) {
+            tags_joined = tags.join(" ");
+        }
+    }
+    let mut body_parts: Vec<&str> = Vec::with_capacity(5);
     body_parts.push(&text);
     if let Some(s) = location.as_deref() {
         body_parts.push(s);
@@ -2125,6 +2141,9 @@ pub(super) fn sync_moment_fts_tx(tx: &Transaction<'_>, moment_id: i64) -> Result
     }
     if let Some(s) = note.as_deref() {
         body_parts.push(s);
+    }
+    if !tags_joined.trim().is_empty() {
+        body_parts.push(&tags_joined);
     }
     let (body_pair, body_unit) = encode_passages_for_fts5(&body_parts);
 

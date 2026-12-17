@@ -58,7 +58,13 @@ impl MaintenanceRegistry {
         Some(crate::db::now_ms())
     }
 
-    async fn finish(st: &Arc<WebState>, name: &'static str, started_ms: i64, err: Option<String>) {
+    async fn finish(
+        st: &Arc<WebState>,
+        name: &'static str,
+        started_ms: i64,
+        persist_to_db: bool,
+        err: Option<String>,
+    ) {
         let finished_ms = crate::db::now_ms();
         {
             let mut guard = st.maintenance.jobs.lock().expect("maintenance jobs lock");
@@ -68,12 +74,15 @@ impl MaintenanceRegistry {
             entry.last_error = err.clone();
             entry.run_count = entry.run_count.saturating_add(1);
         }
-        let _ = st
-            .write_actor
-            .run(move |db| {
-                db.record_maintenance_job_finish(name, started_ms, finished_ms, err.as_deref())
-            })
-            .await;
+        // Avoid idle SQLite write amplification on periodic ticks that had 0 work and 0 errors.
+        if persist_to_db || err.is_some() {
+            let _ = st
+                .write_actor
+                .run(move |db| {
+                    db.record_maintenance_job_finish(name, started_ms, finished_ms, err.as_deref())
+                })
+                .await;
+        }
     }
 
     fn snapshot(&self) -> HashMap<String, MaintenanceJobState> {
@@ -163,7 +172,7 @@ async fn run_fetch_emoticons_job(
     Ok(rep)
 }
 
-async fn run_enrich_job(st: &Arc<WebState>, endpoint: &str) -> Result<serde_json::Value> {
+async fn run_enrich_job(st: &Arc<WebState>, endpoint: &str) -> Result<(serde_json::Value, bool)> {
     let root = st.paths.root().to_path_buf();
     let mut any_enriched = false;
     let mut reports = serde_json::Map::new();
@@ -214,7 +223,7 @@ async fn run_enrich_job(st: &Arc<WebState>, endpoint: &str) -> Result<serde_json
     if let Some(err) = first_err {
         anyhow::bail!("{err}");
     }
-    Ok(serde_json::Value::Object(reports))
+    Ok((serde_json::Value::Object(reports), any_enriched))
 }
 
 /// Spawn optional in-process single-writer background maintenance loops when configured via env vars.
@@ -227,11 +236,11 @@ pub(super) fn spawn_background_maintenance(state: &Arc<WebState>) {
             loop {
                 tick.tick().await;
                 if let Some(started) = st.maintenance.try_start("fetch-articles") {
-                    let err = run_fetch_articles_job(&st, 50)
-                        .await
-                        .err()
-                        .map(|e| format!("{e:#}"));
-                    MaintenanceRegistry::finish(&st, "fetch-articles", started, err).await;
+                    let (changed, err) = match run_fetch_articles_job(&st, 50).await {
+                        Ok(rep) => (rep.attempted > 0, None),
+                        Err(e) => (false, Some(format!("{e:#}"))),
+                    };
+                    MaintenanceRegistry::finish(&st, "fetch-articles", started, changed, err).await;
                 }
             }
         });
@@ -245,11 +254,12 @@ pub(super) fn spawn_background_maintenance(state: &Arc<WebState>) {
             loop {
                 tick.tick().await;
                 if let Some(started) = st.maintenance.try_start("fetch-emoticons") {
-                    let err = run_fetch_emoticons_job(&st, 100)
-                        .await
-                        .err()
-                        .map(|e| format!("{e:#}"));
-                    MaintenanceRegistry::finish(&st, "fetch-emoticons", started, err).await;
+                    let (changed, err) = match run_fetch_emoticons_job(&st, 100).await {
+                        Ok(rep) => (rep.attempted > 0, None),
+                        Err(e) => (false, Some(format!("{e:#}"))),
+                    };
+                    MaintenanceRegistry::finish(&st, "fetch-emoticons", started, changed, err)
+                        .await;
                 }
             }
         });
@@ -264,7 +274,7 @@ pub(super) fn spawn_background_maintenance(state: &Arc<WebState>) {
                 tick.tick().await;
                 if let Some(started) = st.maintenance.try_start("verify") {
                     let err = run_verify_job(&st).await.err().map(|e| format!("{e:#}"));
-                    MaintenanceRegistry::finish(&st, "verify", started, err).await;
+                    MaintenanceRegistry::finish(&st, "verify", started, true, err).await;
                 }
             }
         });
@@ -283,11 +293,11 @@ pub(super) fn spawn_background_maintenance(state: &Arc<WebState>) {
                 loop {
                     tick.tick().await;
                     if let Some(started) = st.maintenance.try_start("enrich") {
-                        let err = run_enrich_job(&st, &endpoint)
-                            .await
-                            .err()
-                            .map(|e| format!("{e:#}"));
-                        MaintenanceRegistry::finish(&st, "enrich", started, err).await;
+                        let (changed, err) = match run_enrich_job(&st, &endpoint).await {
+                            Ok((_, any_enriched)) => (any_enriched, None),
+                            Err(e) => (false, Some(format!("{e:#}"))),
+                        };
+                        MaintenanceRegistry::finish(&st, "enrich", started, changed, err).await;
                     }
                 }
             });
@@ -300,6 +310,56 @@ pub(super) async fn api_admin_maintenance_status(State(st): State<Arc<WebState>>
         "jobs": st.maintenance.snapshot(),
     }))
     .into_response()
+}
+
+/// Stream a consistent snapshot of `archive.db` directly over HTTP without conflicting with the
+/// daemon's `WriteActor` lock. Sets `X-Wx-Db-Corrupt-Blobs` (comma-separated SHA-256 hex list) so
+/// backup scripts such as `ops/backup-restic.sh` can atomically populate their exclude list.
+pub(super) async fn api_admin_snapshot(State(st): State<Arc<WebState>>) -> Response {
+    let handle = match st
+        .write_actor
+        .run(|db| db.prepare_snapshot_stream())
+        .await
+    {
+        Ok(h) => h,
+        Err(e) => return err_resp(e),
+    };
+
+    let total_bytes = handle.bytes;
+    let corrupt_header = handle
+        .corrupt_blobs
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(",");
+    let file = match tokio::fs::File::open(&handle.path).await {
+        Ok(f) => f,
+        Err(e) => return err_resp(anyhow::Error::from(e)),
+    };
+
+    // Keep `handle` (WAL read pin or temp-file cleanup guard) alive until the stream finishes/drops.
+    let stream = futures_util::stream::unfold(
+        (file, handle, vec![0u8; 256 * 1024]),
+        |(mut f, h, mut buf)| async move {
+            use tokio::io::AsyncReadExt;
+            match f.read(&mut buf).await {
+                Ok(0) => None,
+                Ok(n) => Some((Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::copy_from_slice(&buf[..n])), (f, h, buf))),
+                Err(e) => Some((Err(e), (f, h, buf))),
+            }
+        },
+    );
+
+    let mut resp = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/vnd.sqlite3")
+        .header(header::CONTENT_LENGTH, total_bytes.to_string())
+        .header(header::CACHE_CONTROL, "no-store");
+    if !corrupt_header.is_empty() {
+        resp = resp.header("x-wx-db-corrupt-blobs", corrupt_header);
+    }
+    resp.body(Body::from_stream(stream))
+        .unwrap_or_else(|e| err_resp(anyhow::Error::from(e)))
 }
 
 pub(super) async fn api_admin_flush_index(State(st): State<Arc<WebState>>) -> Response {
@@ -317,14 +377,15 @@ pub(super) async fn api_admin_flush_index(State(st): State<Arc<WebState>>) -> Re
         .await;
     match res {
         Ok(indexed) => {
-            MaintenanceRegistry::finish(&st, "flush-index", started, None).await;
+            MaintenanceRegistry::finish(&st, "flush-index", started, indexed > 0, None).await;
             if indexed > 0 {
                 st.after_write(true).await;
             }
             Json(serde_json::json!({ "indexed_dirty": indexed })).into_response()
         }
         Err(e) => {
-            MaintenanceRegistry::finish(&st, "flush-index", started, Some(format!("{e:#}"))).await;
+            MaintenanceRegistry::finish(&st, "flush-index", started, false, Some(format!("{e:#}")))
+                .await;
             err_resp(e)
         }
     }
@@ -341,7 +402,7 @@ pub(super) async fn api_admin_verify(
         let st_bg = Arc::clone(&st);
         tokio::spawn(async move {
             let err = run_verify_job(&st_bg).await.err().map(|e| format!("{e:#}"));
-            MaintenanceRegistry::finish(&st_bg, "verify", started, err).await;
+            MaintenanceRegistry::finish(&st_bg, "verify", started, true, err).await;
         });
         return (
             StatusCode::ACCEPTED,
@@ -351,11 +412,12 @@ pub(super) async fn api_admin_verify(
     }
     match run_verify_job(&st).await {
         Ok(rep) => {
-            MaintenanceRegistry::finish(&st, "verify", started, None).await;
+            MaintenanceRegistry::finish(&st, "verify", started, true, None).await;
             Json(rep).into_response()
         }
         Err(e) => {
-            MaintenanceRegistry::finish(&st, "verify", started, Some(format!("{e:#}"))).await;
+            MaintenanceRegistry::finish(&st, "verify", started, true, Some(format!("{e:#}")))
+                .await;
             err_resp(e)
         }
     }
@@ -372,7 +434,7 @@ pub(super) async fn api_admin_rebuild(
         let st_bg = Arc::clone(&st);
         tokio::spawn(async move {
             let err = run_rebuild_job(&st_bg).await.err().map(|e| format!("{e:#}"));
-            MaintenanceRegistry::finish(&st_bg, "rebuild", started, err).await;
+            MaintenanceRegistry::finish(&st_bg, "rebuild", started, true, err).await;
         });
         return (
             StatusCode::ACCEPTED,
@@ -382,11 +444,12 @@ pub(super) async fn api_admin_rebuild(
     }
     match run_rebuild_job(&st).await {
         Ok(rep) => {
-            MaintenanceRegistry::finish(&st, "rebuild", started, None).await;
+            MaintenanceRegistry::finish(&st, "rebuild", started, true, None).await;
             Json(rep).into_response()
         }
         Err(e) => {
-            MaintenanceRegistry::finish(&st, "rebuild", started, Some(format!("{e:#}"))).await;
+            MaintenanceRegistry::finish(&st, "rebuild", started, true, Some(format!("{e:#}")))
+                .await;
             err_resp(e)
         }
     }
@@ -402,11 +465,11 @@ pub(super) async fn api_admin_fetch_articles(
     if q.is_async() {
         let st_bg = Arc::clone(&st);
         tokio::spawn(async move {
-            let err = run_fetch_articles_job(&st_bg, 50)
-                .await
-                .err()
-                .map(|e| format!("{e:#}"));
-            MaintenanceRegistry::finish(&st_bg, "fetch-articles", started, err).await;
+            let (changed, err) = match run_fetch_articles_job(&st_bg, 50).await {
+                Ok(rep) => (rep.attempted > 0, None),
+                Err(e) => (false, Some(format!("{e:#}"))),
+            };
+            MaintenanceRegistry::finish(&st_bg, "fetch-articles", started, changed, err).await;
         });
         return (
             StatusCode::ACCEPTED,
@@ -416,12 +479,19 @@ pub(super) async fn api_admin_fetch_articles(
     }
     match run_fetch_articles_job(&st, 50).await {
         Ok(rep) => {
-            MaintenanceRegistry::finish(&st, "fetch-articles", started, None).await;
+            MaintenanceRegistry::finish(&st, "fetch-articles", started, rep.attempted > 0, None)
+                .await;
             Json(rep).into_response()
         }
         Err(e) => {
-            MaintenanceRegistry::finish(&st, "fetch-articles", started, Some(format!("{e:#}")))
-                .await;
+            MaintenanceRegistry::finish(
+                &st,
+                "fetch-articles",
+                started,
+                false,
+                Some(format!("{e:#}")),
+            )
+            .await;
             err_resp(e)
         }
     }
@@ -437,11 +507,11 @@ pub(super) async fn api_admin_fetch_emoticons(
     if q.is_async() {
         let st_bg = Arc::clone(&st);
         tokio::spawn(async move {
-            let err = run_fetch_emoticons_job(&st_bg, 100)
-                .await
-                .err()
-                .map(|e| format!("{e:#}"));
-            MaintenanceRegistry::finish(&st_bg, "fetch-emoticons", started, err).await;
+            let (changed, err) = match run_fetch_emoticons_job(&st_bg, 100).await {
+                Ok(rep) => (rep.attempted > 0, None),
+                Err(e) => (false, Some(format!("{e:#}"))),
+            };
+            MaintenanceRegistry::finish(&st_bg, "fetch-emoticons", started, changed, err).await;
         });
         return (
             StatusCode::ACCEPTED,
@@ -451,12 +521,19 @@ pub(super) async fn api_admin_fetch_emoticons(
     }
     match run_fetch_emoticons_job(&st, 100).await {
         Ok(rep) => {
-            MaintenanceRegistry::finish(&st, "fetch-emoticons", started, None).await;
+            MaintenanceRegistry::finish(&st, "fetch-emoticons", started, rep.attempted > 0, None)
+                .await;
             Json(rep).into_response()
         }
         Err(e) => {
-            MaintenanceRegistry::finish(&st, "fetch-emoticons", started, Some(format!("{e:#}")))
-                .await;
+            MaintenanceRegistry::finish(
+                &st,
+                "fetch-emoticons",
+                started,
+                false,
+                Some(format!("{e:#}")),
+            )
+            .await;
             err_resp(e)
         }
     }
@@ -483,11 +560,11 @@ pub(super) async fn api_admin_enrich(
     if q.is_async() {
         let st_bg = Arc::clone(&st);
         tokio::spawn(async move {
-            let err = run_enrich_job(&st_bg, &endpoint)
-                .await
-                .err()
-                .map(|e| format!("{e:#}"));
-            MaintenanceRegistry::finish(&st_bg, "enrich", started, err).await;
+            let (changed, err) = match run_enrich_job(&st_bg, &endpoint).await {
+                Ok((_, any_enriched)) => (any_enriched, None),
+                Err(e) => (false, Some(format!("{e:#}"))),
+            };
+            MaintenanceRegistry::finish(&st_bg, "enrich", started, changed, err).await;
         });
         return (
             StatusCode::ACCEPTED,
@@ -496,12 +573,13 @@ pub(super) async fn api_admin_enrich(
             .into_response();
     }
     match run_enrich_job(&st, &endpoint).await {
-        Ok(rep) => {
-            MaintenanceRegistry::finish(&st, "enrich", started, None).await;
+        Ok((rep, any_enriched)) => {
+            MaintenanceRegistry::finish(&st, "enrich", started, any_enriched, None).await;
             Json(rep).into_response()
         }
         Err(e) => {
-            MaintenanceRegistry::finish(&st, "enrich", started, Some(format!("{e:#}"))).await;
+            MaintenanceRegistry::finish(&st, "enrich", started, false, Some(format!("{e:#}")))
+                .await;
             err_resp(e)
         }
     }

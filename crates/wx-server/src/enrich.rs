@@ -518,6 +518,27 @@ fn select_candidates(db: &ArchiveDb, opts: &EnrichOptions) -> Result<Vec<(String
     Ok(resolved)
 }
 
+/// Resolve an enrichment HTTP endpoint for the requested `kind` (`"ocr"` or `"transcript"`).
+///
+/// If the caller supplies a bare sidecar base URL with no path (e.g., `http://wx-db-enrich:8788`
+/// or `http://wx-db-enrich:8788/`), automatically append `/ocr` or `/transcribe`. Explicit paths
+/// (e.g., `http://host:8788/ocr` or `http://host:8788/custom`) are preserved verbatim.
+pub fn resolve_enrich_endpoint(endpoint: &str, kind: &str) -> String {
+    let trimmed = endpoint.trim();
+    if let Ok(mut parsed) = reqwest::Url::parse(trimmed) {
+        if parsed.path().is_empty() || parsed.path() == "/" {
+            let suffix = if kind == "transcript" {
+                "/transcribe"
+            } else {
+                "/ocr"
+            };
+            parsed.set_path(suffix);
+            return parsed.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 struct WorkerConfig {
     kind: String,
     cmd: Option<String>,
@@ -540,6 +561,10 @@ impl EnrichRunner {
             .timeout(Duration::from_secs(180))
             .pool_max_idle_per_host(concurrency.max(8))
             .build()?;
+        let resolved_endpoint = opts
+            .endpoint
+            .as_deref()
+            .map(|ep| resolve_enrich_endpoint(ep, &opts.kind));
         let mut runner = Self {
             pending: candidates.into_iter(),
             join_set: JoinSet::new(),
@@ -548,7 +573,7 @@ impl EnrichRunner {
             cfg: Arc::new(WorkerConfig {
                 kind: opts.kind.clone(),
                 cmd: opts.cmd.clone(),
-                endpoint: opts.endpoint.clone(),
+                endpoint: resolved_endpoint,
             }),
         };
         runner.fill();
@@ -2116,5 +2141,25 @@ mod tests {
             "missing file must be recorded in enrich_attempts instead of looping forever"
         );
         Ok(())
+    }
+
+    #[test]
+    fn resolve_enrich_endpoint_appends_kind_path_for_base_url() {
+        assert_eq!(
+            resolve_enrich_endpoint("http://wx-db-enrich:8788", "ocr"),
+            "http://wx-db-enrich:8788/ocr"
+        );
+        assert_eq!(
+            resolve_enrich_endpoint("http://wx-db-enrich:8788/", "transcript"),
+            "http://wx-db-enrich:8788/transcribe"
+        );
+        assert_eq!(
+            resolve_enrich_endpoint("http://wx-db-enrich:8788/ocr", "ocr"),
+            "http://wx-db-enrich:8788/ocr"
+        );
+        assert_eq!(
+            resolve_enrich_endpoint("http://custom.local:9000/v1/speech", "transcript"),
+            "http://custom.local:9000/v1/speech"
+        );
     }
 }

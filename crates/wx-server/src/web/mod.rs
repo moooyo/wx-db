@@ -874,6 +874,11 @@ pub fn build_router_with_tokens(
 
 /// Build the Axum router with explicit `WebConfig`.
 pub fn build_router_with_config(root: PathBuf, config: WebConfig) -> Result<Router> {
+    let (router, _state) = build_router_and_state(root, config)?;
+    Ok(router)
+}
+
+fn build_router_and_state(root: PathBuf, config: WebConfig) -> Result<(Router, Arc<WebState>)> {
     let state = WebState::open(root, config)?;
 
     // Warm complete sender/room ordinal lookup map, transfers cache, and status summary once in the
@@ -932,7 +937,10 @@ pub fn build_router_with_config(root: PathBuf, config: WebConfig) -> Result<Rout
                 let res = flusher
                     .write_actor
                     .run(move |db| {
-                        let n = search::sync_dirty_opts(db, true)?;
+                        // Live coalesced flush runs Band 0 micro-segment compaction only to avoid
+                        // multi-band LSM write amplification on active archives; heavy compaction
+                        // runs on explicit `flush-index` / maintenance.
+                        let n = search::sync_dirty_opts(db, false)?;
                         flusher_w.mark_search_flushed();
                         Ok(n)
                     })
@@ -948,7 +956,7 @@ pub fn build_router_with_config(root: PathBuf, config: WebConfig) -> Result<Rout
 
     spawn_background_maintenance(&state);
 
-    Ok(Router::new()
+    let router = Router::new()
         .route("/", get(serve_index))
         .route("/ui/{*path}", get(serve_ui_asset))
         .route("/api/auth/status", get(api_auth_status))
@@ -1038,6 +1046,10 @@ pub fn build_router_with_config(root: PathBuf, config: WebConfig) -> Result<Rout
             get(api_admin_maintenance_status),
         )
         .route(
+            "/api/admin/maintenance/snapshot",
+            get(api_admin_snapshot),
+        )
+        .route(
             "/api/admin/maintenance/flush-index",
             post(api_admin_flush_index),
         )
@@ -1064,7 +1076,8 @@ pub fn build_router_with_config(root: PathBuf, config: WebConfig) -> Result<Rout
         .layer(axum_mw::from_fn(compression_middleware))
         .layer(axum_mw::from_fn(security_headers_middleware))
         .layer(axum_mw::from_fn(slow_request_log_middleware))
-        .with_state(state))
+        .with_state(Arc::clone(&state));
+    Ok((router, state))
 }
 
 #[cfg(all(test, feature = "ts"))]
@@ -1154,6 +1167,27 @@ mod ts_bindings_tests {
 }
 
 
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
 /// Start `wx-db web` on a local loopback or LAN address (default `127.0.0.1:8787`).
 pub async fn serve(
     root: PathBuf,
@@ -1163,7 +1197,14 @@ pub async fn serve(
 ) -> Result<()> {
     let api_auth_on = api_token.as_deref().is_some_and(|t| !t.trim().is_empty());
     let sync_auth_on = sync_token.as_deref().is_some_and(|t| !t.trim().is_empty());
-    let app = build_router_with_tokens(root, api_token, sync_token)?;
+    let (app, state) = build_router_and_state(
+        root,
+        WebConfig {
+            api_token,
+            sync_token,
+            search_flush_interval: None,
+        },
+    )?;
     let listener = tokio::net::TcpListener::bind(bind).await?;
     eprintln!(
         "wx-db web listening on http://{} (web token auth: {}, sync API: {})",
@@ -1177,7 +1218,27 @@ pub async fn serve(
             "disabled (set WX_DB_SYNC_TOKEN)"
         }
     );
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    // Drain any coalesced `index_dirty` rows on graceful shutdown so search catches up cleanly.
+    if state.dirty_pending.load(Ordering::Acquire) > 0 {
+        let st_flush = Arc::clone(&state);
+        match state
+            .write_actor
+            .run(move |db| {
+                let n = search::sync_dirty_opts(db, false)?;
+                st_flush.mark_search_flushed();
+                Ok(n)
+            })
+            .await
+        {
+            Ok(n) if n > 0 => eprintln!("wx-db web flushed {n} pending search rows on shutdown"),
+            Err(e) => eprintln!("wx-db web shutdown search flush failed: {e:#}"),
+            _ => {}
+        }
+    }
     Ok(())
 }
 

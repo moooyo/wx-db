@@ -8,10 +8,13 @@ umask 077
 
 ROOT="${WX_DB_ROOT:-/data/wx-db}"
 BIN="${WX_DB_BIN:-wx-db}"
+DAEMON_URL="${WX_DB_URL:-http://127.0.0.1:8787}"
+API_TOKEN="${WX_DB_API_TOKEN:-}"
 STATE_DIR="${WX_DB_BACKUP_STATE_DIR:-/tmp/wx-db-backup}"
 mkdir -p "$STATE_DIR"
 LOCK_FILE="$STATE_DIR/backup.lock"
 EXCL="$STATE_DIR/corrupt.exclude"
+HDRS="$STATE_DIR/snapshot.headers"
 
 alert() {
   if [ -n "${ALERT_WEBHOOK:-}" ]; then
@@ -20,7 +23,7 @@ alert() {
 }
 
 cleanup() {
-  rm -f "$EXCL"
+  rm -f "$EXCL" "$HDRS"
 }
 
 trap cleanup EXIT
@@ -33,11 +36,33 @@ if command -v flock >/dev/null 2>&1; then
 fi
 
 : > "$EXCL"
+: > "$HDRS"
 
 # 1. Stream a consistent SQLite snapshot directly into Restic (--stdin) with zero temp DB disk
-#    writes; `wx-db snapshot -` also populates `$EXCL` with any known corrupt object paths.
-"$BIN" --root "$ROOT" snapshot - --corrupt-exclude "$EXCL" \
-  | restic backup --tag wx-db --tag db --stdin --stdin-filename archive.db
+#    writes. Prefer the live daemon's `/api/admin/maintenance/snapshot` endpoint so backups never
+#    contend with `WriteActor`'s persistent `write.lock`; fall back to offline CLI snapshot only
+#    when the daemon is unreachable.
+SNAP_URL="${DAEMON_URL%/}/api/admin/maintenance/snapshot"
+CURL_AUTH=()
+if [ -n "$API_TOKEN" ]; then
+  CURL_AUTH=(-H "Authorization: Bearer ${API_TOKEN}")
+fi
+
+if curl -fsS --max-time 5 "${CURL_AUTH[@]}" "${DAEMON_URL%/}/api/admin/maintenance/status" >/dev/null 2>&1; then
+  curl -fsS "${CURL_AUTH[@]}" -D "$HDRS" "$SNAP_URL" \
+    | restic backup --tag wx-db --tag db --stdin --stdin-filename archive.db
+  # Populate `$EXCL` from `X-Wx-Db-Corrupt-Blobs` header (comma-separated SHA-256 hex list).
+  CORRUPT_CSV="$(awk -F': *' 'tolower($1) == "x-wx-db-corrupt-blobs" { gsub(/\r/, "", $2); print $2 }' "$HDRS")"
+  if [ -n "$CORRUPT_CSV" ]; then
+    IFS=',' read -r -a CORRUPT_ARR <<< "$CORRUPT_CSV"
+    for sha in "${CORRUPT_ARR[@]}"; do
+      [ -n "$sha" ] && printf 'objects/%s/%s\n' "${sha:0:2}" "$sha" >> "$EXCL"
+    done
+  fi
+else
+  "$BIN" --root "$ROOT" snapshot - --corrupt-exclude "$EXCL" \
+    | restic backup --tag wx-db --tag db --stdin --stdin-filename archive.db
+fi
 
 # 2. Back up immutable `$ROOT/objects` using its stable path so Restic matches the parent snapshot
 #    and skips unchanged files via stat() instead of re-hashing the entire object store daily.

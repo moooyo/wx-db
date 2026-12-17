@@ -144,6 +144,25 @@ export class QueryClient {
     this.notify(key);
   }
 
+  /** Drop matching cached entries without forcing mounted subscribers to refetch immediately. */
+  evict(target?: InvalidationTarget): void {
+    const matches = (k: string): boolean => {
+      if (!target) return true;
+      return typeof target === 'function' ? target(k) : k.startsWith(target);
+    };
+    for (const k of Array.from(this.entries.keys())) {
+      if (matches(k)) {
+        this.entries.delete(k);
+      }
+    }
+  }
+
+  /** Clear all cached entries and inflight map (e.g., on logout). */
+  clear(): void {
+    this.entries.clear();
+    this.inflight.clear();
+  }
+
   invalidate(target?: InvalidationTarget): void {
     const matches = (k: string): boolean => {
       if (!target) return true;

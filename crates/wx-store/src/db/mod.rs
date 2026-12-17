@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{Read, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -125,6 +125,30 @@ pub struct ArchiveMeta {
     pub account: String,
     pub schema_ver: i64,
     pub created_ms: i64,
+}
+
+/// Lock-free streaming snapshot handle prepared on an open read-write `ArchiveDb`.
+///
+/// Dropping this handle releases the WAL read pin (if pinned) or deletes the disk-backed fallback
+/// backup file.
+pub struct SnapshotStreamHandle {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub corrupt_blobs: BTreeSet<String>,
+    pin_conn: Option<Connection>,
+    cleanup_path: Option<PathBuf>,
+}
+
+impl Drop for SnapshotStreamHandle {
+    fn drop(&mut self) {
+        if let Some(conn) = self.pin_conn.take() {
+            let _ = conn.execute_batch("COMMIT;");
+            drop(conn);
+        }
+        if let Some(p) = self.cleanup_path.take() {
+            let _ = fs::remove_file(&p);
+        }
+    }
 }
 
 /// Handle to `archive.db`. Read-write instances hold the single global `write.lock`.
@@ -812,23 +836,31 @@ impl ArchiveDb {
     /// Briefly acquires `write.lock` to run `PRAGMA wal_checkpoint(TRUNCATE)`, opens a read-only
     /// transaction pinning WAL `READ_LOCK(0)` so concurrent writers append to `-wal` without
     /// modifying `archive.db`, releases `write.lock`, and streams `archive.db` lock-free.
-    /// Falls back to an online backup into an ephemeral temp file only if active readers prevent
-    /// WAL truncation.
-    pub fn snapshot_to_writer<W: Write>(
-        root: &Path,
-        writer: &mut W,
-        corrupt_exclude: Option<&Path>,
-    ) -> Result<SnapshotReport> {
-        let db = Self::open(root)?;
-        let paths = db.paths().clone();
-        let state = db.load_local_state()?;
-        let corrupt_count = state.corrupt_blobs.len();
-        write_corrupt_exclude_file(&state, corrupt_exclude)?;
+    /// Prepare a consistent, lock-free streaming snapshot on an already-open read-write `ArchiveDb`.
+    ///
+    /// Records `last_backup_ms` *before* attempting `PRAGMA wal_checkpoint(TRUNCATE)` so the main
+    /// `archive.db` file contains the latest metadata with zero trailing WAL frames, then pins
+    /// WAL `READ_LOCK(0)` on a dedicated read-only connection so the caller can release/resume
+    /// writes immediately while streaming the file.
+    ///
+    /// If an external reader prevents WAL truncation, falls back to an online backup into a
+    /// disk-backed temporary file under the archive root (never `/dev/shm`, avoiding OOM on
+    /// multi-10-GB archives).
+    pub fn prepare_snapshot_stream(&self) -> Result<SnapshotStreamHandle> {
+        let paths = self.paths().clone();
+        let state = self.load_local_state()?;
+        let corrupt_blobs = state.corrupt_blobs.clone();
+
+        // Persist `last_backup_ms` BEFORE truncating the WAL so the checkpointed `archive.db`
+        // includes the timestamp without immediately appending a new WAL frame afterwards.
+        let mut updated = state;
+        updated.last_backup_ms = Some(now_ms());
+        let _ = self.save_local_state(&updated);
 
         // Attempt up to ~1s to truncate WAL so the main `archive.db` file is a complete snapshot.
         let mut wal_truncated = false;
         for attempt in 0..10 {
-            let (busy, log_frames, _ckpt): (i64, i64, i64) = db.conn.query_row(
+            let (busy, log_frames, _ckpt): (i64, i64, i64) = self.conn.query_row(
                 "PRAGMA wal_checkpoint(TRUNCATE)",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -842,13 +874,9 @@ impl ArchiveDb {
             }
         }
 
-        let mut updated = state;
-        updated.last_backup_ms = Some(now_ms());
-        let _ = db.save_local_state(&updated);
-
-        let bytes = if wal_truncated {
-            // Pin WAL READ_LOCK(0) before releasing `write.lock` so concurrent writers only
-            // append to `-wal` and cannot checkpoint over `archive.db` while we stream it.
+        if wal_truncated {
+            // Pin WAL READ_LOCK(0) before returning so concurrent writers only append to `-wal`
+            // and cannot checkpoint over `archive.db` while the caller streams it.
             let pin_conn = Connection::open_with_flags(
                 paths.db_path(),
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -859,44 +887,18 @@ impl ArchiveDb {
                 [],
                 |r| r.get(0),
             )?;
-            // Release `write.lock` immediately; streaming now runs completely lock-free.
-            drop(db);
-
-            let mut src = File::open(paths.db_path())?;
-            let mut buf = vec![0u8; 256 * 1024];
-            let mut total = 0u64;
-            loop {
-                let n = src.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                writer.write_all(&buf[..n])?;
-                total += n as u64;
-            }
-            writer.flush()?;
-            let _ = pin_conn.execute_batch("COMMIT;");
-            drop(pin_conn);
-            total
+            let bytes = fs::metadata(paths.db_path())?.len();
+            Ok(SnapshotStreamHandle {
+                path: paths.db_path(),
+                bytes,
+                corrupt_blobs,
+                pin_conn: Some(pin_conn),
+                cleanup_path: None,
+            })
         } else {
-            // Fallback when a long-lived external reader blocks WAL truncation: run a fast
-            // no-journal online backup to a temp file (preferring `/dev/shm` on Linux), drop
-            // `write.lock`, stream it out, and immediately delete the temp file.
-            let fallback_dir = {
-                #[cfg(target_os = "linux")]
-                {
-                    let shm = Path::new("/dev/shm");
-                    if shm.is_dir() {
-                        shm.to_path_buf()
-                    } else {
-                        std::env::temp_dir()
-                    }
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    std::env::temp_dir()
-                }
-            };
-            let tmp_path = fallback_dir.join(format!(
+            // Fallback when a long-lived reader blocks WAL truncation: run an online backup to a
+            // disk-backed temp file under the archive root (never `/dev/shm` tmpfs).
+            let tmp_path = paths.root().join(format!(
                 ".wx-db-stream-snap-{}-{}.db",
                 std::process::id(),
                 Uuid::new_v4()
@@ -908,25 +910,59 @@ impl ArchiveDb {
                      PRAGMA synchronous = OFF;
                      PRAGMA temp_store = MEMORY;",
                 )?;
-                let backup = rusqlite::backup::Backup::new(&db.conn, &mut dst_conn)?;
+                let backup = rusqlite::backup::Backup::new(&self.conn, &mut dst_conn)?;
                 backup.run_to_completion(4096, Duration::ZERO, None)?;
                 Ok(())
             })();
-            drop(db);
             if let Err(err) = backup_res {
                 let _ = fs::remove_file(&tmp_path);
                 return Err(err);
             }
-            let stream_res = (|| -> Result<u64> {
-                let mut src = File::open(&tmp_path)?;
-                let mut total = io::copy(&mut src, writer)?;
-                writer.flush()?;
-                let _ = &mut total;
-                Ok(total)
-            })();
-            let _ = fs::remove_file(&tmp_path);
-            stream_res?
+            let bytes = fs::metadata(&tmp_path)?.len();
+            Ok(SnapshotStreamHandle {
+                path: tmp_path.clone(),
+                bytes,
+                corrupt_blobs,
+                pin_conn: None,
+                cleanup_path: Some(tmp_path),
+            })
+        }
+    }
+
+    /// Stream a consistent snapshot of `archive.db` directly into `writer` (e.g., stdout piped to
+    /// `restic backup --stdin --stdin-filename archive.db`) with zero temporary DB disk writes.
+    ///
+    /// Falls back to a disk-backed online backup temp file only if active readers prevent WAL
+    /// truncation.
+    pub fn snapshot_to_writer<W: Write>(
+        root: &Path,
+        writer: &mut W,
+        corrupt_exclude: Option<&Path>,
+    ) -> Result<SnapshotReport> {
+        let db = Self::open(root)?;
+        let handle = db.prepare_snapshot_stream()?;
+        let corrupt_count = handle.corrupt_blobs.len();
+        let state = LocalState {
+            corrupt_blobs: handle.corrupt_blobs.clone(),
+            ..Default::default()
         };
+        write_corrupt_exclude_file(&state, corrupt_exclude)?;
+        // Release `write.lock` immediately; streaming now runs completely lock-free.
+        drop(db);
+
+        let mut src = File::open(&handle.path)?;
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut bytes = 0u64;
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n])?;
+            bytes += n as u64;
+        }
+        writer.flush()?;
+        drop(handle);
 
         Ok(SnapshotReport {
             dest: "-".to_string(),

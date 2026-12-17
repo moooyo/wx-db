@@ -1967,3 +1967,206 @@ async fn group_transfers_exclude_third_party_from_ledger_and_enrich_chat_cards()
     Ok(())
 }
 
+#[tokio::test]
+async fn p0_snapshot_stream_fts5_without_tantivy_and_tantivy_filter_only() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut db = ArchiveDb::init(tmp.path(), "wxid_me")?;
+
+    db.ingest_batch(&[
+        IngestRecord::Contact(ContactInput {
+            handle: "room_alpha".into(),
+            kind: "person".into(),
+            nickname: Some("Alpha".into()),
+            ..Default::default()
+        }),
+        IngestRecord::Contact(ContactInput {
+            handle: "room_beta".into(),
+            kind: "person".into(),
+            nickname: Some("Beta".into()),
+            ..Default::default()
+        }),
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_alpha:1".into(),
+            source_key: None,
+            room_id: "room_alpha".into(),
+            sender: "room_alpha".into(),
+            server_id: Some(1),
+            msg_type: 1,
+            sub_type: 0,
+            sent_ts: 1_700_000_100,
+            sort_seq: 1,
+            outgoing: false,
+            recalled: false,
+            text: "alpha hello".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![],
+        }),
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_beta:2".into(),
+            source_key: None,
+            room_id: "room_beta".into(),
+            sender: "room_beta".into(),
+            server_id: Some(2),
+            msg_type: 49,
+            sub_type: 6,
+            sent_ts: 1_700_000_200,
+            sort_seq: 2,
+            outgoing: false,
+            recalled: false,
+            text: "[文件] report.pdf".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![AttachmentInput {
+                slot: "main".into(),
+                role: "file".into(),
+                blob_sha256: None,
+                thumb_sha256: None,
+                quality: "none".into(),
+                filename: Some("report.pdf".into()),
+                duration_ms: None,
+                width: None,
+                height: None,
+                bytes: None,
+                mime: None,
+            }],
+        }),
+        IngestRecord::Article(ArticleInput {
+            canonical_key: "mp:test:1:1".into(),
+            publisher_id: "gh_pub".into(),
+            publisher_name: Some("TestPub".into()),
+            title: Some("SQLite FTS5 Independence".into()),
+            author: None,
+            published_ts: Some(1_700_000_300),
+            canonical_url: "https://mp.weixin.qq.com/s/test".into(),
+            capture_state: "complete".into(),
+            html_sha256: None,
+            body_text: "Articles search works without Tantivy".into(),
+            assets: std::collections::BTreeMap::new(),
+            force: false,
+            ref_msg_key: None,
+            ref_item_index: 0,
+        }),
+        IngestRecord::Moment(MomentInput {
+            tid: "mom_tag_1".into(),
+            author: "room_alpha".into(),
+            posted_ts: 1_700_000_400,
+            text: "Weekend hike".into(),
+            location: None,
+            link_title: None,
+            link_url: None,
+            media_json: None,
+            likes_json: None,
+            comments_json: None,
+            raw_xml: "<TimelineObject/>".into(),
+        }),
+    ])?;
+
+    // Annotate moment with a searchable tag and record a corrupt blob in local_state.
+    let mom_id: i64 = db
+        .conn()
+        .query_row("SELECT id FROM moments WHERE tid = 'mom_tag_1'", [], |r| r.get(0))?;
+    db.set_annotation("moment", mom_id, None, Some(&["AlpineTag".to_string()]))?;
+    let mut state = db.load_local_state()?;
+    let fake_corrupt = "a".repeat(64);
+    state.corrupt_blobs.insert(fake_corrupt.clone());
+    db.save_local_state(&state)?;
+    drop(db);
+
+    // Deliberately do NOT build Tantivy yet — FTS5 article & moment searches must still return 200.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let router = web::build_router(tmp.path().to_path_buf())?;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let client = reqwest::Client::new();
+
+    let art_resp = client
+        .get(format!("http://{addr}/api/articles/search?q=Independence"))
+        .send()
+        .await?;
+    assert_eq!(art_resp.status(), 200);
+    let art_json: serde_json::Value = art_resp.json().await?;
+    assert_eq!(art_json["total"], 1);
+
+    let mom_resp = client
+        .get(format!("http://{addr}/api/moments/search?q=AlpineTag"))
+        .send()
+        .await?;
+    assert_eq!(mom_resp.status(), 200);
+    let mom_json: serde_json::Value = mom_resp.json().await?;
+    assert_eq!(
+        mom_json["total"], 1,
+        "moments_fts must index moment tags even without Tantivy"
+    );
+
+    // Trigger a write through WriteActor (pin room) so WriteActor opens and holds write.lock,
+    // then verify GET /api/admin/maintenance/snapshot streams a valid SQLite DB without deadlocking!
+    let pin_resp = client
+        .post(format!("http://{addr}/api/rooms/room_alpha/pin"))
+        .json(&serde_json::json!({ "pinned": true }))
+        .send()
+        .await?;
+    assert_eq!(pin_resp.status(), 200);
+
+    let snap_resp = client
+        .get(format!("http://{addr}/api/admin/maintenance/snapshot"))
+        .send()
+        .await?;
+    assert_eq!(snap_resp.status(), 200);
+    assert_eq!(
+        snap_resp
+            .headers()
+            .get("x-wx-db-corrupt-blobs")
+            .and_then(|v| v.to_str().ok()),
+        Some(fake_corrupt.as_str())
+    );
+    let snap_bytes = snap_resp.bytes().await?;
+    assert!(
+        snap_bytes.starts_with(b"SQLite format 3\0"),
+        "streamed snapshot must be a valid SQLite database header"
+    );
+    let snap_file = tmp.path().join("verified-snap.db");
+    std::fs::write(&snap_file, &snap_bytes)?;
+    let snap_conn = rusqlite::Connection::open_with_flags(
+        &snap_file,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let msg_cnt: i64 = snap_conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+    assert_eq!(msg_cnt, 2);
+
+    // Now trigger Tantivy rebuild through the admin endpoint and verify empty-text filter-only
+    // search works via Tantivy (including `room`, `kind=file`, and disjunctive `room_stats` facet).
+    let reb = client
+        .post(format!("http://{addr}/api/admin/maintenance/rebuild"))
+        .send()
+        .await?;
+    assert_eq!(reb.status(), 200);
+
+    let room_only: serde_json::Value = client
+        .get(format!("http://{addr}/api/search?room=room_alpha"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(room_only["total"], 1);
+    assert_eq!(room_only["facets"]["room"]["room_alpha"], 1);
+    assert_eq!(room_only["facets"]["room"]["room_beta"], 1);
+
+    let file_only: serde_json::Value = client
+        .get(format!("http://{addr}/api/search?kind=file"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(file_only["total"], 1);
+    assert_eq!(file_only["hits"][0]["room_id"], "room_beta");
+
+    Ok(())
+}
+

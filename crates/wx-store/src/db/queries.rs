@@ -240,17 +240,24 @@ impl ArchiveDb {
         if !q.skip_facets && !is_cursor_page {
             {
                 let (rc, rb) = build_where(Some("room"));
-                let w = if rc.is_empty() {
-                    "1=1".to_string()
+                if rc.is_empty() {
+                    // Use pre-aggregated `room_stats` instead of scanning all `messages` rows.
+                    let mut stmt = self
+                        .conn
+                        .prepare("SELECT room_id, msg_count FROM room_stats WHERE msg_count > 0")?;
+                    let mut rows = stmt.query([])?;
+                    while let Some(r) = rows.next()? {
+                        facets.room.insert(r.get(0)?, r.get::<_, i64>(1)?.max(0) as usize);
+                    }
                 } else {
-                    rc.join(" AND ")
-                };
-                let mut stmt = self.conn.prepare(&format!(
-                    "SELECT m.room_id, COUNT(*) FROM messages m WHERE {w} GROUP BY m.room_id"
-                ))?;
-                let mut rows = stmt.query(rusqlite::params_from_iter(rb.iter()))?;
-                while let Some(r) = rows.next()? {
-                    facets.room.insert(r.get(0)?, r.get::<_, i64>(1)?.max(0) as usize);
+                    let w = rc.join(" AND ");
+                    let mut stmt = self.conn.prepare(&format!(
+                        "SELECT m.room_id, COUNT(*) FROM messages m WHERE {w} GROUP BY m.room_id"
+                    ))?;
+                    let mut rows = stmt.query(rusqlite::params_from_iter(rb.iter()))?;
+                    while let Some(r) = rows.next()? {
+                        facets.room.insert(r.get(0)?, r.get::<_, i64>(1)?.max(0) as usize);
+                    }
                 }
             }
             {

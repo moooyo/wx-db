@@ -2,7 +2,7 @@ import type { JSX } from 'preact';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { MessageSquare } from 'lucide-preact';
 import { apiJson, apiPost, navigate } from '../lib/api';
-import { useQuery } from '../lib/query';
+import { queryClient, useQuery } from '../lib/query';
 import type {
   DirectoryPerson,
   DirectoryResponse,
@@ -357,6 +357,9 @@ export function ChatPage({
       if (activeRoomSnap?.room_id === rid) {
         setActiveRoomSnap((prev) => (prev ? { ...prev, pinned_ts: confirmedTs } : prev));
       }
+      // Evict stale `/api/rooms` cache pages silently so switching tabs fetches fresh ordering
+      // without clobbering the optimistic list or resetting sidebar scroll position.
+      queryClient.evict('/api/rooms');
       showToast(nextPinned ? '已置顶会话' : '已取消置顶', 'success');
     } catch {
       setRooms((prev) => {

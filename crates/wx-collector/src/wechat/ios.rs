@@ -1627,13 +1627,7 @@ fn load_ios_contacts(idx: &IosBackupIndex) -> Result<(Vec<IngestRecord>, HashMap
                 .unwrap_or_default();
 
             let is_room = username.ends_with("@chatroom") || username.ends_with("@im.chatroom");
-            let kind = if is_room {
-                "group"
-            } else if username.starts_with("gh_") {
-                "official"
-            } else {
-                "person"
-            };
+            let kind = super::normalize::classify_contact_kind(&username);
 
             let mut owner = None;
             let mut room_nicknames = Vec::new();
@@ -2688,6 +2682,42 @@ fn load_ios_brand_timeline(
                 .saturating_mul(1000)
                 .saturating_add(local_id.rem_euclid(1000));
 
+            let parsed = rich::parse_rich_message(msg_type, sub_type, &body_raw, &empty_captions);
+            let clean_text = parsed.readable_text.unwrap_or_else(|| body_raw.clone());
+
+            let raw_json = serde_json::json!({
+                "source": "ios_brand_timeline",
+                "table": table,
+                "local_id": local_id,
+                "server_id": server_id,
+                "msg_type": msg_type,
+                "sub_type": sub_type,
+                "content": body_raw,
+            })
+            .to_string();
+
+            // Emit Message BEFORE referencing Articles so `article_refs` resolves even across
+            // outbox batch boundaries (matching `extract_ios_chat_table`).
+            out.push(IngestRecord::Message(MessageInput {
+                msg_key: msg_key.clone(),
+                source_key: Some(source_key),
+                room_id: room_id.clone(),
+                sender: room_id.clone(),
+                server_id: (server_id > 0).then_some(server_id),
+                msg_type,
+                sub_type,
+                sent_ts: create_time,
+                sort_seq,
+                outgoing: false,
+                recalled: false,
+                text: clean_text,
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json,
+                attachments: Vec::new(),
+            }));
+
             if msg_type == 49 {
                 for item in extract_push_articles(&body_raw) {
                     out.push(IngestRecord::Article(ArticleInput {
@@ -2708,40 +2738,6 @@ fn load_ios_brand_timeline(
                     }));
                 }
             }
-
-            let parsed = rich::parse_rich_message(msg_type, sub_type, &body_raw, &empty_captions);
-            let clean_text = parsed.readable_text.unwrap_or_else(|| body_raw.clone());
-
-            let raw_json = serde_json::json!({
-                "source": "ios_brand_timeline",
-                "table": table,
-                "local_id": local_id,
-                "server_id": server_id,
-                "msg_type": msg_type,
-                "sub_type": sub_type,
-                "content": body_raw,
-            })
-            .to_string();
-
-            out.push(IngestRecord::Message(MessageInput {
-                msg_key,
-                source_key: Some(source_key),
-                room_id: room_id.clone(),
-                sender: room_id,
-                server_id: (server_id > 0).then_some(server_id),
-                msg_type,
-                sub_type,
-                sent_ts: create_time,
-                sort_seq,
-                outgoing: false,
-                recalled: false,
-                text: clean_text,
-                reply_to_key: None,
-                forwarded_json: None,
-                recall_target_server_id: None,
-                raw_json,
-                attachments: Vec::new(),
-            }));
             count += 1;
         }
     }

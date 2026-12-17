@@ -1,4 +1,5 @@
 use super::*;
+use std::io;
 
 mod sysmsg_tests {
     use super::*;

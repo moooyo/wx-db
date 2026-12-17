@@ -23,8 +23,8 @@ use tantivy::collector::Count;
 use tantivy::directory::MmapDirectory;
 use tantivy::merge_policy::NoMergePolicy;
 use tantivy::query::{
-    BooleanQuery, ConstScoreQuery, DisjunctionMaxQuery, Occur, PhraseQuery, Query as TantivyQuery,
-    RangeQuery, TermQuery,
+    AllQuery, BooleanQuery, ConstScoreQuery, DisjunctionMaxQuery, Occur, PhraseQuery,
+    Query as TantivyQuery, RangeQuery, TermQuery,
 };
 use tantivy::schema::{IndexRecordOption, Term};
 use tantivy::{Index, IndexReader, IndexSettings, IndexWriter, ReloadPolicy, Searcher, SegmentId};
@@ -715,6 +715,18 @@ impl LexicalReadOnly {
         self.search_cursor_with_facets(q, cursor, FACET_ALL)
     }
 
+    pub(crate) fn search_with_facets_allow_all(
+        &self,
+        q: &Query,
+        facet_mask: u8,
+    ) -> Result<Results> {
+        let reader = LexicalReader {
+            fields: self.fields,
+            published: self.published.clone(),
+        };
+        reader.page_with_rel_opts(q, None, None, facet_mask, true)
+    }
+
     pub(crate) fn search_cursor_with_facets(
         &self,
         q: &Query,
@@ -734,15 +746,45 @@ impl LexicalReadOnly {
     }
 }
 
+/// Compiles a `kind_mask` bit filter matching all 5-bit masks (0..32) that have `kind`'s bit set.
+fn compile_kind_mask_filter(field: tantivy::schema::Field, kind: SourceKind) -> Box<dyn TantivyQuery> {
+    let bit = 1u64 << (kind as u32);
+    let mut subqueries: Vec<Box<dyn TantivyQuery>> = Vec::with_capacity(16);
+    for mask in 1u64..32 {
+        if (mask & bit) != 0 {
+            subqueries.push(Box::new(TermQuery::new(
+                Term::from_field_u64(field, mask),
+                IndexRecordOption::Basic,
+            )));
+        }
+    }
+    Box::new(BooleanQuery::union(subqueries))
+}
+
 impl LexicalReader {
-    fn compile_root_query(&self, q: &Query) -> Result<Option<Box<dyn TantivyQuery>>> {
+    fn compile_root_query(
+        &self,
+        q: &Query,
+        allow_unfiltered: bool,
+    ) -> Result<Option<Box<dyn TantivyQuery>>> {
         let eligible_kinds: Vec<SourceKind> = match q.kind.as_deref() {
             Some(k) => vec![SourceKind::parse(k)?],
             None => SourceKind::ALL.to_vec(),
         };
 
-        let positive_clauses = parse_query_clauses(&q.text)?;
-        let negative_clauses = match q.exclude.as_deref() {
+        let has_structural_filter = q.room.is_some()
+            || q.sender.is_some()
+            || q.after.is_some()
+            || q.before.is_some()
+            || q.has_image
+            || q.kind.is_some();
+
+        let positive_clauses = if q.text.trim().is_empty() && (has_structural_filter || allow_unfiltered) {
+            Vec::new()
+        } else {
+            parse_query_clauses(&q.text)?
+        };
+        let negative_clauses = match q.exclude.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(ex) => parse_query_clauses(ex)?,
             None => Vec::new(),
         };
@@ -763,6 +805,15 @@ impl LexicalReader {
         for clause in &positive_clauses {
             let compiled = compile_clause(&self.fields, clause, &eligible_kinds, q.relevance)?;
             root_clauses.push((Occur::Must, compiled));
+        }
+
+        // When filtering by `kind` without text clauses, intersect against indexed `kind_mask`.
+        if positive_clauses.is_empty() {
+            if let Some(k) = q.kind.as_deref() {
+                let kind = SourceKind::parse(k)?;
+                let filter = compile_kind_mask_filter(self.fields.kind_mask, kind);
+                root_clauses.push((Occur::Must, maybe_neutralize(filter, q.relevance)));
+            }
         }
 
         for clause in &negative_clauses {
@@ -812,6 +863,12 @@ impl LexicalReader {
             root_clauses.push((Occur::Must, maybe_neutralize(filter, q.relevance)));
         }
 
+        // Tantivy BooleanQuery requires at least one positive clause when MustNot clauses exist.
+        let has_positive = root_clauses.iter().any(|(occ, _)| *occ != Occur::MustNot);
+        if !has_positive {
+            root_clauses.push((Occur::Must, Box::new(AllQuery)));
+        }
+
         let tantivy_query: Box<dyn TantivyQuery> =
             if root_clauses.len() == 1 && root_clauses[0].0 == Occur::Must {
                 root_clauses.pop().unwrap().1
@@ -822,7 +879,7 @@ impl LexicalReader {
     }
 
     fn count(&self, q: &Query) -> Result<usize> {
-        let Some(tantivy_query) = self.compile_root_query(q)? else {
+        let Some(tantivy_query) = self.compile_root_query(q, false)? else {
             return Ok(0);
         };
         Ok(self.published.searcher.search(&tantivy_query, &Count)?)
@@ -839,10 +896,21 @@ impl LexicalReader {
         rel_boundary: Option<(u32, i64, i64, u64)>,
         facet_mask: u8,
     ) -> Result<Results> {
+        self.page_with_rel_opts(q, boundary, rel_boundary, facet_mask, false)
+    }
+
+    fn page_with_rel_opts(
+        &self,
+        q: &Query,
+        boundary: Option<(i64, i64, u64)>,
+        rel_boundary: Option<(u32, i64, i64, u64)>,
+        facet_mask: u8,
+        allow_unfiltered: bool,
+    ) -> Result<Results> {
         if q.relevance && boundary.is_some() {
             bail!("continuation requires chronological order");
         }
-        let Some(tantivy_query) = self.compile_root_query(q)? else {
+        let Some(tantivy_query) = self.compile_root_query(q, allow_unfiltered)? else {
             return Ok(Results {
                 total: 0,
                 facets: BTreeMap::new(),
