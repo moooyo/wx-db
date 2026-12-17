@@ -354,7 +354,13 @@ mod sysmsg_tests {
             }],
         };
         db.ingest_batch(&[IngestRecord::Message(message.clone())])?;
-        db.conn().execute("DELETE FROM index_dirty", [])?;
+        db.conn().execute_batch(
+            "CREATE TEMP TABLE blob_reference_updates (message_id INTEGER);
+             CREATE TEMP TRIGGER record_blob_reference_update
+             AFTER UPDATE OF blob_sha256, thumb_sha256 ON message_attachments BEGIN
+                 INSERT INTO blob_reference_updates VALUES (NEW.message_id);
+             END;",
+        )?;
         message.attachments[0].width = Some(120);
         db.ingest_batch(&[IngestRecord::Message(message.clone())])?;
         assert_eq!(
@@ -369,8 +375,22 @@ mod sysmsg_tests {
         };
         assert_eq!(count(&db)?, 0);
         message.attachments[0].filename = Some("indexable.jpg".into());
-        db.ingest_batch(&[IngestRecord::Message(message)])?;
+        db.ingest_batch(&[IngestRecord::Message(message.clone())])?;
         assert_eq!(count(&db)?, 1);
+        let reference_updates = |db: &ArchiveDb| {
+            db.conn().query_row("SELECT count(*) FROM blob_reference_updates", [], |r| {
+                r.get::<_, i64>(0)
+            })
+        };
+        assert_eq!(reference_updates(&db)?, 0);
+        let digest = "a".repeat(64);
+        message.attachments[0].blob_sha256 = Some(digest.clone());
+        message.attachments[0].quality = "original".into();
+        db.ingest_batch(&[IngestRecord::Message(message)])?;
+        assert_eq!(reference_updates(&db)?, 1);
+        let row = db.get_message_by_id(1)?.unwrap();
+        assert_eq!(row.attachments[0].blob_sha256.as_deref(), Some(digest.as_str()));
+        assert_eq!(row.attachments[0].quality, "original");
         Ok(())
     }
 

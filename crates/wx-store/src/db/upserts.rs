@@ -948,9 +948,7 @@ pub(super) fn upsert_message_tx(
             stmt.execute(params![old.id, compressed])?;
         }
 
-        // SQLite maintains indexes for columns named in SET even when their values are
-        // unchanged. Keep one UPDATE per message, but bind only the columns that changed.
-        let fields: [(&str, bool, &dyn rusqlite::ToSql); 15] = [
+        let fields: [ColumnChange<'_>; 15] = [
             ("msg_key", merged_msg_key != old.msg_key, &merged_msg_key),
             (
                 "source_key",
@@ -979,22 +977,14 @@ pub(super) fn upsert_message_tx(
             ("meta_json", merged_meta != old.meta_json, &merged_meta),
             ("raw_json", raw_changed && !old.raw_json.is_empty(), &""),
         ];
-        if fields.iter().any(|(_, changed, _)| *changed) {
-            let mut sql = String::from("UPDATE messages SET updated_ms = ?");
-            let mut binds = Vec::<&dyn rusqlite::ToSql>::with_capacity(fields.len() + 2);
-            binds.push(&now);
-            for (column, changed, value) in fields {
-                if changed {
-                    sql.push_str(", ");
-                    sql.push_str(column);
-                    sql.push_str(" = ?");
-                    binds.push(value);
-                }
-            }
-            sql.push_str(" WHERE id = ?");
-            binds.push(&old.id);
-            tx.prepare_cached(&sql)?.execute(binds.as_slice())?;
-        }
+        update_changed_columns(
+            tx,
+            "messages",
+            &fields,
+            "id = ?",
+            &[&old.id],
+            Some(now),
+        )?;
         (old.id, search_changed)
     } else {
         let meta_json = extract_message_meta(m.msg_type, m.sub_type, &m.raw_json, &m.text);
@@ -1110,6 +1100,41 @@ pub(super) fn quality_rank(q: &str) -> u8 {
     }
 }
 
+type ColumnChange<'a> = (&'static str, bool, &'a dyn rusqlite::ToSql);
+
+/// Keep unchanged indexed columns out of SET, so SQLite does not rewrite their indexes.
+fn update_changed_columns(
+    tx: &Transaction<'_>,
+    table: &'static str,
+    fields: &[ColumnChange<'_>],
+    key: &'static str,
+    key_binds: &[&dyn rusqlite::ToSql],
+    updated_ms: Option<i64>,
+) -> Result<()> {
+    let mut changed = fields.iter().filter(|(_, changed, _)| *changed);
+    let Some((column, _, value)) = changed.next() else {
+        return Ok(());
+    };
+    let mut sql = format!("UPDATE {table} SET {column} = ?");
+    let mut binds = Vec::with_capacity(fields.len() + key_binds.len() + 1);
+    binds.push(*value);
+    for (column, _, value) in changed {
+        sql.push_str(", ");
+        sql.push_str(column);
+        sql.push_str(" = ?");
+        binds.push(*value);
+    }
+    if let Some(now) = &updated_ms {
+        sql.push_str(", updated_ms = ?");
+        binds.push(now);
+    }
+    sql.push_str(" WHERE ");
+    sql.push_str(key);
+    binds.extend_from_slice(key_binds);
+    tx.prepare_cached(&sql)?.execute(binds.as_slice())?;
+    Ok(())
+}
+
 /// Returns whether the attachment changed the message's search inputs.
 fn upsert_attachment_tx(
     tx: &Transaction<'_>,
@@ -1172,39 +1197,30 @@ fn upsert_attachment_tx(
         let final_w = old_w.or(att.width);
         let final_h = old_h.or(att.height);
 
-        let changed = final_q != old_q
-            || final_blob != old_blob.as_deref()
-            || final_thumb != old_thumb.as_deref()
-            || final_fname != old_fname.as_deref()
-            || final_dur != old_dur
-            || final_w != old_w
-            || final_h != old_h;
-
-        if changed {
-            let mut stmt = tx.prepare_cached(
-                "UPDATE message_attachments SET
-                   quality = ?3,
-                   blob_sha256 = ?4,
-                   thumb_sha256 = ?5,
-                   filename = ?6,
-                   duration_ms = ?7,
-                   width = ?8,
-                   height = ?9
-                 WHERE message_id = ?1 AND slot = ?2",
-            )?;
-            stmt.execute(params![
-                message_id,
-                att.slot,
-                final_q,
-                final_blob,
-                final_thumb,
-                final_fname,
-                final_dur,
-                final_w,
-                final_h
-            ])?;
-        }
-        Ok(final_blob != old_blob.as_deref() || final_fname != old_fname.as_deref())
+        let blob_changed = final_blob != old_blob.as_deref();
+        let filename_changed = final_fname != old_fname.as_deref();
+        let fields: [ColumnChange<'_>; 7] = [
+            ("quality", final_q != old_q, &final_q),
+            ("blob_sha256", blob_changed, &final_blob),
+            (
+                "thumb_sha256",
+                final_thumb != old_thumb.as_deref(),
+                &final_thumb,
+            ),
+            ("filename", filename_changed, &final_fname),
+            ("duration_ms", final_dur != old_dur, &final_dur),
+            ("width", final_w != old_w, &final_w),
+            ("height", final_h != old_h, &final_h),
+        ];
+        update_changed_columns(
+            tx,
+            "message_attachments",
+            &fields,
+            "message_id = ? AND slot = ?",
+            &[&message_id, &att.slot],
+            None,
+        )?;
+        Ok(blob_changed || filename_changed)
     } else {
         let mut stmt = tx.prepare_cached(
             "INSERT INTO message_attachments (
