@@ -18,6 +18,8 @@ use super::*;
 use crate::articles::fetch::{ArticleRequestGate, FetchSelection, SCHEDULED_CAPTURE_LIMIT};
 
 const MIN_ARTICLE_CAPTURE_INTERVAL: Duration = Duration::from_secs(60);
+const FETCH_ARTICLES_JOB: &str = "fetch-articles";
+const REFILL_ARTICLE_IMAGES_JOB: &str = "refill-article-images";
 
 #[derive(Debug, Clone, Default, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -281,13 +283,14 @@ pub(super) fn spawn_background_maintenance(state: &Arc<WebState>) {
                 tokio::time::sleep_until(next).await;
                 // Base each round on the actual tick, not on a backlog of missed ticks.
                 next = tokio::time::Instant::now() + period;
-                if let Some(started) = st.maintenance.try_start("fetch-articles") {
+                if let Some(started) = st.maintenance.try_start(FETCH_ARTICLES_JOB) {
                     let (changed, err) =
                         match run_fetch_articles_job(&st, FetchSelection::ScheduledCapture).await {
                             Ok(rep) => report_article_round("article-capture", rep),
                             Err(e) => (false, Some(format!("article capture: {e:#}"))),
                         };
-                    MaintenanceRegistry::finish(&st, "fetch-articles", started, changed, err).await;
+                    MaintenanceRegistry::finish(&st, FETCH_ARTICLES_JOB, started, changed, err)
+                        .await;
                     let now = tokio::time::Instant::now();
                     if next <= now {
                         next = now + period;
@@ -302,13 +305,20 @@ pub(super) fn spawn_background_maintenance(state: &Arc<WebState>) {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(interval).await;
-                if let Some(started) = st.maintenance.try_start("fetch-articles") {
+                if let Some(started) = st.maintenance.try_start(REFILL_ARTICLE_IMAGES_JOB) {
                     let (changed, err) =
                         match run_fetch_articles_job(&st, FetchSelection::RefillNext).await {
                             Ok(rep) => report_article_round("article-refill", rep),
                             Err(e) => (false, Some(format!("article image refill: {e:#}"))),
                         };
-                    MaintenanceRegistry::finish(&st, "fetch-articles", started, changed, err).await;
+                    MaintenanceRegistry::finish(
+                        &st,
+                        REFILL_ARTICLE_IMAGES_JOB,
+                        started,
+                        changed,
+                        err,
+                    )
+                    .await;
                 }
             }
         });
@@ -540,13 +550,13 @@ pub(super) async fn api_admin_fetch_articles(
     State(st): State<Arc<WebState>>,
     AxumQuery(q): AxumQuery<FetchArticlesQuery>,
 ) -> Response {
-    let selection = match q.partial_id.as_deref().map(str::parse::<i64>).transpose() {
-        Ok(Some(id)) => FetchSelection::RefillArticle(id),
-        Ok(None) => FetchSelection::Pending,
+    let (selection, job_name) = match q.partial_id.as_deref().map(str::parse::<i64>).transpose() {
+        Ok(Some(id)) => (FetchSelection::RefillArticle(id), REFILL_ARTICLE_IMAGES_JOB),
+        Ok(None) => (FetchSelection::Pending, FETCH_ARTICLES_JOB),
         Err(_) => return (StatusCode::BAD_REQUEST, "invalid partial_id").into_response(),
     };
-    let Some(started) = st.maintenance.try_start("fetch-articles") else {
-        return (StatusCode::CONFLICT, "fetch-articles already running").into_response();
+    let Some(started) = st.maintenance.try_start(job_name) else {
+        return (StatusCode::CONFLICT, format!("{job_name} already running")).into_response();
     };
     if q.job.is_async() {
         let st_bg = Arc::clone(&st);
@@ -555,29 +565,22 @@ pub(super) async fn api_admin_fetch_articles(
                 Ok(rep) => (rep.attempted > 0, None),
                 Err(e) => (false, Some(format!("{e:#}"))),
             };
-            MaintenanceRegistry::finish(&st_bg, "fetch-articles", started, changed, err).await;
+            MaintenanceRegistry::finish(&st_bg, job_name, started, changed, err).await;
         });
         return (
             StatusCode::ACCEPTED,
-            Json(serde_json::json!({ "accepted": true, "job": "fetch-articles" })),
+            Json(serde_json::json!({ "accepted": true, "job": job_name })),
         )
             .into_response();
     }
     match run_fetch_articles_job(&st, selection).await {
         Ok(rep) => {
-            MaintenanceRegistry::finish(&st, "fetch-articles", started, rep.attempted > 0, None)
-                .await;
+            MaintenanceRegistry::finish(&st, job_name, started, rep.attempted > 0, None).await;
             Json(rep).into_response()
         }
         Err(e) => {
-            MaintenanceRegistry::finish(
-                &st,
-                "fetch-articles",
-                started,
-                false,
-                Some(format!("{e:#}")),
-            )
-            .await;
+            MaintenanceRegistry::finish(&st, job_name, started, false, Some(format!("{e:#}")))
+                .await;
             err_resp(e)
         }
     }
@@ -668,5 +671,19 @@ pub(super) async fn api_admin_enrich(
                 .await;
             err_resp(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_and_image_refill_use_independent_job_locks() {
+        let registry = MaintenanceRegistry::default();
+        assert!(registry.try_start(FETCH_ARTICLES_JOB).is_some());
+        assert!(registry.try_start(FETCH_ARTICLES_JOB).is_none());
+        assert!(registry.try_start(REFILL_ARTICLE_IMAGES_JOB).is_some());
+        assert!(registry.try_start(REFILL_ARTICLE_IMAGES_JOB).is_none());
     }
 }
