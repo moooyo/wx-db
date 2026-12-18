@@ -15,7 +15,7 @@
 //! Owner-only (`WX_DB_API_TOKEN`) endpoints under `/api/admin/maintenance/*` support `?async=1`
 //! (`202 Accepted`) for reverse-proxy-safe background execution, or synchronous JSON reports when omitted.
 use super::*;
-use crate::articles::fetch::FetchSelection;
+use crate::articles::fetch::{ArticleRequestGate, FetchSelection};
 
 #[derive(Debug, Clone, Default, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -29,6 +29,7 @@ pub(super) struct MaintenanceJobState {
 #[derive(Default)]
 pub(super) struct MaintenanceRegistry {
     jobs: Mutex<HashMap<String, MaintenanceJobState>>,
+    article_requests: Arc<ArticleRequestGate>,
 }
 
 impl MaintenanceRegistry {
@@ -47,6 +48,7 @@ impl MaintenanceRegistry {
         }
         Self {
             jobs: Mutex::new(map),
+            ..Self::default()
         }
     }
 
@@ -145,9 +147,16 @@ async fn run_fetch_articles_job(
     selection: FetchSelection,
 ) -> Result<crate::articles::fetch::FetchReport> {
     let root = st.paths.root().to_path_buf();
-    let policy = crate::articles::fetch::FetchPolicy::default();
+    let policy = crate::articles::fetch::FetchPolicy {
+        request_gate: Arc::clone(&st.maintenance.article_requests),
+        ..Default::default()
+    };
     let wa = st.write_actor.clone();
-    let limit = if matches!(selection, FetchSelection::Pending) { 50 } else { 1 };
+    let limit = match selection {
+        FetchSelection::Pending => 50,
+        FetchSelection::ScheduledCapture => 10,
+        _ => 1,
+    };
     let rep = crate::articles::fetch::fetch_pending_with_commit(
         &root,
         &policy,
@@ -233,20 +242,46 @@ async fn run_enrich_job(st: &Arc<WebState>, endpoint: &str) -> Result<(serde_jso
     Ok((serde_json::Value::Object(reports), any_enriched))
 }
 
+fn report_article_round(
+    name: &str,
+    report: crate::articles::fetch::FetchReport,
+) -> (bool, Option<String>) {
+    if report.attempted == 0 {
+        return (false, None);
+    }
+    let notice = if report.blocked > 0 {
+        Some("article source returned a verification challenge; review before resuming".into())
+    } else if report.rate_limited > 0 {
+        Some("article source returned HTTP 429; honoring Retry-After".into())
+    } else {
+        None
+    };
+    let changed =
+        report.completed + report.partial + report.blocked + report.deleted + report.failed > 0;
+    if changed || report.rate_limited > 0 || report.budget_exhausted {
+        eprintln!(
+            "[{name}] attempted={} complete={} partial={} failed={} deleted={} blocked={} rate_limited={} budget_exhausted={} bytes={} elapsed_ms={}",
+            report.attempted, report.completed, report.partial, report.failed, report.deleted,
+            report.blocked, report.rate_limited, report.budget_exhausted, report.downloaded_bytes, report.elapsed_ms,
+        );
+    }
+    (changed, notice)
+}
+
 /// Spawn optional in-process single-writer background maintenance loops when configured via env vars.
 pub(super) fn spawn_background_maintenance(state: &Arc<WebState>) {
     if let Some(interval) = env_interval_secs("WX_DB_AUTO_FETCH_ARTICLES_SECS") {
         let st = Arc::clone(state);
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(interval);
-            tick.tick().await;
+            // Do not catch up missed ticks, including a round delayed by image refill.
             loop {
-                tick.tick().await;
+                tokio::time::sleep(interval.max(Duration::from_secs(900))).await;
                 if let Some(started) = st.maintenance.try_start("fetch-articles") {
-                    let (changed, err) = match run_fetch_articles_job(&st, FetchSelection::Pending).await {
-                        Ok(rep) => (rep.attempted > 0, None),
-                        Err(e) => (false, Some(format!("{e:#}"))),
-                    };
+                    let (changed, err) =
+                        match run_fetch_articles_job(&st, FetchSelection::ScheduledCapture).await {
+                            Ok(rep) => report_article_round("article-capture", rep),
+                            Err(e) => (false, Some(format!("article capture: {e:#}"))),
+                        };
                     MaintenanceRegistry::finish(&st, "fetch-articles", started, changed, err).await;
                 }
             }
@@ -259,14 +294,11 @@ pub(super) fn spawn_background_maintenance(state: &Arc<WebState>) {
             loop {
                 tokio::time::sleep(interval).await;
                 if let Some(started) = st.maintenance.try_start("fetch-articles") {
-                    let (changed, err) = match run_fetch_articles_job(&st, FetchSelection::RefillNext).await {
-                        Ok(rep) if rep.attempted == 0 => (false, None),
-                        Ok(rep) => {
-                            eprintln!("[article-refill] complete={} partial={} failed={}", rep.completed, rep.partial, rep.failed);
-                            (true, None)
-                        }
-                        Err(e) => (false, Some(format!("article image refill: {e:#}"))),
-                    };
+                    let (changed, err) =
+                        match run_fetch_articles_job(&st, FetchSelection::RefillNext).await {
+                            Ok(rep) => report_article_round("article-refill", rep),
+                            Err(e) => (false, Some(format!("article image refill: {e:#}"))),
+                        };
                     MaintenanceRegistry::finish(&st, "fetch-articles", started, changed, err).await;
                 }
             }

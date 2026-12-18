@@ -7,24 +7,25 @@ use std::{
 };
 
 use anyhow::{anyhow, Context, Result};
-use futures_util::stream::{self, StreamExt};
-use reqwest::Client;
 use serde::Serialize;
+use tokio::time::Instant;
+#[cfg(test)]
 use url::Url;
+
+mod network;
+pub use network::ArticleRequestGate;
+use network::{ArticleHttp, DownloadStats, FetchErr, RequestKind};
 
 use crate::{
     articles::extract::{self, DocumentKind},
     db::{ArchiveDb, ArchivePaths, ArticleInput, IngestRecord},
     media_http::is_valid_raster_image,
-    net_guard::{self, BoundedReadError},
     objects, search,
 };
 
 const MAX_HTML_BYTES: usize = extract::MAX_INPUT_BYTES;
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
-const MAX_REDIRECTS: usize = 5;
-const IMAGE_FETCH_CONCURRENCY: usize = 5;
-const SCHEDULED_IMAGE_DELAY: Duration = Duration::from_secs(2);
+const SCHEDULED_NETWORK_BUDGET: Duration = Duration::from_secs(4 * 60);
 
 const DEFAULT_ALLOWED_HOSTS: &[&str] = &["mp.weixin.qq.com", "mmbiz.qpic.cn", "mmbiz.qlogo.cn"];
 
@@ -37,6 +38,7 @@ pub struct FetchPolicy {
     pub max_delay_ms: u64,
     pub page_timeout: Duration,
     pub image_timeout: Duration,
+    pub request_gate: Arc<ArticleRequestGate>,
 }
 
 impl Default for FetchPolicy {
@@ -52,6 +54,7 @@ impl Default for FetchPolicy {
             max_delay_ms: 5_000,
             page_timeout: Duration::from_secs(30),
             image_timeout: Duration::from_secs(20),
+            request_gate: Arc::default(),
         }
     }
 }
@@ -74,11 +77,18 @@ pub struct FetchReport {
     pub blocked: usize,
     pub deleted: usize,
     pub failed: usize,
+    pub rate_limited: usize,
+    pub budget_exhausted: bool,
+    pub source_paused: bool,
+    pub downloaded_bytes: u64,
+    pub elapsed_ms: u64,
 }
 
 #[cfg(test)]
 #[test]
 fn extended_hosts_are_allowed_only_for_article_images() {
+    use crate::net_guard;
+
     let policy = FetchPolicy::default();
     let images = policy.image_hosts();
     for url in [
@@ -147,31 +157,83 @@ struct FetchBatchOutcome {
 enum FetchOneError {
     Transient,
     Permanent,
+    Budget,
+    Paused,
 }
 
-enum FetchErr {
-    Oversize,
-    Other,
+impl From<FetchErr> for FetchOneError {
+    fn from(error: FetchErr) -> Self {
+        match error {
+            FetchErr::Oversize => Self::Permanent,
+            FetchErr::Other => Self::Transient,
+            FetchErr::Budget => Self::Budget,
+            FetchErr::Paused => Self::Paused,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 pub enum FetchSelection {
     Pending,
+    ScheduledCapture,
     RefillNext,
     RefillArticle(i64),
 }
 
 impl FetchSelection {
     fn archived_only(self) -> bool {
-        !matches!(self, Self::Pending)
+        matches!(self, Self::RefillNext | Self::RefillArticle(_))
     }
 }
 
-fn query_pending_rows(db: &ArchiveDb, limit: usize, selection: FetchSelection) -> Result<Vec<PendingRow>> {
+fn query_pending_rows(
+    db: &ArchiveDb,
+    limit: usize,
+    selection: FetchSelection,
+) -> Result<Vec<PendingRow>> {
+    const COLUMNS: &str = "a.id, COALESCE(fs.attempts, 0), a.canonical_key, a.publisher_id,
+        a.publisher_name, a.canonical_url, a.capture_state, a.html_sha256";
     let now = crate::db::now_ms();
-    // Keep scheduled refills in their own queue, honoring the existing attempt cap and backoff.
-    let (clause, binds) = match selection {
-        FetchSelection::Pending => (
+    let select = |clause: &str, binds: Vec<i64>| {
+        (
+            format!(
+                "SELECT {COLUMNS}
+                 FROM articles a LEFT JOIN article_fetch_state fs ON fs.article_id = a.id {clause}"
+            ),
+            binds,
+        )
+    };
+    let (sql, binds) = match selection {
+        FetchSelection::ScheduledCapture => {
+            let limit = limit.min(10) as i64;
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
+            // Reserve two places for recent publication timestamps, then fill every spare
+            // place with the oldest pending rows. The recent IDs cannot appear twice.
+            let sql = format!(
+                "WITH recent AS MATERIALIZED (
+                     SELECT id FROM articles
+                     WHERE capture_state = 'pending' AND published_ts BETWEEN ?1 AND ?2
+                     ORDER BY published_ts DESC, id LIMIT ?3
+                 ), oldest AS (
+                     SELECT id FROM articles
+                     WHERE capture_state = 'pending' AND id NOT IN (SELECT id FROM recent)
+                     ORDER BY updated_ms, id LIMIT (?4 - (SELECT COUNT(*) FROM recent))
+                 ), chosen AS MATERIALIZED (
+                     SELECT id, 1 AS recent FROM recent
+                     UNION ALL SELECT id, 0 AS recent FROM oldest
+                 )
+                 SELECT {COLUMNS}
+                 FROM chosen c JOIN articles a ON a.id = c.id
+                 LEFT JOIN article_fetch_state fs ON fs.article_id = a.id
+                 ORDER BY c.recent DESC, CASE WHEN c.recent THEN a.published_ts END DESC,
+                          CASE WHEN NOT c.recent THEN a.updated_ms END, a.id"
+            );
+            let now = now / 1000;
+            (sql, vec![now - 7 * 24 * 60 * 60, now, limit.min(2), limit])
+        }
+        FetchSelection::Pending => select(
             "WHERE a.capture_state IN ('pending', 'partial', 'failed', 'blocked')
                AND (a.capture_state = 'pending' OR (
                    COALESCE(fs.attempts, 0) < ?1 AND COALESCE(fs.next_retry_ms, 0) <= ?2
@@ -182,22 +244,18 @@ fn query_pending_rows(db: &ArchiveDb, limit: usize, selection: FetchSelection) -
              LIMIT ?3",
             vec![MAX_ARTICLE_FETCH_ATTEMPTS, now, limit as i64],
         ),
-        FetchSelection::RefillNext => (
+        FetchSelection::RefillNext => select(
             "WHERE a.capture_state = 'partial' AND a.html_sha256 IS NOT NULL
                AND COALESCE(fs.attempts, 0) < ?1 AND COALESCE(fs.next_retry_ms, 0) <= ?2
              ORDER BY a.updated_ms, a.id LIMIT 1",
             vec![MAX_ARTICLE_FETCH_ATTEMPTS, now],
         ),
-        FetchSelection::RefillArticle(id) => (
+        FetchSelection::RefillArticle(id) => select(
             "WHERE a.id = ?1 AND a.capture_state = 'partial' AND a.html_sha256 IS NOT NULL",
             vec![id],
         ),
     };
-    let mut stmt = db.conn().prepare(&format!(
-        "SELECT a.id, COALESCE(fs.attempts, 0), a.canonical_key, a.publisher_id,
-                a.publisher_name, a.canonical_url, a.capture_state, a.html_sha256
-         FROM articles a LEFT JOIN article_fetch_state fs ON fs.article_id = a.id {clause}"
-    ))?;
+    let mut stmt = db.conn().prepare(&sql)?;
     let mut collected = stmt
         .query_map(
             rusqlite::params_from_iter(binds),
@@ -220,6 +278,66 @@ fn query_pending_rows(db: &ArchiveDb, limit: usize, selection: FetchSelection) -
         row.assets = db.article_assets_map(row.id)?;
     }
     Ok(collected)
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    #[test]
+    fn scheduled_capture_reserves_places_and_fills_unused_capacity() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = ArchiveDb::init(tmp.path(), "test")?;
+        let now = crate::db::now_ms() / 1000;
+        let recently_published = Some(now - 60);
+        let old = Some(now - 8 * 24 * 60 * 60);
+        let future = Some(now + 600);
+        let insert = |id: i64, updated_ms: i64, published_ts: Option<i64>, state: &str| {
+            db.conn().execute(
+                "INSERT INTO articles (id, canonical_key, publisher_id, canonical_url,
+                                        published_ts, capture_state, updated_ms)
+                 VALUES (?1, 'test:' || ?1, 'publisher', 'https://example.test/article', ?2, ?3, ?4)",
+                rusqlite::params![id, published_ts, state, updated_ms],
+            )
+        };
+        for id in 1..=12 {
+            insert(id, (id + 1) / 2, old, "pending")?;
+        }
+        // A recent row that also sorts first by updated_ms must occupy just one place.
+        insert(13, 0, recently_published, "pending")?;
+        insert(14, 14, Some(now - 30), "pending")?;
+        insert(15, 15, Some(now - 90), "pending")?;
+        insert(16, 16, future, "pending")?;
+        insert(17, 17, None, "pending")?;
+        insert(18, -1, recently_published, "partial")?;
+        insert(19, -1, recently_published, "failed")?;
+        insert(20, -1, recently_published, "blocked")?;
+
+        let ids = |limit| -> Result<Vec<i64>> {
+            Ok(
+                query_pending_rows(&db, limit, FetchSelection::ScheduledCapture)?
+                    .into_iter()
+                    .map(|row| row.id)
+                    .collect(),
+            )
+        };
+        assert_eq!(ids(100)?, vec![14, 13, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(ids(1)?, vec![14]);
+        assert!(ids(0)?.is_empty());
+
+        db.conn().execute(
+            "UPDATE articles SET capture_state = 'complete' WHERE id IN (13, 14)",
+            [],
+        )?;
+        assert_eq!(ids(10)?, vec![15, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
+        db.conn().execute(
+            "UPDATE articles SET capture_state = 'complete' WHERE id <= 15 AND capture_state = 'pending'",
+            [],
+        )?;
+        assert_eq!(ids(10)?, vec![16, 17]);
+        Ok(())
+    }
 }
 
 /// Three-phase article fetcher accepting an async commit callback so long-running `wx-server`
@@ -315,17 +433,26 @@ async fn execute_fetch_batch(
     rows: Vec<PendingRow>,
     selection: FetchSelection,
 ) -> Result<FetchBatchOutcome> {
-    let client = build_client(&policy.allowed_hosts, policy.allow_private_ips)?;
-    let image_hosts = policy.image_hosts();
-    let image_client = build_client(&image_hosts, policy.allow_private_ips)?;
+    let started = Instant::now();
+    let deadline = matches!(
+        selection,
+        FetchSelection::ScheduledCapture | FetchSelection::RefillNext
+    )
+    .then_some(started + SCHEDULED_NETWORK_BUDGET);
+    let http = ArticleHttp::new(policy, deadline)?;
     let tracker = Arc::new(Mutex::new(objects::BatchSyncTracker::new()));
     let mut report = FetchReport::default();
+    let mut downloads = DownloadStats::default();
     let mut batch_records: Vec<IngestRecord> = Vec::with_capacity(rows.len());
     let mut backoff_updates: Vec<(i64, Option<(String, i64)>)> = Vec::with_capacity(rows.len());
     let mut has_searchable_changes = false;
     let mut fetched_html_any = false;
 
     for row in rows {
+        if http.budget_exhausted() {
+            downloads.budget_exhausted = true;
+            break;
+        }
         let has_local_html = if row.capture_state == "partial" {
             if let Some(sha) = &row.html_sha256 {
                 match objects::object_path(paths, sha) {
@@ -339,7 +466,7 @@ async fn execute_fetch_batch(
             false
         };
 
-        if !has_local_html {
+        if matches!(selection, FetchSelection::Pending) && !has_local_html {
             if fetched_html_any && policy.max_delay_ms > 0 {
                 let span = policy.max_delay_ms.saturating_sub(policy.min_delay_ms);
                 let jitter = if span > 0 {
@@ -356,15 +483,23 @@ async fn execute_fetch_batch(
         match fetch_one(
             paths,
             &tracker,
-            (&client, &policy.allowed_hosts),
-            (&image_client, &image_hosts),
+            &http,
             policy,
             &row,
             selection,
+            &mut downloads,
         )
         .await
         {
             Ok((state, record)) => {
+                let blocked = state == "blocked";
+                if state == "partial"
+                    && row.capture_state == "partial"
+                    && (downloads.budget_exhausted || downloads.paused)
+                    && matches!(&record, IngestRecord::Article(article) if article.assets == row.assets)
+                {
+                    break;
+                }
                 match state.as_str() {
                     "complete" => {
                         report.completed += 1;
@@ -378,7 +513,9 @@ async fn execute_fetch_batch(
                     "partial" => {
                         report.partial += 1;
                         has_searchable_changes = true;
-                        backoff_updates.push((row.id, Some((state, row.attempts + 1))));
+                        if !downloads.budget_exhausted && !downloads.paused {
+                            backoff_updates.push((row.id, Some((state, row.attempts + 1))));
+                        }
                     }
                     "blocked" => {
                         report.blocked += 1;
@@ -390,7 +527,11 @@ async fn execute_fetch_batch(
                     }
                 }
                 batch_records.push(record);
+                if blocked || downloads.budget_exhausted || downloads.paused {
+                    break;
+                }
             }
+            Err(FetchOneError::Budget | FetchOneError::Paused) => break,
             Err(_) if matches!(selection, FetchSelection::RefillArticle(_)) => {
                 anyhow::bail!("could not refill images from the archived article");
             }
@@ -400,6 +541,7 @@ async fn execute_fetch_batch(
                 let attempts = match err {
                     FetchOneError::Permanent => MAX_ARTICLE_FETCH_ATTEMPTS,
                     FetchOneError::Transient => row.attempts + 1,
+                    FetchOneError::Budget | FetchOneError::Paused => unreachable!("handled above"),
                 };
                 backoff_updates.push((row.id, Some(("partial".into(), attempts))));
                 report.failed += 1;
@@ -408,6 +550,7 @@ async fn execute_fetch_batch(
                 let next_attempts = match err {
                     FetchOneError::Permanent => MAX_ARTICLE_FETCH_ATTEMPTS,
                     FetchOneError::Transient => row.attempts + 1,
+                    FetchOneError::Budget | FetchOneError::Paused => unreachable!("handled above"),
                 };
                 batch_records.push(IngestRecord::Article(ArticleInput {
                     canonical_key: row.canonical_key,
@@ -432,6 +575,11 @@ async fn execute_fetch_batch(
     }
 
     let synced_objects = flush_tracker(paths, &tracker).await?;
+    report.rate_limited = downloads.rate_limited;
+    report.budget_exhausted = downloads.budget_exhausted;
+    report.source_paused = downloads.paused || report.blocked > 0;
+    report.downloaded_bytes = downloads.bytes;
+    report.elapsed_ms = started.elapsed().as_millis() as u64;
 
     Ok(FetchBatchOutcome {
         report,
@@ -540,14 +688,13 @@ fn classify_extract_error(err: anyhow::Error) -> FetchOneError {
 async fn fetch_one(
     paths: &ArchivePaths,
     tracker: &Arc<Mutex<objects::BatchSyncTracker>>,
-    page: (&Client, &[String]),
-    image: (&Client, &[String]),
+    http: &ArticleHttp<'_>,
     policy: &FetchPolicy,
     row: &PendingRow,
     selection: FetchSelection,
+    downloads: &mut DownloadStats,
 ) -> std::result::Result<(String, IngestRecord), FetchOneError> {
     let archived_only = selection.archived_only();
-    let scheduled = matches!(selection, FetchSelection::RefillNext);
     // If partial and HTML already exists on disk, reuse saved HTML and retry only missing images!
     let cached_html = if row.capture_state == "partial" {
         if let Some(sha) = &row.html_sha256 {
@@ -562,24 +709,24 @@ async fn fetch_one(
     } else {
         None
     };
-    let (html_bytes, existing_html_sha) = match cached_html {
-        Some((raw, sha)) => (super::mhtml::parse_html_only(&raw).unwrap_or(raw), sha),
+    let (html_bytes, existing_html_sha, page_host) = match cached_html {
+        Some((raw, sha)) => (
+            super::mhtml::parse_html_only(&raw).unwrap_or(raw),
+            sha,
+            None,
+        ),
         None if archived_only => return Err(FetchOneError::Permanent),
         None => {
-            let bytes = fetch_bounded(
-                page.0,
-                page.1,
-                policy.allow_private_ips,
-                &row.canonical_url,
-                MAX_HTML_BYTES,
-                policy.page_timeout,
-            )
-            .await
-            .map_err(|e| match e {
-                FetchErr::Oversize => FetchOneError::Permanent,
-                FetchErr::Other => FetchOneError::Transient,
-            })?;
-            (bytes, None)
+            let page = http
+                .fetch(
+                    RequestKind::Page,
+                    &row.canonical_url,
+                    MAX_HTML_BYTES,
+                    policy.page_timeout,
+                    downloads,
+                )
+                .await?;
+            (page.bytes, None, Some(page.host))
         }
     };
 
@@ -593,6 +740,17 @@ async fn fetch_one(
     {
         return Err(FetchOneError::Permanent);
     }
+    let page_challenged = doc.kind == DocumentKind::Challenge
+        || (matches!(
+            doc.kind,
+            DocumentKind::UnsupportedTemplate
+                | DocumentKind::Unrelated
+                | DocumentKind::PaywallPreview
+        ) && std::str::from_utf8(&html_bytes)
+            .is_ok_and(|html| html.contains("wappoc_appmsgcaptcha") || html.contains("环境异常")));
+    if let (true, Some(host)) = (page_challenged, page_host.as_deref()) {
+        policy.request_gate.pause_challenge(host);
+    }
     let mut assets = row.assets.clone();
 
     let (capture_state, body_text, html_sha) = match doc.kind {
@@ -601,13 +759,7 @@ async fn fetch_one(
         DocumentKind::PaywallPreview
         | DocumentKind::UnsupportedTemplate
         | DocumentKind::Unrelated => {
-            let html_str = String::from_utf8_lossy(&html_bytes);
-            let st = if html_str.contains("wappoc_appmsgcaptcha") || html_str.contains("环境异常")
-            {
-                "blocked"
-            } else {
-                "failed"
-            };
+            let st = if page_challenged { "blocked" } else { "failed" };
             (st.to_string(), String::new(), row.html_sha256.clone())
         }
         DocumentKind::RichText | DocumentKind::ShortText | DocumentKind::Gallery => {
@@ -635,43 +787,28 @@ async fn fetch_one(
             }
 
             let mut missing_any = false;
-            if !missing_urls.is_empty() {
-                let mut img_stream = stream::iter(missing_urls.into_iter().enumerate())
-                    .map(|(index, url)| async move {
-                        if scheduled && index > 0 {
-                            tokio::time::sleep(SCHEDULED_IMAGE_DELAY).await;
-                        }
-                        match fetch_bounded(
-                            image.0,
-                            image.1,
-                            policy.allow_private_ips,
-                            &url,
-                            MAX_IMAGE_BYTES,
-                            policy.image_timeout,
-                        )
-                        .await
-                        {
-                            Ok(img_bytes) if is_valid_raster_image(&img_bytes) => {
-                                let sha = stage_blob(paths, tracker, img_bytes).await?;
-                                Ok::<(String, Option<String>), anyhow::Error>((url, Some(sha)))
-                            }
-                            _ => Ok((url, None)),
-                        }
-                    })
-                    .buffer_unordered(if scheduled { 1 } else { IMAGE_FETCH_CONCURRENCY });
-
-                while let Some(res) = img_stream.next().await {
-                    match res {
-                        Ok((url, Some(sha))) => {
-                            assets.insert(url, sha);
-                        }
-                        Ok((_, None)) => {
-                            missing_any = true;
-                        }
-                        Err(_) => {
-                            return Err(FetchOneError::Transient);
-                        }
+            for url in missing_urls {
+                match http
+                    .fetch(
+                        RequestKind::Image,
+                        &url,
+                        MAX_IMAGE_BYTES,
+                        policy.image_timeout,
+                        downloads,
+                    )
+                    .await
+                {
+                    Ok(image) if is_valid_raster_image(&image.bytes) => {
+                        let sha = stage_blob(paths, tracker, image.bytes)
+                            .await
+                            .map_err(|_| FetchOneError::Transient)?;
+                        assets.insert(url, sha);
                     }
+                    Err(FetchErr::Budget | FetchErr::Paused) => {
+                        missing_any = true;
+                        break;
+                    }
+                    _ => missing_any = true,
                 }
             }
 
@@ -702,48 +839,4 @@ async fn fetch_one(
     });
 
     Ok((capture_state, record))
-}
-
-fn build_client(allowed_hosts: &[String], allow_private_ips: bool) -> Result<Client> {
-    net_guard::build_allowlisted_client(
-        allowed_hosts.to_vec(),
-        allow_private_ips,
-        MAX_REDIRECTS,
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        None,
-    )
-}
-
-async fn fetch_bounded(
-    client: &Client,
-    allowed_hosts: &[String],
-    allow_private_ips: bool,
-    raw_url: &str,
-    max_bytes: usize,
-    timeout: Duration,
-) -> std::result::Result<Vec<u8>, FetchErr> {
-    let parsed = Url::parse(raw_url).map_err(|_| FetchErr::Other)?;
-    net_guard::validate_target_url(&parsed, allowed_hosts, allow_private_ips)
-        .map_err(|_| FetchErr::Other)?;
-
-    let resp = client
-        .get(parsed)
-        .header(
-            "Accept",
-            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        )
-        .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-        .timeout(timeout)
-        .send()
-        .await
-        .map_err(|_| FetchErr::Other)?;
-    if !resp.status().is_success() {
-        return Err(FetchErr::Other);
-    }
-    net_guard::read_bounded_body(resp, max_bytes)
-        .await
-        .map_err(|e| match e {
-            BoundedReadError::Oversize => FetchErr::Oversize,
-            BoundedReadError::Transport => FetchErr::Other,
-        })
 }

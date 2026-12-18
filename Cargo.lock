@@ -3624,6 +3624,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
+ "httpdate",
  "image",
  "quick-xml",
  "regex",

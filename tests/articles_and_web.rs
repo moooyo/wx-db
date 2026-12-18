@@ -246,7 +246,7 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
             title: None,
             author: None,
             published_ts: Some(1_700_000_001),
-            canonical_url: format!("{base}/article-captcha"),
+            canonical_url: format!("http://localhost:{}/article-captcha", addr.port()),
             capture_state: "pending".into(),
             html_sha256: None,
             body_text: String::new(),
@@ -304,8 +304,13 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
         }),
     ])?;
 
+    // Ensure the same-source challenge is the last ordinary fetch in this fixture.
+    db.conn().execute_batch(
+        "UPDATE articles SET updated_ms = CASE canonical_key
+             WHEN 'mp:test:1:1' THEN 1 WHEN 'mp:test:3:1' THEN 2 ELSE 3 END;",
+    )?;
     let policy = FetchPolicy {
-        allowed_hosts: vec!["127.0.0.1".into()],
+        allowed_hosts: vec!["127.0.0.1".into(), "localhost".into()],
         allow_private_ips: true,
         min_delay_ms: 0,
         max_delay_ms: 0,
@@ -2233,4 +2238,3 @@ async fn p0_snapshot_stream_fts5_without_tantivy_and_tantivy_filter_only() -> Re
 
     Ok(())
 }
-
