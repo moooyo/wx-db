@@ -13,7 +13,7 @@ use body::{
 };
 use preflight::preflight_check;
 
-pub const PARSER_VERSION: &str = "wechat_static_html_v1";
+pub const PARSER_VERSION: &str = "wechat_static_html_v2";
 pub const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_DOM_NODES: usize = 32_768;
 pub const MAX_DOM_DEPTH: usize = 128;
@@ -43,6 +43,8 @@ pub struct Document {
     pub byline: Option<Byline>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) challenge_evidence: Option<ChallengeEvidence>,
     pub hints: Hints,
     pub nodes: Vec<ContentNode>,
     pub images: Vec<Illustration>,
@@ -60,6 +62,27 @@ pub enum DocumentKind {
     Challenge,
     UnsupportedTemplate,
     Unrelated,
+}
+
+/// Strong signals, safe to report without including response text or URLs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ChallengeEvidence {
+    VerificationForm,
+    VerificationImage,
+    VerificationPrompt,
+    NoticePrompt,
+}
+
+impl ChallengeEvidence {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::VerificationForm => "verification_form",
+            Self::VerificationImage => "verification_image",
+            Self::VerificationPrompt => "verification_prompt",
+            Self::NoticePrompt => "notice_prompt",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,7 +243,7 @@ pub fn extract(raw: &[u8]) -> Result<Document> {
         .or_else(|| state.hints.page_title.clone());
     let byline = (!scan.byline.is_empty()).then(|| scan.byline.clone());
 
-    let blocked_by_notice = scan.challenge_detected || scan.notice_text.is_some();
+    let blocked_by_notice = scan.challenge_evidence.is_some() || scan.notice_text.is_some();
     if !blocked_by_notice {
         if let Some((body_node, body_source, is_gallery)) = scan.body {
             state.hints.body_source = Some(body_source.into());
@@ -268,6 +291,7 @@ pub fn extract(raw: &[u8]) -> Result<Document> {
         title,
         byline,
         notice,
+        challenge_evidence: scan.challenge_evidence,
         hints: state.hints,
         nodes: state.nodes,
         images: state.images,
@@ -389,7 +413,7 @@ struct Scan<'a> {
     body: Option<(TreeNode<'a>, &'static str, bool)>,
     gallery_caption: Option<String>,
     paywall_detected: bool,
-    challenge_detected: bool,
+    challenge_evidence: Option<ChallengeEvidence>,
     notice_text: Option<String>,
     wechat_shell: bool,
     media_template: bool,
@@ -402,7 +426,7 @@ fn scan_document<'a>(root: TreeNode<'a>, state: &mut State) -> Scan<'a> {
         body: None,
         gallery_caption: None,
         paywall_detected: false,
-        challenge_detected: false,
+        challenge_evidence: None,
         notice_text: None,
         wechat_shell: false,
         media_template: false,
@@ -468,13 +492,14 @@ fn scan_document<'a>(root: TreeNode<'a>, state: &mut State) -> Scan<'a> {
             if is_paywall_el(el, id, classes.paywall) {
                 scan.paywall_detected = true;
             }
-            if is_challenge_el(el, id, classes.challenge) {
-                scan.challenge_detected = true;
+            if scan.challenge_evidence.is_none() {
+                scan.challenge_evidence = challenge_evidence(node, el, id, classes.challenge);
             }
             if is_notice_el(id, classes.notice) && scan.notice_text.is_none() {
                 let txt = collect_plain_text(node, 2048);
                 if txt.as_deref().is_some_and(looks_like_challenge_notice) {
-                    scan.challenge_detected = true;
+                    scan.challenge_evidence
+                        .get_or_insert(ChallengeEvidence::NoticePrompt);
                 }
                 scan.notice_text = txt;
             }
@@ -560,7 +585,7 @@ fn inspect_meta(el: &Element, scan: &mut Scan<'_>, state: &mut State) {
 
 fn classify(scan: &Scan<'_>, state: &mut State) -> (DocumentKind, Completeness, Option<String>) {
     // Structural challenge/notice markers always take precedence over apparent body text.
-    if scan.challenge_detected {
+    if scan.challenge_evidence.is_some() {
         state.push_gap(
             GapKind::ChallengePage,
             "access verification or challenge page",
@@ -795,18 +820,44 @@ fn is_paywall_el(el: &Element, id: &str, class_match: bool) -> bool {
         || el.attr("data-paywall") == Some("1")
 }
 
-fn is_challenge_el(el: &Element, id: &str, class_match: bool) -> bool {
-    class_match
+fn challenge_evidence(
+    node: TreeNode<'_>,
+    el: &Element,
+    id: &str,
+    class_match: bool,
+) -> Option<ChallengeEvidence> {
+    if el.name() == "form" && el.attr("action").is_some_and(is_verification_action) {
+        return Some(ChallengeEvidence::VerificationForm);
+    }
+    let container = class_match
         || matches!(
             id,
             "js_verify" | "seccodeImage" | "js_anti_spam" | "verify_box" | "js_captcha"
-        )
-        || (el.name() == "form"
-            && el.attr("action").is_some_and(|a| {
-                contains_ignore_ascii_case(a, "verify")
-                    || contains_ignore_ascii_case(a, "captcha")
-                    || contains_ignore_ascii_case(a, "antispam")
-            }))
+        );
+    if !container {
+        return None;
+    }
+    if id == "seccodeImage"
+        && el.name() == "img"
+        && matches!(check_url(el.attr("src")), UrlVal::Valid(_))
+    {
+        return Some(ChallengeEvidence::VerificationImage);
+    }
+    // Container IDs and classes alone are not evidence: client-rendered pages ship
+    // empty verification templates next to valid article content.
+    collect_plain_text(node, 2048)
+        .as_deref()
+        .is_some_and(looks_like_challenge_notice)
+        .then_some(ChallengeEvidence::VerificationPrompt)
+}
+
+fn is_verification_action(action: &str) -> bool {
+    let path = action.split(['?', '#']).next().unwrap_or_default().trim();
+    path.split('/').any(|part| {
+        ["verify", "captcha", "antispam", "wappoc_appmsgcaptcha"]
+            .iter()
+            .any(|marker| part.eq_ignore_ascii_case(marker))
+    })
 }
 
 fn is_notice_el(id: &str, class_match: bool) -> bool {

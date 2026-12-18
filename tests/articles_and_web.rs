@@ -67,6 +67,7 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
                             <p>这是一篇用于测试离线固化的完整正文，包含关键内容。</p>
                             <p><img data-src="{img_url}"></p>
                           </div>
+                          <div id="js_verify" hidden></div>
                         </div></body></html>"#
                     )
                 }
@@ -83,6 +84,13 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
                         (StatusCode::SERVICE_UNAVAILABLE, "try later").into_response()
                     }
                 }
+            }),
+        )
+        .route(
+            "/article-unsupported",
+            get(|| async {
+                r#"<!DOCTYPE html><html><body><main>Unknown template</main>
+                <script>const challengeTemplate = "环境异常 wappoc_appmsgcaptcha";</script></body></html>"#
             }),
         )
         .route(
@@ -113,7 +121,7 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
         let _ = axum::serve(listener, mock_app).await;
     });
 
-    // 2. Initialize archive and seed 3 pending articles + 1 image message for enrichment.
+    // 2. Initialize archive and seed pending articles and an image message for enrichment.
     let tmp = tempfile::tempdir()?;
     let mut db = ArchiveDb::init(tmp.path(), "owner")?;
     let (img_sha, img_len) = objects::put_bytes(db.paths(), &png)?;
@@ -271,6 +279,22 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
             ref_msg_key: None,
             ref_item_index: 0,
         }),
+        IngestRecord::Article(ArticleInput {
+            canonical_key: "mp:test:4:1".into(),
+            publisher_id: "gh_desk".into(),
+            publisher_name: None,
+            title: None,
+            author: None,
+            published_ts: Some(1_700_000_003),
+            canonical_url: format!("{base}/article-unsupported"),
+            capture_state: "pending".into(),
+            html_sha256: None,
+            body_text: String::new(),
+            assets: BTreeMap::new(),
+            force: false,
+            ref_msg_key: None,
+            ref_item_index: 0,
+        }),
         IngestRecord::Message(MessageInput {
             msg_key: "srv:room_a:1".into(),
             source_key: None,
@@ -307,7 +331,8 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
     // Ensure the same-source challenge is the last ordinary fetch in this fixture.
     db.conn().execute_batch(
         "UPDATE articles SET updated_ms = CASE canonical_key
-             WHEN 'mp:test:1:1' THEN 1 WHEN 'mp:test:3:1' THEN 2 ELSE 3 END;",
+             WHEN 'mp:test:4:1' THEN 0 WHEN 'mp:test:1:1' THEN 1
+             WHEN 'mp:test:3:1' THEN 2 ELSE 3 END;",
     )?;
     let policy = FetchPolicy {
         allowed_hosts: vec!["127.0.0.1".into(), "localhost".into()],
@@ -317,11 +342,20 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
         ..Default::default()
     };
 
-    // Pass 1: image returns 503 -> article 1 becomes `partial`, article 2 `blocked`, article 3 `deleted`.
+    // The keyword-only response must not pause the host before the valid article is fetched.
     let r1 = fetch::fetch_pending(&mut db, &policy, 10).await?;
     assert_eq!(r1.partial, 1);
     assert_eq!(r1.blocked, 1);
     assert_eq!(r1.deleted, 1);
+    assert_eq!(r1.failed, 1);
+    assert!(r1.source_paused);
+    let (state, html): (String, Option<String>) = db.conn().query_row(
+        "SELECT capture_state, html_sha256 FROM articles WHERE canonical_key = 'mp:test:4:1'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(state, "failed");
+    assert!(html.is_none());
 
     // A scheduled refill skips the ordinary queue and does not request the page again.
     let partial_id: i64 = db.conn().query_row(
@@ -490,7 +524,7 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
         .json()
         .await?;
     assert_eq!(st["messages"], 1);
-    assert_eq!(st["articles_total"], 4); // 3 seeded + 1 url:-keyed MHTML
+    assert_eq!(st["articles_total"], 5); // 4 seeded + 1 url:-keyed MHTML
 
     let blob_resp = client
         .get(format!("http://{web_addr}/blob/{img_sha}"))

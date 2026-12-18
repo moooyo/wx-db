@@ -290,6 +290,37 @@ fn af06_article_discussing_access_prompts_is_not_misclassified() {
 }
 
 #[test]
+fn empty_verification_shell_does_not_hide_valid_article_content() {
+    let html = wechat_page(
+        "",
+        r#"<div id="js_content"><p>Article body remains readable.</p></div>
+           <div id="js_verify" hidden></div>
+           <div class="weui-captcha" style="display: none"><!-- unused --></div>
+           <img id="seccodeImage" src="" hidden>
+           <script>const challengeTemplate = "环境异常 wappoc_appmsgcaptcha";</script>"#,
+    );
+    let doc = extract(&html).unwrap();
+    assert_eq!(doc.kind, DocumentKind::ShortText);
+    assert_eq!(doc.plain_text(), "Article body remains readable.");
+    assert!(!doc.gaps.iter().any(|g| g.kind == GapKind::ChallengePage));
+}
+
+#[test]
+fn explicit_verification_form_still_blocks_even_with_article_markup() {
+    let html = wechat_page(
+        "",
+        r#"<div id="js_content"><p>Article preview.</p></div>
+           <form method="post" action="/access/verify?token=redacted"><input name="code"></form>"#,
+    );
+    let doc = extract(&html).unwrap();
+    assert_eq!(doc.kind, DocumentKind::Challenge);
+    assert!(doc.nodes.is_empty());
+    let encoded = serde_json::to_value(&doc).unwrap();
+    assert_eq!(encoded["challenge_evidence"], "verification_form");
+    assert_eq!(serde_json::from_value::<Document>(encoded).unwrap(), doc);
+}
+
+#[test]
 fn af07_challenge_and_notice_take_precedence_and_never_become_body() {
     let challenge_html = r#"<!DOCTYPE html>
 <html><head><title>Verify</title></head><body>

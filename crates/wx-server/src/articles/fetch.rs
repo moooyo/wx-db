@@ -745,16 +745,31 @@ async fn fetch_one(
     {
         return Err(FetchOneError::Permanent);
     }
-    let page_challenged = doc.kind == DocumentKind::Challenge
-        || (matches!(
+    if let Some(host) = page_host.as_deref() {
+        if let Some(evidence) = doc.challenge_evidence {
+            eprintln!(
+                "[article-classify] result=blocked evidence={} response_bytes={}",
+                evidence.label(),
+                html_bytes.len(),
+            );
+            policy.request_gate.pause_challenge(host);
+        } else if matches!(
             doc.kind,
-            DocumentKind::UnsupportedTemplate
-                | DocumentKind::Unrelated
-                | DocumentKind::PaywallPreview
-        ) && std::str::from_utf8(&html_bytes)
-            .is_ok_and(|html| html.contains("wappoc_appmsgcaptcha") || html.contains("环境异常")));
-    if let (true, Some(host)) = (page_challenged, page_host.as_deref()) {
-        policy.request_gate.pause_challenge(host);
+            DocumentKind::UnsupportedTemplate | DocumentKind::Unrelated | DocumentKind::PaywallPreview
+        ) {
+            let keyword_only = std::str::from_utf8(&html_bytes)
+                .is_ok_and(|html| html.contains("wappoc_appmsgcaptcha") || html.contains("环境异常"));
+            let evidence = if keyword_only {
+                "keyword_only"
+            } else {
+                "no_verification_evidence"
+            };
+            eprintln!(
+                "[article-classify] result=failed document_kind={:?} evidence={evidence} response_bytes={}",
+                doc.kind,
+                html_bytes.len(),
+            );
+        }
     }
     let mut assets = row.assets.clone();
 
@@ -763,10 +778,7 @@ async fn fetch_one(
         DocumentKind::Notice => ("deleted".to_string(), String::new(), row.html_sha256.clone()),
         DocumentKind::PaywallPreview
         | DocumentKind::UnsupportedTemplate
-        | DocumentKind::Unrelated => {
-            let st = if page_challenged { "blocked" } else { "failed" };
-            (st.to_string(), String::new(), row.html_sha256.clone())
-        }
+        | DocumentKind::Unrelated => ("failed".to_string(), String::new(), row.html_sha256.clone()),
         DocumentKind::RichText | DocumentKind::ShortText | DocumentKind::Gallery => {
             let saved_sha = match existing_html_sha {
                 Some(s) => s,
