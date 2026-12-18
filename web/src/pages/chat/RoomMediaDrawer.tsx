@@ -106,6 +106,7 @@ export function RoomMediaDrawer({
   const tabValid = infoTabs.some((t) => t.value === infoTab);
 
   const [memberQ, setMemberQ] = useState('');
+  const [requestedSendersKey, setRequestedSendersKey] = useState<string | null>(null);
   const [mediaSender, setMediaSender] = useState<MediaSenderFilterValue>({
     mode: 'all',
     handle: null,
@@ -158,16 +159,17 @@ export function RoomMediaDrawer({
     visible && roomMetaReady && tabValid && infoTab !== 'members'
       ? `/api/rooms/${encodeURIComponent(roomId)}/media/senders?kind=${infoTab}`
       : null;
+  const loadSenders = sendersKey !== null && sendersKey === requestedSendersKey;
+  useEffect(() => {
+    setRequestedSendersKey(null);
+  }, [sendersKey]);
+
   const sendersQuery = useQuery<RoomMediaSendersPage>(
-    sendersKey,
-    (signal) =>
-      apiJson<RoomMediaSendersPage>(sendersKey!, { signal }).catch(() => ({
-        total: 0,
-        senders: [],
-      })),
-    { staleTimeMs: 60_000, enabled: Boolean(sendersKey) }
+    loadSenders ? sendersKey : null,
+    (signal) => apiJson<RoomMediaSendersPage>(sendersKey!, { signal }),
+    { staleTimeMs: 60_000 }
   );
-  const mediaSenders = sendersQuery.data?.senders ?? [];
+  const mediaSenders = loadSenders ? (sendersQuery.data?.senders ?? []) : [];
 
   const firstMediaKey = useMemo(() => {
     if (!visible || !roomMetaReady || !tabValid || infoTab === 'members') return null;
@@ -655,12 +657,15 @@ export function RoomMediaDrawer({
         renderMemberSearchBar()
       ) : (
         <MediaSenderFilter
+          key={sendersKey ?? `${roomId}:${infoTab}`}
           roomKind={activeKind}
           roomTitle={activeRoom?.title}
           value={mediaSender}
           onChange={setMediaSender}
+          onOpen={() => setRequestedSendersKey(sendersKey)}
           senders={mediaSenders}
-          loading={sendersQuery.loading}
+          loading={!loadSenders || (!sendersQuery.data && !sendersQuery.error)}
+          onRetry={sendersQuery.error ? () => void sendersQuery.refetch() : undefined}
         />
       )}
     </>

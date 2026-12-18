@@ -13,8 +13,10 @@ export interface MediaSenderFilterProps {
   roomTitle?: string | null;
   value: MediaSenderFilterValue;
   onChange: (next: MediaSenderFilterValue) => void;
+  onOpen: () => void;
   senders: RoomMediaSender[];
   loading: boolean;
+  onRetry?: () => void;
 }
 
 export function MediaSenderFilter({
@@ -22,8 +24,10 @@ export function MediaSenderFilter({
   roomTitle,
   value,
   onChange,
+  onOpen,
   senders,
   loading,
+  onRetry,
 }: MediaSenderFilterProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -31,9 +35,14 @@ export function MediaSenderFilter({
   const pickerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  const nonSelfSenders = useMemo(() => senders.filter((s) => !s.is_self), [senders]);
   const allCount = useMemo(() => senders.reduce((sum, s) => sum + (s.count || 0), 0), [senders]);
-  const isMultiSender = roomKind === 'group' || nonSelfSenders.length > 1;
+  const group = roomKind === 'group';
+  const pickerLabel = group ? '按成员筛选' : '按发送者筛选';
+
+  const openPicker = () => {
+    onOpen();
+    setOpen(true);
+  };
   const hasDistinctRoomNick = useMemo(
     () =>
       senders.some(
@@ -119,59 +128,27 @@ export function MediaSenderFilter({
     if (!open) {
       if (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
-        setOpen(true);
+        openPicker();
       }
       return;
     }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      setOpen(false);
+      return;
+    }
+    if (senders.length === 0 && (loading || onRetry)) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      setHiIdx((i) => Math.min(filteredOptions.length - 1, i + 1));
+      setHiIdx((i) => Math.max(0, Math.min(filteredOptions.length - 1, i + 1)));
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       setHiIdx((i) => Math.max(0, i - 1));
     } else if (e.key === 'Enter') {
       e.preventDefault();
       selectOption(filteredOptions[hiIdx]);
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      setOpen(false);
     }
   };
-
-  if (!isMultiSender) {
-    return (
-      <div class="media-filter-bar" role="group" aria-label="按发送者筛选">
-        <div class="media-filter-pills is-full">
-          <button
-            type="button"
-            class={`media-filter-pill press ${value.mode === 'all' ? 'active' : ''}`}
-            aria-pressed={value.mode === 'all'}
-            onClick={() => onChange({ mode: 'all', handle: null, name: null, avatar: null })}
-          >
-            全部
-          </button>
-          <button
-            type="button"
-            class={`media-filter-pill press ${value.mode === 'self' ? 'active' : ''}`}
-            aria-pressed={value.mode === 'self'}
-            title="只看我发送的"
-            onClick={() => onChange({ mode: 'self', handle: null, name: null, avatar: null })}
-          >
-            我
-          </button>
-          <button
-            type="button"
-            class={`media-filter-pill press ${value.mode === 'other' ? 'active' : ''}`}
-            aria-pressed={value.mode === 'other'}
-            title={roomTitle ? `只看 ${roomTitle} 发送的` : '只看对方发送的'}
-            onClick={() => onChange({ mode: 'other', handle: null, name: null, avatar: null })}
-          >
-            对方
-          </button>
-        </div>
-      </div>
-    );
-  }
 
   const hasHandle = value.mode === 'handle' && Boolean(value.handle);
 
@@ -195,6 +172,17 @@ export function MediaSenderFilter({
         >
           我
         </button>
+        {!group && (
+          <button
+            type="button"
+            class={`media-filter-pill press ${value.mode === 'other' ? 'active' : ''}`}
+            aria-pressed={value.mode === 'other'}
+            title={roomTitle ? `只看 ${roomTitle} 发送的` : '只看对方发送的'}
+            onClick={() => onChange({ mode: 'other', handle: null, name: null, avatar: null })}
+          >
+            对方
+          </button>
+        )}
       </div>
 
       <div ref={pickerRef} class={`media-picker-wrap ${open ? 'open' : ''}`}>
@@ -203,11 +191,11 @@ export function MediaSenderFilter({
             type="button"
             class="media-picker-trigger press"
             role="combobox"
-            aria-label="按发送者筛选"
+            aria-label={pickerLabel}
             aria-expanded={open}
             aria-haspopup="listbox"
-            title={hasHandle ? `只看 ${value.name || value.handle} 发送的` : '选择群成员筛选'}
-            onClick={() => setOpen((v) => !v)}
+            title={hasHandle ? `只看 ${value.name || value.handle} 发送的` : pickerLabel}
+            onClick={() => (open ? setOpen(false) : openPicker())}
             onKeyDown={handlePickerKeyDown}
           >
             {hasHandle ? (
@@ -223,7 +211,7 @@ export function MediaSenderFilter({
             ) : (
               <>
                 <User size={13} class="media-picker-ico" aria-hidden="true" />
-                <span class="media-picker-label truncate">按成员筛选</span>
+                <span class="media-picker-label truncate">{pickerLabel}</span>
                 <ChevronDown size={13} class="media-picker-chev" aria-hidden="true" />
               </>
             )}
@@ -271,8 +259,14 @@ export function MediaSenderFilter({
               </div>
             )}
             <div class="media-picker-list">
-              {loading && senders.length === 0 ? (
-                <div class="pc-empty">载入中…</div>
+              {onRetry && senders.length === 0 ? (
+                <div class="pc-empty">
+                  <button type="button" class="btn btn-secondary btn-sm press" onClick={onRetry}>
+                    加载失败，重试
+                  </button>
+                </div>
+              ) : loading && senders.length === 0 ? (
+                <div class="pc-empty" role="status">载入中…</div>
               ) : filteredOptions.length === 0 ? (
                 <div class="pc-empty">无匹配成员</div>
               ) : (

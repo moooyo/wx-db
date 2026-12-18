@@ -1203,6 +1203,7 @@ pub(super) struct ArticleSearchParams {
     pub(super) cursor: Option<String>,
     pub(super) limit: Option<usize>,
     pub(super) relevance: Option<bool>,
+    pub(super) count: Option<bool>,
 }
 
 pub(super) async fn api_article_search(
@@ -1219,7 +1220,6 @@ pub(super) async fn api_article_search(
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && *s != "all");
             let res = (|| -> Result<search::ArticleSearchResponse> {
-                let state_counts = db.article_state_counts()?;
                 let mut conds: Vec<String> = Vec::new();
                 let mut binds: Vec<rusqlite::types::Value> = Vec::new();
                 if let Some(pub_id) = p.publisher.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1250,19 +1250,24 @@ pub(super) async fn api_article_search(
                         binds.len()
                     ));
                 }
-                let where_count = if conds.is_empty() {
-                    "1=1".to_string()
+                let (total, state_counts) = if p.count == Some(false) {
+                    (0, Default::default())
                 } else {
-                    conds.join(" AND ")
+                    let where_count = if conds.is_empty() {
+                        "1=1".to_string()
+                    } else {
+                        conds.join(" AND ")
+                    };
+                    let total = db
+                        .conn()
+                        .query_row(
+                            &format!("SELECT COUNT(*) FROM articles WHERE {where_count}"),
+                            rusqlite::params_from_iter(binds.iter()),
+                            |r| r.get::<_, i64>(0),
+                        )?
+                        .max(0) as usize;
+                    (total, db.article_state_counts()?)
                 };
-                let total: usize = db
-                    .conn()
-                    .query_row(
-                        &format!("SELECT COUNT(*) FROM articles WHERE {where_count}"),
-                        rusqlite::params_from_iter(binds.iter()),
-                        |r| r.get::<_, i64>(0),
-                    )?
-                    .max(0) as usize;
 
                 if let Some((cur_upd, cur_id)) = p.cursor.as_deref().and_then(|c| {
                     let mut it = c.split(':');

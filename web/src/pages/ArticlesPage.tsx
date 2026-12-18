@@ -117,9 +117,8 @@ export function ArticlesPage({
     setLoadingMore(true);
     setMoreError(false);
     try {
-      const q = filter === 'all' ? '' : `&state=${filter}`;
       const res = await apiJson<ArticleSearchResponse>(
-        `/api/articles/search?limit=${ARTICLE_PAGE_SIZE}${q}&cursor=${encodeURIComponent(nextCursor)}`
+        `${listUrl}&count=false&cursor=${encodeURIComponent(nextCursor)}`
       );
       if (reqSeq !== listReqSeqRef.current) return;
       setList((prev) => {

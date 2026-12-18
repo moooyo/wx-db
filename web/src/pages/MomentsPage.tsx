@@ -15,7 +15,6 @@ import { useQuery } from '../lib/query';
 import type {
   LightboxMedia,
   MomentNotificationPage,
-  MomentNotificationRow,
   WebMomentMediaItem,
   WebMomentRow,
 } from '../lib/ui-types';
@@ -38,9 +37,10 @@ export function MomentsPage({
   const [moreError, setMoreError] = useState(false);
   const [hasMore, setHasMore] = useState(true);
   const [notifOpen, setNotifOpen] = useState(false);
-  const [notifTotal, setNotifTotal] = useState(0);
-  const [notifs, setNotifs] = useState<MomentNotificationRow[]>([]);
-  const [notifCursor, setNotifCursor] = useState<string | null>(null);
+  const [pagedNotifs, setPagedNotifs] = useState<{
+    first: MomentNotificationPage;
+    page: MomentNotificationPage;
+  }>();
   const [loadingMoreNotifs, setLoadingMoreNotifs] = useState(false);
   const [notifError, setNotifError] = useState(false);
   const [showTop, setShowTop] = useState(false);
@@ -54,14 +54,25 @@ export function MomentsPage({
     { staleTimeMs: 30_000 }
   );
 
-  const notifsQuery = useQuery<MomentNotificationPage>(
-    '/api/moment-notifications?limit=30',
-    (signal) =>
-      apiJson<MomentNotificationPage>('/api/moment-notifications?limit=30', { signal }).catch(
-        () => ({ total: 0, items: [], next_cursor: null })
-      ),
+  const notifCountUrl = '/api/moment-notifications?limit=0';
+  const notifCountQuery = useQuery<Pick<MomentNotificationPage, 'total'>>(
+    notifCountUrl,
+    (signal) => apiJson(notifCountUrl, { signal }),
     { staleTimeMs: 30_000 }
   );
+  const notifListUrl = '/api/moment-notifications?limit=30';
+  const notifsQuery = useQuery<MomentNotificationPage>(
+    notifListUrl,
+    (signal) => apiJson(notifListUrl, { signal }),
+    { enabled: notifOpen, keepPreviousData: true, staleTimeMs: 30_000 }
+  );
+  const firstNotifPage = notifsQuery.data;
+  // Keep appended pages across reopen, but not after the first page is refreshed.
+  const notifPage =
+    pagedNotifs && pagedNotifs.first === firstNotifPage ? pagedNotifs.page : firstNotifPage;
+  const notifTotal = firstNotifPage?.total ?? notifCountQuery.data?.total ?? 0;
+  const notifs = notifPage?.items ?? [];
+  const notifCursor = notifPage?.next_cursor ?? null;
 
   useEffect(() => {
     const m = momentsQuery.data;
@@ -71,12 +82,8 @@ export function MomentsPage({
   }, [momentsQuery.data]);
 
   useEffect(() => {
-    const n = notifsQuery.data;
-    if (!n) return;
-    setNotifTotal(n.total || 0);
-    setNotifs(n.items || []);
-    setNotifCursor(n.next_cursor || null);
-  }, [notifsQuery.data]);
+    setNotifError(false);
+  }, [firstNotifPage]);
 
   const loadMore = async () => {
     if (loadingMoreRef.current || !hasMore || items.length === 0) return;
@@ -105,7 +112,7 @@ export function MomentsPage({
   };
 
   const loadMoreNotifs = async () => {
-    if (!notifCursor || loadingMoreNotifsRef.current) return;
+    if (!notifOpen || !firstNotifPage || !notifCursor || loadingMoreNotifsRef.current) return;
     loadingMoreNotifsRef.current = true;
     setLoadingMoreNotifs(true);
     setNotifError(false);
@@ -113,12 +120,11 @@ export function MomentsPage({
       const res = await apiJson<MomentNotificationPage>(
         `/api/moment-notifications?cursor=${encodeURIComponent(notifCursor)}&limit=50`
       );
-      setNotifs((prev) => {
-        const seen = new Set(prev.map((n) => n.id));
-        const fresh = (res.items || []).filter((n) => !seen.has(n.id));
-        return [...prev, ...fresh];
+      const seen = new Set(notifs.map((n) => n.id));
+      setPagedNotifs({
+        first: firstNotifPage,
+        page: { ...res, items: [...notifs, ...res.items.filter((n) => !seen.has(n.id))] },
       });
-      setNotifCursor(res.next_cursor || null);
     } catch {
       setNotifError(true);
     } finally {
@@ -384,7 +390,24 @@ export function MomentsPage({
           subtitle={`共 ${notifTotal} 条互动`}
           onClose={() => setNotifOpen(false)}
         >
-          {notifs.length === 0 ? (
+          {!firstNotifPage ? (
+            notifsQuery.error ? (
+              <EmptyState
+                text="互动通知加载失败"
+                action={
+                  <button
+                    type="button"
+                    class="btn btn-secondary btn-sm press"
+                    onClick={() => void notifsQuery.refetch()}
+                  >
+                    重试
+                  </button>
+                }
+              />
+            ) : (
+              <LoadingState text="正在载入互动通知…" />
+            )
+          ) : notifs.length === 0 ? (
             <EmptyState text="暂无互动通知" />
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>

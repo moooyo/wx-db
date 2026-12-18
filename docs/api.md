@@ -273,13 +273,13 @@ Uses the web API authentication policy, not the sync token. Returns the publishe
 
 - `GET /api/moments?before_ts=&limit=40` — Reverse chronological Moments feed with resolved `like_names` and `comments_resolved`.
 - `GET /api/moments/search?q=&author=&after=&before=&cursor=&limit=30` — Full-text (Tantivy) or filter-only Moments search returning `{ "total", "hits", "next_cursor" }`.
-- `GET /api/moment-notifications?cursor=&limit=50` — Paginated like/comment notifications returning `{ "total", "items", "next_cursor" }`.
+- `GET /api/moment-notifications?cursor=&limit=50` — Paginated like/comment notifications returning `{ "total", "items", "next_cursor" }`. Use `limit=0` to fetch only the total, without reading or sorting the notification list.
 
 ---
 
 ## 5. Official-Account Articles
 
-- `GET /api/articles/search?q=&publisher=&state=&after=&before=&cursor=&limit=&relevance=` — Searches via Tantivy or browses from SQLite when `q` is empty. `state` accepts `all`, `complete`, `todo` (`pending|partial|blocked|failed`), or an exact `capture_state`. Returns `{ "total", "hits", "next_cursor", "state_counts" }`.
+- `GET /api/articles/search?q=&publisher=&state=&after=&before=&cursor=&limit=&relevance=&count=` — Searches article text or browses from SQLite when `q` is empty. `state` accepts `all`, `complete`, `todo` (`pending|partial|blocked|failed`), or an exact `capture_state`. Returns `{ "total", "hits", "next_cursor", "state_counts" }`. For browsing, `count=false` skips both totals and returns `total: 0` and `state_counts: {}`; pagination is unchanged.
 - `GET /api/articles/{id}` — Returns sanitized offline `safe_html`, `missing_images` count, `asset_count`, `refs` (messages where the article was shared), `note`, and `tags_json`.
 - `POST /api/articles/{id}/refetch` — Resets a non-deleted article's `capture_state` to `pending` so the scheduled/CLI `wx-db fetch-articles` runner retries it (`{ "queued": true }`).
 - `POST /api/articles/import-mhtml` — Imports raw Chromium/Edge `.mhtml` bytes directly in the request body.

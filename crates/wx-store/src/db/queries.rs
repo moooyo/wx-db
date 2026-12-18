@@ -1913,13 +1913,20 @@ impl ArchiveDb {
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<MomentNotificationPage> {
-        let lim = if limit == 0 { 50 } else { limit.min(200) };
         let total: usize = self
             .conn
             .query_row("SELECT COUNT(*) FROM moment_notifications", [], |r| {
                 r.get::<_, i64>(0)
             })?
             .max(0) as usize;
+        if limit == 0 {
+            return Ok(MomentNotificationPage {
+                total,
+                items: Vec::new(),
+                next_cursor: None,
+            });
+        }
+        let lim = limit.min(200);
         let parsed = cursor.and_then(|c| {
             let mut it = c.split(':');
             let ts = it.next()?.parse::<i64>().ok()?;

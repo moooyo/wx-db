@@ -1048,6 +1048,20 @@ async fn web_redesign_api_endpoints_and_annotations() -> Result<()> {
     assert_eq!(art_after["total"], 1);
     assert_eq!(art_after["state_counts"]["pending"], 1);
 
+    let cursor = format!("{}:{}", i64::MAX, i64::MAX);
+    let art_page: serde_json::Value = client
+        .get(format!("http://{addr}/api/articles/search"))
+        .query(&[("state", "pending"), ("count", "false"), ("cursor", &cursor)])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(art_page["hits"], art_after["hits"]);
+    assert_eq!(art_page["next_cursor"], art_after["next_cursor"]);
+    assert_eq!(art_page["total"], 0);
+    assert_eq!(art_page["state_counts"], serde_json::json!({}));
+
     // 5. /api/annotate + /api/tags + /api/saved-searches CRUD.
     assert_eq!(
         client
