@@ -45,7 +45,7 @@ impl Default for FetchPolicy {
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect(),
-            additional_image_hosts: vec![".qq.com".into()],
+            additional_image_hosts: vec![".qq.com".into(), "qpic.cn".into(), ".qpic.cn".into()],
             allow_private_ips: false,
             min_delay_ms: 2_000,
             max_delay_ms: 5_000,
@@ -77,23 +77,29 @@ pub struct FetchReport {
 
 #[cfg(test)]
 #[test]
-fn qq_subdomains_are_allowed_only_for_article_images() {
+fn extended_hosts_are_allowed_only_for_article_images() {
     let policy = FetchPolicy::default();
     let images = policy.image_hosts();
     for url in [
         "https://res.wx.qq.com/emoji.png",
         "https://cdn.qq.com/image.png",
-        "https://mmbiz.qpic.cn/image.png",
+        "https://qpic.cn/image.png",
+        "https://mmecoa.qpic.cn/image.png",
+        "https://nested.cdn.qpic.cn/image.png",
     ] {
         let parsed = Url::parse(url).unwrap();
         assert!(net_guard::validate_target_url(&parsed, &images, false).is_ok());
+        assert!(net_guard::validate_target_url(&parsed, &policy.allowed_hosts, false).is_err());
     }
-    let emoji = Url::parse("https://res.wx.qq.com/emoji.png").unwrap();
-    assert!(net_guard::validate_target_url(&emoji, &policy.allowed_hosts, false).is_err());
+    let existing = Url::parse("https://mmbiz.qpic.cn/image.png").unwrap();
+    assert!(net_guard::validate_target_url(&existing, &images, false).is_ok());
+    assert!(net_guard::validate_target_url(&existing, &policy.allowed_hosts, false).is_ok());
     for url in [
         "https://qq.com/image.png",
         "https://notqq.com/image.png",
         "https://qq.com.example.org/image.png",
+        "https://notqpic.cn/image.png",
+        "https://qpic.cn.example.org/image.png",
     ] {
         let parsed = Url::parse(url).unwrap();
         assert!(net_guard::validate_target_url(&parsed, &images, false).is_err());

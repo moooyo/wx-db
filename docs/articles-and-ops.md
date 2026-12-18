@@ -15,7 +15,7 @@ Official-account articles frequently disappear (author deletion, account ban, or
 
 ### Polite Linux Fetcher (`wx-db fetch-articles`)
 Scheduled by `systemd timer` every 5–10 minutes (or triggered after `ingest` sees new pending articles):
-- **Network allowlists:** Article pages keep the existing allowlist (`mp.weixin.qq.com`, `mmbiz.qpic.cn`, `mmbiz.qlogo.cn`). Image requests also allow proper `qq.com` subdomains, including `res.wx.qq.com`. Both validate redirect destinations, reject non-public IPs, and keep the existing timeout and size limits (4 MiB HTML, 32 MiB per image).
+- **Network allowlists:** Article pages keep the existing allowlist (`mp.weixin.qq.com`, `mmbiz.qpic.cn`, `mmbiz.qlogo.cn`). Image requests also allow proper `qq.com` subdomains and both `qpic.cn` and its subdomains, including `res.wx.qq.com` and `mmecoa.qpic.cn`. Both validate redirect destinations, reject non-public IPs, and keep the existing timeout and size limits (4 MiB HTML, 32 MiB per image).
 - **Anti-captcha & deletion classification (reuses `src/article/{body,preflight}.rs`):**
   - Store raw fetched HTML in `objects/` before parsing.
   - Reject verification/captcha challenges (`blocked`, backed off for retry), deletion notices (`deleted`), and login walls — **never** store challenge or error pages as article body text.
