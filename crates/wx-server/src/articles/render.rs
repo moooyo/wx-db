@@ -187,9 +187,10 @@ where
                 let p = objects::object_path(db.paths(), sha)?;
                 if p.exists() {
                     let raw = fs::read(&p)?;
-                    let html = match mhtml::parse_html_only(&raw) {
+                    let decoded = super::decode_archived_html(raw)?;
+                    let html = match mhtml::parse_html_only(&decoded) {
                         Ok(html) => html,
-                        Err(_) => raw,
+                        Err(_) => decoded,
                     };
                     match extract::extract(&html) {
                         Ok(doc) => {
@@ -478,6 +479,41 @@ mod tests {
         let refreshed = read_cached_article_doc(db.paths(), &sha).expect("refreshed doc");
         assert_eq!(refreshed.parser_version, extract::PARSER_VERSION);
 
+        Ok(())
+    }
+
+    #[test]
+    fn render_offline_decodes_zstd_archived_html_blob() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+        let html = br#"<!DOCTYPE html><html><head><title>Zstd HTML</title></head><body><div id="js_content"><p>Compressed article body.</p></div></body></html>"#;
+        let compressed = super::super::encode_archived_html(html)?;
+        let (sha, _) = objects::put_bytes(db.paths(), &compressed)?;
+
+        db.ingest_batch(&[IngestRecord::Article(ArticleInput {
+            canonical_key: "mp:test-zstd-html".to_string(),
+            publisher_id: "pub-1".to_string(),
+            publisher_name: Some("Test Pub".to_string()),
+            title: Some("Zstd HTML".to_string()),
+            author: None,
+            published_ts: None,
+            canonical_url: "https://mp.weixin.qq.com/s/test-zstd-html".to_string(),
+            capture_state: "complete".to_string(),
+            html_sha256: Some(sha),
+            body_text: "fallback".to_string(),
+            assets: BTreeMap::new(),
+            force: true,
+            ref_msg_key: None,
+            ref_item_index: 0,
+        })])?;
+        let article_id: i64 = db.conn().query_row(
+            "SELECT id FROM articles WHERE canonical_key = 'mp:test-zstd-html'",
+            [],
+            |r| r.get(0),
+        )?;
+
+        let rendered = render_offline(&db, article_id)?;
+        assert!(rendered.safe_html.contains("<p>Compressed article body.</p>"));
         Ok(())
     }
 }

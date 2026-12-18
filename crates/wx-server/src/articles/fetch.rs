@@ -25,6 +25,7 @@ use crate::{
 const MAX_HTML_BYTES: usize = extract::MAX_INPUT_BYTES;
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const SCHEDULED_CAPTURE_LIMIT: usize = 2;
+const SCHEDULED_CAPTURE_MAX_AGE_SECS: i64 = 30 * 24 * 60 * 60;
 const SCHEDULED_CAPTURE_NETWORK_BUDGET: Duration = Duration::from_secs(50);
 const SCHEDULED_REFILL_NETWORK_BUDGET: Duration = Duration::from_secs(4 * 60);
 
@@ -230,34 +231,22 @@ fn query_pending_rows(
             if limit == 0 {
                 return Ok(Vec::new());
             }
-            // Reserve one place for a recent publication and keep the other for the oldest
-            // pending row. Skip unsigned long `/s?...` WeChat URLs lacking `chksm=`, which
-            // reliably return per-URL verification prompts rather than article content.
+            // Capture only recent pending articles (last 30 days) newest-first without scanning
+            // older historical backlog. Skip unsigned long `/s?...` WeChat URLs lacking `chksm=`,
+            // which reliably return per-URL verification prompts rather than article content.
             const UNSIGNED_WECHAT_GUARD: &str =
-                "NOT (canonical_url LIKE '%://mp.weixin.qq.com/s?%' AND canonical_url NOT LIKE '%chksm=%')";
-            let sql = format!(
-                "WITH recent AS MATERIALIZED (
-                     SELECT id FROM articles
-                     WHERE capture_state = 'pending' AND {UNSIGNED_WECHAT_GUARD}
-                       AND published_ts BETWEEN ?1 AND ?2
-                     ORDER BY published_ts DESC, id LIMIT ?3
-                 ), oldest AS (
-                     SELECT id FROM articles
-                     WHERE capture_state = 'pending' AND {UNSIGNED_WECHAT_GUARD}
-                       AND id NOT IN (SELECT id FROM recent)
-                     ORDER BY updated_ms, id LIMIT (?4 - (SELECT COUNT(*) FROM recent))
-                 ), chosen AS MATERIALIZED (
-                     SELECT id, 1 AS recent FROM recent
-                     UNION ALL SELECT id, 0 AS recent FROM oldest
-                 )
-                 SELECT {COLUMNS}
-                 FROM chosen c JOIN articles a ON a.id = c.id
-                 LEFT JOIN article_fetch_state fs ON fs.article_id = a.id
-                 ORDER BY c.recent DESC, CASE WHEN c.recent THEN a.published_ts END DESC,
-                          CASE WHEN NOT c.recent THEN a.updated_ms END, a.id"
-            );
-            let now = now / 1000;
-            (sql, vec![now - 7 * 24 * 60 * 60, now, 1, limit])
+                "NOT (a.canonical_url LIKE '%://mp.weixin.qq.com/s?%' AND a.canonical_url NOT LIKE '%chksm=%')";
+            let now_secs = now / 1000;
+            select(
+                &format!(
+                    "WHERE a.capture_state = 'pending'
+                       AND {UNSIGNED_WECHAT_GUARD}
+                       AND a.published_ts BETWEEN ?1 AND ?2
+                     ORDER BY a.published_ts DESC, a.id DESC
+                     LIMIT ?3"
+                ),
+                vec![now_secs - SCHEDULED_CAPTURE_MAX_AGE_SECS, now_secs, limit],
+            )
         }
         FetchSelection::Pending => select(
             "WHERE a.capture_state IN ('pending', 'partial', 'failed', 'blocked')
@@ -311,12 +300,12 @@ mod selection_tests {
     use super::*;
 
     #[test]
-    fn scheduled_capture_reserves_places_and_fills_unused_capacity() -> Result<()> {
+    fn scheduled_capture_only_selects_recent_30_day_pending_articles() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let db = ArchiveDb::init(tmp.path(), "test")?;
         let now = crate::db::now_ms() / 1000;
-        let recently_published = Some(now - 60);
-        let old = Some(now - 8 * 24 * 60 * 60);
+        let within_30d = Some(now - 20 * 24 * 60 * 60);
+        let older_than_30d = Some(now - 31 * 24 * 60 * 60);
         let future = Some(now + 600);
         let insert = |id: i64, updated_ms: i64, published_ts: Option<i64>, state: &str| {
             db.conn().execute(
@@ -326,18 +315,17 @@ mod selection_tests {
                 rusqlite::params![id, published_ts, state, updated_ms],
             )
         };
-        for id in 1..=12 {
-            insert(id, (id + 1) / 2, old, "pending")?;
+        for id in 1..=5 {
+            insert(id, id, older_than_30d, "pending")?;
         }
-        // A recent row that also sorts first by updated_ms must occupy just one place.
-        insert(13, 0, recently_published, "pending")?;
+        insert(13, 0, Some(now - 60), "pending")?;
         insert(14, 14, Some(now - 30), "pending")?;
-        insert(15, 15, Some(now - 90), "pending")?;
+        insert(15, 15, within_30d, "pending")?;
         insert(16, 16, future, "pending")?;
         insert(17, 17, None, "pending")?;
-        insert(18, -1, recently_published, "partial")?;
-        insert(19, -1, recently_published, "failed")?;
-        insert(20, -1, recently_published, "blocked")?;
+        insert(18, -1, Some(now - 10), "partial")?;
+        insert(19, -1, Some(now - 10), "failed")?;
+        insert(20, -1, Some(now - 10), "blocked")?;
 
         let ids = |limit| -> Result<Vec<i64>> {
             Ok(
@@ -355,16 +343,12 @@ mod selection_tests {
             "UPDATE articles SET capture_state = 'complete' WHERE id IN (13, 14)",
             [],
         )?;
-        assert_eq!(ids(100)?, vec![15, 1]);
+        assert_eq!(ids(100)?, vec![15]);
 
-        db.conn().execute("UPDATE articles SET capture_state = 'complete' WHERE id = 15", [])?;
-        assert_eq!(ids(100)?, vec![1, 2]);
-
-        db.conn().execute(
-            "UPDATE articles SET capture_state = 'complete' WHERE id <= 15 AND capture_state = 'pending'",
-            [],
-        )?;
-        assert_eq!(ids(10)?, vec![16, 17]);
+        db.conn()
+            .execute("UPDATE articles SET capture_state = 'complete' WHERE id = 15", [])?;
+        // Older (>30d), future, and undated pending rows are not scanned by scheduled capture.
+        assert!(ids(100)?.is_empty());
         Ok(())
     }
 
@@ -746,6 +730,25 @@ async fn stage_blob(
     .context("blob stage task panicked")?
 }
 
+async fn stage_html_blob(
+    paths: &ArchivePaths,
+    tracker: &Arc<Mutex<objects::BatchSyncTracker>>,
+    html_bytes: Vec<u8>,
+) -> Result<String> {
+    let paths = paths.clone();
+    let tracker = Arc::clone(tracker);
+    tokio::task::spawn_blocking(move || -> Result<String> {
+        let compressed = super::encode_archived_html(&html_bytes)?;
+        let mut guard = tracker
+            .lock()
+            .map_err(|_| anyhow!("batch sync tracker mutex poisoned"))?;
+        let (sha, _) = guard.put_bytes_staged(&paths, &compressed)?;
+        Ok(sha)
+    })
+    .await
+    .context("html blob stage task panicked")?
+}
+
 async fn flush_tracker(
     paths: &ArchivePaths,
     tracker: &Arc<Mutex<objects::BatchSyncTracker>>,
@@ -796,11 +799,14 @@ async fn fetch_one(
         None
     };
     let (html_bytes, existing_html_sha, page_host) = match cached_html {
-        Some((raw, sha)) => (
-            super::mhtml::parse_html_only(&raw).unwrap_or(raw),
-            sha,
-            None,
-        ),
+        Some((raw, sha)) => {
+            let decoded = super::decode_archived_html(raw).map_err(|_| FetchOneError::Permanent)?;
+            (
+                super::mhtml::parse_html_only(&decoded).unwrap_or(decoded),
+                sha,
+                None,
+            )
+        }
         None if archived_only => return Err(FetchOneError::Permanent),
         None => {
             let page = http
@@ -873,7 +879,7 @@ async fn fetch_one(
         DocumentKind::RichText | DocumentKind::ShortText | DocumentKind::Gallery => {
             let saved_sha = match existing_html_sha {
                 Some(s) => s,
-                None => stage_blob(paths, tracker, html_bytes)
+                None => stage_html_blob(paths, tracker, html_bytes)
                     .await
                     .map_err(|_| FetchOneError::Transient)?,
             };
