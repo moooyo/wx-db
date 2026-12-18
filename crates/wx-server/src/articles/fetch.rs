@@ -25,7 +25,9 @@ use crate::{
 
 const MAX_HTML_BYTES: usize = extract::MAX_INPUT_BYTES;
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
-const SCHEDULED_NETWORK_BUDGET: Duration = Duration::from_secs(4 * 60);
+pub(crate) const SCHEDULED_CAPTURE_LIMIT: usize = 2;
+const SCHEDULED_CAPTURE_NETWORK_BUDGET: Duration = Duration::from_secs(50);
+const SCHEDULED_REFILL_NETWORK_BUDGET: Duration = Duration::from_secs(4 * 60);
 
 const DEFAULT_ALLOWED_HOSTS: &[&str] = &["mp.weixin.qq.com", "mmbiz.qpic.cn", "mmbiz.qlogo.cn"];
 
@@ -205,12 +207,12 @@ fn query_pending_rows(
     };
     let (sql, binds) = match selection {
         FetchSelection::ScheduledCapture => {
-            let limit = limit.min(10) as i64;
+            let limit = limit.min(SCHEDULED_CAPTURE_LIMIT) as i64;
             if limit == 0 {
                 return Ok(Vec::new());
             }
-            // Reserve two places for recent publication timestamps, then fill every spare
-            // place with the oldest pending rows. The recent IDs cannot appear twice.
+            // Reserve one place for a recent publication and keep the other for the oldest
+            // pending row. If there are no recent publications, both places go to the backlog.
             let sql = format!(
                 "WITH recent AS MATERIALIZED (
                      SELECT id FROM articles
@@ -231,7 +233,7 @@ fn query_pending_rows(
                           CASE WHEN NOT c.recent THEN a.updated_ms END, a.id"
             );
             let now = now / 1000;
-            (sql, vec![now - 7 * 24 * 60 * 60, now, limit.min(2), limit])
+            (sql, vec![now - 7 * 24 * 60 * 60, now, 1, limit])
         }
         FetchSelection::Pending => select(
             "WHERE a.capture_state IN ('pending', 'partial', 'failed', 'blocked')
@@ -321,7 +323,7 @@ mod selection_tests {
                     .collect(),
             )
         };
-        assert_eq!(ids(100)?, vec![14, 13, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(ids(100)?, vec![14, 13]);
         assert_eq!(ids(1)?, vec![14]);
         assert!(ids(0)?.is_empty());
 
@@ -329,7 +331,10 @@ mod selection_tests {
             "UPDATE articles SET capture_state = 'complete' WHERE id IN (13, 14)",
             [],
         )?;
-        assert_eq!(ids(10)?, vec![15, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(ids(100)?, vec![15, 1]);
+
+        db.conn().execute("UPDATE articles SET capture_state = 'complete' WHERE id = 15", [])?;
+        assert_eq!(ids(100)?, vec![1, 2]);
 
         db.conn().execute(
             "UPDATE articles SET capture_state = 'complete' WHERE id <= 15 AND capture_state = 'pending'",
@@ -434,11 +439,11 @@ async fn execute_fetch_batch(
     selection: FetchSelection,
 ) -> Result<FetchBatchOutcome> {
     let started = Instant::now();
-    let deadline = matches!(
-        selection,
-        FetchSelection::ScheduledCapture | FetchSelection::RefillNext
-    )
-    .then_some(started + SCHEDULED_NETWORK_BUDGET);
+    let deadline = match selection {
+        FetchSelection::ScheduledCapture => Some(started + SCHEDULED_CAPTURE_NETWORK_BUDGET),
+        FetchSelection::RefillNext => Some(started + SCHEDULED_REFILL_NETWORK_BUDGET),
+        _ => None,
+    };
     let http = ArticleHttp::new(policy, deadline)?;
     let tracker = Arc::new(Mutex::new(objects::BatchSyncTracker::new()));
     let mut report = FetchReport::default();

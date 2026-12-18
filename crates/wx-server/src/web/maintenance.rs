@@ -15,7 +15,9 @@
 //! Owner-only (`WX_DB_API_TOKEN`) endpoints under `/api/admin/maintenance/*` support `?async=1`
 //! (`202 Accepted`) for reverse-proxy-safe background execution, or synchronous JSON reports when omitted.
 use super::*;
-use crate::articles::fetch::{ArticleRequestGate, FetchSelection};
+use crate::articles::fetch::{ArticleRequestGate, FetchSelection, SCHEDULED_CAPTURE_LIMIT};
+
+const MIN_ARTICLE_CAPTURE_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Default, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -154,7 +156,7 @@ async fn run_fetch_articles_job(
     let wa = st.write_actor.clone();
     let limit = match selection {
         FetchSelection::Pending => 50,
-        FetchSelection::ScheduledCapture => 10,
+        FetchSelection::ScheduledCapture => SCHEDULED_CAPTURE_LIMIT,
         _ => 1,
     };
     let rep = crate::articles::fetch::fetch_pending_with_commit(
@@ -273,9 +275,12 @@ pub(super) fn spawn_background_maintenance(state: &Arc<WebState>) {
     if let Some(interval) = env_interval_secs("WX_DB_AUTO_FETCH_ARTICLES_SECS") {
         let st = Arc::clone(state);
         tokio::spawn(async move {
-            // Do not catch up missed ticks, including a round delayed by image refill.
+            let period = interval.max(MIN_ARTICLE_CAPTURE_INTERVAL);
+            let mut next = tokio::time::Instant::now() + period;
             loop {
-                tokio::time::sleep(interval.max(Duration::from_secs(900))).await;
+                tokio::time::sleep_until(next).await;
+                // Base each round on the actual tick, not on a backlog of missed ticks.
+                next = tokio::time::Instant::now() + period;
                 if let Some(started) = st.maintenance.try_start("fetch-articles") {
                     let (changed, err) =
                         match run_fetch_articles_job(&st, FetchSelection::ScheduledCapture).await {
@@ -283,6 +288,10 @@ pub(super) fn spawn_background_maintenance(state: &Arc<WebState>) {
                             Err(e) => (false, Some(format!("article capture: {e:#}"))),
                         };
                     MaintenanceRegistry::finish(&st, "fetch-articles", started, changed, err).await;
+                    let now = tokio::time::Instant::now();
+                    if next <= now {
+                        next = now + period;
+                    }
                 }
             }
         });
