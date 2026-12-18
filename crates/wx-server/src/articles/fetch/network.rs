@@ -16,6 +16,7 @@ const PAGE_GAP: Duration = Duration::from_secs(3);
 const IMAGE_GAP: Duration = Duration::from_secs(2);
 const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(3600);
 const CHALLENGE_PAUSE: Duration = Duration::from_secs(24 * 3600);
+const ARTICLE_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 #[derive(Debug, Default)]
 pub struct ArticleRequestGate {
@@ -89,7 +90,7 @@ impl<'a> ArticleHttp<'a> {
             .redirect(redirect::Policy::none())
             .retry(reqwest::retry::never())
             .no_proxy()
-            .user_agent("wx-db article archive");
+            .user_agent(ARTICLE_USER_AGENT);
         if !policy.allow_private_ips {
             builder = builder.dns_resolver(std::sync::Arc::new(net_guard::PublicIpResolver));
         }
@@ -263,13 +264,19 @@ mod tests {
     #[tokio::test]
     async fn redirects_are_paced_and_retry_after_is_shared_with_refills() -> Result<()> {
         let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_ua = Arc::new(Mutex::new(None));
         let redirect_seen = Arc::clone(&seen);
+        let redirect_ua = Arc::clone(&seen_ua);
         let limited_seen = Arc::clone(&seen);
         let app = Router::new()
             .route(
                 "/go",
-                get(move || {
+                get(move |headers: axum::http::HeaderMap| {
                     redirect_seen.lock().unwrap().push(Instant::now());
+                    *redirect_ua.lock().unwrap() = headers
+                        .get(header::USER_AGENT)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned);
                     async { (StatusCode::FOUND, [(header::LOCATION, "/limited")]) }
                 }),
             )
@@ -338,6 +345,10 @@ mod tests {
         ));
         assert!(stats.budget_exhausted);
         assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(
+            seen_ua.lock().unwrap().as_deref(),
+            Some(ARTICLE_USER_AGENT)
+        );
         server.abort();
         Ok(())
     }
