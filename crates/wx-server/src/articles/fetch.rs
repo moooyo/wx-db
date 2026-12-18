@@ -24,6 +24,7 @@ const MAX_HTML_BYTES: usize = extract::MAX_INPUT_BYTES;
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 const IMAGE_FETCH_CONCURRENCY: usize = 5;
+const SCHEDULED_IMAGE_DELAY: Duration = Duration::from_secs(2);
 
 const DEFAULT_ALLOWED_HOSTS: &[&str] = &["mp.weixin.qq.com", "mmbiz.qpic.cn", "mmbiz.qlogo.cn"];
 
@@ -153,35 +154,53 @@ enum FetchErr {
     Other,
 }
 
-fn query_pending_rows(
-    db: &ArchiveDb,
-    limit: usize,
-    partial_id: Option<i64>,
-) -> Result<Vec<PendingRow>> {
-    let now_ms = crate::db::now_ms();
-    let mut stmt = db.conn().prepare(
+#[derive(Clone, Copy)]
+pub enum FetchSelection {
+    Pending,
+    RefillNext,
+    RefillArticle(i64),
+}
+
+impl FetchSelection {
+    fn archived_only(self) -> bool {
+        !matches!(self, Self::Pending)
+    }
+}
+
+fn query_pending_rows(db: &ArchiveDb, limit: usize, selection: FetchSelection) -> Result<Vec<PendingRow>> {
+    let now = crate::db::now_ms();
+    // Keep scheduled refills in their own queue, honoring the existing attempt cap and backoff.
+    let (clause, binds) = match selection {
+        FetchSelection::Pending => (
+            "WHERE a.capture_state IN ('pending', 'partial', 'failed', 'blocked')
+               AND (a.capture_state = 'pending' OR (
+                   COALESCE(fs.attempts, 0) < ?1 AND COALESCE(fs.next_retry_ms, 0) <= ?2
+               ))
+             ORDER BY CASE a.capture_state
+                        WHEN 'pending' THEN 0 WHEN 'partial' THEN 1 WHEN 'failed' THEN 2 ELSE 3
+                      END, COALESCE(fs.attempts, 0), a.updated_ms
+             LIMIT ?3",
+            vec![MAX_ARTICLE_FETCH_ATTEMPTS, now, limit as i64],
+        ),
+        FetchSelection::RefillNext => (
+            "WHERE a.capture_state = 'partial' AND a.html_sha256 IS NOT NULL
+               AND COALESCE(fs.attempts, 0) < ?1 AND COALESCE(fs.next_retry_ms, 0) <= ?2
+             ORDER BY a.updated_ms, a.id LIMIT 1",
+            vec![MAX_ARTICLE_FETCH_ATTEMPTS, now],
+        ),
+        FetchSelection::RefillArticle(id) => (
+            "WHERE a.id = ?1 AND a.capture_state = 'partial' AND a.html_sha256 IS NOT NULL",
+            vec![id],
+        ),
+    };
+    let mut stmt = db.conn().prepare(&format!(
         "SELECT a.id, COALESCE(fs.attempts, 0), a.canonical_key, a.publisher_id,
                 a.publisher_name, a.canonical_url, a.capture_state, a.html_sha256
-         FROM articles a
-         LEFT JOIN article_fetch_state fs ON fs.article_id = a.id
-         WHERE (?4 IS NOT NULL AND a.id = ?4 AND a.capture_state = 'partial' AND a.html_sha256 IS NOT NULL)
-            OR (?4 IS NULL AND a.capture_state IN ('pending', 'partial', 'failed', 'blocked')
-                AND (a.capture_state = 'pending' OR (
-                    COALESCE(fs.attempts, 0) < ?1 AND COALESCE(fs.next_retry_ms, 0) <= ?2
-                )))
-         ORDER BY CASE a.capture_state
-                    WHEN 'pending' THEN 0
-                    WHEN 'partial' THEN 1
-                    WHEN 'failed'  THEN 2
-                    ELSE 3
-                  END ASC,
-                  COALESCE(fs.attempts, 0) ASC,
-                  a.updated_ms ASC
-         LIMIT ?3",
-    )?;
+         FROM articles a LEFT JOIN article_fetch_state fs ON fs.article_id = a.id {clause}"
+    ))?;
     let mut collected = stmt
         .query_map(
-            rusqlite::params![MAX_ARTICLE_FETCH_ATTEMPTS, now_ms, limit as i64, partial_id],
+            rusqlite::params_from_iter(binds),
             |r| {
                 Ok(PendingRow {
                     id: r.get(0)?,
@@ -209,7 +228,7 @@ pub async fn fetch_pending_with_commit<F, Fut>(
     root: &Path,
     policy: &FetchPolicy,
     limit: usize,
-    partial_id: Option<i64>,
+    selection: FetchSelection,
     commit: F,
 ) -> Result<FetchReport>
 where
@@ -220,8 +239,8 @@ where
     let (paths, rows) = tokio::task::spawn_blocking(move || -> Result<_> {
         let ro = ArchiveDb::open_readonly(&root_ro)?;
         let paths = ro.paths().clone();
-        let rows = query_pending_rows(&ro, limit, partial_id)?;
-        if partial_id.is_some() && rows.is_empty() {
+        let rows = query_pending_rows(&ro, limit, selection)?;
+        if matches!(selection, FetchSelection::RefillArticle(_)) && rows.is_empty() {
             anyhow::bail!("target article has no partial capture with archived HTML");
         }
         Ok((paths, rows))
@@ -233,8 +252,12 @@ where
         return Ok(FetchReport::default());
     }
 
-    let expected_html = partial_id.and_then(|id| rows[0].html_sha256.clone().map(|sha| (id, sha)));
-    let outcome = execute_fetch_batch(&paths, policy, rows, partial_id.is_some()).await?;
+    let expected_html = if selection.archived_only() {
+        rows[0].html_sha256.clone().map(|sha| (rows[0].id, sha))
+    } else {
+        None
+    };
+    let outcome = execute_fetch_batch(&paths, policy, rows, selection).await?;
     commit(Box::new(move |db| {
         if let Some((id, sha)) = expected_html {
             let unchanged: bool = db.conn().query_row(
@@ -259,7 +282,7 @@ pub async fn fetch_pending_lock_free(
     limit: usize,
 ) -> Result<FetchReport> {
     let root_rw = root.to_path_buf();
-    fetch_pending_with_commit(root, policy, limit, None, move |apply| async move {
+    fetch_pending_with_commit(root, policy, limit, FetchSelection::Pending, move |apply| async move {
         tokio::task::spawn_blocking(move || -> Result<FetchReport> {
             let mut db = ArchiveDb::open(&root_rw)?;
             apply(&mut db)
@@ -276,13 +299,13 @@ pub async fn fetch_pending(
     policy: &FetchPolicy,
     limit: usize,
 ) -> Result<FetchReport> {
-    let rows = query_pending_rows(db, limit, None)?;
+    let rows = query_pending_rows(db, limit, FetchSelection::Pending)?;
     if rows.is_empty() {
         return Ok(FetchReport::default());
     }
 
     let paths = db.paths().clone();
-    let outcome = execute_fetch_batch(&paths, policy, rows, false).await?;
+    let outcome = execute_fetch_batch(&paths, policy, rows, FetchSelection::Pending).await?;
     commit_fetch_batch(db, outcome)
 }
 
@@ -290,7 +313,7 @@ async fn execute_fetch_batch(
     paths: &ArchivePaths,
     policy: &FetchPolicy,
     rows: Vec<PendingRow>,
-    archived_only: bool,
+    selection: FetchSelection,
 ) -> Result<FetchBatchOutcome> {
     let client = build_client(&policy.allowed_hosts, policy.allow_private_ips)?;
     let image_hosts = policy.image_hosts();
@@ -337,7 +360,7 @@ async fn execute_fetch_batch(
             (&image_client, &image_hosts),
             policy,
             &row,
-            archived_only,
+            selection,
         )
         .await
         {
@@ -368,8 +391,18 @@ async fn execute_fetch_batch(
                 }
                 batch_records.push(record);
             }
-            Err(_) if archived_only => {
+            Err(_) if matches!(selection, FetchSelection::RefillArticle(_)) => {
                 anyhow::bail!("could not refill images from the archived article");
+            }
+            Err(err) if matches!(selection, FetchSelection::RefillNext) => {
+                // Leave the archived article intact. Back off so a broken original cannot
+                // monopolize the small scheduled queue.
+                let attempts = match err {
+                    FetchOneError::Permanent => MAX_ARTICLE_FETCH_ATTEMPTS,
+                    FetchOneError::Transient => row.attempts + 1,
+                };
+                backoff_updates.push((row.id, Some(("partial".into(), attempts))));
+                report.failed += 1;
             }
             Err(err) => {
                 let next_attempts = match err {
@@ -511,8 +544,10 @@ async fn fetch_one(
     image: (&Client, &[String]),
     policy: &FetchPolicy,
     row: &PendingRow,
-    archived_only: bool,
+    selection: FetchSelection,
 ) -> std::result::Result<(String, IngestRecord), FetchOneError> {
+    let archived_only = selection.archived_only();
+    let scheduled = matches!(selection, FetchSelection::RefillNext);
     // If partial and HTML already exists on disk, reuse saved HTML and retry only missing images!
     let cached_html = if row.capture_state == "partial" {
         if let Some(sha) = &row.html_sha256 {
@@ -601,8 +636,11 @@ async fn fetch_one(
 
             let mut missing_any = false;
             if !missing_urls.is_empty() {
-                let mut img_stream = stream::iter(missing_urls)
-                    .map(|url| async move {
+                let mut img_stream = stream::iter(missing_urls.into_iter().enumerate())
+                    .map(|(index, url)| async move {
+                        if scheduled && index > 0 {
+                            tokio::time::sleep(SCHEDULED_IMAGE_DELAY).await;
+                        }
                         match fetch_bounded(
                             image.0,
                             image.1,
@@ -620,7 +658,7 @@ async fn fetch_one(
                             _ => Ok((url, None)),
                         }
                     })
-                    .buffer_unordered(IMAGE_FETCH_CONCURRENCY);
+                    .buffer_unordered(if scheduled { 1 } else { IMAGE_FETCH_CONCURRENCY });
 
                 while let Some(res) = img_stream.next().await {
                     match res {

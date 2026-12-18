@@ -318,24 +318,53 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
     assert_eq!(r1.blocked, 1);
     assert_eq!(r1.deleted, 1);
 
-    // A targeted refill bypasses the scheduler without fetching the page again.
+    // A scheduled refill skips the ordinary queue and does not request the page again.
     let partial_id: i64 = db.conn().query_row(
         "SELECT id FROM articles WHERE canonical_key = 'mp:test:1:1' AND capture_state = 'partial'",
         [],
         |row| row.get(0),
     )?;
-    db.conn().execute(
-        "UPDATE article_fetch_state SET attempts = 6, next_retry_ms = ?1 WHERE article_id = ?2",
-        rusqlite::params![i64::MAX, partial_id],
+    drop(db);
+    let root = tmp.path();
+    let scheduled = fetch::fetch_pending_with_commit(
+        root,
+        &policy,
+        1,
+        fetch::FetchSelection::RefillNext,
+        |apply| async move { apply(&mut ArchiveDb::open(root)?) },
+    )
+    .await?;
+    assert_eq!(scheduled.attempted, 1);
+    assert_eq!(scheduled.partial, 1);
+    let db = ArchiveDb::open(root)?;
+    let state: (i64, i64) = db.conn().query_row(
+        "SELECT attempts, next_retry_ms FROM article_fetch_state WHERE article_id = ?1",
+        [partial_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    assert_eq!(state.0, 2);
+    assert!(state.1 > wx_db::db::now_ms());
     drop(db);
     img_online.store(true, Ordering::SeqCst);
-    let root = tmp.path();
-    let r2 =
-        fetch::fetch_pending_with_commit(root, &policy, 1, Some(partial_id), |apply| async move {
-            apply(&mut ArchiveDb::open(root)?)
-        })
-        .await?;
+    let skipped = fetch::fetch_pending_with_commit(
+        root,
+        &policy,
+        1,
+        fetch::FetchSelection::RefillNext,
+        |_| async { panic!("a future retry must not commit") },
+    )
+    .await?;
+    assert_eq!(skipped.attempted, 0);
+
+    // A targeted refill can still bypass backoff without fetching the page again.
+    let r2 = fetch::fetch_pending_with_commit(
+        root,
+        &policy,
+        1,
+        fetch::FetchSelection::RefillArticle(partial_id),
+        |apply| async move { apply(&mut ArchiveDb::open(root)?) },
+    )
+    .await?;
     assert_eq!(r2.attempted, 1);
     assert_eq!(r2.completed, 1);
     assert_eq!(page_requests.load(Ordering::SeqCst), 1);

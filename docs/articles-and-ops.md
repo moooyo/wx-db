@@ -14,13 +14,14 @@ Official-account articles frequently disappear (author deletion, account ban, or
 - **Lightweight XML extraction (~150 lines):** extract outer `<appmsg>` and nested `<mmreader><category><item>` entries (`title`, `digest`, `url`, `cover`), normalize `mp.weixin.qq.com` URLs to `canonical_key` (`__biz`, `mid`, `idx` stripped of transient tracking parameters), upsert `articles(capture_state = 'pending')`, and link via `article_refs`.
 
 ### Polite Linux Fetcher (`wx-db fetch-articles`)
-Scheduled by `systemd timer` every 5–10 minutes (or triggered after `ingest` sees new pending articles):
+Ingest discovers articles but does not start a fetch. Enable the Web scheduler with `WX_DB_AUTO_FETCH_ARTICLES_SECS` or install the separate systemd timer for ordinary article capture:
 - **Network allowlists:** Article pages keep the existing allowlist (`mp.weixin.qq.com`, `mmbiz.qpic.cn`, `mmbiz.qlogo.cn`). Image requests also allow proper `qq.com` subdomains and both `qpic.cn` and its subdomains, including `res.wx.qq.com` and `mmecoa.qpic.cn`. Both validate redirect destinations, reject non-public IPs, and keep the existing timeout and size limits (4 MiB HTML, 32 MiB per image).
 - **Anti-captcha & deletion classification (reuses `src/article/{body,preflight}.rs`):**
   - Store raw fetched HTML in `objects/` before parsing.
   - Reject verification/captcha challenges (`blocked`, backed off for retry), deletion notices (`deleted`), and login walls — **never** store challenge or error pages as article body text.
   - Extract clean searchable `body_text` and enumerate all illustration URLs (`data-src`, `src`, cover).
 - **Per-image partial retry:** download each illustration into `objects/` and record `{"image_url": "sha256"}` in `articles.assets_json`. If all images succeed → `complete`; if any image times out → `partial` (subsequent runs retry only missing image URLs against the already-saved `html_sha256`).
+- **Scheduled image refill:** Set `WX_DB_AUTO_REFILL_ARTICLE_IMAGES_SECS` to a positive interval (for example `600`) to enable a separate queue for partial articles with archived HTML. Each round handles at most one eligible article and downloads one image at a time, waiting two seconds between image requests. It honors the existing retry cap and backoff, never fetches the page again, and waits the full interval between rounds. Unset or `0` disables it.
 - **Targeted image refill:** `POST /api/admin/maintenance/fetch-articles?partial_id=<article-id>` retries only missing image URLs for one partial article using its archived HTML. It bypasses the scheduler's backoff for that article but does not fetch the page again. The owner token is required.
 - **Monotonic protection:** once an article is `complete`, later 404s or deletions never overwrite it.
 - **Offline rendering:** `wx-db web` renders safely from `html_sha256` + `assets_json` via `body.rs` on demand with **zero external network requests**.

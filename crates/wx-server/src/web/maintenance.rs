@@ -7,6 +7,7 @@
 //!
 //! Scheduled background tasks are configured via environment variables (unset or `0` = disabled):
 //! - `WX_DB_AUTO_FETCH_ARTICLES_SECS`
+//! - `WX_DB_AUTO_REFILL_ARTICLE_IMAGES_SECS`
 //! - `WX_DB_AUTO_FETCH_EMOTICONS_SECS`
 //! - `WX_DB_AUTO_VERIFY_SECS`
 //! - `WX_DB_AUTO_ENRICH_SECS` (+ `WX_DB_ENRICH_ENDPOINT`)
@@ -14,6 +15,7 @@
 //! Owner-only (`WX_DB_API_TOKEN`) endpoints under `/api/admin/maintenance/*` support `?async=1`
 //! (`202 Accepted`) for reverse-proxy-safe background execution, or synchronous JSON reports when omitted.
 use super::*;
+use crate::articles::fetch::FetchSelection;
 
 #[derive(Debug, Clone, Default, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -140,17 +142,17 @@ async fn run_rebuild_job(st: &Arc<WebState>) -> Result<search::RebuildReport> {
 
 async fn run_fetch_articles_job(
     st: &Arc<WebState>,
-    partial_id: Option<i64>,
+    selection: FetchSelection,
 ) -> Result<crate::articles::fetch::FetchReport> {
     let root = st.paths.root().to_path_buf();
     let policy = crate::articles::fetch::FetchPolicy::default();
     let wa = st.write_actor.clone();
-    let limit = if partial_id.is_some() { 1 } else { 50 };
+    let limit = if matches!(selection, FetchSelection::Pending) { 50 } else { 1 };
     let rep = crate::articles::fetch::fetch_pending_with_commit(
         &root,
         &policy,
         limit,
-        partial_id,
+        selection,
         move |apply| async move { wa.run(apply).await },
     )
     .await?;
@@ -241,9 +243,29 @@ pub(super) fn spawn_background_maintenance(state: &Arc<WebState>) {
             loop {
                 tick.tick().await;
                 if let Some(started) = st.maintenance.try_start("fetch-articles") {
-                    let (changed, err) = match run_fetch_articles_job(&st, None).await {
+                    let (changed, err) = match run_fetch_articles_job(&st, FetchSelection::Pending).await {
                         Ok(rep) => (rep.attempted > 0, None),
                         Err(e) => (false, Some(format!("{e:#}"))),
+                    };
+                    MaintenanceRegistry::finish(&st, "fetch-articles", started, changed, err).await;
+                }
+            }
+        });
+    }
+
+    if let Some(interval) = env_interval_secs("WX_DB_AUTO_REFILL_ARTICLE_IMAGES_SECS") {
+        let st = Arc::clone(state);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                if let Some(started) = st.maintenance.try_start("fetch-articles") {
+                    let (changed, err) = match run_fetch_articles_job(&st, FetchSelection::RefillNext).await {
+                        Ok(rep) if rep.attempted == 0 => (false, None),
+                        Ok(rep) => {
+                            eprintln!("[article-refill] complete={} partial={} failed={}", rep.completed, rep.partial, rep.failed);
+                            (true, None)
+                        }
+                        Err(e) => (false, Some(format!("article image refill: {e:#}"))),
                     };
                     MaintenanceRegistry::finish(&st, "fetch-articles", started, changed, err).await;
                 }
@@ -477,8 +499,9 @@ pub(super) async fn api_admin_fetch_articles(
     State(st): State<Arc<WebState>>,
     AxumQuery(q): AxumQuery<FetchArticlesQuery>,
 ) -> Response {
-    let partial_id = match q.partial_id.as_deref().map(str::parse::<i64>).transpose() {
-        Ok(id) => id,
+    let selection = match q.partial_id.as_deref().map(str::parse::<i64>).transpose() {
+        Ok(Some(id)) => FetchSelection::RefillArticle(id),
+        Ok(None) => FetchSelection::Pending,
         Err(_) => return (StatusCode::BAD_REQUEST, "invalid partial_id").into_response(),
     };
     let Some(started) = st.maintenance.try_start("fetch-articles") else {
@@ -487,7 +510,7 @@ pub(super) async fn api_admin_fetch_articles(
     if q.job.is_async() {
         let st_bg = Arc::clone(&st);
         tokio::spawn(async move {
-            let (changed, err) = match run_fetch_articles_job(&st_bg, partial_id).await {
+            let (changed, err) = match run_fetch_articles_job(&st_bg, selection).await {
                 Ok(rep) => (rep.attempted > 0, None),
                 Err(e) => (false, Some(format!("{e:#}"))),
             };
@@ -499,7 +522,7 @@ pub(super) async fn api_admin_fetch_articles(
         )
             .into_response();
     }
-    match run_fetch_articles_job(&st, partial_id).await {
+    match run_fetch_articles_job(&st, selection).await {
         Ok(rep) => {
             MaintenanceRegistry::finish(&st, "fetch-articles", started, rep.attempted > 0, None)
                 .await;
