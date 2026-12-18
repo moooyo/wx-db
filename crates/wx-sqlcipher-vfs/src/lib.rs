@@ -334,6 +334,11 @@ impl CommittedWalIndex {
             .map(|(&pgno, &frame)| (pgno - 1, wal_page_offset(frame, page_size)))
             .collect()
     }
+
+    /// Return the validated WAL header `(salt1, salt2)` for this generation.
+    pub fn salts(&self) -> Option<([u8; 4], [u8; 4])> {
+        self.cursor.0.map(|p| (p.header.salt1, p.header.salt2))
+    }
 }
 
 /// Index the committed transactions in the current WAL generation.
@@ -367,6 +372,8 @@ struct OpenSpec {
     wal_file: Option<File>,
     /// Map of 0-based `page_num` -> byte offset of the `page_size`-byte page inside `wal_file`.
     wal_page_offsets: HashMap<u32, u64>,
+    /// Validated WAL header `(salt1, salt2)` captured during `scan_committed_wal`.
+    wal_salts: Option<([u8; 4], [u8; 4])>,
     page_size: usize,
     total_pages: u32,
     decrypt_page: Option<PageDecryptFn>,
@@ -376,6 +383,7 @@ struct FileState {
     db_file: File,
     wal_file: Option<File>,
     wal_page_offsets: HashMap<u32, u64>,
+    wal_salts: Option<([u8; 4], [u8; 4])>,
     page_size: usize,
     lru_cap: usize,
     total_pages: u32,
@@ -392,6 +400,7 @@ impl FileState {
             db_file: spec.db_file,
             wal_file: spec.wal_file,
             wal_page_offsets: spec.wal_page_offsets,
+            wal_salts: spec.wal_salts,
             page_size: spec.page_size,
             lru_cap,
             total_pages: spec.total_pages,
@@ -410,20 +419,44 @@ impl FileState {
             return Ok(entry.1.as_slice());
         }
 
-        let mut raw = vec![0u8; self.page_size];
-        let mut read_from_wal = false;
-        if let Some(&wal_off) = self.wal_page_offsets.get(&page_num) {
+        let raw = if let Some(&wal_off) = self.wal_page_offsets.get(&page_num) {
             if let Some(ref mut wf) = self.wal_file {
-                wf.seek(SeekFrom::Start(wal_off))?;
-                wf.read_exact(&mut raw)?;
-                read_from_wal = true;
+                let hdr_off = wal_off
+                    .checked_sub(WAL_FRAME_HEADER_SIZE as u64)
+                    .ok_or_else(|| anyhow::anyhow!("invalid WAL page offset {wal_off}"))?;
+                let mut frame = vec![0u8; WAL_FRAME_HEADER_SIZE + self.page_size];
+                wf.seek(SeekFrom::Start(hdr_off))?;
+                wf.read_exact(&mut frame)?;
+                let expected_pgno = page_num
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("WAL page number overflow"))?;
+                let frame_pgno = u32::from_be_bytes(frame[0..4].try_into().unwrap());
+                let frame_salt1: [u8; 4] = frame[8..12].try_into().unwrap();
+                let frame_salt2: [u8; 4] = frame[12..16].try_into().unwrap();
+                let Some((salt1, salt2)) = self.wal_salts else {
+                    bail!("missing WAL salts while reading WAL frame for page {expected_pgno}");
+                };
+                ensure!(
+                    frame_pgno == expected_pgno && frame_salt1 == salt1 && frame_salt2 == salt2,
+                    "WAL frame header mismatch for page {expected_pgno} (concurrent checkpoint overwrite)"
+                );
+                frame.copy_within(WAL_FRAME_HEADER_SIZE.., 0);
+                frame.truncate(self.page_size);
+                frame
+            } else {
+                let mut buf = vec![0u8; self.page_size];
+                let off = (page_num as u64) * (self.page_size as u64);
+                self.db_file.seek(SeekFrom::Start(off))?;
+                self.db_file.read_exact(&mut buf)?;
+                buf
             }
-        }
-        if !read_from_wal {
+        } else {
+            let mut buf = vec![0u8; self.page_size];
             let off = (page_num as u64) * (self.page_size as u64);
             self.db_file.seek(SeekFrom::Start(off))?;
-            self.db_file.read_exact(&mut raw)?;
-        }
+            self.db_file.read_exact(&mut buf)?;
+            buf
+        };
 
         let mut plain = match self.decrypt_page {
             Some(ref f) => {
@@ -540,21 +573,23 @@ pub fn open_readonly_snapshot(
         "invalid database length {len} for page size {page_size}"
     );
     let main_pages = u32::try_from(len / page_size as u64)?;
-    let (total_pages, wal_page_offsets) = if let Some(wal) = wal_file.as_mut() {
+    let (total_pages, wal_page_offsets, wal_salts) = if let Some(wal) = wal_file.as_mut() {
         match scan_committed_wal(wal, page_size)? {
             Some(idx) => (
                 idx.committed_db_pages.unwrap_or(main_pages),
                 idx.to_vfs_offsets(page_size),
+                idx.salts(),
             ),
-            None => (main_pages, HashMap::new()),
+            None => (main_pages, HashMap::new(), None),
         }
     } else {
-        (main_pages, HashMap::new())
+        (main_pages, HashMap::new(), None)
     };
     open_readonly_with_wal(OpenSpec {
         db_file,
         wal_file,
         wal_page_offsets,
+        wal_salts,
         page_size,
         total_pages,
         decrypt_page,
@@ -987,6 +1022,7 @@ mod tests {
         );
         assert_eq!(commits.len(), 2);
 
+        let wal_salts = cursor.0.map(|p| (p.header.salt1, p.header.salt2));
         let mut offsets = HashMap::new();
         for ((total_pages, changes), expected) in commits.into_iter().zip(["original", "recalled"])
         {
@@ -999,6 +1035,7 @@ mod tests {
                 db_file: File::open(&db_path)?,
                 wal_file: Some(File::open(&wal_path)?),
                 wal_page_offsets: offsets.clone(),
+                wal_salts,
                 page_size,
                 total_pages,
                 decrypt_page: None,
@@ -1036,5 +1073,55 @@ mod tests {
         cursor.poll(&mut partial, page_size, |_, _| Ok(()), |_| count += 1)?;
         assert_eq!(count, 1);
         Ok(())
+    }
+
+    #[test]
+    fn wal_frame_salt_mismatch_returns_ioerr_read() -> Result<()> {
+        use std::io::Write as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wx_vfs_salt_mismatch_{}",
+            NEXT_VIRTUAL_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let db_path = dir.join("sample.db");
+        let wal_path = dir.join("sample.db-wal");
+
+        let res: Result<()> = (|| {
+            let writer = Connection::open(&db_path)?;
+            writer.execute_batch(
+                "PRAGMA page_size = 4096;
+                 PRAGMA journal_mode = WAL;
+                 PRAGMA wal_autocheckpoint = 0;
+                 CREATE TABLE kv(k INTEGER PRIMARY KEY, v TEXT);
+                 INSERT INTO kv VALUES (1, 'base');",
+            )?;
+            writer.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+            writer.execute("INSERT INTO kv VALUES (2, 'in_wal')", [])?;
+
+            let ro =
+                open_readonly_snapshot(File::open(&db_path)?, Some(File::open(&wal_path)?), None)?;
+
+            // Simulate a concurrent RESTART checkpoint overwriting frame 0's salt bytes in -wal
+            // before SQLite lazily reads the data page from the VFS.
+            let mut wf = std::fs::OpenOptions::new().write(true).open(&wal_path)?;
+            wf.seek(SeekFrom::Start((WAL_HEADER_SIZE + 8) as u64))?;
+            wf.write_all(&[0xde, 0xad, 0xbe, 0xef])?;
+            wf.flush()?;
+
+            let err = ro
+                .query_row("SELECT v FROM kv WHERE k = 2", [], |r| r.get::<_, String>(0))
+                .expect_err("overwritten WAL frame salt must fail with SQLITE_IOERR_READ");
+            match err {
+                rusqlite::Error::SqliteFailure(ffi_err, _) => {
+                    assert_eq!(ffi_err.extended_code, ffi::SQLITE_IOERR_READ);
+                }
+                other => bail!("expected SqliteFailure(SQLITE_IOERR_READ), got {other:?}"),
+            }
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_dir_all(&dir);
+        res
     }
 }

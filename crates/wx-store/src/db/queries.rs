@@ -1,5 +1,17 @@
 use super::*;
 
+const SQL_IN_CHUNK_SIZE: usize = 450;
+
+/// Shared SQL expression for inferring a room's kind when `contacts.kind` is NULL.
+/// Must stay in sync with [`known_system_contact`] and [`is_group_room_id`].
+const ROOM_KIND_SQL: &str = "COALESCE(c.kind,
+    CASE
+      WHEN rs.room_id LIKE '%@chatroom' OR rs.room_id LIKE '%@im.chatroom' THEN 'group'
+      WHEN rs.room_id LIKE 'gh_%' THEN 'biz'
+      WHEN rs.room_id IN ('brandservicebox@hardcode', 'brandprivatemsg@hardcode', 'notifymessage', 'weixin', 'fmessage', 'moments') THEN 'service'
+      ELSE 'person'
+    END)";
+
 pub(super) fn read_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
     Ok(MessageRow {
         id: r.get(0)?,
@@ -664,29 +676,19 @@ impl ArchiveDb {
             .filter(|s| !s.is_empty() && *s != "all");
         let pinned_flag: i64 = if pinned_only { 1 } else { 0 };
 
-        let sql = "SELECT rs.room_id,
-                          COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), rs.room_id) AS title,
-                          COALESCE(c.kind,
-                            CASE
-                              WHEN rs.room_id LIKE '%@chatroom' OR rs.room_id LIKE '%@im.chatroom' THEN 'group'
-                              WHEN rs.room_id LIKE 'gh_%' THEN 'biz'
-                              WHEN rs.room_id IN ('brandservicebox@hardcode', 'brandprivatemsg@hardcode', 'notifymessage', 'weixin', 'fmessage') THEN 'service'
-                              ELSE 'person'
-                            END) AS kind,
-                          c.pinned_ts,
-                          rs.last_ts
-                   FROM room_stats rs
-                   LEFT JOIN contacts c ON c.handle = rs.room_id
-                   WHERE rs.msg_count > 0
-                     AND (?1 IS NULL OR COALESCE(c.kind,
-                          CASE
-                            WHEN rs.room_id LIKE '%@chatroom' OR rs.room_id LIKE '%@im.chatroom' THEN 'group'
-                            WHEN rs.room_id LIKE 'gh_%' THEN 'biz'
-                            WHEN rs.room_id IN ('brandservicebox@hardcode', 'brandprivatemsg@hardcode', 'notifymessage', 'weixin', 'fmessage') THEN 'service'
-                            ELSE 'person'
-                          END) = ?1)
-                     AND (?2 = 0 OR (c.pinned_ts IS NOT NULL AND c.pinned_ts > 0))";
-        let mut stmt = self.conn.prepare(sql)?;
+        let sql = format!(
+            "SELECT rs.room_id,
+                    COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), rs.room_id) AS title,
+                    {ROOM_KIND_SQL} AS kind,
+                    c.pinned_ts,
+                    rs.last_ts
+             FROM room_stats rs
+             LEFT JOIN contacts c ON c.handle = rs.room_id
+             WHERE rs.msg_count > 0
+               AND (?1 IS NULL OR {ROOM_KIND_SQL} = ?1)
+               AND (?2 = 0 OR (c.pinned_ts IS NOT NULL AND c.pinned_ts > 0))"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query(params![kind_filter, pinned_flag])?;
         let mut out = Vec::new();
         let mut unnamed_indices: Vec<usize> = Vec::new();
@@ -701,7 +703,7 @@ impl ArchiveDb {
                     if kind == "person" {
                         kind = sys_kind.to_string();
                     }
-                } else if room_id.ends_with("@chatroom") || room_id.ends_with("@im.chatroom") {
+                } else if is_group_room_id(&room_id) {
                     needs_synth = true;
                 }
             }
@@ -753,13 +755,7 @@ impl ArchiveDb {
                 "WITH page AS (
                     SELECT rs.room_id, rs.msg_count, rs.last_ts,
                            c.remark, c.nickname,
-                           COALESCE(c.kind,
-                             CASE
-                               WHEN rs.room_id LIKE '%@chatroom' OR rs.room_id LIKE '%@im.chatroom' THEN 'group'
-                               WHEN rs.room_id LIKE 'gh_%' THEN 'biz'
-                               WHEN rs.room_id IN ('brandservicebox@hardcode', 'brandprivatemsg@hardcode', 'notifymessage', 'weixin', 'fmessage') THEN 'service'
-                               ELSE 'person'
-                             END) AS kind,
+                           {ROOM_KIND_SQL} AS kind,
                            c.avatar_sha256,
                            c.announcement, c.announcement_editor, c.announcement_ts,
                            c.owner, c.signature, c.region, c.labels_json,
@@ -843,36 +839,26 @@ impl ArchiveDb {
             .filter(|s| !s.is_empty() && *s != "all");
         let pinned_flag: i64 = if pinned_only { 1 } else { 0 };
 
+        let count_sql = format!(
+            "SELECT COUNT(*)
+             FROM room_stats rs
+             LEFT JOIN contacts c ON c.handle = rs.room_id
+             WHERE rs.msg_count > 0
+               AND (?1 IS NULL OR {ROOM_KIND_SQL} = ?1)
+               AND (?2 = 0 OR (c.pinned_ts IS NOT NULL AND c.pinned_ts > 0))"
+        );
         let total: usize = self
             .conn
-            .query_row(
-                    "SELECT COUNT(*)
-                     FROM room_stats rs
-                     LEFT JOIN contacts c ON c.handle = rs.room_id
-                     WHERE rs.msg_count > 0
-                       AND (?1 IS NULL OR COALESCE(c.kind,
-                            CASE
-                              WHEN rs.room_id LIKE '%@chatroom' OR rs.room_id LIKE '%@im.chatroom' THEN 'group'
-                              WHEN rs.room_id LIKE 'gh_%' THEN 'biz'
-                              WHEN rs.room_id IN ('brandservicebox@hardcode', 'brandprivatemsg@hardcode', 'notifymessage', 'weixin', 'fmessage') THEN 'service'
-                              ELSE 'person'
-                            END) = ?1)
-                       AND (?2 = 0 OR (c.pinned_ts IS NOT NULL AND c.pinned_ts > 0))",
-                    params![kind_filter, pinned_flag],
-                    |r| r.get::<_, i64>(0),
-                )?
-                .max(0) as usize;
+            .query_row(&count_sql, params![kind_filter, pinned_flag], |r| {
+                r.get::<_, i64>(0)
+            })?
+            .max(0) as usize;
 
-            let sql = "WITH page AS MATERIALIZED (
+        let sql = format!(
+            "WITH page AS MATERIALIZED (
                 SELECT rs.room_id, rs.msg_count, rs.last_ts,
                        c.remark, c.nickname,
-                       COALESCE(c.kind,
-                         CASE
-                           WHEN rs.room_id LIKE '%@chatroom' OR rs.room_id LIKE '%@im.chatroom' THEN 'group'
-                           WHEN rs.room_id LIKE 'gh_%' THEN 'biz'
-                           WHEN rs.room_id IN ('brandservicebox@hardcode', 'brandprivatemsg@hardcode', 'notifymessage', 'weixin', 'fmessage') THEN 'service'
-                           ELSE 'person'
-                         END) AS kind,
+                       {ROOM_KIND_SQL} AS kind,
                        c.avatar_sha256,
                        c.announcement, c.announcement_editor, c.announcement_ts,
                        c.owner, c.signature, c.region, c.labels_json,
@@ -880,13 +866,7 @@ impl ArchiveDb {
                 FROM room_stats rs
                 LEFT JOIN contacts c ON c.handle = rs.room_id
                 WHERE rs.msg_count > 0
-                  AND (?1 IS NULL OR COALESCE(c.kind,
-                       CASE
-                         WHEN rs.room_id LIKE '%@chatroom' OR rs.room_id LIKE '%@im.chatroom' THEN 'group'
-                         WHEN rs.room_id LIKE 'gh_%' THEN 'biz'
-                         WHEN rs.room_id IN ('brandservicebox@hardcode', 'brandprivatemsg@hardcode', 'notifymessage', 'weixin', 'fmessage') THEN 'service'
-                         ELSE 'person'
-                       END) = ?1)
+                  AND (?1 IS NULL OR {ROOM_KIND_SQL} = ?1)
                   AND (?2 = 0 OR (c.pinned_ts IS NOT NULL AND c.pinned_ts > 0))
                 ORDER BY (CASE WHEN c.pinned_ts IS NOT NULL AND c.pinned_ts > 0 THEN 1 ELSE 0 END) DESC,
                          rs.last_ts DESC,
@@ -943,29 +923,24 @@ impl ArchiveDb {
             LEFT JOIN contacts sc ON sc.handle = lm.sender
             ORDER BY (CASE WHEN h.pinned_ts IS NOT NULL AND h.pinned_ts > 0 THEN 1 ELSE 0 END) DESC,
                      h.last_ts DESC,
-                     h.room_id ASC";
-            let mut stmt = self.conn.prepare(sql)?;
-            let mut rows = stmt.query(params![
-                kind_filter,
-                pinned_flag,
-                limit as i64,
-                offset as i64
-            ])?;
-            let mut items = collect_room_summaries(&mut rows)?;
-            self.enrich_room_display_titles(&mut items);
-            Ok((total, items))
+                     h.room_id ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(params![
+            kind_filter,
+            pinned_flag,
+            limit as i64,
+            offset as i64
+        ])?;
+        let mut items = collect_room_summaries(&mut rows)?;
+        self.enrich_room_display_titles(&mut items);
+        Ok((total, items))
     }
 
     pub fn set_room_pinned(&mut self, room_id: &str, pinned: bool) -> Result<Option<i64>> {
         let now = now_ms();
         let pinned_ts = pinned.then_some(now / 1000);
-        let kind = if room_id.ends_with("@chatroom") {
-            "group"
-        } else if room_id.starts_with("gh_") {
-            "biz"
-        } else {
-            "person"
-        };
+        let kind = infer_room_kind(room_id);
         self.conn.execute(
             "INSERT INTO contacts (handle, kind, pinned_ts, updated_ms)
              VALUES (?1, ?2, ?3, ?4)
@@ -1130,55 +1105,6 @@ impl ArchiveDb {
             last_ts,
             shared_rooms,
         }))
-    }
-
-    pub fn transfer_status_map(&self) -> Result<HashMap<(String, i64), (String, i64)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT room_id, server_id, kind, COALESCE(status_code, 0)
-             FROM transfers WHERE room_id IS NOT NULL AND server_id IS NOT NULL",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut map = HashMap::new();
-        while let Some(r) = rows.next()? {
-            map.insert((r.get(0)?, r.get(1)?), (r.get(2)?, r.get(3)?));
-        }
-        Ok(map)
-    }
-
-    /// Targeted transfer status lookup for a page of messages using `idx_transfers_room_srv`
-    /// instead of scanning the entire `transfers` table.
-    pub fn transfer_statuses_for_messages(
-        &self,
-        rows: &[MessageRow],
-    ) -> Result<HashMap<(String, i64), (String, i64)>> {
-        let mut out = HashMap::new();
-        let candidates: Vec<(&str, i64)> = rows
-            .iter()
-            .filter_map(|m| {
-                if m.msg_type == 49 && (m.sub_type == 2000 || m.sub_type == 2001) {
-                    m.server_id.map(|sid| (m.room_id.as_str(), sid))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if candidates.is_empty() {
-            return Ok(out);
-        }
-        let mut stmt = self.conn.prepare(
-            "SELECT kind, COALESCE(status_code, 0)
-             FROM transfers
-             WHERE room_id = ?1 AND server_id = ?2
-             LIMIT 1",
-        )?;
-        for (room_id, sid) in candidates {
-            if let Ok((kind, status)) =
-                stmt.query_row(params![room_id, sid], |r| Ok((r.get(0)?, r.get(1)?)))
-            {
-                out.insert((room_id.to_string(), sid), (kind, status));
-            }
-        }
-        Ok(out)
     }
 
     /// Targeted rich transfer / red-envelope metadata lookup for a page of messages,
@@ -1389,18 +1315,6 @@ impl ArchiveDb {
         Ok(out)
     }
 
-    pub fn emoticon_blob_map(&self) -> Result<HashMap<String, String>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT md5, blob_sha256 FROM emoticons WHERE blob_sha256 IS NOT NULL")?;
-        let mut rows = stmt.query([])?;
-        let mut map = HashMap::new();
-        while let Some(r) = rows.next()? {
-            map.insert(r.get::<_, String>(0)?.to_ascii_lowercase(), r.get(1)?);
-        }
-        Ok(map)
-    }
-
     /// Resolve `<emoji md5="...">` -> archived `emoticons.blob_sha256` for a batch of sticker messages
     /// using pre-loaded `MessageRow::meta_json` and primary-key `WHERE md5 IN (...)` lookups.
     pub fn message_sticker_blobs(&self, rows: &[MessageRow]) -> Result<HashMap<i64, String>> {
@@ -1488,29 +1402,31 @@ impl ArchiveDb {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!(
-            "SELECT r.message_id, a.id, r.item_index, COALESCE(a.title, ''), a.author,
-                    a.publisher_name, a.canonical_url, a.capture_state
-             FROM article_refs r
-             JOIN articles a ON a.id = r.article_id
-             WHERE r.message_id IN ({placeholders})
-             ORDER BY r.message_id ASC, r.item_index ASC, a.id ASC"
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let mut qrows = stmt.query(rusqlite::params_from_iter(ids.iter()))?;
         let mut out: HashMap<i64, Vec<MessageArticleRef>> = HashMap::new();
-        while let Some(r) = qrows.next()? {
-            let msg_id: i64 = r.get(0)?;
-            out.entry(msg_id).or_default().push(MessageArticleRef {
-                article_id: r.get(1)?,
-                item_index: r.get(2)?,
-                title: r.get(3)?,
-                author: r.get(4)?,
-                publisher_name: r.get(5)?,
-                canonical_url: r.get(6)?,
-                capture_state: r.get(7)?,
-            });
+        for chunk in ids.chunks(SQL_IN_CHUNK_SIZE) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT r.message_id, a.id, r.item_index, COALESCE(a.title, ''), a.author,
+                        a.publisher_name, a.canonical_url, a.capture_state
+                 FROM article_refs r
+                 JOIN articles a ON a.id = r.article_id
+                 WHERE r.message_id IN ({placeholders})
+                 ORDER BY r.message_id ASC, r.item_index ASC, a.id ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut qrows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+            while let Some(r) = qrows.next()? {
+                let msg_id: i64 = r.get(0)?;
+                out.entry(msg_id).or_default().push(MessageArticleRef {
+                    article_id: r.get(1)?,
+                    item_index: r.get(2)?,
+                    title: r.get(3)?,
+                    author: r.get(4)?,
+                    publisher_name: r.get(5)?,
+                    canonical_url: r.get(6)?,
+                    capture_state: r.get(7)?,
+                });
+            }
         }
         Ok(out)
     }
@@ -1522,32 +1438,34 @@ impl ArchiveDb {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!(
-            "SELECT m.id, m.meta_json, m.raw_json, mr.raw_zstd
-             FROM messages m
-             LEFT JOIN message_raw mr ON mr.message_id = m.id
-             WHERE m.id IN ({placeholders})"
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let mut qrows = stmt.query(rusqlite::params_from_iter(ids.iter()))?;
         let mut out = HashMap::new();
-        while let Some(r) = qrows.next()? {
-            let msg_id: i64 = r.get(0)?;
-            let meta_json: Option<String> = r.get(1)?;
-            let meta = if let Some(parsed) = parse_message_meta(meta_json.as_deref()) {
-                wx_protocol::rich::LinkCardMeta {
-                    url: parsed.link_url,
-                    source: parsed.link_source,
+        for chunk in ids.chunks(SQL_IN_CHUNK_SIZE) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT m.id, m.meta_json, m.raw_json, mr.raw_zstd
+                 FROM messages m
+                 LEFT JOIN message_raw mr ON mr.message_id = m.id
+                 WHERE m.id IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut qrows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+            while let Some(r) = qrows.next()? {
+                let msg_id: i64 = r.get(0)?;
+                let meta_json: Option<String> = r.get(1)?;
+                let meta = if let Some(parsed) = parse_message_meta(meta_json.as_deref()) {
+                    wx_protocol::rich::LinkCardMeta {
+                        url: parsed.link_url,
+                        source: parsed.link_source,
+                    }
+                } else {
+                    let raw_json =
+                        resolve_raw_json(r.get(2)?, r.get::<_, Option<Vec<u8>>>(3)?.as_deref());
+                    let body = extract_raw_json_content(&raw_json).unwrap_or(raw_json);
+                    wx_protocol::rich::extract_link_card_meta(&body)
+                };
+                if meta.url.is_some() || meta.source.is_some() {
+                    out.insert(msg_id, meta);
                 }
-            } else {
-                let raw_json =
-                    resolve_raw_json(r.get(2)?, r.get::<_, Option<Vec<u8>>>(3)?.as_deref());
-                let body = extract_raw_json_content(&raw_json).unwrap_or(raw_json);
-                wx_protocol::rich::extract_link_card_meta(&body)
-            };
-            if meta.url.is_some() || meta.source.is_some() {
-                out.insert(msg_id, meta);
             }
         }
         Ok(out)
@@ -2562,75 +2480,15 @@ impl ArchiveDb {
         Ok(out)
     }
 
-    /// List all message and moment occurrences of a content-addressed blob (B-8).
+    /// List all occurrences of a content-addressed blob across all 8 reference sites (B-8).
     pub fn blob_refs(&self, sha256: &str) -> Result<Vec<BlobRefItem>> {
         objects::validate_sha256(sha256)?;
-        let mut out = Vec::new();
-        {
-            // Split `blob_sha256` and `thumb_sha256` into a UNION so SQLite uses both
-            // `idx_att_blob` and `idx_att_thumb` instead of full-scanning `message_attachments`.
-            let mut stmt = self.conn.prepare(
-                "WITH matched(message_id) AS (
-                     SELECT message_id FROM message_attachments WHERE blob_sha256 = ?1
-                     UNION
-                     SELECT message_id FROM message_attachments WHERE thumb_sha256 = ?1
-                 )
-                 SELECT m.id, m.room_id,
-                        COALESCE(NULLIF(rc.remark,''), NULLIF(rc.nickname,''), m.room_id) AS room_title,
-                        COALESCE(NULLIF(sc.remark,''), NULLIF(sc.nickname,''), m.sender) AS sender_name,
-                        m.sent_ts
-                 FROM matched
-                 JOIN messages m ON m.id = matched.message_id
-                 LEFT JOIN contacts rc ON rc.handle = m.room_id
-                 LEFT JOIN contacts sc ON sc.handle = m.sender
-                 ORDER BY m.sent_ts ASC, m.id ASC
-                 LIMIT 200",
-            )?;
-            let mut rows = stmt.query([sha256])?;
-            let mut idx = 0usize;
-            while let Some(r) = rows.next()? {
-                out.push(BlobRefItem {
-                    kind: "message".into(),
-                    id: r.get(0)?,
-                    room_id: Some(r.get(1)?),
-                    room_title: Some(r.get(2)?),
-                    sender_name: r.get(3)?,
-                    ts: r.get(4)?,
-                    role: if idx == 0 { "original" } else { "forward" }.into(),
-                });
-                idx += 1;
-            }
-        }
-        {
-            let mut stmt = self.conn.prepare(
-                "SELECT DISTINCT m.id,
-                        COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author) AS sender_name,
-                        m.posted_ts
-                 FROM moment_media mm
-                 JOIN moments m ON m.id = mm.moment_id
-                 LEFT JOIN contacts c ON c.handle = m.author
-                 WHERE mm.blob_sha256 = ?1
-                 ORDER BY m.posted_ts ASC
-                 LIMIT 100",
-            )?;
-            let mut rows = stmt.query([sha256])?;
-            while let Some(r) = rows.next()? {
-                out.push(BlobRefItem {
-                    kind: "moment".into(),
-                    id: r.get(0)?,
-                    room_id: None,
-                    room_title: None,
-                    sender_name: r.get(1)?,
-                    ts: r.get(2)?,
-                    role: "moment".into(),
-                });
-            }
-        }
-        out.sort_by_key(|it| it.ts);
-        Ok(out)
+        let mut map = self.blob_refs_batch(&[sha256.to_string()])?;
+        Ok(map.remove(sha256).unwrap_or_default())
     }
 
-    /// Batch version of `blob_refs` for up to 64 SHA-256 digests in 2 SQL queries.
+    /// Batch version of `blob_refs` covering all 8 reference sites, chunked to stay well under
+    /// SQLite's bind parameter limit.
     pub fn blob_refs_batch(&self, shas: &[String]) -> Result<HashMap<String, Vec<BlobRefItem>>> {
         let mut unique: Vec<String> = Vec::with_capacity(shas.len());
         let mut out: HashMap<String, Vec<BlobRefItem>> = HashMap::with_capacity(shas.len());
@@ -2646,194 +2504,191 @@ impl ArchiveDb {
             return Ok(out);
         }
 
-        // 1. Batched message attachment references using `idx_att_blob` and `idx_att_thumb`.
-        {
-            let n = unique.len();
-            let ph1 = (1..=n).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
-            let sql = format!(
-                "WITH matched(sha, message_id) AS (
-                     SELECT blob_sha256, message_id FROM message_attachments WHERE blob_sha256 IN ({ph1})
-                     UNION
-                     SELECT thumb_sha256, message_id FROM message_attachments WHERE thumb_sha256 IN ({ph1})
-                 )
-                 SELECT matched.sha, m.id, m.room_id,
-                        COALESCE(NULLIF(rc.remark,''), NULLIF(rc.nickname,''), m.room_id) AS room_title,
-                        COALESCE(NULLIF(sc.remark,''), NULLIF(sc.nickname,''), m.sender) AS sender_name,
-                        m.sent_ts
-                 FROM matched
-                 JOIN messages m ON m.id = matched.message_id
-                 LEFT JOIN contacts rc ON rc.handle = m.room_id
-                 LEFT JOIN contacts sc ON sc.handle = m.sender
-                 ORDER BY matched.sha ASC, m.sent_ts ASC, m.id ASC"
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
-            let mut rows = stmt.query(rusqlite::params_from_iter(unique.iter()))?;
-            while let Some(r) = rows.next()? {
-                let sha: String = r.get(0)?;
-                if let Some(list) = out.get_mut(&sha) {
-                    if list.len() >= 200 {
-                        continue;
-                    }
-                    let role = if list.is_empty() { "original" } else { "forward" };
-                    list.push(BlobRefItem {
-                        kind: "message".into(),
-                        id: r.get(1)?,
-                        room_id: Some(r.get(2)?),
-                        room_title: Some(r.get(3)?),
-                        sender_name: r.get(4)?,
-                        ts: r.get(5)?,
-                        role: role.into(),
-                    });
-                }
-            }
-        }
-
-        // 2. Indexed lookup over `moment_media` for all requested SHA-256 digests.
-        {
-            let ph = (1..=unique.len())
+        for chunk in unique.chunks(SQL_IN_CHUNK_SIZE) {
+            let ph = (1..=chunk.len())
                 .map(|i| format!("?{i}"))
                 .collect::<Vec<_>>()
                 .join(",");
-            let sql = format!(
-                "SELECT DISTINCT mm.blob_sha256,
-                        m.id,
-                        COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author) AS sender_name,
-                        m.posted_ts
-                 FROM moment_media mm
-                 JOIN moments m ON m.id = mm.moment_id
-                 LEFT JOIN contacts c ON c.handle = m.author
-                 WHERE mm.blob_sha256 IN ({ph})
-                 ORDER BY mm.blob_sha256 ASC, m.posted_ts ASC"
-            );
-            let mut moment_counts: HashMap<String, usize> = HashMap::new();
-            let mut stmt = self.conn.prepare(&sql)?;
-            let mut rows = stmt.query(rusqlite::params_from_iter(unique.iter()))?;
-            while let Some(r) = rows.next()? {
-                let sha: String = r.get(0)?;
-                let cnt = moment_counts.entry(sha.clone()).or_insert(0);
-                if *cnt < 100 {
-                    *cnt += 1;
+
+            // 1. Batched message attachment references using `idx_att_blob` and `idx_att_thumb`.
+            {
+                let sql = format!(
+                    "WITH matched(sha, message_id) AS (
+                         SELECT blob_sha256, message_id FROM message_attachments WHERE blob_sha256 IN ({ph})
+                         UNION
+                         SELECT thumb_sha256, message_id FROM message_attachments WHERE thumb_sha256 IN ({ph})
+                     )
+                     SELECT matched.sha, m.id, m.room_id,
+                            COALESCE(NULLIF(rc.remark,''), NULLIF(rc.nickname,''), m.room_id) AS room_title,
+                            COALESCE(NULLIF(sc.remark,''), NULLIF(sc.nickname,''), m.sender) AS sender_name,
+                            m.sent_ts
+                     FROM matched
+                     JOIN messages m ON m.id = matched.message_id
+                     LEFT JOIN contacts rc ON rc.handle = m.room_id
+                     LEFT JOIN contacts sc ON sc.handle = m.sender
+                     ORDER BY matched.sha ASC, m.sent_ts ASC, m.id ASC"
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+                while let Some(r) = rows.next()? {
+                    let sha: String = r.get(0)?;
                     if let Some(list) = out.get_mut(&sha) {
+                        if list.len() >= 200 {
+                            continue;
+                        }
+                        let role = if list.is_empty() { "original" } else { "forward" };
                         list.push(BlobRefItem {
-                            kind: "moment".into(),
+                            kind: "message".into(),
                             id: r.get(1)?,
-                            room_id: None,
-                            room_title: None,
-                            sender_name: r.get(2)?,
-                            ts: r.get(3)?,
-                            role: "moment".into(),
-                        });
-                    }
-                }
-            }
-        }
-
-        // 3. Indexed lookups over `articles.html_sha256`, `article_assets`, `contacts`, `emoticons`,
-        //    and `statements` so reverse blob lookups cover all 8 reference sites.
-        {
-            let ph = (1..=unique.len())
-                .map(|i| format!("?{i}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            let art_sql = format!(
-                "WITH matched(sha, article_id, role) AS (
-                     SELECT html_sha256, id, 'article_html' FROM articles WHERE html_sha256 IN ({ph})
-                     UNION
-                     SELECT blob_sha256, article_id, 'article_asset' FROM article_assets WHERE blob_sha256 IN ({ph})
-                 )
-                 SELECT matched.sha, a.id, COALESCE(a.publisher_name, a.publisher_id),
-                        COALESCE(a.published_ts, a.captured_ms / 1000, 0), matched.role
-                 FROM matched
-                 JOIN articles a ON a.id = matched.article_id"
-            );
-            let mut stmt = self.conn.prepare(&art_sql)?;
-            let mut rows = stmt.query(rusqlite::params_from_iter(unique.iter()))?;
-            while let Some(r) = rows.next()? {
-                let sha: String = r.get(0)?;
-                if let Some(list) = out.get_mut(&sha) {
-                    if list.len() < 300 {
-                        list.push(BlobRefItem {
-                            kind: "article".into(),
-                            id: r.get(1)?,
-                            room_id: None,
-                            room_title: None,
-                            sender_name: r.get(2)?,
-                            ts: r.get(3)?,
-                            role: r.get(4)?,
+                            room_id: Some(r.get(2)?),
+                            room_title: Some(r.get(3)?),
+                            sender_name: r.get(4)?,
+                            ts: r.get(5)?,
+                            role: role.into(),
                         });
                     }
                 }
             }
 
-            let contact_sql = format!(
-                "SELECT avatar_sha256, COALESCE(NULLIF(remark,''), NULLIF(nickname,''), handle),
-                        updated_ms / 1000
-                 FROM contacts
-                 WHERE avatar_sha256 IN ({ph})"
-            );
-            let mut stmt = self.conn.prepare(&contact_sql)?;
-            let mut rows = stmt.query(rusqlite::params_from_iter(unique.iter()))?;
-            while let Some(r) = rows.next()? {
-                let sha: String = r.get(0)?;
-                if let Some(list) = out.get_mut(&sha) {
-                    if list.len() < 300 {
-                        list.push(BlobRefItem {
-                            kind: "contact".into(),
-                            id: 0,
-                            room_id: None,
-                            room_title: None,
-                            sender_name: r.get(1)?,
-                            ts: r.get(2)?,
-                            role: "avatar".into(),
-                        });
+            // 2. Indexed lookup over `moment_media` for all requested SHA-256 digests.
+            {
+                let sql = format!(
+                    "SELECT DISTINCT mm.blob_sha256,
+                            m.id,
+                            COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author) AS sender_name,
+                            m.posted_ts
+                     FROM moment_media mm
+                     JOIN moments m ON m.id = mm.moment_id
+                     LEFT JOIN contacts c ON c.handle = m.author
+                     WHERE mm.blob_sha256 IN ({ph})
+                     ORDER BY mm.blob_sha256 ASC, m.posted_ts ASC"
+                );
+                let mut moment_counts: HashMap<String, usize> = HashMap::new();
+                let mut stmt = self.conn.prepare(&sql)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+                while let Some(r) = rows.next()? {
+                    let sha: String = r.get(0)?;
+                    let cnt = moment_counts.entry(sha.clone()).or_insert(0);
+                    if *cnt < 100 {
+                        *cnt += 1;
+                        if let Some(list) = out.get_mut(&sha) {
+                            list.push(BlobRefItem {
+                                kind: "moment".into(),
+                                id: r.get(1)?,
+                                room_id: None,
+                                room_title: None,
+                                sender_name: r.get(2)?,
+                                ts: r.get(3)?,
+                                role: "moment".into(),
+                            });
+                        }
                     }
                 }
             }
 
-            let em_sql = format!(
-                "SELECT blob_sha256, COALESCE(caption, md5)
-                 FROM emoticons
-                 WHERE blob_sha256 IN ({ph})"
-            );
-            let mut stmt = self.conn.prepare(&em_sql)?;
-            let mut rows = stmt.query(rusqlite::params_from_iter(unique.iter()))?;
-            while let Some(r) = rows.next()? {
-                let sha: String = r.get(0)?;
-                if let Some(list) = out.get_mut(&sha) {
-                    if list.len() < 300 {
-                        list.push(BlobRefItem {
-                            kind: "emoticon".into(),
-                            id: 0,
-                            room_id: None,
-                            room_title: None,
-                            sender_name: r.get(1)?,
-                            ts: 0,
-                            role: "sticker".into(),
-                        });
+            // 3. Indexed lookups over `articles.html_sha256`, `article_assets`, `contacts`,
+            //    `emoticons`, and `statements` so reverse blob lookups cover all 8 reference sites.
+            {
+                let art_sql = format!(
+                    "WITH matched(sha, article_id, role) AS (
+                         SELECT html_sha256, id, 'article_html' FROM articles WHERE html_sha256 IN ({ph})
+                         UNION
+                         SELECT blob_sha256, article_id, 'article_asset' FROM article_assets WHERE blob_sha256 IN ({ph})
+                     )
+                     SELECT matched.sha, a.id, COALESCE(a.publisher_name, a.publisher_id),
+                            COALESCE(a.published_ts, a.captured_ms / 1000, 0), matched.role
+                     FROM matched
+                     JOIN articles a ON a.id = matched.article_id"
+                );
+                let mut stmt = self.conn.prepare(&art_sql)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+                while let Some(r) = rows.next()? {
+                    let sha: String = r.get(0)?;
+                    if let Some(list) = out.get_mut(&sha) {
+                        if list.len() < 300 {
+                            list.push(BlobRefItem {
+                                kind: "article".into(),
+                                id: r.get(1)?,
+                                room_id: None,
+                                room_title: None,
+                                sender_name: r.get(2)?,
+                                ts: r.get(3)?,
+                                role: r.get(4)?,
+                            });
+                        }
                     }
                 }
-            }
 
-            let st_sql = format!(
-                "SELECT blob_sha256, id, COALESCE(filename, source), imported_ms / 1000
-                 FROM statements
-                 WHERE blob_sha256 IN ({ph})"
-            );
-            let mut stmt = self.conn.prepare(&st_sql)?;
-            let mut rows = stmt.query(rusqlite::params_from_iter(unique.iter()))?;
-            while let Some(r) = rows.next()? {
-                let sha: String = r.get(0)?;
-                if let Some(list) = out.get_mut(&sha) {
-                    if list.len() < 300 {
-                        list.push(BlobRefItem {
-                            kind: "statement".into(),
-                            id: r.get(1)?,
-                            room_id: None,
-                            room_title: None,
-                            sender_name: r.get(2)?,
-                            ts: r.get(3)?,
-                            role: "statement".into(),
-                        });
+                let contact_sql = format!(
+                    "SELECT avatar_sha256, COALESCE(NULLIF(remark,''), NULLIF(nickname,''), handle),
+                            updated_ms / 1000
+                     FROM contacts
+                     WHERE avatar_sha256 IN ({ph})"
+                );
+                let mut stmt = self.conn.prepare(&contact_sql)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+                while let Some(r) = rows.next()? {
+                    let sha: String = r.get(0)?;
+                    if let Some(list) = out.get_mut(&sha) {
+                        if list.len() < 300 {
+                            list.push(BlobRefItem {
+                                kind: "contact".into(),
+                                id: 0,
+                                room_id: None,
+                                room_title: None,
+                                sender_name: r.get(1)?,
+                                ts: r.get(2)?,
+                                role: "avatar".into(),
+                            });
+                        }
+                    }
+                }
+
+                let em_sql = format!(
+                    "SELECT blob_sha256, COALESCE(caption, md5)
+                     FROM emoticons
+                     WHERE blob_sha256 IN ({ph})"
+                );
+                let mut stmt = self.conn.prepare(&em_sql)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+                while let Some(r) = rows.next()? {
+                    let sha: String = r.get(0)?;
+                    if let Some(list) = out.get_mut(&sha) {
+                        if list.len() < 300 {
+                            list.push(BlobRefItem {
+                                kind: "emoticon".into(),
+                                id: 0,
+                                room_id: None,
+                                room_title: None,
+                                sender_name: r.get(1)?,
+                                ts: 0,
+                                role: "sticker".into(),
+                            });
+                        }
+                    }
+                }
+
+                let st_sql = format!(
+                    "SELECT blob_sha256, id, COALESCE(filename, source), imported_ms / 1000
+                     FROM statements
+                     WHERE blob_sha256 IN ({ph})"
+                );
+                let mut stmt = self.conn.prepare(&st_sql)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+                while let Some(r) = rows.next()? {
+                    let sha: String = r.get(0)?;
+                    if let Some(list) = out.get_mut(&sha) {
+                        if list.len() < 300 {
+                            list.push(BlobRefItem {
+                                kind: "statement".into(),
+                                id: r.get(1)?,
+                                room_id: None,
+                                room_title: None,
+                                sender_name: r.get(2)?,
+                                ts: r.get(3)?,
+                                role: "statement".into(),
+                            });
+                        }
                     }
                 }
             }
@@ -3140,22 +2995,6 @@ impl ArchiveDb {
         Ok((ocr_done, ocr_total, voice_done, voice_total))
     }
 
-    /// Record a freshly downloaded emoticon original blob in `blobs` + `emoticons.blob_sha256`.
-    pub fn set_emoticon_blob(
-        &mut self,
-        md5: &str,
-        sha256: &str,
-        bytes: u64,
-        mime: &str,
-    ) -> Result<()> {
-        self.set_emoticon_blobs_batch(&[(
-            md5.to_string(),
-            sha256.to_string(),
-            bytes,
-            mime.to_string(),
-        )])
-    }
-
     /// Record a batch of freshly downloaded emoticon original blobs in a single SQLite transaction.
     pub fn set_emoticon_blobs_batch(&mut self, items: &[(String, String, u64, String)]) -> Result<()> {
         if items.is_empty() {
@@ -3181,57 +3020,6 @@ impl ArchiveDb {
         }
         tx.commit()?;
         Ok(())
-    }
-
-    pub fn contact_display_map(&self) -> Result<HashMap<String, (String, Option<String>)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT handle, COALESCE(NULLIF(remark,''), NULLIF(nickname,''), handle), avatar_sha256
-             FROM contacts",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut map = HashMap::new();
-        while let Some(r) = rows.next()? {
-            let handle: String = r.get(0)?;
-            let mut name: String = r.get(1)?;
-            let avatar: Option<String> = r.get(2)?;
-            if name == handle {
-                if let Some((sys_name, _)) = known_system_contact(&handle) {
-                    name = sys_name.to_string();
-                }
-            }
-            map.insert(handle, (name, avatar));
-        }
-        // Register well-known WeChat hardcoded system boxes even when absent from `contacts`.
-        for (handle, sys_name) in [
-            ("brandservicebox@hardcode", "服务号"),
-            ("brandprivatemsg@hardcode", "服务号私信"),
-            ("notifymessage", "服务通知"),
-            ("weixin", "微信团队"),
-            ("fmessage", "朋友推荐消息"),
-            ("moments", "朋友圈"),
-        ] {
-            map.entry(handle.to_string())
-                .or_insert_with(|| (sys_name.to_string(), None));
-        }
-        // Synthesize readable display names for unnamed `@chatroom` groups from their member names
-        // in a single batched query instead of N+1 per-room lookups.
-        let unnamed_rooms: Vec<String> = map
-            .iter()
-            .filter(|(h, (name, _))| {
-                (h.ends_with("@chatroom") || h.ends_with("@im.chatroom")) && name == *h
-            })
-            .map(|(h, _)| h.clone())
-            .collect();
-        if !unnamed_rooms.is_empty() {
-            let room_refs: Vec<&str> = unnamed_rooms.iter().map(String::as_str).collect();
-            let synth_titles = self.synthesize_group_titles_batch(&room_refs);
-            for (room_id, synth) in synth_titles {
-                if let Some(entry) = map.get_mut(&room_id) {
-                    entry.0 = synth;
-                }
-            }
-        }
-        Ok(map)
     }
 
     fn synthesize_group_titles_batch(&self, room_ids: &[&str]) -> HashMap<String, String> {
@@ -3264,7 +3052,7 @@ impl ArchiveDb {
             let mut names_by_room: HashMap<String, Vec<String>> = HashMap::with_capacity(chunk.len());
             while let Ok(Some(r)) = qrows.next() {
                 if let (Ok(rid), Ok(name)) = (r.get::<_, String>(0), r.get::<_, String>(1)) {
-                    if !name.trim().is_empty() && !name.ends_with("@chatroom") {
+                    if !name.trim().is_empty() && !is_group_room_id(&name) {
                         names_by_room.entry(rid).or_default().push(name);
                     }
                 }
@@ -3298,7 +3086,7 @@ impl ArchiveDb {
                     if r.kind == "person" {
                         r.kind = sys_kind.to_string();
                     }
-                } else if r.room_id.ends_with("@chatroom") || r.room_id.ends_with("@im.chatroom") {
+                } else if is_group_room_id(&r.room_id) {
                     unnamed_indices.push(idx);
                 }
             }

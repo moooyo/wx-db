@@ -320,28 +320,18 @@ struct SyncCircleButton: View {
 
     var body: some View {
         switch health {
-        case .syncing(let progress):
-            let pctText = progress.fraction.map { "\(Int(($0 * 100).rounded()))%" } ?? "进行中"
-            let helpLabel = progress.fraction.map { "同步中 \(Int(($0 * 100).rounded()))%" } ?? "同步中…"
+        case .syncing:
             Button(action: {}) {
                 ZStack {
                     Circle()
                         .stroke(DS.track, lineWidth: 3)
                         .frame(width: 38, height: 38)
 
-                    if let fraction = progress.fraction {
-                        Circle()
-                            .trim(from: 0, to: min(1.0, max(0.05, fraction)))
-                            .stroke(DS.accent, style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                            .rotationEffect(.degrees(-90))
-                            .frame(width: 38, height: 38)
-                    } else {
-                        Circle()
-                            .trim(from: 0, to: 0.35)
-                            .stroke(DS.accent, style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                            .rotationEffect(.degrees(reduceMotion ? -90 : spinAngle - 90))
-                            .frame(width: 38, height: 38)
-                    }
+                    Circle()
+                        .trim(from: 0, to: 0.35)
+                        .stroke(DS.accent, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                        .rotationEffect(.degrees(reduceMotion ? -90 : spinAngle - 90))
+                        .frame(width: 38, height: 38)
 
                     Image(systemName: "arrow.triangle.2.circlepath")
                         .font(.system(size: 17, weight: .semibold))
@@ -353,9 +343,9 @@ struct SyncCircleButton: View {
             .buttonBorderShape(.circle)
             .disabled(true)
             .glassEffectID("sync-circle", in: glassNamespace)
-            .help(helpLabel)
+            .help("同步中…")
             .accessibilityLabel("立即同步")
-            .accessibilityValue(pctText)
+            .accessibilityValue("进行中")
             .onAppear {
                 guard !reduceMotion else { return }
                 spinAngle = 0

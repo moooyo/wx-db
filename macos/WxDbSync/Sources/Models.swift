@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 import Security
 
 /// Persisted non-secret collector & remote settings stored in `gui-config.json`.
@@ -68,7 +69,7 @@ struct AppConfig: Codable, Equatable, Sendable {
         let env = ProcessInfo.processInfo.environment
         let detected = discoverWeChatAccount(home: home)
         return AppConfig(
-            apiBaseURL: env["WX_DB_SERVER_URL"] ?? env["WX_DB_API_URL"] ?? "http://127.0.0.1:8787",
+            apiBaseURL: env["WX_DB_SERVER_URL"] ?? "http://127.0.0.1:8787",
             wechatDir: env["WX_DB_WECHAT_DIR"] ?? detected.dir,
             wxid: env["WX_DB_WXID"] ?? detected.wxid,
             account: env["WX_DB_ACCOUNT"] ?? "personal",
@@ -154,6 +155,7 @@ struct AppConfig: Codable, Equatable, Sendable {
 enum KeychainStore {
     private static let service = "wx-db.sync-token"
     private static let account = "default"
+    private static let logger = Logger(subsystem: "com.wx-db.sync", category: "KeychainStore")
 
     static func loadToken() -> String {
         let query: [String: Any] = [
@@ -174,18 +176,29 @@ enum KeychainStore {
         return str.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    static func saveToken(_ token: String) {
+    @discardableResult
+    static func saveToken(_ token: String) -> OSStatus {
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
         let baseQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
-        SecItemDelete(baseQuery as CFDictionary)
-        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return }
+        let deleteStatus = SecItemDelete(baseQuery as CFDictionary)
+        if deleteStatus != errSecSuccess && deleteStatus != errSecItemNotFound {
+            logger.error("SecItemDelete failed with OSStatus \(deleteStatus)")
+            return deleteStatus
+        }
+        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else {
+            return errSecSuccess
+        }
         var addQuery = baseQuery
         addQuery[kSecValueData as String] = data
-        SecItemAdd(addQuery as CFDictionary, nil)
+        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        if addStatus != errSecSuccess {
+            logger.error("SecItemAdd failed with OSStatus \(addStatus)")
+        }
+        return addStatus
     }
 }
 
@@ -270,19 +283,58 @@ struct WatchStatusLine: Decodable, Equatable, Sendable {
 struct PendingUpgradeItem: Decodable, Identifiable, Equatable, Sendable {
     let msg_key: String
     let room_id: String
+    let slot: String?
     let role: String
     let media_md5: String
     let current_quality: String
     let expires_ms: Int64
+    let filename: String?
 
-    var id: String { "\(msg_key):\(media_md5)" }
+    init(
+        msg_key: String,
+        room_id: String,
+        slot: String? = nil,
+        role: String,
+        media_md5: String,
+        current_quality: String,
+        expires_ms: Int64,
+        filename: String? = nil
+    ) {
+        self.msg_key = msg_key
+        self.room_id = room_id
+        self.slot = slot
+        self.role = role
+        self.media_md5 = media_md5
+        self.current_quality = current_quality
+        self.expires_ms = expires_ms
+        self.filename = filename
+    }
+
+    var id: String {
+        "\(msg_key):\(slot ?? "main"):\(role):\(media_md5):\(filename ?? "")"
+    }
 
     var isVideo: Bool {
         role.lowercased().contains("video")
     }
 
     var roleDisplay: String {
-        isVideo ? "视频" : "图片"
+        switch role.lowercased() {
+        case let r where r.contains("video"): "视频"
+        case let r where r.contains("voice"): "语音"
+        case let r where r.contains("file"): "文件"
+        case let r where r.contains("image"): "图片"
+        default: role
+        }
+    }
+
+    var roleIcon: String {
+        switch role.lowercased() {
+        case let r where r.contains("video"): "video"
+        case let r where r.contains("voice"): "waveform"
+        case let r where r.contains("file"): "doc"
+        default: "photo"
+        }
     }
 
     var qualityDisplay: String {
@@ -380,26 +432,9 @@ enum SetupReason: Equatable, Sendable {
     }
 }
 
-struct SyncStep: Identifiable, Equatable, Sendable {
-    enum Status: Equatable, Sendable {
-        case completed
-        case active
-        case pending
-    }
-
-    let id: Int
-    let title: String
-    let detail: String
-    let status: Status
-}
-
 struct SyncProgress: Equatable, Sendable {
     let trigger: SyncTrigger
     let startedAt: Date
-    let fraction: Double?
-    let currentStepIndex: Int?
-    let currentStepName: String?
-    let steps: [SyncStep]?
     let recordsExtracted: Int
     let pendingBlobs: Int
     let deliveredBatches: Int

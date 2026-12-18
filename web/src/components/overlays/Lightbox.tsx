@@ -27,10 +27,14 @@ export function Lightbox({
     moved: false,
   });
 
-  useEffect(() => {
-    setZoom(1);
+  const resetPan = () => {
     panRef.current = { x: 0, y: 0 };
     setPan({ x: 0, y: 0 });
+  };
+
+  useEffect(() => {
+    setZoom(1);
+    resetPan();
     setLiveMode(false);
   }, [media?.sha256, media?.liveVideoSha256]);
 
@@ -38,8 +42,7 @@ export function Lightbox({
     const clamped = Math.max(1, Math.min(4, Number(next.toFixed(2))));
     setZoom(clamped);
     if (clamped <= 1.01) {
-      panRef.current = { x: 0, y: 0 };
-      setPan({ x: 0, y: 0 });
+      resetPan();
     }
   };
 
@@ -54,13 +57,13 @@ export function Lightbox({
         e.preventDefault();
         setZoom((z) => {
           const nz = Math.max(1, Number((z - 0.5).toFixed(2)));
-          if (nz <= 1.01) setPan({ x: 0, y: 0 });
+          if (nz <= 1.01) resetPan();
           return nz;
         });
       } else if (media.kind !== 'video' && (e.key === '0' || e.key.toLowerCase() === 'r')) {
         e.preventDefault();
         setZoom(1);
-        setPan({ x: 0, y: 0 });
+        resetPan();
       }
     };
     window.addEventListener('keydown', onKey);
@@ -189,7 +192,7 @@ export function Lightbox({
               onClick={() => {
                 setLiveMode((v) => !v);
                 setZoom(1);
-                setPan({ x: 0, y: 0 });
+                resetPan();
               }}
             >
               <CircleDot size={14} aria-hidden="true" />

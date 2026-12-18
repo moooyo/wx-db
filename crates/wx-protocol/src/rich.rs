@@ -96,8 +96,8 @@ pub fn parse_rich_message(
 }
 
 fn parse_sticker(xml: &str, captions: &HashMap<String, String>) -> RichMessageInfo {
-    let md5 = extract_attr(xml, "md5").map(|s| s.to_ascii_lowercase());
-    let cdn = extract_attr(xml, "cdnurl").or_else(|| extract_attr(xml, "thumburl"));
+    let md5 = extract_xml_attr(xml, "md5").map(|s| s.to_ascii_lowercase());
+    let cdn = extract_xml_attr(xml, "cdnurl").or_else(|| extract_xml_attr(xml, "thumburl"));
     let cap = md5
         .as_deref()
         .and_then(|m| captions.get(m))
@@ -116,8 +116,8 @@ fn parse_sticker(xml: &str, captions: &HashMap<String, String>) -> RichMessageIn
 }
 
 fn parse_location(xml: &str) -> RichMessageInfo {
-    let poi = extract_attr(xml, "poiname").unwrap_or_default();
-    let label = extract_attr(xml, "label").unwrap_or_default();
+    let poi = extract_xml_attr(xml, "poiname").unwrap_or_default();
+    let label = extract_xml_attr(xml, "label").unwrap_or_default();
     let text = match (poi.trim().is_empty(), label.trim().is_empty()) {
         (false, false) if poi != label => format!("[位置] {poi} ({label})"),
         (false, _) => format!("[位置] {poi}"),
@@ -408,7 +408,7 @@ pub fn strip_inline_html_tags(input: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'<' {
             let rest = &input[i..];
-            let rest_low = rest.to_ascii_lowercase();
+            let rest_low = &lower[i..];
             let is_known_tag = rest_low.starts_with("<a ")
                 || rest_low.starts_with("<a>")
                 || rest_low.starts_with("</a>")
@@ -1237,10 +1237,6 @@ pub fn extract_xml_attr(xml: &str, attr: &str) -> Option<String> {
         search_from = pos + needle.len();
     }
     None
-}
-
-fn extract_attr(xml: &str, attr: &str) -> Option<String> {
-    extract_xml_attr(xml, attr)
 }
 
 /// Parse WeChat `<solitaire>` XML payload into human-readable numbered lines.

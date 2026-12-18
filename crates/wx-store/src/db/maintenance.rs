@@ -7,17 +7,6 @@ impl ArchiveDb {
         self.reparse_existing_messages_scoped(ReparseScope::All)
     }
 
-    /// Streaming, chunked variant of [`Self::reparse_existing_messages`]. When `only_forwards` is
-    /// true, only `(49, 19)` merged-forward records are scanned and updated.
-    pub fn reparse_existing_messages_filtered(&mut self, only_forwards: bool) -> Result<usize> {
-        let scope = if only_forwards {
-            ReparseScope::OnlyForwards
-        } else {
-            ReparseScope::All
-        };
-        self.reparse_existing_messages_scoped(scope)
-    }
-
     /// Streaming, chunked re-parse restricted to `scope` (`All`, `OnlyForwards`, or `OnlySystem`).
     pub fn reparse_existing_messages_scoped(&mut self, scope: ReparseScope) -> Result<usize> {
         const CHUNK: i64 = 2_000;
@@ -117,13 +106,6 @@ impl ArchiveDb {
                 raw_json,
             } in candidates
             {
-                let new_meta = extract_message_meta(msg_type, sub_type, &raw_json, &old_text);
-                if new_meta != old_meta && new_meta.is_some() {
-                    tx.execute(
-                        "UPDATE messages SET meta_json = ?1 WHERE id = ?2",
-                        params![new_meta, id],
-                    )?;
-                }
                 let body = serde_json::from_str::<serde_json::Value>(&raw_json)
                     .ok()
                     .and_then(|v| {
@@ -133,83 +115,89 @@ impl ArchiveDb {
                     })
                     .unwrap_or_else(|| old_text.clone());
 
+                let mut new_sender = old_sender.clone();
+                let mut new_text = old_text.clone();
+                let mut new_reply = old_reply.clone();
+                let mut new_fwd = old_fwd.clone();
+
                 if msg_type == 43 {
-                    if room_id.ends_with("@chatroom") && old_sender == room_id {
+                    if is_group_room_id(&room_id) && old_sender == room_id {
                         if let Some(from_u) =
                             wx_protocol::rich::extract_xml_attr(&body, "fromusername")
                         {
-                            if !from_u.ends_with("@chatroom") && from_u != old_sender {
-                                tx.execute(
-                                    "UPDATE messages SET sender = ?1, updated_ms = ?2 WHERE id = ?3",
-                                    params![from_u, now, id],
-                                )?;
-                                enqueue_dirty_tx(&tx, "message", id, "upsert")?;
-                                updated += 1;
+                            if !is_group_room_id(&from_u) && from_u != old_sender {
+                                new_sender = from_u;
                             }
                         }
                     }
-                    continue;
-                }
-
-                if msg_type == 49 && sub_type == 6 {
-                    continue;
-                }
-
-                if msg_type == 49 && sub_type == 19 {
+                } else if msg_type == 49 && sub_type == 6 {
+                    // File attachment XML: text is preserved as-is.
+                } else if msg_type == 49 && sub_type == 19 {
                     let (title, items) = wx_protocol::rich::extract_forwarded_record(&body);
-                    let new_text = title.unwrap_or_else(|| old_text.clone());
-                    let new_fwd = if !items.is_empty() {
-                        Some(serde_json::to_string(&items)?)
-                    } else {
-                        old_fwd.clone()
-                    };
-                    if new_text != old_text || new_fwd != old_fwd {
-                        tx.execute(
-                            "UPDATE messages SET text = ?1, forwarded_json = ?2, updated_ms = ?3 WHERE id = ?4",
-                            params![new_text, new_fwd, now, id],
-                        )?;
-                        enqueue_dirty_tx(&tx, "message", id, "upsert")?;
-                        updated += 1;
+                    if let Some(title) = title {
+                        new_text = title;
                     }
-                    continue;
-                }
-
-                if msg_type == 49 && sub_type == 57 {
+                    if !items.is_empty() {
+                        new_fwd = Some(serde_json::to_string(&items)?);
+                    }
+                } else if msg_type == 49 && sub_type == 57 {
                     if let Some((title, refer_srv)) =
                         wx_protocol::rich::extract_quote_fields(&body)
                     {
-                        let new_reply = refer_srv
-                            .map(|svrid| format!("srv:{room_id}:{svrid}"))
-                            .or_else(|| old_reply.clone());
-                        if title != old_text || new_reply != old_reply {
-                            tx.execute(
-                                "UPDATE messages SET text = ?1, reply_to_key = ?2, updated_ms = ?3 WHERE id = ?4",
-                                params![title, new_reply, now, id],
-                            )?;
-                            enqueue_dirty_tx(&tx, "message", id, "upsert")?;
-                            updated += 1;
+                        new_text = title;
+                        if let Some(svrid) = refer_srv {
+                            new_reply = Some(format!("srv:{room_id}:{svrid}"));
                         }
                     }
-                    continue;
+                } else {
+                    let parsed = wx_protocol::rich::parse_rich_message(
+                        msg_type,
+                        sub_type,
+                        &body,
+                        &empty_caps,
+                    );
+                    if let Some(mut readable) = parsed.readable_text {
+                        if matches!(msg_type, 10000 | 10002) && readable.contains("$wxid_") {
+                            readable = wx_protocol::rich::resolve_inline_wxid_placeholders(
+                                &readable,
+                                |handle| lookup_contact_display_tx(&tx, handle),
+                            );
+                        }
+                        new_text = readable;
+                    }
                 }
 
-                let parsed =
-                    wx_protocol::rich::parse_rich_message(msg_type, sub_type, &body, &empty_caps);
-                if let Some(mut new_text) = parsed.readable_text {
-                    if matches!(msg_type, 10000 | 10002) && new_text.contains("$wxid_") {
-                        new_text = wx_protocol::rich::resolve_inline_wxid_placeholders(
-                            &new_text,
-                            |handle| lookup_contact_display_tx(&tx, handle),
-                        );
-                    }
-                    if new_text != old_text {
-                        tx.execute(
-                            "UPDATE messages SET text = ?1, updated_ms = ?2 WHERE id = ?3",
-                            params![new_text, now, id],
-                        )?;
-                        enqueue_dirty_tx(&tx, "message", id, "upsert")?;
-                        updated += 1;
-                    }
+                let new_meta = extract_message_meta(msg_type, sub_type, &raw_json, &new_text);
+                let meta_changed = new_meta != old_meta && new_meta.is_some();
+                let merged_meta = if meta_changed { &new_meta } else { &old_meta };
+                let content_changed = new_sender != old_sender
+                    || new_text != old_text
+                    || new_reply != old_reply
+                    || new_fwd != old_fwd;
+
+                if content_changed {
+                    tx.execute(
+                        "UPDATE messages
+                         SET sender = ?1, text = ?2, reply_to_key = ?3, forwarded_json = ?4,
+                             meta_json = ?5, updated_ms = ?6
+                         WHERE id = ?7",
+                        params![
+                            new_sender,
+                            new_text,
+                            new_reply,
+                            new_fwd,
+                            merged_meta,
+                            now,
+                            id
+                        ],
+                    )?;
+                    enqueue_dirty_tx(&tx, "message", id, "upsert")?;
+                    updated += 1;
+                } else if meta_changed {
+                    tx.execute(
+                        "UPDATE messages SET meta_json = ?1 WHERE id = ?2",
+                        params![new_meta, id],
+                    )?;
                 }
             }
             tx.commit()?;

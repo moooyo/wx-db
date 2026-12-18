@@ -4,7 +4,6 @@ import type {
   ArticleSearchResponse,
   AttachmentRow,
   BlobRefItem,
-  MessageArticleRef,
   MessageSearchResponse,
   MomentRow,
   RoomSummary,
@@ -110,10 +109,6 @@ export interface VoiceTranscriptSegment {
 }
 
 // ---- Web API Enriched DTOs (supplementing generated `types.d.ts`) ----
-
-export type WebMessageArticleRef = MessageArticleRef & {
-  digest?: string | null;
-};
 
 export interface RoomsPageResponse {
   items: RoomSummary[];
@@ -263,10 +258,10 @@ export interface LedgerAmount {
 export interface LedgerEntry {
   id: string | number;
   occurred_at: number;
-  ts?: number;
   counterparty: string | null;
   category: string | null;
   tx_kind: string;
+  direction?: 'inflow' | 'outflow' | 'neutral' | string;
   source: string;
   amount_formatted: string;
   amount?: LedgerAmount;
@@ -350,9 +345,7 @@ export interface TransferSummary {
 }
 
 export interface WebTransferRow {
-  id?: string | number;
   transfer_id: string;
-  transaction_id?: string | null;
   kind: string;
   direction: string;
   room_id: string | null;

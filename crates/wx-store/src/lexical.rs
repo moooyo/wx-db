@@ -506,20 +506,6 @@ impl Lexical {
         Ok(total_merged)
     }
 
-    /// Waits for any background segment merges to finish and reloads the published reader.
-    pub fn wait_merging_threads(&mut self) -> Result<()> {
-        let writer = self
-            .writer
-            .get_mut()
-            .map_err(|_| anyhow!("lexical index writer mutex poisoned"))?;
-        writer.commit()?;
-        // Wait by triggering a fresh reader reload after commit; explicit merge draining is
-        // handled via commit + merge policy in Tantivy without dropping the long-lived writer.
-        self.reader.reload()?;
-        self.published.searcher = self.reader.searcher();
-        Ok(())
-    }
-
     /// Executes a typed lexical query against the currently published snapshot.
     pub fn search(&self, q: &Query) -> Result<Results> {
         self.snapshot().page(q, None)
@@ -754,7 +740,8 @@ impl LexicalReadOnly {
         reader.count(q)
     }
 
-    pub fn search_cursor(&self, q: &Query, cursor: Option<&str>) -> Result<Results> {
+    #[cfg(test)]
+    pub(crate) fn search_cursor(&self, q: &Query, cursor: Option<&str>) -> Result<Results> {
         self.search_cursor_with_facets(q, cursor, FACET_ALL)
     }
 

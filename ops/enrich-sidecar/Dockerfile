@@ -59,7 +59,7 @@ COPY --from=whisper-builder /usr/local/bin/whisper-cli /usr/local/bin/whisper-cl
 COPY --from=whisper-builder /usr/local/bin/whisper-server /usr/local/bin/whisper-server
 COPY server.py /app/server.py
 RUN useradd --system --create-home --uid 1000 --shell /usr/sbin/nologin wxdb \
-    && chown -R wxdb:wxdb /app /usr/local/lib/python*/site-packages/rapidocr/models
+    && chown -R wxdb:wxdb /usr/local/lib/python*/site-packages/rapidocr/models
 
 ENV WHISPER_MODEL=/models/ggml-large-v3-turbo-q5_0.bin \
     WHISPER_LANG=zh \
@@ -74,5 +74,7 @@ USER wxdb
 VOLUME ["/models"]
 EXPOSE 8788
 STOPSIGNAL SIGTERM
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8788/health >/dev/null || exit 1
 
 CMD ["python3", "-u", "/app/server.py"]

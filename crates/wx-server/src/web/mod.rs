@@ -4,8 +4,9 @@
 //! All writes — both HTTPS sync ingestion (`/api/sync/*`, protected by least-privilege
 //! `WX_DB_SYNC_TOKEN`) and owner Web UI mutations (annotations, room pinning, saved searches,
 //! MHTML import, purge, protected by `WX_DB_API_TOKEN`) — are serialized through an in-process
-//! Single-Writer Actor (`WriteActor`) that holds a warm `ArchiveDb` connection across bursts and
-//! releases `write.lock` after brief idleness so offline CLI tools never stall.
+//! Single-Writer Actor (`WriteActor`) that holds a persistent warm `ArchiveDb` connection and
+//! `write.lock` for the lifetime of the server daemon; admin mutations and maintenance run
+//! through the actor (HTTP `/api/admin/*`) rather than competing for `write.lock`.
 use std::{
     collections::{HashMap, VecDeque},
     fs::{self, File, OpenOptions},
@@ -13,13 +14,13 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock, RwLock,
     },
     time::{Duration, Instant},
 };
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use axum::{
     body::{self, Body, Bytes},
     extract::{DefaultBodyLimit, Path as AxumPath, Query as AxumQuery, Request, State},
@@ -85,7 +86,6 @@ const SEARCH_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(5);
 const COMPRESS_MIN_BYTES: usize = 512;
 const COMPRESS_MAX_BYTES: usize = 16 * 1024 * 1024;
 const COMPRESS_OFFLOAD_MIN_BYTES: usize = 32 * 1024;
-const STATIC_COMPRESS_CACHE_CAP: usize = 64;
 const FACET_TITLES_TOP_N: usize = 64;
 const MAX_SYNC_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CHUNKED_UPLOAD_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
@@ -139,8 +139,7 @@ pub struct WebConfig {
 /// Bounded pool of warm read-only SQLite WAL connections.
 ///
 /// Keeping warm idle read-only handles eliminates per-request connection setup / schema parsing
-/// and prevents `sqlite3_close()` last-connection forced WAL checkpoints when `WriteActor`
-/// releases its writer connection after 200ms idle.
+/// and avoids repeated SQLite schema reload overhead under concurrent Web UI traffic.
 struct ReadPool {
     root: PathBuf,
     conns: Mutex<Vec<(ArchiveDb, i64)>>,
@@ -374,7 +373,6 @@ struct WebState {
     write_actor: WriteActor,
     search_flush_interval: Duration,
     dirty_pending: AtomicUsize,
-    archive_gen: AtomicU64,
     last_search_flush: Mutex<Instant>,
     upload_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     search: RwLock<Option<SearchReader>>,
@@ -451,7 +449,6 @@ impl WebState {
             write_actor,
             search_flush_interval,
             dirty_pending: AtomicUsize::new(0),
-            archive_gen: AtomicU64::new(0),
             last_search_flush: Mutex::new(Instant::now()),
             upload_locks: Mutex::new(HashMap::new()),
             search: RwLock::new(search),
@@ -560,7 +557,6 @@ impl WebState {
         if let Ok(dv) = db.data_version() {
             if dv != db.last_data_version {
                 db.last_data_version = dv;
-                self.archive_gen.fetch_add(1, Ordering::AcqRel);
                 if let Some(entry) = self.status_cache.write().expect("status_cache write").as_mut()
                 {
                     entry.1 = true;
@@ -570,7 +566,6 @@ impl WebState {
     }
 
     async fn after_write(self: &Arc<Self>, refresh_search: bool) {
-        self.archive_gen.fetch_add(1, Ordering::AcqRel);
         if let Some(entry) = self.status_cache.write().expect("status_cache write").as_mut() {
             entry.1 = true;
         }

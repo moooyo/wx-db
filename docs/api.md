@@ -29,6 +29,7 @@ The Vite + Preact SPA is embedded directly into the `wx-db` binary at compile ti
 
 - **`GET /api/sync/status`** — Archive summary counts (same schema as `GET /api/status`) for collector health checks.
 - **`POST /api/sync/blobs/missing`** — Body: `{"sha256": ["<64-hex>", ...]}` (up to 10,000 hashes). Returns `{"missing": [...]}` listing digests absent from `objects/`. Confirms durability before reusing files not yet registered in the archive.
+- **`POST /api/sync/attachments/upgrade-targets`** — Body: `{"targets": [{"thumb_sha256": "<64-hex>", "role": "image"|"video"}]}` (up to 1,000 targets). Returns `{"matches": [{"thumb_sha256", "role", "slot", "msg_key", "source_key?", "room_id", "msg_type"}]}` listing archived thumbnail-only attachments that collectors can upgrade when a full original appears.
 - **`PUT /api/sync/blobs/{sha256}`** — Streaming single-blob upload (up to 256 MiB; clients use it for blobs `<= 16 MiB`). Verifies SHA-256 on the fly (`422` on mismatch) and confirms the immutable object in `objects/<xx>/<sha256>` before replying.
 - **`POST /api/sync/uploads`** — Init/resume a chunked upload (`{"sha256": "<64-hex>", "total_bytes": 123456789}`). Returns `{"status": "uploading"|"complete", "offset": <bytes>, "chunk_size": 8388608}`.
 - **`PATCH /api/sync/uploads/{sha256}`** — Append the next chunk (`X-Upload-Offset: <u64>`, optional `X-Chunk-Sha256: <64-hex>`). Returns `409 Conflict` with `{"expected_offset": <u64>}` if the offset is stale. Offsets report staging progress, not durable publication.
@@ -36,6 +37,9 @@ The Vite + Preact SPA is embedded directly into the `wx-db` binary at compile ti
 - **`POST /api/sync/ingest-stream`** (optional `?no_index=1`) — Framed binary stream (`B <sha256> <len>\n<bytes>\n`, `R <len>\n<json>\n`, mandatory terminator `E\n`). Stages blobs privately until the complete stream is accepted, then syncs the objects before committing records via the Single-Writer Actor.
 - **`POST /api/sync/batch`** (optional `?no_index=1`) — Commits JSONL (`application/x-ndjson`, optional `Content-Encoding: zstd`) or JSON (`{"records": [...]}`) records via the Single-Writer Actor after blobs are uploaded.
 
+### Authentication Endpoints (`/api/auth/*`)
+
+- **`GET /api/auth/status`** — Unauthenticated probe returning `{"authenticated": true|false, "auth_enabled": true|false}` (also used by container `HEALTHCHECK`).
 - **`POST /api/auth/login`** — Body: `{"token": "<token>"}`. Verifies the token and sets an `HttpOnly; SameSite=Strict` `wx_db_token` cookie (30 days; rate-limited after 10 failures/min).
 - **`POST /api/auth/logout`** — Clears the `wx_db_token` cookie.
 
@@ -155,6 +159,12 @@ Paginated conversation media/files/links for the chat info pane.
 
 Response: `{ "total": <int>, "items": [{ "message_id", "sent_ts", "sender_name", "blob_sha256", "thumb_sha256", "filename", "size_bytes", "duration_ms", "width", "height", "link_title", "link_url", "article_id?", "capture_state?" }], "next_cursor": <string | null> }`.
 
+### `GET /api/rooms/{room_id}/media/senders`
+
+Returns sender counts for a conversation's media/files/links tab (`kind`: `image` default, `video`, `file`, or `link`).
+
+Response: `{ "total": <int>, "senders": [{ "handle", "display_name", "room_nickname?", "avatar_sha256?", "is_self", "count" }] }`.
+
 ### `GET /api/contacts`
 
 Legacy pinyin contact lookup (`q`, optional `room`, `limit`).
@@ -247,11 +257,15 @@ Note: `spans` are UTF-8 byte offsets `[start, end)` within `snippet.text`. Voice
 
 ### `GET /api/search/counts`
 
-Accepts the same filter parameters as `GET /api/search` and returns cross-domain hit counts for the 8 search scope tabs:
+Accepts the same filter parameters as `GET /api/search` and returns cross-domain hit counts for the search scope tabs:
 
 ```json
 { "messages": 11, "contacts": 3, "images": 2, "files": 2, "moments": 2, "articles": 3, "ledger": 2 }
 ```
+
+### `GET /api/search/overview`
+
+Aggregated overview endpoint for the "All" search tab. Accepts the same filter parameters as `GET /api/search` and returns `counts` plus top previews across `messages`, `directory`, `images`, `files`, `moments`, `articles`, `transfers`, and `ledger` in a single HTTP round-trip and single `ReadPool` lease.
 
 ### `GET /api/admin/search-metrics`
 
@@ -272,7 +286,7 @@ Uses the web API authentication policy, not the sync token. Returns the publishe
 ## 4. Moments (SNS)
 
 - `GET /api/moments?before_ts=&limit=40` — Reverse chronological Moments feed with resolved `like_names` and `comments_resolved`.
-- `GET /api/moments/search?q=&author=&after=&before=&cursor=&limit=30` — Full-text (Tantivy) or filter-only Moments search returning `{ "total", "hits", "next_cursor" }`.
+- `GET /api/moments/search?q=&author=&after=&before=&cursor=&limit=30` — Full-text (SQLite FTS5) or filter-only Moments search returning `{ "total", "hits", "next_cursor" }`.
 - `GET /api/moment-notifications?cursor=&limit=50` — Paginated like/comment notifications returning `{ "total", "items", "next_cursor" }`. Use `limit=0` to fetch only the total, without reading or sorting the notification list.
 
 ---
@@ -308,17 +322,33 @@ Web ledger endpoints are strictly **read-only** (billing CSV statements are impo
 - `GET /blob/{sha256}` — Streams a content-addressed file from `objects/<xx>/<sha256>` with HTTP `Range` support (`200`, `206`, `416`) and `X-Content-Type-Options: nosniff`.
   - `raw=0|1` (default `0`): lazily transcodes SILK v3 to `audio/ogg` (Opus) and raw HEVC/HEIC to `image/webp`.
   - `thumb=240|480|800` (optional): lazily generates and caches a longest-edge WebP thumbnail in `views/derivatives/`. Non-allowlisted pixel sizes return `400 Bad Request`.
-- `GET /api/blobs/{sha256}/refs` — Lists every message (`original` / `forward`) and moment (`moment`) referencing `sha256`.
+- `GET /api/blobs/{sha256}/refs` — Lists every message (`original` / `forward`), moment (`moment`), article, contact, emoticon, or statement referencing `sha256`.
+- `POST /api/blobs/refs-batch` — Body: `{"shas": ["<64-hex>", ...]}` (max 64 digests). Batch-resolves references for multiple blobs, returning `{"refs": {"<sha256>": [...]}}`.
 
 ---
 
-## 8. Owner Mutations
+## 8. Owner Mutations & Admin Maintenance
 
-These endpoints briefly acquire `write.lock` and sync Tantivy before returning.
+All endpoints below require the owner web API token (`WX_DB_API_TOKEN`, never `WX_DB_SYNC_TOKEN`) and serialize writes through the in-process Single-Writer Actor (`WriteActor`).
+
+### Owner Mutations
 
 - `POST /api/annotate` — Sets or clears `note` and/or `tags` on a `message` or `article`.
 - `POST /api/purge-blob` — Physically deletes a blob from `objects/` while retaining message text.
 - `POST /api/purge-record` — Permanently deletes a `message` or `article`, removes it from Tantivy, deletes unreferenced blobs, and optionally adds its key hash to `purge_blocklist`.
+
+### Admin Maintenance Endpoints (`/api/admin/maintenance/*`)
+
+Long-running maintenance jobs execute heavy I/O lock-free outside `WriteActor` and return `409 Conflict` if the same job is already running. Passing `?async=1` starts the job in the background and immediately returns `202 Accepted` with `{"accepted": true, "job": "<name>"}` (recommended behind reverse proxies).
+
+- **`GET /api/admin/maintenance/status`** — Returns persisted and live execution state for all maintenance jobs (`{"jobs": {"<name>": {"running", "last_run_ms", "last_error", "run_count"}}}`).
+- **`GET /api/admin/maintenance/snapshot`** — Streams a consistent `application/vnd.sqlite3` snapshot of `archive.db` directly over HTTP via `WriteActor` (`Cache-Control: no-store`). Sets `X-Wx-Db-Corrupt-Blobs` (comma-separated SHA-256 hex list) when corrupt blobs are recorded so `ops/backup-restic.sh` can build its exclude file atomically.
+- **`POST /api/admin/maintenance/flush-index`** — Publishes all pending Tantivy message changes (`sync_dirty`) and compacts eligible message segments, returning `{"indexed_dirty": <int>, "merged_segments": <int>}`.
+- **`POST /api/admin/maintenance/verify`** (optional `?async=1`) — Verifies SHA-256 integrity of every `status = 'present'` blob in `objects/` and updates `local_ops`.
+- **`POST /api/admin/maintenance/rebuild`** (optional `?async=1`) — Builds a fresh Tantivy message index generation offline, reconciles concurrent mutations under `WriteActor`, and atomically swaps `views/tantivy`.
+- **`POST /api/admin/maintenance/fetch-articles`** (optional `?async=1`, `?partial_id=<article_id>`) — Runs a polite official-account article capture round for pending articles, or (when `partial_id` is supplied) retries only missing image URLs for that partial article under the `refill-article-images` job lock.
+- **`POST /api/admin/maintenance/fetch-emoticons`** (optional `?async=1`) — Downloads up to 100 pending emoticon originals from allowlisted WeChat CDN hosts into `objects/`.
+- **`POST /api/admin/maintenance/enrich`** (optional `?async=1`) — Runs resumable OCR and voice transcription against `WX_DB_ENRICH_ENDPOINT` (returns `503 Service Unavailable` if `WX_DB_ENRICH_ENDPOINT` is not configured).
 
 ---
 

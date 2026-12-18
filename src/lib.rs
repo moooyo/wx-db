@@ -7,7 +7,7 @@
 
 pub use wx_collector::wechat;
 pub use wx_protocol as protocol;
-pub use wx_server::{articles, emoticons, enrich, media, media_http, net_guard, web};
+pub use wx_server::{articles, emoticons, enrich, media, web};
 pub use wx_store::{contacts, db, lexical, objects, search};
 
 #[cfg(feature = "ledger")]

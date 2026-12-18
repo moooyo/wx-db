@@ -57,6 +57,7 @@ export function ArchivePage({
   const [tab, setTab] = useState<'emoticons' | 'requests' | 'solitaires'>('emoticons');
   const [activePkg, setActivePkg] = useState('');
   const [emoticons, setEmoticons] = useState<EmoticonRow[]>([]);
+  const [emoticonsPkg, setEmoticonsPkg] = useState<string | null>(null);
   const [hasMoreEmoticons, setHasMoreEmoticons] = useState(false);
   const [loadingMoreEmoticons, setLoadingMoreEmoticons] = useState(false);
   const [emoticonError, setEmoticonError] = useState(false);
@@ -81,22 +82,39 @@ export function ArchivePage({
     ? `/api/emoticons?package_id=${encodeURIComponent(activePkg)}&limit=${EMOTICON_PAGE_SIZE}`
     : `/api/emoticons?limit=${EMOTICON_PAGE_SIZE}`;
 
-  const firstEmoticonsQuery = useQuery<EmoticonRow[]>(
+  const firstEmoticonsQuery = useQuery<{ pkg: string; list: EmoticonRow[] }>(
     firstEmoticonsUrl,
-    (signal) => apiJson<EmoticonRow[]>(firstEmoticonsUrl, { signal }).catch(() => []),
+    async (signal) => ({
+      pkg: activePkg,
+      list: await apiJson<EmoticonRow[]>(firstEmoticonsUrl, { signal }).catch(() => []),
+    }),
     { staleTimeMs: 60_000 }
   );
 
   useEffect(() => {
-    const list = firstEmoticonsQuery.data;
-    if (!list) return;
     emoticonReqSeqRef.current += 1;
     loadingMoreEmoticonsRef.current = false;
     setLoadingMoreEmoticons(false);
     setEmoticonError(false);
-    setEmoticons(list);
-    setHasMoreEmoticons(list.length >= EMOTICON_PAGE_SIZE);
+    setEmoticons([]);
+    setEmoticonsPkg(null);
+    setHasMoreEmoticons(false);
+  }, [activePkg]);
+
+  useEffect(() => {
+    const res = firstEmoticonsQuery.data;
+    if (!res || res.pkg !== activePkg) return;
+    emoticonReqSeqRef.current += 1;
+    loadingMoreEmoticonsRef.current = false;
+    setLoadingMoreEmoticons(false);
+    setEmoticonError(false);
+    setEmoticons(res.list);
+    setEmoticonsPkg(res.pkg);
+    setHasMoreEmoticons(res.list.length >= EMOTICON_PAGE_SIZE);
   }, [firstEmoticonsQuery.data, activePkg]);
+
+  const activeEmoticons = emoticonsPkg === activePkg ? emoticons : [];
+  const emoticonsPending = firstEmoticonsQuery.loading || emoticonsPkg !== activePkg;
 
   const requestsQuery = useQuery<FriendRequestRow[]>(
     tab === 'requests' ? '/api/friend-requests?limit=500' : null,
@@ -152,6 +170,29 @@ export function ArchivePage({
   const packages = packagesQuery.data ?? [];
   const requests = requestsQuery.data ?? null;
   const solitaires = solitairesQuery.data ?? null;
+
+  if (statusQuery.error && !status) {
+    return (
+      <div class="page-scroll">
+        <div class="page-inner">
+          <div class="card">
+            <EmptyState
+              text={`加载档案状态失败：${statusQuery.error.message || '请稍后重试'}`}
+              action={
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm press"
+                  onClick={() => void statusQuery.refetch()}
+                >
+                  重试
+                </button>
+              }
+            />
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   if (statusQuery.loading || !status) {
     return (
@@ -370,9 +411,9 @@ export function ArchivePage({
                 ))}
               </div>
             )}
-            {firstEmoticonsQuery.loading && emoticons.length === 0 ? (
+            {emoticonsPending && activeEmoticons.length === 0 ? (
               <LoadingState />
-            ) : emoticons.length === 0 ? (
+            ) : activeEmoticons.length === 0 ? (
               <EmptyState icon={Smile} text="暂无已归档表情" />
             ) : (
               <>
@@ -383,7 +424,7 @@ export function ArchivePage({
                     gap: '10px',
                   }}
                 >
-                  {emoticons.map((e) => (
+                  {activeEmoticons.map((e) => (
                     <button
                       key={e.md5}
                       type="button"
@@ -441,12 +482,12 @@ export function ArchivePage({
                   ))}
                 </div>
                 <InfiniteScrollFooter
-                  hasMore={hasMoreEmoticons}
+                  hasMore={hasMoreEmoticons && !emoticonsPending}
                   loading={loadingMoreEmoticons}
                   error={emoticonError}
-                  cursor={`${activePkg}:${emoticons.length}`}
+                  cursor={`${activePkg}:${activeEmoticons.length}`}
                   onLoadMore={() => void loadMoreEmoticons()}
-                  endText={`已加载全部 ${emoticons.length.toLocaleString('en-US')} 个表情`}
+                  endText={`已加载全部 ${activeEmoticons.length.toLocaleString('en-US')} 个表情`}
                 />
               </>
             )}

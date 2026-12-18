@@ -2357,4 +2357,223 @@ mod sysmsg_tests {
         assert_eq!(db.repair_article_urls()?, 0);
         Ok(())
     }
+
+    #[test]
+    fn blob_refs_covers_all_reference_sites_via_batch_delegation() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+        let (sha, len) = objects::put_bytes(db.paths(), b"shared-blob-bytes")?;
+
+        db.ingest_batch(&[
+            IngestRecord::Contact(ContactInput {
+                handle: "wxid_avatar".into(),
+                kind: "person".into(),
+                nickname: Some("AvatarUser".into()),
+                avatar_sha256: Some(sha.clone()),
+                ..Default::default()
+            }),
+            IngestRecord::Article(ArticleInput {
+                canonical_key: "mp:biz:1:1".into(),
+                publisher_id: "gh_pub".into(),
+                publisher_name: Some("Pub".into()),
+                title: Some("Art".into()),
+                author: None,
+                published_ts: Some(1_700_000_010),
+                canonical_url: "https://mp.weixin.qq.com/s/art".into(),
+                capture_state: "complete".into(),
+                html_sha256: Some(sha.clone()),
+                body_text: "body".into(),
+                assets: BTreeMap::new(),
+                force: false,
+                ref_msg_key: None,
+                ref_item_index: 0,
+            }),
+            IngestRecord::Emoticon(EmoticonInput {
+                md5: "deadbeef01".into(),
+                package_id: None,
+                caption: Some("smile".into()),
+                emoticon_type: None,
+                blob_sha256: Some(sha.clone()),
+                cdn_url: None,
+                thumb_url: None,
+                encrypt_url: None,
+                aes_key: None,
+            }),
+        ])?;
+        db.conn().execute(
+            "INSERT OR IGNORE INTO blobs (sha256, bytes, mime, media_kind, status, first_seen_ms)
+             VALUES (?1, ?2, 'application/octet-stream', 'file', 'present', 1)",
+            params![sha, len as i64],
+        )?;
+
+        let refs = db.blob_refs(&sha)?;
+        let kinds: BTreeSet<&str> = refs.iter().map(|r| r.kind.as_str()).collect();
+        assert!(kinds.contains("contact"), "blob_refs must include contact avatars");
+        assert!(kinds.contains("article"), "blob_refs must include article html/assets");
+        assert!(kinds.contains("emoticon"), "blob_refs must include emoticon stickers");
+        Ok(())
+    }
+
+    #[test]
+    fn wxid_placeholders_resolved_before_meta_json_on_insert_and_reparse() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+
+        db.ingest_batch(&[IngestRecord::Contact(ContactInput {
+            handle: "wxid_alice01".into(),
+            kind: "person".into(),
+            nickname: Some("Alice".into()),
+            ..Default::default()
+        })])?;
+
+        let raw_sys = serde_json::json!({
+            "content": "<_wc_custom_link_>你领取了$wxid_alice01$的红包</_wc_custom_link_>"
+        })
+        .to_string();
+
+        // 1. Insert path: resolved_text must be fed into extract_message_meta.
+        db.ingest_batch(&[IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_sys:1".into(),
+            source_key: None,
+            room_id: "room_sys".into(),
+            sender: "wxid_alice01".into(),
+            server_id: Some(1),
+            msg_type: 10000,
+            sub_type: 0,
+            sent_ts: 1_700_000_001,
+            sort_seq: 1,
+            outgoing: false,
+            recalled: false,
+            text: "你领取了$wxid_alice01$的红包".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: raw_sys.clone(),
+            attachments: vec![],
+        })])?;
+
+        let (text1, meta1): (String, Option<String>) = db.conn().query_row(
+            "SELECT text, meta_json FROM messages WHERE msg_key = 'srv:room_sys:1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(text1, "你领取了Alice的红包");
+        let meta1 = meta1.expect("meta_json populated on insert");
+        assert!(
+            meta1.contains("Alice") && !meta1.contains("$wxid_alice01$"),
+            "meta_json on insert must contain resolved display name, got: {meta1}"
+        );
+
+        // 2. Reparse path: simulate a legacy row whose text and meta_json still hold raw $wxid_...$.
+        db.conn().execute(
+            "UPDATE messages SET text = '你领取了$wxid_alice01$的红包', meta_json = NULL
+             WHERE msg_key = 'srv:room_sys:1'",
+            [],
+        )?;
+        let reparsed = db.reparse_existing_messages_scoped(ReparseScope::OnlySystem)?;
+        assert_eq!(reparsed, 1);
+
+        let (text2, meta2): (String, Option<String>) = db.conn().query_row(
+            "SELECT text, meta_json FROM messages WHERE msg_key = 'srv:room_sys:1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(text2, "你领取了Alice的红包");
+        let meta2 = meta2.expect("meta_json populated on reparse");
+        assert!(
+            meta2.contains("Alice") && !meta2.contains("$wxid_alice01$"),
+            "meta_json on reparse must reflect resolved text in a single pass, got: {meta2}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn room_kind_detection_consistent_for_wecom_groups_and_moments() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+
+        // Seed rooms without prior contacts rows so SQL fallback and upsert helpers are exercised.
+        db.ingest_batch(&[
+            IngestRecord::Message(MessageInput {
+                msg_key: "srv:wecom:1".into(),
+                source_key: None,
+                room_id: "123456@im.chatroom".into(),
+                sender: "wxid_a".into(),
+                server_id: Some(1),
+                msg_type: 1,
+                sub_type: 0,
+                sent_ts: 1_700_000_001,
+                sort_seq: 1,
+                outgoing: false,
+                recalled: false,
+                text: "wecom".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![],
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "srv:moments:1".into(),
+                source_key: None,
+                room_id: "moments".into(),
+                sender: "moments".into(),
+                server_id: Some(1),
+                msg_type: 1,
+                sub_type: 0,
+                sent_ts: 1_700_000_002,
+                sort_seq: 1,
+                outgoing: false,
+                recalled: false,
+                text: "moment notice".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![],
+            }),
+        ])?;
+
+        // SQL room kind fallback must classify @im.chatroom as 'group' and 'moments' as 'service'.
+        let service_candidates = db.list_room_search_candidates(Some("service"), false)?;
+        assert!(
+            service_candidates.iter().any(|r| r.room_id == "moments" && r.kind == "service"),
+            "moments room must be classified as service in SQL filter"
+        );
+        let (service_total, service_page) = db.list_rooms_page(Some("service"), false, 0, 10)?;
+        assert_eq!(service_total, 1);
+        assert_eq!(service_page[0].room_id, "moments");
+        assert_eq!(service_page[0].kind, "service");
+
+        // set_room_pinned and SessionMeta upsert must infer the same kinds.
+        db.set_room_pinned("123456@im.chatroom", true)?;
+        db.set_room_pinned("moments", true)?;
+        db.ingest_batch(&[
+            IngestRecord::SessionMeta(SessionMetaInput {
+                room_id: "999999@im.chatroom".into(),
+                is_hidden: false,
+                draft: Some("hi".into()),
+            }),
+            IngestRecord::SessionMeta(SessionMetaInput {
+                room_id: "weixin".into(),
+                is_hidden: false,
+                draft: None,
+            }),
+        ])?;
+
+        let kind_of = |handle: &str| -> String {
+            db.conn()
+                .query_row(
+                    "SELECT kind FROM contacts WHERE handle = ?1",
+                    [handle],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(kind_of("123456@im.chatroom"), "group");
+        assert_eq!(kind_of("999999@im.chatroom"), "group");
+        assert_eq!(kind_of("moments"), "service");
+        assert_eq!(kind_of("weixin"), "service");
+        Ok(())
+    }
 }

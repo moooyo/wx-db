@@ -182,29 +182,27 @@ export function DateRangePillPicker({
 
   return (
     <div ref={wrapRef} class="drp-wrap">
-      <button
-        type="button"
-        class={`drp-trigger press ${hasRange ? 'active' : ''}`}
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-      >
-        <Calendar size={14} aria-hidden="true" />
-        <span class="mono">{label}</span>
+      <div class={`drp-pill ${hasRange ? 'active' : ''}`}>
+        <button
+          type="button"
+          class={`drp-trigger press ${hasRange ? 'active' : ''}`}
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+        >
+          <Calendar size={14} aria-hidden="true" />
+          <span class="mono">{label}</span>
+        </button>
         {hasRange && (
-          <span
-            role="button"
-            tabIndex={0}
+          <button
+            type="button"
             aria-label="清除日期范围"
             class="drp-clear"
-            onClick={(e) => {
-              e.stopPropagation();
-              applyPreset('clear');
-            }}
+            onClick={() => applyPreset('clear')}
           >
             <X size={12} aria-hidden="true" />
-          </span>
+          </button>
         )}
-      </button>
+      </div>
 
       {open && (
         <div

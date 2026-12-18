@@ -9,7 +9,7 @@ import {
   Search,
   X,
 } from 'lucide-preact';
-import { apiJson, fmtFullDateTime, fmtMinorMoney, fmtShortDate, navigate } from '../lib/api';
+import { apiJson, fmtFullDateTime, fmtMinorMoney, fmtShortDate, navigate, qs } from '../lib/api';
 import { useQuery } from '../lib/query';
 import type {
   DateRangeValue,
@@ -62,9 +62,24 @@ export function LedgerPage({
     return () => clearTimeout(t);
   }, [transferQ]);
 
-  const mParam = month && month !== 'all' ? `&month=${encodeURIComponent(month)}` : '';
-  const cParam = currency ? `&currency=${encodeURIComponent(currency)}` : '';
-  const summaryUrl = `/api/ledger/summary?${cParam}${mParam}`;
+  const handleDateRangeChange = (next: DateRangeValue) => {
+    setDateRange(next);
+    if (next.after || next.before) setMonth('all');
+  };
+
+  const handleMonthChange = (nextMonth: string) => {
+    setMonth(nextMonth);
+    if (nextMonth !== 'all') setDateRange({ after: null, before: null });
+  };
+
+  const hasDateRange = Boolean(dateRange.after || dateRange.before);
+  const activeMonth = !hasDateRange && month && month !== 'all' ? month : '';
+  const summaryUrl = `/api/ledger/summary${qs({
+    currency,
+    month: activeMonth,
+    after: dateRange.after,
+    before: dateRange.before,
+  })}`;
 
   const summaryQuery = useQuery<LedgerSummaryResponse>(
     summaryUrl,
@@ -94,7 +109,15 @@ export function LedgerPage({
   const statements = statementsQuery.data ?? [];
 
   const entriesUrl =
-    subroute === 'entries' ? `/api/ledger/entries?limit=100${cParam}${mParam}` : null;
+    subroute === 'entries'
+      ? `/api/ledger/entries${qs({
+          limit: 100,
+          currency,
+          month: activeMonth,
+          after: dateRange.after,
+          before: dateRange.before,
+        })}`
+      : null;
   const entriesQuery = useQuery<LedgerEntriesResponse>(
     entriesUrl,
     (signal) => apiJson<LedgerEntriesResponse>(entriesUrl!, { signal }),
@@ -111,7 +134,7 @@ export function LedgerPage({
     setEntriesError(false);
     setEntries(ent.items || []);
     setEntriesCursor(ent.next_cursor || null);
-  }, [entriesQuery.data, subroute, month, currency]);
+  }, [entriesQuery.data, subroute, month, currency, dateRange.after, dateRange.before]);
 
   const kind = subroute === 'transfers' ? 'transfer' : 'red_envelope';
   const dirQ = direction === 'all' ? '' : `&direction=${direction}`;
@@ -157,7 +180,7 @@ export function LedgerPage({
       if (reqSeq !== listReqSeqRef.current) return;
       setTransferData((prev) => {
         const keyOf = (x: WebTransferRow) =>
-          String(x.id ?? `${x.room_id}:${x.begin_ts}:${x.amount}:${x.transaction_id || ''}`);
+          x.transfer_id || `${x.room_id}:${x.begin_ts}:${x.amount}`;
         const seen = new Set((prev?.items || []).map(keyOf));
         const fresh = (res.items || []).filter((x) => {
           const k = keyOf(x);
@@ -188,12 +211,19 @@ export function LedgerPage({
     setEntriesError(false);
     try {
       const res = await apiJson<LedgerEntriesResponse>(
-        `/api/ledger/entries?limit=100&cursor=${encodeURIComponent(entriesCursor)}${cParam}${mParam}`
+        `/api/ledger/entries${qs({
+          limit: 100,
+          cursor: entriesCursor,
+          currency,
+          month: activeMonth,
+          after: dateRange.after,
+          before: dateRange.before,
+        })}`
       );
       if (reqSeq !== listReqSeqRef.current) return;
       setEntries((prev) => {
         const keyOf = (x: LedgerEntry) =>
-          String(x.id ?? `${x.ts}:${x.amount_formatted}:${x.counterparty || ''}`);
+          String(x.id ?? `${x.occurred_at}:${x.amount_formatted}:${x.counterparty || ''}`);
         const seen = new Set(prev.map(keyOf));
         const fresh = (res.items || []).filter((x) => {
           const k = keyOf(x);
@@ -240,7 +270,7 @@ export function LedgerPage({
               align="right"
               after={dateRange.after}
               before={dateRange.before}
-              onChange={setDateRange}
+              onChange={handleDateRangeChange}
             />
             <ExportFormatPill
               from={dateRange.after}
@@ -284,7 +314,7 @@ export function LedgerPage({
                   ariaLabel="选择月份"
                   placeholder="筛选月份…"
                   value={month}
-                  onChange={setMonth}
+                  onChange={handleMonthChange}
                   options={[
                     { value: 'all', label: '全部月份' },
                     ...(summary?.months || []).map((m) => ({ value: m, label: m })),
@@ -355,7 +385,18 @@ export function LedgerPage({
                         </thead>
                         <tbody>
                           {entries.map((it) => {
-                            const isIn = it.tx_kind === 'income' || it.tx_kind === 'refund';
+                            const dir =
+                              it.direction ||
+                              (it.tx_kind === 'income' || it.tx_kind === 'refund'
+                                ? 'inflow'
+                                : 'outflow');
+                            const sign = dir === 'inflow' ? '+' : dir === 'outflow' ? '-' : '';
+                            const amtColor =
+                              dir === 'inflow'
+                                ? 'var(--jade)'
+                                : dir === 'neutral'
+                                  ? 'var(--subtle)'
+                                  : 'var(--ink)';
                             return (
                               <tr key={String(it.id)}>
                                 <td class="mono subtle" style={{ whiteSpace: 'nowrap' }}>
@@ -373,11 +414,11 @@ export function LedgerPage({
                                 <td
                                   class="num"
                                   style={{
-                                    color: isIn ? 'var(--jade)' : 'var(--ink)',
+                                    color: amtColor,
                                     fontWeight: 550,
                                   }}
                                 >
-                                  {isIn ? '+' : '-'}
+                                  {sign}
                                   {it.amount_formatted} {it.amount?.currency}
                                 </td>
                               </tr>

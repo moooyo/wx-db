@@ -228,11 +228,6 @@ pub fn publish_verified_blob_temp(
     tmp: tempfile::TempPath,
 ) -> Result<bool> {
     let dst = object_path(paths, sha256)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o444))?;
-    }
     let existed = publish_noclobber(tmp, &dst)?;
     sync_object_files(paths, &[dst])?;
     Ok(existed)
@@ -247,6 +242,11 @@ fn take_private(src: &Path, dst: &Path) -> Result<tempfile::TempPath> {
 }
 
 fn publish_noclobber(tmp: tempfile::TempPath, dst: &Path) -> Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o444))?;
+    }
     match tmp.persist_noclobber(dst) {
         Ok(()) => Ok(false),
         Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(true),
@@ -572,13 +572,22 @@ pub fn verify_blobs_readonly(root: &Path) -> Result<VerifyReport> {
 
 /// Phase 3 of verification: persist `last_verify_ms` and `corrupt_blobs` into `archive.db`.
 pub fn commit_verify_report(db: &ArchiveDb, rep: &VerifyReport) -> Result<()> {
-    let mut bad_set = BTreeSet::new();
+    let mut candidates = BTreeSet::new();
     for s in &rep.missing {
-        bad_set.insert(s.clone());
+        candidates.insert(s.clone());
     }
     for s in &rep.corrupt {
-        bad_set.insert(s.clone());
+        candidates.insert(s.clone());
     }
+
+    // Re-check current blob status under the write connection so blobs concurrently purged
+    // or deleted after the lock-free scan are not recorded as corrupt.
+    let bad_set = if candidates.is_empty() {
+        BTreeSet::new()
+    } else {
+        let list: Vec<String> = candidates.into_iter().collect();
+        db.registered_present_blobs(&list)?.into_iter().collect()
+    };
 
     let mut state = db.load_local_state()?;
     state.last_verify_ms = Some(now_ms());
@@ -693,7 +702,13 @@ mod tests {
         let mut batch = BatchSyncTracker::new();
         batch.put_bytes_staged(&paths, bytes)?;
         assert!(batch.flush_confirmed(&paths)?.0.contains(&sha));
-        assert_eq!(fs::read(dst)?, bytes);
+        assert_eq!(fs::read(&dst)?, bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&dst)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o444, "batch-published objects must be read-only 0o444");
+        }
         Ok(())
     }
 
@@ -798,6 +813,53 @@ mod tests {
         let removed = sweep_stale_incoming(&paths, Duration::ZERO)?;
         assert_eq!(removed, 1);
         assert!(!part.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn commit_verify_report_skips_concurrently_purged_and_deleted_blobs() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+
+        let (sha_present_missing, len1) = put_bytes(db.paths(), b"still-present-but-missing")?;
+        let (sha_purged, len2) = put_bytes(db.paths(), b"concurrently-purged")?;
+        let (sha_deleted, len3) = put_bytes(db.paths(), b"concurrently-deleted")?;
+
+        let now = now_ms();
+        for (sha, len) in [
+            (&sha_present_missing, len1),
+            (&sha_purged, len2),
+            (&sha_deleted, len3),
+        ] {
+            db.conn().execute(
+                "INSERT INTO blobs (sha256, bytes, mime, media_kind, status, first_seen_ms)
+                 VALUES (?1, ?2, 'application/octet-stream', 'file', 'present', ?3)",
+                rusqlite::params![sha, len as i64, now],
+            )?;
+        }
+
+        // Simulate lock-free phase 1+2 seeing all three missing/corrupt on disk, followed by
+        // concurrent purge/delete before phase 3 acquires the write lock.
+        fs::remove_file(object_path(db.paths(), &sha_present_missing)?)?;
+        let rep = VerifyReport {
+            checked: 3,
+            ok: 0,
+            missing: vec![sha_present_missing.clone(), sha_purged.clone()],
+            corrupt: vec![sha_deleted.clone()],
+        };
+
+        db.purge_blob(&sha_purged, "test", false)?;
+        db.conn()
+            .execute("DELETE FROM blobs WHERE sha256 = ?1", [&sha_deleted])?;
+
+        commit_verify_report(&db, &rep)?;
+        let state = db.load_local_state()?;
+        assert!(state.last_verify_ms.is_some());
+        assert_eq!(
+            state.corrupt_blobs,
+            BTreeSet::from([sha_present_missing]),
+            "only blobs still registered with status='present' may be recorded as corrupt"
+        );
         Ok(())
     }
 }

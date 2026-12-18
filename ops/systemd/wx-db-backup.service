@@ -4,6 +4,9 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+# Match wx-db-web.service owner so fallback CLI snapshots never create root-owned WAL/lock files.
+User=wxdb
+Group=wxdb
 EnvironmentFile=/etc/wx-db/backup.env
 ExecStart=/usr/local/bin/wx-db-backup-restic.sh
 Nice=10

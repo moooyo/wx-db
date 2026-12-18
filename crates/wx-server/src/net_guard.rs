@@ -190,8 +190,11 @@ pub fn is_non_public_ip(ip: IpAddr) -> bool {
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
+                || (seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0) // IPv4-compatible ::/96
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0) // NAT64 64:ff9b::/96
                 || (seg[0] & 0xfe00) == 0xfc00 // Unique local fc00::/7
                 || (seg[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
+                || (seg[0] & 0xffc0) == 0xfec0 // Deprecated site-local fec0::/10
                 || (seg[0] == 0x2001 && seg[1] == 0x0db8) // Documentation 2001:db8::/32
         }
     }
@@ -224,6 +227,18 @@ mod tests {
         )));
         assert!(is_non_public_ip(IpAddr::V6(
             "fe80::1".parse::<Ipv6Addr>().unwrap()
+        )));
+        assert!(is_non_public_ip(IpAddr::V6(
+            "fec0::1".parse::<Ipv6Addr>().unwrap()
+        )));
+        assert!(is_non_public_ip(IpAddr::V6(
+            "64:ff9b::127.0.0.1".parse::<Ipv6Addr>().unwrap()
+        )));
+        assert!(is_non_public_ip(IpAddr::V6(
+            "::10.0.0.1".parse::<Ipv6Addr>().unwrap()
+        )));
+        assert!(!is_non_public_ip(IpAddr::V6(
+            "2606:4700:4700::1111".parse::<Ipv6Addr>().unwrap()
         )));
         assert!(!is_non_public_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
         assert!(!is_non_public_ip(IpAddr::V4(Ipv4Addr::new(100, 128, 0, 1))));

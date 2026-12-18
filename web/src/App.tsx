@@ -24,18 +24,26 @@ import { ArticlesPage } from './pages/ArticlesPage';
 import { LedgerPage } from './pages/LedgerPage';
 import { ArchivePage } from './pages/ArchivePage';
 
+function safeDecodeURIComponent(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
+
 function parseRoute(pathname: string): AppRoute {
   const p = pathname.replace(/\/+$/, '') || '/';
   if (p === '/login') return { page: 'login' };
   if (p === '/' || p === '/chat') return { page: 'chat', roomId: null };
   if (p.startsWith('/chat/')) {
-    return { page: 'chat', roomId: decodeURIComponent(p.slice('/chat/'.length)) };
+    return { page: 'chat', roomId: safeDecodeURIComponent(p.slice('/chat/'.length)) };
   }
   if (p === '/search') return { page: 'search' };
   if (p === '/moments') return { page: 'moments' };
   if (p === '/articles') return { page: 'articles', articleId: null };
   if (p.startsWith('/articles/')) {
-    return { page: 'articles', articleId: decodeURIComponent(p.slice('/articles/'.length)) };
+    return { page: 'articles', articleId: safeDecodeURIComponent(p.slice('/articles/'.length)) };
   }
   if (p === '/ledger') return { page: 'ledger', subroute: 'entries' };
   if (p === '/ledger/transfers') return { page: 'ledger', subroute: 'transfers' };

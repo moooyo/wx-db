@@ -34,15 +34,124 @@ pub fn tool_available(bin: &str) -> bool {
 
 const MAX_NEG_CACHE_ENTRIES: usize = 4_096;
 const FAILED_TRANSCODE_TTL: Duration = Duration::from_secs(600);
+const MAX_CONCURRENT_TRANSCODES: usize = 4;
+
+pub(crate) const TRANSCODE_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const ENRICH_CMD_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn wait_child_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Result<std::process::ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    let mut sleep_ms = 5u64;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("subprocess timed out after {}s", timeout.as_secs());
+        }
+        let rem = deadline - now;
+        std::thread::sleep(Duration::from_millis(sleep_ms).min(rem));
+        sleep_ms = (sleep_ms * 2).min(50);
+    }
+}
+
+/// Spawn `cmd` with null stdout/stderr (and optional piped stdin), killing and reaping the child
+/// if it does not exit within `timeout`.
+pub(crate) fn run_command_status_timeout(
+    cmd: &mut Command,
+    stdin_bytes: Option<Vec<u8>>,
+    timeout: Duration,
+) -> Result<std::process::ExitStatus> {
+    if stdin_bytes.is_some() {
+        cmd.stdin(std::process::Stdio::piped());
+    } else {
+        cmd.stdin(std::process::Stdio::null());
+    }
+    cmd.stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn()?;
+    let writer = stdin_bytes.map(|bytes| {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        std::thread::spawn(move || {
+            let _ = std::io::Write::write_all(&mut stdin, &bytes);
+        })
+    });
+    let status = wait_child_with_timeout(&mut child, timeout)?;
+    if let Some(w) = writer {
+        let _ = w.join();
+    }
+    Ok(status)
+}
+
+/// Spawn `cmd` with piped stdout/stderr (and optional piped stdin), draining all pipes concurrently
+/// and killing + reaping the child if it does not exit within `timeout`.
+pub(crate) fn run_command_output_timeout(
+    cmd: &mut Command,
+    stdin_bytes: Option<Vec<u8>>,
+    timeout: Duration,
+) -> Result<std::process::Output> {
+    if stdin_bytes.is_some() {
+        cmd.stdin(std::process::Stdio::piped());
+    } else {
+        cmd.stdin(std::process::Stdio::null());
+    }
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let writer = stdin_bytes.map(|bytes| {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        std::thread::spawn(move || std::io::Write::write_all(&mut stdin, &bytes))
+    });
+    let mut stdout_pipe = child.stdout.take().expect("piped stdout");
+    let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stdout_pipe, &mut buf);
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stderr_pipe, &mut buf);
+        buf
+    });
+    let status = wait_child_with_timeout(&mut child, timeout)?;
+    if let Some(w) = writer {
+        let _ = w.join();
+    }
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
 
 /// Singleflight cache preventing duplicate concurrent transcodes of the same blob, plus bounded
-/// negative caches so passthrough transparent images and broken/unsupported media don't repeatedly
-/// create and delete temp files on every request.
-#[derive(Default)]
+/// global transcode concurrency and negative caches so passthrough transparent images and
+/// broken/unsupported media don't repeatedly spawn external decoders or temp files on every request.
 pub struct DerivativeCache {
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     passthrough_thumbs: Mutex<HashSet<String>>,
     failed_transcodes: Mutex<HashMap<String, Instant>>,
+    transcode_sem: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for DerivativeCache {
+    fn default() -> Self {
+        Self {
+            locks: Mutex::new(HashMap::new()),
+            passthrough_thumbs: Mutex::new(HashSet::new()),
+            failed_transcodes: Mutex::new(HashMap::new()),
+            transcode_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TRANSCODES)),
+        }
+    }
 }
 
 impl DerivativeCache {
@@ -137,39 +246,49 @@ impl DerivativeCache {
             return (StatusCode::NOT_FOUND, "blob not found").into_response();
         }
 
-        // Short-circuit 304 Not Modified before opening the file, sniffing magic bytes, or
-        // running any thumbnail/derivative lookups or transcoding.
-        if media_http::if_none_match_matches(headers, &etag) {
-            return media_http::not_modified_response(&etag);
+        if raw {
+            if media_http::if_none_match_matches(headers, &etag) {
+                return media_http::not_modified_response(&etag);
+            }
+            return match tokio::fs::File::open(&orig_path).await {
+                Ok(file) => {
+                    media_http::stream_with_etag(file.into_std().await, headers.clone(), Some(&etag))
+                        .await
+                }
+                Err(_) => (StatusCode::NOT_FOUND, "unable to open blob").into_response(),
+            };
         }
 
         if let Some(px) = thumb {
-            if !raw {
-                // Fast path: check cached thumbnail BEFORE sniffing/opening the original object.
-                if let Some(cached) = find_cached_thumbnail(paths, sha256, px).await {
-                    if let Ok(file) = tokio::fs::File::open(&cached).await {
-                        return media_http::stream_with_etag(
-                            file.into_std().await,
-                            headers.clone(),
-                            Some(&etag),
-                        )
-                        .await;
-                    }
+            // Fast path: check cached thumbnail BEFORE sniffing/opening the original object.
+            if let Some(cached) = find_cached_thumbnail(paths, sha256, px).await {
+                if media_http::if_none_match_matches(headers, &etag) {
+                    return media_http::not_modified_response(&etag);
                 }
-                let needs = detect_needs_transcode_async(&orig_path).await;
-                let src_for_thumb = match needs {
-                    Some(TranscodeKind::HevcOrHeicToWebp) => self
-                        .ensure_derivative(paths, sha256, &orig_path, TranscodeKind::HevcOrHeicToWebp)
-                        .await
-                        .unwrap_or_else(|_| orig_path.clone()),
-                    Some(TranscodeKind::SilkToOpus | TranscodeKind::OpusRawV1ToOgg) | None => {
-                        orig_path.clone()
-                    }
-                };
-                if let Ok(thumb_path) = self
-                    .ensure_thumbnail(paths, sha256, &src_for_thumb, px)
+                if let Ok(file) = tokio::fs::File::open(&cached).await {
+                    return media_http::stream_with_etag(
+                        file.into_std().await,
+                        headers.clone(),
+                        Some(&etag),
+                    )
+                    .await;
+                }
+            }
+            let needs = detect_needs_transcode_async(&orig_path).await;
+            let src_for_thumb = match needs {
+                Some(TranscodeKind::HevcOrHeicToWebp) => self
+                    .ensure_derivative(paths, sha256, &orig_path, TranscodeKind::HevcOrHeicToWebp)
                     .await
-                {
+                    .ok(),
+                Some(TranscodeKind::SilkToOpus | TranscodeKind::OpusRawV1ToOgg) | None => {
+                    Some(orig_path.clone())
+                }
+            };
+            if let Some(ref src) = src_for_thumb {
+                if let Ok(thumb_path) = self.ensure_thumbnail(paths, sha256, src, px).await {
+                    if media_http::if_none_match_matches(headers, &etag) {
+                        return media_http::not_modified_response(&etag);
+                    }
                     if let Ok(file) = tokio::fs::File::open(&thumb_path).await {
                         return media_http::stream_with_etag(
                             file.into_std().await,
@@ -180,21 +299,34 @@ impl DerivativeCache {
                     }
                 }
             }
+            // Thumbnail generation (or prerequisite HEIC/HEVC transcode) failed: serve fallback
+            // without immutable caching so browsers never pin a broken untranscoded payload.
+            let fallback_path = src_for_thumb.unwrap_or(orig_path);
+            return match tokio::fs::File::open(&fallback_path).await {
+                Ok(file) => media_http::stream_no_store(file.into_std().await, headers.clone()).await,
+                Err(_) => (StatusCode::NOT_FOUND, "unable to open blob").into_response(),
+            };
         }
 
-        let target_path = if raw {
-            orig_path
-        } else {
-            match detect_needs_transcode_async(&orig_path).await {
-                Some(kind) => self
-                    .ensure_derivative(paths, sha256, &orig_path, kind)
-                    .await
-                    .unwrap_or(orig_path),
-                None => orig_path,
-            }
+        let (target_path, is_fallback) = match detect_needs_transcode_async(&orig_path).await {
+            Some(kind) => match self
+                .ensure_derivative(paths, sha256, &orig_path, kind)
+                .await
+            {
+                Ok(deriv) => (deriv, false),
+                Err(_) => (orig_path, true),
+            },
+            None => (orig_path, false),
         };
 
+        if !is_fallback && media_http::if_none_match_matches(headers, &etag) {
+            return media_http::not_modified_response(&etag);
+        }
+
         match tokio::fs::File::open(&target_path).await {
+            Ok(file) if is_fallback => {
+                media_http::stream_no_store(file.into_std().await, headers.clone()).await
+            }
             Ok(file) => {
                 media_http::stream_with_etag(file.into_std().await, headers.clone(), Some(&etag))
                     .await
@@ -227,11 +359,18 @@ impl DerivativeCache {
             return Ok(existing);
         }
 
+        let permit = self
+            .transcode_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow::anyhow!("transcode semaphore closed"))?;
         let shard = paths.derivatives_dir().join(&sha256[..2]);
         let dst_jpg = shard.join(format!("{sha256}.thumb-{max_edge}.v2.jpg"));
         let dst_webp = shard.join(format!("{sha256}.thumb-{max_edge}.v2.webp"));
         let src = src_path.to_path_buf();
         let (result_path, passthrough) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, bool)> {
+            let _permit = permit;
             let file = File::open(&src)?;
             let orig_len = file.metadata()?.len();
             let reader =
@@ -340,10 +479,17 @@ impl DerivativeCache {
             anyhow::bail!("recent transcode failure cached; falling back to original");
         }
 
+        let permit = self
+            .transcode_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow::anyhow!("transcode semaphore closed"))?;
         let orig = orig_path.to_path_buf();
         let dst_clone = dst.clone();
         let ext_suffix = format!(".{ext}");
         let res = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+            let _permit = permit;
             fs::create_dir_all(&shard)?;
             let tmp = tempfile::Builder::new()
                 .prefix(".tmp-deriv-")
@@ -460,9 +606,26 @@ pub fn new_scratch_tempfile(suffix: &str) -> std::io::Result<tempfile::NamedTemp
     b.tempfile()
 }
 
+pub(crate) fn is_silk_bytes(h: &[u8]) -> bool {
+    h.starts_with(b"\x02#!SILK_V3") || h.starts_with(b"#!SILK_V3")
+}
+
+pub(crate) fn is_raw_hevc_bytes(h: &[u8]) -> bool {
+    h.starts_with(&[0x00, 0x00, 0x00, 0x01]) || h.starts_with(&[0x00, 0x00, 0x01])
+}
+
+pub(crate) fn is_heic_bytes(h: &[u8]) -> bool {
+    h.len() >= 12
+        && &h[4..8] == b"ftyp"
+        && matches!(
+            &h[8..12],
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1"
+        )
+}
+
 fn detect_needs_transcode_bytes(h: &[u8]) -> Option<TranscodeKind> {
     // WeChat SILK v3 (optional leading 0x02 byte followed by "#!SILK_V3")
-    if h.starts_with(b"\x02#!SILK_V3") || h.starts_with(b"#!SILK_V3") {
+    if is_silk_bytes(h) {
         return Some(TranscodeKind::SilkToOpus);
     }
     // WeChat raw Opus framing ("#!OPUS_RAW_V1" + 3B metadata + LE16 length-prefixed Opus packets)
@@ -470,15 +633,7 @@ fn detect_needs_transcode_bytes(h: &[u8]) -> Option<TranscodeKind> {
         return Some(TranscodeKind::OpusRawV1ToOgg);
     }
     // Raw Annex-B HEVC (4-byte or 3-byte start code) from WXGF or HEIC ftyp box.
-    if h.starts_with(&[0x00, 0x00, 0x00, 0x01])
-        || h.starts_with(&[0x00, 0x00, 0x01])
-        || (h.len() >= 12
-            && &h[4..8] == b"ftyp"
-            && matches!(
-                &h[8..12],
-                b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1"
-            ))
-    {
+    if is_raw_hevc_bytes(h) || is_heic_bytes(h) {
         return Some(TranscodeKind::HevcOrHeicToWebp);
     }
     None
@@ -487,26 +642,35 @@ fn detect_needs_transcode_bytes(h: &[u8]) -> Option<TranscodeKind> {
 /// Decode a WeChat SILK v3 voice file (stripping the optional leading `0x02` byte) into a 24 kHz
 /// mono 16-bit signed PCM scratch tempfile stored in `/dev/shm` when available on Linux.
 pub fn decode_silk_to_pcm24k_scratch(src: &Path) -> Result<tempfile::NamedTempFile> {
-    let raw = fs::read(src)?;
+    let mut src_file = File::open(src)?;
+    let mut head = [0u8; 10];
+    let mut n = 0usize;
+    while n < head.len() {
+        let k = src_file.read(&mut head[n..])?;
+        if k == 0 {
+            break;
+        }
+        n += k;
+    }
     let _stripped_guard;
-    let dec_input: &Path = if raw.starts_with(b"\x02#!SILK_V3") {
+    let dec_input: &Path = if n == 10 && &head == b"\x02#!SILK_V3" {
         let mut f = new_scratch_tempfile(".silk")?;
-        std::io::Write::write_all(&mut f, &raw[1..])?;
+        std::io::Write::write_all(&mut f, &head[1..n])?;
+        std::io::copy(&mut src_file, &mut f)?;
         _stripped_guard = Some(f);
         _stripped_guard.as_ref().unwrap().path()
     } else {
+        drop(src_file);
         _stripped_guard = None;
         src
     };
 
     let pcm_tmp = new_scratch_tempfile(".pcm")?;
-    let dec = Command::new("silk-v3-decoder")
-        .arg(dec_input)
+    let mut cmd = Command::new("silk-v3-decoder");
+    cmd.arg(dec_input)
         .arg(pcm_tmp.path())
-        .args(["-Fs_API", "24000"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
+        .args(["-Fs_API", "24000"]);
+    let dec = run_command_status_timeout(&mut cmd, None, TRANSCODE_TIMEOUT)
         .context("failed to invoke silk-v3-decoder")?;
     anyhow::ensure!(dec.success(), "silk-v3-decoder exited with {dec}");
     Ok(pcm_tmp)
@@ -514,23 +678,23 @@ pub fn decode_silk_to_pcm24k_scratch(src: &Path) -> Result<tempfile::NamedTempFi
 
 fn transcode_silk_to_opus(src: &Path, dst: &Path) -> Result<()> {
     let pcm_tmp = decode_silk_to_pcm24k_scratch(src)?;
-    let ff = Command::new("ffmpeg")
-        .args([
-            "-y",
-            "-loglevel",
-            "error",
-            "-f",
-            "s16le",
-            "-ar",
-            "24000",
-            "-ac",
-            "1",
-            "-i",
-        ])
-        .arg(pcm_tmp.path())
-        .args(["-c:a", "libopus", "-b:a", "24k"])
-        .arg(dst)
-        .status()?;
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-y",
+        "-loglevel",
+        "error",
+        "-f",
+        "s16le",
+        "-ar",
+        "24000",
+        "-ac",
+        "1",
+        "-i",
+    ])
+    .arg(pcm_tmp.path())
+    .args(["-c:a", "libopus", "-b:a", "24k"])
+    .arg(dst);
+    let ff = run_command_status_timeout(&mut cmd, None, TRANSCODE_TIMEOUT)?;
     if !ff.success() {
         anyhow::bail!("ffmpeg opus encode failed");
     }
@@ -542,29 +706,36 @@ fn transcode_silk_to_opus(src: &Path, dst: &Path) -> Result<()> {
 /// images for the leading monochrome alpha plane).
 pub use wx_protocol::sniff::{raw_hevc_head_needs_reslice, raw_hevc_nal_offset};
 
-fn transcode_image_to_webp(src: &Path, dst: &Path) -> Result<()> {
-    use std::io::Write as _;
+/// If `src` is a raw Annex-B HEVC blob with a leading non-color prefix (ICC profile or dual-plane
+/// WXGF monochrome alpha plane), return the resliced color HEVC stream starting at the main
+/// VPS/SPS NAL unit. Returns `Ok(None)` when `src` can be passed to `ffmpeg` directly.
+pub(crate) fn load_resliced_raw_hevc(src: &Path) -> Result<Option<Vec<u8>>> {
     let mut head = [0u8; 11];
     let head_len = File::open(src)
         .and_then(|mut f| f.read(&mut head))
         .unwrap_or(0);
-    let is_raw_hevc = (head_len >= 4 && head[..4] == [0x00, 0x00, 0x00, 0x01])
-        || (head_len >= 3 && head[..3] == [0x00, 0x00, 0x01]);
-    if is_raw_hevc && raw_hevc_head_needs_reslice(&head[..head_len]) {
-        let raw = fs::read(src)?;
-        if let Some(pos) = raw_hevc_nal_offset(&raw).filter(|&p| p > 0) {
-            let mut child = Command::new("ffmpeg")
-                .args(["-y", "-loglevel", "error", "-f", "hevc", "-i", "pipe:0"])
+    if !is_raw_hevc_bytes(&head[..head_len]) || !raw_hevc_head_needs_reslice(&head[..head_len]) {
+        return Ok(None);
+    }
+    let raw = fs::read(src)?;
+    Ok(raw_hevc_nal_offset(&raw)
+        .filter(|&pos| pos > 0)
+        .map(|pos| raw[pos..].to_vec()))
+}
+
+fn transcode_image_to_webp(src: &Path, dst: &Path) -> Result<()> {
+    let mut head = [0u8; 4];
+    let head_len = File::open(src)
+        .and_then(|mut f| f.read(&mut head))
+        .unwrap_or(0);
+    let is_raw_hevc = is_raw_hevc_bytes(&head[..head_len]);
+    if is_raw_hevc {
+        if let Some(resliced) = load_resliced_raw_hevc(src)? {
+            let mut cmd = Command::new("ffmpeg");
+            cmd.args(["-y", "-loglevel", "error", "-f", "hevc", "-i", "pipe:0"])
                 .args(["-frames:v", "1", "-update", "1"])
-                .arg(dst)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()?;
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(&raw[pos..]);
-            }
-            let ff = child.wait()?;
+                .arg(dst);
+            let ff = run_command_status_timeout(&mut cmd, Some(resliced), TRANSCODE_TIMEOUT)?;
             if !ff.success() {
                 anyhow::bail!("ffmpeg webp encode failed");
             }
@@ -576,12 +747,11 @@ fn transcode_image_to_webp(src: &Path, dst: &Path) -> Result<()> {
     if is_raw_hevc {
         cmd.args(["-f", "hevc"]);
     }
-    let ff = cmd
-        .arg("-i")
+    cmd.arg("-i")
         .arg(src)
         .args(["-frames:v", "1", "-update", "1"])
-        .arg(dst)
-        .status()?;
+        .arg(dst);
+    let ff = run_command_status_timeout(&mut cmd, None, TRANSCODE_TIMEOUT)?;
     if !ff.success() {
         anyhow::bail!("ffmpeg webp encode failed");
     }
@@ -818,5 +988,60 @@ mod tests {
                 std::str::from_utf8(brand)
             );
         }
+    }
+
+    #[test]
+    fn subprocess_timeout_kills_hanging_child() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("5");
+        let start = Instant::now();
+        let err = run_command_status_timeout(&mut cmd, None, Duration::from_millis(80))
+            .expect_err("hanging subprocess must time out");
+        assert!(err.to_string().contains("timed out"));
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn failed_transcode_fallback_uses_no_store_and_skips_304() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = ArchivePaths::new(tmp.path());
+        fs::create_dir_all(paths.objects_dir())?;
+        // Truncated #!OPUS_RAW_V1 triggers deterministic pure-Rust remux failure.
+        let (sha, _) = objects::put_bytes(&paths, b"#!OPUS_RAW_V1bad")?;
+        let cache = DerivativeCache::default();
+
+        let resp = cache
+            .serve_blob(&paths, &sha, false, None, &HeaderMap::new())
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert!(resp.headers().get(axum::http::header::ETAG).is_none());
+
+        let mut inm_headers = HeaderMap::new();
+        inm_headers.insert(
+            axum::http::header::IF_NONE_MATCH,
+            axum::http::HeaderValue::from_str(&format!("\"{sha}\""))?,
+        );
+        let resp_inm = cache
+            .serve_blob(&paths, &sha, false, None, &inm_headers)
+            .await;
+        assert_eq!(
+            resp_inm.status(),
+            StatusCode::OK,
+            "failed transcode fallback must not short-circuit 304 Not Modified"
+        );
+        assert_eq!(
+            resp_inm
+                .headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        Ok(())
     }
 }

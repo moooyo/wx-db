@@ -31,13 +31,7 @@ pub(super) fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
         .any(|candidate| normalize_etag(candidate) == target)
 }
 
-fn accepted_encodings(headers: &HeaderMap) -> (bool, bool) {
-    let Some(raw) = headers
-        .get(header::ACCEPT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-    else {
-        return (false, false);
-    };
+fn parse_accepted_encodings(raw: &str) -> (bool, bool) {
     let mut has_zstd = false;
     let mut has_gzip = false;
     for item in raw.split(',') {
@@ -59,6 +53,14 @@ fn accepted_encodings(headers: &HeaderMap) -> (bool, bool) {
         }
     }
     (has_zstd, has_gzip)
+}
+
+fn accepted_encodings(headers: &HeaderMap) -> (bool, bool) {
+    headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(parse_accepted_encodings)
+        .unwrap_or((false, false))
 }
 
 fn serve_embedded_asset(
@@ -184,11 +186,6 @@ pub(super) async fn spa_fallback(req: Request) -> Response {
         .unwrap_or_else(|| (StatusCode::NOT_FOUND, "UI index missing").into_response())
 }
 
-pub(super) fn static_compressed_cache() -> &'static RwLock<HashMap<(String, &'static str), Bytes>> {
-    static CACHE: OnceLock<RwLock<HashMap<(String, &'static str), Bytes>>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
-}
-
 pub(super) fn compress_bytes(bytes: &[u8], encoding: &'static str) -> Option<Vec<u8>> {
     match encoding {
         "zstd" => zstd::bulk::compress(bytes, 3).ok(),
@@ -208,7 +205,6 @@ pub(super) fn compress_bytes(bytes: &[u8], encoding: &'static str) -> Option<Vec
 pub(super) async fn compression_middleware(req: Request, next: Next) -> Response {
     let path = req.uri().path();
     let skip = path.starts_with("/blob/");
-    let static_cache_path = path.starts_with("/ui/").then(|| path.to_string());
     let accept_enc = if skip {
         None
     } else {
@@ -239,26 +235,6 @@ pub(super) async fn compression_middleware(req: Request, next: Next) -> Response
         return resp;
     }
 
-    let static_cache_key = static_cache_path.map(|p| (p, encoding));
-    if let Some(ref key) = static_cache_key {
-        if let Some(cached) = static_compressed_cache()
-            .read()
-            .expect("static_compressed_cache read")
-            .get(key)
-            .cloned()
-        {
-            let (mut parts, _body) = resp.into_parts();
-            parts
-                .headers
-                .insert(header::CONTENT_ENCODING, HeaderValue::from_static(encoding));
-            parts
-                .headers
-                .insert(header::CONTENT_LENGTH, HeaderValue::from(cached.len()));
-            append_vary_accept_encoding(&mut parts.headers);
-            return Response::from_parts(parts, Body::from(cached));
-        }
-    }
-
     if resp
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -285,11 +261,13 @@ pub(super) async fn compression_middleware(req: Request, next: Next) -> Response
                     return Response::from_parts(parts, Body::from_stream(prefix.chain(stream)));
                 }
             }
-            Err(_) => {
-                let prefix = futures_util::stream::iter(
-                    chunks.into_iter().map(Ok::<Bytes, axum::Error>),
-                );
-                return Response::from_parts(parts, Body::from_stream(prefix.chain(stream)));
+            Err(e) => {
+                eprintln!("compression_middleware body stream error: {e}");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "response body read failed",
+                )
+                    .into_response();
             }
         }
     }
@@ -322,15 +300,6 @@ pub(super) async fn compression_middleware(req: Request, next: Next) -> Response
     match compressed {
         Some(out) if out.len() < bytes.len() => {
             let out = Bytes::from(out);
-            if let Some(key) = static_cache_key {
-                let mut guard = static_compressed_cache()
-                    .write()
-                    .expect("static_compressed_cache write");
-                if guard.len() >= STATIC_COMPRESS_CACHE_CAP && !guard.contains_key(&key) {
-                    guard.clear();
-                }
-                guard.insert(key, out.clone());
-            }
             parts
                 .headers
                 .insert(header::CONTENT_ENCODING, HeaderValue::from_static(encoding));
@@ -350,26 +319,7 @@ pub(super) async fn compression_middleware(req: Request, next: Next) -> Response
 }
 
 pub(super) fn pick_encoding(accept_encoding: &str) -> Option<&'static str> {
-    let mut has_zstd = false;
-    let mut has_gzip = false;
-    for item in accept_encoding.split(',') {
-        let mut parts = item.trim().split(';');
-        let enc = parts.next().unwrap_or("").trim().to_ascii_lowercase();
-        let rejected = parts.any(|p| {
-            let p = p.trim();
-            p.strip_prefix("q=")
-                .and_then(|q| q.parse::<f32>().ok())
-                .is_some_and(|v| v <= 0.0)
-        });
-        if rejected {
-            continue;
-        }
-        if enc == "zstd" {
-            has_zstd = true;
-        } else if enc == "gzip" {
-            has_gzip = true;
-        }
-    }
+    let (has_zstd, has_gzip) = parse_accepted_encodings(accept_encoding);
     if has_zstd {
         Some("zstd")
     } else if has_gzip {

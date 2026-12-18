@@ -4,6 +4,7 @@ import type {
   ArticleSearchResponse,
   DirectoryResponse,
   MomentSearchResponse,
+  SearchLedgerBundle,
   WebSearchHit,
   WebSearchResponse,
 } from '../../lib/ui-types';
@@ -19,6 +20,8 @@ export interface SearchOverviewProps {
   fileRes: WebSearchResponse | null;
   artRes: ArticleSearchResponse | null;
   momRes: MomentSearchResponse | null;
+  ledRes: SearchLedgerBundle | null;
+  ledgerTotal?: number;
   onUpdateUrl: (patch: Record<string, string | number>) => void;
   onOpenContext: (hit: WebSearchHit) => void;
 }
@@ -32,9 +35,12 @@ export function SearchOverview({
   fileRes,
   artRes,
   momRes,
+  ledRes,
+  ledgerTotal,
   onUpdateUrl,
   onOpenContext,
 }: SearchOverviewProps) {
+  const ledgerCount = (ledRes?.entries?.length || 0) + (ledRes?.transfers?.length || 0);
   const isEmpty =
     !loading &&
     !msgRes?.hits?.length &&
@@ -43,7 +49,8 @@ export function SearchOverview({
     !imgRes?.hits?.length &&
     !fileRes?.hits?.length &&
     !artRes?.hits?.length &&
-    !momRes?.hits?.length;
+    !momRes?.hits?.length &&
+    ledgerCount === 0;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
@@ -249,6 +256,53 @@ export function SearchOverview({
                 <span class="mono subtle">{fmtShortDate(m.posted_ts)}</span>
               </button>
             ))}
+          </section>
+        )}
+
+        {ledRes && ledgerCount > 0 && (
+          <section class="card" style={{ padding: '16px 18px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '12px' }}>
+              <strong>账单（{ledgerTotal ?? ledgerCount}）</strong>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                onClick={() => onUpdateUrl({ scope: 'ledger' })}
+              >
+                全部 →
+              </button>
+            </div>
+            {ledRes.entries.slice(0, 4).map((e) => (
+              <button
+                key={`e-${e.id}`}
+                type="button"
+                class="suggest-row"
+                onClick={() => onUpdateUrl({ scope: 'ledger' })}
+              >
+                <span class="truncate">
+                  {e.counterparty || e.category || '账单流水'} · {e.amount_formatted}
+                  {e.amount?.currency ? ` ${e.amount.currency}` : ''}
+                </span>
+                <span class="mono subtle">{fmtShortDate(e.occurred_at)}</span>
+              </button>
+            ))}
+            {ledRes.transfers
+              .slice(0, Math.max(0, 4 - Math.min(4, ledRes.entries.length)))
+              .map((t) => (
+                <button
+                  key={`t-${t.transfer_id}`}
+                  type="button"
+                  class="suggest-row"
+                  onClick={() => onUpdateUrl({ scope: 'ledger' })}
+                >
+                  <span class="truncate">
+                    {t.counterpart_name ||
+                      t.room_title ||
+                      (t.kind === 'red_envelope' ? '红包' : '转账')}
+                    {t.amount ? ` · ${t.amount}` : ''}
+                  </span>
+                  <span class="mono subtle">{fmtShortDate(t.begin_ts)}</span>
+                </button>
+              ))}
           </section>
         )}
       </div>

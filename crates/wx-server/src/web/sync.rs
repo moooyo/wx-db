@@ -401,35 +401,44 @@ pub(super) async fn api_sync_upload_patch(
     let guard = st.upload_lock(&sha).lock_owned().await;
     let part_path = upload_part_path(&st.paths, &sha);
 
+    enum UploadPatchOutcome {
+        Appended(u64),
+        OffsetMismatch(u64),
+        NotFound(String),
+        PayloadTooLarge(String),
+    }
+
     let sha_bg = sha.clone();
-    let patch_res =
-        tokio::task::spawn_blocking(move || -> Result<std::result::Result<u64, u64>> {
-            let _guard = guard;
-            if !part_path.exists() {
-                bail!("upload session not initialized for {sha_bg}");
-            }
-            let cur_len = fs::metadata(&part_path)?.len();
-            if cur_len != offset {
-                return Ok(Err(cur_len));
-            }
-            ensure!(
-                cur_len.saturating_add(bytes.len() as u64) <= MAX_CHUNKED_UPLOAD_TOTAL_BYTES,
-                "upload exceeds maximum allowed size"
-            );
-            let mut f = OpenOptions::new().append(true).open(&part_path)?;
-            f.write_all(&bytes)?;
-            f.flush()?;
-            Ok(Ok(cur_len + bytes.len() as u64))
-        })
-        .await;
+    let patch_res = tokio::task::spawn_blocking(move || -> Result<UploadPatchOutcome> {
+        let _guard = guard;
+        if !part_path.exists() {
+            return Ok(UploadPatchOutcome::NotFound(format!(
+                "upload session not initialized for {sha_bg}"
+            )));
+        }
+        let cur_len = fs::metadata(&part_path)?.len();
+        if cur_len != offset {
+            return Ok(UploadPatchOutcome::OffsetMismatch(cur_len));
+        }
+        if cur_len.saturating_add(bytes.len() as u64) > MAX_CHUNKED_UPLOAD_TOTAL_BYTES {
+            return Ok(UploadPatchOutcome::PayloadTooLarge(
+                "upload exceeds maximum allowed size".to_string(),
+            ));
+        }
+        let mut f = OpenOptions::new().append(true).open(&part_path)?;
+        f.write_all(&bytes)?;
+        f.flush()?;
+        Ok(UploadPatchOutcome::Appended(cur_len + bytes.len() as u64))
+    })
+    .await;
 
     match patch_res {
-        Ok(Ok(Ok(new_offset))) => Json(serde_json::json!({
+        Ok(Ok(UploadPatchOutcome::Appended(new_offset))) => Json(serde_json::json!({
             "sha256": sha,
             "offset": new_offset,
         }))
         .into_response(),
-        Ok(Ok(Err(expected_offset))) => (
+        Ok(Ok(UploadPatchOutcome::OffsetMismatch(expected_offset))) => (
             StatusCode::CONFLICT,
             Json(serde_json::json!({
                 "error": "offset mismatch",
@@ -437,7 +446,13 @@ pub(super) async fn api_sync_upload_patch(
             })),
         )
             .into_response(),
-        Ok(Err(e)) => (StatusCode::NOT_FOUND, format!("{e}")).into_response(),
+        Ok(Ok(UploadPatchOutcome::NotFound(msg))) => {
+            (StatusCode::NOT_FOUND, msg).into_response()
+        }
+        Ok(Ok(UploadPatchOutcome::PayloadTooLarge(msg))) => {
+            (StatusCode::PAYLOAD_TOO_LARGE, msg).into_response()
+        }
+        Ok(Err(e)) => err_resp(e),
         Err(e) => err_resp(anyhow::anyhow!("blocking task panicked: {e}")),
     }
 }

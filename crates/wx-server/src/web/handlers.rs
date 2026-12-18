@@ -244,7 +244,7 @@ pub(super) async fn api_directory(
             p.q.as_deref().unwrap_or(""),
             p.kind.as_deref().filter(|s| !s.trim().is_empty()),
             p.room.as_deref().filter(|s| !s.trim().is_empty()),
-            p.limit.unwrap_or(20),
+            p.limit.unwrap_or(20).clamp(1, 200),
         );
         Json(res).into_response()
     })
@@ -264,7 +264,8 @@ pub(super) async fn api_contacts(
 ) -> Response {
     run_read(st, move |st, db| {
         let cidx = st.get_contacts(db, None);
-        Json(cidx.search(&p.q, p.room.as_deref(), p.limit.unwrap_or(20))).into_response()
+        Json(cidx.search(&p.q, p.room.as_deref(), p.limit.unwrap_or(20).clamp(1, 200)))
+            .into_response()
     })
     .await
 }
@@ -513,6 +514,7 @@ pub(super) async fn api_search_counts(
 
         // 4. Ledger count (transfers + cached ledger settlements matching q/time)
         let cached_tr = st.cached_transfers_at(db, contact_ms).ok();
+        #[cfg_attr(not(feature = "ledger"), allow(unused_mut))]
         let mut ledger_cnt = cached_tr
             .as_deref()
             .map(|entries| count_matching_transfers(entries, trimmed, p.after, p.before))
@@ -874,7 +876,9 @@ pub(super) async fn api_search_overview(
             }
         }
 
+        #[cfg_attr(not(feature = "ledger"), allow(unused_mut))]
         let mut ledger_entries: Vec<serde_json::Value> = Vec::new();
+        #[cfg_attr(not(feature = "ledger"), allow(unused_mut))]
         let mut ledger_entries_total = 0usize;
         #[cfg(feature = "ledger")]
         if let Ok(rep) = st.cached_ledger_report(db) {
@@ -1519,7 +1523,11 @@ pub(super) async fn api_message_context(
 ) -> Response {
     run_read(st, move |st, db| {
         let res = (|| -> Result<Vec<WebMessageRow>> {
-            let rows = db.message_context(id, p.before.unwrap_or(20), p.after.unwrap_or(20))?;
+            let rows = db.message_context(
+                id,
+                p.before.unwrap_or(20).min(200),
+                p.after.unwrap_or(20).min(200),
+            )?;
             Ok(hydrate_web_messages(st, db, rows))
         })();
         match res {
@@ -1975,7 +1983,7 @@ pub(super) async fn api_emoticons(
         match db.list_emoticons_page(
             p.package_id.as_deref(),
             p.offset.unwrap_or(0),
-            p.limit.unwrap_or(200),
+            p.limit.unwrap_or(200).clamp(1, 500),
         ) {
             Ok(v) => Json(v).into_response(),
             Err(e) => err_resp(e),
@@ -1996,7 +2004,10 @@ pub(super) async fn api_solitaires(
 ) -> Response {
     run_read(st, move |st, db| {
         let res = (|| -> Result<Vec<crate::db::SolitaireRow>> {
-            let mut list = db.list_solitaires_filtered(p.room.as_deref(), p.limit.unwrap_or(100))?;
+            let mut list = db.list_solitaires_filtered(
+                p.room.as_deref(),
+                p.limit.unwrap_or(100).clamp(1, 500),
+            )?;
             let cmap = st.cached_contact_display_map(db);
             for s in &mut list {
                 if let Some(ref rid) = s.room_id {
@@ -2190,7 +2201,7 @@ pub(super) async fn api_moments(
 ) -> Response {
     run_read(st, move |st, db| {
         let res = (|| -> Result<Vec<WebMomentRow>> {
-            let rows = db.list_moments(p.before_ts, p.limit.unwrap_or(40))?;
+            let rows = db.list_moments(p.before_ts, p.limit.unwrap_or(40).clamp(1, 200))?;
             let cmap = st.cached_contact_display_map(db);
             Ok(rows
                 .into_iter()
@@ -2236,10 +2247,19 @@ pub(super) async fn api_moments_search(
                         |r| r.get::<_, i64>(0),
                     )?
                     .max(0) as usize;
-                let cur_ts = p
-                    .cursor
-                    .as_deref()
-                    .and_then(|c| c.parse::<i64>().ok());
+                let (cur_ts, cur_id) = match p.cursor.as_deref() {
+                    Some(c) => {
+                        if let Some((ts_s, id_s)) = c.split_once(':') {
+                            match (ts_s.parse::<i64>().ok(), id_s.parse::<i64>().ok()) {
+                                (Some(ts), Some(id)) => (Some(ts), Some(id)),
+                                _ => (None, None),
+                            }
+                        } else {
+                            (c.parse::<i64>().ok(), None)
+                        }
+                    }
+                    None => (None, None),
+                };
                 let mut stmt = db.conn().prepare(
                     "SELECT m.id, m.tid, m.author,
                             COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author),
@@ -2252,15 +2272,16 @@ pub(super) async fn api_moments_search(
                      WHERE (?1 IS NULL OR m.author = ?1)
                        AND (?2 IS NULL OR m.posted_ts >= ?2)
                        AND (?3 IS NULL OR m.posted_ts < ?3)
-                       AND (?4 IS NULL OR m.posted_ts < ?4)
+                       AND (?4 IS NULL OR m.posted_ts < ?4 OR (?5 IS NOT NULL AND m.posted_ts = ?4 AND m.id < ?5))
                      ORDER BY m.posted_ts DESC, m.id DESC
-                     LIMIT ?5",
+                     LIMIT ?6",
                 )?;
                 let mut rows = stmt.query(rusqlite::params![
                     p.author.as_deref(),
                     p.after,
                     p.before,
                     cur_ts,
+                    cur_id,
                     lim + 1
                 ])?;
                 let cmap = st.cached_contact_display_map(db);
@@ -2291,7 +2312,8 @@ pub(super) async fn api_moments_search(
                     hits.push(enrich_moment(m, &cmap));
                 }
                 let next_cursor = if has_more {
-                    hits.last().map(|h| h.moment.posted_ts.to_string())
+                    hits.last()
+                        .map(|h| format!("{}:{}", h.moment.posted_ts, h.moment.id))
                 } else {
                     None
                 };
@@ -2313,7 +2335,7 @@ pub(super) async fn api_moments_search(
             after: p.after,
             before: p.before,
             cursor: p.cursor,
-            limit: p.limit.unwrap_or(30),
+            limit: p.limit.unwrap_or(30).clamp(1, 200),
         };
         match search::search_moments_query(db, &mq) {
             Ok(v) => {

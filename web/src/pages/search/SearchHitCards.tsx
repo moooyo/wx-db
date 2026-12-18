@@ -358,11 +358,20 @@ export function SearchScopeResults({
                 >
                   {h.snippets?.[0] && (
                     <div
-                      style={{ fontSize: 'var(--fs-meta)', color: 'var(--ink-2)', lineHeight: 1.5 }}
+                      style={{
+                        fontSize: 'var(--fs-meta)',
+                        color: 'var(--ink-2)',
+                        lineHeight: 1.5,
+                        display: '-webkit-box',
+                        WebkitLineClamp: 3,
+                        WebkitBoxOrient: 'vertical',
+                        overflow: 'hidden',
+                      }}
                     >
                       <HighlightText
-                        text={h.snippets[0].text.slice(0, 110)}
+                        text={h.snippets[0].text}
                         byteSpans={h.snippets[0].spans}
+                        query={urlQ}
                       />
                     </div>
                   )}
@@ -415,7 +424,9 @@ export function SearchScopeResults({
       <>
         <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
           {fileRes.hits.map((h) => {
-            const fname = h.attachment?.filename || h.snippets?.[0]?.text || '文件';
+            const snippet = h.snippets?.[0];
+            const fname = h.attachment?.filename || snippet?.text || '文件';
+            const useSnippetSpans = Boolean(snippet && fname === snippet.text);
             const ext = fname.includes('.')
               ? (fname.split('.').pop() || 'FILE').slice(0, 5).toUpperCase()
               : 'FILE';
@@ -430,7 +441,11 @@ export function SearchScopeResults({
                 </span>
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ fontWeight: 550 }}>
-                    <HighlightText text={fname} byteSpans={h.snippets?.[0]?.spans} query={urlQ} />
+                    <HighlightText
+                      text={fname}
+                      byteSpans={useSnippetSpans ? snippet?.spans : undefined}
+                      query={urlQ}
+                    />
                   </div>
                   <div class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
                     {h.attachment?.size_bytes != null

@@ -6,17 +6,17 @@
 
 A local-first, single-owner personal WeChat archive built in Rust (`#![forbid(unsafe_code)]`).
 
-`wx-db` collects WeChat 4.2.1 chats, media, contacts, group memberships, avatars, stickers, Moments, official-account articles, and WeChat Pay statements into a single directly readable SQLite database (`archive.db`) and content-addressed object store (`objects/`), paired with Tantivy full-text search, a lightweight read-only Web UI, and optional local Whisper + OCR enrichment.
+`wx-db` collects WeChat 4.2.1 chats, media, contacts, group memberships, avatars, stickers, Moments, official-account articles, and WeChat Pay statements into a single directly readable SQLite database (`archive.db`) and content-addressed object store (`objects/`), paired with Tantivy + SQLite FTS5 full-text search, an embedded Web UI + HTTPS/2 sync server, and optional local Whisper + OCR enrichment.
 
 ## Highlights
 
-- **Single-file normalized SQLite + immutable `objects/`**: 18 `STRICT` tables, WAL mode, zero always-on write daemons, single POSIX `write.lock`.
-- **Read-only macOS WeChat 4.2.1 collector**: Pure-RAM SQLCipher 4.x decryption & commit-ordered WAL B-tree tailing (zero temp DB writes), V1/V2/XOR `.dat` & WXGF HEVC media decoding, and crash-safe HTTPS/2 sync (`POST /api/sync/ingest-stream` + blob deduplication + resumable 8 MiB chunked uploads).
+- **Single-file normalized SQLite + immutable `objects/`**: 34 `STRICT` tables + 2 FTS5 virtual tables (36 tables total, schema v12 including `emoticon_fetch_state`), WAL mode, in-process Single-Writer Actor holding a persistent warm `ArchiveDb` and single POSIX `write.lock`.
+- **Read-only macOS WeChat 4.2.1 & iOS collector**: Zero-temp-file SQLCipher 4.x decryption via a custom read-only `sqlite3_vfs` (`<= 1 MiB` LRU page cache) & commit-ordered WAL B-tree tailing, V1/V2/XOR `.dat` & WXGF HEVC media decoding, unencrypted iOS Finder backup import, and crash-safe HTTPS/2 sync (`POST /api/sync/ingest-stream` + blob deduplication + resumable 8 MiB chunked uploads).
 - **Complete display & social context**: Contact/group avatars, group owners & full member lists (with shared-group lookup), group announcements, friend labels, contact signatures/regions, pinned sessions, transfer/red-envelope status badges, offline emoticon packs/originals, group solitaires, friend requests, and Moments timeline + likes/comments/notifications.
-- **Offline official-account reader**: Polite allowlisted article solidification (`chksm`-preserving URLs, local `/blob/<sha256>` image rewriting) plus drag-and-drop `.mhtml` import for captcha-blocked posts.
-- **Playable media & local AI search**: Built-in `silk-v3-decoder` + `ffmpeg` lazy transcoding (WeChat SILK voice -> Ogg Opus, WXGF HEVC -> WebP) and an internal Docker sidecar (`wx-db-enrich`) providing offline `whisper.cpp` voice transcription and `RapidOCR` image OCR.
-- **First-class deletion & Restic backups**: Reference-checked `purge-blob` / `purge-record` with anti-resurrection blocklist, full SHA-256 `verify` / `repair`, and Restic backup scripting (`ops/backup-restic.sh`).
-- **Optional billing ledger**: Multi-currency reconciliation and CSV/Beancount export isolated in `crates/wx-ledger` (`--features ledger`).
+- **Offline official-account reader**: Polite allowlisted article solidification (`chksm`-preserving URLs, zstd-compressed HTML, local `/blob/<sha256>` image rewriting) plus drag-and-drop `.mhtml` import for captcha-blocked posts.
+- **Playable media & local AI search**: Built-in `silk-v3-decoder` + `ffmpeg` lazy transcoding (WeChat SILK voice -> Ogg Opus, WXGF HEVC -> WebP) and an internal Docker sidecar (`wx-db-enrich`) providing offline `whisper.cpp` (`whisper-server`) voice transcription and `RapidOCR` (PP-OCRv6) image OCR.
+- **First-class deletion & Restic backups**: Reference-checked `purge-blob` / `purge-record` with anti-resurrection blocklist, full SHA-256 `verify` / `repair`, and streaming Restic backup scripting (`ops/backup-restic.sh`).
+- **Optional billing ledger**: Multi-currency reconciliation and CSV/Beancount export isolated in `crates/wx-ledger` (enabled by default via `default = ["ledger"]`; omit with `--no-default-features`).
 
 ---
 
@@ -25,16 +25,21 @@ A local-first, single-owner personal WeChat archive built in Rust (`#![forbid(un
 ### 1. Deploy Archive Server + Local AI Sidecar (Linux / Docker)
 
 ```bash
-# Initialize data directory once
+# Initialize data directory and build images (on a builder or dev host;
+# production runtime hosts use prebuilt images with `docker-compose.yml` only)
 mkdir -p /data/wx-db/models
-docker compose build
+docker compose -f docker-compose.yml -f docker-compose.build.yml build
 docker compose run --rm wx-db init --account personal
 
-# Optional: download Whisper small quantized model (~182 MB) for local voice transcription
-curl -fL -o /data/wx-db/models/ggml-small-q5_1.bin \
-  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin
+# Optional: download Whisper large-v3-turbo quantized model for local voice transcription
+curl -fL -o /data/wx-db/models/ggml-large-v3-turbo-q5_0.bin \
+  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin
 
-# Start read-only Web UI (:8787) and internal AI sidecar (wx-db-enrich:8788)
+# Set required owner API token and optional least-privilege sync token (e.g. in `.env`)
+export WX_DB_API_TOKEN="<strong-random-api-token>"
+export WX_DB_SYNC_TOKEN="<separate-random-sync-token>"
+
+# Start Web UI + sync API (:8787) and internal AI sidecar (wx-db-enrich:8788)
 docker compose up -d
 ```
 
@@ -92,6 +97,9 @@ All commands accept `--root <dir>` (default `.`; inside Docker, `ENTRYPOINT` set
 - `wx-db wechat collect --wechat-dir <dir> --account <name> --wxid <wxid> --state <json> [--since <ts>]` — standalone single-Mac collect directly into `--root`.
 - `wx-db wechat sync --wechat-dir <dir> --account <name> --wxid <wxid> --spool <dir> --server <url> [--sync-token <tok>] [--since <ts>]` — pure-RAM HTTPS/2 incremental sync (with disk spillover recovery).
 - `wx-db wechat watch --wechat-dir <dir> --account <name> --wxid <wxid> [--spool <dir>] [--server <url>] [--sync-token <tok>]` — sub-second WAL B-tree realtime watcher with memory-first HTTPS/2 delivery.
+- `wx-db wechat ios-doctor --backup-dir <dir> --wxid <wxid> [--dict-dir <dir>]` — read-only diagnostic for an unencrypted iOS Finder backup.
+- `wx-db wechat ios-collect --backup-dir <dir> --wxid <wxid> --state <json> [--since <ts>] [--force]` — standalone local import from an unencrypted iOS Finder backup into `--root`.
+- `wx-db wechat ios-sync --backup-dir <dir> --wxid <wxid> --spool <dir> --server <url> [--sync-token <tok>] [--since <ts>]` — streaming, resumable HTTPS/2 import from an unencrypted iOS Finder backup.
 
 ### Articles, Emoticons & Local AI Enrichment
 - `wx-db fetch-articles [--limit 20] [--min-delay-ms 2000] [--max-delay-ms 5000]` — politely download pending/partial official-account articles and images.
@@ -111,18 +119,19 @@ All commands accept `--root <dir>` (default `.`; inside Docker, `ENTRYPOINT` set
 ### Integrity, Deletion, Backups & Billing
 - `wx-db verify` — verify SHA-256 of every present blob in `objects/`.
 - `wx-db repair <replacement_file>` — park a corrupt blob and restore a verified copy.
+- `wx-db compact-index` — merge eligible existing Tantivy message index segments offline without reindexing.
 - `wx-db rebuild` — rebuild `views/tantivy` offline and atomically swap the active symlink.
 - `wx-db snapshot <dest_db> [--corrupt-exclude <file>]` — export a consistent SQLite snapshot and Restic exclude list.
 - `wx-db purge-blob <sha256> [--reason <text>] [--block-rescan]` — physically remove a blob while retaining message text.
 - `wx-db purge-record --kind <message|article> <id> [--block-rescan] [--vacuum]` — permanently erase a record and newly unreferenced blobs.
 - `wx-db import-csv <file> [--source wechat_pay_csv] [--period-start <ts>] [--period-end <ts>] [--note <text>]` — archive a billing CSV.
-- `wx-db ledger` / `wx-db ledger-export <csv|beancount>` — optional multi-currency billing report (build with `--features ledger`).
+- `wx-db ledger` / `wx-db ledger-export <csv|beancount>` — optional multi-currency billing report (enabled by default via `default = ["ledger"]`; omit with `--no-default-features`).
 
 ---
 
 ## Documentation
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) — system design, 18-table SQLite schema, merge invariants, and security model.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — system design, 36-table SQLite schema (34 `STRICT` + 2 FTS5), merge invariants, and security model.
 - [docs/api.md](docs/api.md) — complete HTTP JSON API reference for integrating external tools and projects.
 - [docs/wechat-source.md](docs/wechat-source.md) — macOS WeChat 4.2.1 encryption and media decoding details.
 - [docs/search-and-media.md](docs/search-and-media.md) — Tantivy search contract, derivatives, and enrichment pipeline.

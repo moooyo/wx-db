@@ -616,16 +616,19 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
         .await?;
     assert_eq!(thumb_bad.status(), 400);
 
-    // Blob refs endpoint (referenced by both a chat attachment and a moment).
+    // Blob refs endpoint now covers all 8 reference sites (chat attachment, moment, article assets, and emoticon).
     let refs_json: serde_json::Value = client
         .get(format!("http://{web_addr}/api/blobs/{img_sha}/refs"))
         .send()
         .await?
         .json()
         .await?;
-    assert_eq!(refs_json.as_array().unwrap().len(), 2);
-    assert!(refs_json.as_array().unwrap().iter().any(|r| r["role"] == "original"));
-    assert!(refs_json.as_array().unwrap().iter().any(|r| r["role"] == "moment"));
+    let refs_arr = refs_json.as_array().unwrap();
+    assert_eq!(refs_arr.len(), 6);
+    assert!(refs_arr.iter().any(|r| r["role"] == "original"));
+    assert!(refs_arr.iter().any(|r| r["role"] == "moment"));
+    assert!(refs_arr.iter().any(|r| r["role"] == "article_asset"));
+    assert!(refs_arr.iter().any(|r| r["role"] == "sticker"));
 
     for (path, expected_len) in [
         ("/api/rooms/room_a/members", 1usize),

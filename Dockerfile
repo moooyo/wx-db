@@ -59,6 +59,8 @@ RUN chmod +x /usr/local/bin/wx-db /usr/local/bin/wx-db-backup-restic.sh \
 USER wxdb
 VOLUME ["/data/wx-db"]
 EXPOSE 8787
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8787/api/auth/status >/dev/null || exit 1
 
 ENTRYPOINT ["wx-db", "--root", "/data/wx-db"]
 CMD ["web", "--bind", "0.0.0.0:8787"]

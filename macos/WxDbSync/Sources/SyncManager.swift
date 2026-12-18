@@ -37,7 +37,6 @@ final class SyncManager {
     var lastDoctorDuration: Double?
     var wechatVersion: String?
 
-    var liveLog: String = ""
     var logEntries: [LogEntry] = []
     var history: [SyncHistoryEntry] = []
 
@@ -71,12 +70,8 @@ final class SyncManager {
     var isTerminating: Bool = false
     var lastStatusRefreshDate: Date = .distantPast
     var lastCatchupSyncMs: Int64 = 0
-
-    private static let logDateFormatter: DateFormatter = {
-        let fmt = DateFormatter()
-        fmt.dateFormat = "HH:mm:ss"
-        return fmt
-    }()
+    var pendingManualSyncEchoes: Int = 0
+    var manualSyncEchoDeadline: Date = .distantPast
 
     init(
         skipAutoStart: Bool = false,
@@ -178,10 +173,6 @@ final class SyncManager {
             let progress = SyncProgress(
                 trigger: activeSyncTrigger,
                 startedAt: activeSyncStartedAt ?? Date(),
-                fraction: nil,
-                currentStepIndex: nil,
-                currentStepName: nil,
-                steps: nil,
                 recordsExtracted: realtimeSpool?.pending_records ?? 0,
                 pendingBlobs: realtimeSpool?.pending_blobs ?? queue.stagedFileCount,
                 deliveredBatches: 0
@@ -210,9 +201,46 @@ final class SyncManager {
         return .healthy
     }
 
-    private var phaseErrorText: String? {
+    var phaseErrorText: String? {
         if case .failed(let msg) = phase { return msg }
         return nil
+    }
+
+    static func detectAuthErrorCode(in text: String) -> Int? {
+        let lower = text.lowercased()
+        if lower.range(of: #"\b(?:http|status)\s*[:=]?\s*401\b"#, options: .regularExpression) != nil
+            || lower.range(of: #"\b401\s+(?:unauthorized|·)"#, options: .regularExpression) != nil
+            || lower.contains("unauthorized")
+        {
+            return 401
+        }
+        if lower.range(of: #"\b(?:http|status)\s*[:=]?\s*503\b"#, options: .regularExpression) != nil
+            || lower.range(of: #"\b503\s+(?:service unavailable|·)"#, options: .regularExpression) != nil
+            || lower.contains("service unavailable")
+        {
+            return 503
+        }
+        return nil
+    }
+
+    static func isRemoteConnectivityOrAuthError(_ text: String) -> Bool {
+        if detectAuthErrorCode(in: text) != nil {
+            return true
+        }
+        let lower = text.lowercased()
+        return lower.contains("timed out")
+            || lower.contains("timeout")
+            || lower.contains("cannot connect")
+            || lower.contains("connection refused")
+            || lower.contains("connection reset")
+            || lower.contains("offline")
+            || lower.contains("not connected")
+            || lower.contains("dns")
+            || lower.contains("network")
+            || lower.contains("error sending request")
+            || text.contains("超时")
+            || text.contains("无法连接")
+            || text.contains("网络")
     }
 
     private var detectedAuthErrorCode: Int? {
@@ -221,11 +249,8 @@ final class SyncManager {
         }
         let candidates = [remoteError, realtimeError, realtimeSpool?.last_error, phaseErrorText].compactMap { $0 }
         for text in candidates {
-            if text.contains("401") || text.localizedCaseInsensitiveContains("unauthorized") {
-                return 401
-            }
-            if text.contains("503") || text.localizedCaseInsensitiveContains("service unavailable") {
-                return 503
+            if let code = Self.detectAuthErrorCode(in: text) {
+                return code
             }
         }
         return nil
@@ -322,10 +347,14 @@ final class SyncManager {
     func saveConfiguration() {
         config.save()
         hasSavedConfigFile = true
-        KeychainStore.saveToken(apiToken)
+        let keychainStatus = KeychainStore.saveToken(apiToken)
         refreshPermissions()
         refreshQueue()
-        appendLog("已保存配置并更新钥匙串 Token", level: .info, module: "app")
+        if keychainStatus == errSecSuccess {
+            appendLog("已保存配置并更新钥匙串 Token", level: .info, module: "app")
+        } else {
+            appendLog("已保存配置，但更新钥匙串 Token 失败（OSStatus \(keychainStatus)）", level: .error, module: "app")
+        }
         if config.realtimeEnabled && hasFullDiskAccess {
             restartRealtimeWatcher()
         } else {
@@ -452,15 +481,24 @@ final class SyncManager {
     }
 
     func refreshRemoteStatus() async {
+        lastStatusRefreshDate = Date()
         let result = await testConnection(baseURL: config.apiBaseURL, token: apiToken)
+        applyRemoteStatusResult(result)
+    }
+
+    func applyRemoteStatusResult(_ result: ConnectionTestResult) {
         remoteHTTPStatus = result.httpStatus
         remoteLatencyMs = result.latencyMs
         if result.succeeded, let status = result.remoteStatus {
             remoteStatus = status
             remoteError = nil
             lastRemoteRefreshDate = result.testedAt
-            if realtimeError == nil { offlineSince = nil }
-            if case .failed = phase { phase = .succeeded }
+            if case .failed(let msg) = phase, Self.isRemoteConnectivityOrAuthError(msg) {
+                phase = .succeeded
+            }
+            if realtimeError == nil && phaseErrorText == nil {
+                offlineSince = nil
+            }
         } else {
             remoteError = result.title
             lastRemoteErrorDate = result.testedAt
@@ -513,10 +551,6 @@ final class SyncManager {
         )
         if logEntries.count > 500 {
             logEntries.removeLast(logEntries.count - 500)
-        }
-        liveLog.append("[\(Self.logDateFormatter.string(from: now))] \(message)\n")
-        if liveLog.count > 32_000 {
-            liveLog = String(liveLog.suffix(24_000))
         }
     }
 }

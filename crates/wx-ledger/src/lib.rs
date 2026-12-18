@@ -95,5 +95,5 @@ pub use model::{
     StatementControlBucket, StatementControlReport, StatusRecord, TxKind,
 };
 pub use money::{currency_scale, format_minor_amount, parse_money, Money, MoneyError};
-pub use query::{unix_secs_to_month_utc, PeriodSummary};
+pub use query::{unix_secs_to_month_with_offset, PeriodSummary};
 pub use reconcile::reconcile;

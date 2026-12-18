@@ -7,17 +7,9 @@ import {
   Layers,
   FileText,
 } from 'lucide-preact';
-import { blobUrl, fmtBytes, safeHttpUrl } from '../../lib/api';
+import { blobUrl, extractUrlHost, fmtBytes, safeHttpUrl } from '../../lib/api';
 import type { AnchorRect, AttachmentRow, ForwardItem, LightboxMedia } from '../../lib/ui-types';
 import { Popover } from './Primitives';
-
-function hostFromUrl(url: string): string {
-  try {
-    return new URL(url).hostname.replace(/^www\./, '');
-  } catch {
-    return '';
-  }
-}
 
 export function ForwardPopover({
   title,
@@ -135,7 +127,7 @@ export function ForwardPopover({
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div class="fwd-link-title">{it.title || it.text || '网页链接'}</div>
                   {it.desc && <div class="fwd-link-desc">{it.desc}</div>}
-                  <div class="fwd-link-host mono">{hostFromUrl(safeUrl) || safeUrl}</div>
+                  <div class="fwd-link-host mono">{extractUrlHost(safeUrl) || safeUrl}</div>
                 </div>
                 <ExternalLink
                   size={13}

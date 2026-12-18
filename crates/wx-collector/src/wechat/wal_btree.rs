@@ -18,6 +18,7 @@ use pages::WalPages;
 
 const MAX_OVERFLOW_HOPS: usize = 4096;
 const MAX_BTREE_DEPTH: usize = 32;
+const INITIAL_OVERFLOW_BUF_CAP: usize = 64 * 1024;
 
 /// Decoded SQLite column value from a table B-tree leaf cell.
 #[derive(Debug, Clone, PartialEq)]
@@ -519,7 +520,7 @@ fn decode_leaf_cell(
     let (rowid_u64, n2) =
         read_varint(&page[pos..usable_size]).map_err(|_| CellDecodeError::Malformed)?;
     pos += n2;
-    let payload_len = payload_len_u64 as usize;
+    let payload_len = usize::try_from(payload_len_u64).map_err(|_| CellDecodeError::Malformed)?;
     let rowid = rowid_u64 as i64;
 
     let x = usable_size - 35;
@@ -539,6 +540,12 @@ fn decode_leaf_cell(
         return Err(CellDecodeError::Malformed);
     }
 
+    let max_payload_len =
+        local_len.saturating_add(MAX_OVERFLOW_HOPS.saturating_mul(usable_size.saturating_sub(4)));
+    if payload_len > max_payload_len {
+        return Err(CellDecodeError::Malformed);
+    }
+
     let payload_owned;
     let payload: &[u8] = if local_len == payload_len {
         &page[pos..pos + local_len]
@@ -546,7 +553,7 @@ fn decode_leaf_cell(
         if pos + local_len + 4 > usable_size {
             return Err(CellDecodeError::Malformed);
         }
-        let mut buf = Vec::with_capacity(payload_len);
+        let mut buf = Vec::with_capacity(payload_len.min(INITIAL_OVERFLOW_BUF_CAP));
         buf.extend_from_slice(&page[pos..pos + local_len]);
         let mut next_pgno = u32::from_be_bytes(
             page[pos + local_len..pos + local_len + 4]
@@ -1275,5 +1282,22 @@ mod tests {
         let ids: Vec<i64> = rows.iter().map(|r| r.rowid).collect();
         assert_eq!(ids, vec![1, 2, 3]);
         Ok(())
+    }
+
+    #[test]
+    fn decode_leaf_cell_rejects_oversized_payload_varint_without_oom() {
+        let mut page = [0u8; PAGE_SIZE];
+        // 9-byte SQLite varint encoding u64::MAX (0xFF x 9) followed by rowid = 1.
+        let cell_off = 100usize;
+        page[cell_off..cell_off + 9].fill(0xFF);
+        page[cell_off + 9] = 0x01;
+
+        let mut read_calls = 0usize;
+        let res = decode_leaf_cell(&page, cell_off, PAGE_SIZE, None, |_| {
+            read_calls += 1;
+            bail!("unexpected overflow page read")
+        });
+        assert!(matches!(res, Err(CellDecodeError::Malformed)));
+        assert_eq!(read_calls, 0);
     }
 }

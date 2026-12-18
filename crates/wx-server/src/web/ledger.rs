@@ -255,10 +255,13 @@ pub(super) async fn api_ledger(State(st): State<Arc<WebState>>) -> Response {
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(not(feature = "ledger"), allow(dead_code))]
 pub(super) struct LedgerQueryParams {
     pub(super) month: Option<String>,
     pub(super) currency: Option<String>,
     pub(super) q: Option<String>,
+    pub(super) after: Option<i64>,
+    pub(super) before: Option<i64>,
     pub(super) cursor: Option<usize>,
     pub(super) limit: Option<usize>,
 }
@@ -276,14 +279,22 @@ pub(super) async fn api_ledger_summary(
                 let mut transfers_count: i64 = 0;
                 let mut red_packets_count: i64 = 0;
                 for e in cached_tr.iter() {
+                    if e.direction == "other" {
+                        continue;
+                    }
                     if e.row.kind == "red_envelope" {
                         red_packets_count += 1;
-                    } else if e.row.kind == "transfer" && e.direction != "other" {
+                    } else if e.row.kind == "transfer" {
                         transfers_count += 1;
                     }
                 }
 
-                let summary = report.period_summary(p.month.as_deref(), p.currency.as_deref());
+                let summary = report.period_summary_in_range(
+                    p.month.as_deref(),
+                    p.currency.as_deref(),
+                    p.after,
+                    p.before,
+                );
 
                 Ok(serde_json::json!({
                     "enabled": true,
@@ -329,10 +340,12 @@ pub(super) async fn api_ledger_entries(
         run_read(st, move |st, db| {
             let res = (|| -> Result<serde_json::Value> {
                 let report = st.cached_ledger_report(db)?;
-                let matched = report.filter_settlements(
+                let matched = report.filter_settlements_in_range(
                     p.month.as_deref(),
                     p.currency.as_deref(),
                     p.q.as_deref(),
+                    p.after,
+                    p.before,
                 );
 
                 let total = matched.len();
@@ -469,6 +482,7 @@ pub(super) async fn api_ledger_statements(State(st): State<Arc<WebState>>) -> Re
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(not(feature = "ledger"), allow(dead_code))]
 pub(super) struct LedgerExportParams {
     pub(super) format: Option<String>,
     pub(super) from: Option<i64>,

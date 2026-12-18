@@ -486,47 +486,24 @@ impl MemorySpool {
         fs::create_dir_all(&staged_dir)?;
 
         for (sha, bytes) in &self.blobs {
-            if sha.len() < 2 {
-                continue;
-            }
-            let shard = staged_dir.join(&sha[..2]);
-            fs::create_dir_all(&shard)?;
-            let dst = shard.join(sha);
-            if !dst.exists() {
-                let mut tmp = tempfile::NamedTempFile::new_in(&shard)?;
-                tmp.write_all(bytes)?;
-                match tmp.persist_noclobber(&dst) {
-                    Ok(_) => {}
-                    Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(e) => {
-                        return Err(e.error)
-                            .with_context(|| format!("failed to spill blob {}", dst.display()));
-                    }
-                }
-            }
+            stage_blob_atomic(&staged_dir, sha, bytes)?;
         }
 
         if !self.records.is_empty() {
-            let batch_path = outbox_dir.join(format!(
+            let filename = format!(
                 "batch-{}-{}-{}-{:06}.jsonl",
                 now_ms,
                 std::process::id(),
                 self.spool_id,
                 self.spills_total
-            ));
-            let mut tmp = tempfile::NamedTempFile::new_in(&outbox_dir)?;
-            {
-                let mut writer = std::io::BufWriter::new(&mut tmp);
+            );
+            write_outbox_batch_atomic(&outbox_dir, &filename, |writer| {
                 for rec_json in &self.records {
                     writer.write_all(rec_json)?;
                     writer.write_all(b"\n")?;
                 }
-                writer.flush()?;
-            }
-            tmp.as_file().sync_all()?;
-            tmp.persist_noclobber(&batch_path)
-                .map_err(|e| e.error)
-                .with_context(|| format!("failed to persist batch {}", batch_path.display()))?;
+                Ok(())
+            })?;
             self.has_disk_spillover = true;
         }
 
@@ -576,6 +553,51 @@ impl MemorySpool {
         self.oldest_pending_ms = None;
         self.has_urgent_recall = false;
     }
+}
+
+/// Atomically stage one content-addressed blob into `staged_dir/<xx>/<sha>` via temp file + rename.
+/// Returns `Ok(true)` if the blob was newly written, `Ok(false)` if already present.
+pub(crate) fn stage_blob_atomic(staged_dir: &Path, sha: &str, bytes: &[u8]) -> Result<bool> {
+    if sha.len() < 2 {
+        return Ok(false);
+    }
+    let shard = staged_dir.join(&sha[..2]);
+    fs::create_dir_all(&shard)?;
+    let dst = shard.join(sha);
+    if dst.exists() {
+        return Ok(false);
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(&shard)?;
+    tmp.write_all(bytes)?;
+    match tmp.persist_noclobber(&dst) {
+        Ok(_) => Ok(true),
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e.error).with_context(|| format!("failed to stage blob {}", dst.display())),
+    }
+}
+
+/// Atomically write and fsync a JSONL batch file into `outbox_dir/<filename>` via temp file + rename.
+pub(crate) fn write_outbox_batch_atomic<F>(
+    outbox_dir: &Path,
+    filename: &str,
+    write_lines: F,
+) -> Result<PathBuf>
+where
+    F: FnOnce(&mut std::io::BufWriter<&mut tempfile::NamedTempFile>) -> Result<()>,
+{
+    fs::create_dir_all(outbox_dir)?;
+    let batch_path = outbox_dir.join(filename);
+    let mut tmp = tempfile::NamedTempFile::new_in(outbox_dir)?;
+    {
+        let mut writer = std::io::BufWriter::new(&mut tmp);
+        write_lines(&mut writer)?;
+        writer.flush()?;
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(&batch_path)
+        .map_err(|e| e.error)
+        .with_context(|| format!("failed to persist outbox batch {}", batch_path.display()))?;
+    Ok(batch_path)
 }
 
 /// Validate and normalize a remote `wx-db` server base URL (`http://` or `https://`).

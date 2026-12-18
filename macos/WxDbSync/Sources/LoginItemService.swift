@@ -1,13 +1,8 @@
 import Foundation
 import ServiceManagement
 
-/// Manages macOS login item registration via `SMAppService` and cleans up legacy LaunchAgents.
+/// Manages macOS login item registration via `SMAppService`.
 enum LoginItemService {
-    private static var guiLaunchAgentURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/LaunchAgents/com.wx-db.gui.plist")
-    }
-
     static func isInstalled() -> Bool {
         let status = SMAppService.mainApp.status
         return status == .enabled || status == .requiresApproval
@@ -21,11 +16,6 @@ enum LoginItemService {
 
     static func setEnabled(_ enabled: Bool) -> ToggleOutcome {
         let service = SMAppService.mainApp
-        let uid = getuid()
-        // Clean up any legacy manual LaunchAgents so only SMAppService manages login startup.
-        runLaunchctl(["bootout", "gui/\(uid)/com.wx-db.gui"])
-        runLaunchctl(["bootout", "gui/\(uid)/com.wx-db.sync"])
-        try? FileManager.default.removeItem(at: guiLaunchAgentURL)
 
         do {
             if enabled {
@@ -69,15 +59,5 @@ enum LoginItemService {
             }
         }
         return nil
-    }
-
-    private static func runLaunchctl(_ args: [String]) {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        proc.arguments = args
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        try? proc.run()
-        proc.waitUntilExit()
     }
 }

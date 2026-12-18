@@ -553,15 +553,19 @@ pub fn ios_collect_standalone(
             report.zstd_decompressed += tstats.zstd_ok;
             report.zstd_failed += tstats.zstd_fail;
             report.live_videos_extracted += tstats.live_videos;
-            pending_tables.push(table_key);
+            if since_ts.is_none() {
+                pending_tables.push(table_key);
+            }
 
             if batch.len() >= DEFAULT_MAX_RECORDS_PER_BATCH {
                 db.ingest_batch(&batch)?;
                 batch.clear();
-                for tk in pending_tables.drain(..) {
-                    state.completed_tables.insert(tk);
+                if !pending_tables.is_empty() {
+                    for tk in pending_tables.drain(..) {
+                        state.completed_tables.insert(tk);
+                    }
+                    state.save(state_path)?;
                 }
-                state.save(state_path)?;
                 report.batches_delivered += 1;
             }
         }
@@ -572,10 +576,12 @@ pub fn ios_collect_standalone(
             db.ingest_batch(&batch)?;
             report.batches_delivered += 1;
         }
-        for tk in pending_tables.drain(..) {
-            state.completed_tables.insert(tk);
+        if !pending_tables.is_empty() {
+            for tk in pending_tables.drain(..) {
+                state.completed_tables.insert(tk);
+            }
+            state.save(state_path)?;
         }
-        state.save(state_path)?;
     }
 
     if report.batches_delivered > 0 {
@@ -874,7 +880,9 @@ pub fn ios_sync_to_remote(
                 report.zstd_decompressed += tstats.zstd_ok;
                 report.zstd_failed += tstats.zstd_fail;
                 report.live_videos_extracted += tstats.live_videos;
-                pending_tables.push(table_key);
+                if since_ts.is_none() {
+                    pending_tables.push(table_key);
+                }
 
                 if sink.batch_bytes >= batch_byte_limit || batch_records.len() >= batch_record_limit
                 {
@@ -1118,17 +1126,12 @@ impl BlobSink for SpoolBlobSink {
     fn stage_bytes(&mut self, bytes: &[u8]) -> Result<(String, u64)> {
         let sha = sha256_bytes(bytes);
         let len = bytes.len() as u64;
-        if self.seen_in_batch.insert(sha.clone()) {
-            let dst = self.dst_path(&sha);
-            if !dst.exists() {
-                if let Some(parent) = dst.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::write(&dst, bytes)?;
-                self.batch_bytes += len;
-                self.total_blobs += 1;
-                self.total_bytes += len;
-            }
+        if self.seen_in_batch.insert(sha.clone())
+            && crate::wechat::spool::stage_blob_atomic(&self.staged_dir, &sha, bytes)?
+        {
+            self.batch_bytes += len;
+            self.total_blobs += 1;
+            self.total_bytes += len;
         }
         Ok((sha, len))
     }
@@ -1138,10 +1141,7 @@ impl BlobSink for SpoolBlobSink {
         if self.seen_in_batch.insert(sha.clone()) {
             let dst = self.dst_path(&sha);
             if !dst.exists() {
-                if let Some(parent) = dst.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::copy(src, &dst)?;
+                copy_atomic(src, &dst)?;
                 self.batch_bytes += len;
                 self.total_blobs += 1;
                 self.total_bytes += len;
@@ -1180,7 +1180,6 @@ fn sha256_file_streaming(path: &Path) -> Result<(String, u64)> {
     Ok((hex::encode(hasher.finalize()), total))
 }
 
-#[cfg(any(feature = "local-store", test))]
 fn copy_atomic(src: &Path, dst: &Path) -> Result<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
@@ -1194,8 +1193,11 @@ fn copy_atomic(src: &Path, dst: &Path) -> Result<()> {
         w.flush()?;
     }
     tmp.as_file().sync_all()?;
-    let _ = tmp.persist_noclobber(dst);
-    Ok(())
+    match tmp.persist_noclobber(dst) {
+        Ok(_) => Ok(()),
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e.error).with_context(|| format!("failed to persist {}", dst.display())),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2253,18 +2255,16 @@ fn extract_ios_chat_table(
     batch_byte_limit: u64,
     on_flush: &mut FlushCallback<'_>,
 ) -> Result<TableExtractStats> {
-    let has_ct = column_exists(conn, table, "WCDB_CT_Message")?;
-    let ct_col = if has_ct { "WCDB_CT_Message" } else { "0" };
     let sql = if let Some(since) = since_ts {
         format!(
-            "SELECT CreateTime, Des, MesLocalID, Message, MesSvrID, Type, {ct_col}
+            "SELECT CreateTime, Des, MesLocalID, Message, MesSvrID, Type
              FROM \"{table}\"
              WHERE CreateTime >= {since}
              ORDER BY CreateTime ASC, MesLocalID ASC"
         )
     } else {
         format!(
-            "SELECT CreateTime, Des, MesLocalID, Message, MesSvrID, Type, {ct_col}
+            "SELECT CreateTime, Des, MesLocalID, Message, MesSvrID, Type
              FROM \"{table}\"
              ORDER BY CreateTime ASC, MesLocalID ASC"
         )
@@ -2282,14 +2282,11 @@ fn extract_ios_chat_table(
         let local_id: i64 = r.get::<_, Option<i64>>(2)?.unwrap_or(0);
         let server_id: i64 = r.get::<_, Option<i64>>(4)?.unwrap_or(0);
         let msg_type: i64 = r.get::<_, Option<i64>>(5)?.unwrap_or(0);
-        let wcdb_ct: i64 = r.get::<_, Option<i64>>(6)?.unwrap_or(0);
 
         let content_raw = match r.get_ref(3)? {
             rusqlite::types::ValueRef::Text(b) => String::from_utf8_lossy(b).into_owned(),
             rusqlite::types::ValueRef::Blob(b) => {
-                if (wcdb_ct != 0 || b.starts_with(&ZSTD_FRAME_MAGIC))
-                    && b.starts_with(&ZSTD_FRAME_MAGIC)
-                {
+                if b.starts_with(&ZSTD_FRAME_MAGIC) {
                     match dict_pool.decompress(b) {
                         Ok(dec) => {
                             stats.zstd_ok += 1;
@@ -2454,11 +2451,13 @@ fn stage_ios_record_media(
 
     for (i, (stem, (dat_path, thumb_path))) in by_stem.into_iter().enumerate() {
         let slot = format!("fwd_{i}");
-        let thumb_sha = thumb_path.and_then(|tp| {
+        let thumb_info = thumb_path.and_then(|tp| {
             let raw = fs::read(tp).ok()?;
-            let (decoded, _mime) = decode_dat(&raw, None, None).ok()?;
-            sink.stage_bytes(&decoded).ok().map(|(s, _)| s)
+            let (decoded, mime) = decode_dat(&raw, None, None).ok()?;
+            let (sha, len) = sink.stage_bytes(&decoded).ok()?;
+            Some((sha, len, mime))
         });
+        let thumb_sha = thumb_info.as_ref().map(|(s, _, _)| s.clone());
 
         if let Some(dp) = dat_path {
             if let Ok(raw) = fs::read(dp) {
@@ -2501,18 +2500,15 @@ fn stage_ios_record_media(
             }
         }
 
-        if let Some(t_sha) = thumb_sha {
-            let t_len = thumb_path
-                .and_then(|p| fs::metadata(p).ok())
-                .map(|m| m.len());
+        if let Some((t_sha, t_len, t_mime)) = thumb_info {
             attachments.push(AttachmentInput {
                 slot,
                 role: "image".into(),
                 quality: "thumb".into(),
                 blob_sha256: Some(t_sha.clone()),
                 thumb_sha256: Some(t_sha),
-                bytes: t_len,
-                mime: Some("image/jpeg".into()),
+                bytes: Some(t_len),
+                mime: Some(t_mime.to_string()),
                 filename: Some(stem.to_string()),
                 duration_ms: None,
                 width: None,
@@ -3041,10 +3037,8 @@ fn backfill_ios_live_photos(
                 .cloned()
                 .unwrap_or_else(|| format!("unknown:{room_md5}"));
             let is_group = is_chatroom(&room_id);
-            let has_ct = column_exists(&conn, &tname, "WCDB_CT_Message")?;
-            let ct_col = if has_ct { "WCDB_CT_Message" } else { "0" };
             let mut q = conn.prepare(&format!(
-                "SELECT CreateTime, Des, MesLocalID, Message, MesSvrID, Type, {ct_col}
+                "SELECT CreateTime, Des, MesLocalID, Message, MesSvrID, Type
                  FROM \"{tname}\" WHERE MesLocalID = ?1"
             ))?;
 
@@ -3055,15 +3049,12 @@ fn backfill_ios_live_photos(
                     let local_id: i64 = r.get::<_, Option<i64>>(2)?.unwrap_or(0);
                     let server_id: i64 = r.get::<_, Option<i64>>(4)?.unwrap_or(0);
                     let msg_type: i64 = r.get::<_, Option<i64>>(5)?.unwrap_or(0);
-                    let wcdb_ct: i64 = r.get::<_, Option<i64>>(6)?.unwrap_or(0);
                     let content_raw = match r.get_ref(3)? {
                         rusqlite::types::ValueRef::Text(b) => {
                             String::from_utf8_lossy(b).into_owned()
                         }
                         rusqlite::types::ValueRef::Blob(b) => {
-                            if (wcdb_ct != 0 || b.starts_with(&ZSTD_FRAME_MAGIC))
-                                && b.starts_with(&ZSTD_FRAME_MAGIC)
-                            {
+                            if b.starts_with(&ZSTD_FRAME_MAGIC) {
                                 dict_pool
                                     .decompress(b)
                                     .map(|dec| String::from_utf8_lossy(&dec).into_owned())
@@ -3247,11 +3238,13 @@ fn stage_ios_image(img: &IosImagePaths, sink: &mut dyn BlobSink) -> Option<Attac
 }
 
 fn stage_ios_video(vid: &IosVideoPaths, sink: &mut dyn BlobSink) -> Option<AttachmentInput> {
-    let thumb_sha = vid.thumb.as_ref().and_then(|tp| {
+    let thumb_info = vid.thumb.as_ref().and_then(|tp| {
         let raw = fs::read(tp).ok()?;
-        let (decoded, _mime) = decode_dat(&raw, None, None).ok()?;
-        sink.stage_bytes(&decoded).ok().map(|(s, _)| s)
+        let (decoded, mime) = decode_dat(&raw, None, None).ok()?;
+        let (sha, len) = sink.stage_bytes(&decoded).ok()?;
+        Some((sha, len, mime))
     });
+    let thumb_sha = thumb_info.as_ref().map(|(s, _, _)| s.clone());
 
     if let Some(mp4) = &vid.mp4 {
         if let Ok((sha, len)) = sink.stage_file_streaming(mp4) {
@@ -3273,20 +3266,15 @@ fn stage_ios_video(vid: &IosVideoPaths, sink: &mut dyn BlobSink) -> Option<Attac
         }
     }
 
-    if let Some(t_sha) = thumb_sha {
-        let t_len = vid
-            .thumb
-            .as_ref()
-            .and_then(|p| fs::metadata(p).ok())
-            .map(|m| m.len());
+    if let Some((t_sha, t_len, t_mime)) = thumb_info {
         return Some(AttachmentInput {
             slot: "main".into(),
             role: "video".into(),
             quality: "thumb".into(),
             blob_sha256: Some(t_sha.clone()),
             thumb_sha256: Some(t_sha),
-            bytes: t_len,
-            mime: Some("image/jpeg".into()),
+            bytes: Some(t_len),
+            mime: Some(t_mime.to_string()),
             filename: None,
             duration_ms: None,
             width: None,

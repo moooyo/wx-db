@@ -23,7 +23,6 @@ pub const DEFAULT_OCR_MIN_BYTES: i64 = 10_240;
 const EXTENSIONS_VERSION: i64 = 12;
 const STALE_INCOMING_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
-mod cold;
 mod maintenance;
 mod queries;
 mod schema;
@@ -32,7 +31,6 @@ mod upserts;
 #[cfg(test)]
 mod tests;
 
-pub use cold::{export_cold_year, ColdTimeline, ColdYearReport, TimelineKey, TimelinePage};
 pub use types::*;
 pub use upserts::{is_group_room_id, parse_message_meta_rich};
 use schema::{
@@ -361,17 +359,9 @@ impl ArchiveDb {
             )
             .optional()
             .unwrap_or(None);
-        if let Some(raw) = from_db {
-            return Ok(serde_json::from_str(&raw).unwrap_or_default());
-        }
-        // Fallback for pre-v5 archives that still have an unmigrated `local_state.json`.
-        let p = self.paths.local_state_path();
-        if !p.exists() {
-            return Ok(LocalState::default());
-        }
-        let raw =
-            fs::read_to_string(&p).with_context(|| format!("failed to read {}", p.display()))?;
-        Ok(serde_json::from_str(&raw).unwrap_or_default())
+        Ok(from_db
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default())
     }
 
     pub fn save_local_state(&self, state: &LocalState) -> Result<()> {
@@ -1246,24 +1236,6 @@ impl ArchiveDb {
         Ok(affected)
     }
 
-    /// Apply multiple blob enrichments in a single SQLite transaction (1 fsync per batch instead of N).
-    pub fn update_blob_enrichments_batch(
-        &mut self,
-        items: &[BlobEnrichBatchItem],
-        enrich_model: Option<&str>,
-    ) -> Result<usize> {
-        self.update_blob_enrichments_batch_opts(items, enrich_model, true)
-    }
-
-    pub fn update_blob_enrichments_batch_opts(
-        &mut self,
-        items: &[BlobEnrichBatchItem],
-        enrich_model: Option<&str>,
-        enqueue_dirty: bool,
-    ) -> Result<usize> {
-        self.commit_enrich_batch_opts(items, "", &[], enrich_model, enqueue_dirty)
-    }
-
     /// Atomically commit enriched blob texts AND non-ok `enrich_attempts` (`empty` / `err:...`)
     /// in a single SQLite transaction without rewriting `local_state.json`.
     pub fn commit_enrich_batch_opts(
@@ -1348,10 +1320,6 @@ impl ArchiveDb {
         }
         tx.commit()?;
         Ok(total_affected)
-    }
-
-    pub fn is_blocklisted(&self, entity_kind: &str, key: &str) -> Result<bool> {
-        is_blocklisted_tx(&self.conn, entity_kind, key)
     }
 
     /// Returns `true` if `sha256` was previously purged (`blobs.status = 'purged'`) or appears in

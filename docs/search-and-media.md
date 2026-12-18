@@ -19,7 +19,7 @@
     - `voice_{pair,unit}` — speech transcript text from attached audio/video blobs
 
 ### Chinese & Mixed-Script Analysis (`mixed-clause-v1`)
-Directly reuses the proven `src/lexical/{analyzer,collector,schema}.rs` implementation and golden fixtures (`docs/tantivy-mixed-fixtures.json`, `docs/search-contract-fixtures.json`):
+Uses the `crates/wx-store/src/lexical/{analyzer,collector,schema}.rs` implementation and golden fixtures (`docs/tantivy-mixed-fixtures.json`, `docs/search-contract-fixtures.json`):
 - **Units:** single Han scalar, maximal ASCII letter run (lowercased), or maximal ASCII digit run (preserving leading zeros); `.`, `-`, `_` are kept as distinct units only directly between ASCII alphanumerics (`微信4.2.1`, `AB-0012`). Full-width ASCII (`U+FF01..=FF5E`) folds to ASCII without global NFKC or Simplified/Traditional conflation.
 - **Soft space bridging:** horizontal spaces bridge only between *different* unit classes (`A 座 101` matches `A座101`), never between two Han characters (`优 惠券` never synthesizes `优惠券`).
 - **Dual posting layout:** standalone units indexed with `Basic` (no norms) for single-character/word lookup; adjacent pairs indexed with positions (`zero slop` phrase queries for 3+ contiguous units, preserving repeats like `哈哈哈`).
@@ -55,7 +55,7 @@ Originals in `objects/<xx>/<sha256>` are immutable and backed up; browser playba
 |---|---|---|
 | WeChat voice (`SILK v3`, `0x02` prefix) | Ogg Opus (`24 kbps` mono `.ogg`) | `silk-v3-decoder` (or equivalent PCM decoder) piped to `ffmpeg -c:a libopus` |
 | `WXGF` raw HEVC / `HEIC` photo | Standard `.webp` | `ffmpeg` single-frame encode to WebP |
-| Standard JPG / PNG / WebP / GIF / MP4 | None | Served directly from `objects/` via existing `media_http.rs` (`Range` + MIME allowlist + `nosniff`) |
+| Standard JPG / PNG / WebP / GIF / MP4 | None | Served directly from `objects/` via `crates/wx-server/src/media_http.rs` (`Range` + MIME allowlist + `nosniff`) |
 
 - **Lazy with singleflight:** no transcoding runs during capture. On first Web playback request, `wx-db web` deduplicates concurrent requests per `sha256`, writes to a temp file, atomically renames into `views/derivatives/`, and streams with HTTP `Range` support.
 - **Graceful fallback:** if `ffmpeg` or the SILK decoder is unavailable, the UI offers a direct download of the original file instead of failing with HTTP 500.
@@ -66,7 +66,7 @@ Originals in `objects/<xx>/<sha256>` are immutable and backed up; browser playba
 
 No AI model, Python runtime, or GPU library is compiled into `wx-db`. Enrichment is an optional, resumable CLI (`wx-db enrich`) invoking user-configured external commands or local HTTP endpoints:
 
-- **Voice transcription (`--kind transcript`):** invokes local `whisper.cpp` (`whisper-cli --output-json`) over decoded audio, storing plain text in `blobs.transcript_text` and millisecond-aligned segments in `blobs.transcript_segments_json` (enabling click-to-seek playback in `wx-db web`).
-- **Image OCR (`--kind ocr`):** invokes either a local Linux OCR service (`PaddleOCR` / `RapidOCR`) or an idle Mac helper using native macOS `Vision.framework`, writing results into `blobs.ocr_text`.
+- **Voice transcription (`--kind transcript`):** invokes either the internal Docker sidecar (`ops/enrich-sidecar/`, running a persistent `whisper-server` child with `ggml-large-v3-turbo-q5_0.bin` and `whisper-cli` fallback) or a local CLI (`whisper-cli --output-json`) over decoded audio, storing plain text in `blobs.transcript_text` and millisecond-aligned segments in `blobs.transcript_segments_json` (enabling click-to-seek playback in `wx-db web`).
+- **Image OCR (`--kind ocr`):** invokes either the internal Docker sidecar (`ops/enrich-sidecar/`, running `RapidOCR` PP-OCRv6 on ONNX Runtime) or an external OCR CLI/HTTP service, writing results into `blobs.ocr_text`.
 - **Smart filtering & resumability:** processes only `blobs` with `status = 'present'`, skips tiny icons/stickers (< 10 KB), supports `--since`, `--room`, `--limit`, `--retry-errors` (retrying only `err:...` blobs), `--retry-stale-empty` (retrying `empty` blobs recorded under an older or `NULL` model when upgrading `--model`), and `--force --model <name>` for full model upgrades; records failed/empty attempts and their `model` in SQLite `enrich_attempts` so non-text photos are not retried endlessly and `empty` results count toward coverage.
 - **Instant searchability:** writing `ocr_text` or `transcript_text` automatically marks every message referencing that `blob_sha256` in `index_dirty` and commits Tantivy incrementally.

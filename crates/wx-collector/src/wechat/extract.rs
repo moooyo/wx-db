@@ -552,66 +552,106 @@ pub fn extract_incremental_with_key_cache(
 
     // 5. Scan changed message_*.db and biz_message_*.db shards incrementally via the read-only
     //    SQLCipher VFS (`WHERE local_id > ?` O(log N) B-tree seek, ~1 MiB RAM, ZERO temp files!).
+    const MAX_SHARD_READ_RETRIES: usize = 3;
+    const SHARD_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
+
     for (shard_path, shard_name, stamp) in changed_shards {
         out.shards_scanned += 1;
 
-        let conn = open_decrypted_db_ro(&shard_path, raw_key, voice_store.key_cache)?;
+        let mut attempt = 0usize;
+        loop {
+            let mut shard_out = ExtractOutput {
+                records: Vec::new(),
+                staged_blobs: HashMap::new(),
+                shards_scanned: 0,
+                shards_skipped: 0,
+            };
+            let mut shard_cursors: Vec<(String, TableCursor)> = Vec::new();
+            let mut shard_pending: Vec<PendingUpgrade> = Vec::new();
 
-        // Load Name2Id inside shard for both md5(user_name) -> room_id and rowid -> real_sender.
-        let id_to_name = populate_name2id(&conn, &mut md5_to_room);
+            let scan_res: Result<bool> = (|| {
+                let conn = open_decrypted_db_ro(&shard_path, raw_key, voice_store.key_cache)?;
 
-        let mut tables = Vec::new();
-        {
-            let mut stmt = conn.prepare(
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'Msg\\_%' ESCAPE '\\' ORDER BY name",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                tables.push(r.get::<_, String>(0)?);
-            }
-        }
-        let mut shard_had_deferred = false;
-        for tbl in tables {
-            verify_msg_table_schema(&conn, &tbl)?;
-            let room_id = resolve_room_id(&tbl, &md5_to_room);
-            let is_biz = shard_name.starts_with("biz_message_");
-            let cursor_key = format!("{shard_name}:{tbl}");
-            let cur = state.cursors.get(&cursor_key).cloned().unwrap_or_default();
+                // Load Name2Id inside shard for both md5(user_name) -> room_id and rowid -> real_sender.
+                let id_to_name = populate_name2id(&conn, &mut md5_to_room);
 
-            let (new_cur, table_had_deferred) = extract_msg_table(
-                &conn,
-                &shard_name,
-                &tbl,
-                &room_id,
-                wxid,
-                &id_to_name,
-                is_biz,
-                &state.source_batch,
-                &cur,
-                since_ts,
-                now_secs,
-                now_ms,
-                &mut voice_store,
-                &hardlink_map,
-                &files_by_name,
-                &msg_thumbs,
-                &emoticon_captions,
-                v2_key,
-                xor_tail,
-                &mut state.pending_upgrades,
-                &mut out,
-            )?;
-            if table_had_deferred {
-                shard_had_deferred = true;
+                let mut tables = Vec::new();
+                {
+                    let mut stmt = conn.prepare(
+                        "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'Msg\\_%' ESCAPE '\\' ORDER BY name",
+                    )?;
+                    let mut rows = stmt.query([])?;
+                    while let Some(r) = rows.next()? {
+                        tables.push(r.get::<_, String>(0)?);
+                    }
+                }
+                let mut shard_had_deferred = false;
+                for tbl in tables {
+                    verify_msg_table_schema(&conn, &tbl)?;
+                    let room_id = resolve_room_id(&tbl, &md5_to_room);
+                    let is_biz = shard_name.starts_with("biz_message_");
+                    let cursor_key = format!("{shard_name}:{tbl}");
+                    let cur = state.cursors.get(&cursor_key).cloned().unwrap_or_default();
+
+                    let (new_cur, table_had_deferred) = extract_msg_table(
+                        &conn,
+                        &shard_name,
+                        &tbl,
+                        &room_id,
+                        wxid,
+                        &id_to_name,
+                        is_biz,
+                        &state.source_batch,
+                        &cur,
+                        since_ts,
+                        now_secs,
+                        now_ms,
+                        &mut voice_store,
+                        &hardlink_map,
+                        &files_by_name,
+                        &msg_thumbs,
+                        &emoticon_captions,
+                        v2_key,
+                        xor_tail,
+                        &mut shard_pending,
+                        &mut shard_out,
+                    )?;
+                    if table_had_deferred {
+                        shard_had_deferred = true;
+                    }
+                    if new_cur != cur {
+                        shard_cursors.push((cursor_key, new_cur));
+                    }
+                }
+                Ok(shard_had_deferred)
+            })();
+
+            match scan_res {
+                Ok(shard_had_deferred) => {
+                    out.records.extend(shard_out.records);
+                    out.staged_blobs.extend(shard_out.staged_blobs);
+                    for (k, c) in shard_cursors {
+                        state.cursors.insert(k, c);
+                    }
+                    for p in shard_pending {
+                        upsert_pending_upgrade(&mut state.pending_upgrades, p);
+                    }
+                    // Only save shard_stamp if no recent `server_id <= 0` row was deferred for 60s;
+                    // otherwise keep stamp old so the next tick revisits the shard and captures the
+                    // deferred row.
+                    if !shard_had_deferred {
+                        state.shard_stamps.insert(shard_name, stamp);
+                    }
+                    break;
+                }
+                Err(err)
+                    if attempt < MAX_SHARD_READ_RETRIES && is_transient_shard_read_error(&err) =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(SHARD_RETRY_BACKOFF);
+                }
+                Err(err) => return Err(err),
             }
-            if new_cur != cur {
-                state.cursors.insert(cursor_key, new_cur);
-            }
-        }
-        // Only save shard_stamp if no recent `server_id <= 0` row was deferred for 60s; otherwise
-        // keep stamp old so the next tick revisits the shard and captures the deferred row.
-        if !shard_had_deferred {
-            state.shard_stamps.insert(shard_name, stamp);
         }
     }
 
@@ -628,6 +668,27 @@ pub fn extract_incremental_with_key_cache(
     }
 
     Ok(out)
+}
+
+fn is_transient_shard_read_error(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(rusqlite::Error::SqliteFailure(ffi_err, _)) =
+            cause.downcast_ref::<rusqlite::Error>()
+        {
+            if matches!(
+                ffi_err.extended_code,
+                rusqlite::ffi::SQLITE_IOERR_READ | rusqlite::ffi::SQLITE_IOERR_SHORT_READ
+            ) {
+                return true;
+            }
+        }
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            if io_err.kind() == std::io::ErrorKind::UnexpectedEof {
+                return true;
+            }
+        }
+    }
+    err.to_string().contains("WAL header checksum mismatch")
 }
 
 fn resolve_xor_tail_cached(wechat_dir: &Path, state: &mut CollectorState) -> Option<u8> {
@@ -1475,6 +1536,35 @@ fn populate_name2id(
     id_to_name
 }
 
+pub(crate) fn push_hardlink_candidate_paths(
+    wechat_dir: &Path,
+    table: &str,
+    dir1: Option<&str>,
+    dir2: Option<&str>,
+    file_name: &str,
+    out: &mut Vec<PathBuf>,
+) {
+    let mut rel = wechat_dir.join("msg");
+    let is_image = table.starts_with("image_");
+    if is_image {
+        rel = rel.join("attach");
+    } else if table.starts_with("video_") {
+        rel = rel.join("video");
+    } else {
+        rel = rel.join("file");
+    }
+    if let Some(s) = dir1 {
+        rel = rel.join(s);
+    }
+    if let Some(s) = dir2 {
+        rel = rel.join(s);
+    }
+    if is_image {
+        out.push(rel.join("Img").join(file_name));
+    }
+    out.push(rel.join(file_name));
+}
+
 fn load_hardlinks(
     conn: &Connection,
     wechat_dir: &Path,
@@ -1511,29 +1601,25 @@ fn load_hardlinks(
                     let Ok(fname) = r.get::<_, String>(1) else {
                         continue;
                     };
-                    let d1 = r.get::<_, i64>(2).ok().and_then(|id| dirs.get(&id));
-                    let d2 = r.get::<_, i64>(3).ok().and_then(|id| dirs.get(&id));
-                    let mut rel = wechat_dir.join("msg");
-                    if tbl.starts_with("image_") {
-                        rel = rel.join("attach");
-                    } else if tbl.starts_with("video_") {
-                        rel = rel.join("video");
-                    } else {
-                        rel = rel.join("file");
-                    }
-                    if let Some(s) = d1 {
-                        rel = rel.join(s);
-                    }
-                    if let Some(s) = d2 {
-                        rel = rel.join(s);
-                    }
+                    let d1 = r
+                        .get::<_, i64>(2)
+                        .ok()
+                        .and_then(|id| dirs.get(&id))
+                        .map(String::as_str);
+                    let d2 = r
+                        .get::<_, i64>(3)
+                        .ok()
+                        .and_then(|id| dirs.get(&id))
+                        .map(String::as_str);
                     let key = md5.to_ascii_lowercase();
-                    if tbl.starts_with("image_") {
-                        map.entry(key.clone())
-                            .or_default()
-                            .push(rel.join("Img").join(&fname));
-                    }
-                    map.entry(key).or_default().push(rel.join(&fname));
+                    push_hardlink_candidate_paths(
+                        wechat_dir,
+                        tbl,
+                        d1,
+                        d2,
+                        &fname,
+                        map.entry(key).or_default(),
+                    );
                 }
             }
         }
@@ -2084,8 +2170,11 @@ fn process_msg_rows(
                             .map(|s| s.to_ascii_lowercase())
                             .unwrap_or_else(|| md5_hex(room_id));
                         if let Some(tp) = msg_thumbs.get(&(room_md5, local_id)) {
-                            if let Ok(bytes) = fs::read(tp) {
-                                if bytes.len() >= 16 {
+                            if let Ok(raw) = fs::read(tp) {
+                                if raw.len() >= 16 {
+                                    let (bytes, mime) = decode_dat(&raw, v2_key, xor_tail)
+                                        .map(|(b, m)| (b, m.to_string()))
+                                        .unwrap_or_else(|_| (raw, "image/jpeg".to_string()));
                                     let sha = sha256_bytes(&bytes);
                                     let len = bytes.len() as u64;
                                     out.staged_blobs.entry(sha.clone()).or_insert(bytes);
@@ -2096,7 +2185,7 @@ fn process_msg_rows(
                                         blob_sha256: Some(sha.clone()),
                                         thumb_sha256: Some(sha),
                                         bytes: Some(len),
-                                        mime: Some("image/jpeg".into()),
+                                        mime: Some(mime),
                                         filename: None,
                                         duration_ms: None,
                                         width: None,
@@ -2201,6 +2290,105 @@ fn upsert_pending_upgrade(pending: &mut Vec<PendingUpgrade>, item: PendingUpgrad
     }
 }
 
+fn drain_active_pending_upgrades(
+    pending: &mut Vec<PendingUpgrade>,
+    now_ms: i64,
+) -> Vec<PendingUpgrade> {
+    // Collapse any pre-existing duplicates before probing disk so bloated state.json heals in place.
+    let mut deduped: Vec<PendingUpgrade> = Vec::with_capacity(pending.len());
+    for up in pending.drain(..) {
+        if up.expires_ms < now_ms {
+            continue;
+        }
+        upsert_pending_upgrade(&mut deduped, up);
+    }
+    deduped
+}
+
+fn try_resolve_pending_file(
+    up: &PendingUpgrade,
+    wechat_dir: &Path,
+    files_by_name: Option<&HashMap<String, PathBuf>>,
+    now_secs: i64,
+    out: &mut ExtractOutput,
+) -> bool {
+    let Some(fname) = up.filename.as_deref() else {
+        return false;
+    };
+    let ts = up.create_time.unwrap_or(now_secs);
+    let found_path = files_by_name
+        .and_then(|map| lookup_chat_file(map, fname, ts).cloned())
+        .or_else(|| find_chat_file_targeted(wechat_dir, fname, ts, now_secs));
+    if let Some(att) = found_path
+        .and_then(|fp| try_stage_chat_file(&fp, fname, &up.slot, &mut out.staged_blobs))
+    {
+        out.records.push(build_media_upgrade_message(
+            up.msg_key.clone(),
+            Some(up.source_key.clone()),
+            up.room_id.clone(),
+            None,
+            49,
+            6,
+            att,
+        ));
+        true
+    } else {
+        false
+    }
+}
+
+/// Probe a pending image/video upgrade against targeted candidate paths.
+/// Returns `true` if the item should remain in `pending_upgrades`.
+fn probe_pending_media(
+    up: &mut PendingUpgrade,
+    wechat_dir: &Path,
+    v2_key: Option<[u8; 16]>,
+    get_xor_tail: impl FnOnce() -> Option<u8>,
+    now_secs: i64,
+    out: &mut ExtractOutput,
+) -> bool {
+    let cur_rank = media_quality_rank(&up.current_quality);
+    let room_md5 = md5_hex(&up.room_id);
+    let ts = up.create_time.unwrap_or(now_secs);
+    let candidates = targeted_media_candidates(
+        wechat_dir,
+        &room_md5,
+        ts,
+        now_secs,
+        &up.role,
+        &up.media_md5,
+        &up.candidate_paths,
+    );
+    let avail_rank = best_available_quality_for_role(&candidates, &up.role);
+    if avail_rank <= cur_rank {
+        return true;
+    }
+    let xor_tail = get_xor_tail();
+    let mut local_hl: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    local_hl.insert(up.media_md5.to_ascii_lowercase(), candidates);
+    let (att, still_pending) = resolve_media_attachment(
+        &up.media_md5,
+        &up.role,
+        &local_hl,
+        v2_key,
+        xor_tail,
+        &mut out.staged_blobs,
+    );
+    if media_quality_rank(&att.quality) > cur_rank {
+        up.current_quality = att.quality.clone();
+        out.records.push(build_media_upgrade_message(
+            up.msg_key.clone(),
+            Some(up.source_key.clone()),
+            up.room_id.clone(),
+            None,
+            if up.role == "image" { 3 } else { 43 },
+            0,
+            att,
+        ));
+    }
+    still_pending
+}
+
 /// Fast-path O(pending) targeted probe when no DB shard (including `hardlink.db`) changed:
 /// avoids decrypting `hardlink.db` and avoids recursive `msg/`/`cache/` directory walks.
 fn check_pending_upgrades_targeted(
@@ -2211,13 +2399,7 @@ fn check_pending_upgrades_targeted(
     now_ms: i64,
     out: &mut ExtractOutput,
 ) {
-    let mut deduped: Vec<PendingUpgrade> = Vec::with_capacity(state.pending_upgrades.len());
-    for up in state.pending_upgrades.drain(..) {
-        if up.expires_ms < now_ms {
-            continue;
-        }
-        upsert_pending_upgrade(&mut deduped, up);
-    }
+    let deduped = drain_active_pending_upgrades(&mut state.pending_upgrades, now_ms);
     let mut xor_tail_opt: Option<Option<u8>> = state.cached_xor_tail.map(Some);
     let mut keep = Vec::new();
     for mut up in deduped {
@@ -2226,70 +2408,19 @@ fn check_pending_upgrades_targeted(
             continue;
         }
         if up.role == "file" {
-            let mut resolved = false;
-            if let Some(fname) = up.filename.as_deref() {
-                let ts = up.create_time.unwrap_or(now_secs);
-                if let Some(att) = find_chat_file_targeted(wechat_dir, fname, ts, now_secs)
-                    .and_then(|fp| try_stage_chat_file(&fp, fname, &up.slot, &mut out.staged_blobs))
-                {
-                    out.records.push(build_media_upgrade_message(
-                        up.msg_key.clone(),
-                        Some(up.source_key.clone()),
-                        up.room_id.clone(),
-                        None,
-                        49,
-                        6,
-                        att,
-                    ));
-                    resolved = true;
-                }
-            }
-            if !resolved {
+            if !try_resolve_pending_file(&up, wechat_dir, None, now_secs, out) {
                 keep.push(up);
             }
             continue;
         }
-
-        let cur_rank = media_quality_rank(&up.current_quality);
-        let room_md5 = md5_hex(&up.room_id);
-        let ts = up.create_time.unwrap_or(now_secs);
-        let candidates = targeted_media_candidates(
+        let still_pending = probe_pending_media(
+            &mut up,
             wechat_dir,
-            &room_md5,
-            ts,
-            now_secs,
-            &up.role,
-            &up.media_md5,
-            &up.candidate_paths,
-        );
-        let avail_rank = best_available_quality_for_role(&candidates, &up.role);
-        if avail_rank <= cur_rank {
-            keep.push(up);
-            continue;
-        }
-        let xor_tail = *xor_tail_opt.get_or_insert_with(|| resolve_xor_tail_cached(wechat_dir, state));
-        let mut local_hl: HashMap<String, Vec<PathBuf>> = HashMap::new();
-        local_hl.insert(up.media_md5.to_ascii_lowercase(), candidates);
-        let (att, still_pending) = resolve_media_attachment(
-            &up.media_md5,
-            &up.role,
-            &local_hl,
             v2_key,
-            xor_tail,
-            &mut out.staged_blobs,
+            || *xor_tail_opt.get_or_insert_with(|| resolve_xor_tail_cached(wechat_dir, state)),
+            now_secs,
+            out,
         );
-        if media_quality_rank(&att.quality) > cur_rank {
-            up.current_quality = att.quality.clone();
-            out.records.push(build_media_upgrade_message(
-                up.msg_key.clone(),
-                Some(up.source_key.clone()),
-                up.room_id.clone(),
-                None,
-                if up.role == "image" { 3 } else { 43 },
-                0,
-                att,
-            ));
-        }
         if still_pending {
             keep.push(up);
         }
@@ -2310,14 +2441,7 @@ fn check_pending_upgrades(
     now_ms: i64,
     out: &mut ExtractOutput,
 ) -> Result<()> {
-    // Collapse any pre-existing duplicates before probing disk so bloated state.json heals in place.
-    let mut deduped: Vec<PendingUpgrade> = Vec::with_capacity(state.pending_upgrades.len());
-    for up in state.pending_upgrades.drain(..) {
-        if up.expires_ms < now_ms {
-            continue;
-        }
-        upsert_pending_upgrade(&mut deduped, up);
-    }
+    let deduped = drain_active_pending_upgrades(&mut state.pending_upgrades, now_ms);
     let needed_voices: HashSet<i64> = deduped
         .iter()
         .filter(|u| u.role == "voice")
@@ -2368,28 +2492,7 @@ fn check_pending_upgrades(
         }
 
         if up.role == "file" {
-            let mut resolved = false;
-            if let Some(fname) = up.filename.as_deref() {
-                let ts = up.create_time.unwrap_or(now_secs);
-                let found_path = lookup_chat_file(files_by_name, fname, ts)
-                    .cloned()
-                    .or_else(|| find_chat_file_targeted(wechat_dir, fname, ts, now_secs));
-                if let Some(att) = found_path
-                    .and_then(|fp| try_stage_chat_file(&fp, fname, &up.slot, &mut out.staged_blobs))
-                {
-                    out.records.push(build_media_upgrade_message(
-                        up.msg_key.clone(),
-                        Some(up.source_key.clone()),
-                        up.room_id.clone(),
-                        None,
-                        49,
-                        6,
-                        att,
-                    ));
-                    resolved = true;
-                }
-            }
-            if !resolved {
+            if !try_resolve_pending_file(&up, wechat_dir, Some(files_by_name), now_secs, out) {
                 keep.push(up);
             }
             continue;
@@ -2404,48 +2507,7 @@ fn check_pending_upgrades(
                 }
             }
         }
-        let room_md5 = md5_hex(&up.room_id);
-        let ts = up.create_time.unwrap_or(now_secs);
-        let candidates = targeted_media_candidates(
-            wechat_dir,
-            &room_md5,
-            ts,
-            now_secs,
-            &up.role,
-            &up.media_md5,
-            &up.candidate_paths,
-        );
-
-        let cur_rank = media_quality_rank(&up.current_quality);
-        let avail_rank = best_available_quality_for_role(&candidates, &up.role);
-        if avail_rank <= cur_rank {
-            // Nothing newer on disk yet -> skip decoding completely.
-            keep.push(up);
-            continue;
-        }
-        let mut local_hl: HashMap<String, Vec<PathBuf>> = HashMap::new();
-        local_hl.insert(md5_key, candidates);
-        let (att, still_pending) = resolve_media_attachment(
-            &up.media_md5,
-            &up.role,
-            &local_hl,
-            v2_key,
-            xor_tail,
-            &mut out.staged_blobs,
-        );
-        if media_quality_rank(&att.quality) > cur_rank {
-            up.current_quality = att.quality.clone();
-            out.records.push(build_media_upgrade_message(
-                up.msg_key.clone(),
-                Some(up.source_key.clone()),
-                up.room_id.clone(),
-                None,
-                if up.role == "image" { 3 } else { 43 },
-                0,
-                att,
-            ));
-        }
-        if still_pending {
+        if probe_pending_media(&mut up, wechat_dir, v2_key, || xor_tail, now_secs, out) {
             keep.push(up);
         }
     }

@@ -17,6 +17,8 @@ use tokio_util::io::ReaderStream;
 
 const SNIFF_LEN: usize = 512;
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+const IMMUTABLE_CACHE_CONTROL: &str = "private, max-age=31536000, immutable";
+const NO_STORE_CACHE_CONTROL: &str = "no-store";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RangeOutcome {
@@ -68,6 +70,21 @@ pub async fn stream_with_etag(
     file: std::fs::File,
     headers: HeaderMap,
     etag: Option<&str>,
+) -> Response {
+    stream_inner(file, headers, etag, IMMUTABLE_CACHE_CONTROL).await
+}
+
+/// Streams a read-only fallback blob with `Cache-Control: no-store` and no immutable `ETag`
+/// so browsers never pin a broken untranscoded payload when transcoding fails.
+pub async fn stream_no_store(file: std::fs::File, headers: HeaderMap) -> Response {
+    stream_inner(file, headers, None, NO_STORE_CACHE_CONTROL).await
+}
+
+async fn stream_inner(
+    file: std::fs::File,
+    headers: HeaderMap,
+    etag: Option<&str>,
+    cache_control: &'static str,
 ) -> Response {
     if let Some(tag) = etag {
         if if_none_match_matches(&headers, tag) {
@@ -162,7 +179,7 @@ pub async fn stream_with_etag(
         )
         .header(
             header::CACHE_CONTROL,
-            HeaderValue::from_static("private, max-age=31536000, immutable"),
+            HeaderValue::from_static(cache_control),
         )
         .header(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"))
         .header(header::CONTENT_LENGTH, HeaderValue::from(content_len));
@@ -198,7 +215,7 @@ pub(crate) fn not_modified_response(etag: &str) -> Response {
         .status(StatusCode::NOT_MODIFIED)
         .header(
             header::CACHE_CONTROL,
-            HeaderValue::from_static("private, max-age=31536000, immutable"),
+            HeaderValue::from_static(IMMUTABLE_CACHE_CONTROL),
         )
         .header(
             header::X_CONTENT_TYPE_OPTIONS,

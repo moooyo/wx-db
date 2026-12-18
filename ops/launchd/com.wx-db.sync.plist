@@ -4,9 +4,10 @@
 <dict>
   <key>Label</key>
   <string>com.wx-db.sync</string>
+  <!-- Replace /Users/YOU/.local/bin/wx-db with /usr/local/bin/wx-db if installed system-wide. -->
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/local/bin/wx-db</string>
+    <string>/Users/YOU/.local/bin/wx-db</string>
     <string>wechat</string>
     <string>sync</string>
     <string>--wechat-dir</string>
@@ -26,8 +27,8 @@
   <key>StartInterval</key>
   <integer>1800</integer>
   <key>StandardOutPath</key>
-  <string>/tmp/wx-db-sync.out.log</string>
+  <string>/Users/YOU/Library/Logs/wx-db-sync.out.log</string>
   <key>StandardErrorPath</key>
-  <string>/tmp/wx-db-sync.err.log</string>
+  <string>/Users/YOU/Library/Logs/wx-db-sync.err.log</string>
 </dict>
 </plist>

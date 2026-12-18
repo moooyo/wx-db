@@ -100,36 +100,6 @@
   padding: 16px 20px;
   margin-bottom: 14px;
 }
-.hist-bars {
-  display: grid;
-  grid-template-columns: repeat(12, minmax(0, 1fr));
-  gap: 8px;
-  align-items: end;
-  height: 92px;
-  margin-top: 14px;
-}
-.hist-col {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 6px;
-  border: 0;
-  background: transparent;
-  padding: 0;
-  cursor: pointer;
-  height: 100%;
-  justify-content: flex-end;
-}
-.hist-col:disabled { cursor: default; }
-.hist-bar {
-  width: 100%;
-  border-radius: 5px 5px 2px 2px;
-  background: var(--sunken);
-  transition: background-color 160ms ease, height 240ms var(--ease-glide);
-}
-.hist-col:not(:disabled):hover .hist-bar { background: var(--ink-3); }
-.hist-col.active .hist-bar { background: var(--jade); }
-.hist-label { font-family: var(--font-mono); font-size: 10.5px; color: var(--subtle); }
 
 .facet-group { margin-bottom: 18px; }
 .facet-title {

@@ -124,18 +124,6 @@
   font-family: var(--font-mono);
   font-size: 13px;
 }
-.dropzone {
-  margin: 10px 14px 14px;
-  padding: 14px;
-  border-radius: 14px;
-  border: 1.5px dashed var(--line);
-  background: var(--card);
-  text-align: center;
-  font-size: var(--fs-meta);
-  color: var(--subtle);
-  cursor: pointer;
-}
-.dropzone.over { border-color: var(--jade); background: var(--jade-tint); color: var(--jade-ink); }
 
 
 /* Login page (night) */

@@ -68,7 +68,6 @@ extension SyncManager {
 
     func clearLogs() {
         logEntries.removeAll()
-        liveLog = ""
     }
 
     func copyLogsToPasteboard(onlyErrors: Bool) {
@@ -120,6 +119,9 @@ extension SyncManager {
 
         do {
             if let watcher = activeWatcher {
+                pendingManualSyncEchoes += 1
+                manualSyncEchoDeadline = .distantFuture
+                defer { manualSyncEchoDeadline = Date().addingTimeInterval(2.0) }
                 parsedReport = try await watcher.syncNow()
             } else {
                 parsedReport = try await backend.runSyncOnce(config: runConfig) { [weak self] level, module, message in
@@ -174,10 +176,8 @@ extension SyncManager {
             let shortErr = errSummary.isEmpty ? "同步失败" : String(errSummary.prefix(240))
             phase = .failed(shortErr)
             lastRemoteErrorDate = finishedAt
-            if shortErr.contains("401") || shortErr.localizedCaseInsensitiveContains("unauthorized") {
-                remoteHTTPStatus = 401
-            } else if shortErr.contains("503") {
-                remoteHTTPStatus = 503
+            if let authCode = Self.detectAuthErrorCode(in: shortErr) {
+                remoteHTTPStatus = authCode
             } else if offlineSince == nil {
                 offlineSince = finishedAt
             }

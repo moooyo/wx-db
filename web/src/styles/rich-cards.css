@@ -596,6 +596,11 @@ a.rm-article:hover { color: inherit; }
 }
 
 /* ---- Live Photo Card (msg_type = 3 with slot = main_live_video / role = live_video) ---- */
+.rm-live-wrap {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+}
 .rm-live-card {
   position: relative;
 }

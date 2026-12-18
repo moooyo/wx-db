@@ -256,7 +256,7 @@ private struct PendingUpgradesTable: View {
                 Divider()
                 HStack(spacing: 12) {
                     HStack(spacing: 8) {
-                        Image(systemName: item.isVideo ? "video" : "photo")
+                        Image(systemName: item.roleIcon)
                             .font(.callout)
                             .foregroundStyle(DS.accent)
                         Text(item.roleDisplay)
@@ -273,9 +273,11 @@ private struct PendingUpgradesTable: View {
                         .background(DS.sunken, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                         .frame(width: 112, alignment: .leading)
 
-                    Text("\(item.media_md5.prefix(8))…")
+                    Text(item.media_md5.isEmpty ? (item.filename ?? "—") : "\(item.media_md5.prefix(8))…")
                         .font(.callout.monospaced())
                         .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                         .frame(width: 140, alignment: .leading)
 
                     Text(item.room_id)

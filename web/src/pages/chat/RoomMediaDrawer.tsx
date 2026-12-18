@@ -101,8 +101,25 @@ export function RoomMediaDrawer({
   onOpenProfile,
   onOpenLightbox,
 }: RoomMediaDrawerProps) {
+  const [isCompactViewport, setIsCompactViewport] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 1180px)').matches
+      : false
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 1180px)');
+    const onChange = (e: MediaQueryListEvent) => setIsCompactViewport(e.matches);
+    setIsCompactViewport(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
   const infoTabs = INFO_TABSETS[activeKind] || INFO_TABSETS.person;
-  const visible = infoOpen || infoDrawerOpen;
+  const showMobileDrawer = infoDrawerOpen;
+  const showDesktopPane = !isCompactViewport && infoOpen && !infoDrawerOpen;
+  const visible = showDesktopPane || showMobileDrawer;
   const roomMetaReady = !(loadingRooms && !activeRoom);
   const tabValid = infoTabs.some((t) => t.value === infoTab);
 
@@ -114,7 +131,8 @@ export function RoomMediaDrawer({
     name: null,
     avatar: null,
   });
-  const [mediaPage, setMediaPage] = useState<RoomMediaPage>({
+  const [mediaPage, setMediaPage] = useState<RoomMediaPage & { key: string | null }>({
+    key: null,
     total: null,
     items: [],
     next_cursor: null,
@@ -130,7 +148,7 @@ export function RoomMediaDrawer({
   useEffect(() => {
     setMemberQ('');
     setMediaSender({ mode: 'all', handle: null, name: null, avatar: null });
-    setMediaPage({ total: null, items: [], next_cursor: null });
+    setMediaPage({ key: null, total: null, items: [], next_cursor: null });
     setMoreMediaError(false);
     loadingMoreMediaRef.current = false;
     setLoadingMoreMedia(false);
@@ -183,37 +201,54 @@ export function RoomMediaDrawer({
     return `/api/rooms/${encodeURIComponent(roomId)}/media?${p.toString()}`;
   }, [visible, roomMetaReady, tabValid, infoTab, roomId, mediaSenderParam]);
 
-  const firstMediaQuery = useQuery<RoomMediaPage>(
+  const firstMediaQuery = useQuery<{ key: string; page: RoomMediaPage }>(
     firstMediaKey,
-    (signal) => apiJson<RoomMediaPage>(firstMediaKey!, { signal }),
+    async (signal) => ({
+      key: firstMediaKey!,
+      page: await apiJson<RoomMediaPage>(firstMediaKey!, { signal }),
+    }),
     { staleTimeMs: 30_000, enabled: Boolean(firstMediaKey) }
   );
 
+  // Clear stale media items immediately when tab, sender filter, or room changes.
   useEffect(() => {
-    if (!firstMediaKey) return;
-    if (infoBodyRef.current) infoBodyRef.current.scrollTop = 0;
+    mediaReqSeqRef.current += 1;
+    loadingMoreMediaRef.current = false;
+    setLoadingMoreMedia(false);
+    setMoreMediaError(false);
+    setMediaPage({ key: null, total: null, items: [], next_cursor: null });
+    if (firstMediaKey && infoBodyRef.current) infoBodyRef.current.scrollTop = 0;
   }, [firstMediaKey]);
 
   useEffect(() => {
-    const mp = firstMediaQuery.data;
-    if (!mp) return;
+    const res = firstMediaQuery.data;
+    if (!res || res.key !== firstMediaKey) return;
     mediaReqSeqRef.current += 1;
     loadingMoreMediaRef.current = false;
     setLoadingMoreMedia(false);
     setMoreMediaError(false);
     setMediaPage({
-      total: typeof mp.total === 'number' ? mp.total : null,
-      items: mp.items || [],
-      next_cursor: mp.next_cursor || null,
+      key: res.key,
+      total: typeof res.page.total === 'number' ? res.page.total : null,
+      items: res.page.items || [],
+      next_cursor: res.page.next_cursor || null,
     });
   }, [firstMediaQuery.data, firstMediaKey]);
+
+  const activeMediaPage: RoomMediaPage =
+    mediaPage.key === firstMediaKey
+      ? mediaPage
+      : { total: null, items: [], next_cursor: null };
+  const mediaPending =
+    firstMediaQuery.loading ||
+    (Boolean(firstMediaKey) && mediaPage.key !== firstMediaKey && !firstMediaQuery.error);
 
   const loadMoreMedia = async () => {
     if (
       !roomId ||
       infoTab === 'members' ||
-      !mediaPage.next_cursor ||
-      firstMediaQuery.loading ||
+      !activeMediaPage.next_cursor ||
+      mediaPending ||
       loadingMoreMediaRef.current
     ) {
       return;
@@ -225,7 +260,7 @@ export function RoomMediaDrawer({
     try {
       const p = new URLSearchParams({
         kind: infoTab,
-        cursor: mediaPage.next_cursor,
+        cursor: activeMediaPage.next_cursor,
         limit: String(MEDIA_PAGE_SIZE),
         count: '0',
       });
@@ -235,6 +270,7 @@ export function RoomMediaDrawer({
       );
       if (reqSeq !== mediaReqSeqRef.current) return;
       setMediaPage((prev) => {
+        if (prev.key !== firstMediaKey) return prev;
         const keyOf = (x: RoomMediaItem) =>
           `${x.message_id}:${x.blob_sha256 || x.thumb_sha256 || x.filename || x.link_title || ''}`;
         const seen = new Set(prev.items.map(keyOf));
@@ -245,6 +281,7 @@ export function RoomMediaDrawer({
           return true;
         });
         return {
+          key: prev.key,
           total: typeof more?.total === 'number' ? more.total : prev.total,
           items: [...prev.items, ...fresh],
           next_cursor: more?.next_cursor || null,
@@ -363,11 +400,11 @@ export function RoomMediaDrawer({
       );
     }
 
-    if (firstMediaQuery.loading && mediaPage.items.length === 0) {
+    if (mediaPending && activeMediaPage.items.length === 0) {
       return <LoadingState />;
     }
 
-    if (!mediaPage.items.length) {
+    if (!activeMediaPage.items.length) {
       if (mediaSender.mode !== 'all') {
         const who =
           mediaSender.mode === 'self'
@@ -422,12 +459,12 @@ export function RoomMediaDrawer({
                   .reduce((sum, s) => sum + (s.count || 0), 0)
         : null;
     const effectiveTotal =
-      typeof mediaPage.total === 'number'
-        ? mediaPage.total
+      typeof activeMediaPage.total === 'number'
+        ? activeMediaPage.total
         : derivedSenderTotal != null
           ? derivedSenderTotal
-          : !mediaPage.next_cursor
-            ? mediaPage.items.length
+          : !activeMediaPage.next_cursor
+            ? activeMediaPage.items.length
             : null;
     const countLabel =
       effectiveTotal != null
@@ -438,7 +475,7 @@ export function RoomMediaDrawer({
 
     const groups: Array<{ month: string; list: RoomMediaItem[] }> = [];
     let curM: string | null = null;
-    mediaPage.items.forEach((it) => {
+    activeMediaPage.items.forEach((it) => {
       const mk = fmtMonthKey(it.sent_ts);
       if (mk !== curM) {
         curM = mk;
@@ -635,14 +672,14 @@ export function RoomMediaDrawer({
 
         <InfiniteScrollFooter
           compact
-          hasMore={Boolean(mediaPage.next_cursor) && !firstMediaQuery.loading}
+          hasMore={Boolean(activeMediaPage.next_cursor) && !mediaPending}
           loading={loadingMoreMedia}
           error={moreMediaError}
-          cursor={mediaPage.next_cursor}
+          cursor={activeMediaPage.next_cursor}
           onLoadMore={() => void loadMoreMedia()}
           endText={
-            mediaPage.items.length > 0
-              ? `已加载全部 ${(effectiveTotal ?? mediaPage.items.length).toLocaleString('en-US')} 项`
+            activeMediaPage.items.length > 0
+              ? `已加载全部 ${(effectiveTotal ?? activeMediaPage.items.length).toLocaleString('en-US')} 项`
               : ''
           }
         />
@@ -678,7 +715,7 @@ export function RoomMediaDrawer({
 
   return (
     <>
-      {infoOpen && (
+      {showDesktopPane && (
         <aside class="info-pane desktop-pane">
           <div class="info-pane-top">{topBar}</div>
           <div ref={infoBodyRef} class="info-pane-body">
@@ -687,7 +724,7 @@ export function RoomMediaDrawer({
         </aside>
       )}
 
-      {infoDrawerOpen && (
+      {showMobileDrawer && (
         <Drawer title={activeRoom?.title || '会话信息'} width={340} onClose={onCloseDrawer}>
           <div class="info-drawer-top">{topBar}</div>
           {renderInfoBody()}

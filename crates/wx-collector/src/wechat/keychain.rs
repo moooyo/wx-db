@@ -39,6 +39,23 @@ fn validate_account_name(account: &str) -> Result<&str> {
     Ok(trimmed)
 }
 
+fn format_security_arg(arg: &str) -> Result<String> {
+    ensure!(
+        !arg.contains(['\r', '\n', '\0']),
+        "Keychain argument must not contain control characters (CR, LF, or NUL)"
+    );
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    for ch in arg.chars() {
+        if matches!(ch, '"' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    Ok(out)
+}
+
 /// Store the user-supplied 64-hex WeChat database key in macOS Keychain.
 /// Uses `security -i` over stdin so the key never appears in process `argv`.
 pub fn store_key(account: &str, hex_str: &str) -> Result<()> {
@@ -46,6 +63,12 @@ pub fn store_key(account: &str, hex_str: &str) -> Result<()> {
     let acct = validate_account_name(account)?;
     #[cfg(target_os = "macos")]
     {
+        let cmd_line = format!(
+            "add-generic-password -U -s {} -a {} -w {}",
+            format_security_arg(KEYCHAIN_SERVICE)?,
+            format_security_arg(acct)?,
+            format_security_arg(hex_str.trim())?,
+        );
         let mut child = Command::new("security")
             .arg("-i")
             .stdin(Stdio::piped())
@@ -58,11 +81,7 @@ pub fn store_key(account: &str, hex_str: &str) -> Result<()> {
                 .stdin
                 .take()
                 .context("failed to open stdin for `security -i`")?;
-            writeln!(
-                stdin,
-                "add-generic-password -U -s {KEYCHAIN_SERVICE} -a {acct} -w {}",
-                hex_str.trim()
-            )?;
+            writeln!(stdin, "{cmd_line}")?;
         }
         let out = child
             .wait_with_output()
@@ -76,7 +95,7 @@ pub fn store_key(account: &str, hex_str: &str) -> Result<()> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (KEYCHAIN_SERVICE, acct);
+        let _ = (KEYCHAIN_SERVICE, acct, format_security_arg);
         bail!("Keychain storage is only supported on macOS; set WX_DB_WECHAT_KEY env var instead");
     }
 }
@@ -125,12 +144,14 @@ pub fn load_key(account: &str) -> Result<[u8; 32]> {
 pub fn store_sync_token(token: &str) -> Result<()> {
     let trimmed = token.trim();
     ensure!(!trimmed.is_empty(), "sync token must not be empty");
-    ensure!(
-        !trimmed.contains(['\r', '\n']),
-        "sync token must not contain newlines"
-    );
+    let quoted_token = format_security_arg(trimmed)?;
     #[cfg(target_os = "macos")]
     {
+        let cmd_line = format!(
+            "add-generic-password -U -s {} -a {} -w {quoted_token}",
+            format_security_arg(SYNC_TOKEN_SERVICE)?,
+            format_security_arg(SYNC_TOKEN_ACCOUNT)?,
+        );
         let mut child = Command::new("security")
             .arg("-i")
             .stdin(Stdio::piped())
@@ -143,10 +164,7 @@ pub fn store_sync_token(token: &str) -> Result<()> {
                 .stdin
                 .take()
                 .context("failed to open stdin for `security -i`")?;
-            writeln!(
-                stdin,
-                "add-generic-password -U -s {SYNC_TOKEN_SERVICE} -a {SYNC_TOKEN_ACCOUNT} -w {trimmed}"
-            )?;
+            writeln!(stdin, "{cmd_line}")?;
         }
         let out = child
             .wait_with_output()
@@ -160,7 +178,7 @@ pub fn store_sync_token(token: &str) -> Result<()> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (SYNC_TOKEN_SERVICE, SYNC_TOKEN_ACCOUNT);
+        let _ = (SYNC_TOKEN_SERVICE, SYNC_TOKEN_ACCOUNT, quoted_token);
         bail!("Keychain storage is only supported on macOS; set WX_DB_SYNC_TOKEN env var instead");
     }
 }
@@ -204,4 +222,20 @@ pub fn resolve_sync_token(cli_token: Option<&str>) -> String {
     #[cfg(not(target_os = "macos"))]
     let _ = (SYNC_TOKEN_SERVICE, SYNC_TOKEN_ACCOUNT);
     String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_security_arg_quotes_and_rejects_control_chars() {
+        assert_eq!(
+            format_security_arg("tok with \"quotes\" and \\slash").unwrap(),
+            "\"tok with \\\"quotes\\\" and \\\\slash\""
+        );
+        assert!(format_security_arg("line1\nline2").is_err());
+        assert!(format_security_arg("line1\rline2").is_err());
+        assert!(format_security_arg("bad\0nul").is_err());
+    }
 }

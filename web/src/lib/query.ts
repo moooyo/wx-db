@@ -264,14 +264,6 @@ export class QueryClient {
     this.inflight.set(key, entry);
     return this.attachWaiter(key, entry, signal);
   }
-
-  prefetch<T>(
-    key: string,
-    fetcher: (signal: AbortSignal) => Promise<T>,
-    options: { staleTimeMs?: number } = {}
-  ): Promise<T | undefined> {
-    return this.fetch(key, fetcher, options).catch(() => undefined);
-  }
 }
 
 export const queryClient = new QueryClient();

@@ -31,7 +31,10 @@ use wx_protocol::{
 
 use crate::wechat::{
     crypto::DerivedKeyCache,
-    extract::{find_matching_dbs, resolve_media_attachment, stage_macos_forwarded_media},
+    extract::{
+        find_matching_dbs, push_hardlink_candidate_paths, resolve_media_attachment,
+        stage_macos_forwarded_media,
+    },
     media::{decode_dat, detect_xor_tail_key, discover_v2_aes_key},
     normalize::{
         best_available_quality_for_role, build_media_upgrade_message, candidate_months,
@@ -1063,30 +1066,26 @@ impl RealtimeCollector {
                         let d1 = row
                             .get(d1_col)
                             .and_then(SqlValue::as_i64)
-                            .and_then(|id| self.hardlink_dirs.get(&id));
+                            .and_then(|id| self.hardlink_dirs.get(&id))
+                            .map(String::as_str);
                         let d2 = row
                             .get(d2_col)
                             .and_then(SqlValue::as_i64)
-                            .and_then(|id| self.hardlink_dirs.get(&id));
-                        let mut rel = self.wechat_dir.join("msg");
-                        if tbl.starts_with("image_") {
-                            rel = rel.join("attach");
-                        } else if tbl.starts_with("video_") {
-                            rel = rel.join("video");
-                        } else {
-                            rel = rel.join("file");
-                        }
-                        if let Some(s) = d1 {
-                            rel = rel.join(s);
-                        }
-                        if let Some(s) = d2 {
-                            rel = rel.join(s);
-                        }
+                            .and_then(|id| self.hardlink_dirs.get(&id))
+                            .map(String::as_str);
                         let key = md5.to_ascii_lowercase();
-                        if tbl.starts_with("image_") {
-                            new_entries.push((key.clone(), rel.join("Img").join(fname)));
+                        let mut paths = Vec::with_capacity(2);
+                        push_hardlink_candidate_paths(
+                            &self.wechat_dir,
+                            &tbl,
+                            d1,
+                            d2,
+                            fname,
+                            &mut paths,
+                        );
+                        for p in paths {
+                            new_entries.push((key.clone(), p));
                         }
-                        new_entries.push((key, rel.join(fname)));
                     }
                 }
             }

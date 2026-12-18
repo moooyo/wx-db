@@ -99,6 +99,7 @@ export function SearchPage({
   const [artRes, setArtRes] = useState<ArticleSearchResponse | null>(null);
   const [ledRes, setLedRes] = useState<SearchLedgerBundle | null>(null);
   const [loading, setLoading] = useState(false);
+  const [loadedScope, setLoadedScope] = useState<string | null>(null);
   const [loadingMoreScope, setLoadingMoreScope] = useState<PaginatedScope | null>(null);
   const [moreErrorScope, setMoreErrorScope] = useState<PaginatedScope | null>(null);
   const [indexUnavailable, setIndexUnavailable] = useState(false);
@@ -112,6 +113,17 @@ export function SearchPage({
   const searchReqSeqRef = useRef(0);
   const loadingMoreRef = useRef(false);
   const loadMoreAbortRef = useRef<AbortController | null>(null);
+  const ctxAbortRef = useRef<AbortController | null>(null);
+  const ctxReqSeqRef = useRef(0);
+  const sameImgAbortRef = useRef<AbortController | null>(null);
+  const sameImgReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      ctxAbortRef.current?.abort();
+      sameImgAbortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     setInputVal(urlQ);
@@ -235,6 +247,16 @@ export function SearchPage({
     }
   }, [countsQuery.error]);
 
+  const buildImageSearchParams = () => {
+    const hasTextQ = Boolean(commonParams.q.trim());
+    return {
+      ...commonParams,
+      kind: hasTextQ ? 'ocr' : '',
+      has_image: hasTextQ ? '' : 'true',
+      limit: 30,
+    };
+  };
+
   // Execute active-scope search queries whenever URL parameters change
   useEffect(() => {
     if (loadMoreAbortRef.current) {
@@ -243,6 +265,7 @@ export function SearchPage({
     }
     if (!hasUrlCriteria) {
       setMsgRes(null);
+      setLoadedScope(null);
       setIndexUnavailable(false);
       return;
     }
@@ -279,7 +302,11 @@ export function SearchPage({
         .catch((e) => {
           if (alive && e instanceof ApiError && e.status === 503) setIndexUnavailable(true);
         })
-        .finally(() => alive && setLoading(false));
+        .finally(() => {
+          if (!alive) return;
+          setLoadedScope('all');
+          setLoading(false);
+        });
 
       return () => {
         alive = false;
@@ -324,11 +351,8 @@ export function SearchPage({
       );
     }
     if (urlScope === 'images') {
-      const imgParams = commonParams.q
-        ? { ...commonParams, kind: 'ocr', limit: 30 }
-        : { ...commonParams, kind: '', has_image: 'true', limit: 30 };
       jobs.push(
-        cachedApiJson<WebSearchResponse>(`/api/search${qs(imgParams)}`, { signal })
+        cachedApiJson<WebSearchResponse>(`/api/search${qs(buildImageSearchParams())}`, { signal })
           .then((r) => alive && setImgRes(r))
           .catch(() => {})
       );
@@ -387,7 +411,13 @@ export function SearchPage({
             { signal }
           ).catch(() => ({ items: [], next_cursor: null })),
           cachedApiJson<LedgerEntriesResponse>(
-            `/api/ledger/entries${qs({ q: commonParams.q, limit: 20 })}`,
+            `/api/ledger/entries${qs({
+              q: commonParams.q,
+              month: urlAfter || urlBefore ? '' : urlMonth,
+              after: commonParams.after,
+              before: commonParams.before,
+              limit: 20,
+            })}`,
             { signal }
           ).catch(() => ({ items: [], next_cursor: null })),
         ]).then(([tr, le]) => {
@@ -396,12 +426,16 @@ export function SearchPage({
       );
     }
 
-    Promise.all(jobs).finally(() => alive && setLoading(false));
+    Promise.all(jobs).finally(() => {
+      if (!alive) return;
+      setLoadedScope(urlScope);
+      setLoading(false);
+    });
     return () => {
       alive = false;
       controller.abort();
     };
-  }, [hasUrlCriteria, commonParams, urlRoom, urlSender, urlScope, urlRel]);
+  }, [hasUrlCriteria, commonParams, urlMonth, urlAfter, urlBefore, urlRoom, urlSender, urlScope, urlRel]);
 
   const commitRecent = () => {
     pushRecentSearch({
@@ -459,6 +493,9 @@ export function SearchPage({
       q: qText,
       room: f.room || '',
       sender: f.sender || '',
+      month: '',
+      after: f.after ?? '',
+      before: f.before ?? '',
       kind: f.kind || '',
       has_image: f.has_image ? '1' : '',
       scope: 'messages',
@@ -466,28 +503,62 @@ export function SearchPage({
   };
 
   const deleteSavedSearch = async (id: number) => {
-    await apiJson(`/api/saved-searches/${id}`, { method: 'DELETE' });
-    queryClient.invalidate('/api/saved-searches');
+    try {
+      await apiJson(`/api/saved-searches/${id}`, { method: 'DELETE' });
+      queryClient.invalidate('/api/saved-searches');
+      showToast('已删除保存的搜索');
+    } catch (e) {
+      showToast(`删除失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  const closeContextDrawer = () => {
+    ctxReqSeqRef.current += 1;
+    ctxAbortRef.current?.abort();
+    ctxAbortRef.current = null;
+    setCtxDrawer(null);
+  };
+
+  const closeSameImageDrawer = () => {
+    sameImgReqSeqRef.current += 1;
+    sameImgAbortRef.current?.abort();
+    sameImgAbortRef.current = null;
+    setSameImgDrawer(null);
   };
 
   const openContextDrawer = async (hit: WebSearchHit) => {
+    const reqSeq = ++ctxReqSeqRef.current;
+    ctxAbortRef.current?.abort();
+    const controller = new AbortController();
+    ctxAbortRef.current = controller;
     setCtxDrawer({ hit, rows: null });
     try {
       const rows = await apiJson<WebMessageRow[]>(
-        `/api/messages/${hit.id}/context?before=2&after=2`
+        `/api/messages/${hit.id}/context?before=2&after=2`,
+        { signal: controller.signal }
       );
+      if (reqSeq !== ctxReqSeqRef.current || controller.signal.aborted) return;
       setCtxDrawer({ hit, rows });
     } catch {
+      if (reqSeq !== ctxReqSeqRef.current || controller.signal.aborted) return;
       setCtxDrawer({ hit, rows: [] });
     }
   };
 
   const openSameImageDrawer = async (sha256: string) => {
+    const reqSeq = ++sameImgReqSeqRef.current;
+    sameImgAbortRef.current?.abort();
+    const controller = new AbortController();
+    sameImgAbortRef.current = controller;
     setSameImgDrawer({ sha256, refs: null });
     try {
-      const refs = await apiJson<BlobRefItem[]>(`/api/blobs/${sha256}/refs`);
+      const refs = await apiJson<BlobRefItem[]>(`/api/blobs/${sha256}/refs`, {
+        signal: controller.signal,
+      });
+      if (reqSeq !== sameImgReqSeqRef.current || controller.signal.aborted) return;
       setSameImgDrawer({ sha256, refs });
     } catch {
+      if (reqSeq !== sameImgReqSeqRef.current || controller.signal.aborted) return;
       setSameImgDrawer({ sha256, refs: [] });
     }
   };
@@ -531,13 +602,9 @@ export function SearchPage({
         if (reqSeq !== searchReqSeqRef.current) return;
         setMsgRes((prev) => mergeHits(prev, more));
       } else if (scope === 'images') {
-        const hasTextQ = Boolean(commonParams.q.trim());
         const more = await apiJson<WebSearchResponse>(
           `/api/search${qs({
-            ...commonParams,
-            kind: hasTextQ ? 'ocr' : '',
-            has_image: hasTextQ ? '' : 'true',
-            limit: 24,
+            ...buildImageSearchParams(),
             facets: 'false',
             cursor,
           })}`,
@@ -641,6 +708,26 @@ export function SearchPage({
     (s) => s.q === parseQueryInput(urlQ).q && (s.filters?.room || '') === urlRoom
   );
 
+  const hasActiveScopeData =
+    urlScope === 'messages'
+      ? Boolean(msgRes)
+      : urlScope === 'contacts'
+        ? dirRes.people.length > 0 || dirRes.rooms.length > 0
+        : urlScope === 'images'
+          ? Boolean(imgRes)
+          : urlScope === 'files'
+            ? Boolean(fileRes)
+            : urlScope === 'moments'
+              ? Boolean(momRes)
+              : urlScope === 'articles'
+                ? Boolean(artRes)
+                : urlScope === 'ledger'
+                  ? Boolean(ledRes)
+                  : false;
+
+  const showScopeLoading =
+    loadedScope !== urlScope || (loading && (urlScope === 'all' || !hasActiveScopeData));
+
   return (
     <div class="page-scroll">
       <div class="page-inner">
@@ -701,8 +788,7 @@ export function SearchPage({
               text="检索索引未就绪，请运行 wx-db rebuild 重建索引"
             />
           </div>
-        ) : (loading && urlScope === 'all') ||
-          (loading && !msgRes && !dirRes.people.length) ? (
+        ) : showScopeLoading ? (
           <LoadingState />
         ) : urlScope === 'all' ? (
           <SearchOverview
@@ -714,6 +800,8 @@ export function SearchPage({
             fileRes={fileRes}
             artRes={artRes}
             momRes={momRes}
+            ledRes={ledRes}
+            ledgerTotal={counts?.ledger}
             onUpdateUrl={(patch) => updateUrl(patch)}
             onOpenContext={(hit) => void openContextDrawer(hit)}
           />
@@ -756,8 +844,8 @@ export function SearchPage({
         urlQ={urlQ}
         ctxDrawer={ctxDrawer}
         sameImgDrawer={sameImgDrawer}
-        onCloseCtx={() => setCtxDrawer(null)}
-        onCloseSameImg={() => setSameImgDrawer(null)}
+        onCloseCtx={closeContextDrawer}
+        onCloseSameImg={closeSameImageDrawer}
       />
     </div>
   );

@@ -3,7 +3,11 @@ Description=wx-db HTTP/2 Backend Server (Web UI + /api/sync/* Ingestion API)
 
 [Service]
 Type=simple
-# Set WX_DB_API_TOKEN and WX_DB_SYNC_TOKEN in a systemd drop-in or EnvironmentFile.
+# Run as the dedicated non-root archive owner so SQLite WAL/lock files stay owned by wxdb.
+User=wxdb
+Group=wxdb
+# Set WX_DB_API_TOKEN and WX_DB_SYNC_TOKEN in /etc/wx-db/env or a systemd drop-in.
+EnvironmentFile=-/etc/wx-db/env
 ExecStart=/usr/local/bin/wx-db --root /data/wx-db web --bind 127.0.0.1:8787
 Restart=on-failure
 RestartSec=5

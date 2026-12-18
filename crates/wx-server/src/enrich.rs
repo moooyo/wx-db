@@ -610,25 +610,17 @@ enum DetectedFormat {
 
 fn detect_format(head: &[u8], kind: &str) -> DetectedFormat {
     if kind == "transcript" {
-        if head.starts_with(b"\x02#!SILK_V3") || head.starts_with(b"#!SILK_V3") {
+        if crate::media::is_silk_bytes(head) {
             return DetectedFormat::Silk;
         }
         if crate::media::is_opus_raw_v1_bytes(head) {
             return DetectedFormat::OpusRawV1;
         }
     } else if kind == "ocr" {
-        if head.starts_with(&[0x00, 0x00, 0x00, 0x01])
-            || (head.len() >= 3 && head[..3] == [0x00, 0x00, 0x01])
-        {
+        if crate::media::is_raw_hevc_bytes(head) {
             return DetectedFormat::RawHevc;
         }
-        if head.len() >= 12
-            && &head[4..8] == b"ftyp"
-            && matches!(
-                &head[8..12],
-                b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1"
-            )
-        {
+        if crate::media::is_heic_bytes(head) {
             return DetectedFormat::Heic;
         }
     }
@@ -881,9 +873,12 @@ fn invoke_cli(template: &str, file_path: &Path) -> Result<(String, Option<String
     if !template.contains("{file}") {
         cmd.arg(file_path);
     }
-    let out = cmd
-        .output()
-        .with_context(|| format!("failed to execute {}", parts[0]))?;
+    let out = crate::media::run_command_output_timeout(
+        &mut cmd,
+        None,
+        crate::media::ENRICH_CMD_TIMEOUT,
+    )
+    .with_context(|| format!("failed to execute {}", parts[0]))?;
     ensure!(
         out.status.success(),
         "enrich command exited with {}: {}",
@@ -1082,50 +1077,28 @@ fn decode_silk_to_wav16k_bytes(src: &Path) -> Result<Vec<u8>> {
 fn decode_opus_raw_v1_to_wav16k_bytes(src: &Path) -> Result<Vec<u8>> {
     let raw = fs::read(src)?;
     let ogg_bytes = crate::media::remux_opus_raw_v1_to_ogg(&raw)?;
-    let mut child = Command::new("ffmpeg")
-        .args([
-            "-loglevel",
-            "error",
-            "-f",
-            "ogg",
-            "-i",
-            "pipe:0",
-            "-ar",
-            "16000",
-            "-ac",
-            "1",
-            "-f",
-            "s16le",
-            "pipe:1",
-        ])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .context("failed to invoke ffmpeg for OPUS_RAW_V1")?;
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    // Feed stdin on a scoped thread while draining stdout to prevent pipe deadlock on long voices.
-    let (write_res, output) = std::thread::scope(|s| {
-        let writer = s.spawn(move || {
-            let res = std::io::Write::write_all(&mut stdin, &ogg_bytes);
-            drop(stdin);
-            res
-        });
-        let out = child.wait_with_output();
-        let wres = writer.join();
-        (wres, out)
-    });
-    let out = output.context("failed to wait for ffmpeg")?;
-    if let Ok(Err(e)) = write_res {
-        if !out.status.success() {
-            anyhow::bail!(
-                "ffmpeg OPUS_RAW_V1 -> PCM exited with {}: {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-        return Err(e).context("failed to write Ogg stream to ffmpeg stdin");
-    }
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-loglevel",
+        "error",
+        "-f",
+        "ogg",
+        "-i",
+        "pipe:0",
+        "-ar",
+        "16000",
+        "-ac",
+        "1",
+        "-f",
+        "s16le",
+        "pipe:1",
+    ]);
+    let out = crate::media::run_command_output_timeout(
+        &mut cmd,
+        Some(ogg_bytes),
+        crate::media::TRANSCODE_TIMEOUT,
+    )
+    .context("failed to invoke ffmpeg for OPUS_RAW_V1")?;
     ensure!(
         out.status.success(),
         "ffmpeg OPUS_RAW_V1 -> PCM exited with {}: {}",
@@ -1136,59 +1109,38 @@ fn decode_opus_raw_v1_to_wav16k_bytes(src: &Path) -> Result<Vec<u8>> {
 }
 
 fn decode_image_to_png_bytes(src: &Path, is_raw_hevc: bool) -> Result<Vec<u8>> {
-    use std::io::Write as _;
     if is_raw_hevc {
-        let mut head = [0u8; 11];
-        let head_len = fs::File::open(src)
-            .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
-            .unwrap_or(0);
-        if crate::media::raw_hevc_head_needs_reslice(&head[..head_len]) {
-            let raw = fs::read(src)?;
-            if let Some(pos) = crate::media::raw_hevc_nal_offset(&raw).filter(|&p| p > 0) {
-                let mut child = Command::new("ffmpeg")
-                    .args([
-                        "-loglevel",
-                        "error",
-                        "-f",
-                        "hevc",
-                        "-i",
-                        "pipe:0",
-                        "-frames:v",
-                        "1",
-                        "-f",
-                        "image2pipe",
-                        "-vcodec",
-                        "png",
-                        "pipe:1",
-                    ])
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped())
-                    .spawn()
-                    .context("failed to invoke ffmpeg")?;
-                let mut stdin = child.stdin.take();
-                let payload = &raw[pos..];
-                let out = std::thread::scope(|s| -> Result<std::process::Output> {
-                    let writer = s.spawn(move || {
-                        if let Some(mut w) = stdin.take() {
-                            let _ = w.write_all(payload);
-                        }
-                    });
-                    let out = child
-                        .wait_with_output()
-                        .context("failed to wait for ffmpeg")?;
-                    let _ = writer.join();
-                    Ok(out)
-                })?;
-                ensure!(
-                    out.status.success(),
-                    "ffmpeg PNG conversion exited with {}: {}",
-                    out.status,
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                ensure!(!out.stdout.is_empty(), "ffmpeg produced empty PNG output");
-                return Ok(out.stdout);
-            }
+        if let Some(resliced) = crate::media::load_resliced_raw_hevc(src)? {
+            let mut cmd = Command::new("ffmpeg");
+            cmd.args([
+                "-loglevel",
+                "error",
+                "-f",
+                "hevc",
+                "-i",
+                "pipe:0",
+                "-frames:v",
+                "1",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "png",
+                "pipe:1",
+            ]);
+            let out = crate::media::run_command_output_timeout(
+                &mut cmd,
+                Some(resliced),
+                crate::media::TRANSCODE_TIMEOUT,
+            )
+            .context("failed to invoke ffmpeg")?;
+            ensure!(
+                out.status.success(),
+                "ffmpeg PNG conversion exited with {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            ensure!(!out.stdout.is_empty(), "ffmpeg produced empty PNG output");
+            return Ok(out.stdout);
         }
     }
     let mut cmd = Command::new("ffmpeg");
@@ -1196,22 +1148,21 @@ fn decode_image_to_png_bytes(src: &Path, is_raw_hevc: bool) -> Result<Vec<u8>> {
     if is_raw_hevc {
         cmd.args(["-f", "hevc"]);
     }
-    let out = cmd
-        .arg("-i")
-        .arg(src)
-        .args([
-            "-frames:v",
-            "1",
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "png",
-            "pipe:1",
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .context("failed to invoke ffmpeg")?;
+    cmd.arg("-i").arg(src).args([
+        "-frames:v",
+        "1",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "png",
+        "pipe:1",
+    ]);
+    let out = crate::media::run_command_output_timeout(
+        &mut cmd,
+        None,
+        crate::media::TRANSCODE_TIMEOUT,
+    )
+    .context("failed to invoke ffmpeg")?;
     ensure!(
         out.status.success(),
         "ffmpeg PNG conversion exited with {}: {}",

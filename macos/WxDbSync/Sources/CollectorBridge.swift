@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 #if canImport(wx_collector_ffiFFI)
 import wx_collector_ffiFFI
 #endif
@@ -70,10 +71,8 @@ enum CollectorBridgeError: LocalizedError, Sendable {
 
 /// Handle to a running in-process real-time WeChat WAL watcher.
 protocol CollectorWatcherHandle: AnyObject, Sendable {
-    func status() async throws -> WatchStatusLine
     func syncNow() async throws -> SyncReport
     func doctor() async throws -> DoctorReport
-    func flush() async throws -> WatchFlushOutcome
     func stop(waitForExit: Bool)
 }
 
@@ -132,6 +131,8 @@ private struct UnavailableCollectorBackend: CollectorBackend {
 }
 
 #if canImport(wx_collector_ffiFFI)
+private let collectorBridgeLogger = Logger(subsystem: "com.wx-db.sync", category: "CollectorBridge")
+
 private func decodeCollectorJSON<T: Decodable>(_ raw: String, as type: T.Type) throws -> T {
     guard let data = raw.data(using: .utf8) else {
         throw CollectorBridgeError.decodeFailed("non-UTF-8 JSON payload")
@@ -191,8 +192,14 @@ private final class UniFFICallbackAdapter: CollectorCallback, @unchecked Sendabl
     }
 
     func onWatchStatus(statusJson: String) {
-        if let status = try? decodeCollectorJSON(statusJson, as: WatchStatusLine.self) {
+        do {
+            let status = try decodeCollectorJSON(statusJson, as: WatchStatusLine.self)
             callbacks.onStatus(status)
+        } catch {
+            collectorBridgeLogger.error(
+                "Failed to decode WatchStatusLine JSON: \(error.localizedDescription, privacy: .public)"
+            )
+            callbacks.onLog(.warn, "watch", "状态消息解析失败：\(error.localizedDescription)")
         }
     }
 
@@ -223,14 +230,6 @@ private final class UniFFIWatcherHandle: CollectorWatcherHandle, @unchecked Send
         self.inner = inner
     }
 
-    func status() async throws -> WatchStatusLine {
-        let watcher = inner
-        return try await runOffMain {
-            let json = try watcher.statusJson()
-            return try decodeCollectorJSON(json, as: WatchStatusLine.self)
-        }
-    }
-
     func syncNow() async throws -> SyncReport {
         let watcher = inner
         return try await runOffMain {
@@ -247,16 +246,8 @@ private final class UniFFIWatcherHandle: CollectorWatcherHandle, @unchecked Send
         }
     }
 
-    func flush() async throws -> WatchFlushOutcome {
-        let watcher = inner
-        return try await runOffMain {
-            let json = try watcher.flushJson()
-            return try decodeCollectorJSON(json, as: WatchFlushOutcome.self)
-        }
-    }
-
     func stop(waitForExit: Bool) {
-        inner.stop(waitTimeoutMs: waitForExit ? 4_000 : 0)
+        inner.stop(waitTimeoutMs: waitForExit ? 1_500 : 0)
     }
 }
 

@@ -74,9 +74,9 @@ OCR_MAX_SIDE = max(0, int(os.environ.get("OCR_MAX_SIDE", "2560")))
 OCR_PREWARM = os.environ.get("OCR_PREWARM", "1") != "0"
 
 HTTP_MAX_WORKERS = max(
-    4, int(os.environ.get("HTTP_MAX_WORKERS", str(max(16, OCR_CONCURRENCY + 8))))
+    4, int(os.environ.get("HTTP_MAX_WORKERS", str(max(32, OCR_CONCURRENCY * 8))))
 )
-HTTP_KEEPALIVE_TIMEOUT = max(1.0, float(os.environ.get("HTTP_KEEPALIVE_TIMEOUT", "30")))
+HTTP_KEEPALIVE_TIMEOUT = max(1.0, float(os.environ.get("HTTP_KEEPALIVE_TIMEOUT", "15")))
 
 BIND_ADDR = os.environ.get("ENRICH_BIND", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8788"))
@@ -342,62 +342,61 @@ def _parse_whisper_server_json(data: dict) -> dict:
     return {"text": full_text, "segments": segments}
 
 
-def _run_transcribe_server(raw_bytes: bytes) -> dict:
+def _run_transcribe_server_locked(raw_bytes: bytes) -> dict:
     body, content_type = _encode_multipart(raw_bytes)
     headers = {
         "Content-Type": content_type,
         "Content-Length": str(len(body)),
         "Connection": "keep-alive",
     }
-    with _whisper_infer_lock:
-        payload = None
-        for _ in range(2):
-            conn, reused = _take_whisper_conn()
+    payload = None
+    for _ in range(2):
+        conn, reused = _take_whisper_conn()
+        keep_conn = False
+        try:
+            conn.request("POST", "/inference", body=body, headers=headers)
+            resp = conn.getresponse()
+            payload = resp.read()
+            keep_conn = not resp.will_close
+            if resp.status >= 500 or resp.status == 429:
+                raise TransientError(
+                    f"whisper-server HTTP {resp.status}: {payload.decode('utf-8', 'replace')[:300]}"
+                )
+            if resp.status != 200:
+                raise RuntimeError(
+                    f"whisper-server HTTP {resp.status}: {payload.decode('utf-8', 'replace')[:300]}"
+                )
+            break
+        except (
+            http.client.RemoteDisconnected,
+            http.client.BadStatusLine,
+            BrokenPipeError,
+            ConnectionResetError,
+        ) as exc:
             keep_conn = False
-            try:
-                conn.request("POST", "/inference", body=body, headers=headers)
-                resp = conn.getresponse()
-                payload = resp.read()
-                keep_conn = not resp.will_close
-                if resp.status >= 500 or resp.status == 429:
-                    raise TransientError(
-                        f"whisper-server HTTP {resp.status}: {payload.decode('utf-8', 'replace')[:300]}"
-                    )
-                if resp.status != 200:
-                    raise RuntimeError(
-                        f"whisper-server HTTP {resp.status}: {payload.decode('utf-8', 'replace')[:300]}"
-                    )
-                break
-            except (
-                http.client.RemoteDisconnected,
-                http.client.BadStatusLine,
-                BrokenPipeError,
-                ConnectionResetError,
-            ) as exc:
-                keep_conn = False
-                if reused:
-                    # Stale keep-alive socket; retry once on a fresh connection.
-                    continue
-                _stop_whisper_server()
-                raise TransientError(f"whisper-server connection failed: {exc}") from exc
-            except (OSError, TimeoutError, http.client.HTTPException) as exc:
-                keep_conn = False
-                # Reset crashed/wedged child so the next retry restarts whisper-server cleanly.
-                _stop_whisper_server()
-                raise TransientError(f"whisper-server connection failed: {exc}") from exc
-            finally:
-                if keep_conn:
-                    _return_whisper_conn(conn)
-                else:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
+            if reused:
+                # Stale keep-alive socket; retry once on a fresh connection.
+                continue
+            _stop_whisper_server()
+            raise TransientError(f"whisper-server connection failed: {exc}") from exc
+        except (OSError, TimeoutError, http.client.HTTPException) as exc:
+            keep_conn = False
+            # Reset crashed/wedged child so the next retry restarts whisper-server cleanly.
+            _stop_whisper_server()
+            raise TransientError(f"whisper-server connection failed: {exc}") from exc
+        finally:
+            if keep_conn:
+                _return_whisper_conn(conn)
+            else:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
     return _parse_whisper_server_json(json.loads(payload.decode("utf-8")))
 
 
-def _run_transcribe_cli(raw_bytes: bytes) -> dict:
-    with _whisper_infer_lock, tempfile.TemporaryDirectory() as td:
+def _run_transcribe_cli_locked(raw_bytes: bytes) -> dict:
+    with tempfile.TemporaryDirectory() as td:
         wav_path = os.path.join(td, "in.wav")
         out_prefix = os.path.join(td, "out")
         with open(wav_path, "wb") as f:
@@ -433,9 +432,12 @@ def _run_transcribe_cli(raw_bytes: bytes) -> dict:
 def run_transcribe(raw_bytes: bytes) -> dict:
     if not os.path.isfile(WHISPER_MODEL):
         raise RuntimeError(f"whisper model not found at {WHISPER_MODEL}")
-    if _ensure_whisper_server():
-        return _run_transcribe_server(raw_bytes)
-    return _run_transcribe_cli(raw_bytes)
+    # Check/restart whisper-server inside `_whisper_infer_lock` so a queued request after
+    # an earlier crash restarts the child cleanly instead of failing with 503.
+    with _whisper_infer_lock:
+        if _ensure_whisper_server():
+            return _run_transcribe_server_locked(raw_bytes)
+        return _run_transcribe_cli_locked(raw_bytes)
 
 
 class EnrichHTTPServer(HTTPServer):
@@ -594,13 +596,23 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(500, {"error": f"processing failed: {exc}"[:300]})
 
 
-def main():
-    if _can_use_whisper_server():
+def _prewarm_whisper_server():
+    try:
         _ensure_whisper_server()
+    except Exception as exc:
+        print(f"whisper-server prewarm failed: {exc}", file=sys.stderr, flush=True)
+
+
+def main():
+    # Bind the HTTP listener first so `/health` and `/ocr` respond immediately while
+    # whisper-server and RapidOCR warm up in background daemon threads.
+    server = EnrichHTTPServer((BIND_ADDR, PORT), Handler, max_workers=HTTP_MAX_WORKERS)
+    if _can_use_whisper_server():
+        threading.Thread(
+            target=_prewarm_whisper_server, name="whisper-prewarm", daemon=True
+        ).start()
     if OCR_PREWARM:
         threading.Thread(target=_prewarm_ocr_engines, name="ocr-prewarm", daemon=True).start()
-
-    server = EnrichHTTPServer((BIND_ADDR, PORT), Handler, max_workers=HTTP_MAX_WORKERS)
     shutdown_started = threading.Event()
 
     def _handle_shutdown_signal(signum, _frame):

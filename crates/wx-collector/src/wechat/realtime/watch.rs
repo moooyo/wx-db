@@ -288,9 +288,6 @@ pub enum WatchControlCommand {
     FlushNow {
         reply: tokio::sync::oneshot::Sender<Result<crate::wechat::spool::FlushOutcome>>,
     },
-    Shutdown {
-        reply: tokio::sync::oneshot::Sender<Result<()>>,
-    },
 }
 
 /// Cloneable async control handle for driving a running [`run_watch_session`] in-process.
@@ -356,21 +353,6 @@ impl WatchControlHandle {
             .map_err(|_| anyhow::anyhow!("watcher is not running"))?;
         rx.await
             .map_err(|_| anyhow::anyhow!("watcher stopped before completing flush_now"))?
-    }
-
-    pub async fn shutdown(&self) -> Result<()> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let _ = self.shutdown_tx.send(true);
-        if self
-            .cmd_tx
-            .send(WatchControlCommand::Shutdown { reply: tx })
-            .await
-            .is_err()
-        {
-            return Ok(());
-        }
-        let _ = rx.await;
-        Ok(())
     }
 
     pub fn trigger_shutdown(&self) {
@@ -577,7 +559,6 @@ pub async fn run_watch_session(
     let mut pending_sync_replies: Vec<SyncReply> = Vec::new();
     let mut pending_flush_replies: Vec<FlushReply> = Vec::new();
     let mut pending_doctor_replies: Vec<DoctorReply> = Vec::new();
-    let mut pending_shutdown_replies: Vec<tokio::sync::oneshot::Sender<Result<()>>> = Vec::new();
     let mut doctor_inflight: Option<tokio::task::JoinHandle<DoctorTaskResult>> = None;
 
     emit_status(
@@ -598,7 +579,6 @@ pub async fn run_watch_session(
     )> = None;
     let mut catchup_inflight: Option<tokio::task::JoinHandle<CatchupTaskResult>> = None;
     let mut hist_inflight: Option<HistoricalInflight> = None;
-    let mut stop_by_control = false;
 
     let handle_delivery_done =
         |arc_delivery: Arc<crate::wechat::spool::PendingDelivery>,
@@ -947,7 +927,7 @@ pub async fn run_watch_session(
         }
 
         let hit_max = cfg.max_events.is_some_and(|lim| captured >= lim);
-        let mut stop_by_signal = stop_by_control || *shutdown_rx.borrow();
+        let mut stop_by_signal = *shutdown_rx.borrow();
 
         if !hit_max && !stop_by_signal {
             let sleep_now = now_ms();
@@ -1067,11 +1047,6 @@ pub async fn run_watch_session(
                     WatchControlCommand::SyncNow { reply } => pending_sync_replies.push(reply),
                     WatchControlCommand::Doctor { reply } => pending_doctor_replies.push(reply),
                     WatchControlCommand::FlushNow { reply } => pending_flush_replies.push(reply),
-                    WatchControlCommand::Shutdown { reply } => {
-                        pending_shutdown_replies.push(reply);
-                        stop_by_control = true;
-                        stop_by_signal = true;
-                    }
                 },
                 WatchWake::FsEvent => {
                     stop_by_signal = coalesce_fs_event_controlled(
@@ -1152,7 +1127,7 @@ pub async fn run_watch_session(
             if let Some((arc_delivery, handle)) = inflight.take() {
                 let shutdown_now = now_ms();
                 let abort_handle = handle.abort_handle();
-                match tokio::time::timeout(Duration::from_millis(1500), handle).await {
+                match tokio::time::timeout(Duration::from_millis(1000), handle).await {
                     Ok(Ok(res)) => {
                         let delivery =
                             Arc::try_unwrap(arc_delivery).unwrap_or_else(|a| (*a).clone());
@@ -1194,9 +1169,6 @@ pub async fn run_watch_session(
                 catchup_error.as_deref(),
                 &watch_mode,
             );
-            for reply in pending_shutdown_replies.drain(..) {
-                let _ = reply.send(Ok(()));
-            }
             break;
         }
     }

@@ -92,7 +92,6 @@
 
   /* Semantic Apple System Green (positive / synced / income) */
   --sys-green: #248A3D;
-  --sys-green-soft: rgba(52, 199, 89, .14);
 
   /* Accent: Vermilion (red packets only) */
   --vermilion: #D93829;
@@ -121,7 +120,6 @@
 
   /* Night (login only) */
   --night: #0E0E0D;
-  --night-2: #151514;
   --night-ink: #F4F4F2;
 
   /* Typography */
@@ -177,14 +175,12 @@
   --ease-island: cubic-bezier(.32, 1.32, .42, 1);
   --ease-glide: cubic-bezier(.2, .8, .2, 1);
   --ease-press: cubic-bezier(.34, 1.56, .64, 1);
-  --dur-spring: 620ms;
   --dur-island: 620ms;
   --dur-rise: 740ms;
   --dur-ink: 860ms;
   --dur-sheen: 920ms;
   --dur-count: 1180ms;
   --dur-press: 440ms;
-  --stagger: 50ms;
 }
 
 /* Native Apple HIG Dark Mode & Dark Liquid Glass Materials */
@@ -268,7 +264,6 @@
     --mark: rgba(10, 132, 255, .30);
 
     --sys-green: #30D158;
-    --sys-green-soft: rgba(48, 209, 88, .18);
     --vermilion: #FF6961;
     --vermilion-soft: rgba(255, 69, 58, .18);
 

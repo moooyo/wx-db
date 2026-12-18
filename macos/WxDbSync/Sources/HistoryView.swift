@@ -32,8 +32,8 @@ struct HistoryPage: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: DS.cardGap) {
-            if case .syncing(let progress) = manager.appHealth {
-                currentSyncCard(progress: progress)
+            if case .syncing = manager.appHealth {
+                currentSyncCard()
             }
 
             ContentCard(paddingV: 14, paddingH: 18) {
@@ -70,74 +70,15 @@ struct HistoryPage: View {
         }
     }
 
-    private func currentSyncCard(progress: SyncProgress) -> some View {
+    private func currentSyncCard() -> some View {
         ContentCard(paddingV: 16, paddingH: 18) {
             VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    if let stepIdx = progress.currentStepIndex, let steps = progress.steps {
-                        Text("当前同步 · 第 \(stepIdx) 步，共 \(steps.count) 步")
-                            .font(.headline)
-                            .foregroundStyle(.primary)
-                    } else {
-                        Text("当前同步")
-                            .font(.headline)
-                            .foregroundStyle(.primary)
-                    }
+                Text("当前同步")
+                    .font(.headline)
+                    .foregroundStyle(.primary)
 
-                    Spacer()
-
-                    if let fraction = progress.fraction {
-                        Text("\(Int((fraction * 100).rounded()))%")
-                            .font(.headline)
-                            .foregroundStyle(DS.accentText)
-                            .monospacedDigit()
-                    }
-                }
-
-                ProgressTrackBar(fraction: progress.fraction, tint: DS.accent, height: 6, accessibilityLabelText: "当前同步进度")
-
-                if let steps = progress.steps, !steps.isEmpty {
-                    HStack(alignment: .top, spacing: 16) {
-                        ForEach(steps) { step in
-                            HStack(alignment: .top, spacing: 10) {
-                                stepCircle(for: step.status)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(step.title)
-                                        .font(.headline)
-                                        .foregroundStyle(step.status == .pending ? .secondary : .primary)
-                                    Text(step.detail)
-                                        .font(.callout)
-                                        .foregroundStyle(.secondary)
-                                        .monospacedDigit()
-                                }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
-                    .padding(.top, 4)
-                }
+                ProgressTrackBar(fraction: nil, tint: DS.accent, height: 6, accessibilityLabelText: "当前同步进度")
             }
-        }
-    }
-
-    @ViewBuilder
-    private func stepCircle(for status: SyncStep.Status) -> some View {
-        switch status {
-        case .completed:
-            ResultCircleBadge(success: true, size: 22)
-        case .active:
-            ZStack {
-                Circle()
-                    .fill(DS.accentTint)
-                    .frame(width: 22, height: 22)
-                ProgressView()
-                    .controlSize(.mini)
-                    .tint(DS.accent)
-            }
-        case .pending:
-            Circle()
-                .strokeBorder(DS.tertiaryLabel, lineWidth: 1.5)
-                .frame(width: 22, height: 22)
         }
     }
 }

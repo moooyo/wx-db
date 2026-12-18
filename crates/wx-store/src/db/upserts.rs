@@ -106,6 +106,18 @@ pub fn is_group_room_id(room_id: &str) -> bool {
     room_id.ends_with("@chatroom") || room_id.ends_with("@im.chatroom")
 }
 
+pub(super) fn infer_room_kind(room_id: &str) -> &'static str {
+    if is_group_room_id(room_id) {
+        "group"
+    } else if room_id.starts_with("gh_") {
+        "biz"
+    } else if let Some((_, sys_kind)) = known_system_contact(room_id) {
+        sys_kind
+    } else {
+        "person"
+    }
+}
+
 pub(super) fn non_empty_opt(s: Option<String>) -> Option<String> {
     s.and_then(|v| {
         let t = v.trim();
@@ -987,7 +999,7 @@ pub(super) fn upsert_message_tx(
         )?;
         (old.id, search_changed)
     } else {
-        let meta_json = extract_message_meta(m.msg_type, m.sub_type, &m.raw_json, &m.text);
+        let meta_json = extract_message_meta(m.msg_type, m.sub_type, &m.raw_json, &resolved_text);
         let msg_id = {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO messages (
@@ -1859,13 +1871,7 @@ pub(super) fn upsert_room_members_tx(tx: &Transaction<'_>, rm: &RoomMembersInput
 /// `contacts.pinned_ts` is intentionally untouched here because conversation pinning is
 /// managed exclusively from the Web UI via `set_room_pinned`.
 pub(super) fn upsert_session_meta_tx(tx: &Transaction<'_>, sm: &SessionMetaInput, now: i64) -> Result<()> {
-    let kind = if sm.room_id.ends_with("@chatroom") {
-        "group"
-    } else if sm.room_id.starts_with("gh_") {
-        "biz"
-    } else {
-        "person"
-    };
+    let kind = infer_room_kind(&sm.room_id);
     tx.execute(
         "INSERT INTO contacts (handle, kind, is_hidden, draft, updated_ms)
          VALUES (?1, ?2, ?3, NULLIF(?4, ''), ?5)

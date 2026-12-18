@@ -2,8 +2,17 @@
 Description=wx-db polite official-account offline article fetcher (via live daemon API)
 After=network-online.target wx-db-web.service
 
+# WARNING: `wx-db web` already includes a built-in 30-day scheduled capture loop when
+# `WX_DB_AUTO_FETCH_ARTICLES_SECS` is set. Only enable this timer concurrently for manual
+# backlog catch-up; do not run both schedulers blindly for routine capture.
+
 [Service]
 Type=oneshot
+# Run as the dedicated non-root archive user for least privilege.
+User=wxdb
+Group=wxdb
 EnvironmentFile=-/etc/wx-db/env
-ExecStart=/usr/bin/curl -fsS -X POST -H "Authorization: Bearer ${WX_DB_API_TOKEN}" "http://127.0.0.1:8787/api/admin/maintenance/fetch-articles?async=1"
+# Pass Authorization via stdin (`-K -`) so WX_DB_API_TOKEN never appears in `/proc/<pid>/cmdline`.
+# Treat 2xx and 409 (job already running) as success; fail on any other HTTP status or transport error.
+ExecStart=/bin/sh -c 'code=$$(printf "header = \"Authorization: Bearer %%s\"\n" "$$WX_DB_API_TOKEN" | /usr/bin/curl -sS --max-time 600 -K - -o /dev/null -w "%%{http_code}" -X POST "http://127.0.0.1:8787/api/admin/maintenance/fetch-articles?async=1") || exit $$?; case "$$code" in 2??|409) exit 0 ;; *) echo "wx-db fetch-articles returned HTTP $$code" >&2; exit 1 ;; esac'
 Nice=10

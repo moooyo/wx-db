@@ -37,6 +37,24 @@ pub(super) struct MaintenanceJobGuard {
     finished: bool,
 }
 
+impl MaintenanceJobGuard {
+    fn complete_in_memory(&mut self, err: Option<&str>) -> (&'static str, i64, i64) {
+        let name = self.name;
+        let started_ms = self.started_ms;
+        let finished_ms = crate::db::now_ms();
+        {
+            let mut guard = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.entry(name.to_string()).or_default();
+            entry.running = false;
+            entry.last_run_ms = Some(finished_ms);
+            entry.last_error = err.map(str::to_string);
+            entry.run_count = entry.run_count.saturating_add(1);
+        }
+        self.finished = true;
+        (name, started_ms, finished_ms)
+    }
+}
+
 impl Drop for MaintenanceJobGuard {
     fn drop(&mut self) {
         if !self.finished {
@@ -96,18 +114,7 @@ impl MaintenanceRegistry {
         persist_to_db: bool,
         err: Option<String>,
     ) {
-        let name = job_guard.name;
-        let started_ms = job_guard.started_ms;
-        let finished_ms = crate::db::now_ms();
-        {
-            let mut guard = job_guard.jobs.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = guard.entry(name.to_string()).or_default();
-            entry.running = false;
-            entry.last_run_ms = Some(finished_ms);
-            entry.last_error = err.clone();
-            entry.run_count = entry.run_count.saturating_add(1);
-        }
-        job_guard.finished = true;
+        let (name, started_ms, finished_ms) = job_guard.complete_in_memory(err.as_deref());
         // Avoid idle SQLite write amplification on periodic ticks that had 0 work and 0 errors.
         if persist_to_db || err.is_some() {
             let _ = st
@@ -163,11 +170,15 @@ async fn run_rebuild_job(st: &Arc<WebState>) -> Result<search::RebuildReport> {
     let staged = tokio::task::spawn_blocking(move || session.stage())
         .await
         .map_err(|e| anyhow::anyhow!("rebuild staging task panicked: {e}"))??;
+    let st_w = Arc::clone(st);
     let rep = st
         .write_actor
-        .run(move |db| search::rebuild_finalize_commit(db, staged))
+        .run(move |db| {
+            let rep = search::rebuild_finalize_commit(db, staged)?;
+            st_w.mark_search_flushed();
+            Ok(rep)
+        })
         .await?;
-    st.mark_search_flushed();
     st.after_write(true).await;
     Ok(rep)
 }
@@ -468,17 +479,67 @@ pub(super) async fn api_admin_maintenance_status(State(st): State<Arc<WebState>>
     .into_response()
 }
 
+struct SnapshotStreamGuard {
+    handle: Option<crate::db::SnapshotStreamHandle>,
+    job_guard: Option<MaintenanceJobGuard>,
+    st: Arc<WebState>,
+    stream_err: Option<String>,
+}
+
+impl Drop for SnapshotStreamGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            // Closing the SQLite WAL pin connection or unlinking a multi-GB fallback snapshot
+            // file must never block a Tokio async worker thread.
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn_blocking(move || drop(handle));
+            } else {
+                std::thread::spawn(move || drop(handle));
+            }
+        }
+        if let Some(mut job_guard) = self.job_guard.take() {
+            let err = self
+                .stream_err
+                .take()
+                .or_else(|| Some("snapshot stream aborted by client".into()));
+            let (name, started_ms, finished_ms) = job_guard.complete_in_memory(err.as_deref());
+            let st = Arc::clone(&self.st);
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    let _ = st
+                        .write_actor
+                        .run(move |db| {
+                            db.record_maintenance_job_finish(
+                                name,
+                                started_ms,
+                                finished_ms,
+                                err.as_deref(),
+                            )
+                        })
+                        .await;
+                });
+            }
+        }
+    }
+}
+
 /// Stream a consistent snapshot of `archive.db` directly over HTTP without conflicting with the
 /// daemon's `WriteActor` lock. Sets `X-Wx-Db-Corrupt-Blobs` (comma-separated SHA-256 hex list) so
 /// backup scripts such as `ops/backup-restic.sh` can atomically populate their exclude list.
 pub(super) async fn api_admin_snapshot(State(st): State<Arc<WebState>>) -> Response {
+    let Some(job_guard) = st.maintenance.try_start("snapshot") else {
+        return (StatusCode::CONFLICT, "snapshot already running").into_response();
+    };
     let handle = match st
         .write_actor
         .run(|db| db.prepare_snapshot_stream())
         .await
     {
         Ok(h) => h,
-        Err(e) => return err_resp(e),
+        Err(e) => {
+            MaintenanceRegistry::finish(&st, job_guard, false, Some(format!("{e:#}"))).await;
+            return err_resp(e);
+        }
     };
 
     let total_bytes = handle.bytes;
@@ -490,18 +551,45 @@ pub(super) async fn api_admin_snapshot(State(st): State<Arc<WebState>>) -> Respo
         .join(",");
     let file = match tokio::fs::File::open(&handle.path).await {
         Ok(f) => f,
-        Err(e) => return err_resp(anyhow::Error::from(e)),
+        Err(e) => {
+            let _ = tokio::task::spawn_blocking(move || drop(handle)).await;
+            let err = anyhow::Error::from(e);
+            MaintenanceRegistry::finish(&st, job_guard, false, Some(format!("{err:#}"))).await;
+            return err_resp(err);
+        }
     };
 
-    // Keep `handle` (WAL read pin or temp-file cleanup guard) alive until the stream finishes/drops.
+    // Keep `handle` (WAL read pin or temp-file cleanup guard) and `job_guard` alive until the
+    // stream finishes or drops, always releasing `handle` on a blocking thread.
+    let guard = SnapshotStreamGuard {
+        handle: Some(handle),
+        job_guard: Some(job_guard),
+        st: Arc::clone(&st),
+        stream_err: None,
+    };
     let stream = futures_util::stream::unfold(
-        (file, handle, vec![0u8; 256 * 1024]),
-        |(mut f, h, mut buf)| async move {
+        (file, guard, vec![0u8; 256 * 1024]),
+        |(mut f, mut g, mut buf)| async move {
             use tokio::io::AsyncReadExt;
             match f.read(&mut buf).await {
-                Ok(0) => None,
-                Ok(n) => Some((Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::copy_from_slice(&buf[..n])), (f, h, buf))),
-                Err(e) => Some((Err(e), (f, h, buf))),
+                Ok(0) => {
+                    drop(f);
+                    if let Some(handle) = g.handle.take() {
+                        let _ = tokio::task::spawn_blocking(move || drop(handle)).await;
+                    }
+                    if let Some(job_guard) = g.job_guard.take() {
+                        MaintenanceRegistry::finish(&g.st, job_guard, true, None).await;
+                    }
+                    None
+                }
+                Ok(n) => Some((
+                    Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::copy_from_slice(&buf[..n])),
+                    (f, g, buf),
+                )),
+                Err(e) => {
+                    g.stream_err = Some(format!("snapshot read error: {e}"));
+                    Some((Err(e), (f, g, buf)))
+                }
             }
         },
     );

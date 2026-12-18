@@ -156,11 +156,15 @@ export function SegmentedControl<T extends string = string>({
     animRef.current = requestAnimationFrame(step);
   };
 
-  useLayoutEffect(() => {
+  const itemsSig = items.map((it) => `${it.value}:${it.label}:${it.count ?? ''}`).join('|');
+  const prevActiveIdxRef = useRef(activeIdx);
+
+  const syncLens = (animate: boolean) => {
     const track = trackRef.current;
     const lens = lensRef.current;
     const btn = btnRefs.current[activeIdx];
     if (!track || !lens || !btn) return;
+    cachedTrackRectRef.current = null;
 
     const targetPos = vertical ? btn.offsetTop : btn.offsetLeft;
     const targetSize = vertical ? btn.offsetHeight : btn.offsetWidth;
@@ -184,11 +188,15 @@ export function SegmentedControl<T extends string = string>({
     st.targetPos = targetPos;
     st.targetSize = targetSize;
 
-    if (!st.initialized || prefersReducedMotion()) {
+    if (!st.initialized || !animate || prefersReducedMotion()) {
       st.pos = targetPos;
       st.size = targetSize;
       st.vel = 0;
       st.initialized = true;
+      if (animRef.current) {
+        cancelAnimationFrame(animRef.current);
+        animRef.current = null;
+      }
       if (vertical) {
         lens.style.height = `${targetSize}px`;
         lens.style.transform = `translate3d(0, ${targetPos}px, 0)`;
@@ -200,7 +208,26 @@ export function SegmentedControl<T extends string = string>({
     }
 
     startPhysics();
-  }, [activeIdx, vertical, items.length]);
+  };
+
+  const syncLensRef = useRef(syncLens);
+  syncLensRef.current = syncLens;
+
+  useLayoutEffect(() => {
+    const activeChanged = prevActiveIdxRef.current !== activeIdx;
+    prevActiveIdxRef.current = activeIdx;
+    syncLens(activeChanged);
+  }, [activeIdx, vertical, itemsSig]);
+
+  useEffect(() => {
+    const track = trackRef.current;
+    if (!track || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      if (!dragRef.current.active) syncLensRef.current(false);
+    });
+    ro.observe(track);
+    return () => ro.disconnect();
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -580,6 +607,9 @@ export function Avatar({
   size?: number;
 }) {
   const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    setFailed(false);
+  }, [sha256]);
   const tone = avatarTone(id || name);
   const ch = (String(name || id || '?').trim()[0] || '?').toUpperCase();
   const radius = size <= 30 ? 9 : 12;
@@ -614,6 +644,15 @@ export function Avatar({
     </span>
   );
 }
+
+export const ARTICLE_STATE_CHIP: Record<string, { label: string; cls: string }> = {
+  complete: { label: '已离线', cls: 'jade' },
+  pending: { label: '待抓取', cls: 'warn' },
+  partial: { label: '部分保存', cls: 'warn' },
+  blocked: { label: '被拦截', cls: 'danger' },
+  failed: { label: '抓取失败', cls: 'danger' },
+  deleted: { label: '已删除', cls: 'kind-recalled' },
+};
 
 const KIND_LABELS: Record<string, string> = {
   body: '正文',

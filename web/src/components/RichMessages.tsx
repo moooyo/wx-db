@@ -38,20 +38,11 @@ import type {
   AttachmentRow,
   ForwardItem,
   LightboxMedia,
-  WebMessageArticleRef,
+  MessageArticleRef,
   WebMessageRow,
 } from '../lib/ui-types';
-import { Avatar, SheenCard, type SheenCardProps } from './Motion';
+import { ARTICLE_STATE_CHIP, Avatar, SheenCard, type SheenCardProps } from './Motion';
 import { VoicePlayer } from './Overlays';
-
-const ARTICLE_STATE_CHIP: Record<string, { label: string; cls: string }> = {
-  complete: { label: '已离线', cls: 'jade' },
-  pending: { label: '待抓取', cls: 'warn' },
-  partial: { label: '部分保存', cls: 'warn' },
-  blocked: { label: '被拦截', cls: 'danger' },
-  failed: { label: '抓取失败', cls: 'danger' },
-  deleted: { label: '已删除', cls: 'kind-recalled' },
-};
 
 function LivePhotoCard({
   imageSha,
@@ -92,15 +83,17 @@ function LivePhotoCard({
   };
 
   return (
-    <SheenCard
-      className={`msg-img-card rm-live-card ${liveActive ? 'playing' : ''}`}
+    <div
+      class={`rm-live-wrap ${liveActive ? 'playing' : ''}`}
       onMouseEnter={() => liveVideoSha && startLive(false)}
       onMouseLeave={() => liveVideoSha && stopLive()}
-      onClick={onOpenLightbox}
     >
-      <img src={blobUrl(imageSha, { thumb: 480 })} alt="实况照片" loading="lazy" />
-      {liveVideoSha && (
-        <>
+      <SheenCard
+        className={`msg-img-card rm-live-card ${liveActive ? 'playing' : ''}`}
+        onClick={onOpenLightbox}
+      >
+        <img src={blobUrl(imageSha, { thumb: 480 })} alt="实况照片" loading="lazy" />
+        {liveVideoSha && (
           <video
             ref={videoRef}
             class={`rm-live-video ${liveActive ? 'visible' : ''}`}
@@ -110,23 +103,24 @@ function LivePhotoCard({
             loop
             preload="metadata"
           />
-          <button
-            type="button"
-            class={`rm-live-badge ${liveActive ? 'active' : ''}`}
-            aria-label={liveActive ? '停止播放实况' : '播放实况照片'}
-            title="悬停或点击播放实况"
-            onClick={(e) => {
-              e.stopPropagation();
-              if (liveActive) stopLive();
-              else startLive(true);
-            }}
-          >
-            <CircleDot size={12} aria-hidden="true" />
-            <span>实况</span>
-          </button>
-        </>
+        )}
+      </SheenCard>
+      {liveVideoSha && (
+        <button
+          type="button"
+          class={`rm-live-badge ${liveActive ? 'active' : ''}`}
+          aria-label={liveActive ? '停止播放实况' : '播放实况照片'}
+          title="悬停或点击播放实况"
+          onClick={() => {
+            if (liveActive) stopLive();
+            else startLive(true);
+          }}
+        >
+          <CircleDot size={12} aria-hidden="true" />
+          <span>实况</span>
+        </button>
       )}
-    </SheenCard>
+    </div>
   );
 }
 
@@ -624,7 +618,7 @@ export function RichMessageBody({
       rich?.kind === 'link_card' ||
       (m.msg_type === 49 && [4, 5, 24, 44, 53, 68, 92, 135].includes(m.sub_type))
     ) {
-      const arts: WebMessageArticleRef[] = m.articles || [];
+      const arts: MessageArticleRef[] = m.articles || [];
       if (arts.length > 1) {
         const hero = arts[0];
         const rest = arts.slice(1);
@@ -655,7 +649,6 @@ export function RichMessageBody({
                 <span class={`chip ${heroSt.cls}`}>{heroSt.label}</span>
               </div>
               <div class="serif rm-digest-title">{hero.title || '头条文章'}</div>
-              {hero.digest && <div class="rm-digest-sub">{hero.digest}</div>}
             </button>
             <div class="rm-digest-list">
               {rest.map((art) => {
@@ -687,7 +680,7 @@ export function RichMessageBody({
       const externalUrl = !single ? safeHttpUrl(linkRich?.url || m.link_url) : null;
       const isServiceNotice = !single && Boolean(linkRich?.is_service_notice);
       const cardTitle = single?.title || linkRich?.title || stripLinkCardPrefix(m.text) || '链接';
-      const cardDigest = single?.digest || linkRich?.desc || '';
+      const cardDigest = linkRich?.desc || '';
       const fallbackSource =
         m.sub_type === 4
           ? '视频链接'

@@ -2,10 +2,6 @@ import { useEffect, useState } from 'preact/hooks';
 import { queryClient } from './query';
 import type { RecentSearchEntry } from './ui-types';
 
-export function invalidateQueryCache(prefix = ''): void {
-  queryClient.invalidate(prefix || undefined);
-}
-
 export function prefersReducedMotion(): boolean {
   return (
     typeof window !== 'undefined' &&
@@ -133,22 +129,6 @@ export function cachedApiJson<T = unknown>(
 ): Promise<T> {
   return queryClient.fetch<T>(url, (sig) => apiJson<T>(url, { signal: sig }), {
     staleTimeMs: ttlMs,
-    signal,
-  });
-}
-
-export async function apiBlobRefsBatch(
-  shas: Array<string | null | undefined>,
-  { signal }: { signal?: AbortSignal } = {}
-): Promise<{ refs: Record<string, number> }> {
-  const unique = Array.from(new Set((shas || []).filter((s): s is string => Boolean(s)))).slice(
-    0,
-    64
-  );
-  if (unique.length === 0) return { refs: {} };
-  return apiJson<{ refs: Record<string, number> }>('/api/blobs/refs-batch', {
-    method: 'POST',
-    body: { shas: unique },
     signal,
   });
 }

@@ -296,44 +296,25 @@ fn write_extracted_to_disk_spool(
 
     let mut blobs_staged = 0usize;
     for (sha, bytes) in &extracted.staged_blobs {
-        let shard = staged_dir.join(&sha[..2]);
-        fs::create_dir_all(&shard)?;
-        let dst = shard.join(sha);
-        if !dst.exists() {
-            let mut tmp = tempfile::NamedTempFile::new_in(&shard)?;
-            tmp.write_all(bytes)?;
-            match tmp.persist_noclobber(&dst) {
-                Ok(_) => {}
-                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => {
-                    return Err(e.error)
-                        .with_context(|| format!("failed to stage blob {}", dst.display()));
-                }
-            }
+        if spool::stage_blob_atomic(&staged_dir, sha, bytes)? {
             blobs_staged += 1;
         }
     }
 
     let batch_file = if !extracted.records.is_empty() {
-        let batch_path = outbox_dir.join(format!(
+        let filename = format!(
             "batch-{}-{}-sync-{}.jsonl",
             now_ms(),
             std::process::id(),
             &Uuid::new_v4().to_string()[..8],
-        ));
-        let mut tmp = tempfile::NamedTempFile::new_in(&outbox_dir)?;
-        {
-            let mut writer = std::io::BufWriter::new(&mut tmp);
+        );
+        let batch_path = spool::write_outbox_batch_atomic(&outbox_dir, &filename, |writer| {
             for rec in &extracted.records {
-                serde_json::to_writer(&mut writer, rec)?;
+                serde_json::to_writer(&mut *writer, rec)?;
                 writeln!(writer)?;
             }
-            writer.flush()?;
-        }
-        tmp.as_file().sync_all()?;
-        tmp.persist_noclobber(&batch_path)
-            .map_err(|e| e.error)
-            .with_context(|| format!("failed to persist outbox batch {}", batch_path.display()))?;
+            Ok(())
+        })?;
         Some(batch_path.display().to_string())
     } else {
         None

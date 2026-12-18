@@ -15,6 +15,8 @@ extension SyncManager {
         realtimeStartedAt = nil
         if realtimeWatchMode != nil { realtimeWatchMode = nil }
         lastCatchupSyncMs = 0
+        pendingManualSyncEchoes = 0
+        manualSyncEchoDeadline = .distantPast
 
         let previousStop = stoppingWatcherTask
         if let oldHandle {
@@ -162,6 +164,8 @@ extension SyncManager {
         realtimeStartedAt = nil
         if realtimeWatchMode != nil { realtimeWatchMode = nil }
         lastCatchupSyncMs = 0
+        pendingManualSyncEchoes = 0
+        manualSyncEchoDeadline = .distantPast
 
         if let handle {
             handle.stop(waitForExit: waitForExit)
@@ -178,6 +182,8 @@ extension SyncManager {
         realtimeStartedAt = nil
         if realtimeWatchMode != nil { realtimeWatchMode = nil }
         lastCatchupSyncMs = 0
+        pendingManualSyncEchoes = 0
+        manualSyncEchoDeadline = .distantPast
         scheduleNextSync()
 
         if !isTerminating && config.realtimeEnabled {
@@ -212,10 +218,23 @@ extension SyncManager {
         let nextCatchupCount = st.catchup_syncs ?? 0
         if realtimeCatchupSyncs != nextCatchupCount { realtimeCatchupSyncs = nextCatchupCount }
 
+        let isManualCatchupEcho: Bool
+        if st.type == "catchup" && pendingManualSyncEchoes > 0 {
+            if Date() <= manualSyncEchoDeadline {
+                pendingManualSyncEchoes -= 1
+                isManualCatchupEcho = true
+            } else {
+                pendingManualSyncEchoes = 0
+                isManualCatchupEcho = false
+            }
+        } else {
+            isManualCatchupEcho = false
+        }
+
         let prevCatchupError = realtimeCatchupError
         if realtimeCatchupError != st.catchup_error {
             realtimeCatchupError = st.catchup_error
-            if let err = st.catchup_error, err != prevCatchupError {
+            if let err = st.catchup_error, err != prevCatchupError, !isManualCatchupEcho {
                 recordRemoteFailureTimestamp(err)
                 appendLog("定期补同步异常：\(err)", level: .error, module: "sync")
             }
@@ -226,7 +245,7 @@ extension SyncManager {
             realtimeError = combinedError
             if let err = combinedError {
                 recordRemoteFailureTimestamp(err)
-            } else if remoteError == nil {
+            } else if remoteError == nil && phaseErrorText == nil {
                 offlineSince = nil
             }
         }
@@ -238,13 +257,15 @@ extension SyncManager {
             if lastSyncDate == nil || catchupDate > (lastSyncDate ?? .distantPast) {
                 lastSyncDate = catchupDate
             }
-            if phase == .idle { phase = .succeeded }
             if st.catchup_error == nil {
+                if phase == .idle || phaseErrorText != nil { phase = .succeeded }
                 lastSuccessfulPushDate = catchupDate
                 offlineSince = nil
-                appendLog("进程内定期补同步完成（累计第 \(nextCatchupCount) 次）", level: .info, module: "sync")
-                refreshQueue()
-                refreshRemoteStatusIfThrottled()
+                if !isManualCatchupEcho {
+                    appendLog("进程内定期补同步完成（累计第 \(nextCatchupCount) 次）", level: .info, module: "sync")
+                    refreshQueue()
+                    refreshRemoteStatusIfThrottled()
+                }
             }
         }
 
@@ -273,7 +294,7 @@ extension SyncManager {
 
     private func recordRemoteFailureTimestamp(_ err: String) {
         lastRemoteErrorDate = Date()
-        if !err.contains("401") && !err.contains("503") && offlineSince == nil {
+        if Self.detectAuthErrorCode(in: err) == nil && offlineSince == nil {
             offlineSince = Date()
         }
     }

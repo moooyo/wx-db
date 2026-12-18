@@ -20,11 +20,11 @@ Ingest discovers articles but does not start a fetch. Ordinary scheduled capture
 - **Request pacing:** The Web capture and refill lanes share a three-second minimum gap between page requests and a two-second minimum gap between image requests, one in flight per lane. Redirect hops count as requests. On HTTP 429 the process pauses requests to that host for `Retry-After` (one hour if unspecified). An article verification challenge stops the round and pauses the source for 24 hours for review. Host pauses are shared in the running process, not persisted across restarts. Round logs contain aggregate counts, downloaded body bytes, and elapsed time, not URLs.
 - **Network allowlists:** Article pages keep the existing allowlist (`mp.weixin.qq.com`, `mmbiz.qpic.cn`, `mmbiz.qlogo.cn`). Image requests also allow proper `qq.com` subdomains and both `qpic.cn` and its subdomains, including `res.wx.qq.com` and `mmecoa.qpic.cn`. Both validate redirect destinations, reject non-public IPs, and keep the existing timeout and size limits (16 MiB HTML, 32 MiB per image).
 - **Verification and deletion classification:** Classify fetched HTML before storing it. A verification form, verification image, or prompt in verification markup can classify a response as `blocked`; an empty verification container or keywords in raw HTML alone cannot. Do not store verification, deletion, or other unsupported responses as article content. `[article-classify]` diagnostics contain a fixed evidence label and response size, without URLs or response text.
-- **Per-image partial retry:** download each illustration into `objects/` and record `{"image_url": "sha256"}` in `articles.assets_json`. If all images succeed → `complete`; if any image times out → `partial` (subsequent runs retry only missing image URLs against the already-saved `html_sha256`).
+- **Per-image partial retry:** download each illustration into `objects/` and record `(article_id, url, blob_sha256)` in the normalized `article_assets` table. If all images succeed → `complete`; if any image times out → `partial` (subsequent runs retry only missing image URLs against the already-saved `html_sha256`).
 - **Scheduled image refill:** Set `WX_DB_AUTO_REFILL_ARTICLE_IMAGES_SECS` to a positive interval (for example `60` or `600`) to enable a separate queue for partial articles with archived HTML. Image refill runs under its own maintenance job lock (`refill-article-images`) while sharing `ArticleRequestGate` so long scheduled capture rounds do not starve refills. Each round handles at most one eligible article and downloads one image at a time, waiting two seconds between image requests. It honors the existing retry cap and backoff, never fetches the page again, and waits the full interval between rounds. Unset or `0` disables it.
 - **Targeted image refill:** `POST /api/admin/maintenance/fetch-articles?partial_id=<article-id>` retries only missing image URLs for one partial article using its archived HTML under the `refill-article-images` job lock. It bypasses the scheduler's backoff for that article but does not fetch the page again. The owner token is required.
 - **Monotonic protection:** once an article is `complete`, later 404s or deletions never overwrite it.
-- **Offline rendering:** `wx-db web` renders safely from `html_sha256` + `assets_json` via `body.rs` on demand with **zero external network requests**.
+- **Offline rendering:** `wx-db web` renders safely from `html_sha256` + `article_assets` via `crates/wx-server/src/articles/extract/body.rs` on demand with **zero external network requests**.
 
 ### Fetcher Decisions: `chksm=` Signatures & `User-Agent`
 - **Preserve `chksm=` on long `/s?...` URLs:** `normalize_article_url` strips transient tracking parameters from `canonical_key`/`canonical_url` but **must keep `chksm=` in `fetch_url`** whenever present. Without `chksm=`, unauthenticated requests to long `mp.weixin.qq.com/s?__biz=...&mid=...&idx=...&sn=...` URLs receive `HTTP 302` redirects to `/mp/wappoc_appmsgcaptcha`. Short `/s/<slug>` URLs do not require `chksm=`.
@@ -35,7 +35,7 @@ Ingest discovers articles but does not start a fetch. Ordinary scheduled capture
   - Do not add automated captcha/login workarounds; use the manual `.mhtml` fallback below for any individual unsigned article worth keeping.
 - **Keep a standard desktop browser `User-Agent`:** `ArticleHttp` intentionally sends a standard desktop browser `User-Agent`. Replacing it with a custom non-browser identifier triggers immediate verification challenges even on signed `chksm=` URLs.
 
-### Manual `.mhtml` Fallback (Reuses `src/mhtml.rs`)
+### Manual `.mhtml` Fallback (`crates/wx-server/src/articles/mhtml/mod.rs`)
 For articles blocked by captchas or login walls, save the page in a browser as `.mhtml` and run:
 ```sh
 wx-db --root "$ARCHIVE_ROOT" import-html --mhtml saved.mhtml
@@ -75,13 +75,13 @@ The [backup runner](../ops/backup-restic.sh), invoked by the systemd timer, crea
 4. Confirm the expected message count, search for known messages and (if present) articles or Moments, and open sample attachments from a loopback-only web instance on the restored root. `verify` must report no missing or corrupt objects for a healthy drill. Stop the test instance before removing the scratch directory. Keep an actual repository restore separate from synthetic drills; a synthetic run does not verify production data or recovery time.
 
 ### Simple Integrity Check & Repair (No Tickets)
-- **Monthly scrub:** `ionice -c3 wx-db --root "$ROOT" verify` walks `objects/` and compares each file's SHA-256 against its filename and `blobs` table. Any missing/corrupt hash is written to `local_state.json` and exits non-zero (triggering the webhook alert).
-- **One-command repair:** extract the good copy from an earlier healthy Restic snapshot, then run:
+- **Monthly scrub:** `POST /api/admin/maintenance/verify` (or offline `ionice -c3 wx-db --root "$ROOT" verify` with the daemon stopped) walks `objects/` and compares each file's SHA-256 against its filename and `blobs` table. Any missing/corrupt hash is recorded in SQLite `local_ops` (and offline CLI exits non-zero to trigger alerts).
+- **One-command repair:** extract the good copy from an earlier healthy Restic snapshot, then run (with the daemon stopped):
   ```sh
   restic restore <healthy_snapshot_id> --include "objects/ab/<sha256>" --target /tmp/repair
   wx-db --root "$ROOT" repair /tmp/repair/objects/ab/<sha256>
   ```
-  `repair` verifies the replacement's SHA-256 matches the filename, parks the bad copy aside, atomically installs the verified file, and clears the corrupt entry from `local_state.json`.
+  `repair` verifies the replacement's SHA-256 matches the filename, parks the bad copy aside, atomically installs the verified file, and clears the corrupt entry from SQLite `local_ops`.
 
 ---
 
@@ -100,9 +100,9 @@ Because `wx-db` supports genuine owner deletion across both primary storage and 
 
 - **Completely erase a sensitive message or article:**
   ```sh
-  wx-db --root "$ROOT" purge-record --message <id> [--block-rescan]
+  wx-db --root "$ROOT" purge-record --kind message <id> [--block-rescan] [--vacuum]
   ```
-  1. Deletes the row from `messages` (or `articles`), removes the document from Tantivy via `index_dirty`, and deletes a blob from `objects/` **only** when zero references remain across all six reference sites (`message_attachments.blob_sha256`, `message_attachments.thumb_sha256`, `contacts.avatar_sha256`, `articles.html_sha256`, `json_each(articles.assets_json)`, and `statements.blob_sha256`), then runs `VACUUM` if requested.
+  1. Deletes the row from `messages` (or `articles`), removes the document from Tantivy via `index_dirty`, and deletes a blob from `objects/` **only** when zero references remain across all eight indexed reference sites (`message_attachments.blob_sha256`, `message_attachments.thumb_sha256`, `contacts.avatar_sha256`, `emoticons.blob_sha256`, `articles.html_sha256`, `article_assets.blob_sha256`, `moment_media.blob_sha256`, and `statements.blob_sha256`), then runs `VACUUM` if requested.
   2. With `--block-rescan`, inserts `SHA-256(msg_key)` (never plaintext) into `purge_blocklist` so future `--since` rescans skip it.
   3. To erase historical traces inside earlier `archive.db` snapshots in Restic, take a fresh clean snapshot and drop pre-purge snapshots explicitly (`restic forget --keep-last 1 --prune`, confirmed manually by the owner).
 
@@ -110,38 +110,20 @@ Because `wx-db` supports genuine owner deletion across both primary storage and 
 
 ## 4. Host Scheduling & Alerting Checklist
 
+`wx-db web` runs a built-in single-writer background maintenance scheduler controlled via `WX_DB_AUTO_*_SECS` environment variables (in `docker-compose.yml` or `/etc/wx-db/env`). The optional `systemd` timers (`wx-db-fetch-articles.timer`, `wx-db-verify.timer`) trigger `/api/admin/maintenance/*` over loopback and should **not** be enabled concurrently with the corresponding built-in `WX_DB_AUTO_*` scheduler for routine operation.
+
 | Host | Scheduler | Job | Cadence | Alert Condition |
 |---|---|---|---|---|
-| **Mac** | `WxDbSync.app` / `launchd` | `wx-db wechat watch` (250ms WAL) + `wx-db wechat sync` (HTTPS/2) | Realtime + every 30 min | Consecutive failures > 24 h, or WeChat schema change |
-| **Linux** | `systemd timer` | `wx-db fetch-articles` | Every 5–10 min | Sustained captcha block or disk headroom low |
-| **Linux** | `systemd timer` | Restic daily backup script | Daily | Backup exit != 0 or `degraded` tag (corrupt blob) |
-| **Linux** | `systemd timer` | `ionice -c3 wx-db verify` | Monthly | Any missing or corrupt original detected |
+| **Mac** | `WxDbSync.app` / `launchd` | `wx-db wechat watch` (FSEvents WAL + merged catch-up sync) or `wx-db wechat sync` (HTTPS/2) | Realtime + every 30 min | Consecutive failures > 24 h, or WeChat schema change |
+| **Linux** | `wx-db web` (always-on daemon) | HTTP/2 Web UI + `/api/sync/*` + `WriteActor` + built-in `WX_DB_AUTO_*` schedulers (articles, image refill, emoticons, enrich, verify) | Continuous (per-job interval) | Daemon healthcheck failing or job `last_error` non-null |
+| **Linux** | `systemd timer` (optional, manual catch-up only) | `POST /api/admin/maintenance/fetch-articles?async=1` (`wx-db-fetch-articles.service`) | Only when `WX_DB_AUTO_FETCH_ARTICLES_SECS=0` or for backlog catch-up | Sustained captcha block or disk headroom low |
+| **Linux** | `systemd timer` | `ops/backup-restic.sh` (`wx-db-backup.service`) | Daily | Backup exit != 0 or `degraded` tag (corrupt blob) |
+| **Linux** | `systemd timer` (optional if `WX_DB_AUTO_VERIFY_SECS=0`) | `POST /api/admin/maintenance/verify?async=1` (`wx-db-verify.service`) | Monthly | Any missing or corrupt original detected |
 | **Linux** | `systemd timer` | `restic check --read-data-subset=5%` | Weekly | Restic repository integrity error |
-| **Linux** | `systemd service` (optional) | `wx-db web --bind 127.0.0.1:8787` | On demand / loopback | None (read-only UI; never blocks intake or backup) |
 
 ---
 
-## 5. Cold Year Candidates
-
-Export one UTC year from an existing, standalone SQLite archive snapshot at the current schema version. Use a restored backup or a snapshot you already have; do not point this command at a live WAL database. The source is opened read-only, and the command does not create another full archive snapshot.
-
-```sh
-wx-db export-cold-year --year 2024 --snapshot /path/to/snapshot.db --output /private/staging/year-2024.db
-```
-
-The command writes only the selected year's messages and their dependent rows (compressed originals, attachments, referenced blob metadata, tags, and article links). Nonpositive timestamps are omitted. Blob bytes remain in `objects/`. The command builds the timeline index once, publishes the completed candidate read-only without replacing an existing file, and prints row counts and file size as JSON. Leave disk space for the candidate and SQLite's temporary work.
-
-Preview a room using explicit candidates from the same snapshot. The command returns a JSON array in chronological order. Repeat `--cold` to include additional years; use `--before` with the first row's `sent_ts:sort_seq:id` for an older page or `--after` with the last row's key for a newer page. Existing live rows take precedence by message ID, including when a live edit changes a row's position or sender.
-
-```sh
-wx-db --root /path/to/archive cold-timeline ROOM --cold /private/staging/year-2024.db --limit 50
-```
-
-A candidate is an independent private copy, not an active shard. Keep it outside the managed archive: the service, Restic job, and purge commands do not track it. The preview can show an old copy of a message that was subsequently purged; discard or regenerate candidates after purges or ID reuse. No data is moved out of the hot database. Production activation still requires a cutover that preserves stable identities, late updates, blob reference checks, and permanent deletion.
-
----
-
-## 6. Offloaded Production Docker Builds & Deployment
+## 5. Offloaded Production Docker Builds & Deployment
 
 Production runtime hosts should **never** run `cargo build --release` or `docker compose build` directly: Rust release builds cause sharp RAM/CPU spikes and heavy Docker layer/build-cache churn on production disks.
 

@@ -295,116 +295,6 @@ fn query_pending_rows(
     Ok(collected)
 }
 
-#[cfg(test)]
-mod selection_tests {
-    use super::*;
-
-    #[test]
-    fn scheduled_capture_only_selects_recent_30_day_pending_articles() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let db = ArchiveDb::init(tmp.path(), "test")?;
-        let now = crate::db::now_ms() / 1000;
-        let within_30d = Some(now - 20 * 24 * 60 * 60);
-        let older_than_30d = Some(now - 31 * 24 * 60 * 60);
-        let future = Some(now + 600);
-        let insert = |id: i64, updated_ms: i64, published_ts: Option<i64>, state: &str| {
-            db.conn().execute(
-                "INSERT INTO articles (id, canonical_key, publisher_id, canonical_url,
-                                        published_ts, capture_state, updated_ms)
-                 VALUES (?1, 'test:' || ?1, 'publisher', 'https://example.test/article', ?2, ?3, ?4)",
-                rusqlite::params![id, published_ts, state, updated_ms],
-            )
-        };
-        for id in 1..=5 {
-            insert(id, id, older_than_30d, "pending")?;
-        }
-        insert(13, 0, Some(now - 60), "pending")?;
-        insert(14, 14, Some(now - 30), "pending")?;
-        insert(15, 15, within_30d, "pending")?;
-        insert(16, 16, future, "pending")?;
-        insert(17, 17, None, "pending")?;
-        insert(18, -1, Some(now - 10), "partial")?;
-        insert(19, -1, Some(now - 10), "failed")?;
-        insert(20, -1, Some(now - 10), "blocked")?;
-
-        let ids = |limit| -> Result<Vec<i64>> {
-            Ok(
-                query_pending_rows(&db, limit, FetchSelection::ScheduledCapture)?
-                    .into_iter()
-                    .map(|row| row.id)
-                    .collect(),
-            )
-        };
-        assert_eq!(ids(100)?, vec![14, 13]);
-        assert_eq!(ids(1)?, vec![14]);
-        assert!(ids(0)?.is_empty());
-
-        db.conn().execute(
-            "UPDATE articles SET capture_state = 'complete' WHERE id IN (13, 14)",
-            [],
-        )?;
-        assert_eq!(ids(100)?, vec![15]);
-
-        db.conn()
-            .execute("UPDATE articles SET capture_state = 'complete' WHERE id = 15", [])?;
-        // Older (>30d), future, and undated pending rows are not scanned by scheduled capture.
-        assert!(ids(100)?.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn unsigned_long_wechat_urls_are_detected_and_skipped_by_scheduled_capture() -> Result<()> {
-        assert!(is_unsigned_long_wechat_url(
-            "https://mp.weixin.qq.com/s?__biz=MzA=&mid=1&idx=1&sn=abc"
-        ));
-        assert!(is_unsigned_long_wechat_url(
-            "https://mp.weixin.qq.com/s?__biz=MzA=&mid=1&idx=1&sn=abc&chksm="
-        ));
-        assert!(!is_unsigned_long_wechat_url(
-            "https://mp.weixin.qq.com/s?__biz=MzA=&mid=1&idx=1&sn=abc&chksm=deadbeef"
-        ));
-        assert!(!is_unsigned_long_wechat_url(
-            "https://mp.weixin.qq.com/s/sqh-HPM7CxxvelNpWviY9g"
-        ));
-        assert!(!is_unsigned_long_wechat_url(
-            "https://example.test/s?__biz=MzA=&mid=1"
-        ));
-
-        let tmp = tempfile::tempdir()?;
-        let db = ArchiveDb::init(tmp.path(), "test")?;
-        let now = crate::db::now_ms() / 1000;
-        let insert = |id: i64, url: &str, published_ts: i64| {
-            db.conn().execute(
-                "INSERT INTO articles (id, canonical_key, publisher_id, canonical_url,
-                                        published_ts, capture_state, updated_ms)
-                 VALUES (?1, 'test:' || ?1, 'publisher', ?2, ?3, 'pending', ?1)",
-                rusqlite::params![id, url, published_ts],
-            )
-        };
-        insert(
-            1,
-            "https://mp.weixin.qq.com/s?__biz=MzA=&mid=1&idx=1&sn=unsigned",
-            now - 10,
-        )?;
-        insert(
-            2,
-            "https://mp.weixin.qq.com/s?__biz=MzA=&mid=2&idx=1&sn=signed&chksm=abc123",
-            now - 20,
-        )?;
-        insert(
-            3,
-            "https://mp.weixin.qq.com/s/sqh-HPM7CxxvelNpWviY9g",
-            now - 8 * 24 * 60 * 60,
-        )?;
-        let ids: Vec<i64> = query_pending_rows(&db, 10, FetchSelection::ScheduledCapture)?
-            .into_iter()
-            .map(|r| r.id)
-            .collect();
-        assert_eq!(ids, vec![2, 3]);
-        Ok(())
-    }
-}
-
 /// Three-phase article fetcher accepting an async commit callback so long-running `wx-server`
 /// routes Phase-3 commits through its persistent `WriteActor` without acquiring a second `write.lock`.
 pub async fn fetch_pending_with_commit<F, Fut>(
@@ -798,14 +688,19 @@ async fn fetch_one(
     } else {
         None
     };
-    let (html_bytes, existing_html_sha, page_host) = match cached_html {
+    let (html_bytes, existing_html_sha, page_host, doc) = match cached_html {
         Some((raw, sha)) => {
-            let decoded = super::decode_archived_html(raw).map_err(|_| FetchOneError::Permanent)?;
-            (
-                super::mhtml::parse_html_only(&decoded).unwrap_or(decoded),
-                sha,
-                None,
-            )
+            // Offload zstd decompression, MHTML parsing, and HTML5 DOM extraction from Tokio workers.
+            let (html, doc) = tokio::task::spawn_blocking(move || {
+                let decoded =
+                    super::decode_archived_html(raw).map_err(|_| FetchOneError::Permanent)?;
+                let html = super::mhtml::parse_html_only(&decoded).unwrap_or(decoded);
+                let doc = extract::extract(&html).map_err(classify_extract_error)?;
+                Ok::<_, FetchOneError>((html, doc))
+            })
+            .await
+            .map_err(|_| FetchOneError::Transient)??;
+            (html, sha, None, doc)
         }
         None if archived_only => return Err(FetchOneError::Permanent),
         None => {
@@ -818,12 +713,18 @@ async fn fetch_one(
                     downloads,
                 )
                 .await?;
-            (page.bytes, None, Some(page.host))
+            // Classify HTML BEFORE writing to objects/ so dynamic captcha/error pages never leak
+            // orphan blobs, offloading up to 16 MiB HTML5 DOM parsing off Tokio workers.
+            let page_bytes = page.bytes;
+            let (html, doc_res) = tokio::task::spawn_blocking(move || {
+                let doc = extract::extract(&page_bytes).map_err(classify_extract_error);
+                (page_bytes, doc)
+            })
+            .await
+            .map_err(|_| FetchOneError::Transient)?;
+            (html, None, Some(page.host), doc_res?)
         }
     };
-
-    // Classify HTML BEFORE writing to objects/ so dynamic captcha/error pages never leak orphan blobs.
-    let doc = extract::extract(&html_bytes).map_err(classify_extract_error)?;
     if archived_only
         && !matches!(
             doc.kind,
@@ -957,4 +858,114 @@ async fn fetch_one(
         record,
         pause_source,
     })
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    #[test]
+    fn scheduled_capture_only_selects_recent_30_day_pending_articles() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = ArchiveDb::init(tmp.path(), "test")?;
+        let now = crate::db::now_ms() / 1000;
+        let within_30d = Some(now - 20 * 24 * 60 * 60);
+        let older_than_30d = Some(now - 31 * 24 * 60 * 60);
+        let future = Some(now + 600);
+        let insert = |id: i64, updated_ms: i64, published_ts: Option<i64>, state: &str| {
+            db.conn().execute(
+                "INSERT INTO articles (id, canonical_key, publisher_id, canonical_url,
+                                        published_ts, capture_state, updated_ms)
+                 VALUES (?1, 'test:' || ?1, 'publisher', 'https://example.test/article', ?2, ?3, ?4)",
+                rusqlite::params![id, published_ts, state, updated_ms],
+            )
+        };
+        for id in 1..=5 {
+            insert(id, id, older_than_30d, "pending")?;
+        }
+        insert(13, 0, Some(now - 60), "pending")?;
+        insert(14, 14, Some(now - 30), "pending")?;
+        insert(15, 15, within_30d, "pending")?;
+        insert(16, 16, future, "pending")?;
+        insert(17, 17, None, "pending")?;
+        insert(18, -1, Some(now - 10), "partial")?;
+        insert(19, -1, Some(now - 10), "failed")?;
+        insert(20, -1, Some(now - 10), "blocked")?;
+
+        let ids = |limit| -> Result<Vec<i64>> {
+            Ok(
+                query_pending_rows(&db, limit, FetchSelection::ScheduledCapture)?
+                    .into_iter()
+                    .map(|row| row.id)
+                    .collect(),
+            )
+        };
+        assert_eq!(ids(100)?, vec![14, 13]);
+        assert_eq!(ids(1)?, vec![14]);
+        assert!(ids(0)?.is_empty());
+
+        db.conn().execute(
+            "UPDATE articles SET capture_state = 'complete' WHERE id IN (13, 14)",
+            [],
+        )?;
+        assert_eq!(ids(100)?, vec![15]);
+
+        db.conn()
+            .execute("UPDATE articles SET capture_state = 'complete' WHERE id = 15", [])?;
+        // Older (>30d), future, and undated pending rows are not scanned by scheduled capture.
+        assert!(ids(100)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn unsigned_long_wechat_urls_are_detected_and_skipped_by_scheduled_capture() -> Result<()> {
+        assert!(is_unsigned_long_wechat_url(
+            "https://mp.weixin.qq.com/s?__biz=MzA=&mid=1&idx=1&sn=abc"
+        ));
+        assert!(is_unsigned_long_wechat_url(
+            "https://mp.weixin.qq.com/s?__biz=MzA=&mid=1&idx=1&sn=abc&chksm="
+        ));
+        assert!(!is_unsigned_long_wechat_url(
+            "https://mp.weixin.qq.com/s?__biz=MzA=&mid=1&idx=1&sn=abc&chksm=deadbeef"
+        ));
+        assert!(!is_unsigned_long_wechat_url(
+            "https://mp.weixin.qq.com/s/sqh-HPM7CxxvelNpWviY9g"
+        ));
+        assert!(!is_unsigned_long_wechat_url(
+            "https://example.test/s?__biz=MzA=&mid=1"
+        ));
+
+        let tmp = tempfile::tempdir()?;
+        let db = ArchiveDb::init(tmp.path(), "test")?;
+        let now = crate::db::now_ms() / 1000;
+        let insert = |id: i64, url: &str, published_ts: i64| {
+            db.conn().execute(
+                "INSERT INTO articles (id, canonical_key, publisher_id, canonical_url,
+                                        published_ts, capture_state, updated_ms)
+                 VALUES (?1, 'test:' || ?1, 'publisher', ?2, ?3, 'pending', ?1)",
+                rusqlite::params![id, url, published_ts],
+            )
+        };
+        insert(
+            1,
+            "https://mp.weixin.qq.com/s?__biz=MzA=&mid=1&idx=1&sn=unsigned",
+            now - 10,
+        )?;
+        insert(
+            2,
+            "https://mp.weixin.qq.com/s?__biz=MzA=&mid=2&idx=1&sn=signed&chksm=abc123",
+            now - 20,
+        )?;
+        insert(
+            3,
+            "https://mp.weixin.qq.com/s/sqh-HPM7CxxvelNpWviY9g",
+            now - 8 * 24 * 60 * 60,
+        )?;
+        let ids: Vec<i64> = query_pending_rows(&db, 10, FetchSelection::ScheduledCapture)?
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(ids, vec![2, 3]);
+        Ok(())
+    }
 }

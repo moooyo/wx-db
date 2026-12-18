@@ -149,8 +149,6 @@ struct AppHealthStateTests {
 
         if case .syncing(let progress) = m.appHealth {
             #expect(progress.trigger == .manual)
-            #expect(progress.fraction == nil)
-            #expect(progress.steps == nil)
         } else {
             Issue.record("Expected .syncing, got \(m.appHealth)")
         }
@@ -205,6 +203,42 @@ struct AppHealthStateTests {
         } else {
             Issue.record("Expected .authError(503), got \(m.appHealth)")
         }
+
+        // Arbitrary numbers containing 401/503 in paths, rowids, or sizes must NOT trigger authError.
+        m.realtimeError = nil
+        m.phase = .failed("failed reading page 401 in wxid_5032/message_0.db (5032 bytes)")
+        #expect(!m.appHealth.isAuthError)
+        #expect(SyncManager.detectAuthErrorCode(in: "HTTP 401") == 401)
+        #expect(SyncManager.detectAuthErrorCode(in: "status 503") == 503)
+        #expect(SyncManager.detectAuthErrorCode(in: "page 401 in wxid_5032") == nil)
+    }
+
+    @Test("Healthy remote status ping does not overwrite local sync failures")
+    func remoteStatusDoesNotClearLocalFailure() {
+        let m = makeConfiguredManager()
+        let status = m.remoteStatus!
+        let okPing = ConnectionTestResult(
+            succeeded: true,
+            httpStatus: 200,
+            latencyMs: 12,
+            title: "连接成功",
+            subtitle: "ok",
+            testedAt: Date(),
+            remoteStatus: status
+        )
+
+        // Local SQLCipher/keychain failure must survive a healthy /api/sync/status ping.
+        m.phase = .failed("WeChat key not found in macOS Keychain")
+        m.offlineSince = Date()
+        m.applyRemoteStatusResult(okPing)
+        #expect(m.phase == .failed("WeChat key not found in macOS Keychain"))
+        #expect(m.offlineSince != nil)
+
+        // Remote connectivity failure CAN be cleared when the server comes back healthy.
+        m.phase = .failed("The request timed out.")
+        m.applyRemoteStatusResult(okPing)
+        #expect(m.phase == .succeeded)
+        #expect(m.offlineSince == nil)
     }
 
     @Test("Network failures map to offline with summarized reason and queue badge")
@@ -299,6 +333,12 @@ struct ModelsAndFormatTests {
         #expect(vid.isVideo)
         #expect(vid.roleDisplay == "视频")
         #expect(vid.qualityDisplay == "封面帧")
+
+        let voice = PendingUpgradeItem(msg_key: "3", room_id: "r", slot: "main", role: "voice", media_md5: "", current_quality: "none", expires_ms: 0)
+        let file = PendingUpgradeItem(msg_key: "3", room_id: "r", slot: "main", role: "file", media_md5: "", current_quality: "none", expires_ms: 0, filename: "report.pdf")
+        #expect(voice.roleDisplay == "语音")
+        #expect(file.roleDisplay == "文件")
+        #expect(voice.id != file.id)
     }
 
     @Test("Format helpers produce stable Chinese copy and monospaced values")
@@ -572,34 +612,6 @@ private final class MockWatcherHandle: CollectorWatcherHandle, @unchecked Sendab
         self.onEvent = onEvent
     }
 
-    func status() async throws -> WatchStatusLine {
-        WatchStatusLine(
-            type: "status",
-            ts_ms: 1_765_936_800_000,
-            message_shards: 4,
-            media_shards: 1,
-            pending_media: 0,
-            pending_voices: 0,
-            spool: MemorySpoolStatus(
-                mem_bytes: 0,
-                max_mem_bytes: 67_108_864,
-                pending_records: 0,
-                pending_blobs: 0,
-                has_disk_spillover: false,
-                delivered_records_total: 10,
-                delivered_blobs_total: 2,
-                spills_total: 0,
-                recalls_captured_total: 1,
-                last_error: nil
-            ),
-            flush: nil,
-            last_catchup_sync_ms: nil,
-            catchup_syncs: 0,
-            catchup_error: nil,
-            watch_mode: "fsevents"
-        )
-    }
-
     func syncNow() async throws -> SyncReport {
         lock.withLock { syncNowCount += 1 }
         return SyncReport(
@@ -623,16 +635,6 @@ private final class MockWatcherHandle: CollectorWatcherHandle, @unchecked Sendab
             v2_key_detected: true,
             xor_tail_key: 0x5A,
             errors: []
-        )
-    }
-
-    func flush() async throws -> WatchFlushOutcome {
-        WatchFlushOutcome(
-            disk_batches_delivered: 0,
-            mem_records_delivered: 0,
-            mem_blobs_delivered: 0,
-            spilled_to_disk: false,
-            error: nil
         )
     }
 
@@ -805,6 +807,58 @@ struct CollectorBridgeAndQueueTests {
         #expect(mock.oneShotSyncCount == 0)
         #expect(m.history.first?.recordsExtracted == 12)
         #expect(m.history.first?.batchesDelivered == 1)
+
+        // Watcher's immediate "catchup" status echo for that manual syncNow() must not add a
+        // duplicate "进程内定期补同步完成" log, whereas a later background catchup must log normally.
+        let emptySpool = MemorySpoolStatus(
+            mem_bytes: 0,
+            max_mem_bytes: 67_108_864,
+            pending_records: 0,
+            pending_blobs: 0,
+            has_disk_spillover: false,
+            delivered_records_total: 0,
+            delivered_blobs_total: 0,
+            spills_total: 0,
+            recalls_captured_total: 0,
+            last_error: nil
+        )
+        m.handleWatchStatus(
+            WatchStatusLine(
+                type: "catchup",
+                ts_ms: 1_765_936_900_000,
+                message_shards: 4,
+                media_shards: 1,
+                pending_media: 0,
+                pending_voices: 0,
+                spool: emptySpool,
+                flush: nil,
+                last_catchup_sync_ms: 1_765_936_900_000,
+                catchup_syncs: 1,
+                catchup_error: nil,
+                watch_mode: "fsevents"
+            )
+        )
+        #expect(!m.logEntries.contains(where: { $0.message.contains("进程内定期补同步完成") }))
+        #expect(m.realtimeCatchupSyncs == 1)
+
+        m.handleWatchStatus(
+            WatchStatusLine(
+                type: "catchup",
+                ts_ms: 1_765_937_500_000,
+                message_shards: 4,
+                media_shards: 1,
+                pending_media: 0,
+                pending_voices: 0,
+                spool: emptySpool,
+                flush: nil,
+                last_catchup_sync_ms: 1_765_937_500_000,
+                catchup_syncs: 2,
+                catchup_error: nil,
+                watch_mode: "fsevents"
+            )
+        )
+        #expect(m.logEntries.contains(where: { $0.message.contains("进程内定期补同步完成") }))
+        #expect(m.realtimeCatchupSyncs == 2)
 
         // 3. Stop watcher gracefully and verify fallback to one-shot backend calls.
         m.stopRealtimeWatcher(waitForExit: true)

@@ -10,13 +10,15 @@ ROOT="${WX_DB_ROOT:-/data/wx-db}"
 BIN="${WX_DB_BIN:-wx-db}"
 DAEMON_URL="${WX_DB_URL:-http://127.0.0.1:8787}"
 API_TOKEN="${WX_DB_API_TOKEN:-}"
-STATE_DIR="${WX_DB_BACKUP_STATE_DIR:-/tmp/wx-db-backup}"
-mkdir -p "$STATE_DIR"
-LOCK_FILE="$STATE_DIR/backup.lock"
-EXCL="$STATE_DIR/corrupt.exclude"
-HDRS="$STATE_DIR/snapshot.headers"
-CURL_CFG="$STATE_DIR/curl.cfg"
-SNAP_FIFO="$STATE_DIR/snapshot.fifo"
+LOCK_FILE="${WX_DB_BACKUP_LOCK_FILE:-${WX_DB_BACKUP_STATE_DIR:+$WX_DB_BACKUP_STATE_DIR/backup.lock}}"
+LOCK_FILE="${LOCK_FILE:-$ROOT/backup.lock}"
+mkdir -p "$(dirname "$LOCK_FILE")"
+RUN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/wx-db-backup.XXXXXX")"
+chmod 0700 "$RUN_DIR"
+EXCL="$RUN_DIR/corrupt.exclude"
+HDRS="$RUN_DIR/snapshot.headers"
+CURL_CFG="$RUN_DIR/curl.cfg"
+SNAP_FIFO="$RUN_DIR/snapshot.fifo"
 ACTIVE_RESTIC_PID=""
 
 alert() {
@@ -29,13 +31,13 @@ cleanup() {
   if [ -n "$ACTIVE_RESTIC_PID" ] && kill -0 "$ACTIVE_RESTIC_PID" 2>/dev/null; then
     kill -TERM "$ACTIVE_RESTIC_PID" 2>/dev/null || true
   fi
-  rm -f "$EXCL" "$HDRS" "$CURL_CFG" "$SNAP_FIFO"
+  rm -rf "$RUN_DIR"
 }
 
 trap cleanup EXIT
 trap 'alert "wx-db backup FAILED on $(hostname)"' ERR
 
-# Prevent overlapping backup runs on the fixed state directory.
+# Prevent overlapping backup runs on this archive root.
 exec 9>"$LOCK_FILE"
 if command -v flock >/dev/null 2>&1; then
   flock -n 9 || { echo "wx-db backup already running" >&2; exit 0; }

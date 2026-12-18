@@ -424,6 +424,11 @@ fn same_image_ocr_incoming_verify_snapshot_repair_and_purge() -> Result<()> {
 
     // Simulate bit-rot on img2, verify -> snapshot (with existing target file!) -> repair.
     let img2_obj = objects::object_path(db.paths(), &img2_sha)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&img2_obj, fs::Permissions::from_mode(0o644))?;
+    }
     fs::write(&img2_obj, b"CORRUPTED-PAYLOAD")?;
     let vrep = objects::verify_all(&db)?;
     assert_eq!(vrep.corrupt, vec![img2_sha.clone()]);
@@ -443,7 +448,7 @@ fn same_image_ocr_incoming_verify_snapshot_repair_and_purge() -> Result<()> {
     assert!(rrep.parked_suspect.is_some());
     assert!(objects::verify_all(&db)?.corrupt.is_empty());
 
-    // Purge message 1 with blocklist: img1 is STILL referenced by article.assets_json -> MUST survive!
+    // Purge message 1 with blocklist: img1 is STILL referenced by article_assets -> MUST survive!
     let msg1_id: i64 = db.conn().query_row(
         "SELECT id FROM messages WHERE msg_key = 'srv:r1:1'",
         [],

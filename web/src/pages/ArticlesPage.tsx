@@ -27,21 +27,13 @@ import type {
   ShowToastFn,
 } from '../lib/ui-types';
 import {
+  ARTICLE_STATE_CHIP,
   EmptyState,
   InfiniteScrollFooter,
   LoadingState,
   SegmentedControl,
 } from '../components/Motion';
 import { LiquidDropzone, ReadingTimeBar, TagAutocomplete } from '../components/Controls';
-
-const STATE_LABELS: Record<string, { label: string; cls: string }> = {
-  complete: { label: '已离线', cls: 'jade' },
-  pending: { label: '待抓取', cls: 'warn' },
-  partial: { label: '部分保存', cls: 'warn' },
-  blocked: { label: '被拦截', cls: 'danger' },
-  failed: { label: '抓取失败', cls: 'danger' },
-  deleted: { label: '已删除', cls: 'kind-recalled' },
-};
 
 const ARTICLE_PAGE_SIZE = 60;
 
@@ -236,7 +228,7 @@ export function ArticlesPage({
           ) : (
             <>
               {list.map((a) => {
-                const st = STATE_LABELS[a.capture_state] || { label: a.capture_state, cls: '' };
+                const st = ARTICLE_STATE_CHIP[a.capture_state] || { label: a.capture_state, cls: '' };
                 const active = String(a.id) === String(articleId);
                 return (
                   <button
@@ -514,8 +506,8 @@ export function ArticlesPage({
                 {detail.published_ts && (
                   <span class="mono">· {fmtFullDateTime(detail.published_ts)}</span>
                 )}
-                <span class={`chip ${(STATE_LABELS[detail.capture_state] || {}).cls || ''}`}>
-                  {(STATE_LABELS[detail.capture_state] || { label: detail.capture_state }).label}
+                <span class={`chip ${(ARTICLE_STATE_CHIP[detail.capture_state] || {}).cls || ''}`}>
+                  {(ARTICLE_STATE_CHIP[detail.capture_state] || { label: detail.capture_state }).label}
                 </span>
               </div>
 

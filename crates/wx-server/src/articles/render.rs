@@ -389,12 +389,6 @@ fn write_escaped_html(out: &mut String, s: &str) {
     }
 }
 
-pub fn escape_html(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    write_escaped_html(&mut out, s);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

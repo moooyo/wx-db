@@ -25,10 +25,8 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hex = "0.4"
 httpdate = "1"
 image = { version = "=0.25.8", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
-quick-xml = "=0.37.5"
-regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "http2"] }
-rusqlite = { version = "0.32", features = ["bundled", "backup", "hooks"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 scraper = { version = "=0.24.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -38,7 +36,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal
 tokio-util = { version = "0.7", features = ["io"] }
 ts-rs = { version = "12", optional = true }
 url = "=2.5.9"
-uuid = { version = "1", features = ["v4"] }
 wx-ledger = { path = "../wx-ledger", optional = true }
 wx-protocol = { path = "../wx-protocol" }
 wx-store = { path = "../wx-store", default-features = false }
