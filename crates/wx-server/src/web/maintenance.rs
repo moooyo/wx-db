@@ -253,7 +253,7 @@ fn report_article_round(
     if report.attempted == 0 {
         return (false, None);
     }
-    let notice = if report.blocked > 0 {
+    let notice = if report.blocked > 0 && report.source_paused {
         Some("article source returned a verification challenge; review before resuming".into())
     } else if report.rate_limited > 0 {
         Some("article source returned HTTP 429; honoring Retry-After".into())

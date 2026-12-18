@@ -331,6 +331,10 @@ impl ArchiveDb {
                          WHERE id = ?1",
                         params![art_id, item.fetch_url, now],
                     )?;
+                    tx.execute(
+                        "DELETE FROM article_fetch_state WHERE article_id = ?1",
+                        [art_id],
+                    )?;
                     repaired += 1;
                     break;
                 }

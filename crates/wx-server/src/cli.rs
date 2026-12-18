@@ -269,12 +269,14 @@ pub enum ServerCmd {
     Rebuild,
     /// Re-parse existing archived rich XML messages (stickers, video channels, mini-programs, etc.) into readable text.
     ReparseMessages {
-        #[arg(long, conflicts_with_all = ["only_system", "only_malformed"])]
+        #[arg(long, conflicts_with_all = ["only_system", "only_malformed", "only_article_urls"])]
         only_forwards: bool,
-        #[arg(long, conflicts_with_all = ["only_forwards", "only_malformed"])]
+        #[arg(long, conflicts_with_all = ["only_forwards", "only_malformed", "only_article_urls"])]
         only_system: bool,
-        #[arg(long, conflicts_with_all = ["only_forwards", "only_system"])]
+        #[arg(long, conflicts_with_all = ["only_forwards", "only_system", "only_article_urls"])]
         only_malformed: bool,
+        #[arg(long, conflicts_with_all = ["only_forwards", "only_system", "only_malformed"])]
+        only_article_urls: bool,
     },
     /// Print archive health and counts as JSON.
     Status,
@@ -721,8 +723,16 @@ pub async fn dispatch(root: &Path, cmd: ServerCmd) -> Result<()> {
             only_forwards,
             only_system,
             only_malformed,
+            only_article_urls,
         } => {
             let mut db = ArchiveDb::open(root)?;
+            if only_article_urls {
+                let urls_repaired = db.repair_article_urls()?;
+                return print_json(&serde_json::json!({
+                    "only_article_urls": true,
+                    "article_urls_repaired": urls_repaired,
+                }));
+            }
             let scope = if only_forwards {
                 ReparseScope::OnlyForwards
             } else if only_system {
@@ -749,6 +759,7 @@ pub async fn dispatch(root: &Path, cmd: ServerCmd) -> Result<()> {
                 "only_forwards": only_forwards,
                 "only_system": only_system,
                 "only_malformed": only_malformed,
+                "only_article_urls": false,
                 "messages_reparsed": updated,
                 "video_mimes_repaired": video_repaired,
                 "article_urls_repaired": urls_repaired,

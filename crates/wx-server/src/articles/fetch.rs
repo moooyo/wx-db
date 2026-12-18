@@ -9,7 +9,6 @@ use std::{
 use anyhow::{anyhow, Context, Result};
 use serde::Serialize;
 use tokio::time::Instant;
-#[cfg(test)]
 use url::Url;
 
 mod network;
@@ -156,6 +155,26 @@ struct FetchBatchOutcome {
     has_searchable_changes: bool,
 }
 
+struct FetchOneResult {
+    state: String,
+    record: IngestRecord,
+    pause_source: bool,
+}
+
+fn is_unsigned_long_wechat_url(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return false;
+    };
+    parsed
+        .host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case("mp.weixin.qq.com"))
+        && parsed.path() == "/s"
+        && parsed.query().is_some()
+        && !parsed
+            .query_pairs()
+            .any(|(k, v)| k == "chksm" && !v.is_empty())
+}
+
 enum FetchOneError {
     Transient,
     Permanent,
@@ -212,15 +231,20 @@ fn query_pending_rows(
                 return Ok(Vec::new());
             }
             // Reserve one place for a recent publication and keep the other for the oldest
-            // pending row. If there are no recent publications, both places go to the backlog.
+            // pending row. Skip unsigned long `/s?...` WeChat URLs lacking `chksm=`, which
+            // reliably return per-URL verification prompts rather than article content.
+            const UNSIGNED_WECHAT_GUARD: &str =
+                "NOT (canonical_url LIKE '%://mp.weixin.qq.com/s?%' AND canonical_url NOT LIKE '%chksm=%')";
             let sql = format!(
                 "WITH recent AS MATERIALIZED (
                      SELECT id FROM articles
-                     WHERE capture_state = 'pending' AND published_ts BETWEEN ?1 AND ?2
+                     WHERE capture_state = 'pending' AND {UNSIGNED_WECHAT_GUARD}
+                       AND published_ts BETWEEN ?1 AND ?2
                      ORDER BY published_ts DESC, id LIMIT ?3
                  ), oldest AS (
                      SELECT id FROM articles
-                     WHERE capture_state = 'pending' AND id NOT IN (SELECT id FROM recent)
+                     WHERE capture_state = 'pending' AND {UNSIGNED_WECHAT_GUARD}
+                       AND id NOT IN (SELECT id FROM recent)
                      ORDER BY updated_ms, id LIMIT (?4 - (SELECT COUNT(*) FROM recent))
                  ), chosen AS MATERIALIZED (
                      SELECT id, 1 AS recent FROM recent
@@ -343,6 +367,58 @@ mod selection_tests {
         assert_eq!(ids(10)?, vec![16, 17]);
         Ok(())
     }
+
+    #[test]
+    fn unsigned_long_wechat_urls_are_detected_and_skipped_by_scheduled_capture() -> Result<()> {
+        assert!(is_unsigned_long_wechat_url(
+            "https://mp.weixin.qq.com/s?__biz=MzA=&mid=1&idx=1&sn=abc"
+        ));
+        assert!(is_unsigned_long_wechat_url(
+            "https://mp.weixin.qq.com/s?__biz=MzA=&mid=1&idx=1&sn=abc&chksm="
+        ));
+        assert!(!is_unsigned_long_wechat_url(
+            "https://mp.weixin.qq.com/s?__biz=MzA=&mid=1&idx=1&sn=abc&chksm=deadbeef"
+        ));
+        assert!(!is_unsigned_long_wechat_url(
+            "https://mp.weixin.qq.com/s/sqh-HPM7CxxvelNpWviY9g"
+        ));
+        assert!(!is_unsigned_long_wechat_url(
+            "https://example.test/s?__biz=MzA=&mid=1"
+        ));
+
+        let tmp = tempfile::tempdir()?;
+        let db = ArchiveDb::init(tmp.path(), "test")?;
+        let now = crate::db::now_ms() / 1000;
+        let insert = |id: i64, url: &str, published_ts: i64| {
+            db.conn().execute(
+                "INSERT INTO articles (id, canonical_key, publisher_id, canonical_url,
+                                        published_ts, capture_state, updated_ms)
+                 VALUES (?1, 'test:' || ?1, 'publisher', ?2, ?3, 'pending', ?1)",
+                rusqlite::params![id, url, published_ts],
+            )
+        };
+        insert(
+            1,
+            "https://mp.weixin.qq.com/s?__biz=MzA=&mid=1&idx=1&sn=unsigned",
+            now - 10,
+        )?;
+        insert(
+            2,
+            "https://mp.weixin.qq.com/s?__biz=MzA=&mid=2&idx=1&sn=signed&chksm=abc123",
+            now - 20,
+        )?;
+        insert(
+            3,
+            "https://mp.weixin.qq.com/s/sqh-HPM7CxxvelNpWviY9g",
+            now - 8 * 24 * 60 * 60,
+        )?;
+        let ids: Vec<i64> = query_pending_rows(&db, 10, FetchSelection::ScheduledCapture)?
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(ids, vec![2, 3]);
+        Ok(())
+    }
 }
 
 /// Three-phase article fetcher accepting an async commit callback so long-running `wx-server`
@@ -452,6 +528,7 @@ async fn execute_fetch_batch(
     let mut backoff_updates: Vec<(i64, Option<(String, i64)>)> = Vec::with_capacity(rows.len());
     let mut has_searchable_changes = false;
     let mut fetched_html_any = false;
+    let mut source_paused = false;
 
     for row in rows {
         if http.budget_exhausted() {
@@ -496,8 +573,12 @@ async fn execute_fetch_batch(
         )
         .await
         {
-            Ok((state, record)) => {
-                let blocked = state == "blocked";
+            Ok(FetchOneResult {
+                state,
+                record,
+                pause_source,
+            }) => {
+                source_paused |= pause_source;
                 if state == "partial"
                     && row.capture_state == "partial"
                     && (downloads.budget_exhausted || downloads.paused)
@@ -532,7 +613,7 @@ async fn execute_fetch_batch(
                     }
                 }
                 batch_records.push(record);
-                if blocked || downloads.budget_exhausted || downloads.paused {
+                if pause_source || downloads.budget_exhausted || downloads.paused {
                     break;
                 }
             }
@@ -582,7 +663,7 @@ async fn execute_fetch_batch(
     let synced_objects = flush_tracker(paths, &tracker).await?;
     report.rate_limited = downloads.rate_limited;
     report.budget_exhausted = downloads.budget_exhausted;
-    report.source_paused = downloads.paused || report.blocked > 0;
+    report.source_paused = downloads.paused || source_paused;
     report.downloaded_bytes = downloads.bytes;
     report.elapsed_ms = started.elapsed().as_millis() as u64;
 
@@ -698,7 +779,7 @@ async fn fetch_one(
     row: &PendingRow,
     selection: FetchSelection,
     downloads: &mut DownloadStats,
-) -> std::result::Result<(String, IngestRecord), FetchOneError> {
+) -> std::result::Result<FetchOneResult, FetchOneError> {
     let archived_only = selection.archived_only();
     // If partial and HTML already exists on disk, reuse saved HTML and retry only missing images!
     let cached_html = if row.capture_state == "partial" {
@@ -745,14 +826,24 @@ async fn fetch_one(
     {
         return Err(FetchOneError::Permanent);
     }
+    let mut pause_source = false;
     if let Some(host) = page_host.as_deref() {
         if let Some(evidence) = doc.challenge_evidence {
-            eprintln!(
-                "[article-classify] result=blocked evidence={} response_bytes={}",
-                evidence.label(),
-                html_bytes.len(),
-            );
-            policy.request_gate.pause_challenge(host);
+            if is_unsigned_long_wechat_url(&row.canonical_url) {
+                eprintln!(
+                    "[article-classify] result=blocked evidence={} scope=unsigned_url response_bytes={}",
+                    evidence.label(),
+                    html_bytes.len(),
+                );
+            } else {
+                eprintln!(
+                    "[article-classify] result=blocked evidence={} response_bytes={}",
+                    evidence.label(),
+                    html_bytes.len(),
+                );
+                policy.request_gate.pause_challenge(host);
+                pause_source = true;
+            }
         } else if matches!(
             doc.kind,
             DocumentKind::UnsupportedTemplate | DocumentKind::Unrelated | DocumentKind::PaywallPreview
@@ -855,5 +946,9 @@ async fn fetch_one(
         ref_item_index: 0,
     });
 
-    Ok((capture_state, record))
+    Ok(FetchOneResult {
+        state: capture_state,
+        record,
+        pause_source,
+    })
 }
