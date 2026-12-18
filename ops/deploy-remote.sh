@@ -13,7 +13,9 @@ DEPLOY_HOST="${DEPLOY_HOST:-}"
 DEPLOY_DIR="${DEPLOY_DIR:-}"
 IMAGE_TAG="${IMAGE_TAG:-wx-db:latest}"
 ENRICH_IMAGE_TAG="${ENRICH_IMAGE_TAG:-wx-db-enrich:latest}"
+ENRICH_DOCKERFILE="${ENRICH_DOCKERFILE:-Dockerfile}"
 SERVICE="${SERVICE:-wx-db}"
+ENRICH_SERVICE="${ENRICH_SERVICE:-wx-db-enrich}"
 GIT_REF="${GIT_REF:-HEAD}"
 WITH_ENRICH=0
 PRUNE_BUILDER=0
@@ -25,17 +27,19 @@ Usage:
   BUILD_HOST=<builder> DEPLOY_HOST=<runtime> DEPLOY_DIR=<dir> ops/deploy-remote.sh [options]
 
 Options:
-  --build-host <host>     SSH host alias where `docker build` runs (env: BUILD_HOST)
-  --deploy-host <host>    SSH host alias where containers run (env: DEPLOY_HOST)
-  --deploy-dir <dir>      Directory containing docker-compose.yml on DEPLOY_HOST (env: DEPLOY_DIR)
-  --ref <git-ref>         Git ref to archive and build (default: HEAD)
-  --image <tag>           Primary wx-db image tag (default: wx-db:latest)
-  --enrich-image <tag>    Enrich sidecar image tag (default: wx-db-enrich:latest)
-  --service <name>        Compose service name to recreate (default: wx-db)
-  --with-enrich           Also build and transfer the enrich sidecar image
-  --prune-builder         Prune dangling build cache on BUILD_HOST after transfer
-  --dry-run               Print planned commands without executing remote changes
-  -h, --help              Show this help
+  --build-host <host>          SSH host alias where `docker build` runs (env: BUILD_HOST)
+  --deploy-host <host>         SSH host alias where containers run (env: DEPLOY_HOST)
+  --deploy-dir <dir>           Directory containing docker-compose.yml on DEPLOY_HOST (env: DEPLOY_DIR)
+  --ref <git-ref>              Git ref to archive and build (default: HEAD)
+  --image <tag>                Primary wx-db image tag (default: wx-db:latest)
+  --enrich-image <tag>         Enrich sidecar image tag (default: wx-db-enrich:latest)
+  --enrich-dockerfile <file>   Dockerfile in ops/enrich-sidecar (default: Dockerfile, e.g. Dockerfile.vulkan)
+  --service <name>             Compose service name to recreate (default: wx-db)
+  --enrich-service <name>      Compose enrich service name when --with-enrich is set (default: wx-db-enrich)
+  --with-enrich                Also build, transfer, and recreate the enrich sidecar service
+  --prune-builder              Prune dangling build cache on BUILD_HOST after transfer
+  --dry-run                    Print planned commands without executing remote changes
+  -h, --help                   Show this help
 EOF
 }
 
@@ -47,7 +51,9 @@ while [ $# -gt 0 ]; do
     --ref) GIT_REF="$2"; shift 2 ;;
     --image) IMAGE_TAG="$2"; shift 2 ;;
     --enrich-image) ENRICH_IMAGE_TAG="$2"; shift 2 ;;
+    --enrich-dockerfile) ENRICH_DOCKERFILE="$2"; shift 2 ;;
     --service) SERVICE="$2"; shift 2 ;;
+    --enrich-service) ENRICH_SERVICE="$2"; shift 2 ;;
     --with-enrich) WITH_ENRICH=1; shift ;;
     --prune-builder) PRUNE_BUILDER=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
@@ -72,6 +78,15 @@ COMMIT_SHA="$(git -C "$ROOT_DIR" rev-parse --short "$GIT_REF")"
 REMOTE_TMP="/tmp/wx-db-build-${COMMIT_SHA}-$$"
 SSH_OPTS=(-o BatchMode=yes)
 
+SERVICES=("$SERVICE")
+if [ "$WITH_ENRICH" = "1" ]; then
+  SERVICES+=("$ENRICH_SERVICE")
+fi
+SERVICE_ARGS=""
+for svc in "${SERVICES[@]}"; do
+  SERVICE_ARGS="${SERVICE_ARGS} '${svc}'"
+done
+
 log() {
   printf '[deploy-remote] %s\n' "$*"
 }
@@ -79,9 +94,9 @@ log() {
 if [ "$DRY_RUN" = "1" ]; then
   log "DRY RUN (ref=${GIT_REF} -> ${COMMIT_SHA})"
   log "1. Stream git archive ${COMMIT_SHA} to ${BUILD_HOST}:${REMOTE_TMP}"
-  log "2. Build ${IMAGE_TAG} on ${BUILD_HOST} (and ${ENRICH_IMAGE_TAG} if --with-enrich=${WITH_ENRICH})"
+  log "2. Build ${IMAGE_TAG} on ${BUILD_HOST} (and ${ENRICH_IMAGE_TAG} via ${ENRICH_DOCKERFILE} if --with-enrich=${WITH_ENRICH})"
   log "3. Stream docker save | gzip from ${BUILD_HOST} -> gunzip | docker load on ${DEPLOY_HOST}"
-  log "4. Run 'cd ${DEPLOY_DIR} && docker compose up -d --no-build ${SERVICE}' on ${DEPLOY_HOST}"
+  log "4. Run 'cd ${DEPLOY_DIR} && docker compose up -d --no-build${SERVICE_ARGS}' on ${DEPLOY_HOST}"
   exit 0
 fi
 
@@ -97,8 +112,8 @@ git -C "$ROOT_DIR" archive "$GIT_REF" | ssh "${SSH_OPTS[@]}" "$BUILD_HOST" "tar 
 log "2/4 Building ${IMAGE_TAG} on ${BUILD_HOST}..."
 ssh "${SSH_OPTS[@]}" "$BUILD_HOST" "cd '$REMOTE_TMP' && docker build -t '$IMAGE_TAG' ."
 if [ "$WITH_ENRICH" = "1" ]; then
-  log "    Building ${ENRICH_IMAGE_TAG} on ${BUILD_HOST}..."
-  ssh "${SSH_OPTS[@]}" "$BUILD_HOST" "cd '$REMOTE_TMP/ops/enrich-sidecar' && docker build -t '$ENRICH_IMAGE_TAG' ."
+  log "    Building ${ENRICH_IMAGE_TAG} (${ENRICH_DOCKERFILE}) on ${BUILD_HOST}..."
+  ssh "${SSH_OPTS[@]}" "$BUILD_HOST" "cd '$REMOTE_TMP/ops/enrich-sidecar' && docker build -f '$ENRICH_DOCKERFILE' -t '$ENRICH_IMAGE_TAG' ."
 fi
 
 transfer_image() {
@@ -113,8 +128,8 @@ if [ "$WITH_ENRICH" = "1" ]; then
   transfer_image "$ENRICH_IMAGE_TAG"
 fi
 
-log "4/4 Recreating ${SERVICE} on ${DEPLOY_HOST} with --no-build..."
-ssh "${SSH_OPTS[@]}" "$DEPLOY_HOST" "cd '$DEPLOY_DIR' && docker compose up -d --no-build '$SERVICE'"
+log "4/4 Recreating ${SERVICES[*]} on ${DEPLOY_HOST} with --no-build..."
+ssh "${SSH_OPTS[@]}" "$DEPLOY_HOST" "cd '$DEPLOY_DIR' && docker compose up -d --no-build${SERVICE_ARGS}"
 
 if [ "$PRUNE_BUILDER" = "1" ]; then
   log "Pruning dangling builder cache on ${BUILD_HOST}..."

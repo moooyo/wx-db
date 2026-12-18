@@ -2031,4 +2031,330 @@ mod sysmsg_tests {
         assert_eq!(reopened.list_tags()?.len(), 1);
         Ok(())
     }
+
+    #[test]
+    fn purge_blob_clears_derived_text_and_reindexes_messages() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(dir.path(), "owner")?;
+        let (sha, bytes) = objects::put_bytes(db.paths(), b"secret-media-payload")?;
+        let (thumb_sha, thumb_bytes) = objects::put_bytes(db.paths(), b"secret-thumb-payload")?;
+
+        db.ingest_batch(&[
+            IngestRecord::Message(MessageInput {
+                msg_key: "srv:room:1".into(),
+                source_key: None,
+                room_id: "room".into(),
+                sender: "alice".into(),
+                server_id: Some(1),
+                msg_type: 3,
+                sub_type: 0,
+                sent_ts: 100,
+                sort_seq: 1,
+                outgoing: false,
+                recalled: false,
+                text: "keep body text".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![AttachmentInput {
+                    slot: "main".into(),
+                    role: "image".into(),
+                    quality: "original".into(),
+                    blob_sha256: Some(sha.clone()),
+                    thumb_sha256: Some(thumb_sha.clone()),
+                    bytes: Some(bytes),
+                    mime: Some("image/png".into()),
+                    filename: None,
+                    duration_ms: None,
+                    width: None,
+                    height: None,
+                }],
+            }),
+            IngestRecord::Blob(BlobInput {
+                sha256: thumb_sha.clone(),
+                bytes: Some(thumb_bytes),
+                mime: Some("image/jpeg".into()),
+                media_kind: Some("image".into()),
+                ocr_text: None,
+                transcript_text: None,
+                transcript_segments_json: None,
+                enrich_model: None,
+            }),
+        ])?;
+
+        let segments = r#"[{"text":"secret voice phrase","start_ms":100}]"#;
+        db.update_blob_enrichment(
+            &sha,
+            Some("secret ocr phrase"),
+            Some("secret voice phrase"),
+            Some(segments),
+            Some("test-model"),
+        )?;
+        crate::search::sync_dirty(&db)?;
+
+        let hit_count = |db: &ArchiveDb, q: &str| -> Result<usize> {
+            Ok(crate::search::search_messages(
+                db,
+                &crate::search::MessageSearchQuery {
+                    text: q.into(),
+                    limit: 10,
+                    ..Default::default()
+                },
+            )?
+            .total)
+        };
+        assert_eq!(hit_count(&db, "secret ocr phrase")?, 1);
+        assert_eq!(hit_count(&db, "secret voice phrase")?, 1);
+
+        // Start a staged rebuild before purging so we also verify index_rebuild_changes tracking.
+        let staged = crate::search::rebuild_begin(&db)?.stage()?;
+        db.purge_blob(&sha, "privacy", true)?;
+
+        // Derived columns on `blobs` must be cleared immediately.
+        let (status, ocr, tr, segs, model): (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = db.conn().query_row(
+            "SELECT status, ocr_text, transcript_text, transcript_segments_json, enrich_model
+             FROM blobs WHERE sha256 = ?1",
+            [&sha],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+        assert_eq!(status, "purged");
+        assert!(ocr.is_none());
+        assert!(tr.is_none());
+        assert!(segs.is_none());
+        assert!(model.is_none());
+
+        // Referencing message is queued in both index_dirty and index_rebuild_changes.
+        let rebuild_tracked: i64 = db.conn().query_row(
+            "SELECT COUNT(*) FROM index_rebuild_changes WHERE message_id = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(rebuild_tracked, 1);
+
+        // Live sync removes the purged OCR and transcript passages while keeping message body text.
+        assert_eq!(crate::search::sync_dirty(&db)?, 1);
+        assert_eq!(hit_count(&db, "secret ocr phrase")?, 0);
+        assert_eq!(hit_count(&db, "secret voice phrase")?, 0);
+        assert_eq!(hit_count(&db, "keep body text")?, 1);
+
+        // Finalizing the in-flight staged rebuild also reflects the purged derived text.
+        crate::search::rebuild_finalize_commit(&db, staged)?;
+        assert_eq!(hit_count(&db, "secret ocr phrase")?, 0);
+        assert_eq!(hit_count(&db, "secret voice phrase")?, 0);
+        assert_eq!(hit_count(&db, "keep body text")?, 1);
+
+        // Purging a blob referenced only via thumb_sha256 also enqueues the message dirty.
+        db.purge_blob(&thumb_sha, "privacy", false)?;
+        let dirty_after_thumb: i64 = db.conn().query_row(
+            "SELECT COUNT(*) FROM index_dirty WHERE entity_kind = 'message' AND entity_id = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(dirty_after_thumb, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn upsert_moment_filters_blocked_and_purged_blobs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(dir.path(), "owner")?;
+        let (keep_sha, _) = objects::put_bytes(db.paths(), b"moment-keep-image")?;
+        let (purge_sha, _) = objects::put_bytes(db.paths(), b"moment-purge-image")?;
+        let blocklisted_sha = objects::sha256_bytes(b"moment-blocklisted-only");
+
+        // Blocklist a blob hash that has never been inserted into `blobs`.
+        {
+            let tx = db.conn.transaction()?;
+            insert_blocklist_tx(&tx, "blob", &blocklisted_sha, now_ms())?;
+            tx.commit()?;
+        }
+
+        // Ingest an existing moment with two valid blobs, then purge one of them.
+        let initial_media = serde_json::json!([
+            {"kind": "image", "md5": "m-keep", "url": "https://img.test/keep", "blob_sha256": keep_sha},
+            {"kind": "image", "md5": "m-purge", "url": "https://img.test/purge", "blob_sha256": purge_sha},
+        ])
+        .to_string();
+        db.ingest_batch(&[IngestRecord::Moment(MomentInput {
+            tid: "tid-existing".into(),
+            author: "alice".into(),
+            posted_ts: 1000,
+            text: "trip".into(),
+            location: None,
+            link_title: None,
+            link_url: None,
+            media_json: Some(initial_media.clone()),
+            likes_json: None,
+            comments_json: None,
+            raw_xml: "<timeline/>".into(),
+        })])?;
+        db.purge_blob(&purge_sha, "privacy", true)?;
+
+        // Re-scan the existing moment (still carrying the purged blob hash) and ingest a new
+        // moment referencing both the purged blob and the blocklisted-only blob.
+        let new_moment_media = serde_json::json!([
+            {"kind": "image", "md5": "m-purged", "blob_sha256": purge_sha},
+            {"kind": "image", "md5": "m-blocked", "blob_sha256": blocklisted_sha},
+            {"kind": "image", "md5": "m-valid", "blob_sha256": keep_sha},
+        ])
+        .to_string();
+        db.ingest_batch(&[
+            IngestRecord::Moment(MomentInput {
+                tid: "tid-existing".into(),
+                author: "alice".into(),
+                posted_ts: 1000,
+                text: "trip".into(),
+                location: None,
+                link_title: None,
+                link_url: None,
+                media_json: Some(initial_media),
+                likes_json: None,
+                comments_json: None,
+                raw_xml: "<timeline/>".into(),
+            }),
+            IngestRecord::Moment(MomentInput {
+                tid: "tid-new".into(),
+                author: "bob".into(),
+                posted_ts: 2000,
+                text: "second".into(),
+                location: None,
+                link_title: None,
+                link_url: None,
+                media_json: Some(new_moment_media),
+                likes_json: None,
+                comments_json: None,
+                raw_xml: "<timeline/>".into(),
+            }),
+        ])?;
+
+        for tid in ["tid-existing", "tid-new"] {
+            let (mom_id, media_json): (i64, String) = db.conn().query_row(
+                "SELECT id, media_json FROM moments WHERE tid = ?1",
+                [tid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert!(
+                !media_json.contains(&purge_sha),
+                "{tid} must not keep purged blob hash in moments.media_json"
+            );
+            assert!(
+                !media_json.contains(&blocklisted_sha),
+                "{tid} must not keep blocklisted blob hash in moments.media_json"
+            );
+            assert!(
+                media_json.contains(&keep_sha),
+                "{tid} should preserve non-blocked blob hash"
+            );
+
+            let linked: Vec<String> = {
+                let mut stmt = db
+                    .conn()
+                    .prepare("SELECT blob_sha256 FROM moment_media WHERE moment_id = ?1")?;
+                let rows = stmt
+                    .query_map([mom_id], |r| r.get(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                rows
+            };
+            assert_eq!(linked, vec![keep_sha.clone()]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repair_article_urls_skips_unsigned_earlier_ref_and_repairs_from_later_ref() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(dir.path(), "owner")?;
+
+        let target_key = "mp:MzA=:100:1";
+        let unsigned_url = "https://mp.weixin.qq.com/s?__biz=MzA=&mid=100&idx=1&sn=abc";
+
+        // Message 1 mentions the target article WITHOUT chksm=, alongside another item WITH chksm=
+        // so its raw_json passes the coarse `contains("chksm=")` prefilter.
+        let xml_first_unsigned = r#"<msg><appmsg><mmreader><category>
+            <item><title>Target</title><url>https://mp.weixin.qq.com/s?__biz=MzA=&amp;mid=100&amp;idx=1&amp;sn=abc&amp;scene=0</url></item>
+            <item><title>Other</title><url>https://mp.weixin.qq.com/s?__biz=MzA=&amp;mid=100&amp;idx=2&amp;sn=def&amp;chksm=other111</url></item>
+        </category></mmreader></appmsg></msg>"#;
+        // Message 2 shares the target article WITH chksm=.
+        let xml_second_signed = r#"<msg><appmsg>
+            <title>Target</title>
+            <url>https://mp.weixin.qq.com/s?__biz=MzA=&amp;mid=100&amp;idx=1&amp;sn=abc&amp;chksm=good999</url>
+        </appmsg></msg>"#;
+
+        let make_msg = |id: i64, xml: &str| {
+            IngestRecord::Message(MessageInput {
+                msg_key: format!("srv:room:{id}"),
+                source_key: None,
+                room_id: "room".into(),
+                sender: "alice".into(),
+                server_id: Some(id),
+                msg_type: 49,
+                sub_type: 5,
+                sent_ts: id * 100,
+                sort_seq: id,
+                outgoing: false,
+                recalled: false,
+                text: String::new(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: serde_json::json!({"content": xml}).to_string(),
+                attachments: Vec::new(),
+            })
+        };
+
+        db.ingest_batch(&[
+            make_msg(1, xml_first_unsigned),
+            make_msg(2, xml_second_signed),
+            IngestRecord::Article(ArticleInput {
+                canonical_key: target_key.into(),
+                publisher_id: "gh_test".into(),
+                publisher_name: None,
+                title: Some("Target".into()),
+                author: None,
+                published_ts: None,
+                canonical_url: unsigned_url.into(),
+                capture_state: "failed".into(),
+                html_sha256: None,
+                body_text: String::new(),
+                assets: BTreeMap::new(),
+                force: false,
+                ref_msg_key: Some("srv:room:1".into()),
+                ref_item_index: 0,
+            }),
+            IngestRecord::Article(ArticleInput {
+                canonical_key: target_key.into(),
+                publisher_id: "gh_test".into(),
+                publisher_name: None,
+                title: Some("Target".into()),
+                author: None,
+                published_ts: None,
+                canonical_url: unsigned_url.into(),
+                capture_state: "failed".into(),
+                html_sha256: None,
+                body_text: String::new(),
+                assets: BTreeMap::new(),
+                force: false,
+                ref_msg_key: Some("srv:room:2".into()),
+                ref_item_index: 0,
+            }),
+        ])?;
+
+        assert_eq!(db.repair_article_urls()?, 1);
+        let (repaired_url, capture_state): (String, String) = db.conn().query_row(
+            "SELECT canonical_url, capture_state FROM articles WHERE canonical_key = ?1",
+            [target_key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert!(repaired_url.contains("chksm=good999"));
+        assert_eq!(capture_state, "pending");
+        assert_eq!(db.repair_article_urls()?, 0);
+        Ok(())
+    }
 }

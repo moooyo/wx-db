@@ -17,6 +17,7 @@ import {
   fmtShortDate,
   isPlayableVideo,
   navigate,
+  safeHttpUrl,
   stripLinkCardPrefix,
 } from '../../lib/api';
 import { useQuery } from '../../lib/query';
@@ -534,15 +535,19 @@ export function RoomMediaDrawer({
                 {g.list.map((it, idx) => {
                   const key = `${it.message_id}-${it.filename || it.link_title || idx}`;
                   const isArticleLink = infoTab === 'link' && Boolean(it.article_id);
-                  const isExternalLink = infoTab === 'link' && !it.article_id && Boolean(it.link_url);
+                  const safeLinkUrl =
+                    infoTab === 'link' && !it.article_id ? safeHttpUrl(it.link_url) : null;
+                  const isExternalLink = Boolean(safeLinkUrl);
                   const rawTitle = it.filename || stripLinkCardPrefix(it.link_title) || '链接';
                   const displayTitle =
                     infoTab === 'link' && !it.filename && rawTitle.includes(' — ')
                       ? rawTitle.slice(0, rawTitle.indexOf(' — ')).trim() || rawTitle
                       : rawTitle;
                   const linkHint = isExternalLink
-                    ? it.link_source || extractUrlHost(it.link_url)
-                    : '';
+                    ? it.link_source || extractUrlHost(safeLinkUrl)
+                    : infoTab === 'link'
+                      ? it.link_source || ''
+                      : '';
                   const inner = (
                     <>
                       {infoTab === 'link' ? (
@@ -576,12 +581,12 @@ export function RoomMediaDrawer({
                   if (isExternalLink || isArticleLink) {
                     return (
                       <div key={key} class="info-link-row">
-                        {isExternalLink && it.link_url ? (
+                        {safeLinkUrl ? (
                           <a
-                            href={it.link_url}
+                            href={safeLinkUrl}
                             target="_blank"
                             rel="noopener noreferrer"
-                            title={it.link_url}
+                            title={safeLinkUrl}
                             class="info-link-main"
                           >
                             {inner}

@@ -447,8 +447,8 @@ fn new_rebuild_directory(paths: &ArchivePaths) -> Result<(TempDir, File)> {
     let views = paths.views_dir();
     fs::create_dir_all(&views)?;
     let lease = try_rebuild_lease(&views)?.context("another index rebuild is running")?;
-    // Reclaim space before building: a killed process cannot drop its staging directory.
-    prune_inactive_generations(paths)?;
+    // Reclaim space before building: drop any retained previous generation or abandoned staging dir.
+    prune_inactive_generations(paths, None)?;
     let staging = tempfile::Builder::new()
         .prefix("tantivy-")
         .tempdir_in(&views)?;
@@ -456,13 +456,17 @@ fn new_rebuild_directory(paths: &ArchivePaths) -> Result<(TempDir, File)> {
 }
 
 /// The caller owns both the archive writer and the rebuild lease.
-fn prune_inactive_generations(paths: &ArchivePaths) -> Result<()> {
+///
+/// When `retain` is `Some`, that generation is preserved alongside the active one so concurrent
+/// readers that resolved the old symlink target right before the swap can finish opening it.
+fn prune_inactive_generations(paths: &ArchivePaths, retain: Option<&Path>) -> Result<()> {
     let views = fs::canonicalize(paths.views_dir())?;
     let active = match fs::canonicalize(paths.tantivy_link()) {
         Ok(active) => Some(active),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => return Err(err).context("failed to resolve the active search generation"),
     };
+    let retain = retain.and_then(|p| fs::canonicalize(p).ok());
     for entry in fs::read_dir(views)? {
         let entry = entry?;
         let path = entry.path();
@@ -471,6 +475,9 @@ fn prune_inactive_generations(paths: &ArchivePaths) -> Result<()> {
             && !active
                 .as_ref()
                 .is_some_and(|active| active.starts_with(&path))
+            && !retain
+                .as_ref()
+                .is_some_and(|retain| retain.starts_with(&path))
         {
             fs::remove_dir_all(&path).with_context(|| {
                 format!("failed to remove search generation {}", path.display())
@@ -571,6 +578,11 @@ fn publish_rebuild(
     messages_indexed: u64,
 ) -> Result<RebuildReport> {
     let (articles_indexed, moments_indexed) = db.rebuild_sqlite_fts()?;
+    let previous = match fs::canonicalize(db.paths().tantivy_link()) {
+        Ok(prev) => Some(prev),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err).context("failed to resolve previous search generation"),
+    };
     let name = staging.path().file_name().expect("staging directory name");
     atomic_swap_symlink(&db.paths().tantivy_link(), Path::new(name))?;
     // The generation is live. Keep it even if acknowledging the queues fails.
@@ -581,8 +593,10 @@ fn publish_rebuild(
     clear_rebuild_tracking(&tx)?;
     tx.commit()?;
 
-    // Publication succeeded even if retiring the old directory needs to be retried.
-    if let Err(err) = prune_inactive_generations(db.paths()) {
+    // Publication succeeded even if retiring older directories needs to be retried.
+    // Retain the just-replaced generation so readers that resolved the symlink before the swap
+    // can finish opening it; the next rebuild's staging setup will reclaim it.
+    if let Err(err) = prune_inactive_generations(db.paths(), previous.as_deref()) {
         eprintln!("[rebuild] could not retire inactive search generations: {err:#}");
     }
     Ok(RebuildReport {
@@ -2125,6 +2139,7 @@ fn atomic_swap_symlink(link: &Path, target: &Path) -> Result<()> {
         let _ = fs::remove_file(&tmp_link);
         std::os::unix::fs::symlink(target, &tmp_link)?;
         fs::rename(&tmp_link, link)?;
+        File::open(parent)?.sync_all()?;
         Ok(())
     }
     #[cfg(not(unix))]
@@ -2498,6 +2513,39 @@ mod tests {
             },
         )?;
         assert_eq!(res.total, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn publish_rebuild_retains_superseded_generation_until_next_rebuild() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(dir.path(), "owner")?;
+        db.ingest_batch(&[message(1, "generation_probe")])?;
+        sync_dirty(&db)?;
+        let gen1 = fs::canonicalize(resolve_active_dir(db.paths())?)?;
+
+        let stage = rebuild_begin(&db)?.stage()?;
+        // Simulate an older stale generation created before publication.
+        let stale = db.paths().views_dir().join("tantivy-stale-old");
+        fs::create_dir_all(&stale)?;
+
+        rebuild_finalize_commit(&db, stage)?;
+        let gen2 = fs::canonicalize(resolve_active_dir(db.paths())?)?;
+        assert_ne!(gen1, gen2);
+        // The older stale generation is removed, while the just-superseded generation stays openable
+        // for concurrent readers that resolved the symlink right before the swap.
+        assert!(!stale.exists());
+        assert!(gen1.is_dir());
+        let old_reader = LexicalReadOnly::open(&gen1.join("messages"), &db.meta().archive_uid)?;
+        assert_eq!(old_reader.num_docs(), 1);
+        drop(old_reader);
+
+        // The next rebuild reclaims the retained superseded generation before staging.
+        let next = rebuild_begin(&db)?;
+        assert!(!gen1.exists());
+        assert!(gen2.is_dir());
+        rebuild_finalize_commit(&db, next.stage()?)?;
+        assert!(gen2.is_dir());
         Ok(())
     }
 }

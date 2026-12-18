@@ -181,10 +181,13 @@ impl WalPages {
         }
     }
 
-    /// Re-read the WAL generation on the next poll.
+    /// Re-read the WAL generation and base pages cleanly on the next poll.
     pub(super) fn reset_poll(&mut self) {
         self.db_stamp = None;
         self.wal_stamp = None;
+        self.wal_file = None;
+        self.page_cache.clear();
+        self.page_cache_clock = 0;
         self.wal_cursor.1.reset();
     }
 

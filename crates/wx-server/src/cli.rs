@@ -122,8 +122,9 @@ pub enum ServerCmd {
         /// Retry previously `empty` blobs recorded with a different (or NULL) model than `--model`.
         #[arg(long, conflicts_with = "force")]
         retry_stale_empty: bool,
-        #[arg(long, default_value_t = DEFAULT_OCR_MIN_BYTES as u64)]
-        min_bytes: u64,
+        /// Minimum blob size in bytes (defaults to 10240 for `ocr`, 0 for `transcript`).
+        #[arg(long)]
+        min_bytes: Option<u64>,
         /// Number of concurrent decode + inference requests (1..=32).
         #[arg(short = 'j', long, default_value_t = 4)]
         concurrency: usize,
@@ -499,6 +500,13 @@ pub async fn dispatch(root: &Path, cmd: ServerCmd) -> Result<()> {
             concurrency,
             no_index,
         } => {
+            let min_bytes = min_bytes.unwrap_or_else(|| {
+                if kind == "ocr" {
+                    DEFAULT_OCR_MIN_BYTES as u64
+                } else {
+                    0
+                }
+            });
             let opts = EnrichOptions {
                 kind,
                 cmd,

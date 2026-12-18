@@ -20,7 +20,7 @@ pub const SCHEMA_VERSION: i64 = 1;
 
 /// Default minimum blob size (10 KiB) eligible for automatic chat-image OCR and coverage metrics.
 pub const DEFAULT_OCR_MIN_BYTES: i64 = 10_240;
-const EXTENSIONS_VERSION: i64 = 11;
+const EXTENSIONS_VERSION: i64 = 12;
 const STALE_INCOMING_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
 mod cold;
@@ -35,7 +35,10 @@ mod tests;
 pub use cold::{export_cold_year, ColdTimeline, ColdYearReport, TimelineKey, TimelinePage};
 pub use types::*;
 pub use upserts::{is_group_room_id, parse_message_meta_rich};
-use schema::{ensure_extensions, INDEX_APPEND_SCHEMA, INDEX_REBUILD_SCHEMA, SCHEMA};
+use schema::{
+    ensure_extensions, EMOTICON_FETCH_STATE_SCHEMA, INDEX_APPEND_SCHEMA, INDEX_REBUILD_SCHEMA,
+    SCHEMA,
+};
 use upserts::*;
 
 pub use wx_protocol::wire::now_ms;
@@ -181,6 +184,7 @@ impl ArchiveDb {
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(INDEX_APPEND_SCHEMA)?;
         conn.execute_batch(INDEX_REBUILD_SCHEMA)?;
+        conn.execute_batch(EMOTICON_FETCH_STATE_SCHEMA)?;
         conn.pragma_update(None, "user_version", EXTENSIONS_VERSION)?;
 
         let meta = ArchiveMeta {
@@ -597,7 +601,7 @@ impl ArchiveDb {
                         stats.skipped_blocklisted += 1;
                         continue;
                     }
-                    upsert_moment_tx(&tx, m, now)?;
+                    upsert_moment_tx(&tx, m, &blocked_blobs, now)?;
                     stats.moments_upserted += 1;
                 }
                 IngestRecord::Transfer(t) => {
@@ -979,7 +983,8 @@ impl ArchiveDb {
         })
     }
 
-    /// Delete a blob's physical bytes while keeping message text; marks `blobs.status = 'purged'`.
+    /// Delete a blob's physical bytes and derived OCR/transcript text while keeping message text;
+    /// marks `blobs.status = 'purged'` and enqueues referencing messages for search re-indexing.
     pub fn purge_blob(
         &mut self,
         sha256: &str,
@@ -990,10 +995,35 @@ impl ArchiveDb {
         let now = now_ms();
         let tx = self.conn.transaction()?;
         let changed = tx.execute(
-            "UPDATE blobs SET status = 'purged', purged_ms = ?1, purge_reason = ?2 WHERE sha256 = ?3",
+            "UPDATE blobs SET
+               status = 'purged',
+               purged_ms = ?1,
+               purge_reason = ?2,
+               ocr_text = NULL,
+               transcript_text = NULL,
+               transcript_segments_json = NULL,
+               enrich_model = NULL
+             WHERE sha256 = ?3",
             params![now, reason, sha256],
         )?;
         ensure!(changed == 1, "blob {sha256} not found in archive.db");
+        tx.execute(
+            "INSERT INTO index_dirty (entity_kind, entity_id, op)
+             SELECT DISTINCT 'message', a.message_id, 'upsert'
+             FROM message_attachments a
+             WHERE a.blob_sha256 = ?1 OR a.thumb_sha256 = ?1
+             ON CONFLICT(entity_kind, entity_id) DO UPDATE SET op = excluded.op
+             WHERE index_dirty.op IS NOT excluded.op",
+            [sha256],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO index_rebuild_changes (message_id)
+             SELECT DISTINCT a.message_id
+             FROM message_attachments a
+             JOIN index_rebuild r ON r.singleton = 1 AND a.message_id <= r.through
+             WHERE a.blob_sha256 = ?1 OR a.thumb_sha256 = ?1",
+            [sha256],
+        )?;
         if block_rescan {
             insert_blocklist_tx(&tx, "blob", sha256, now)?;
         }

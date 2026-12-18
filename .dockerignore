@@ -3,6 +3,9 @@
 target/
 tests/
 macos/
+node_modules/
+**/node_modules/
+web/dist/
 .env
 .env.*
 *.key

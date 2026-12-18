@@ -422,6 +422,10 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
     .await?;
     assert_eq!(blocked_em.downloaded, 0);
     assert_eq!(blocked_em.failed, 1);
+    assert_eq!(blocked_em.remaining, 0);
+
+    // Clear the backoff recorded by the blocked attempt before retrying with private IPs allowed.
+    db.conn().execute("DELETE FROM emoticon_fetch_state", [])?;
 
     // Fetch pending emoticon original from local mock CDN into `objects/` when allow_private_ips is enabled.
     let em_rep = em_fetch::fetch_pending(
@@ -467,6 +471,7 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
         true,
     )?;
     assert_eq!(imp.capture_state, "complete");
+    assert!(imp.article_id > 0);
 
     // 3. Run decoupled HTTP OCR enrichment (`min_bytes = 1` for tiny 2x2 test PNG).
     let er = enrich::run_enrich(

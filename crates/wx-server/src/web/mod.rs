@@ -111,6 +111,21 @@ impl std::ops::Deref for ContactDisplayRef {
 type CachedMediaSenders = (i64, i64, Arc<crate::db::RoomMediaSendersPage>);
 type WriteJob = Box<dyn FnOnce(std::result::Result<&mut ArchiveDb, &str>) + Send + 'static>;
 
+enum WriteCmd {
+    Run(WriteJob),
+    Shutdown,
+}
+
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
 /// Configuration for building the `wx-db web` router.
 #[derive(Debug, Clone, Default)]
 pub struct WebConfig {
@@ -263,17 +278,22 @@ struct CachedTransfers {
 /// page cache and prepared statements) for the lifetime of the server daemon.
 #[derive(Clone)]
 struct WriteActor {
-    tx: std::sync::mpsc::SyncSender<WriteJob>,
+    tx: std::sync::mpsc::SyncSender<WriteCmd>,
+    handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
 }
 
 impl WriteActor {
     fn spawn(root: PathBuf) -> Result<Self> {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<WriteJob>(64);
-        std::thread::Builder::new()
+        let (tx, rx) = std::sync::mpsc::sync_channel::<WriteCmd>(64);
+        let handle = std::thread::Builder::new()
             .name("wx-db-writer".into())
             .spawn(move || {
                 let mut db: Option<ArchiveDb> = None;
-                while let Ok(job) = rx.recv() {
+                while let Ok(cmd) = rx.recv() {
+                    let job = match cmd {
+                        WriteCmd::Run(job) => job,
+                        WriteCmd::Shutdown => break,
+                    };
                     if db.is_none() {
                         match ArchiveDb::open(&root) {
                             Ok(opened) => db = Some(opened),
@@ -290,7 +310,10 @@ impl WriteActor {
                 }
             })
             .context("failed to spawn wx-db Single-Writer Actor thread")?;
-        Ok(Self { tx })
+        Ok(Self {
+            tx,
+            handle: Arc::new(Mutex::new(Some(handle))),
+        })
     }
 
     async fn run<T, F>(&self, f: F) -> Result<T>
@@ -301,19 +324,46 @@ impl WriteActor {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<Result<T>>();
         let job: WriteJob = Box::new(move |db_res| {
             let out = match db_res {
-                Ok(db) => f(db),
+                Ok(db) => {
+                    let caught =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(db)));
+                    match caught {
+                        Ok(res) => res,
+                        Err(payload) => {
+                            if !db.conn().is_autocommit() {
+                                let _ = db.conn().execute_batch("ROLLBACK;");
+                            }
+                            let msg = panic_payload_message(payload);
+                            eprintln!("wx-db-writer job panicked (recovered): {msg}");
+                            Err(anyhow::anyhow!("write job panicked: {msg}"))
+                        }
+                    }
+                }
                 Err(msg) => Err(anyhow::anyhow!("failed to open archive for write: {msg}")),
             };
             let _ = reply_tx.send(out);
         });
         let tx = self.tx.clone();
-        tokio::task::spawn_blocking(move || tx.send(job))
+        tokio::task::spawn_blocking(move || tx.send(WriteCmd::Run(job)))
             .await
             .context("write enqueue task panicked")?
             .map_err(|_| anyhow::anyhow!("Single-Writer Actor thread exited unexpectedly"))?;
         reply_rx
             .await
             .context("Single-Writer Actor dropped reply channel")?
+    }
+
+    async fn shutdown(&self) {
+        let tx = self.tx.clone();
+        let _ = tokio::task::spawn_blocking(move || tx.send(WriteCmd::Shutdown)).await;
+        let handle = self
+            .handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(h) = handle {
+            let _ = tokio::task::spawn_blocking(move || h.join()).await;
+        }
     }
 }
 
@@ -865,14 +915,23 @@ pub fn build_router_with_tokens(
     )
 }
 
-/// Build the Axum router with explicit `WebConfig`.
-pub fn build_router_with_config(root: PathBuf, config: WebConfig) -> Result<Router> {
-    let (router, _state) = build_router_and_state(root, config)?;
-    Ok(router)
+struct ServerRuntime {
+    router: Router,
+    state: Arc<WebState>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    bg_handles: Vec<tokio::task::JoinHandle<()>>,
 }
 
-fn build_router_and_state(root: PathBuf, config: WebConfig) -> Result<(Router, Arc<WebState>)> {
+/// Build the Axum router with explicit `WebConfig`.
+pub fn build_router_with_config(root: PathBuf, config: WebConfig) -> Result<Router> {
+    let runtime = build_router_and_state(root, config)?;
+    Ok(runtime.router)
+}
+
+fn build_router_and_state(root: PathBuf, config: WebConfig) -> Result<ServerRuntime> {
     let state = WebState::open(root, config)?;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut bg_handles = Vec::new();
 
     // Warm complete sender/room ordinal lookup map, transfers cache, and status summary once in the
     // background so faceted searches, transfer queries, and /api/status stay sub-millisecond even
@@ -908,13 +967,23 @@ fn build_router_and_state(root: PathBuf, config: WebConfig) -> Result<(Router, A
     // deterministically without periodic external DB polling.
     if !state.search_flush_interval.is_zero() {
         let flusher = Arc::clone(&state);
-        tokio::spawn(async move {
+        let mut shutdown = shutdown_rx.clone();
+        bg_handles.push(tokio::spawn(async move {
             let tick_dur = Duration::from_secs(SEARCH_FLUSH_TICK_SECS)
                 .min(flusher.search_flush_interval.max(Duration::from_secs(1)));
             let mut tick = tokio::time::interval(tick_dur);
             tick.tick().await; // skip immediate first tick
             loop {
-                tick.tick().await;
+                if *shutdown.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    _ = tick.tick() => {}
+                }
+                if *shutdown.borrow() {
+                    break;
+                }
                 if flusher.dirty_pending.load(Ordering::Acquire) == 0 {
                     continue;
                 }
@@ -944,10 +1013,10 @@ fn build_router_and_state(root: PathBuf, config: WebConfig) -> Result<(Router, A
                     }
                 }
             }
-        });
+        }));
     }
 
-    spawn_background_maintenance(&state);
+    bg_handles.extend(spawn_background_maintenance(&state, shutdown_rx));
 
     let router = Router::new()
         .route("/", get(serve_index))
@@ -987,7 +1056,11 @@ fn build_router_and_state(root: PathBuf, config: WebConfig) -> Result<(Router, A
         .route("/api/articles/search", get(api_article_search))
         .route("/api/articles/{id}", get(api_article_read))
         .route("/api/articles/{id}/refetch", post(api_article_refetch))
-        .route("/api/articles/import-mhtml", post(api_article_import_mhtml))
+        .route(
+            "/api/articles/import-mhtml",
+            post(api_article_import_mhtml)
+                .layer(DefaultBodyLimit::max(crate::articles::mhtml::MAX_INPUT_BYTES)),
+        )
         .route("/api/moments", get(api_moments))
         .route("/api/moments/search", get(api_moments_search))
         .route("/api/moment-notifications", get(api_moment_notifications))
@@ -1074,7 +1147,12 @@ fn build_router_and_state(root: PathBuf, config: WebConfig) -> Result<(Router, A
         .layer(axum_mw::from_fn(security_headers_middleware))
         .layer(axum_mw::from_fn(slow_request_log_middleware))
         .with_state(Arc::clone(&state));
-    Ok((router, state))
+    Ok(ServerRuntime {
+        router,
+        state,
+        shutdown_tx,
+        bg_handles,
+    })
 }
 
 #[cfg(all(test, feature = "ts"))]
@@ -1194,7 +1272,12 @@ pub async fn serve(
 ) -> Result<()> {
     let api_auth_on = api_token.as_deref().is_some_and(|t| !t.trim().is_empty());
     let sync_auth_on = sync_token.as_deref().is_some_and(|t| !t.trim().is_empty());
-    let (app, state) = build_router_and_state(
+    let ServerRuntime {
+        router: app,
+        state,
+        shutdown_tx,
+        bg_handles,
+    } = build_router_and_state(
         root,
         WebConfig {
             api_token,
@@ -1219,6 +1302,20 @@ pub async fn serve(
         .with_graceful_shutdown(shutdown_signal())
         .await?;
 
+    // Signal background maintenance and coalesced search flush loops to stop and wait briefly.
+    let _ = shutdown_tx.send(true);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut timed_out = false;
+    for mut handle in bg_handles {
+        if tokio::time::timeout_at(deadline, &mut handle).await.is_err() {
+            handle.abort();
+            timed_out = true;
+        }
+    }
+    if timed_out {
+        eprintln!("wx-db web timed out waiting for background maintenance tasks to stop");
+    }
+
     // Drain any coalesced `index_dirty` rows on graceful shutdown so search catches up cleanly.
     if state.dirty_pending.load(Ordering::Acquire) > 0 {
         let st_flush = Arc::clone(&state);
@@ -1236,6 +1333,46 @@ pub async fn serve(
             _ => {}
         }
     }
+
+    state.write_actor.shutdown().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod write_actor_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn write_actor_survives_panicking_job_and_rolls_back_tx() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let _init = ArchiveDb::init(tmp.path(), "personal")?;
+        drop(_init);
+
+        let actor = WriteActor::spawn(tmp.path().to_path_buf())?;
+
+        // Open an explicit SQLite transaction and panic before committing.
+        let panic_res: Result<()> = actor
+            .run(|db| {
+                db.conn().execute_batch("BEGIN IMMEDIATE;")?;
+                panic!("simulated write actor panic");
+            })
+            .await;
+        let err = panic_res.expect_err("panicking job should return Err");
+        assert!(
+            err.to_string()
+                .contains("write job panicked: simulated write actor panic"),
+            "unexpected error: {err:#}"
+        );
+
+        // Writer thread stays alive and rolls back the interrupted transaction.
+        let autocommit = actor.run(|db| Ok(db.conn().is_autocommit())).await?;
+        assert!(
+            autocommit,
+            "open transaction should have been rolled back after panic"
+        );
+
+        actor.shutdown().await;
+        Ok(())
+    }
 }
 

@@ -454,6 +454,13 @@ CREATE TABLE index_rebuild_changes (
     message_id INTEGER PRIMARY KEY
 ) STRICT;";
 
+pub(super) const EMOTICON_FETCH_STATE_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS emoticon_fetch_state (
+    md5           TEXT PRIMARY KEY REFERENCES emoticons(md5) ON DELETE CASCADE,
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    next_retry_ms INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;";
+
 pub(super) fn ensure_extensions(conn: &mut Connection) -> Result<()> {
     let cur_ver: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if cur_ver >= EXTENSIONS_VERSION {
@@ -518,6 +525,12 @@ pub(super) fn ensure_extensions(conn: &mut Connection) -> Result<()> {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute_batch(INDEX_REBUILD_SCHEMA)?;
         tx.pragma_update(None, "user_version", 11)?;
+        tx.commit()?;
+    }
+    if cur_ver < 12 {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(EMOTICON_FETCH_STATE_SCHEMA)?;
+        tx.pragma_update(None, "user_version", 12)?;
         tx.commit()?;
     }
     Ok(())

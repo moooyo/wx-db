@@ -30,6 +30,7 @@ import {
   isPlayableVideo,
   navigate,
   parseJsonSafe,
+  safeHttpUrl,
   stripLinkCardPrefix,
 } from '../lib/api';
 import type {
@@ -521,7 +522,7 @@ export function RichMessageBody({
     if (rich?.kind === 'music' || (m.msg_type === 49 && m.sub_type === 3)) {
       const title = (rich?.kind === 'music' && rich.title) || m.text || '音乐';
       const artist = (rich?.kind === 'music' && rich.artist) || '音频分享';
-      const musicUrl = (rich?.kind === 'music' && rich.url) || m.link_url || null;
+      const musicUrl = safeHttpUrl((rich?.kind === 'music' && rich.url) || m.link_url);
       const musicSource = m.link_source || null;
       const musicCardProps: SheenCardProps = musicUrl
         ? {
@@ -683,7 +684,7 @@ export function RichMessageBody({
         ? ARTICLE_STATE_CHIP[single.capture_state] || { label: single.capture_state, cls: '' }
         : null;
       const linkRich = rich?.kind === 'link_card' ? rich : null;
-      const externalUrl = !single ? linkRich?.url || m.link_url || null : null;
+      const externalUrl = !single ? safeHttpUrl(linkRich?.url || m.link_url) : null;
       const isServiceNotice = !single && Boolean(linkRich?.is_service_notice);
       const cardTitle = single?.title || linkRich?.title || stripLinkCardPrefix(m.text) || '链接';
       const cardDigest = single?.digest || linkRich?.desc || '';

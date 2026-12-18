@@ -20,6 +20,19 @@ use crate::{
 type Aes128CbcDec = cbc::Decryptor<Aes128>;
 
 const MAX_REDIRECTS: usize = 5;
+const MAX_FETCH_ATTEMPTS: i64 = 5;
+const BACKOFF_SCHEDULE_MS: [i64; 5] = [
+    60 * 60 * 1000,           // 1h
+    4 * 60 * 60 * 1000,       // 4h
+    24 * 60 * 60 * 1000,      // 24h
+    7 * 24 * 60 * 60 * 1000,  // 7d
+    30 * 24 * 60 * 60 * 1000, // 30d
+];
+
+fn backoff_delay_ms(attempts: i64) -> i64 {
+    let idx = (attempts.saturating_sub(1).max(0) as usize).min(BACKOFF_SCHEDULE_MS.len() - 1);
+    BACKOFF_SCHEDULE_MS[idx]
+}
 
 #[derive(Debug, Clone)]
 pub struct EmoticonFetchPolicy {
@@ -123,41 +136,94 @@ struct PendingEmoticon {
 struct EmoticonFetchBatchOutcome {
     report: EmoticonFetchReport,
     db_updates: Vec<(String, String, u64, String)>,
+    failed_md5s: Vec<String>,
 }
 
 fn query_pending_emoticons(db: &ArchiveDb, limit: usize) -> Result<Vec<PendingEmoticon>> {
+    let now = crate::db::now_ms();
     let mut stmt = db.conn().prepare(
-        "SELECT md5, cdn_url, encrypt_url, aes_key, thumb_url
-         FROM emoticons
-         WHERE blob_sha256 IS NULL
-           AND (cdn_url IS NOT NULL OR encrypt_url IS NOT NULL OR thumb_url IS NOT NULL)
-         ORDER BY (cdn_url IS NOT NULL) DESC, updated_ms DESC
-         LIMIT ?1",
+        "SELECT e.md5, e.cdn_url, e.encrypt_url, e.aes_key, e.thumb_url
+         FROM emoticons e
+         LEFT JOIN emoticon_fetch_state efs ON efs.md5 = e.md5
+         WHERE e.blob_sha256 IS NULL
+           AND (e.cdn_url IS NOT NULL OR e.encrypt_url IS NOT NULL OR e.thumb_url IS NOT NULL)
+           AND (efs.next_retry_ms IS NULL OR (efs.attempts < ?2 AND efs.next_retry_ms <= ?1))
+         ORDER BY (e.cdn_url IS NOT NULL) DESC, e.updated_ms DESC
+         LIMIT ?3",
     )?;
     let out = stmt
-        .query_map([limit as i64], |r| {
-            Ok(PendingEmoticon {
-                md5: r.get(0)?,
-                cdn_url: r.get(1)?,
-                encrypt_url: r.get(2)?,
-                aes_key: r.get(3)?,
-                thumb_url: r.get(4)?,
-            })
-        })?
+        .query_map(
+            rusqlite::params![now, MAX_FETCH_ATTEMPTS, limit as i64],
+            |r| {
+                Ok(PendingEmoticon {
+                    md5: r.get(0)?,
+                    cdn_url: r.get(1)?,
+                    encrypt_url: r.get(2)?,
+                    aes_key: r.get(3)?,
+                    thumb_url: r.get(4)?,
+                })
+            },
+        )?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(out)
 }
 
 fn count_remaining_emoticons(db: &ArchiveDb) -> usize {
+    let now = crate::db::now_ms();
     db.conn()
         .query_row(
-            "SELECT COUNT(*) FROM emoticons
-             WHERE blob_sha256 IS NULL
-               AND (cdn_url IS NOT NULL OR encrypt_url IS NOT NULL OR thumb_url IS NOT NULL)",
-            [],
+            "SELECT COUNT(*) FROM emoticons e
+             LEFT JOIN emoticon_fetch_state efs ON efs.md5 = e.md5
+             WHERE e.blob_sha256 IS NULL
+               AND (e.cdn_url IS NOT NULL OR e.encrypt_url IS NOT NULL OR e.thumb_url IS NOT NULL)
+               AND (efs.next_retry_ms IS NULL OR (efs.attempts < ?2 AND efs.next_retry_ms <= ?1))",
+            rusqlite::params![now, MAX_FETCH_ATTEMPTS],
             |r| r.get::<_, i64>(0),
         )
         .unwrap_or(0) as usize
+}
+
+fn commit_emoticon_fetch_outcome(
+    db: &mut ArchiveDb,
+    db_updates: &[(String, String, u64, String)],
+    failed_md5s: &[String],
+) -> Result<()> {
+    if !db_updates.is_empty() {
+        db.set_emoticon_blobs_batch(db_updates)?;
+    }
+    if db_updates.is_empty() && failed_md5s.is_empty() {
+        return Ok(());
+    }
+    let now = crate::db::now_ms();
+    let tx = db.conn().unchecked_transaction()?;
+    if !db_updates.is_empty() {
+        let mut del = tx.prepare("DELETE FROM emoticon_fetch_state WHERE md5 = ?1")?;
+        for (md5, _, _, _) in db_updates {
+            del.execute([md5.to_ascii_lowercase()])?;
+        }
+    }
+    if !failed_md5s.is_empty() {
+        let mut get_attempts =
+            tx.prepare("SELECT attempts FROM emoticon_fetch_state WHERE md5 = ?1")?;
+        let mut upsert = tx.prepare(
+            "INSERT INTO emoticon_fetch_state (md5, attempts, next_retry_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(md5) DO UPDATE SET
+                 attempts = excluded.attempts,
+                 next_retry_ms = excluded.next_retry_ms",
+        )?;
+        for md5 in failed_md5s {
+            let md5_lc = md5.to_ascii_lowercase();
+            let prev: i64 = get_attempts
+                .query_row([&md5_lc], |r| r.get(0))
+                .unwrap_or(0);
+            let next_attempts = prev.saturating_add(1);
+            let next_retry_ms = now.saturating_add(backoff_delay_ms(next_attempts));
+            upsert.execute(rusqlite::params![md5_lc, next_attempts, next_retry_ms])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// Lock-free three-phase emoticon downloader:
@@ -191,9 +257,9 @@ where
 
     let mut outcome = execute_emoticon_fetch_batch(&paths, policy, candidates).await?;
 
-    if !outcome.db_updates.is_empty() {
+    if !outcome.db_updates.is_empty() || !outcome.failed_md5s.is_empty() {
         commit(Box::new(move |db| {
-            db.set_emoticon_blobs_batch(&outcome.db_updates)?;
+            commit_emoticon_fetch_outcome(db, &outcome.db_updates, &outcome.failed_md5s)?;
             outcome.report.remaining = count_remaining_emoticons(db);
             Ok(outcome.report)
         }))
@@ -211,7 +277,7 @@ where
 }
 
 /// 2. Polite HTTP downloads + batched object sync via `BatchSyncTracker` (zero `write.lock`).
-/// 3. Brief `write.lock` acquisition solely when committing newly downloaded blob bindings.
+/// 3. Brief `write.lock` acquisition solely when committing newly downloaded blob bindings or failure backoff.
 pub async fn fetch_pending_lock_free(
     root: &Path,
     policy: &EmoticonFetchPolicy,
@@ -243,8 +309,8 @@ pub async fn fetch_pending(
     let paths = db.paths().clone();
     let mut outcome = execute_emoticon_fetch_batch(&paths, policy, candidates).await?;
 
-    if !outcome.db_updates.is_empty() {
-        db.set_emoticon_blobs_batch(&outcome.db_updates)?;
+    if !outcome.db_updates.is_empty() || !outcome.failed_md5s.is_empty() {
+        commit_emoticon_fetch_outcome(db, &outcome.db_updates, &outcome.failed_md5s)?;
     }
 
     outcome.report.remaining = count_remaining_emoticons(db);
@@ -261,6 +327,7 @@ async fn execute_emoticon_fetch_batch(
 
     let mut report = EmoticonFetchReport::default();
     let mut db_updates: Vec<(String, String, u64, String)> = Vec::new();
+    let mut failed_md5s: Vec<String> = Vec::new();
     for (
         idx,
         PendingEmoticon {
@@ -321,6 +388,7 @@ async fn execute_emoticon_fetch_batch(
             db_updates.push((md5, sha, len, mime.to_string()));
             report.downloaded += 1;
         } else {
+            failed_md5s.push(md5);
             report.failed += 1;
         }
     }
@@ -336,7 +404,11 @@ async fn execute_emoticon_fetch_batch(
     .await
     .context("emoticon batch sync flush task panicked")??;
 
-    Ok(EmoticonFetchBatchOutcome { report, db_updates })
+    Ok(EmoticonFetchBatchOutcome {
+        report,
+        db_updates,
+        failed_md5s,
+    })
 }
 
 fn build_client(policy: &EmoticonFetchPolicy) -> Result<reqwest::Client> {
@@ -429,5 +501,132 @@ mod tests {
 
         let localhost = Url::parse("http://127.0.0.1:8788/ocr").unwrap();
         assert!(net_guard::validate_target_url(&localhost, &["127.0.0.1".into()], false).is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_emoticons_enter_backoff_and_do_not_starve_later_pending() -> Result<()> {
+        use axum::{http::StatusCode, routing::get, Router};
+
+        // Minimal PNG header sufficient for `sniff_image_mime`.
+        const FAKE_PNG: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00];
+
+        let fail_first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let fail_flag = Arc::clone(&fail_first);
+        let app = Router::new()
+            .route(
+                "/flaky",
+                get(move || {
+                    let flag = Arc::clone(&fail_flag);
+                    async move {
+                        if flag.load(std::sync::atomic::Ordering::Acquire) {
+                            (StatusCode::NOT_FOUND, Vec::<u8>::new())
+                        } else {
+                            (StatusCode::OK, FAKE_PNG.to_vec())
+                        }
+                    }
+                }),
+            )
+            .route("/ok", get(|| async { (StatusCode::OK, FAKE_PNG.to_vec()) }));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+
+        let dead_md5 = "11111111111111111111111111111111";
+        let good_md5 = "22222222222222222222222222222222";
+        db.ingest_batch(&[
+            crate::db::IngestRecord::Emoticon(crate::db::EmoticonInput {
+                md5: dead_md5.into(),
+                package_id: None,
+                caption: None,
+                emoticon_type: None,
+                blob_sha256: None,
+                cdn_url: Some(format!("http://{addr}/flaky")),
+                thumb_url: None,
+                encrypt_url: None,
+                aes_key: None,
+            }),
+            crate::db::IngestRecord::Emoticon(crate::db::EmoticonInput {
+                md5: good_md5.into(),
+                package_id: None,
+                caption: None,
+                emoticon_type: None,
+                blob_sha256: None,
+                cdn_url: Some(format!("http://{addr}/ok")),
+                thumb_url: None,
+                encrypt_url: None,
+                aes_key: None,
+            }),
+        ])?;
+        // Ensure `dead_md5` sorts ahead of `good_md5` by `updated_ms DESC`.
+        db.conn().execute(
+            "UPDATE emoticons SET updated_ms = 2000 WHERE md5 = ?1",
+            [dead_md5],
+        )?;
+        db.conn().execute(
+            "UPDATE emoticons SET updated_ms = 1000 WHERE md5 = ?1",
+            [good_md5],
+        )?;
+
+        let policy = EmoticonFetchPolicy {
+            allowed_hosts: vec!["127.0.0.1".into()],
+            allow_private_ips: true,
+            delay_ms: 0,
+            ..Default::default()
+        };
+
+        // Batch 1 (limit=1): attempts `dead_md5`, fails, enters backoff; `good_md5` remains eligible.
+        let r1 = fetch_pending(&mut db, &policy, 1).await?;
+        assert_eq!(r1.attempted, 1);
+        assert_eq!(r1.downloaded, 0);
+        assert_eq!(r1.failed, 1);
+        assert_eq!(r1.remaining, 1);
+
+        let (attempts, next_retry_ms): (i64, i64) = db.conn().query_row(
+            "SELECT attempts, next_retry_ms FROM emoticon_fetch_state WHERE md5 = ?1",
+            [dead_md5],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(attempts, 1);
+        assert!(next_retry_ms > crate::db::now_ms());
+
+        // Batch 2 (limit=1): skips `dead_md5` in backoff and downloads `good_md5`.
+        let r2 = fetch_pending(&mut db, &policy, 1).await?;
+        assert_eq!(r2.attempted, 1);
+        assert_eq!(r2.downloaded, 1);
+        assert_eq!(r2.failed, 0);
+        assert_eq!(r2.remaining, 0);
+
+        // Batch 3: nothing eligible while `dead_md5` is in backoff.
+        let r3 = fetch_pending(&mut db, &policy, 10).await?;
+        assert_eq!(r3.attempted, 0);
+        assert_eq!(r3.remaining, 0);
+
+        // Once backoff expires and the URL recovers, download succeeds and clears fetch state.
+        fail_first.store(false, std::sync::atomic::Ordering::Release);
+        db.conn().execute(
+            "UPDATE emoticon_fetch_state SET next_retry_ms = 0 WHERE md5 = ?1",
+            [dead_md5],
+        )?;
+        let r4 = fetch_pending(&mut db, &policy, 10).await?;
+        assert_eq!(r4.attempted, 1);
+        assert_eq!(r4.downloaded, 1);
+        assert_eq!(r4.failed, 0);
+        assert_eq!(r4.remaining, 0);
+
+        let state_rows: i64 = db.conn().query_row(
+            "SELECT COUNT(*) FROM emoticon_fetch_state WHERE md5 = ?1",
+            [dead_md5],
+            |r| r.get(0),
+        )?;
+        assert_eq!(state_rows, 0);
+
+        server.abort();
+        Ok(())
     }
 }

@@ -67,6 +67,7 @@ final class SyncManager {
     var watchGeneration: UInt64 = 0
     var watchStartTask: Task<Void, Never>?
     var watchRestartTask: Task<Void, Never>?
+    var stoppingWatcherTask: Task<Void, Never>?
     var isTerminating: Bool = false
     var lastStatusRefreshDate: Date = .distantPast
     var lastCatchupSyncMs: Int64 = 0
@@ -369,7 +370,7 @@ final class SyncManager {
         config.save()
         hasSavedConfigFile = true
         appendLog(enabled ? "已开启定期兜底同步" : "已暂停定期兜底同步", level: .info, module: "sync")
-        if config.realtimeEnabled && (activeWatcher != nil || watchStartTask != nil) {
+        if config.realtimeEnabled && (activeWatcher != nil || watchStartTask != nil || watchRestartTask != nil) {
             restartRealtimeWatcher()
         } else {
             scheduleNextSync()

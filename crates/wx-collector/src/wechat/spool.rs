@@ -25,6 +25,7 @@ use std::{
 
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 use wx_protocol::{sha256_bytes, validate_sha256, ThumbUpgradeMatch, ThumbUpgradeQuery};
 
 pub use wx_protocol::sync_wire::{
@@ -33,8 +34,8 @@ pub use wx_protocol::sync_wire::{
 };
 
 use crate::wechat::{
-    lock_spool,
     realtime::{RealtimeEvent, RealtimeEventKind},
+    try_lock_deliver,
 };
 
 const MISSING_QUERY_CHUNK: usize = 2_000;
@@ -172,6 +173,9 @@ pub async fn execute_delivery_async(
 /// Tiered memory-first spool with automatic disk spillover.
 pub struct MemorySpool {
     cfg: MemorySpoolConfig,
+    /// Per-instance random tag so concurrent or restarted spools in the same process never
+    /// collide on outbox batch filenames without needing a lock.
+    spool_id: String,
     /// Pre-serialized `IngestRecord` JSON lines (serialized once in `push_event`, reused verbatim
     /// by both `ingest-stream` and `spill_to_disk`).
     records: Vec<Vec<u8>>,
@@ -193,8 +197,10 @@ pub struct MemorySpool {
 impl MemorySpool {
     pub fn new(cfg: MemorySpoolConfig) -> Self {
         let has_disk_spillover = disk_outbox_has_batches(&cfg.spool_dir);
+        let spool_id = Uuid::new_v4().to_string()[..8].to_string();
         Self {
             cfg,
+            spool_id,
             records: Vec::new(),
             blobs: HashMap::new(),
             mem_bytes: 0,
@@ -210,6 +216,12 @@ impl MemorySpool {
             recalls_captured_total: 0,
             last_error: None,
         }
+    }
+
+    /// Re-check `outbox/` on disk so batches spilled externally (e.g. by a failed background
+    /// catch-up sync) are always drained strictly before newer RAM batches once online.
+    pub fn refresh_disk_spillover(&mut self) {
+        self.has_disk_spillover = disk_outbox_has_batches(&self.cfg.spool_dir);
     }
 
     pub fn stats(&self) -> MemorySpoolStats {
@@ -461,13 +473,13 @@ impl MemorySpool {
     }
 
     /// Persist current RAM buffers into the standard `outbox/*.jsonl` + `staged/<xx>/<sha256>`
-    /// disk spool format under a brief `collect.lock`.
+    /// disk spool format without acquiring `collect.lock` or `deliver.lock` (atomic unique batch
+    /// filenames + content-addressed immutable staged blobs ensure lock-free safety on SIGTERM).
     pub fn spill_to_disk(&mut self, now_ms: i64) -> Result<()> {
         if self.records.is_empty() && self.blobs.is_empty() {
             return Ok(());
         }
         fs::create_dir_all(&self.cfg.spool_dir)?;
-        let _lock = lock_spool(&self.cfg.spool_dir)?;
         let outbox_dir = self.cfg.spool_dir.join("outbox");
         let staged_dir = self.cfg.spool_dir.join("staged");
         fs::create_dir_all(&outbox_dir)?;
@@ -496,9 +508,10 @@ impl MemorySpool {
 
         if !self.records.is_empty() {
             let batch_path = outbox_dir.join(format!(
-                "batch-{}-{}-{:06}.jsonl",
+                "batch-{}-{}-{}-{:06}.jsonl",
                 now_ms,
                 std::process::id(),
+                self.spool_id,
                 self.spills_total
             ));
             let mut tmp = tempfile::NamedTempFile::new_in(&outbox_dir)?;
@@ -511,7 +524,9 @@ impl MemorySpool {
                 writer.flush()?;
             }
             tmp.as_file().sync_all()?;
-            tmp.persist(&batch_path)?;
+            tmp.persist_noclobber(&batch_path)
+                .map_err(|e| e.error)
+                .with_context(|| format!("failed to persist batch {}", batch_path.display()))?;
             self.has_disk_spillover = true;
         }
 
@@ -1043,10 +1058,12 @@ impl HttpSyncTransport {
         Ok(())
     }
 
-    /// Native async version of [`upload_staged_dir`].
-    pub async fn upload_staged_dir_async(&self, staged_dir: &Path) -> Result<usize> {
+    async fn upload_staged_dir_tracked_async(
+        &self,
+        staged_dir: &Path,
+    ) -> Result<(usize, Vec<PathBuf>)> {
         if !staged_dir.is_dir() {
-            return Ok(0);
+            return Ok((0, Vec::new()));
         }
         let mut staged_files: Vec<(String, PathBuf, u64)> = Vec::new();
         for shard_ent in fs::read_dir(staged_dir)?.flatten() {
@@ -1069,7 +1086,7 @@ impl HttpSyncTransport {
             }
         }
         if staged_files.is_empty() {
-            return Ok(0);
+            return Ok((0, Vec::new()));
         }
         let all_shas: Vec<String> = staged_files.iter().map(|(s, _, _)| s.clone()).collect();
         let missing = self.check_missing_blobs_async(&all_shas).await?;
@@ -1085,6 +1102,13 @@ impl HttpSyncTransport {
             }
             uploaded += 1;
         }
+        let synced_paths = staged_files.into_iter().map(|(_, p, _)| p).collect();
+        Ok((uploaded, synced_paths))
+    }
+
+    /// Native async version of [`upload_staged_dir`].
+    pub async fn upload_staged_dir_async(&self, staged_dir: &Path) -> Result<usize> {
+        let (uploaded, _) = self.upload_staged_dir_tracked_async(staged_dir).await?;
         Ok(uploaded)
     }
 
@@ -1142,13 +1166,16 @@ impl HttpSyncTransport {
     }
 
     /// Native async drain of spilled `outbox/*.jsonl` + `staged/` files in chronological order.
+    /// Serializes concurrent drainers via a dedicated non-blocking `deliver.lock` (never holding
+    /// `collect.lock`) and only removes staged files already confirmed on the server so concurrent
+    /// lock-free `spill_to_disk` calls can never lose newly spilled batches or blobs.
     pub async fn deliver_disk_spool_async(&self, spool_dir: &Path) -> Result<usize> {
         let outbox_dir = spool_dir.join("outbox");
         let staged_dir = spool_dir.join("staged");
-        if !outbox_dir.is_dir() {
+        if !disk_outbox_has_batches(spool_dir) {
             return Ok(0);
         }
-        let _lock = lock_spool(spool_dir)?;
+        let _deliver_lock = try_lock_deliver(spool_dir)?;
         let mut batches: Vec<PathBuf> = fs::read_dir(&outbox_dir)?
             .filter_map(|e| e.ok().map(|x| x.path()))
             .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
@@ -1158,18 +1185,23 @@ impl HttpSyncTransport {
             return Ok(0);
         }
 
-        self.upload_staged_dir_async(&staged_dir).await?;
+        let (_, synced_blobs) = self.upload_staged_dir_tracked_async(&staged_dir).await?;
 
         let mut delivered = 0usize;
         for batch in &batches {
             self.post_jsonl_batch_file_async(batch).await?;
-            fs::remove_file(batch)?;
+            match fs::remove_file(batch) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
             delivered += 1;
         }
 
-        if staged_dir.is_dir() {
-            let _ = fs::remove_dir_all(&staged_dir);
-            let _ = fs::create_dir_all(&staged_dir);
+        // Remove only the exact staged blob files verified present on the server so any blob
+        // spilled concurrently while this HTTP drain was in flight stays intact for the next drain.
+        for path in synced_blobs {
+            let _ = fs::remove_file(path);
         }
 
         Ok(delivered)
@@ -1595,6 +1627,94 @@ mod tests {
         assert!(err.is_err());
         assert_eq!(hits2.load(Ordering::SeqCst), 1);
         let _ = srv2.await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_spill_only_never_blocks_while_collect_or_deliver_locks_are_held() -> Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let spool_dir = tmp.path().join("spool");
+        fs::create_dir_all(&spool_dir)?;
+
+        // Hold both `collect.lock` (simulating catch-up sync) and `deliver.lock` (simulating
+        // an in-flight disk spool upload).
+        let _collect_lock = crate::wechat::lock_spool(&spool_dir)?;
+        let deliver_lock = try_lock_deliver(&spool_dir)?;
+
+        let mut spool = MemorySpool::new(MemorySpoolConfig::new(&spool_dir));
+        let ev = sample_event(42, RealtimeEventKind::Recall, Some(b"recall-media"));
+        let expected_sha = ev.blobs[0].sha256.clone();
+        spool.push_event(ev, 10_000)?;
+
+        let started = std::time::Instant::now();
+        let outcome = spool.shutdown_spill_only(10_000)?;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "shutdown_spill_only must not block on collect.lock or deliver.lock"
+        );
+        assert!(outcome.spilled_to_disk);
+        assert_eq!(spool.stats().pending_records, 0);
+        assert!(disk_outbox_has_batches(&spool_dir));
+        assert!(spool_dir
+            .join("staged")
+            .join(&expected_sha[..2])
+            .join(&expected_sha)
+            .is_file());
+
+        // Concurrent delivery fails fast (non-blocking) while `deliver.lock` is held.
+        let tx = HttpSyncTransport::new("http://127.0.0.1:1", "tok")?;
+        let err = tx.deliver_disk_spool_async(&spool_dir).await;
+        assert!(err.is_err());
+        assert!(
+            err.unwrap_err()
+                .to_string()
+                .contains("disk spool delivery is already in progress"),
+            "expected non-blocking deliver.lock contention error"
+        );
+
+        drop(deliver_lock);
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_disk_spillover_detects_external_catchup_batch_and_drains_before_ram() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let spool_dir = tmp.path().join("spool");
+        let archive_dir = tmp.path().join("archive");
+        let mut transport = LocalDbTransport {
+            db: ArchiveDb::init(&archive_dir, "personal")?,
+            offline: false,
+            log: Vec::new(),
+        };
+
+        let mut cfg = MemorySpoolConfig::new(&spool_dir);
+        cfg.flush_interval_ms = 60_000;
+        let mut spool = MemorySpool::new(cfg);
+        assert!(!spool.stats().has_disk_spillover);
+
+        // Simulate a failed background catch-up sync writing an outbox batch externally.
+        let outbox = spool_dir.join("outbox");
+        fs::create_dir_all(&outbox)?;
+        let catchup_ev = sample_event(1, RealtimeEventKind::Message, None);
+        let mut line = serde_json::to_vec(&catchup_ev.record)?;
+        line.push(b'\n');
+        fs::write(outbox.join("batch-1000-catchup.jsonl"), &line)?;
+
+        // Buffer a newer RAM message while spool does not yet know about the disk spillover.
+        spool.push_event(sample_event(2, RealtimeEventKind::Message, None), 2_000)?;
+        assert!(!spool.stats().has_disk_spillover);
+
+        // Refreshing spillover notifies MemorySpool so the older disk batch drains first.
+        spool.refresh_disk_spillover();
+        assert!(spool.stats().has_disk_spillover);
+        assert!(spool.should_flush(2_000));
+
+        let outcome = spool.flush(&mut transport, 2_000, false)?;
+        assert_eq!(outcome.disk_batches_delivered, 1);
+        assert_eq!(outcome.mem_records_delivered, 1);
+        assert_eq!(transport.log, vec!["disk:1", "mem:1"]);
+        assert!(!spool.stats().has_disk_spillover);
         Ok(())
     }
 }

@@ -10,7 +10,14 @@ import {
   Aperture,
   Play,
 } from 'lucide-preact';
-import { apiJson, blobUrl, fmtFullDateTime, fmtShortDate, parseJsonSafe } from '../lib/api';
+import {
+  apiJson,
+  blobUrl,
+  fmtFullDateTime,
+  fmtShortDate,
+  parseJsonSafe,
+  safeHttpUrl,
+} from '../lib/api';
 import { useQuery } from '../lib/query';
 import type {
   LightboxMedia,
@@ -278,20 +285,35 @@ export function MomentsPage({
                       </div>
                     )}
 
-                    {(m.link_title || m.link_url) && (
-                      <a
-                        href={m.link_url || '#'}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        class="rich-card row sheen"
-                        style={{ maxWidth: '100%', marginTop: '10px' }}
-                      >
-                        <Link2 size={16} aria-hidden="true" />
-                        <span class="truncate" style={{ color: 'var(--ink)' }}>
-                          {m.link_title || m.link_url}
-                        </span>
-                      </a>
-                    )}
+                    {(m.link_title || m.link_url) &&
+                      (() => {
+                        const safeLinkUrl = safeHttpUrl(m.link_url);
+                        const label = m.link_title || m.link_url;
+                        return safeLinkUrl ? (
+                          <a
+                            href={safeLinkUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            class="rich-card row sheen"
+                            style={{ maxWidth: '100%', marginTop: '10px' }}
+                          >
+                            <Link2 size={16} aria-hidden="true" />
+                            <span class="truncate" style={{ color: 'var(--ink)' }}>
+                              {label}
+                            </span>
+                          </a>
+                        ) : (
+                          <div
+                            class="rich-card row"
+                            style={{ maxWidth: '100%', marginTop: '10px', cursor: 'default' }}
+                          >
+                            <Link2 size={16} aria-hidden="true" />
+                            <span class="truncate" style={{ color: 'var(--ink)' }}>
+                              {label}
+                            </span>
+                          </div>
+                        );
+                      })()}
 
                     {m.location && (
                       <div

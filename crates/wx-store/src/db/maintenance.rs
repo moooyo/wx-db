@@ -310,7 +310,7 @@ impl ArchiveDb {
         let mut repaired = 0usize;
         let mut seen = BTreeSet::new();
         for (art_id, ckey, _old_url, raw_json) in candidates {
-            if !seen.insert(art_id) {
+            if seen.contains(&art_id) {
                 continue;
             }
             let body = serde_json::from_str::<serde_json::Value>(&raw_json)
@@ -335,6 +335,7 @@ impl ArchiveDb {
                         "DELETE FROM article_fetch_state WHERE article_id = ?1",
                         [art_id],
                     )?;
+                    seen.insert(art_id);
                     repaired += 1;
                     break;
                 }

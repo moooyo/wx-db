@@ -683,18 +683,31 @@ def seed(root: str, bin_path: str) -> None:
         "UPDATE blobs SET transcript_text = ?, transcript_segments_json = ?, enrich_model = 'whisper-large-v3' WHERE sha256 = ?",
         (" ".join(s["text"] for s in segs2), json.dumps(segs2, ensure_ascii=False), wav2[0]),
     )
+    for msg_key, note, tags in [
+        ("srv:hike@chatroom:120", "AA 门票与大巴已结清", ["徒步", "财务", "2026"]),
+        ("srv:design@chatroom:302", "差旅装备发票归档", ["报销", "财务"]),
+    ]:
+        conn.execute("UPDATE messages SET note = ? WHERE msg_key = ?", (note, msg_key))
+        mrow = conn.execute("SELECT id FROM messages WHERE msg_key = ?", (msg_key,)).fetchone()
+        if mrow:
+            for tag in tags:
+                conn.execute(
+                    "INSERT OR IGNORE INTO entity_tags(entity_kind, entity_id, tag) VALUES('message', ?, ?)",
+                    (mrow[0], tag),
+                )
     conn.execute(
-        "UPDATE messages SET note = 'AA 门票与大巴已结清', tags_json = ? WHERE msg_key = 'srv:hike@chatroom:120'",
-        (json.dumps(["徒步", "财务", "2026"], ensure_ascii=False),),
+        "UPDATE articles SET note = ? WHERE canonical_key = 'mp:demo:trail-1'",
+        ("杭州最经典新手进阶线",),
     )
-    conn.execute(
-        "UPDATE messages SET note = '差旅装备发票归档', tags_json = ? WHERE msg_key = 'srv:design@chatroom:302'",
-        (json.dumps(["报销", "财务"], ensure_ascii=False),),
-    )
-    conn.execute(
-        "UPDATE articles SET note = '杭州最经典新手进阶线', tags_json = ? WHERE canonical_key = 'mp:demo:trail-1'",
-        (json.dumps(["徒步", "攻略"], ensure_ascii=False),),
-    )
+    trail1_row = conn.execute(
+        "SELECT id FROM articles WHERE canonical_key = 'mp:demo:trail-1'"
+    ).fetchone()
+    if trail1_row:
+        for tag in ["徒步", "攻略"]:
+            conn.execute(
+                "INSERT OR IGNORE INTO entity_tags(entity_kind, entity_id, tag) VALUES('article', ?, ?)",
+                (trail1_row[0], tag),
+            )
     # Link 3 articles to the gh_trail multi-article subscription digest push (srv:gh_trail:601)
     gh_digest_row = conn.execute(
         "SELECT id FROM messages WHERE msg_key = 'srv:gh_trail:601'"
@@ -707,8 +720,8 @@ def seed(root: str, bin_path: str) -> None:
             ).fetchone()
             if arow:
                 conn.execute(
-                    "INSERT OR IGNORE INTO article_refs(article_id, message_id, item_index) VALUES(?, ?, ?)",
-                    (arow[0], gh_msg_id, idx),
+                    "INSERT OR IGNORE INTO article_refs(article_id, message_id, item_index, room_id) VALUES(?, ?, ?, ?)",
+                    (arow[0], gh_msg_id, idx, "gh_trail"),
                 )
     now_ms = 1797370000000
     for name, q, flt, seen, offs in [

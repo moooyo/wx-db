@@ -690,9 +690,17 @@ impl RealtimeCollector {
         self.poll_media_shards(now, &mut events);
 
         // 4. Poll message_*.db-wal and biz_message_*.db-wal in exact commit order.
+        // If one shard hits a transient page-read / WAL-tear error, its poll state is reset
+        // without advancing cursors; keep any events already emitted by healthy shards so they
+        // are never dropped, and surface the error when this tick produced no events.
         let shard_names: Vec<String> = self.msg_shards.keys().cloned().collect();
+        let mut first_shard_err: Option<anyhow::Error> = None;
         for name in shard_names {
-            self.poll_message_shard(&name, now, &mut events)?;
+            if let Err(err) = self.poll_message_shard(&name, now, &mut events) {
+                if first_shard_err.is_none() {
+                    first_shard_err = Some(err);
+                }
+            }
         }
 
         // 5. Probe targeted pending media paths (O(pending) stat calls, zero recursive walks).
@@ -700,6 +708,12 @@ impl RealtimeCollector {
 
         // 6. Prune expired pending voice entries.
         self.pending_voices.retain(|_, v| v.expires_ms > now);
+
+        if events.is_empty() {
+            if let Some(err) = first_shard_err {
+                return Err(err);
+            }
+        }
 
         Ok(events)
     }
@@ -841,7 +855,17 @@ impl RealtimeCollector {
                 }
                 Err(err) => return Err(err),
             };
-            let id_to_name = Arc::new(load_name2id_from_reader(&mut reader, &mut self.md5_to_room));
+            let id_to_name = match load_name2id_from_reader(&mut reader, &mut self.md5_to_room) {
+                Ok(m) => Arc::new(m),
+                Err(err) if !initial => {
+                    eprintln!(
+                        "wx-db watch Name2Id load warning for {} (will retry): {err:#}",
+                        shard_path.display()
+                    );
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             let msg_tables: Vec<String> = reader
                 .schemas()
                 .keys()
@@ -1194,18 +1218,21 @@ impl RealtimeCollector {
                     let data_col = schema.col_index("voice_data");
 
                     let mut candidate_rows = Vec::new();
-                    if commit.checkpoint_reset && commit.changed_pages.is_empty() {
-                        if let Ok(rows) = r.read_rightmost_leaf_rows("VoiceInfo") {
-                            candidate_rows.extend(rows);
-                        }
-                    } else {
-                        for &pgno in &commit.changed_pages {
-                            if r.table_for_page(pgno) == Some("VoiceInfo") {
-                                if let Ok(rows) = r.read_leaf_page_rows(pgno, &schema) {
-                                    candidate_rows.extend(rows);
+                    let read_res: Result<()> = (|| {
+                        if commit.checkpoint_reset && commit.changed_pages.is_empty() {
+                            candidate_rows.extend(r.read_rightmost_leaf_rows("VoiceInfo")?);
+                        } else {
+                            for &pgno in &commit.changed_pages {
+                                if r.table_for_page(pgno) == Some("VoiceInfo") {
+                                    candidate_rows.extend(r.read_leaf_page_rows(pgno, &schema)?);
                                 }
                             }
                         }
+                        Ok(())
+                    })();
+                    if read_res.is_err() {
+                        r.reset_poll();
+                        break;
                     }
 
                     for row in candidate_rows {
@@ -1264,8 +1291,15 @@ impl RealtimeCollector {
                                 || st.reader.table_for_page(p) == Some("Name2Id")
                         });
                 if name2id_touched {
-                    st.id_to_name =
-                        Arc::new(load_name2id_from_reader(&mut st.reader, &mut self.md5_to_room));
+                    let id_to_name =
+                        match load_name2id_from_reader(&mut st.reader, &mut self.md5_to_room) {
+                            Ok(m) => m,
+                            Err(err) => {
+                                st.reader.reset_poll();
+                                return Err(err);
+                            }
+                        };
+                    st.id_to_name = Arc::new(id_to_name);
                 }
 
                 // Register any brand-new Msg_* tables created after startup.
@@ -1280,22 +1314,29 @@ impl RealtimeCollector {
                     st.tables.insert(nt, TableTrackState::default());
                 }
 
-                if commit.checkpoint_reset {
-                    // After a WAL checkpoint, scan all rows > high_water_local_id (key-pruned
-                    // B-tree range scan covering multi-page bursts) PLUS the rightmost leaf tail
-                    // to catch any in-place recalls that landed right before checkpoint.
-                    let table_entries: Vec<(String, i64)> = st
-                        .tables
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.high_water_local_id))
-                        .collect();
-                    for (tbl, hw) in table_entries {
-                        let Some(schema) = st.reader.schema(&tbl).cloned() else {
-                            continue;
-                        };
-                        let mut seen_ids = HashSet::new();
-                        if let Ok(rows) = st.reader.read_rows_after_rowid(&tbl, hw) {
-                            for row in rows {
+                let read_res: Result<()> = (|| {
+                    if commit.checkpoint_reset {
+                        // After a WAL checkpoint, scan all rows > high_water_local_id (key-pruned
+                        // B-tree range scan covering multi-page bursts) PLUS the rightmost leaf tail
+                        // to catch any in-place recalls that landed right before checkpoint.
+                        let table_entries: Vec<(String, i64)> = st
+                            .tables
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.high_water_local_id))
+                            .collect();
+                        for (tbl, hw) in table_entries {
+                            let Some(schema) = st.reader.schema(&tbl).cloned() else {
+                                continue;
+                            };
+                            let mut seen_ids = HashSet::new();
+                            for row in st.reader.read_rows_after_rowid(&tbl, hw)? {
+                                if seen_ids.insert(row.rowid) {
+                                    if let Some(parsed) = parse_msg_row(&row, &schema) {
+                                        batch_rows.push((tbl.clone(), parsed));
+                                    }
+                                }
+                            }
+                            for row in st.reader.read_rightmost_leaf_rows(&tbl)? {
                                 if seen_ids.insert(row.rowid) {
                                     if let Some(parsed) = parse_msg_row(&row, &schema) {
                                         batch_rows.push((tbl.clone(), parsed));
@@ -1303,37 +1344,33 @@ impl RealtimeCollector {
                                 }
                             }
                         }
-                        if let Ok(rows) = st.reader.read_rightmost_leaf_rows(&tbl) {
-                            for row in rows {
-                                if seen_ids.insert(row.rowid) {
-                                    if let Some(parsed) = parse_msg_row(&row, &schema) {
-                                        batch_rows.push((tbl.clone(), parsed));
-                                    }
+                    } else {
+                        let mut touched_leaf_pages: Vec<(String, u32)> = Vec::new();
+                        for &pgno in &commit.changed_pages {
+                            if let Some(tbl) = st.reader.table_for_page(pgno) {
+                                if tbl.starts_with("Msg_") {
+                                    touched_leaf_pages.push((tbl.to_string(), pgno));
                                 }
                             }
                         }
-                    }
-                } else {
-                    let mut touched_leaf_pages: Vec<(String, u32)> = Vec::new();
-                    for &pgno in &commit.changed_pages {
-                        if let Some(tbl) = st.reader.table_for_page(pgno) {
-                            if tbl.starts_with("Msg_") {
-                                touched_leaf_pages.push((tbl.to_string(), pgno));
-                            }
-                        }
-                    }
-                    for (tbl, pgno) in touched_leaf_pages {
-                        let Some(schema) = st.reader.schema(&tbl).cloned() else {
-                            continue;
-                        };
-                        if let Ok(rows) = st.reader.read_leaf_page_rows(pgno, &schema) {
-                            for row in rows {
+                        for (tbl, pgno) in touched_leaf_pages {
+                            let Some(schema) = st.reader.schema(&tbl).cloned() else {
+                                continue;
+                            };
+                            for row in st.reader.read_leaf_page_rows(pgno, &schema)? {
                                 if let Some(parsed) = parse_msg_row(&row, &schema) {
                                     batch_rows.push((tbl.clone(), parsed));
                                 }
                             }
                         }
                     }
+                    Ok(())
+                })();
+                if let Err(err) = read_res {
+                    // Abort this commit BEFORE advancing `high_water_local_id` or `confirmed_cursor`
+                    // and reset WAL poll state so the next tick retries cleanly.
+                    st.reader.reset_poll();
+                    return Err(err);
                 }
 
                 id_to_name_snapshot = Arc::clone(&st.id_to_name);
@@ -2149,23 +2186,21 @@ fn parse_msg_row(row: &TableRow, schema: &TableSchema) -> Option<RawMsgRow> {
 fn load_name2id_from_reader(
     reader: &mut WalDbReader,
     md5_to_room: &mut HashMap<String, String>,
-) -> HashMap<i64, String> {
+) -> Result<HashMap<i64, String>> {
     let mut id_to_name = HashMap::new();
     let Some(schema) = reader.schema("Name2Id").cloned() else {
-        return id_to_name;
+        return Ok(id_to_name);
     };
     let user_col = schema.col_index("user_name");
-    if let Ok(rows) = reader.read_table_rows("Name2Id") {
-        for r in rows {
-            if let Some(u) = r.get(user_col).and_then(SqlValue::as_str) {
-                if !u.is_empty() {
-                    md5_to_room.insert(md5_hex(u), u.to_string());
-                    id_to_name.insert(r.rowid, u.to_string());
-                }
+    for r in reader.read_table_rows("Name2Id")? {
+        if let Some(u) = r.get(user_col).and_then(SqlValue::as_str) {
+            if !u.is_empty() {
+                md5_to_room.insert(md5_hex(u), u.to_string());
+                id_to_name.insert(r.rowid, u.to_string());
             }
         }
     }
-    id_to_name
+    Ok(id_to_name)
 }
 
 fn parse_contact_name_row(
@@ -2875,6 +2910,143 @@ mod tests {
         let rooms = db.list_rooms(10)?;
         let r = rooms.iter().find(|r| r.room_id == room).expect("room exists");
         assert_eq!(r.title, "已归档");
+        Ok(())
+    }
+
+    #[test]
+    fn realtime_collector_preserves_cursors_and_recovers_after_transient_page_read_error(
+    ) -> Result<()> {
+        use crate::wechat::crypto::{create_reserved_sqlite_db, encrypt_page, PAGE_SIZE};
+
+        let tmp = tempfile::tempdir()?;
+        let wx_dir = tmp.path().join("wx");
+        let msg_dir = wx_dir.join("db_storage/message");
+        fs::create_dir_all(&msg_dir)?;
+
+        let room = "wxid_friend_tear";
+        let room_md5 = md5_hex(room);
+        let msg_tbl = format!("Msg_{room_md5}");
+
+        let plain_base = tmp.path().join("plain_base.db");
+        {
+            let c = create_reserved_sqlite_db(&plain_base)?;
+            c.execute_batch(&format!(
+                "CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);
+                 INSERT INTO Name2Id(rowid, user_name, is_session) VALUES (1, 'wxid_me', 0);
+                 INSERT INTO Name2Id(rowid, user_name, is_session) VALUES (2, '{room}', 1);
+                 CREATE TABLE \"{msg_tbl}\"(
+                   local_id INTEGER PRIMARY KEY,
+                   sort_seq INTEGER,
+                   server_id INTEGER,
+                   local_type INTEGER,
+                   create_time INTEGER,
+                   message_content TEXT,
+                   packed_info_data BLOB,
+                   status INTEGER,
+                   WCDB_CT_message_content INTEGER,
+                   real_sender_id INTEGER
+                 );
+                 INSERT INTO \"{msg_tbl}\" VALUES (1, 10, 1001, 1, 1700000001, 'seed', NULL, 3, 0, 2);"
+            ))?;
+        }
+
+        let big_body = "M".repeat(5_000);
+        let plain_after = tmp.path().join("plain_after.db");
+        fs::copy(&plain_base, &plain_after)?;
+        {
+            let c = Connection::open(&plain_after)?;
+            c.execute(
+                &format!(
+                    "INSERT INTO \"{msg_tbl}\" VALUES (2, 20, 1002, 1, 1700000002, ?1, NULL, 3, 0, 2)"
+                ),
+                rusqlite::params![big_body],
+            )?;
+            c.execute(
+                &format!(
+                    "INSERT INTO \"{msg_tbl}\" VALUES (3, 30, 1003, 1, 1700000003, 'after-overflow', NULL, 3, 0, 2)"
+                ),
+                [],
+            )?;
+        }
+
+        let raw_key = [0x55u8; 32];
+        let salt = [0x99u8; 16];
+        let iv = [0x77u8; 16];
+        let mut kc = DerivedKeyCache::default();
+        let (enc_key, mac_key) = kc.get_or_derive(&raw_key, &salt);
+
+        let encrypt_all = |plain: &[u8]| -> Result<Vec<u8>> {
+            let mut out = Vec::with_capacity(plain.len());
+            for (pno, page) in plain.as_chunks::<PAGE_SIZE>().0.iter().enumerate() {
+                out.extend_from_slice(&encrypt_page(
+                    &enc_key, &mac_key, &salt, &iv, pno as u32, page,
+                )?);
+            }
+            Ok(out)
+        };
+
+        let enc_base = encrypt_all(&fs::read(&plain_base)?)?;
+        let enc_after = encrypt_all(&fs::read(&plain_after)?)?;
+        assert!(
+            enc_after.len() > enc_base.len(),
+            "overflow row must allocate additional pages"
+        );
+
+        let db_path = msg_dir.join("message_0.db");
+        fs::write(&db_path, &enc_base)?;
+
+        let mut rt = RealtimeCollector::open(
+            RealtimeOptions {
+                wechat_dir: wx_dir.clone(),
+                wxid: "wxid_me".into(),
+                source_batch: Some("rt_tear".into()),
+                replay_since_ts: None,
+            },
+            raw_key,
+        )?;
+        assert_eq!(
+            rt.msg_shards["message_0.db"].tables[&msg_tbl].high_water_local_id,
+            1
+        );
+
+        // Simulate a concurrent checkpoint landing with a transiently torn encrypted overflow page
+        // for row 2 while the leaf page containing rows 1, 2, 3 is otherwise intact.
+        let total_pages = enc_after.len() / PAGE_SIZE;
+        let mut torn_after = enc_after.clone();
+        torn_after[(total_pages - 1) * PAGE_SIZE + 64] ^= 0xFF;
+        fs::write(&db_path, &torn_after)?;
+
+        let err = rt.poll_once();
+        assert!(
+            err.is_err(),
+            "poll_once must propagate transient overflow page-read error instead of advancing cursors"
+        );
+        assert_eq!(
+            rt.msg_shards["message_0.db"].tables[&msg_tbl].high_water_local_id,
+            1,
+            "high_water_local_id must not advance on page-read failure"
+        );
+        assert!(
+            rt.snapshot_confirmed_cursors().is_empty(),
+            "confirmed_cursor must not advance on page-read failure"
+        );
+
+        // Heal the torn page and retry: both the overflow message (row 2) and row 3 must recover.
+        fs::write(&db_path, &enc_after)?;
+        let recovered = rt.poll_once()?;
+        assert_eq!(recovered.len(), 2);
+        let texts: Vec<&str> = recovered
+            .iter()
+            .filter_map(|e| match &e.record {
+                IngestRecord::Message(m) => Some(m.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec![big_body.as_str(), "after-overflow"]);
+        assert_eq!(
+            rt.msg_shards["message_0.db"].tables[&msg_tbl].high_water_local_id,
+            3
+        );
         Ok(())
     }
 }

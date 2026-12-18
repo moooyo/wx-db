@@ -246,7 +246,12 @@ export interface ArticleDetailResponse {
 }
 
 export interface ArticleImportResponse {
-  article_id?: number;
+  article_id: number;
+  canonical_key: string;
+  capture_state: string;
+  container_sha256: string;
+  images_bound: number;
+  images_missing: number;
 }
 
 export interface LedgerAmount {
@@ -310,12 +315,25 @@ export interface LedgerIssuesResponse {
   parse_issues?: unknown[];
 }
 
+export interface StatementControlReport {
+  file_id: string;
+  declared_total_rows: number | null;
+  observed_total_rows: number;
+  unparseable_rows: number;
+  matches_control_totals: boolean;
+  discrepancies: string[];
+}
+
 export interface LedgerStatementRow {
   id: string | number;
-  filename: string | null;
   blob_sha256: string;
+  source?: string | null;
+  period_start?: number | null;
+  period_end?: number | null;
+  filename: string | null;
   imported_ms: number;
-  control?: { verified?: boolean } | null;
+  note?: string | null;
+  control: StatementControlReport | null;
 }
 
 export interface TransferCurrencySummary {

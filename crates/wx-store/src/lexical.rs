@@ -160,8 +160,11 @@ fn parse_rel_cursor(raw: &str) -> Result<(u32, i64, i64, u64)> {
     if parts.len() != 5 || parts[0] != "r" {
         bail!("invalid relevance cursor");
     }
+    if parts[1].len() != 8 || !parts[1].bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("invalid relevance cursor");
+    }
     Ok((
-        parts[1].parse::<u32>()?,
+        u32::from_str_radix(parts[1], 16)?,
         parts[2].parse::<i64>()?,
         parts[3].parse::<i64>()?,
         parts[4].parse::<u64>()?,
@@ -2620,5 +2623,100 @@ mod tests {
         let (hp, hu) = fts5_encode_passage(&huge);
         assert!(!hp.is_empty());
         assert!(!hu.is_empty());
+    }
+
+    #[test]
+    fn relevance_cursor_parses_hex_bits_and_paginates_without_overlap() {
+        // Direct round-trip for float bits with hex letters (0x3fc00000 == 1.5f32)
+        // and numeric-only hex digits (0x40000000 == 2.0f32, which differs from decimal 40_000_000).
+        let cur_hex = format!("r:{:08x}:100:2:3", 1.5_f32.to_bits());
+        assert_eq!(parse_rel_cursor(&cur_hex).unwrap(), (0x3fc0_0000, 100, 2, 3));
+
+        let cur_num = format!("r:{:08x}:200:4:5", 2.0_f32.to_bits());
+        assert_eq!(cur_num, "r:40000000:200:4:5");
+        assert_eq!(parse_rel_cursor(&cur_num).unwrap(), (0x4000_0000, 200, 4, 5));
+
+        assert!(parse_rel_cursor("r:3fc0:100:2:3").is_err());
+        assert!(parse_rel_cursor("r:+0000001:100:2:3").is_err());
+        assert!(parse_rel_cursor("r:zzzzzzzz:100:2:3").is_err());
+
+        // End-to-end relevance pagination across multiple pages.
+        let dir = TempDir::new().unwrap();
+        let mut lex = Lexical::open(dir.path(), "rel-cursor-epoch").unwrap();
+        let mut docs = Vec::new();
+        for i in 1..=12u64 {
+            let reps = ((i - 1) % 4) + 1;
+            let filler = "噪声".repeat((i as usize % 5) * 3);
+            let text = format!("{}{filler}", "星巴克 ".repeat(reps as usize));
+            docs.push(Document {
+                key: i,
+                version: 1,
+                room: 1,
+                sender: 10,
+                time: 1_700_000_000 + (i as i64) * 10,
+                order: i as i64,
+                has_image: false,
+                passages: vec![Passage {
+                    kind: "body".into(),
+                    text,
+                }],
+            });
+        }
+        lex.apply(&docs, &[], 1).unwrap();
+        drop(lex);
+
+        let ro = LexicalReadOnly::open(dir.path(), "rel-cursor-epoch").unwrap();
+        let all = ro
+            .search(&Query {
+                text: "星巴克".into(),
+                limit: 50,
+                relevance: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(all.total, 12);
+        assert_eq!(all.hits.len(), 12);
+
+        let page_query = Query {
+            text: "星巴克".into(),
+            limit: 3,
+            relevance: true,
+            ..Default::default()
+        };
+        let mut cursor: Option<String> = None;
+        let mut seen_keys = std::collections::HashSet::new();
+        let mut paginated_hits = Vec::new();
+        let mut saw_hex_letter_cursor = false;
+        loop {
+            let page = ro.search_cursor(&page_query, cursor.as_deref()).unwrap();
+            assert_eq!(page.total, 12);
+            for h in &page.hits {
+                assert!(
+                    seen_keys.insert(h.key),
+                    "duplicate key {} returned across relevance pages",
+                    h.key
+                );
+            }
+            paginated_hits.extend(page.hits);
+            if let Some(ref c) = page.next_cursor {
+                let score_hex = c.split(':').nth(1).unwrap();
+                assert_eq!(score_hex.len(), 8);
+                if score_hex
+                    .bytes()
+                    .any(|b| matches!(b, b'a'..=b'f' | b'A'..=b'F'))
+                {
+                    saw_hex_letter_cursor = true;
+                }
+            }
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert!(
+            saw_hex_letter_cursor,
+            "expected at least one BM25 score cursor containing hex letters a-f"
+        );
+        assert_eq!(paginated_hits, all.hits);
     }
 }

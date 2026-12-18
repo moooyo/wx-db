@@ -1570,7 +1570,58 @@ pub(super) fn merge_moment_media_json(old_json: Option<&str>, new_json: Option<&
         .or_else(|| Some(new_str.to_string()))
 }
 
-pub(super) fn upsert_moment_tx(tx: &Transaction<'_>, m: &MomentInput, now: i64) -> Result<i64> {
+fn filter_moment_media_json(
+    tx: &Transaction<'_>,
+    media_json: Option<&str>,
+    blocked_blobs: &BTreeSet<String>,
+) -> Result<Option<String>> {
+    let Some(raw) = media_json else {
+        return Ok(None);
+    };
+    let Ok(mut arr) = serde_json::from_str::<Vec<serde_json::Value>>(raw) else {
+        return Ok(Some(raw.to_string()));
+    };
+    let mut is_purged = tx.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM blobs WHERE sha256 = ?1 AND status = 'purged')",
+    )?;
+    let mut changed = false;
+    for item in &mut arr {
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
+        let blocked = obj
+            .get("blob_sha256")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|sha| {
+                if blocked_blobs.contains(sha) {
+                    Ok(true)
+                } else {
+                    is_purged.query_row([sha], |r| r.get::<_, bool>(0))
+                }
+            })
+            .transpose()?
+            .unwrap_or(false);
+        if blocked {
+            obj.remove("blob_sha256");
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(Some(raw.to_string()));
+    }
+    Ok(Some(
+        serde_json::to_string(&arr).unwrap_or_else(|_| raw.to_string()),
+    ))
+}
+
+pub(super) fn upsert_moment_tx(
+    tx: &Transaction<'_>,
+    m: &MomentInput,
+    blocked_blobs: &BTreeSet<String>,
+    now: i64,
+) -> Result<i64> {
+    let incoming_media = filter_moment_media_json(tx, m.media_json.as_deref(), blocked_blobs)?;
     type ExistingMoment = (
         i64,
         String,
@@ -1635,7 +1686,9 @@ pub(super) fn upsert_moment_tx(tx: &Transaction<'_>, m: &MomentInput, now: i64) 
         let new_loc = m.location.as_deref().or(old_loc.as_deref());
         let new_link_title = m.link_title.as_deref().or(old_link_title.as_deref());
         let new_link_url = m.link_url.as_deref().or(old_link_url.as_deref());
-        let new_media = merge_moment_media_json(old_media.as_deref(), m.media_json.as_deref());
+        let merged_media =
+            merge_moment_media_json(old_media.as_deref(), incoming_media.as_deref());
+        let new_media = filter_moment_media_json(tx, merged_media.as_deref(), blocked_blobs)?;
         let new_likes = m.likes_json.as_deref().or(old_likes.as_deref());
         let new_comments = m.comments_json.as_deref().or(old_comments.as_deref());
         let new_raw_xml = if !m.raw_xml.is_empty() {
@@ -1707,7 +1760,7 @@ pub(super) fn upsert_moment_tx(tx: &Transaction<'_>, m: &MomentInput, now: i64) 
                 m.location,
                 m.link_title,
                 m.link_url,
-                m.media_json,
+                incoming_media,
                 m.likes_json,
                 m.comments_json,
                 m.raw_xml,
@@ -1715,8 +1768,8 @@ pub(super) fn upsert_moment_tx(tx: &Transaction<'_>, m: &MomentInput, now: i64) 
             ])?;
         }
         let new_id = tx.last_insert_rowid();
-        if m.media_json.is_some() {
-            sync_moment_media_tx(tx, new_id, m.media_json.as_deref())?;
+        if incoming_media.is_some() {
+            sync_moment_media_tx(tx, new_id, incoming_media.as_deref())?;
         }
         (new_id, true)
     };
@@ -2275,7 +2328,9 @@ pub(super) fn sync_moment_media_tx(
     let items = media_json
         .and_then(|raw| serde_json::from_str::<Vec<serde_json::Value>>(raw).ok())
         .unwrap_or_default();
-    let mut exists = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM blobs WHERE sha256 = ?1)")?;
+    let mut exists = tx.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM blobs WHERE sha256 = ?1 AND status != 'purged')",
+    )?;
     let mut wanted = BTreeMap::new();
     for (idx, item) in items.iter().enumerate() {
         if let Some(sha) = item

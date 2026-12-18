@@ -651,7 +651,7 @@ pub async fn run_watch_session(
     let handle_catchup_done =
         |res: std::result::Result<CatchupTaskResult, tokio::task::JoinError>,
          done_now: i64,
-         mem_spool: &crate::wechat::spool::MemorySpool,
+         mem_spool: &mut crate::wechat::spool::MemorySpool,
          collector: &mut RealtimeCollector,
          pending_sync_replies: &mut Vec<SyncReply>,
          last_catchup_sync_ms: &mut Option<i64>,
@@ -688,6 +688,9 @@ pub async fn run_watch_session(
                     }
                 }
             }
+            // Refresh disk spillover state so batches spilled by a failed catch-up sync (or
+            // drained by a successful one) are reflected before the next RAM flush.
+            mem_spool.refresh_disk_spillover();
             if cfg.sync_interval_secs > 0 && has_persistent_spool {
                 *next_catchup_ms = Some(done_now.saturating_add(catchup_interval_ms));
             }
@@ -779,7 +782,7 @@ pub async fn run_watch_session(
                 handle_catchup_done(
                     handle.await,
                     now,
-                    &mem_spool,
+                    &mut mem_spool,
                     &mut collector,
                     &mut pending_sync_replies,
                     &mut last_catchup_sync_ms,
@@ -1100,7 +1103,7 @@ pub async fn run_watch_session(
                     handle_catchup_done(
                         res,
                         now_ms(),
-                        &mem_spool,
+                        &mut mem_spool,
                         &mut collector,
                         &mut pending_sync_replies,
                         &mut last_catchup_sync_ms,
@@ -1148,6 +1151,7 @@ pub async fn run_watch_session(
         if hit_max || stop_by_signal {
             if let Some((arc_delivery, handle)) = inflight.take() {
                 let shutdown_now = now_ms();
+                let abort_handle = handle.abort_handle();
                 match tokio::time::timeout(Duration::from_millis(1500), handle).await {
                     Ok(Ok(res)) => {
                         let delivery =
@@ -1155,6 +1159,9 @@ pub async fn run_watch_session(
                         let _ = mem_spool.complete_delivery(delivery, res, shutdown_now);
                     }
                     _ => {
+                        // Explicitly cancel the timed-out HTTP task so it stops immediately
+                        // and releases any delivery resources before we spill to disk.
+                        abort_handle.abort();
                         // In-flight delivery did not finish within shutdown grace:
                         // requeue it so `spill_to_disk` persists it idempotently.
                         mem_spool.requeue_delivery_ref(&arc_delivery, shutdown_now);

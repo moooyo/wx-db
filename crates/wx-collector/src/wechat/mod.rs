@@ -315,8 +315,12 @@ fn write_extracted_to_disk_spool(
     }
 
     let batch_file = if !extracted.records.is_empty() {
-        let batch_path =
-            outbox_dir.join(format!("batch-{}-{}.jsonl", now_ms(), std::process::id()));
+        let batch_path = outbox_dir.join(format!(
+            "batch-{}-{}-sync-{}.jsonl",
+            now_ms(),
+            std::process::id(),
+            &Uuid::new_v4().to_string()[..8],
+        ));
         let mut tmp = tempfile::NamedTempFile::new_in(&outbox_dir)?;
         {
             let mut writer = std::io::BufWriter::new(&mut tmp);
@@ -327,7 +331,9 @@ fn write_extracted_to_disk_spool(
             writer.flush()?;
         }
         tmp.as_file().sync_all()?;
-        tmp.persist(&batch_path)?;
+        tmp.persist_noclobber(&batch_path)
+            .map_err(|e| e.error)
+            .with_context(|| format!("failed to persist outbox batch {}", batch_path.display()))?;
         Some(batch_path.display().to_string())
     } else {
         None
@@ -449,50 +455,66 @@ pub fn sync_to_remote_with_transport(
     fs::create_dir_all(spool_dir)?;
 
     // Drain any previously spilled disk batches first to preserve chronological ordering.
-    // (`deliver_disk_spool` acquires `collect.lock` internally.)
+    // (`deliver_disk_spool` uses a dedicated non-blocking `deliver.lock`, never `collect.lock`.)
     let delivered = transport.deliver_disk_spool(spool_dir)?;
 
-    let _lock = lock_spool(spool_dir)?;
     let state_path = spool_dir.join("state.json");
-    let state_existed = state_path.exists();
-    let mut state = CollectorState::load(&state_path)?;
-    let prev_state = state.clone();
+    let (state_existed, prev_state, state, extracted) = {
+        let _lock = lock_spool(spool_dir)?;
+        let state_existed = state_path.exists();
+        let mut state = CollectorState::load(&state_path)?;
+        let prev_state = state.clone();
 
-    if since_ts.is_none() {
-        if let Some(rt_cursors) = realtime_cursors {
-            apply_realtime_cursors(&mut state, rt_cursors);
+        if since_ts.is_none() {
+            if let Some(rt_cursors) = realtime_cursors {
+                apply_realtime_cursors(&mut state, rt_cursors);
+            }
         }
-    }
 
-    let extracted = extract::extract_incremental_with_key_cache(
-        wechat_dir, wxid, raw_key, &mut state, since_ts, key_cache,
-    )?;
+        let extracted = extract::extract_incremental_with_key_cache(
+            wechat_dir, wxid, raw_key, &mut state, since_ts, key_cache,
+        )?;
+        if extracted.records.is_empty() {
+            state.save_if_dirty(&state_path, Some(&prev_state), state_existed)?;
+            return Ok(SyncReport {
+                collected: CollectReport {
+                    records_extracted: 0,
+                    blobs_staged: 0,
+                    shards_scanned: extracted.shards_scanned,
+                    shards_skipped: extracted.shards_skipped,
+                    batch_file: None,
+                },
+                batches_delivered: delivered,
+            });
+        }
+        (state_existed, prev_state, state, extracted)
+    };
     let records_extracted = extracted.records.len();
 
-    if extracted.records.is_empty() {
-        state.save_if_dirty(&state_path, Some(&prev_state), state_existed)?;
-        return Ok(SyncReport {
-            collected: CollectReport {
-                records_extracted: 0,
-                blobs_staged: 0,
-                shards_scanned: extracted.shards_scanned,
-                shards_skipped: extracted.shards_skipped,
-                batch_file: None,
-            },
-            batches_delivered: delivered,
-        });
-    }
-
-    // Online path: always deliver directly from RAM over HTTPS/2 (deduplicating blobs via
-    // `/api/sync/blobs/missing` and chunked-uploading any missing >16 MiB blobs directly from RAM).
-    // Only spill to local disk spool if remote delivery fails (offline / transient network error).
+    // Online path: always deliver directly from RAM over HTTPS/2 without holding `collect.lock`
+    // (deduplicating blobs via `/api/sync/blobs/missing` and chunked-uploading any missing >16 MiB
+    // blobs directly from RAM). Only spill to local disk spool if remote delivery fails.
     let mut records_json = Vec::with_capacity(extracted.records.len());
     for rec in &extracted.records {
         records_json.push(serde_json::to_vec(rec)?);
     }
+    let save_state = |updated: &CollectorState| -> Result<()> {
+        let _lock = lock_spool(spool_dir)?;
+        let now_existed = state_path.exists();
+        if now_existed {
+            let mut on_disk = CollectorState::load(&state_path)?;
+            if on_disk != prev_state {
+                let on_disk_before = on_disk.clone();
+                merge_collector_state_monotonic(&mut on_disk, updated);
+                return on_disk.save_if_dirty(&state_path, Some(&on_disk_before), true);
+            }
+        }
+        updated.save_if_dirty(&state_path, Some(&prev_state), state_existed || now_existed)
+    };
+
     match transport.deliver_memory_batch_raw(&extracted.staged_blobs, &records_json) {
         Ok(()) => {
-            state.save_if_dirty(&state_path, Some(&prev_state), state_existed)?;
+            save_state(&state)?;
             Ok(SyncReport {
                 collected: CollectReport {
                     records_extracted,
@@ -507,11 +529,61 @@ pub fn sync_to_remote_with_transport(
         Err(http_err) => {
             // Offline / transient network error: spill durably to disk spool so nothing is lost.
             let _ = write_extracted_to_disk_spool(spool_dir, &extracted)?;
-            state.save_if_dirty(&state_path, Some(&prev_state), state_existed)?;
+            save_state(&state)?;
             Err(http_err.context(
                 "HTTPS sync failed; persisted batch to local disk spool for retry",
             ))
         }
+    }
+}
+
+fn merge_collector_state_monotonic(on_disk: &mut CollectorState, updated: &CollectorState) {
+    for (k, v) in &updated.shard_stamps {
+        on_disk.shard_stamps.insert(k.clone(), v.clone());
+    }
+    for (k, cur) in &updated.cursors {
+        let entry = on_disk.cursors.entry(k.clone()).or_default();
+        if (cur.last_sort_seq, cur.last_local_id) > (entry.last_sort_seq, entry.last_local_id) {
+            entry.last_sort_seq = cur.last_sort_seq;
+            entry.last_local_id = cur.last_local_id;
+        }
+        if cur.max_local_id > entry.max_local_id {
+            entry.max_local_id = cur.max_local_id;
+        }
+    }
+    if updated.cached_xor_tail.is_some() {
+        on_disk.cached_xor_tail = updated.cached_xor_tail;
+    }
+    if let Some(ref tid) = updated.sns_last_tid {
+        if on_disk
+            .sns_last_tid
+            .as_deref()
+            .is_none_or(|cur| tid.as_str() > cur)
+        {
+            on_disk.sns_last_tid = Some(tid.clone());
+        }
+    }
+    if let Some(lid) = updated.sns_last_notif_local_id {
+        if on_disk
+            .sns_last_notif_local_id
+            .is_none_or(|cur| lid > cur)
+        {
+            on_disk.sns_last_notif_local_id = Some(lid);
+        }
+    }
+    if on_disk.pending_upgrades != updated.pending_upgrades {
+        let mut seen: std::collections::HashSet<(String, String)> = updated
+            .pending_upgrades
+            .iter()
+            .map(|u| (u.msg_key.clone(), u.slot.clone()))
+            .collect();
+        let mut merged = updated.pending_upgrades.clone();
+        for u in &on_disk.pending_upgrades {
+            if seen.insert((u.msg_key.clone(), u.slot.clone())) {
+                merged.push(u.clone());
+            }
+        }
+        on_disk.pending_upgrades = merged;
     }
 }
 
@@ -548,6 +620,21 @@ pub(crate) fn lock_spool(spool_dir: &Path) -> Result<File> {
         .open(spool_dir.join("collect.lock"))?;
     f.lock_exclusive()
         .context("another wx-db wechat sync/collect is already running")?;
+    Ok(f)
+}
+
+/// Non-blocking exclusive lock dedicated to draining disk-spilled `outbox/` batches.
+/// Kept separate from `collect.lock` and never acquired by `spill_to_disk` so shutdown
+/// spills can never deadlock behind an in-flight HTTPS upload.
+pub(crate) fn try_lock_deliver(spool_dir: &Path) -> Result<File> {
+    let f = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(spool_dir.join("deliver.lock"))?;
+    f.try_lock_exclusive()
+        .context("another wx-db disk spool delivery is already in progress")?;
     Ok(f)
 }
 

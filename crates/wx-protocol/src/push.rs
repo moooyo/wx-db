@@ -176,17 +176,23 @@ pub fn extract_push_articles(xml: &str) -> Vec<ExtractedPushItem> {
 
     let raw_items: Vec<RawItem> = if !nested.is_empty() {
         // Include outer head only if its normalized canonical_key differs from nested[0].
+        // When both refer to the same article, preserve outer's signed `chksm=` URL if nested[0] lacks it.
         let mut list = nested;
         if let Some(outer_url) = outer.url.as_deref() {
-            if let Some((okey, _, _)) = normalize_article_url(outer_url) {
-                let dup = list
+            if let Some((okey, _, ofetch)) = normalize_article_url(outer_url) {
+                let first_norm = list
                     .first()
                     .and_then(|n| n.url.as_deref())
-                    .and_then(normalize_article_url)
-                    .map(|(k, _, _)| k == okey)
-                    .unwrap_or(false);
-                if !dup {
-                    list.insert(0, outer);
+                    .and_then(normalize_article_url);
+                match first_norm {
+                    Some((k, _, nfetch)) if k == okey => {
+                        if ofetch.contains("chksm=") && !nfetch.contains("chksm=") {
+                            list[0].url = outer.url;
+                        }
+                    }
+                    _ => {
+                        list.insert(0, outer);
+                    }
                 }
             }
         }
@@ -267,7 +273,23 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].canonical_key, "mp:MzA=:100:1");
         assert!(items[0].fetch_url.contains("sn=abc"));
+        assert!(
+            items[0].fetch_url.contains("chksm=999"),
+            "outer signed chksm= URL must be preserved when nested[0] lacks chksm="
+        );
+        assert_eq!(items[0].pub_time, Some(1700000000));
         assert!(!items[0].canonical_url.contains("chksm"));
+        // When nested[0] already has chksm=, keep nested[0]'s own URL.
+        let xml_nested_signed = r#"<msg><appmsg>
+            <title>Head Title</title>
+            <url>https://mp.weixin.qq.com/s?__biz=MzA=&amp;mid=100&amp;idx=1&amp;sn=abc&amp;chksm=999</url>
+            <mmreader><category>
+                <item><title>Head Title</title><url>https://mp.weixin.qq.com/s?__biz=MzA=&amp;mid=100&amp;idx=1&amp;sn=abc&amp;chksm=111</url></item>
+            </category></mmreader>
+        </appmsg></msg>"#;
+        let signed_items = extract_push_articles(xml_nested_signed);
+        assert_eq!(signed_items.len(), 1);
+        assert!(signed_items[0].fetch_url.contains("chksm=111"));
         // Verify chksm is preserved in fetch_url when present on the item URL.
         let (_, _, fetch_with_chksm) = normalize_article_url(
             "http://mp.weixin.qq.com/s?__biz=MzA=&mid=100&idx=1&sn=abc&chksm=999&scene=0",

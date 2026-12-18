@@ -51,23 +51,10 @@ function isAbortError(err: unknown): boolean {
   return Boolean(err && typeof err === 'object' && (err as { name?: string }).name === 'AbortError');
 }
 
-function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(makeAbortError());
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(makeAbortError());
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      (err) => {
-        signal.removeEventListener('abort', onAbort);
-        reject(err);
-      }
-    );
-  });
+interface InflightEntry<T = unknown> {
+  promise: Promise<T>;
+  ctrl: AbortController;
+  waiters: number;
 }
 
 export type InvalidationTarget = string | ((key: string) => boolean);
@@ -79,7 +66,7 @@ export type InvalidationTarget = string | ((key: string) => boolean);
 export class QueryClient {
   private readonly maxEntries: number;
   private readonly entries = new Map<string, CacheEntry>();
-  private readonly inflight = new Map<string, Promise<unknown>>();
+  private readonly inflight = new Map<string, InflightEntry>();
   private readonly subscribers = new Map<string, Set<() => void>>();
 
   constructor(maxEntries = DEFAULT_MAX_ENTRIES) {
@@ -160,6 +147,7 @@ export class QueryClient {
   /** Clear all cached entries and inflight map (e.g., on logout). */
   clear(): void {
     this.entries.clear();
+    this.inflight.forEach((entry) => entry.ctrl.abort());
     this.inflight.clear();
   }
 
@@ -182,6 +170,50 @@ export class QueryClient {
     touched.forEach((k) => this.notify(k));
   }
 
+  private attachWaiter<T>(
+    key: string,
+    entry: InflightEntry<T>,
+    signal?: AbortSignal
+  ): Promise<T> {
+    if (signal?.aborted) {
+      return Promise.reject(makeAbortError());
+    }
+    entry.waiters += 1;
+    if (!signal) {
+      return entry.promise;
+    }
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        entry.waiters -= 1;
+        if (entry.waiters <= 0) {
+          if (this.inflight.get(key) === entry) {
+            this.inflight.delete(key);
+          }
+          entry.ctrl.abort();
+        }
+        reject(makeAbortError());
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      entry.promise.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          resolve(value);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          reject(err);
+        }
+      );
+    });
+  }
+
   fetch<T>(
     key: string,
     fetcher: (signal: AbortSignal) => Promise<T>,
@@ -195,41 +227,42 @@ export class QueryClient {
       }
     }
 
-    const existing = this.inflight.get(key) as Promise<T> | undefined;
-    if (existing) {
-      return raceWithSignal(existing, signal);
+    if (signal?.aborted) {
+      return Promise.reject(makeAbortError());
     }
 
-    // Use a dedicated controller for the shared promise so one aborted subscriber
-    // does not cancel an in-flight request awaited by another subscriber.
+    const existing = this.inflight.get(key) as InflightEntry<T> | undefined;
+    if (existing && !existing.ctrl.signal.aborted) {
+      return this.attachWaiter(key, existing, signal);
+    }
+
+    // Use a dedicated controller for the shared promise so one aborted caller
+    // only cancels the underlying fetch when all attached waiters have aborted.
     const sharedCtrl = new AbortController();
-    const promise = Promise.resolve()
+    const entry: InflightEntry<T> = {
+      promise: null as unknown as Promise<T>,
+      ctrl: sharedCtrl,
+      waiters: 0,
+    };
+    entry.promise = Promise.resolve()
       .then(() => fetcher(sharedCtrl.signal))
       .then((val) => {
-        this.prune();
-        this.entries.delete(key);
-        this.entries.set(key, { data: val, updatedAt: Date.now() });
-        this.notify(key);
+        if (!sharedCtrl.signal.aborted) {
+          this.prune();
+          this.entries.delete(key);
+          this.entries.set(key, { data: val, updatedAt: Date.now() });
+          this.notify(key);
+        }
         return val;
       })
       .finally(() => {
-        if (this.inflight.get(key) === promise) {
+        if (this.inflight.get(key) === entry) {
           this.inflight.delete(key);
         }
       });
 
-    this.inflight.set(key, promise);
-
-    if (!signal) return promise;
-    // If no other callers are subscribed, propagate abort to the underlying fetch.
-    const onSoloAbort = () => {
-      const subCount = this.subscribers.get(key)?.size ?? 0;
-      if (subCount <= 1) sharedCtrl.abort();
-    };
-    signal.addEventListener('abort', onSoloAbort, { once: true });
-    return raceWithSignal(promise, signal).finally(() => {
-      signal.removeEventListener('abort', onSoloAbort);
-    });
+    this.inflight.set(key, entry);
+    return this.attachWaiter(key, entry, signal);
   }
 
   prefetch<T>(

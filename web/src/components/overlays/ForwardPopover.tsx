@@ -7,14 +7,9 @@ import {
   Layers,
   FileText,
 } from 'lucide-preact';
-import { blobUrl, fmtBytes } from '../../lib/api';
+import { blobUrl, fmtBytes, safeHttpUrl } from '../../lib/api';
 import type { AnchorRect, AttachmentRow, ForwardItem, LightboxMedia } from '../../lib/ui-types';
 import { Popover } from './Primitives';
-
-function isSafeHttpUrl(url: string | undefined | null): url is string {
-  if (!url || typeof url !== 'string') return false;
-  return /^https?:\/\//i.test(url.trim());
-}
 
 function hostFromUrl(url: string): string {
   try {
@@ -72,7 +67,7 @@ export function ForwardPopover({
     (list || []).map((it, i) => {
       const isNested = (Array.isArray(it.items) && it.items.length > 0) || it.datatype === '17';
       const isLink = (it.datatype === '5' || Boolean(it.url)) && !isNested;
-      const safeUrl = isSafeHttpUrl(it.url) ? it.url.trim() : null;
+      const safeUrl = safeHttpUrl(it.url);
       const att = findAttForItem(it);
       const imageSha = att?.blob_sha256 || att?.thumb_sha256 || null;
 

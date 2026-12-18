@@ -29,6 +29,12 @@ import { ChatTimeline, type ChatTimelineHandle } from './chat/ChatTimeline';
 import { INFO_TABSETS, RoomMediaDrawer, type InfoTabValue } from './chat/RoomMediaDrawer';
 
 const ROOM_PAGE_SIZE = 60;
+const MSG_PAGE_SIZE = 50;
+const MSG_CONTEXT_HALF = Math.max(1, Math.floor(MSG_PAGE_SIZE / 2));
+
+function isAbortError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { name?: string }).name === 'AbortError');
+}
 
 function sortRoomsByPinnedAndLatest(list: RoomSummary[]): RoomSummary[] {
   return [...list].sort((a, b) => {
@@ -88,8 +94,9 @@ export function ChatPage({
   const loadingMoreRoomsRef = useRef(false);
   const loadingOlderRef = useRef(false);
   const loadingNewerRef = useRef(false);
-  const activeRoomIdRef = useRef(roomId);
-  activeRoomIdRef.current = roomId;
+  const timelineGenRef = useRef(0);
+  const olderAbortRef = useRef<AbortController | null>(null);
+  const newerAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     const t = setTimeout(() => setDebouncedFindQ(findQ.trim()), findQ ? 140 : 0);
@@ -162,26 +169,32 @@ export function ChatPage({
     if (!valid && infoTabs[0]) setInfoTab(infoTabs[0].value);
   }, [activeKind, infoTab, infoTabs]);
 
-  // Reset message-paging locks when switching rooms.
-  useEffect(() => {
-    loadingOlderRef.current = false;
-    loadingNewerRef.current = false;
-  }, [roomId]);
-
   // Load room messages whenever roomId, aroundId, or senderFilter changes (with AbortController).
   useEffect(() => {
+    const gen = ++timelineGenRef.current;
+    olderAbortRef.current?.abort();
+    olderAbortRef.current = null;
+    newerAbortRef.current?.abort();
+    newerAbortRef.current = null;
+    loadingOlderRef.current = false;
+    loadingNewerRef.current = false;
+    setLoadingOlder(false);
+
     if (!roomId) {
       setMessages([]);
       setLoadingMsgs(false);
+      setHasOlder(false);
+      setHasNewer(false);
       return;
     }
+
     const ctrl = new AbortController();
     setLoadingMsgs(true);
     setMessages([]);
     setHasOlder(false);
     setHasNewer(false);
 
-    const p = new URLSearchParams({ limit: '50' });
+    const p = new URLSearchParams({ limit: String(MSG_PAGE_SIZE) });
     if (senderFilter?.handle) p.set('sender', senderFilter.handle);
     if (aroundId) p.set('around', String(aroundId));
 
@@ -190,20 +203,44 @@ export function ChatPage({
       { signal: ctrl.signal }
     )
       .then((rows) => {
-        if (ctrl.signal.aborted) return;
+        if (ctrl.signal.aborted || gen !== timelineGenRef.current) return;
         const list = rows || [];
-        if (aroundId) setFlashId(Number(aroundId));
+        const anchorId = aroundId ? Number(aroundId) : null;
+        if (anchorId) setFlashId(anchorId);
         setMessages(list);
-        setHasOlder(list.length >= 20);
-        setHasNewer(Boolean(aroundId));
+        if (anchorId) {
+          if (senderFilter?.handle) {
+            setHasOlder(list.length > 0);
+            setHasNewer(list.length > 0);
+          } else {
+            const anchorIdx = list.findIndex((m) => m.id === anchorId);
+            if (anchorIdx >= 0) {
+              setHasOlder(anchorIdx >= MSG_CONTEXT_HALF);
+              setHasNewer(list.length - 1 - anchorIdx >= MSG_CONTEXT_HALF);
+            } else {
+              setHasOlder(list.length >= MSG_CONTEXT_HALF);
+              setHasNewer(list.length >= MSG_CONTEXT_HALF);
+            }
+          }
+        } else {
+          setHasOlder(list.length >= MSG_PAGE_SIZE);
+          setHasNewer(false);
+        }
         setLoadingMsgs(false);
       })
-      .catch(() => {
-        if (ctrl.signal.aborted) return;
+      .catch((err) => {
+        if (ctrl.signal.aborted || isAbortError(err) || gen !== timelineGenRef.current) return;
         setMessages([]);
         setLoadingMsgs(false);
+        showToast('加载消息失败', 'error');
       });
-    return () => ctrl.abort();
+    return () => {
+      ctrl.abort();
+      olderAbortRef.current?.abort();
+      olderAbortRef.current = null;
+      newerAbortRef.current?.abort();
+      newerAbortRef.current = null;
+    };
   }, [roomId, aroundId, senderFilter?.handle]);
 
   const loadMoreRooms = async () => {
@@ -246,12 +283,16 @@ export function ChatPage({
     if (loadingOlderRef.current || loadingOlder || !hasOlder || !roomId || messages.length === 0) {
       return;
     }
+    const gen = timelineGenRef.current;
     const reqRoom = roomId;
     const first = messages[0];
+    olderAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    olderAbortRef.current = ctrl;
     loadingOlderRef.current = true;
     setLoadingOlder(true);
     const p = new URLSearchParams({
-      limit: '50',
+      limit: String(MSG_PAGE_SIZE),
       before_ts: String(first.sent_ts),
       before_seq: String(first.sort_seq),
       before_id: String(first.id),
@@ -259,9 +300,10 @@ export function ChatPage({
     if (senderFilter?.handle) p.set('sender', senderFilter.handle);
     try {
       const older = await apiJson<WebMessageRow[]>(
-        `/api/rooms/${encodeURIComponent(reqRoom)}/messages?${p.toString()}`
+        `/api/rooms/${encodeURIComponent(reqRoom)}/messages?${p.toString()}`,
+        { signal: ctrl.signal }
       );
-      if (activeRoomIdRef.current !== reqRoom) return;
+      if (ctrl.signal.aborted || gen !== timelineGenRef.current) return;
       if (!older || older.length === 0) {
         setHasOlder(false);
       } else {
@@ -271,21 +313,31 @@ export function ChatPage({
           const uniqueOlder = older.filter((m) => !seen.has(m.id));
           return uniqueOlder.length ? [...uniqueOlder, ...prev] : prev;
         });
-        if (older.length < 50) setHasOlder(false);
+        if (older.length < MSG_PAGE_SIZE) setHasOlder(false);
       }
+    } catch (err) {
+      if (ctrl.signal.aborted || isAbortError(err) || gen !== timelineGenRef.current) return;
+      showToast('加载更早消息失败', 'error');
     } finally {
-      loadingOlderRef.current = false;
-      if (activeRoomIdRef.current === reqRoom) setLoadingOlder(false);
+      if (olderAbortRef.current === ctrl) olderAbortRef.current = null;
+      if (gen === timelineGenRef.current) {
+        loadingOlderRef.current = false;
+        setLoadingOlder(false);
+      }
     }
   };
 
   const loadNewer = async () => {
     if (loadingNewerRef.current || !hasNewer || !roomId || messages.length === 0) return;
+    const gen = timelineGenRef.current;
     const reqRoom = roomId;
     const last = messages[messages.length - 1];
+    newerAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    newerAbortRef.current = ctrl;
     loadingNewerRef.current = true;
     const p = new URLSearchParams({
-      limit: '50',
+      limit: String(MSG_PAGE_SIZE),
       after_ts: String(last.sent_ts),
       after_seq: String(last.sort_seq),
       after_id: String(last.id),
@@ -293,9 +345,10 @@ export function ChatPage({
     if (senderFilter?.handle) p.set('sender', senderFilter.handle);
     try {
       const newer = await apiJson<WebMessageRow[]>(
-        `/api/rooms/${encodeURIComponent(reqRoom)}/messages?${p.toString()}`
+        `/api/rooms/${encodeURIComponent(reqRoom)}/messages?${p.toString()}`,
+        { signal: ctrl.signal }
       );
-      if (activeRoomIdRef.current !== reqRoom) return;
+      if (ctrl.signal.aborted || gen !== timelineGenRef.current) return;
       if (!newer || newer.length === 0) {
         setHasNewer(false);
       } else {
@@ -304,10 +357,16 @@ export function ChatPage({
           const uniqueNewer = newer.filter((m) => !seen.has(m.id));
           return uniqueNewer.length ? [...prev, ...uniqueNewer] : prev;
         });
-        if (newer.length < 50) setHasNewer(false);
+        if (newer.length < MSG_PAGE_SIZE) setHasNewer(false);
       }
+    } catch (err) {
+      if (ctrl.signal.aborted || isAbortError(err) || gen !== timelineGenRef.current) return;
+      showToast('加载更新消息失败', 'error');
     } finally {
-      loadingNewerRef.current = false;
+      if (newerAbortRef.current === ctrl) newerAbortRef.current = null;
+      if (gen === timelineGenRef.current) {
+        loadingNewerRef.current = false;
+      }
     }
   };
 

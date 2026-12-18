@@ -397,7 +397,7 @@ def _run_transcribe_server(raw_bytes: bytes) -> dict:
 
 
 def _run_transcribe_cli(raw_bytes: bytes) -> dict:
-    with tempfile.TemporaryDirectory() as td:
+    with _whisper_infer_lock, tempfile.TemporaryDirectory() as td:
         wav_path = os.path.join(td, "in.wav")
         out_prefix = os.path.join(td, "out")
         with open(wav_path, "wb") as f:
@@ -446,9 +446,37 @@ class EnrichHTTPServer(HTTPServer):
         self._executor = ThreadPoolExecutor(
             max_workers=max_workers, thread_name_prefix="enrich-http"
         )
+        self.shutting_down = threading.Event()
+        self._idle_lock = threading.Lock()
+        self._idle_sockets: set[socket.socket] = set()
         super().__init__(server_address, RequestHandlerClass)
 
+    def mark_socket_idle(self, sock: socket.socket) -> bool:
+        with self._idle_lock:
+            if self.shutting_down.is_set():
+                return False
+            self._idle_sockets.add(sock)
+            return True
+
+    def unmark_socket_idle(self, sock: socket.socket):
+        with self._idle_lock:
+            self._idle_sockets.discard(sock)
+
+    def begin_shutdown(self):
+        with self._idle_lock:
+            self.shutting_down.set()
+            idle = list(self._idle_sockets)
+            self._idle_sockets.clear()
+        for sock in idle:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
     def process_request(self, request, client_address):
+        if self.shutting_down.is_set():
+            self.shutdown_request(request)
+            return
         try:
             self._executor.submit(self._process_request_thread, request, client_address)
         except RuntimeError:
@@ -460,9 +488,11 @@ class EnrichHTTPServer(HTTPServer):
         except Exception:
             self.handle_error(request, client_address)
         finally:
+            self.unmark_socket_idle(request)
             self.shutdown_request(request)
 
     def server_close(self):
+        self.begin_shutdown()
         super().server_close()
         self._executor.shutdown(wait=True, cancel_futures=False)
 
@@ -474,10 +504,28 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    def handle_one_request(self):
+        if not self.server.mark_socket_idle(self.connection):
+            self.close_connection = True
+            return
+        try:
+            super().handle_one_request()
+        except OSError:
+            if self.server.shutting_down.is_set():
+                self.close_connection = True
+                return
+            raise
+        finally:
+            self.server.unmark_socket_idle(self.connection)
+
+    def parse_request(self):
+        self.server.unmark_socket_idle(self.connection)
+        return super().parse_request()
+
     def _send_json(self, status: int, obj: dict, close: bool = False):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         client_wants_close = (self.headers.get("Connection") or "").lower() == "close"
-        should_close = close or client_wants_close
+        should_close = close or client_wants_close or self.server.shutting_down.is_set()
         if should_close:
             self.close_connection = True
         self.send_response(status)
@@ -493,7 +541,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            server_ready = _whisper_proc is not None and _whisper_proc.poll() is None
+            proc = _whisper_proc
+            server_ready = proc is not None and proc.poll() is None
             self._send_json(
                 200,
                 {
@@ -559,9 +608,14 @@ def main():
             return
         shutdown_started.set()
         sig_name = signal.Signals(signum).name
-        print(f"wx-db-enrich received {sig_name}, shutting down gracefully", flush=True)
+
+        def _do_shutdown():
+            print(f"wx-db-enrich received {sig_name}, shutting down gracefully", flush=True)
+            server.begin_shutdown()
+            server.shutdown()
+
         # server.shutdown() must run off the main serve_forever() thread to avoid deadlock.
-        threading.Thread(target=server.shutdown, name="http-shutdown", daemon=True).start()
+        threading.Thread(target=_do_shutdown, name="http-shutdown", daemon=True).start()
 
     signal.signal(signal.SIGTERM, _handle_shutdown_signal)
     signal.signal(signal.SIGINT, _handle_shutdown_signal)

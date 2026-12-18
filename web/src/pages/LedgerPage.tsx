@@ -465,6 +465,18 @@ export function LedgerPage({
                           疑似匹配候选 · {mc.kind}
                         </div>
                       ))}
+                      {(issues?.parse_issues?.length || 0) > 0 && (
+                        <div
+                          style={{
+                            padding: '8px 10px',
+                            borderRadius: '10px',
+                            background: 'var(--warn-soft)',
+                            color: 'var(--warn-ink)',
+                          }}
+                        >
+                          解析异常行 · {issues!.parse_issues!.length} 条
+                        </div>
+                      )}
                     </div>
                   )}
                 </section>
@@ -491,7 +503,16 @@ export function LedgerPage({
                   ) : (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
                       {statements.map((st) => {
-                        const ok = st.control ? st.control.verified !== false : true;
+                        const ctrl = st.control;
+                        const ok = ctrl
+                          ? ctrl.matches_control_totals && ctrl.unparseable_rows === 0
+                          : true;
+                        const discrepancySummary =
+                          ctrl && !ok && ctrl.discrepancies.length > 0
+                            ? ctrl.discrepancies.join('；')
+                            : ctrl && ctrl.unparseable_rows > 0
+                              ? `${ctrl.unparseable_rows} 行未能解析`
+                              : null;
                         return (
                           <div
                             key={String(st.id)}
@@ -512,8 +533,15 @@ export function LedgerPage({
                               <strong class="truncate">
                                 {st.filename || st.blob_sha256.slice(0, 12)}
                               </strong>
-                              <span class={`chip ${ok ? 'jade' : 'warn'}`}>
-                                <CheckCircle2 size={11} aria-hidden="true" />
+                              <span
+                                class={`chip ${ok ? 'jade' : 'warn'}`}
+                                title={discrepancySummary || undefined}
+                              >
+                                {ok ? (
+                                  <CheckCircle2 size={11} aria-hidden="true" />
+                                ) : (
+                                  <AlertCircle size={11} aria-hidden="true" />
+                                )}
                                 {ok ? '校验通过' : '存在差额'}
                               </span>
                             </div>
@@ -523,6 +551,18 @@ export function LedgerPage({
                             >
                               {fmtFullDateTime(Math.floor(st.imported_ms / 1000))}
                             </div>
+                            {discrepancySummary && (
+                              <div
+                                style={{
+                                  fontSize: 'var(--fs-micro)',
+                                  color: 'var(--warn-ink)',
+                                  marginTop: '4px',
+                                  lineHeight: 1.4,
+                                }}
+                              >
+                                {discrepancySummary}
+                              </div>
+                            )}
                           </div>
                         );
                       })}

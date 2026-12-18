@@ -551,13 +551,25 @@ struct SettingsDirtyStateTests {
 
 private final class MockWatcherHandle: CollectorWatcherHandle, @unchecked Sendable {
     private let lock = NSLock()
+    let id: Int
     var syncNowCount = 0
     var doctorCount = 0
     var stopCalls: [Bool] = []
+    var stopExecutedOnMainThread: [Bool] = []
     let callbacks: CollectorWatchCallbacks
+    private let stopGate: DispatchSemaphore?
+    private let onEvent: (@Sendable (String) -> Void)?
 
-    init(callbacks: CollectorWatchCallbacks) {
+    init(
+        id: Int = 0,
+        callbacks: CollectorWatchCallbacks,
+        stopGate: DispatchSemaphore? = nil,
+        onEvent: (@Sendable (String) -> Void)? = nil
+    ) {
+        self.id = id
         self.callbacks = callbacks
+        self.stopGate = stopGate
+        self.onEvent = onEvent
     }
 
     func status() async throws -> WatchStatusLine {
@@ -625,7 +637,16 @@ private final class MockWatcherHandle: CollectorWatcherHandle, @unchecked Sendab
     }
 
     func stop(waitForExit: Bool) {
-        lock.withLock { stopCalls.append(waitForExit) }
+        let onMain = Thread.isMainThread
+        lock.withLock {
+            stopCalls.append(waitForExit)
+            stopExecutedOnMainThread.append(onMain)
+        }
+        onEvent?("stop-begin:\(id):wait=\(waitForExit)")
+        if waitForExit, let gate = stopGate {
+            gate.wait()
+        }
+        onEvent?("stop-end:\(id)")
     }
 }
 
@@ -635,6 +656,16 @@ private final class MockCollectorBackend: CollectorBackend, @unchecked Sendable 
     var oneShotSyncCount = 0
     var startWatcherCount = 0
     var lastHandle: MockWatcherHandle?
+    var events: [String] = []
+    var nextStopGate: DispatchSemaphore?
+
+    func recordEvent(_ event: String) {
+        lock.withLock { events.append(event) }
+    }
+
+    func snapshotEvents() -> [String] {
+        lock.withLock { events }
+    }
 
     func runDoctor(
         wechatDir: String,
@@ -674,9 +705,20 @@ private final class MockCollectorBackend: CollectorBackend, @unchecked Sendable 
         config: CollectorRunConfig,
         callbacks: CollectorWatchCallbacks
     ) async throws -> any CollectorWatcherHandle {
-        let handle = MockWatcherHandle(callbacks: callbacks)
-        lock.withLock {
+        let (id, gate): (Int, DispatchSemaphore?) = lock.withLock {
             startWatcherCount += 1
+            let g = nextStopGate
+            nextStopGate = nil
+            events.append("start:\(startWatcherCount)")
+            return (startWatcherCount, g)
+        }
+        let handle = MockWatcherHandle(
+            id: id,
+            callbacks: callbacks,
+            stopGate: gate,
+            onEvent: { [weak self] ev in self?.recordEvent(ev) }
+        )
+        lock.withLock {
             lastHandle = handle
         }
         callbacks.onStatus(
@@ -816,5 +858,91 @@ struct CollectorBridgeAndQueueTests {
         // Second read hits mtime/size cache cleanly with identical result.
         let cachedSnap = await reader.readSnapshot(spoolPath: tmp.path)
         #expect(cachedSnap == snap)
+    }
+
+    @Test("restartRealtimeWatcher waits off-main for old watcher exit and honors superseded generation")
+    func restartWaitsForOldWatcherExitAndHonorsGeneration() async throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("wx-db-restart-test-\(UUID().uuidString)")
+        let wxDir = tmp.appendingPathComponent("wx")
+        let dbStorage = wxDir.appendingPathComponent("db_storage")
+        let spoolDir = tmp.appendingPathComponent("spool")
+        try fm.createDirectory(at: dbStorage, withIntermediateDirectories: true)
+        try fm.createDirectory(at: spoolDir, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: dbStorage.appendingPathComponent("marker"))
+        defer { try? fm.removeItem(at: tmp) }
+
+        let mock = MockCollectorBackend()
+        let firstGate = DispatchSemaphore(value: 0)
+        mock.nextStopGate = firstGate
+
+        let m = SyncManager(skipAutoStart: true, backend: mock)
+        m.config = AppConfig(
+            apiBaseURL: "http://127.0.0.1:9",
+            wechatDir: wxDir.path,
+            wxid: "wxid_mock",
+            account: "demo",
+            spoolDir: spoolDir.path,
+            syncIntervalSeconds: 600,
+            autoSyncEnabled: true,
+            realtimeEnabled: true
+        )
+        m.hasSavedConfigFile = true
+
+        // 1. Start watcher #1.
+        m.startRealtimeWatcher()
+        for _ in 0 ..< 40 where !m.realtimeRunning {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        let handle1 = try #require(mock.lastHandle)
+        #expect(handle1.id == 1)
+
+        // 2. Restart watcher twice rapidly while watcher #1 is still exiting on a background thread.
+        m.restartRealtimeWatcher()
+        m.restartRealtimeWatcher()
+        for _ in 0 ..< 40 where !mock.snapshotEvents().contains("stop-begin:1:wait=true") {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        // Main thread stayed unblocked and watcher #2 MUST NOT have started yet.
+        #expect(handle1.stopCalls == [true])
+        #expect(handle1.stopExecutedOnMainThread == [false])
+        #expect(mock.startWatcherCount == 1)
+
+        // 3. Release watcher #1 exit gate -> exactly ONE new watcher (#2) starts after stop-end:1.
+        let secondGate = DispatchSemaphore(value: 0)
+        mock.nextStopGate = secondGate
+        firstGate.signal()
+
+        for _ in 0 ..< 60 where !m.realtimeRunning || mock.startWatcherCount < 2 {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(mock.startWatcherCount == 2)
+        #expect(mock.snapshotEvents() == [
+            "start:1",
+            "stop-begin:1:wait=true",
+            "stop-end:1",
+            "start:2",
+        ])
+
+        // 4. Trigger restart on watcher #2, then immediately stop before #2 exits -> superseded
+        //    watchGeneration must prevent watcher #3 from starting once #2 finishes exiting.
+        m.restartRealtimeWatcher()
+        for _ in 0 ..< 40 where !mock.snapshotEvents().contains("stop-begin:2:wait=true") {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        m.stopRealtimeWatcher(waitForExit: false)
+        secondGate.signal()
+        try await Task.sleep(for: .milliseconds(80))
+
+        #expect(!m.realtimeRunning)
+        #expect(mock.startWatcherCount == 2)
+        #expect(mock.snapshotEvents() == [
+            "start:1",
+            "stop-begin:1:wait=true",
+            "stop-end:1",
+            "start:2",
+            "stop-begin:2:wait=true",
+            "stop-end:2",
+        ])
     }
 }

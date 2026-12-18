@@ -1423,19 +1423,35 @@ pub(super) async fn api_article_refetch(
     }
 }
 
-pub(super) async fn api_article_import_mhtml(State(st): State<Arc<WebState>>, body: Bytes) -> Response {
+pub(super) async fn api_article_import_mhtml(
+    State(st): State<Arc<WebState>>,
+    body: Bytes,
+) -> Response {
+    let paths = st.paths.clone();
+    let prepared = match tokio::task::spawn_blocking(move || {
+        article_import::prepare_import_bytes(&paths, &body, true, None, None, true)
+    })
+    .await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => return err_resp(e),
+        Err(e) => return err_resp(anyhow::anyhow!("MHTML import task panicked: {e}")),
+    };
+
     let st_w = Arc::clone(&st);
     let res = st
         .write_actor
         .run(move |db| {
-            let v = article_import::import_bytes(db, &body, true, None, None, true)?;
+            let v = article_import::commit_prepared_import(db, prepared)?;
             st_w.mark_search_flushed();
             Ok(v)
         })
         .await;
-    st.after_write(true).await;
     match res {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            st.after_write(true).await;
+            Json(v).into_response()
+        }
         Err(e) => err_resp(e),
     }
 }

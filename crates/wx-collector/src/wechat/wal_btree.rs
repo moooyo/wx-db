@@ -199,19 +199,29 @@ impl WalDbReader {
             let Some(&table_id) = self.page_to_table.get(&pgno) else {
                 continue;
             };
-            if let Ok(page) = self.read_page(pgno) {
-                let hdr_off = if pgno == 1 { 100 } else { 0 };
-                if page[hdr_off] == 0x05 {
-                    for child in parse_interior_children(&page, hdr_off) {
-                        self.page_to_table.insert(child, table_id);
-                        if commit.changed_pages.contains(&child) {
-                            queue.push_back(child);
-                        }
+            let page = match self.read_page(pgno) {
+                Ok(p) => p,
+                Err(err) => {
+                    self.pages.reset_poll();
+                    return Err(err);
+                }
+            };
+            let hdr_off = if pgno == 1 { 100 } else { 0 };
+            if page[hdr_off] == 0x05 {
+                for child in parse_interior_children(&page, hdr_off) {
+                    self.page_to_table.insert(child, table_id);
+                    if commit.changed_pages.contains(&child) {
+                        queue.push_back(child);
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    /// Reset WAL cursor and page stamps so the next `poll_commits()` performs a clean recovery scan.
+    pub fn reset_poll(&mut self) {
+        self.pages.reset_poll();
     }
 
     /// Poll new commits without applying their overlays. Apply each returned commit in order.
@@ -226,6 +236,8 @@ impl WalDbReader {
 
     /// Parse all rows stored on a single table B-tree leaf page (`0x0d`).
     /// Returns an empty vec if `pgno` is not a table leaf page (e.g. interior/index/overflow page).
+    /// Propagates page-read / decrypt errors (including overflow pages) so callers never advance
+    /// cursors past a torn page.
     pub fn read_leaf_page_rows(
         &mut self,
         pgno: u32,
@@ -249,14 +261,16 @@ impl WalDbReader {
             if cell_off >= usable_size {
                 continue;
             }
-            if let Ok(row) = decode_leaf_cell(
+            match decode_leaf_cell(
                 &page,
                 cell_off,
                 usable_size,
                 schema.rowid_alias_col,
                 |pgno| self.pages.read_page(pgno),
             ) {
-                rows.push(row);
+                Ok(row) => rows.push(row),
+                Err(CellDecodeError::PageRead(err)) => return Err(err),
+                Err(CellDecodeError::Malformed) => {}
             }
         }
         Ok(rows)
@@ -459,24 +473,20 @@ impl WalDbReader {
                 if depth >= MAX_BTREE_DEPTH || pgno == 0 {
                     continue;
                 }
-                let Ok(page) = self.read_page(pgno) else {
-                    continue;
-                };
+                let page = self.read_page(pgno)?;
                 let hdr_off = if pgno == 1 { 100 } else { 0 };
                 if page[hdr_off] == 0x05 {
                     let children = parse_interior_children(&page, hdr_off);
                     // In SQLite B-trees all leaves lie at the exact same depth: probing ONLY the
                     // first child tells us whether this entire level holds interior pages (0x05)
                     // or leaf pages (0x0d), avoiding reading leaf pages on startup.
-                    let children_are_interior = children
-                        .first()
-                        .and_then(|&first| {
-                            self.read_page(first).ok().map(|cp| {
-                                let ch_off = if first == 1 { 100 } else { 0 };
-                                cp[ch_off] == 0x05
-                            })
-                        })
-                        .unwrap_or(false);
+                    let children_are_interior = if let Some(&first) = children.first() {
+                        let cp = self.read_page(first)?;
+                        let ch_off = if first == 1 { 100 } else { 0 };
+                        cp[ch_off] == 0x05
+                    } else {
+                        false
+                    };
                     for child in children {
                         self.page_to_table.insert(child, table_id);
                         if children_are_interior {
@@ -490,17 +500,24 @@ impl WalDbReader {
     }
 }
 
+enum CellDecodeError {
+    PageRead(anyhow::Error),
+    Malformed,
+}
+
 fn decode_leaf_cell(
     page: &[u8; PAGE_SIZE],
     cell_off: usize,
     usable_size: usize,
     rowid_alias_col: Option<usize>,
     mut read_page: impl FnMut(u32) -> Result<Arc<[u8; PAGE_SIZE]>>,
-) -> Result<TableRow> {
+) -> std::result::Result<TableRow, CellDecodeError> {
     let mut pos = cell_off;
-    let (payload_len_u64, n1) = read_varint(&page[pos..usable_size])?;
+    let (payload_len_u64, n1) =
+        read_varint(&page[pos..usable_size]).map_err(|_| CellDecodeError::Malformed)?;
     pos += n1;
-    let (rowid_u64, n2) = read_varint(&page[pos..usable_size])?;
+    let (rowid_u64, n2) =
+        read_varint(&page[pos..usable_size]).map_err(|_| CellDecodeError::Malformed)?;
     pos += n2;
     let payload_len = payload_len_u64 as usize;
     let rowid = rowid_u64 as i64;
@@ -518,19 +535,17 @@ fn decode_leaf_cell(
         }
     };
 
-    ensure!(
-        pos + local_len <= usable_size,
-        "leaf cell local payload out of bounds"
-    );
+    if pos + local_len > usable_size {
+        return Err(CellDecodeError::Malformed);
+    }
 
     let payload_owned;
     let payload: &[u8] = if local_len == payload_len {
         &page[pos..pos + local_len]
     } else {
-        ensure!(
-            pos + local_len + 4 <= usable_size,
-            "leaf cell overflow pointer out of bounds"
-        );
+        if pos + local_len + 4 > usable_size {
+            return Err(CellDecodeError::Malformed);
+        }
         let mut buf = Vec::with_capacity(payload_len);
         buf.extend_from_slice(&page[pos..pos + local_len]);
         let mut next_pgno = u32::from_be_bytes(
@@ -542,26 +557,22 @@ fn decode_leaf_cell(
         let mut hops = 0usize;
         while buf.len() < payload_len && next_pgno != 0 {
             hops += 1;
-            ensure!(
-                hops <= MAX_OVERFLOW_HOPS,
-                "overflow chain exceeded hop limit"
-            );
-            let ov_page = read_page(next_pgno)?;
+            if hops > MAX_OVERFLOW_HOPS {
+                return Err(CellDecodeError::Malformed);
+            }
+            let ov_page = read_page(next_pgno).map_err(CellDecodeError::PageRead)?;
             next_pgno = u32::from_be_bytes(ov_page[0..4].try_into().unwrap());
             let take = (payload_len - buf.len()).min(chunk_cap);
             buf.extend_from_slice(&ov_page[4..4 + take]);
         }
-        ensure!(
-            buf.len() == payload_len,
-            "truncated overflow payload ({} < {})",
-            buf.len(),
-            payload_len
-        );
+        if buf.len() != payload_len {
+            return Err(CellDecodeError::Malformed);
+        }
         payload_owned = buf;
         &payload_owned
     };
 
-    let mut values = decode_record(payload)?;
+    let mut values = decode_record(payload).map_err(|_| CellDecodeError::Malformed)?;
     if let Some(alias_idx) = rowid_alias_col {
         if matches!(values.get(alias_idx), Some(SqlValue::Null)) {
             values[alias_idx] = SqlValue::Int(rowid);
@@ -1190,6 +1201,79 @@ mod tests {
         let rows = reader.read_rightmost_leaf_rows(new_tbl)?;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].rowid, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn read_leaf_page_rows_propagates_overflow_page_read_error() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let plain_path = tmp.path().join("plain_ov.db");
+        {
+            let c = create_reserved_sqlite_db(&plain_path)?;
+            let big = "Z".repeat(5_000);
+            c.execute_batch(
+                "CREATE TABLE Msg_ov(
+                   local_id INTEGER PRIMARY KEY,
+                   sort_seq INTEGER,
+                   server_id INTEGER,
+                   local_type INTEGER,
+                   create_time INTEGER,
+                   message_content TEXT
+                 );
+                 INSERT INTO Msg_ov VALUES (1, 1, 101, 1, 1700000001, 'small-1');",
+            )?;
+            c.execute(
+                "INSERT INTO Msg_ov VALUES (2, 2, 102, 1, 1700000002, ?1)",
+                rusqlite::params![big],
+            )?;
+            c.execute(
+                "INSERT INTO Msg_ov VALUES (3, 3, 103, 1, 1700000003, 'small-3')",
+                [],
+            )?;
+        }
+
+        let raw_key = [0x44u8; 32];
+        let salt = [0x88u8; 16];
+        let iv = [0x66u8; 16];
+        let mut cache = DerivedKeyCache::default();
+        let (enc_key, mac_key) = cache.get_or_derive(&raw_key, &salt);
+
+        let plain_bytes = std::fs::read(&plain_path)?;
+        let enc_db_path = tmp.path().join("enc_ov.db");
+        let mut enc_out = Vec::with_capacity(plain_bytes.len());
+        for (pno, page) in plain_bytes.as_chunks::<PAGE_SIZE>().0.iter().enumerate() {
+            enc_out.extend_from_slice(&encrypt_page(
+                &enc_key, &mac_key, &salt, &iv, pno as u32, page,
+            )?);
+        }
+        std::fs::write(&enc_db_path, &enc_out)?;
+
+        let mut reader = WalDbReader::open(&enc_db_path, &raw_key, &mut cache, Some(&["Msg_"]))?;
+        let schema = reader.schema("Msg_ov").unwrap().clone();
+        let rootpage = schema.rootpage;
+        let total_pages = plain_bytes.len() / PAGE_SIZE;
+        assert!(total_pages > rootpage as usize, "expected overflow page");
+
+        // Corrupt the encrypted overflow page (simulating a torn checkpoint page) while keeping
+        // the leaf page itself valid so rows 1 and 3 still decode.
+        let ov_pno_0based = total_pages - 1;
+        let mut torn = enc_out.clone();
+        torn[ov_pno_0based * PAGE_SIZE + 64] ^= 0xFF;
+        std::fs::write(&enc_db_path, &torn)?;
+        reader.reset_poll();
+
+        let err = reader.read_leaf_page_rows(rootpage, &schema);
+        assert!(
+            err.is_err(),
+            "read_leaf_page_rows must propagate overflow read_page errors instead of dropping row 2"
+        );
+
+        // Restore intact page and verify all 3 rows decode cleanly on retry.
+        std::fs::write(&enc_db_path, &enc_out)?;
+        reader.reset_poll();
+        let rows = reader.read_leaf_page_rows(rootpage, &schema)?;
+        let ids: Vec<i64> = rows.iter().map(|r| r.rowid).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
         Ok(())
     }
 }

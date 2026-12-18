@@ -2,8 +2,48 @@ import Foundation
 
 extension SyncManager {
     func restartRealtimeWatcher() {
-        stopRealtimeWatcher(waitForExit: false)
-        startRealtimeWatcher()
+        watchGeneration &+= 1
+        let generation = watchGeneration
+        watchStartTask?.cancel()
+        watchStartTask = nil
+        watchRestartTask?.cancel()
+        watchRestartTask = nil
+
+        let oldHandle = activeWatcher
+        activeWatcher = nil
+        if realtimeRunning { realtimeRunning = false }
+        realtimeStartedAt = nil
+        if realtimeWatchMode != nil { realtimeWatchMode = nil }
+        lastCatchupSyncMs = 0
+
+        let previousStop = stoppingWatcherTask
+        if let oldHandle {
+            appendLog("已停止实时 WAL 监听", level: .info, module: "watch")
+            stoppingWatcherTask = Task.detached(priority: .userInitiated) {
+                if let previousStop {
+                    await previousStop.value
+                }
+                oldHandle.stop(waitForExit: true)
+            }
+        }
+
+        guard let waitTask = stoppingWatcherTask else {
+            startRealtimeWatcher()
+            return
+        }
+
+        scheduleNextSync()
+        watchRestartTask = Task { [weak self] in
+            await waitTask.value
+            guard let self, !Task.isCancelled, self.watchGeneration == generation, !self.isTerminating else {
+                return
+            }
+            if self.stoppingWatcherTask == waitTask {
+                self.stoppingWatcherTask = nil
+            }
+            self.watchRestartTask = nil
+            self.startRealtimeWatcher()
+        }
     }
 
     func startRealtimeWatcher() {
@@ -38,6 +78,7 @@ extension SyncManager {
         watchGeneration &+= 1
         let generation = watchGeneration
         let backendRef = backend
+        let pendingStop = stoppingWatcherTask
         let callbacks = CollectorWatchCallbacks(
             onLog: { [weak self] level, module, message in
                 Task { @MainActor [weak self] in
@@ -59,14 +100,27 @@ extension SyncManager {
         )
 
         watchStartTask = Task { [weak self] in
+            if let pendingStop {
+                await pendingStop.value
+                guard !Task.isCancelled,
+                      let manager = self,
+                      manager.watchGeneration == generation,
+                      !manager.isTerminating
+                else {
+                    return
+                }
+                if manager.stoppingWatcherTask == pendingStop {
+                    manager.stoppingWatcherTask = nil
+                }
+            }
             do {
                 let handle = try await backendRef.startWatcher(config: runConfig, callbacks: callbacks)
                 guard let self else {
-                    handle.stop(waitForExit: false)
+                    Task.detached(priority: .userInitiated) { handle.stop(waitForExit: true) }
                     return
                 }
                 if self.watchGeneration != generation || self.isTerminating {
-                    handle.stop(waitForExit: false)
+                    Task.detached(priority: .userInitiated) { handle.stop(waitForExit: true) }
                     return
                 }
                 self.watchStartTask = nil

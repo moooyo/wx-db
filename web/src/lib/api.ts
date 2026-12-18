@@ -393,6 +393,22 @@ export function stripLinkCardPrefix(text: string | null | undefined): string {
   return String(text || '').replace(/^\[(?:链接|视频链接|音乐|笔记|卡片)\]\s*/, '');
 }
 
+/**
+ * Accepts only `http://` or `https://` URLs (case-insensitive) after trimming.
+ * Rejects unsafe schemes such as `javascript:`, `data:`, and `vbscript:`.
+ */
+export function safeHttpUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
 export function extractUrlHost(raw: string | null | undefined): string {
   if (!raw) return '';
   try {

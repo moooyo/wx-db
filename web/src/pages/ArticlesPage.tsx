@@ -16,6 +16,7 @@ import {
   fmtShortDate,
   navigate,
   parseJsonSafe,
+  safeHttpUrl,
 } from '../lib/api';
 import { queryClient, useMutation, useQuery } from '../lib/query';
 import type {
@@ -203,6 +204,7 @@ export function ArticlesPage({
     (stateCounts.partial || 0) +
     (stateCounts.blocked || 0) +
     (stateCounts.failed || 0);
+  const safeCanonicalUrl = safeHttpUrl(detail?.canonical_url);
 
   return (
     <div class={`articles-layout ${articleId ? 'has-article' : ''}`}>
@@ -344,9 +346,9 @@ export function ArticlesPage({
                   </span>
                 </div>
                 <div style={{ display: 'flex', gap: '6px', flexShrink: 0 }}>
-                  {detail.canonical_url && (
+                  {safeCanonicalUrl && (
                     <a
-                      href={detail.canonical_url}
+                      href={safeCanonicalUrl}
                       target="_blank"
                       rel="noopener noreferrer"
                       class="btn btn-secondary btn-sm"
