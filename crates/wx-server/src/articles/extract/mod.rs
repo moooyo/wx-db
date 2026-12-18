@@ -14,7 +14,7 @@ use body::{
 use preflight::preflight_check;
 
 pub const PARSER_VERSION: &str = "wechat_static_html_v2";
-pub const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_DOM_NODES: usize = 32_768;
 pub const MAX_DOM_DEPTH: usize = 128;
 pub const MAX_OUTPUT_NODES: usize = 4_096;
