@@ -619,7 +619,7 @@ mod sysmsg_tests {
     }
 
     #[test]
-    fn v8_upgrade_reads_normalized_tags_without_rewriting_legacy_rows() -> Result<()> {
+    fn v11_upgrade_reads_normalized_tags_without_rewriting_legacy_rows() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let db = ArchiveDb::init(tmp.path(), "personal")?;
         for table in ["messages", "articles", "moments"] {
@@ -641,10 +641,8 @@ mod sysmsg_tests {
              INSERT INTO moments (tid, author, posted_ts, raw_xml, updated_ms)
              VALUES ('moment', 'alice', 1, '', 1);
              INSERT INTO entity_tags VALUES ('message', 1, 'realtag');
-             DROP TABLE index_append;
-             DROP TABLE index_rebuild_changes;
-             DROP TABLE index_rebuild;
-             PRAGMA user_version = 8;",
+             DROP TABLE emoticon_fetch_state;
+             PRAGMA user_version = 11;",
         )?;
         drop(db);
 
@@ -696,13 +694,15 @@ mod sysmsg_tests {
     }
 
     #[test]
-    fn v10_upgrade_preserves_messages_and_pending_index_work() -> Result<()> {
+    fn v11_upgrade_preserves_state_and_rejects_pre_v11_archives() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let db = ArchiveDb::init(tmp.path(), "personal")?;
         db.conn().execute_batch(
-            "DROP TABLE index_rebuild_changes;
-             DROP TABLE index_rebuild;
-             PRAGMA user_version = 10;
+            "DROP TABLE emoticon_fetch_state;
+             DROP INDEX idx_att_blob;
+             CREATE INDEX idx_att_blob ON message_attachments (blob_sha256) WHERE blob_sha256 IS NOT NULL;
+             CREATE INDEX idx_att_image_blob ON message_attachments (blob_sha256) WHERE role = 'image' AND blob_sha256 IS NOT NULL;
+             PRAGMA user_version = 11;
              INSERT INTO messages (id, msg_key, room_id, sender, sent_ts, sort_seq, msg_type, text, raw_json, updated_ms)
              VALUES (2, 'loc:test', 'room', 'alice', 1, 1, 1, 'pending append', '', 1);
              INSERT INTO index_append VALUES (1, 2);
@@ -716,17 +716,29 @@ mod sysmsg_tests {
             .pragma_query_value(None, "user_version", |r| r.get(0))?;
         assert_eq!(ver, EXTENSIONS_VERSION);
         assert_eq!(db.get_message_by_id(2)?.unwrap().text, "pending append");
-        let (first_append, pending_delete, rebuild_rows, rebuild_changes): (i64, String, i64, i64) =
+        let (first_append, pending_delete, has_em_state, has_old_idx): (i64, String, bool, bool) =
             db.conn().query_row(
                 "SELECT (SELECT first_id FROM index_append),
                         (SELECT op FROM index_dirty WHERE entity_kind = 'message' AND entity_id = 1),
-                        (SELECT count(*) FROM index_rebuild),
-                        (SELECT count(*) FROM index_rebuild_changes)",
+                        EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'emoticon_fetch_state'),
+                        EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'idx_att_image_blob')",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )?;
         assert_eq!((first_append, pending_delete.as_str()), (2, "delete"));
-        assert_eq!((rebuild_rows, rebuild_changes), (0, 0));
+        assert!(has_em_state);
+        assert!(!has_old_idx);
+
+        // Archives older than v11 fail closed with an explicit schema error.
+        db.conn().pragma_update(None, "user_version", 10)?;
+        drop(db);
+        let err = ArchiveDb::open(tmp.path())
+            .err()
+            .expect("pre-v11 archive must be rejected");
+        assert!(
+            err.to_string().contains("minimum supported v11"),
+            "unexpected error: {err:#}"
+        );
         Ok(())
     }
 
@@ -1872,7 +1884,7 @@ mod sysmsg_tests {
     }
 
     #[test]
-    fn schema_v4_cold_message_raw_write_time_meta_and_v3_migration() -> Result<()> {
+    fn cold_message_raw_write_time_meta_and_normalized_child_tables() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut db = ArchiveDb::init(dir.path(), "self_acc")?;
 
@@ -1958,77 +1970,35 @@ mod sysmsg_tests {
             Some("https://example.com/a")
         );
 
-        // 2. Normalized child tables power indexed blob_refs and blob_refs_batch.
+        // 2. Normalized child tables power indexed blob_refs, blob_refs_batch, maintenance jobs, and tag purges.
         let mrefs = db.blob_refs(&mom_sha)?;
         assert_eq!(mrefs.len(), 1);
         assert_eq!(mrefs[0].kind, "moment");
         let batch_refs = db.blob_refs_batch(std::slice::from_ref(&mom_sha))?;
         assert_eq!(batch_refs.get(&mom_sha).map(Vec::len), Some(1));
 
-        // 3. Simulate a v3 database with inline assets and tags, then migrate to the current schema.
-        let legacy_assets = serde_json::json!({ "https://img.example/a.png": art_sha }).to_string();
-        db.conn().execute_batch(
-            "ALTER TABLE articles ADD COLUMN assets_json TEXT;
-             ALTER TABLE articles ADD COLUMN tags_json TEXT;
-             ALTER TABLE moments ADD COLUMN tags_json TEXT;
-             ALTER TABLE messages ADD COLUMN tags_json TEXT;
-             UPDATE messages SET tags_json = '[\"legacytag\"]';",
-        )?;
-        db.conn().execute("UPDATE articles SET assets_json = ?1", [&legacy_assets])?;
-        db.conn().execute_batch(
-            "DROP TABLE article_assets;
-             DROP TABLE moment_media;
-             DROP TABLE entity_tags;
-             DROP TABLE index_append;
-             DROP TABLE index_rebuild_changes;
-             DROP TABLE index_rebuild;
-             PRAGMA user_version = 3;",
-        )?;
-        drop(db);
-
-        let mut reopened = ArchiveDb::open(dir.path())?;
-        let ver: i64 = reopened
-            .conn()
-            .pragma_query_value(None, "user_version", |r| r.get(0))?;
-        assert_eq!(ver, EXTENSIONS_VERSION);
-        reopened.record_maintenance_job_finish("verify", 1000, 1200, None)?;
-        let jobs = reopened.list_maintenance_jobs()?;
+        db.record_maintenance_job_finish("verify", 1000, 1200, None)?;
+        let jobs = db.list_maintenance_jobs()?;
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].name, "verify");
         assert_eq!(jobs[0].run_count, 1);
-        let art_cnt: i64 = reopened.conn().query_row(
+
+        let art_cnt: i64 = db.conn().query_row(
             "SELECT COUNT(*) FROM article_assets WHERE blob_sha256 = ?1",
             [&art_sha],
             |r| r.get(0),
         )?;
-        let obsolete_fields: i64 = reopened.conn().query_row(
-            "SELECT (SELECT count(*) FROM pragma_table_info('articles') WHERE name = 'assets_json')
-                  + (SELECT count(*) FROM sqlite_schema WHERE name = 'idx_messages_tags')",
-            [],
-            |r| r.get(0),
-        )?;
-        let mom_cnt: i64 = reopened.conn().query_row(
-            "SELECT COUNT(*) FROM moment_media WHERE blob_sha256 = ?1",
-            [&mom_sha],
-            |r| r.get(0),
-        )?;
         assert_eq!(art_cnt, 1);
-        assert_eq!(obsolete_fields, 0);
-        assert_eq!(mom_cnt, 1);
 
-        assert_eq!(
-            reopened.get_message_by_id(mid)?.unwrap().tags_json.as_deref(),
-            Some("[\"legacytag\"]")
-        );
-        // Purging one record removes its tags without touching tags on other entities.
-        let mom_id: i64 = reopened
+        db.set_annotation("message", mid, None, Some(&["keep".into()]))?;
+        let mom_id: i64 = db
             .conn()
             .query_row("SELECT id FROM moments LIMIT 1", [], |r| r.get(0))?;
-        reopened.set_annotation("moment", mom_id, Some(Some("memo")), Some(&["travel".into()]))?;
-        assert_eq!(reopened.list_tags()?.len(), 2);
-        let purged = reopened.purge_record("moment", mom_id, true, false)?;
+        db.set_annotation("moment", mom_id, Some(Some("memo")), Some(&["travel".into()]))?;
+        assert_eq!(db.list_tags()?.len(), 2);
+        let purged = db.purge_record("moment", mom_id, true, false)?;
         assert!(purged.blocklisted);
-        assert_eq!(reopened.list_tags()?.len(), 1);
+        assert_eq!(db.list_tags()?.len(), 1);
         Ok(())
     }
 

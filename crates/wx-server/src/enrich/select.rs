@@ -14,33 +14,9 @@ pub(super) fn select_candidates(db: &ArchiveDb, opts: &EnrichOptions) -> Result<
     } else {
         "b.transcript_text"
     };
-    let has_attempts_table: bool = db.conn().query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'enrich_attempts')",
-        [],
-        |r| r.get(0),
-    )?;
-    let has_next_retry_col: bool = if has_attempts_table {
-        db.conn()
-            .prepare("PRAGMA table_info(enrich_attempts)")
-            .and_then(|mut st| {
-                let mut rows = st.query([])?;
-                while let Some(r) = rows.next()? {
-                    if r.get::<_, String>(1)? == "next_retry_ms" {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            })
-            .unwrap_or(false)
-    } else {
-        false
-    };
     let now = crate::db::now_ms();
 
     let shas: Vec<String> = if opts.retry_errors || opts.retry_stale_empty {
-        if !has_attempts_table {
-            return Ok(Vec::new());
-        }
         let attempt_filter = match (opts.retry_errors, opts.retry_stale_empty) {
             (true, true) => format!(
                 "(ea.outcome LIKE 'err:%' OR (ea.outcome = 'empty' AND ea.model IS NOT :model AND {null_col} IS NULL))"
@@ -152,40 +128,23 @@ pub(super) fn select_candidates(db: &ArchiveDb, opts: &EnrichOptions) -> Result<
                AND b.bytes >= ?1"
             .to_string();
         if !opts.force {
-            sql.push_str(&format!(" AND {null_col} IS NULL"));
-            if has_attempts_table {
-                if has_next_retry_col {
-                    sql.push_str(
-                        " AND NOT EXISTS (SELECT 1 FROM enrich_attempts ea \
-                           WHERE ea.kind = ?3 AND ea.blob_sha256 = b.sha256 \
-                             AND (ea.next_retry_ms = 0 OR ea.next_retry_ms > ?4))",
-                    );
-                } else {
-                    sql.push_str(
-                        " AND NOT EXISTS (SELECT 1 FROM enrich_attempts ea \
-                           WHERE ea.kind = ?3 AND ea.blob_sha256 = b.sha256)",
-                    );
-                }
-            }
+            sql.push_str(&format!(
+                " AND {null_col} IS NULL \
+                  AND NOT EXISTS (SELECT 1 FROM enrich_attempts ea \
+                    WHERE ea.kind = ?3 AND ea.blob_sha256 = b.sha256 \
+                      AND (ea.next_retry_ms = 0 OR ea.next_retry_ms > ?4))"
+            ));
         }
         sql.push_str(" ORDER BY ma.message_id DESC");
 
         let mut stmt = db.conn().prepare(&sql)?;
-        let mut rows = if !opts.force && has_attempts_table {
-            if has_next_retry_col {
-                stmt.query(rusqlite::params![
-                    opts.min_bytes as i64,
-                    role_filter,
-                    opts.kind,
-                    now
-                ])?
-            } else {
-                stmt.query(rusqlite::params![
-                    opts.min_bytes as i64,
-                    role_filter,
-                    opts.kind
-                ])?
-            }
+        let mut rows = if !opts.force {
+            stmt.query(rusqlite::params![
+                opts.min_bytes as i64,
+                role_filter,
+                opts.kind,
+                now
+            ])?
         } else {
             stmt.query(rusqlite::params![opts.min_bytes as i64, role_filter])?
         };
@@ -214,62 +173,32 @@ pub(super) fn select_candidates(db: &ArchiveDb, opts: &EnrichOptions) -> Result<
                AND (?4 = '' OR m.room_id = ?4)"
             .to_string();
         if !opts.force {
-            sql.push_str(&format!(" AND {null_col} IS NULL"));
-            if has_attempts_table {
-                if has_next_retry_col {
-                    sql.push_str(
-                        " AND NOT EXISTS (SELECT 1 FROM enrich_attempts ea \
-                           WHERE ea.kind = ?5 AND ea.blob_sha256 = b.sha256 \
-                             AND (ea.next_retry_ms = 0 OR ea.next_retry_ms > ?6))",
-                    );
-                } else {
-                    sql.push_str(
-                        " AND NOT EXISTS (SELECT 1 FROM enrich_attempts ea \
-                           WHERE ea.kind = ?5 AND ea.blob_sha256 = b.sha256)",
-                    );
-                }
-            }
-        }
-        if !opts.force && has_attempts_table {
-            if has_next_retry_col {
-                sql.push_str(" GROUP BY b.sha256 ORDER BY MAX(m.sent_ts) DESC LIMIT ?7");
-            } else {
-                sql.push_str(" GROUP BY b.sha256 ORDER BY MAX(m.sent_ts) DESC LIMIT ?6");
-            }
+            sql.push_str(&format!(
+                " AND {null_col} IS NULL \
+                  AND NOT EXISTS (SELECT 1 FROM enrich_attempts ea \
+                    WHERE ea.kind = ?5 AND ea.blob_sha256 = b.sha256 \
+                      AND (ea.next_retry_ms = 0 OR ea.next_retry_ms > ?6)) \
+                  GROUP BY b.sha256 ORDER BY MAX(m.sent_ts) DESC LIMIT ?7"
+            ));
         } else {
             sql.push_str(" GROUP BY b.sha256 ORDER BY MAX(m.sent_ts) DESC LIMIT ?5");
         }
 
         let mut stmt = db.conn().prepare(&sql)?;
-        if !opts.force && has_attempts_table {
-            if has_next_retry_col {
-                let rows = stmt.query_map(
-                    rusqlite::params![
-                        opts.min_bytes as i64,
-                        role_filter,
-                        opts.since.unwrap_or(0),
-                        opts.room.as_deref().unwrap_or(""),
-                        opts.kind,
-                        now,
-                        opts.limit as i64,
-                    ],
-                    |r| r.get::<_, String>(0),
-                )?;
-                rows.collect::<std::result::Result<Vec<_>, _>>()?
-            } else {
-                let rows = stmt.query_map(
-                    rusqlite::params![
-                        opts.min_bytes as i64,
-                        role_filter,
-                        opts.since.unwrap_or(0),
-                        opts.room.as_deref().unwrap_or(""),
-                        opts.kind,
-                        opts.limit as i64,
-                    ],
-                    |r| r.get::<_, String>(0),
-                )?;
-                rows.collect::<std::result::Result<Vec<_>, _>>()?
-            }
+        if !opts.force {
+            let rows = stmt.query_map(
+                rusqlite::params![
+                    opts.min_bytes as i64,
+                    role_filter,
+                    opts.since.unwrap_or(0),
+                    opts.room.as_deref().unwrap_or(""),
+                    opts.kind,
+                    now,
+                    opts.limit as i64,
+                ],
+                |r| r.get::<_, String>(0),
+            )?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
         } else {
             let rows = stmt.query_map(
                 rusqlite::params![

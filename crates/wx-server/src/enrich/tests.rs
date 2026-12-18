@@ -503,47 +503,6 @@ async fn empty_coverage_model_tracking_and_retry_errors() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn migrate_adds_model_column_to_legacy_enrich_attempts() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let root = tmp.path().to_path_buf();
-    {
-        let db = ArchiveDb::init(&root, "personal")?;
-        // Recreate `enrich_attempts` without the `model` column to simulate an existing archive.
-        db.conn().execute_batch(
-            "PRAGMA user_version = 0;
-             DROP TABLE index_append;
-             DROP TABLE index_rebuild_changes;
-             DROP TABLE index_rebuild;
-             ALTER TABLE articles ADD COLUMN assets_json TEXT;
-             ALTER TABLE articles ADD COLUMN tags_json TEXT;
-             ALTER TABLE moments ADD COLUMN tags_json TEXT;
-             ALTER TABLE messages ADD COLUMN tags_json TEXT;
-             DROP TABLE enrich_attempts;
-             CREATE TABLE enrich_attempts (
-                 kind         TEXT NOT NULL,
-                 blob_sha256  TEXT NOT NULL,
-                 outcome      TEXT NOT NULL,
-                 attempted_ms INTEGER NOT NULL,
-                 PRIMARY KEY (kind, blob_sha256)
-             ) STRICT, WITHOUT ROWID;
-             INSERT INTO enrich_attempts (kind, blob_sha256, outcome, attempted_ms)
-             VALUES ('ocr', 'deadbeef', 'empty', 1700000000000);",
-        )?;
-    }
-
-    // Re-opening read-write triggers migration and preserves existing rows with `model = NULL`.
-    let db = ArchiveDb::open(&root)?;
-    let (outcome, model): (String, Option<String>) = db.conn().query_row(
-        "SELECT outcome, model FROM enrich_attempts WHERE kind = 'ocr' AND blob_sha256 = 'deadbeef'",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    assert_eq!(outcome, "empty");
-    assert!(model.is_none());
-    Ok(())
-}
-
 #[tokio::test]
 async fn retry_stale_empty_reprocesses_only_older_or_null_model_empty_attempts() -> Result<()> {
     let tmp = tempfile::tempdir()?;
