@@ -30,6 +30,7 @@ const DEFAULT_ALLOWED_HOSTS: &[&str] = &["mp.weixin.qq.com", "mmbiz.qpic.cn", "m
 #[derive(Debug, Clone)]
 pub struct FetchPolicy {
     pub allowed_hosts: Vec<String>,
+    pub additional_image_hosts: Vec<String>,
     pub allow_private_ips: bool,
     pub min_delay_ms: u64,
     pub max_delay_ms: u64,
@@ -44,12 +45,23 @@ impl Default for FetchPolicy {
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect(),
+            additional_image_hosts: vec![".qq.com".into()],
             allow_private_ips: false,
             min_delay_ms: 2_000,
             max_delay_ms: 5_000,
             page_timeout: Duration::from_secs(30),
             image_timeout: Duration::from_secs(20),
         }
+    }
+}
+
+impl FetchPolicy {
+    fn image_hosts(&self) -> Vec<String> {
+        self.allowed_hosts
+            .iter()
+            .chain(&self.additional_image_hosts)
+            .cloned()
+            .collect()
     }
 }
 
@@ -61,6 +73,31 @@ pub struct FetchReport {
     pub blocked: usize,
     pub deleted: usize,
     pub failed: usize,
+}
+
+#[cfg(test)]
+#[test]
+fn qq_subdomains_are_allowed_only_for_article_images() {
+    let policy = FetchPolicy::default();
+    let images = policy.image_hosts();
+    for url in [
+        "https://res.wx.qq.com/emoji.png",
+        "https://cdn.qq.com/image.png",
+        "https://mmbiz.qpic.cn/image.png",
+    ] {
+        let parsed = Url::parse(url).unwrap();
+        assert!(net_guard::validate_target_url(&parsed, &images, false).is_ok());
+    }
+    let emoji = Url::parse("https://res.wx.qq.com/emoji.png").unwrap();
+    assert!(net_guard::validate_target_url(&emoji, &policy.allowed_hosts, false).is_err());
+    for url in [
+        "https://qq.com/image.png",
+        "https://notqq.com/image.png",
+        "https://qq.com.example.org/image.png",
+    ] {
+        let parsed = Url::parse(url).unwrap();
+        assert!(net_guard::validate_target_url(&parsed, &images, false).is_err());
+    }
 }
 
 const MAX_ARTICLE_FETCH_ATTEMPTS: i64 = 6;
@@ -110,21 +147,22 @@ enum FetchErr {
     Other,
 }
 
-fn query_pending_rows(db: &ArchiveDb, limit: usize) -> Result<Vec<PendingRow>> {
+fn query_pending_rows(
+    db: &ArchiveDb,
+    limit: usize,
+    partial_id: Option<i64>,
+) -> Result<Vec<PendingRow>> {
     let now_ms = crate::db::now_ms();
     let mut stmt = db.conn().prepare(
         "SELECT a.id, COALESCE(fs.attempts, 0), a.canonical_key, a.publisher_id,
                 a.publisher_name, a.canonical_url, a.capture_state, a.html_sha256
          FROM articles a
          LEFT JOIN article_fetch_state fs ON fs.article_id = a.id
-         WHERE a.capture_state IN ('pending', 'partial', 'failed', 'blocked')
-           AND (
-             a.capture_state = 'pending'
-             OR (
-               COALESCE(fs.attempts, 0) < ?1
-               AND COALESCE(fs.next_retry_ms, 0) <= ?2
-             )
-           )
+         WHERE (?4 IS NOT NULL AND a.id = ?4 AND a.capture_state = 'partial' AND a.html_sha256 IS NOT NULL)
+            OR (?4 IS NULL AND a.capture_state IN ('pending', 'partial', 'failed', 'blocked')
+                AND (a.capture_state = 'pending' OR (
+                    COALESCE(fs.attempts, 0) < ?1 AND COALESCE(fs.next_retry_ms, 0) <= ?2
+                )))
          ORDER BY CASE a.capture_state
                     WHEN 'pending' THEN 0
                     WHEN 'partial' THEN 1
@@ -137,7 +175,7 @@ fn query_pending_rows(db: &ArchiveDb, limit: usize) -> Result<Vec<PendingRow>> {
     )?;
     let mut collected = stmt
         .query_map(
-            rusqlite::params![MAX_ARTICLE_FETCH_ATTEMPTS, now_ms, limit as i64],
+            rusqlite::params![MAX_ARTICLE_FETCH_ATTEMPTS, now_ms, limit as i64, partial_id],
             |r| {
                 Ok(PendingRow {
                     id: r.get(0)?,
@@ -165,6 +203,7 @@ pub async fn fetch_pending_with_commit<F, Fut>(
     root: &Path,
     policy: &FetchPolicy,
     limit: usize,
+    partial_id: Option<i64>,
     commit: F,
 ) -> Result<FetchReport>
 where
@@ -175,7 +214,10 @@ where
     let (paths, rows) = tokio::task::spawn_blocking(move || -> Result<_> {
         let ro = ArchiveDb::open_readonly(&root_ro)?;
         let paths = ro.paths().clone();
-        let rows = query_pending_rows(&ro, limit)?;
+        let rows = query_pending_rows(&ro, limit, partial_id)?;
+        if partial_id.is_some() && rows.is_empty() {
+            anyhow::bail!("target article has no partial capture with archived HTML");
+        }
         Ok((paths, rows))
     })
     .await
@@ -185,8 +227,20 @@ where
         return Ok(FetchReport::default());
     }
 
-    let outcome = execute_fetch_batch(&paths, policy, rows).await?;
-    commit(Box::new(move |db| commit_fetch_batch(db, outcome))).await
+    let expected_html = partial_id.and_then(|id| rows[0].html_sha256.clone().map(|sha| (id, sha)));
+    let outcome = execute_fetch_batch(&paths, policy, rows, partial_id.is_some()).await?;
+    commit(Box::new(move |db| {
+        if let Some((id, sha)) = expected_html {
+            let unchanged: bool = db.conn().query_row(
+                "SELECT EXISTS(SELECT 1 FROM articles WHERE id = ?1 AND capture_state = 'partial' AND html_sha256 = ?2)",
+                rusqlite::params![id, sha],
+                |r| r.get(0),
+            )?;
+            anyhow::ensure!(unchanged, "target article changed during image refill");
+        }
+        commit_fetch_batch(db, outcome)
+    }))
+    .await
 }
 
 /// Lock-free three-phase article fetcher:
@@ -199,7 +253,7 @@ pub async fn fetch_pending_lock_free(
     limit: usize,
 ) -> Result<FetchReport> {
     let root_rw = root.to_path_buf();
-    fetch_pending_with_commit(root, policy, limit, move |apply| async move {
+    fetch_pending_with_commit(root, policy, limit, None, move |apply| async move {
         tokio::task::spawn_blocking(move || -> Result<FetchReport> {
             let mut db = ArchiveDb::open(&root_rw)?;
             apply(&mut db)
@@ -216,13 +270,13 @@ pub async fn fetch_pending(
     policy: &FetchPolicy,
     limit: usize,
 ) -> Result<FetchReport> {
-    let rows = query_pending_rows(db, limit)?;
+    let rows = query_pending_rows(db, limit, None)?;
     if rows.is_empty() {
         return Ok(FetchReport::default());
     }
 
     let paths = db.paths().clone();
-    let outcome = execute_fetch_batch(&paths, policy, rows).await?;
+    let outcome = execute_fetch_batch(&paths, policy, rows, false).await?;
     commit_fetch_batch(db, outcome)
 }
 
@@ -230,8 +284,11 @@ async fn execute_fetch_batch(
     paths: &ArchivePaths,
     policy: &FetchPolicy,
     rows: Vec<PendingRow>,
+    archived_only: bool,
 ) -> Result<FetchBatchOutcome> {
-    let client = build_client(policy)?;
+    let client = build_client(&policy.allowed_hosts, policy.allow_private_ips)?;
+    let image_hosts = policy.image_hosts();
+    let image_client = build_client(&image_hosts, policy.allow_private_ips)?;
     let tracker = Arc::new(Mutex::new(objects::BatchSyncTracker::new()));
     let mut report = FetchReport::default();
     let mut batch_records: Vec<IngestRecord> = Vec::with_capacity(rows.len());
@@ -267,7 +324,17 @@ async fn execute_fetch_batch(
         }
         report.attempted += 1;
 
-        match fetch_one(paths, &tracker, &client, policy, &row).await {
+        match fetch_one(
+            paths,
+            &tracker,
+            (&client, &policy.allowed_hosts),
+            (&image_client, &image_hosts),
+            policy,
+            &row,
+            archived_only,
+        )
+        .await
+        {
             Ok((state, record)) => {
                 match state.as_str() {
                     "complete" => {
@@ -294,6 +361,9 @@ async fn execute_fetch_batch(
                     }
                 }
                 batch_records.push(record);
+            }
+            Err(_) if archived_only => {
+                anyhow::bail!("could not refill images from the archived article");
             }
             Err(err) => {
                 let next_attempts = match err {
@@ -431,9 +501,11 @@ fn classify_extract_error(err: anyhow::Error) -> FetchOneError {
 async fn fetch_one(
     paths: &ArchivePaths,
     tracker: &Arc<Mutex<objects::BatchSyncTracker>>,
-    client: &Client,
+    page: (&Client, &[String]),
+    image: (&Client, &[String]),
     policy: &FetchPolicy,
     row: &PendingRow,
+    archived_only: bool,
 ) -> std::result::Result<(String, IngestRecord), FetchOneError> {
     // If partial and HTML already exists on disk, reuse saved HTML and retry only missing images!
     let cached_html = if row.capture_state == "partial" {
@@ -450,11 +522,13 @@ async fn fetch_one(
         None
     };
     let (html_bytes, existing_html_sha) = match cached_html {
-        Some(hit) => hit,
+        Some((raw, sha)) => (super::mhtml::parse_html_only(&raw).unwrap_or(raw), sha),
+        None if archived_only => return Err(FetchOneError::Permanent),
         None => {
             let bytes = fetch_bounded(
-                client,
-                policy,
+                page.0,
+                page.1,
+                policy.allow_private_ips,
                 &row.canonical_url,
                 MAX_HTML_BYTES,
                 policy.page_timeout,
@@ -470,6 +544,14 @@ async fn fetch_one(
 
     // Classify HTML BEFORE writing to objects/ so dynamic captcha/error pages never leak orphan blobs.
     let doc = extract::extract(&html_bytes).map_err(classify_extract_error)?;
+    if archived_only
+        && !matches!(
+            doc.kind,
+            DocumentKind::RichText | DocumentKind::ShortText | DocumentKind::Gallery
+        )
+    {
+        return Err(FetchOneError::Permanent);
+    }
     let mut assets = row.assets.clone();
 
     let (capture_state, body_text, html_sha) = match doc.kind {
@@ -516,8 +598,9 @@ async fn fetch_one(
                 let mut img_stream = stream::iter(missing_urls)
                     .map(|url| async move {
                         match fetch_bounded(
-                            client,
-                            policy,
+                            image.0,
+                            image.1,
+                            policy.allow_private_ips,
                             &url,
                             MAX_IMAGE_BYTES,
                             policy.image_timeout,
@@ -577,10 +660,10 @@ async fn fetch_one(
     Ok((capture_state, record))
 }
 
-fn build_client(policy: &FetchPolicy) -> Result<Client> {
+fn build_client(allowed_hosts: &[String], allow_private_ips: bool) -> Result<Client> {
     net_guard::build_allowlisted_client(
-        policy.allowed_hosts.clone(),
-        policy.allow_private_ips,
+        allowed_hosts.to_vec(),
+        allow_private_ips,
         MAX_REDIRECTS,
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         None,
@@ -589,13 +672,14 @@ fn build_client(policy: &FetchPolicy) -> Result<Client> {
 
 async fn fetch_bounded(
     client: &Client,
-    policy: &FetchPolicy,
+    allowed_hosts: &[String],
+    allow_private_ips: bool,
     raw_url: &str,
     max_bytes: usize,
     timeout: Duration,
 ) -> std::result::Result<Vec<u8>, FetchErr> {
     let parsed = Url::parse(raw_url).map_err(|_| FetchErr::Other)?;
-    net_guard::validate_target_url(&parsed, &policy.allowed_hosts, policy.allow_private_ips)
+    net_guard::validate_target_url(&parsed, allowed_hosts, allow_private_ips)
         .map_err(|_| FetchErr::Other)?;
 
     let resp = client

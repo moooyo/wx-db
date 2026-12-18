@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
 };
@@ -47,12 +47,15 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
     let base = format!("http://{addr}");
 
     let base_clone = base.clone();
+    let page_requests = Arc::new(AtomicUsize::new(0));
+    let counted_pages = Arc::clone(&page_requests);
     let img_flag = Arc::clone(&img_online);
     let png_clone = png.clone();
     let mock_app = Router::new()
         .route(
             "/article-ok",
             get(move || {
+                counted_pages.fetch_add(1, Ordering::SeqCst);
                 let img_url = format!("{base_clone}/img1.png");
                 async move {
                     format!(
@@ -315,10 +318,28 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
     assert_eq!(r1.blocked, 1);
     assert_eq!(r1.deleted, 1);
 
-    // Pass 2: image comes online -> article 1 retries ONLY missing image and upgrades to `complete`!
+    // A targeted refill bypasses the scheduler without fetching the page again.
+    let partial_id: i64 = db.conn().query_row(
+        "SELECT id FROM articles WHERE canonical_key = 'mp:test:1:1' AND capture_state = 'partial'",
+        [],
+        |row| row.get(0),
+    )?;
+    db.conn().execute(
+        "UPDATE article_fetch_state SET attempts = 6, next_retry_ms = ?1 WHERE article_id = ?2",
+        rusqlite::params![i64::MAX, partial_id],
+    )?;
+    drop(db);
     img_online.store(true, Ordering::SeqCst);
-    let r2 = fetch::fetch_pending(&mut db, &policy, 10).await?;
+    let root = tmp.path();
+    let r2 =
+        fetch::fetch_pending_with_commit(root, &policy, 1, Some(partial_id), |apply| async move {
+            apply(&mut ArchiveDb::open(root)?)
+        })
+        .await?;
+    assert_eq!(r2.attempted, 1);
     assert_eq!(r2.completed, 1);
+    assert_eq!(page_requests.load(Ordering::SeqCst), 1);
+    let mut db = ArchiveDb::open(tmp.path())?;
 
     // Emoticon fetcher blocks loopback/private IPs by default (SSRF protection).
     let blocked_em = em_fetch::fetch_pending(

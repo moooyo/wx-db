@@ -140,14 +140,19 @@ async fn run_rebuild_job(st: &Arc<WebState>) -> Result<search::RebuildReport> {
 
 async fn run_fetch_articles_job(
     st: &Arc<WebState>,
-    limit: usize,
+    partial_id: Option<i64>,
 ) -> Result<crate::articles::fetch::FetchReport> {
     let root = st.paths.root().to_path_buf();
     let policy = crate::articles::fetch::FetchPolicy::default();
     let wa = st.write_actor.clone();
-    let rep = crate::articles::fetch::fetch_pending_with_commit(&root, &policy, limit, move |apply| {
-        async move { wa.run(apply).await }
-    })
+    let limit = if partial_id.is_some() { 1 } else { 50 };
+    let rep = crate::articles::fetch::fetch_pending_with_commit(
+        &root,
+        &policy,
+        limit,
+        partial_id,
+        move |apply| async move { wa.run(apply).await },
+    )
     .await?;
     if rep.completed > 0 || rep.partial > 0 {
         st.after_write(true).await;
@@ -236,7 +241,7 @@ pub(super) fn spawn_background_maintenance(state: &Arc<WebState>) {
             loop {
                 tick.tick().await;
                 if let Some(started) = st.maintenance.try_start("fetch-articles") {
-                    let (changed, err) = match run_fetch_articles_job(&st, 50).await {
+                    let (changed, err) = match run_fetch_articles_job(&st, None).await {
                         Ok(rep) => (rep.attempted > 0, None),
                         Err(e) => (false, Some(format!("{e:#}"))),
                     };
@@ -461,17 +466,28 @@ pub(super) async fn api_admin_rebuild(
     }
 }
 
+#[derive(Deserialize)]
+pub(super) struct FetchArticlesQuery {
+    #[serde(flatten)]
+    job: AdminJobQuery,
+    partial_id: Option<String>,
+}
+
 pub(super) async fn api_admin_fetch_articles(
     State(st): State<Arc<WebState>>,
-    AxumQuery(q): AxumQuery<AdminJobQuery>,
+    AxumQuery(q): AxumQuery<FetchArticlesQuery>,
 ) -> Response {
+    let partial_id = match q.partial_id.as_deref().map(str::parse::<i64>).transpose() {
+        Ok(id) => id,
+        Err(_) => return (StatusCode::BAD_REQUEST, "invalid partial_id").into_response(),
+    };
     let Some(started) = st.maintenance.try_start("fetch-articles") else {
         return (StatusCode::CONFLICT, "fetch-articles already running").into_response();
     };
-    if q.is_async() {
+    if q.job.is_async() {
         let st_bg = Arc::clone(&st);
         tokio::spawn(async move {
-            let (changed, err) = match run_fetch_articles_job(&st_bg, 50).await {
+            let (changed, err) = match run_fetch_articles_job(&st_bg, partial_id).await {
                 Ok(rep) => (rep.attempted > 0, None),
                 Err(e) => (false, Some(format!("{e:#}"))),
             };
@@ -483,7 +499,7 @@ pub(super) async fn api_admin_fetch_articles(
         )
             .into_response();
     }
-    match run_fetch_articles_job(&st, 50).await {
+    match run_fetch_articles_job(&st, partial_id).await {
         Ok(rep) => {
             MaintenanceRegistry::finish(&st, "fetch-articles", started, rep.attempted > 0, None)
                 .await;

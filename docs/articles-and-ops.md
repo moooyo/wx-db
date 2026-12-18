@@ -15,12 +15,13 @@ Official-account articles frequently disappear (author deletion, account ban, or
 
 ### Polite Linux Fetcher (`wx-db fetch-articles`)
 Scheduled by `systemd timer` every 5–10 minutes (or triggered after `ingest` sees new pending articles):
-- **Strict safety & rate limits:** 1–2 concurrent requests, 2–5 second randomized delay between fetches, strict host allowlist (`mp.weixin.qq.com`, `mmbiz.qpic.cn`, `mmbiz.qlogo.cn`), reject private/loopback IPs, cap redirects, max 16 MiB HTML and 32 MiB per image.
+- **Network allowlists:** Article pages keep the existing allowlist (`mp.weixin.qq.com`, `mmbiz.qpic.cn`, `mmbiz.qlogo.cn`). Image requests also allow proper `qq.com` subdomains, including `res.wx.qq.com`. Both validate redirect destinations, reject non-public IPs, and keep the existing timeout and size limits (4 MiB HTML, 32 MiB per image).
 - **Anti-captcha & deletion classification (reuses `src/article/{body,preflight}.rs`):**
   - Store raw fetched HTML in `objects/` before parsing.
   - Reject verification/captcha challenges (`blocked`, backed off for retry), deletion notices (`deleted`), and login walls — **never** store challenge or error pages as article body text.
   - Extract clean searchable `body_text` and enumerate all illustration URLs (`data-src`, `src`, cover).
 - **Per-image partial retry:** download each illustration into `objects/` and record `{"image_url": "sha256"}` in `articles.assets_json`. If all images succeed → `complete`; if any image times out → `partial` (subsequent runs retry only missing image URLs against the already-saved `html_sha256`).
+- **Targeted image refill:** `POST /api/admin/maintenance/fetch-articles?partial_id=<article-id>` retries only missing image URLs for one partial article using its archived HTML. It bypasses the scheduler's backoff for that article but does not fetch the page again. The owner token is required.
 - **Monotonic protection:** once an article is `complete`, later 404s or deletions never overwrite it.
 - **Offline rendering:** `wx-db web` renders safely from `html_sha256` + `assets_json` via `body.rs` on demand with **zero external network requests**.
 
