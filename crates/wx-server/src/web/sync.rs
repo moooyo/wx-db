@@ -556,19 +556,169 @@ impl SyncIngestParams {
     }
 }
 
-fn decompress_zstd_bounded(raw: &[u8], max_bytes: usize, label: &str) -> Result<Vec<u8>> {
-    use std::io::Read as _;
-    let decoder = zstd::stream::read::Decoder::new(raw).context("invalid zstd header")?;
-    let mut limited = decoder.take((max_bytes + 1) as u64);
-    let mut out = Vec::new();
-    limited
-        .read_to_end(&mut out)
-        .with_context(|| format!("invalid zstd {label} payload"))?;
-    ensure!(
-        out.len() <= max_bytes,
-        "decompressed {label} exceeds maximum allowed size ({max_bytes} bytes)"
-    );
-    Ok(out)
+/// Decode error distinguishing oversized decompressed payloads (HTTP 413) from malformed
+/// frames or records (HTTP 400).
+#[derive(Debug)]
+enum SyncDecodeError {
+    PayloadTooLarge(String),
+    BadRequest(anyhow::Error),
+}
+
+impl SyncDecodeError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::PayloadTooLarge(msg) => (StatusCode::PAYLOAD_TOO_LARGE, msg).into_response(),
+            Self::BadRequest(e) => (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
+        }
+    }
+}
+
+/// Streaming reader wrapper that enforces a strict `max_bytes` decompressed ceiling without
+/// buffering the entire payload in memory. Sets `exceeded` and returns an error as soon as a
+/// `(max_bytes + 1)`-th byte is produced by `inner`.
+struct BoundedReader<R> {
+    inner: R,
+    remaining: usize,
+    max_bytes: usize,
+    label: &'static str,
+    exceeded: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl<R> BoundedReader<R> {
+    fn new(
+        inner: R,
+        max_bytes: usize,
+        label: &'static str,
+        exceeded: std::rc::Rc<std::cell::Cell<bool>>,
+    ) -> Self {
+        Self {
+            inner,
+            remaining: max_bytes,
+            max_bytes,
+            label,
+            exceeded,
+        }
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            let mut probe = [0u8; 1];
+            loop {
+                match self.inner.read(&mut probe) {
+                    Ok(0) => return Ok(0),
+                    Ok(_) => {
+                        self.exceeded.set(true);
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "decompressed {} exceeds maximum allowed size ({} bytes)",
+                                self.label, self.max_bytes
+                            ),
+                        ));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        let limit = buf.len().min(self.remaining);
+        let n = self.inner.read(&mut buf[..limit])?;
+        self.remaining -= n;
+        Ok(n)
+    }
+}
+
+#[derive(Deserialize)]
+struct JsonBatch {
+    records: Vec<IngestRecord>,
+}
+
+fn parse_json_batch_slice(payload: &[u8]) -> Result<Vec<IngestRecord>> {
+    let b: JsonBatch = serde_json::from_slice(payload).context("invalid JSON batch payload")?;
+    Ok(b.records)
+}
+
+fn parse_json_batch_reader<R: std::io::Read>(r: R) -> Result<Vec<IngestRecord>> {
+    let mut de = serde_json::Deserializer::from_reader(r);
+    let b = JsonBatch::deserialize(&mut de).context("invalid JSON batch payload")?;
+    de.end().context("invalid JSON batch payload")?;
+    Ok(b.records)
+}
+
+fn parse_jsonl_batch_slice(payload: &[u8]) -> Result<Vec<IngestRecord>> {
+    let mut records = Vec::new();
+    for (idx, line) in payload.split(|&b| b == b'\n').enumerate() {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        let rec: IngestRecord = serde_json::from_slice(line)
+            .with_context(|| format!("invalid JSONL ingest record on line {}", idx + 1))?;
+        records.push(rec);
+    }
+    Ok(records)
+}
+
+fn parse_jsonl_batch_reader<R: std::io::BufRead>(mut r: R) -> Result<Vec<IngestRecord>> {
+    let mut records = Vec::new();
+    let mut line_buf = Vec::new();
+    let mut line_no = 0usize;
+    loop {
+        line_buf.clear();
+        let n = r.read_until(b'\n', &mut line_buf)?;
+        if n == 0 {
+            break;
+        }
+        line_no += 1;
+        let line = line_buf.strip_suffix(b"\n").unwrap_or(&line_buf);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        let rec: IngestRecord = serde_json::from_slice(line)
+            .with_context(|| format!("invalid JSONL ingest record on line {line_no}"))?;
+        records.push(rec);
+    }
+    Ok(records)
+}
+
+fn decode_batch_payload(
+    raw: &[u8],
+    is_zstd: bool,
+    is_json: bool,
+    max_bytes: usize,
+) -> std::result::Result<Vec<IngestRecord>, SyncDecodeError> {
+    if is_zstd {
+        let exceeded = std::rc::Rc::new(std::cell::Cell::new(false));
+        let decoder = zstd::stream::read::Decoder::new(raw)
+            .context("invalid zstd header")
+            .map_err(SyncDecodeError::BadRequest)?;
+        let bounded = BoundedReader::new(decoder, max_bytes, "batch", std::rc::Rc::clone(&exceeded));
+        let mut reader = BufReader::new(bounded);
+        let res = if is_json {
+            parse_json_batch_reader(&mut reader)
+        } else {
+            parse_jsonl_batch_reader(&mut reader)
+        };
+        res.map_err(|e| {
+            if exceeded.get() {
+                SyncDecodeError::PayloadTooLarge(format!(
+                    "decompressed batch exceeds maximum allowed size ({max_bytes} bytes)"
+                ))
+            } else {
+                SyncDecodeError::BadRequest(e)
+            }
+        })
+    } else if is_json {
+        parse_json_batch_slice(raw).map_err(SyncDecodeError::BadRequest)
+    } else {
+        parse_jsonl_batch_slice(raw).map_err(SyncDecodeError::BadRequest)
+    }
 }
 
 async fn commit_sync_records(
@@ -636,6 +786,38 @@ fn stage_ingest_stream<R: std::io::BufRead, F: Fn(&str) -> bool>(
     })
 }
 
+fn decode_and_stage_ingest_stream<F: Fn(&str) -> bool>(
+    raw: &[u8],
+    is_zstd: bool,
+    max_bytes: usize,
+    paths: &ArchivePaths,
+    is_blocked: F,
+) -> std::result::Result<StagedIngest, SyncDecodeError> {
+    if is_zstd {
+        let exceeded = std::rc::Rc::new(std::cell::Cell::new(false));
+        let decoder = zstd::stream::read::Decoder::new(raw)
+            .context("invalid zstd header")
+            .map_err(SyncDecodeError::BadRequest)?;
+        let bounded = BoundedReader::new(
+            decoder,
+            max_bytes,
+            "ingest-stream",
+            std::rc::Rc::clone(&exceeded),
+        );
+        stage_ingest_stream(BufReader::new(bounded), paths, is_blocked).map_err(|e| {
+            if exceeded.get() {
+                SyncDecodeError::PayloadTooLarge(format!(
+                    "decompressed ingest-stream exceeds maximum allowed size ({max_bytes} bytes)"
+                ))
+            } else {
+                SyncDecodeError::BadRequest(e)
+            }
+        })
+    } else {
+        stage_ingest_stream(raw, paths, is_blocked).map_err(SyncDecodeError::BadRequest)
+    }
+}
+
 pub(super) async fn api_sync_ingest_stream(
     State(st): State<Arc<WebState>>,
     AxumQuery(params): AxumQuery<SyncIngestParams>,
@@ -667,21 +849,14 @@ pub(super) async fn api_sync_ingest_stream(
             .unwrap_or_default(),
         Err(_) => Default::default(),
     };
-    let staged = tokio::task::spawn_blocking(move || -> Result<StagedIngest> {
-        if is_zstd {
-            let decoded = decompress_zstd_bounded(raw.as_ref(), MAX_SYNC_STREAM_BYTES, "ingest-stream")?;
-            stage_ingest_stream(
-                BufReader::new(decoded.as_slice()),
-                &paths,
-                |sha| blocked.is_blocked(sha),
-            )
-        } else {
-            stage_ingest_stream(
-                BufReader::new(raw.as_ref()),
-                &paths,
-                |sha| blocked.is_blocked(sha),
-            )
-        }
+    let staged = tokio::task::spawn_blocking(move || {
+        decode_and_stage_ingest_stream(
+            raw.as_ref(),
+            is_zstd,
+            MAX_SYNC_STREAM_BYTES,
+            &paths,
+            |sha| blocked.is_blocked(sha),
+        )
     })
     .await;
 
@@ -691,7 +866,7 @@ pub(super) async fn api_sync_ingest_stream(
         synced_objects,
     } = match staged {
         Ok(Ok(v)) => v,
-        Ok(Err(e)) => return (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
+        Ok(Err(e)) => return e.into_response(),
         Err(e) => return err_resp(anyhow::anyhow!("blocking task panicked: {e}")),
     };
 
@@ -742,38 +917,14 @@ pub(super) async fn api_sync_batch(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.to_ascii_lowercase().starts_with("application/json"));
 
-    let parsed = tokio::task::spawn_blocking(move || -> Result<Vec<IngestRecord>> {
-        let payload: Vec<u8> = if is_zstd {
-            decompress_zstd_bounded(raw.as_ref(), MAX_SYNC_BATCH_BYTES, "batch")?
-        } else {
-            raw.to_vec()
-        };
-        if is_json {
-            #[derive(Deserialize)]
-            struct JsonBatch {
-                records: Vec<IngestRecord>,
-            }
-            let b: JsonBatch =
-                serde_json::from_slice(&payload).context("invalid JSON batch payload")?;
-            return Ok(b.records);
-        }
-        let mut records = Vec::new();
-        for (idx, line) in payload.split(|&b| b == b'\n').enumerate() {
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            if line.iter().all(|b| b.is_ascii_whitespace()) {
-                continue;
-            }
-            let rec: IngestRecord = serde_json::from_slice(line)
-                .with_context(|| format!("invalid JSONL ingest record on line {}", idx + 1))?;
-            records.push(rec);
-        }
-        Ok(records)
+    let parsed = tokio::task::spawn_blocking(move || {
+        decode_batch_payload(raw.as_ref(), is_zstd, is_json, MAX_SYNC_BATCH_BYTES)
     })
     .await;
 
     let records = match parsed {
         Ok(Ok(r)) => r,
-        Ok(Err(e)) => return (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
+        Ok(Err(e)) => return e.into_response(),
         Err(e) => return err_resp(anyhow::anyhow!("blocking task panicked: {e}")),
     };
 
@@ -792,6 +943,136 @@ pub(super) async fn api_sync_batch(
         }))
         .into_response(),
         Err(e) => err_resp(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_record_json() -> Vec<u8> {
+        serde_json::to_vec(&IngestRecord::Message(crate::db::MessageInput {
+            msg_key: "srv:room_test:1".into(),
+            source_key: None,
+            room_id: "room_test".into(),
+            sender: "wxid_test".into(),
+            server_id: Some(1),
+            msg_type: 1,
+            sub_type: 0,
+            sent_ts: 1_750_000_001,
+            sort_seq: 1,
+            outgoing: false,
+            recalled: false,
+            text: "streaming-sync-test".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![],
+        }))
+        .expect("serialize sample record")
+    }
+
+    #[test]
+    fn bounded_zstd_ingest_stream_accepts_exact_limit_and_rejects_oversize_with_413() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = ArchivePaths::new(tmp.path());
+        fs::create_dir_all(paths.objects_dir()).expect("objects dir");
+
+        let rec = sample_record_json();
+        let mut wire = Vec::new();
+        sync_wire::write_ingest_stream_refs(&mut wire, &[], &[rec]).expect("encode wire");
+        let compressed = zstd::bulk::compress(&wire, 1).expect("compress wire");
+
+        // Exact limit succeeds cleanly.
+        let staged = decode_and_stage_ingest_stream(
+            &compressed,
+            true,
+            wire.len(),
+            &paths,
+            |_| false,
+        )
+        .expect("exact-limit zstd stream should succeed");
+        assert_eq!(staged.records.len(), 1);
+        assert_eq!(staged.blobs_received, 0);
+
+        // One byte below decompressed length triggers 413 Payload Too Large.
+        let err = match decode_and_stage_ingest_stream(
+            &compressed,
+            true,
+            wire.len() - 1,
+            &paths,
+            |_| false,
+        ) {
+            Ok(_) => panic!("oversize zstd stream must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(err.into_response().status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Invalid zstd frame still returns 400 Bad Request.
+        let bad = match decode_and_stage_ingest_stream(
+            b"not-a-zstd-frame",
+            true,
+            1024,
+            &paths,
+            |_| false,
+        ) {
+            Ok(_) => panic!("invalid zstd stream must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(bad.into_response().status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn bounded_zstd_and_zero_copy_batch_decode_jsonl_and_json() {
+        let rec = sample_record_json();
+        let mut jsonl = Vec::new();
+        jsonl.extend_from_slice(&rec);
+        jsonl.extend_from_slice(b"\r\n\n");
+        jsonl.extend_from_slice(&rec);
+        jsonl.push(b'\n');
+
+        // Uncompressed JSONL (zero-copy slice).
+        let recs_raw = decode_batch_payload(&jsonl, false, false, jsonl.len())
+            .expect("raw jsonl batch");
+        assert_eq!(recs_raw.len(), 2);
+
+        // Zstd JSONL at exact limit succeeds; one byte over returns 413.
+        let zstd_jsonl = zstd::bulk::compress(&jsonl, 1).expect("compress jsonl");
+        let recs_zstd = decode_batch_payload(&zstd_jsonl, true, false, jsonl.len())
+            .expect("exact-limit zstd jsonl batch");
+        assert_eq!(recs_zstd.len(), 2);
+
+        let err_jsonl = match decode_batch_payload(&zstd_jsonl, true, false, jsonl.len() - 1) {
+            Ok(_) => panic!("oversize zstd jsonl must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            err_jsonl.into_response().status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+
+        // JSON object batch (uncompressed + zstd + oversize 413).
+        let mut json_obj = b"{\"records\":[".to_vec();
+        json_obj.extend_from_slice(&rec);
+        json_obj.extend_from_slice(b"]}");
+        let recs_json_raw = decode_batch_payload(&json_obj, false, true, json_obj.len())
+            .expect("raw json batch");
+        assert_eq!(recs_json_raw.len(), 1);
+
+        let zstd_json = zstd::bulk::compress(&json_obj, 1).expect("compress json");
+        let recs_json_zstd = decode_batch_payload(&zstd_json, true, true, json_obj.len())
+            .expect("exact-limit zstd json batch");
+        assert_eq!(recs_json_zstd.len(), 1);
+
+        let err_json = match decode_batch_payload(&zstd_json, true, true, json_obj.len() - 1) {
+            Ok(_) => panic!("oversize zstd json must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            err_json.into_response().status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
     }
 }
 

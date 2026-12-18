@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useState } from 'preact/hooks';
 import { ShieldCheck, Cpu, Smile, UserPlus, ListOrdered, Search, X } from 'lucide-preact';
 import { apiJson, blobUrl, fmtFullDateTime, fmtShortDate, fmtTime } from '../lib/api';
 import { useQuery } from '../lib/query';
+import { useInfiniteQuery } from '../lib/useInfiniteQuery';
 import type {
   ArchiveStatusResponse,
   EmoticonPackageRow,
@@ -56,15 +57,8 @@ export function ArchivePage({
 }) {
   const [tab, setTab] = useState<'emoticons' | 'requests' | 'solitaires'>('emoticons');
   const [activePkg, setActivePkg] = useState('');
-  const [emoticons, setEmoticons] = useState<EmoticonRow[]>([]);
-  const [emoticonsPkg, setEmoticonsPkg] = useState<string | null>(null);
-  const [hasMoreEmoticons, setHasMoreEmoticons] = useState(false);
-  const [loadingMoreEmoticons, setLoadingMoreEmoticons] = useState(false);
-  const [emoticonError, setEmoticonError] = useState(false);
   const [reqDir, setReqDir] = useState<'all' | 'in' | 'out'>('all');
   const [reqQ, setReqQ] = useState('');
-  const emoticonReqSeqRef = useRef(0);
-  const loadingMoreEmoticonsRef = useRef(false);
 
   const statusQuery = useQuery<ArchiveStatusResponse>(
     '/api/status',
@@ -82,39 +76,27 @@ export function ArchivePage({
     ? `/api/emoticons?package_id=${encodeURIComponent(activePkg)}&limit=${EMOTICON_PAGE_SIZE}`
     : `/api/emoticons?limit=${EMOTICON_PAGE_SIZE}`;
 
-  const firstEmoticonsQuery = useQuery<{ pkg: string; list: EmoticonRow[] }>(
-    firstEmoticonsUrl,
-    async (signal) => ({
-      pkg: activePkg,
-      list: await apiJson<EmoticonRow[]>(firstEmoticonsUrl, { signal }).catch(() => []),
-    }),
-    { staleTimeMs: 60_000 }
-  );
+  const emoticonsQuery = useInfiniteQuery<EmoticonRow[], EmoticonRow, number>({
+    key: firstEmoticonsUrl,
+    fetchPage: (offset, signal) => {
+      if (offset == null) {
+        return apiJson<EmoticonRow[]>(firstEmoticonsUrl, { signal }).catch(() => []);
+      }
+      const p = new URLSearchParams({
+        limit: String(EMOTICON_PAGE_SIZE),
+        offset: String(offset),
+      });
+      if (activePkg) p.set('package_id', activePkg);
+      return apiJson<EmoticonRow[]>(`/api/emoticons?${p.toString()}`, { signal });
+    },
+    getItems: (page) => page || [],
+    getNextCursor: (page, all) => (page && page.length >= EMOTICON_PAGE_SIZE ? all.length : null),
+    getItemKey: (x) => x.id ?? x.md5 ?? x.blob_sha256 ?? '',
+    staleTimeMs: 60_000,
+  });
 
-  useEffect(() => {
-    emoticonReqSeqRef.current += 1;
-    loadingMoreEmoticonsRef.current = false;
-    setLoadingMoreEmoticons(false);
-    setEmoticonError(false);
-    setEmoticons([]);
-    setEmoticonsPkg(null);
-    setHasMoreEmoticons(false);
-  }, [activePkg]);
-
-  useEffect(() => {
-    const res = firstEmoticonsQuery.data;
-    if (!res || res.pkg !== activePkg) return;
-    emoticonReqSeqRef.current += 1;
-    loadingMoreEmoticonsRef.current = false;
-    setLoadingMoreEmoticons(false);
-    setEmoticonError(false);
-    setEmoticons(res.list);
-    setEmoticonsPkg(res.pkg);
-    setHasMoreEmoticons(res.list.length >= EMOTICON_PAGE_SIZE);
-  }, [firstEmoticonsQuery.data, activePkg]);
-
-  const activeEmoticons = emoticonsPkg === activePkg ? emoticons : [];
-  const emoticonsPending = firstEmoticonsQuery.loading || emoticonsPkg !== activePkg;
+  const activeEmoticons = emoticonsQuery.items;
+  const emoticonsPending = emoticonsQuery.loading;
 
   const requestsQuery = useQuery<FriendRequestRow[]>(
     tab === 'requests' ? '/api/friend-requests?limit=500' : null,
@@ -128,43 +110,6 @@ export function ArchivePage({
     (signal) => apiJson<SolitaireRow[]>('/api/solitaires', { signal }).catch(() => []),
     { staleTimeMs: 60_000, enabled: tab === 'solitaires' }
   );
-
-  const loadMoreEmoticons = async () => {
-    if (loadingMoreEmoticonsRef.current || !hasMoreEmoticons) return;
-    const reqSeq = emoticonReqSeqRef.current;
-    loadingMoreEmoticonsRef.current = true;
-    setLoadingMoreEmoticons(true);
-    setEmoticonError(false);
-    try {
-      const p = new URLSearchParams({
-        limit: String(EMOTICON_PAGE_SIZE),
-        offset: String(emoticons.length),
-      });
-      if (activePkg) p.set('package_id', activePkg);
-      const res = await apiJson<EmoticonRow[]>(`/api/emoticons?${p.toString()}`);
-      if (reqSeq !== emoticonReqSeqRef.current) return;
-      const more = res || [];
-      setEmoticons((prev) => {
-        const keyOf = (x: EmoticonRow) => x.id ?? x.md5 ?? x.blob_sha256;
-        const seen = new Set(prev.map(keyOf));
-        const fresh = more.filter((x) => {
-          const k = keyOf(x);
-          if (k != null && seen.has(k)) return false;
-          if (k != null) seen.add(k);
-          return true;
-        });
-        return [...prev, ...fresh];
-      });
-      setHasMoreEmoticons(more.length >= EMOTICON_PAGE_SIZE);
-    } catch {
-      if (reqSeq === emoticonReqSeqRef.current) setEmoticonError(true);
-    } finally {
-      if (reqSeq === emoticonReqSeqRef.current) {
-        loadingMoreEmoticonsRef.current = false;
-        setLoadingMoreEmoticons(false);
-      }
-    }
-  };
 
   const status = statusQuery.data;
   const packages = packagesQuery.data ?? [];
@@ -370,7 +315,11 @@ export function ArchivePage({
             value={tab}
             onChange={setTab}
             items={[
-              { value: 'emoticons', label: '表情', count: status.emoticons ?? emoticons.length },
+              {
+                value: 'emoticons',
+                label: '表情',
+                count: status.emoticons ?? activeEmoticons.length,
+              },
               {
                 value: 'requests',
                 label: '好友验证',
@@ -482,11 +431,11 @@ export function ArchivePage({
                   ))}
                 </div>
                 <InfiniteScrollFooter
-                  hasMore={hasMoreEmoticons && !emoticonsPending}
-                  loading={loadingMoreEmoticons}
-                  error={emoticonError}
+                  hasMore={emoticonsQuery.hasMore}
+                  loading={emoticonsQuery.loadingMore}
+                  error={Boolean(emoticonsQuery.moreError)}
                   cursor={`${activePkg}:${activeEmoticons.length}`}
-                  onLoadMore={() => void loadMoreEmoticons()}
+                  onLoadMore={() => void emoticonsQuery.loadMore()}
                   endText={`已加载全部 ${activeEmoticons.length.toLocaleString('en-US')} 个表情`}
                 />
               </>

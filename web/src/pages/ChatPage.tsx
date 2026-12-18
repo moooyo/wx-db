@@ -1,11 +1,14 @@
 import type { JSX } from 'preact';
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { MessageSquare } from 'lucide-preact';
 import { apiJson, apiPost, navigate } from '../lib/api';
 import { queryClient, useQuery } from '../lib/query';
 import type {
+  AnchorRect,
+  AttachmentRow,
   DirectoryPerson,
   DirectoryResponse,
+  ForwardItem,
   ForwardPopoverState,
   LightboxMedia,
   MessageDetailPopoverState,
@@ -370,10 +373,10 @@ export function ChatPage({
     }
   };
 
-  const openRoom = (rid: string, around: number | null = null) => {
+  const openRoom = useCallback((rid: string, around: number | null = null) => {
     setSenderFilter(null);
     navigate(`/chat/${encodeURIComponent(rid)}${around ? `?around=${around}` : ''}`);
-  };
+  }, []);
 
   const toggleRoomPin = async (
     targetRoom: Pick<RoomSummary, 'room_id' | 'pinned_ts'> & Partial<RoomSummary>,
@@ -442,15 +445,43 @@ export function ChatPage({
     }
   };
 
-  const jumpToMessage = (targetId: number) => {
-    if (!targetId) return;
-    if (timelineHandleRef.current?.scrollToMessage(targetId)) {
-      setFlashId(null);
-      requestAnimationFrame(() => setFlashId(targetId));
-    } else if (roomId) {
-      openRoom(roomId, targetId);
-    }
-  };
+  const jumpToMessage = useCallback(
+    (targetId: number) => {
+      if (!targetId) return;
+      if (timelineHandleRef.current?.scrollToMessage(targetId)) {
+        setFlashId(null);
+        requestAnimationFrame(() => setFlashId(targetId));
+      } else if (roomId) {
+        openRoom(roomId, targetId);
+      }
+    },
+    [roomId, openRoom]
+  );
+
+  const handleToggleOcr = useCallback((key: string) => {
+    setOcrOpen((prev) => ({ ...prev, [key]: !prev[key] }));
+  }, []);
+
+  const handleOpenProfile = useCallback((handle: string, rect: AnchorRect) => {
+    setProfilePop({ handle, rect });
+  }, []);
+
+  const handleOpenDetail = useCallback((message: WebMessageRow, rect: AnchorRect) => {
+    setDetailPop({ message, rect });
+  }, []);
+
+  const handleOpenForward = useCallback(
+    (
+      title: string,
+      items: ForwardItem[],
+      rect: AnchorRect,
+      attachments: AttachmentRow[],
+      messageId: number
+    ) => {
+      setForwardPop({ title, items, rect, attachments, messageId });
+    },
+    []
+  );
 
   return (
     <div class={`chat-layout ${roomId ? 'has-room' : ''}`}>
@@ -518,13 +549,11 @@ export function ChatPage({
               handleRef={timelineHandleRef}
               onLoadOlder={() => void loadOlder()}
               onLoadNewer={() => void loadNewer()}
-              onToggleOcr={(key) => setOcrOpen((prev) => ({ ...prev, [key]: !prev[key] }))}
+              onToggleOcr={handleToggleOcr}
               onOpenLightbox={onOpenLightbox}
-              onOpenProfile={(handle, rect) => setProfilePop({ handle, rect })}
-              onOpenDetail={(message, rect) => setDetailPop({ message, rect })}
-              onOpenForward={(title, items, rect, attachments, messageId) =>
-                setForwardPop({ title, items, rect, attachments, messageId })
-              }
+              onOpenProfile={handleOpenProfile}
+              onOpenDetail={handleOpenDetail}
+              onOpenForward={handleOpenForward}
               onJumpToMessage={jumpToMessage}
             />
           </>

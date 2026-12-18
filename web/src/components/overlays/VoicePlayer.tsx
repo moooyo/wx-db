@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { ChevronDown, ChevronUp } from 'lucide-preact';
 import { blobUrl, fmtDuration, fmtOffset, parseJsonSafe } from '../../lib/api';
 import type { AttachmentRow, VoiceTranscriptSegment } from '../../lib/ui-types';
@@ -18,18 +18,30 @@ export function VoicePlayer({ attachment }: { attachment: AttachmentRow }) {
   const rafRef = useRef<number | null>(null);
   const progressRef = useRef(0);
   const lastSecRef = useRef(0);
+  const pendingSeekSecRef = useRef<number | null>(null);
   const dragRef = useRef({ active: false, startX: 0, moved: false });
+  const [srcArmed, setSrcArmed] = useState(false);
   const [playing, setPlaying] = useState(false);
   const [scrubbing, setScrubbing] = useState(false);
   const [durMs, setDurMs] = useState(attachment.duration_ms || 0);
   const [activeSegIdx, setActiveSegIdx] = useState(-1);
   const [expanded, setExpanded] = useState(false);
 
-  const segments = parseJsonSafe<VoiceTranscriptSegment[]>(
-    attachment.transcript_segments_json,
-    []
+  const segments = useMemo(
+    () => parseJsonSafe<VoiceTranscriptSegment[]>(attachment.transcript_segments_json, []),
+    [attachment.transcript_segments_json]
   );
   const hasTranscript = Boolean(attachment.transcript_text || segments.length > 0);
+
+  useEffect(() => {
+    setSrcArmed(false);
+    setPlaying(false);
+    setDurMs(attachment.duration_ms || 0);
+    setActiveSegIdx(-1);
+    pendingSeekSecRef.current = null;
+    progressRef.current = 0;
+    lastSecRef.current = -1;
+  }, [attachment.blob_sha256, attachment.duration_ms]);
 
   const paintProgress = (ratio: number, ms: number) => {
     const p = Math.max(0, Math.min(1, ratio));
@@ -106,9 +118,19 @@ export function VoicePlayer({ attachment }: { attachment: AttachmentRow }) {
     };
   }, [playing, durMs, expanded]);
 
+  // Attach `/blob/{sha}` lazily on play/seek so scrolling chat never triggers SILK transcoding.
+  const ensureAudioSrc = (a: HTMLAudioElement): boolean => {
+    if (!attachment.blob_sha256) return false;
+    if (!a.getAttribute('src')) {
+      a.src = blobUrl(attachment.blob_sha256);
+      setSrcArmed(true);
+    }
+    return true;
+  };
+
   const togglePlay = () => {
     const a = audioRef.current;
-    if (!a || !attachment.blob_sha256) return;
+    if (!a || !ensureAudioSrc(a)) return;
     if (playing) a.pause();
     else a.play().catch(() => {});
   };
@@ -121,8 +143,15 @@ export function VoicePlayer({ attachment }: { attachment: AttachmentRow }) {
     const ratio = total > 0 ? clamped / total : 0;
     lastSecRef.current = -1;
     paintProgress(ratio, clamped);
-    if (a) {
-      a.currentTime = clamped / 1000;
+    if (a && ensureAudioSrc(a)) {
+      const targetSec = clamped / 1000;
+      if (a.readyState >= 1) {
+        pendingSeekSecRef.current = null;
+        a.currentTime = targetSec;
+      } else {
+        pendingSeekSecRef.current = targetSec;
+        if (!autoPlay) a.load();
+      }
       if (autoPlay && !playing) a.play().catch(() => {});
     }
   };
@@ -143,8 +172,8 @@ export function VoicePlayer({ attachment }: { attachment: AttachmentRow }) {
       {attachment.blob_sha256 && (
         <audio
           ref={audioRef}
-          src={blobUrl(attachment.blob_sha256)}
-          preload="metadata"
+          src={srcArmed ? blobUrl(attachment.blob_sha256) : undefined}
+          preload="none"
           onPlay={() => setPlaying(true)}
           onPause={() => setPlaying(false)}
           onEnded={() => {
@@ -154,8 +183,13 @@ export function VoicePlayer({ attachment }: { attachment: AttachmentRow }) {
             paintProgress(0, 0);
           }}
           onLoadedMetadata={(e) => {
-            if (isFinite(e.currentTarget.duration)) {
-              setDurMs(Math.round(e.currentTarget.duration * 1000));
+            const a = e.currentTarget;
+            if (isFinite(a.duration)) {
+              setDurMs(Math.round(a.duration * 1000));
+            }
+            if (pendingSeekSecRef.current != null) {
+              a.currentTime = pendingSeekSecRef.current;
+              pendingSeekSecRef.current = null;
             }
           }}
         />

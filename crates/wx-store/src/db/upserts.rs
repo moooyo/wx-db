@@ -586,25 +586,27 @@ pub(super) fn lookup_contact_display_tx(tx: &Transaction<'_>, handle: &str) -> O
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct MessageMeta {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Legacy flat fields from pre-O01 rows: read-only compatibility on deserialize,
+    // never serialized on new writes because `rich` is the single source of truth.
+    #[serde(default, skip_serializing)]
     pub(super) sticker_md5: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing)]
     pub(super) link_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing)]
     pub(super) link_source: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing)]
     pub(super) transfer_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing)]
     pub(super) pay_subtype: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing)]
     pub(super) transfer_payer: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing)]
     pub(super) transfer_receiver: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing)]
     pub(super) transfer_amount: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing)]
     pub(super) transfer_memo: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing)]
     pub(super) is_group_split: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) reply_sender: Option<String>,
@@ -616,19 +618,117 @@ pub(super) struct MessageMeta {
 
 impl MessageMeta {
     fn is_empty(&self) -> bool {
-        self.sticker_md5.is_none()
-            && self.link_url.is_none()
-            && self.link_source.is_none()
-            && self.transfer_id.is_none()
-            && self.pay_subtype.is_none()
-            && self.transfer_payer.is_none()
-            && self.transfer_receiver.is_none()
-            && self.transfer_amount.is_none()
-            && self.transfer_memo.is_none()
-            && self.is_group_split.is_none()
-            && self.reply_sender.is_none()
-            && self.reply_text.is_none()
-            && self.rich.is_none()
+        self.reply_sender.is_none() && self.reply_text.is_none() && self.rich.is_none()
+    }
+
+    pub(super) fn into_sticker_md5(self) -> Option<String> {
+        match self.rich {
+            Some(wx_protocol::RichPayload::Sticker { md5, .. }) => md5.or(self.sticker_md5),
+            _ => self.sticker_md5,
+        }
+    }
+
+    pub(super) fn into_link_card_meta(self) -> wx_protocol::rich::LinkCardMeta {
+        match self.rich {
+            Some(wx_protocol::RichPayload::LinkCard { url, source, .. }) => {
+                wx_protocol::rich::LinkCardMeta {
+                    url: url.or(self.link_url),
+                    source: source.or(self.link_source),
+                }
+            }
+            Some(wx_protocol::RichPayload::Music { url, .. }) => wx_protocol::rich::LinkCardMeta {
+                url: url.or(self.link_url),
+                source: self.link_source,
+            },
+            _ => wx_protocol::rich::LinkCardMeta {
+                url: self.link_url,
+                source: self.link_source,
+            },
+        }
+    }
+
+    pub(super) fn into_parsed_transfer(self) -> wx_protocol::rich::ParsedTransfer {
+        match self.rich {
+            Some(wx_protocol::RichPayload::Transfer {
+                amount,
+                memo,
+                pay_subtype,
+                transfer_id,
+                payer,
+                receiver,
+            }) => wx_protocol::rich::ParsedTransfer {
+                amount: amount.or(self.transfer_amount),
+                memo: memo.or(self.transfer_memo),
+                pay_subtype: pay_subtype.or(self.pay_subtype),
+                transfer_id: transfer_id.or(self.transfer_id),
+                payer: payer.or(self.transfer_payer),
+                receiver: receiver.or(self.transfer_receiver),
+            },
+            _ => wx_protocol::rich::ParsedTransfer {
+                amount: self.transfer_amount,
+                memo: self.transfer_memo,
+                pay_subtype: self.pay_subtype,
+                transfer_id: self.transfer_id,
+                payer: self.transfer_payer,
+                receiver: self.transfer_receiver,
+            },
+        }
+    }
+
+    pub(super) fn into_transfer_list_fields(self, kind: &str) -> (ExtractedTransferFields, bool) {
+        match self.rich {
+            Some(wx_protocol::RichPayload::Transfer {
+                amount,
+                memo,
+                pay_subtype,
+                payer,
+                receiver,
+                ..
+            }) => {
+                let pay_subtype = pay_subtype.or(self.pay_subtype);
+                let xml_status_code =
+                    wx_protocol::rich::transfer_status_code_from_subtype(pay_subtype.as_deref());
+                (
+                    ExtractedTransferFields {
+                        amount: amount.or(self.transfer_amount),
+                        memo: memo.or(self.transfer_memo),
+                        payer: payer.or(self.transfer_payer),
+                        receiver: receiver.or(self.transfer_receiver),
+                        xml_status_code,
+                    },
+                    false,
+                )
+            }
+            Some(wx_protocol::RichPayload::RedPacket {
+                wish,
+                is_group_split,
+            }) => (
+                ExtractedTransferFields {
+                    amount: self.transfer_amount,
+                    memo: wish.or(self.transfer_memo),
+                    payer: self.transfer_payer,
+                    receiver: self.transfer_receiver,
+                    xml_status_code: None,
+                },
+                kind == "red_envelope"
+                    && (is_group_split || self.is_group_split.unwrap_or(false)),
+            ),
+            _ => {
+                let xml_status_code = wx_protocol::rich::transfer_status_code_from_subtype(
+                    self.pay_subtype.as_deref(),
+                );
+                (
+                    ExtractedTransferFields {
+                        amount: self.transfer_amount,
+                        memo: self.transfer_memo,
+                        payer: self.transfer_payer,
+                        receiver: self.transfer_receiver,
+                        xml_status_code,
+                    },
+                    kind == "red_envelope" && self.is_group_split.unwrap_or(false),
+                )
+            }
+        }
     }
 }
 
@@ -654,14 +754,15 @@ pub(super) fn extract_message_meta(
     raw_json: &str,
     display_text: &str,
 ) -> Option<String> {
-    let is_sticker = msg_type == 47 || (msg_type == 49 && sub_type == 8);
-    let is_link = msg_type == 49 && wx_protocol::rich::is_link_card_sub_type(sub_type);
-    let is_transfer = msg_type == 49 && sub_type == 2000;
-    let is_red_packet = msg_type == 49 && matches!(sub_type, 2001 | 2003);
     let is_quote = msg_type == 49 && sub_type == 57;
-    let is_other_rich = matches!(msg_type, 42 | 48 | 50 | 66 | 67 | 10000 | 10002)
-        || (msg_type == 49 && matches!(sub_type, 3 | 17 | 33 | 36 | 51 | 62 | 63 | 87 | 124));
-    if !(is_sticker || is_link || is_transfer || is_red_packet || is_quote || is_other_rich) {
+    let is_rich = matches!(msg_type, 42 | 47 | 48 | 50 | 66 | 67 | 10000 | 10002)
+        || (msg_type == 49
+            && (wx_protocol::rich::is_link_card_sub_type(sub_type)
+                || matches!(
+                    sub_type,
+                    8 | 17 | 33 | 36 | 51 | 62 | 63 | 87 | 124 | 2000 | 2001 | 2003
+                )));
+    if !(is_quote || is_rich) {
         return None;
     }
     let body = if raw_json.len() > 2 {
@@ -669,43 +770,22 @@ pub(super) fn extract_message_meta(
     } else {
         String::new()
     };
+    if body.is_empty() {
+        return None;
+    }
     let mut meta = MessageMeta::default();
-    if !body.is_empty() {
-        if is_sticker {
-            meta.sticker_md5 = wx_protocol::rich::extract_xml_attr(&body, "md5")
-                .map(|s| s.to_ascii_lowercase());
-        }
-        if is_link {
-            let lm = wx_protocol::rich::extract_link_card_meta(&body);
-            meta.link_url = lm.url;
-            meta.link_source = lm.source;
-        }
-        if is_transfer {
-            let p = wx_protocol::rich::extract_transfer_details(&body);
-            meta.transfer_id = p.transfer_id;
-            meta.pay_subtype = p.pay_subtype;
-            meta.transfer_payer = p.payer;
-            meta.transfer_receiver = p.receiver;
-            meta.transfer_amount = p.amount.map(|a| a.replace('￥', "¥"));
-            meta.transfer_memo = p.memo;
-        }
-        if is_red_packet {
-            meta.transfer_memo = wx_protocol::rich::extract_red_envelope_wish(&body);
-            if wx_protocol::rich::is_group_split_xml(&body) {
-                meta.is_group_split = Some(true);
+    if is_quote {
+        if let Some((sender, text)) = wx_protocol::rich::extract_reply_preview(&body) {
+            if !sender.is_empty() {
+                meta.reply_sender = Some(sender);
+            }
+            if !text.is_empty() {
+                meta.reply_text = Some(text);
             }
         }
-        if is_quote {
-            if let Some((sender, text)) = wx_protocol::rich::extract_reply_preview(&body) {
-                if !sender.is_empty() {
-                    meta.reply_sender = Some(sender);
-                }
-                if !text.is_empty() {
-                    meta.reply_text = Some(text);
-                }
-            }
-        }
-        meta.rich = wx_protocol::rich::extract_rich_payload(msg_type, sub_type, &body, display_text);
+    } else {
+        meta.rich =
+            wx_protocol::rich::extract_rich_payload(msg_type, sub_type, &body, display_text);
     }
     if meta.is_empty() {
         None
@@ -1344,46 +1424,42 @@ pub(super) fn upsert_article_tx(
             } else {
                 old_body.as_str()
             };
-            let searchable_changed = new_pub != old_pub.as_deref()
-                || new_title != old_title.as_deref()
-                || new_author != old_author.as_deref()
-                || new_pub_ts != old_pub_ts
-                || new_body != old_body;
-            let changed = searchable_changed
-                || a.capture_state != old_state
-                || new_html != old_html_sha.as_deref()
-                || assets_changed;
-            if changed {
+            let pub_changed = new_pub != old_pub.as_deref();
+            let title_changed = new_title != old_title.as_deref();
+            let author_changed = new_author != old_author.as_deref();
+            let pub_ts_changed = new_pub_ts != old_pub_ts;
+            let body_changed = new_body != old_body;
+            let state_changed = a.capture_state != old_state;
+            let html_changed = new_html != old_html_sha.as_deref();
+
+            let searchable_changed =
+                pub_changed || title_changed || author_changed || pub_ts_changed || body_changed;
+            let row_changed = searchable_changed || state_changed || html_changed;
+            if row_changed || assets_changed {
                 let captured_ms = if a.capture_state == "complete" || a.capture_state == "partial" {
                     Some(now)
                 } else {
                     old_captured_ms
                 };
-                tx.execute(
-                    "UPDATE articles SET
-                       publisher_name = ?2,
-                       title = ?3,
-                       author = ?4,
-                       published_ts = ?5,
-                       capture_state = ?6,
-                       html_sha256 = ?7,
-                       body_text = ?8,
-                       captured_ms = ?9,
-                       updated_ms = ?10
-                     WHERE id = ?1",
-                    params![
-                        id,
-                        new_pub,
-                        new_title,
-                        new_author,
-                        new_pub_ts,
-                        a.capture_state,
-                        new_html,
-                        new_body,
-                        captured_ms,
-                        now
-                    ],
-                )?;
+                let captured_changed = captured_ms != old_captured_ms;
+                let fields: [ColumnChange<'_>; 8] = [
+                    ("publisher_name", pub_changed, &new_pub),
+                    ("title", title_changed, &new_title),
+                    ("author", author_changed, &new_author),
+                    ("published_ts", pub_ts_changed, &new_pub_ts),
+                    ("capture_state", state_changed, &a.capture_state),
+                    ("html_sha256", html_changed, &new_html),
+                    ("body_text", body_changed, &new_body),
+                    ("captured_ms", captured_changed, &captured_ms),
+                ];
+                if row_changed || captured_changed {
+                    update_changed_columns(tx, "articles", &fields, "id = ?", &[&id], Some(now))?;
+                } else {
+                    // Only `article_assets` rows were added; bump `updated_ms` without rewriting
+                    // unchanged columns or overflow `body_text` pages.
+                    tx.prepare_cached("UPDATE articles SET updated_ms = ?1 WHERE id = ?2")?
+                        .execute(params![now, id])?;
+                }
             }
             (id, searchable_changed)
         } else {
@@ -1392,20 +1468,19 @@ pub(super) fn upsert_article_tx(
             let new_title = old_title.as_deref().or(a.title.as_deref());
             let new_author = old_author.as_deref().or(a.author.as_deref());
             let new_pub_ts = old_pub_ts.or(a.published_ts);
-            let changed = new_pub != old_pub.as_deref()
-                || new_title != old_title.as_deref()
-                || new_author != old_author.as_deref()
-                || new_pub_ts != old_pub_ts;
+            let pub_changed = new_pub != old_pub.as_deref();
+            let title_changed = new_title != old_title.as_deref();
+            let author_changed = new_author != old_author.as_deref();
+            let pub_ts_changed = new_pub_ts != old_pub_ts;
+            let changed = pub_changed || title_changed || author_changed || pub_ts_changed;
             if changed {
-                tx.execute(
-                    "UPDATE articles SET
-                       publisher_name = ?2,
-                       title = ?3,
-                       author = ?4,
-                       published_ts = ?5
-                     WHERE id = ?1",
-                    params![id, new_pub, new_title, new_author, new_pub_ts],
-                )?;
+                let fields: [ColumnChange<'_>; 4] = [
+                    ("publisher_name", pub_changed, &new_pub),
+                    ("title", title_changed, &new_title),
+                    ("author", author_changed, &new_author),
+                    ("published_ts", pub_ts_changed, &new_pub_ts),
+                ];
+                update_changed_columns(tx, "articles", &fields, "id = ?", &[&id], None)?;
             }
             (id, changed)
         }
@@ -1709,51 +1784,34 @@ pub(super) fn upsert_moment_tx(
             old_raw_xml.as_str()
         };
 
-        let searchable_changed = new_text != old_text
-            || new_loc != old_loc.as_deref()
-            || new_link_title != old_link_title.as_deref()
-            || new_comments != old_comments.as_deref();
-        let row_changed = searchable_changed
-            || new_author != old_author
-            || new_ts != old_ts
-            || new_link_url != old_link_url.as_deref()
-            || new_media != old_media
-            || new_likes != old_likes.as_deref()
-            || new_raw_xml != old_raw_xml;
+        let author_changed = new_author != old_author;
+        let ts_changed = new_ts != old_ts;
+        let text_changed = new_text != old_text;
+        let loc_changed = new_loc != old_loc.as_deref();
+        let link_title_changed = new_link_title != old_link_title.as_deref();
+        let link_url_changed = new_link_url != old_link_url.as_deref();
+        let media_changed = new_media != old_media;
+        let likes_changed = new_likes != old_likes.as_deref();
+        let comments_changed = new_comments != old_comments.as_deref();
+        let raw_xml_changed = new_raw_xml != old_raw_xml;
 
-        if row_changed {
-            let mut stmt = tx.prepare_cached(
-                "UPDATE moments SET
-                   author = ?2,
-                   posted_ts = ?3,
-                   text = ?4,
-                   location = ?5,
-                   link_title = ?6,
-                   link_url = ?7,
-                   media_json = ?8,
-                   likes_json = ?9,
-                   comments_json = ?10,
-                   raw_xml = ?11,
-                   updated_ms = ?12
-                 WHERE id = ?1",
-            )?;
-            stmt.execute(params![
-                id,
-                new_author,
-                new_ts,
-                new_text,
-                new_loc,
-                new_link_title,
-                new_link_url,
-                new_media,
-                new_likes,
-                new_comments,
-                new_raw_xml,
-                now
-            ])?;
-            if new_media != old_media {
-                sync_moment_media_tx(tx, id, new_media.as_deref())?;
-            }
+        let searchable_changed =
+            text_changed || loc_changed || link_title_changed || comments_changed;
+        let fields: [ColumnChange<'_>; 10] = [
+            ("author", author_changed, &new_author),
+            ("posted_ts", ts_changed, &new_ts),
+            ("text", text_changed, &new_text),
+            ("location", loc_changed, &new_loc),
+            ("link_title", link_title_changed, &new_link_title),
+            ("link_url", link_url_changed, &new_link_url),
+            ("media_json", media_changed, &new_media),
+            ("likes_json", likes_changed, &new_likes),
+            ("comments_json", comments_changed, &new_comments),
+            ("raw_xml", raw_xml_changed, &new_raw_xml),
+        ];
+        update_changed_columns(tx, "moments", &fields, "id = ?", &[&id], Some(now))?;
+        if media_changed {
+            sync_moment_media_tx(tx, id, new_media.as_deref())?;
         }
         (id, searchable_changed)
     } else {

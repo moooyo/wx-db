@@ -1,11 +1,11 @@
 [package]
 name = "wx-sqlcipher-vfs"
-version = "0.2.0"
-edition = "2021"
-rust-version = "1.89"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 description = "Read-only SQLite VFS with on-demand SQLCipher 4.x page decryption and WAL overlay"
 
 [dependencies]
-anyhow = "1"
-rusqlite = { version = "0.32", features = ["bundled"] }
+anyhow = { workspace = true }
+rusqlite = { workspace = true }

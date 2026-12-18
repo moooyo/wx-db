@@ -24,7 +24,7 @@ import {
   KindChip,
   SheenCard,
 } from '../../components/Motion';
-import type { LoupeMonthDatum } from '../../components/Controls';
+import type { LoupeMonthDatum } from './GlassLoupeBars';
 import { SearchFacetsSidebar, SearchHistogramCard } from './SearchFacetsSidebar';
 
 export function MessageHitRow({

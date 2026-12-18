@@ -151,11 +151,37 @@ struct AppConfig: Codable, Equatable, Sendable {
     }
 }
 
-/// Keychain storage for the least-privilege HTTPS sync Bearer token (`WX_DB_SYNC_TOKEN`).
+/// Keychain storage for the HTTPS sync Bearer token (`WX_DB_SYNC_TOKEN`) and WeChat DB raw key.
 enum KeychainStore {
     private static let service = "wx-db.sync-token"
     private static let account = "default"
+    private static let wechatKeyService = "wx-db.wechat-key"
     private static let logger = Logger(subsystem: "com.wx-db.sync", category: "KeychainStore")
+
+    /// Read the 64-hex WeChat SQLCipher raw key directly via Security.framework (`SecItemCopyMatching`)
+    /// matching `crates/wx-collector/src/wechat/keychain.rs` (`service = "wx-db.wechat-key"`, `account`).
+    /// Returns `nil` when absent so the Rust collector can still fall back to CLI/env lookup.
+    static func loadWeChatKey(account: String) -> String? {
+        let trimmedAccount = account.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedAccount.isEmpty else { return nil }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: wechatKeyService,
+            kSecAttrAccount as String: trimmedAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess,
+              let data = result as? Data,
+              let str = String(data: data, encoding: .utf8)
+        else {
+            return nil
+        }
+        let trimmedKey = str.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmedKey.isEmpty ? nil : trimmedKey
+    }
 
     static func loadToken() -> String {
         let query: [String: Any] = [

@@ -4,7 +4,10 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicI64, Ordering},
+    sync::{
+        atomic::{AtomicI64, Ordering},
+        Mutex, OnceLock,
+    },
     time::{Duration, SystemTime},
 };
 
@@ -22,6 +25,14 @@ const BATCH_SYNCFS_MIN_FILES: usize = 4;
 /// Minimum interval between automatic `incoming/` orphan sweeps across batches.
 const INCOMING_SWEEP_COOLDOWN_MS: i64 = 3600 * 1000;
 static LAST_INCOMING_SWEEP_MS: AtomicI64 = AtomicI64::new(0);
+
+/// Canonicalized `objects/<xx>` shard directories whose parent `objects/` and archive `root/`
+/// directory entries have already been durably synced in this process.
+static CONFIRMED_SHARD_DIRS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+fn confirmed_shard_dirs() -> &'static Mutex<HashSet<PathBuf>> {
+    CONFIRMED_SHARD_DIRS.get_or_init(|| Mutex::new(HashSet::new()))
+}
 
 pub use wx_protocol::wire::{sha256_bytes, validate_sha256};
 
@@ -156,6 +167,14 @@ pub fn sync_object_files(paths: &ArchivePaths, files: &[PathBuf]) -> Result<()> 
                 fs::metadata(file)?;
             }
             rustix::fs::syncfs(File::open(paths.objects_dir())?)?;
+            let canonical_shards: Vec<PathBuf> = shards
+                .iter()
+                .map(|s| fs::canonicalize(s).unwrap_or_else(|_| s.to_path_buf()))
+                .collect();
+            let mut confirmed = confirmed_shard_dirs()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            confirmed.extend(canonical_shards);
             return Ok(());
         }
     }
@@ -188,11 +207,28 @@ pub fn sync_object_files(paths: &ArchivePaths, files: &[PathBuf]) -> Result<()> 
             Ok(())
         })?;
     }
-    for shard in shards {
+    for shard in &shards {
         sync_dir(shard)?;
     }
-    sync_dir(&paths.objects_dir())?;
-    sync_dir(paths.root())
+    let canonical_shards: Vec<PathBuf> = shards
+        .iter()
+        .map(|s| fs::canonicalize(s).unwrap_or_else(|_| s.to_path_buf()))
+        .collect();
+    let needs_parent_sync = {
+        let confirmed = confirmed_shard_dirs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        canonical_shards.iter().any(|s| !confirmed.contains(s))
+    };
+    if needs_parent_sync {
+        sync_dir(&paths.objects_dir())?;
+        sync_dir(paths.root())?;
+        let mut confirmed = confirmed_shard_dirs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        confirmed.extend(canonical_shards);
+    }
+    Ok(())
 }
 
 /// Stream a local file into `objects/<xx>/<sha256>` atomically.
@@ -860,6 +896,39 @@ mod tests {
             BTreeSet::from([sha_present_missing]),
             "only blobs still registered with status='present' may be recorded as corrupt"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn sync_object_files_tracks_confirmed_shard_dirs() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = ArchivePaths::new(tmp.path());
+        fs::create_dir_all(paths.objects_dir())?;
+
+        let mut batch1 = BatchSyncTracker::new();
+        let (sha1, _) = batch1.put_bytes_staged(&paths, b"shard-durability-first")?;
+        let shard1 = fs::canonicalize(object_path(&paths, &sha1)?.parent().unwrap())?;
+        assert!(
+            !confirmed_shard_dirs()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&shard1),
+            "shard must not be marked confirmed before sync_object_files completes"
+        );
+        batch1.flush_confirmed(&paths)?;
+        assert!(
+            confirmed_shard_dirs()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&shard1),
+            "shard must be marked confirmed after parent dirs are synced"
+        );
+
+        // Subsequent flush into the same archive succeeds while reusing the confirmed shard entry.
+        let mut batch2 = BatchSyncTracker::new();
+        let (sha2, _) = batch2.put_bytes_staged(&paths, b"shard-durability-second")?;
+        batch2.flush_confirmed(&paths)?;
+        assert!(object_path(&paths, &sha2)?.is_file());
         Ok(())
     }
 }

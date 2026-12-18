@@ -233,33 +233,81 @@ pub fn reconcile(observations: &[Observation]) -> Result<Report> {
     let mut rejected_matches: Vec<RejectedMatch> = Vec::new();
     let mut match_candidates: Vec<MatchCandidate> = Vec::new();
 
-    // Detect R15-style negative matches: distinct authoritative payment IDs sharing a raw merchant order value.
-    let settlement_ids: Vec<String> = settlements_by_id.keys().cloned().collect();
-    for i in 0..settlement_ids.len() {
-        for j in (i + 1)..settlement_ids.len() {
-            let s1 = &settlements_by_id[&settlement_ids[i]];
-            let s2 = &settlements_by_id[&settlement_ids[j]];
+    // Detect R15-style negative matches in O(N log N): index authoritative settlements by
+    // (tx_kind, raw_merchant_order) so only genuinely order-colliding pairs are compared.
+    let settlements: Vec<&Settlement> = settlements_by_id.values().collect();
+    let mut by_merchant_order: BTreeMap<(TxKind, &str), Vec<usize>> = BTreeMap::new();
+    let mut unconfirmed_fuzzy_cands: Vec<&Settlement> = Vec::new();
 
-            if s1.tx_kind == s2.tx_kind {
-                if let Some(shared_order) = shared_raw_merchant_order(s1, s2) {
-                    if settlements_have_distinct_payment_ids(s1, s2) {
-                        rejected_matches.push(RejectedMatch {
-                            left_settlement_id: s1.id.clone(),
-                            right_settlement_id: s2.id.clone(),
-                            shared_raw_order_id: Some(shared_order.clone()),
-                            reason: RejectedMatchReason::DistinctAuthoritativePaymentIds,
-                            detail: format!(
-                                "distinct authoritative payment IDs prevent merging settlements sharing raw merchant order '{shared_order}'"
-                            ),
-                        });
-                    }
+    for (idx, s) in settlements.iter().enumerate() {
+        let mut has_nonempty_auth = false;
+        let mut has_any_auth = false;
+        let mut raw_orders: Vec<&str> = Vec::new();
+
+        for sid in &s.identifiers {
+            if sid.is_authoritative() {
+                has_any_auth = true;
+                if !sid.value.is_empty() {
+                    has_nonempty_auth = true;
                 }
             }
+            if sid.kind == IdKind::MerchantOrderId && !sid.value.is_empty() {
+                raw_orders.push(sid.value.as_str());
+            }
+        }
 
-            // Detect uncertain fuzzy match between an Unconfirmed candidate (without authoritative ID)
-            // and a Confirmed settlement.
-            maybe_push_fuzzy_settlement_candidate(s1, s2, &mut match_candidates);
-            maybe_push_fuzzy_settlement_candidate(s2, s1, &mut match_candidates);
+        if has_nonempty_auth && !raw_orders.is_empty() {
+            raw_orders.sort_unstable();
+            raw_orders.dedup();
+            for order in raw_orders {
+                by_merchant_order
+                    .entry((s.tx_kind, order))
+                    .or_default()
+                    .push(idx);
+            }
+        }
+
+        if s.status == SettlementStatus::Unconfirmed && !has_any_auth {
+            unconfirmed_fuzzy_cands.push(*s);
+        }
+    }
+
+    let mut r15_candidate_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for indices in by_merchant_order.values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        for a in 0..indices.len() {
+            for b in (a + 1)..indices.len() {
+                r15_candidate_pairs.insert((indices[a], indices[b]));
+            }
+        }
+    }
+
+    for (i, j) in r15_candidate_pairs {
+        let s1 = settlements[i];
+        let s2 = settlements[j];
+        if let Some(shared_order) = shared_raw_merchant_order(s1, s2) {
+            if settlements_have_distinct_payment_ids(s1, s2) {
+                rejected_matches.push(RejectedMatch {
+                    left_settlement_id: s1.id.clone(),
+                    right_settlement_id: s2.id.clone(),
+                    shared_raw_order_id: Some(shared_order.clone()),
+                    reason: RejectedMatchReason::DistinctAuthoritativePaymentIds,
+                    detail: format!(
+                        "distinct authoritative payment IDs prevent merging settlements sharing raw merchant order '{shared_order}'"
+                    ),
+                });
+            }
+        }
+    }
+
+    // Detect uncertain fuzzy match between an Unconfirmed candidate (without authoritative ID)
+    // and a Confirmed settlement via a deterministic (tx_kind, amount) + time-window index.
+    if !unconfirmed_fuzzy_cands.is_empty() {
+        let confirmed_fuzzy_index = ConfirmedFuzzyIndex::build(&settlements);
+        for cand in unconfirmed_fuzzy_cands {
+            confirmed_fuzzy_index.emit_fuzzy_candidates(cand, &mut match_candidates);
         }
     }
 
@@ -288,120 +336,121 @@ pub fn reconcile(observations: &[Observation]) -> Result<Report> {
     let mut auto_requests_by_purchase: BTreeMap<String, Vec<(&Settlement, ScopedId)>> =
         BTreeMap::new();
 
-    for refund in &confirmed_refunds {
-        let hard_matches = find_hard_purchase_candidates(refund, &confirmed_purchases);
+    if !confirmed_refunds.is_empty() {
+        let purchase_index = PurchaseIndex::build(&confirmed_purchases);
 
-        match hard_matches.len() {
-            0 => {
-                // Refund is confirmed even while its purchase allocation is pending.
-                let fuzzy_ids = emit_fuzzy_refund_candidates(
-                    refund,
-                    &confirmed_purchases,
-                    &mut match_candidates,
-                );
-                pending_refund_allocations.push(PendingRefundAllocation {
-                    refund_settlement_id: refund.id.clone(),
-                    refund_amount: refund.amount.clone(),
-                    unallocated_minor: refund.amount.minor,
-                    status: PendingRefundStatus::PendingPurchase,
-                    candidate_purchase_ids: fuzzy_ids,
-                    reason: "no confirmed purchase matched via authoritative or merchant-scoped identifier"
-                        .to_string(),
-                });
-                issues.push(make_issue(
-                    IssueKind::PendingRefundAllocation,
-                    format!(
-                        "confirmed refund '{}' ({}) has no hard-linked purchase yet",
-                        refund.id, refund.amount
-                    ),
-                    refund.supporting_observation_uids.clone(),
-                    vec![refund.id.clone()],
-                    Some(refund.amount.currency.clone()),
-                    None,
-                    Some(refund.amount.minor),
-                ));
-            }
-            1 => {
-                let (purchase, via) = &hard_matches[0];
-                if !refund.amount.is_compatible(&purchase.amount) {
+        for refund in &confirmed_refunds {
+            let hard_matches = purchase_index.find_hard_candidates(refund);
+
+            match hard_matches.len() {
+                0 => {
+                    // Refund is confirmed even while its purchase allocation is pending.
+                    let fuzzy_ids =
+                        purchase_index.emit_fuzzy_candidates(refund, &mut match_candidates);
                     pending_refund_allocations.push(PendingRefundAllocation {
                         refund_settlement_id: refund.id.clone(),
                         refund_amount: refund.amount.clone(),
                         unallocated_minor: refund.amount.minor,
-                        status: PendingRefundStatus::CurrencyMismatch,
-                        candidate_purchase_ids: vec![purchase.id.clone()],
-                        reason: format!(
-                            "refund currency {} does not match purchase '{}' currency {}",
-                            refund.amount.currency, purchase.id, purchase.amount.currency
-                        ),
+                        status: PendingRefundStatus::PendingPurchase,
+                        candidate_purchase_ids: fuzzy_ids,
+                        reason: "no confirmed purchase matched via authoritative or merchant-scoped identifier"
+                            .to_string(),
                     });
                     issues.push(make_issue(
-                        IssueKind::CurrencyMismatchRefund,
+                        IssueKind::PendingRefundAllocation,
                         format!(
-                            "refund '{}' ({}) cannot allocate to purchase '{}' ({}): incompatible currency",
-                            refund.id, refund.amount, purchase.id, purchase.amount
+                            "confirmed refund '{}' ({}) has no hard-linked purchase yet",
+                            refund.id, refund.amount
                         ),
                         refund.supporting_observation_uids.clone(),
-                        vec![refund.id.clone(), purchase.id.clone()],
+                        vec![refund.id.clone()],
                         Some(refund.amount.currency.clone()),
                         None,
                         Some(refund.amount.minor),
                     ));
-                } else {
-                    auto_requests_by_purchase
-                        .entry(purchase.id.clone())
-                        .or_default()
-                        .push((*refund, via.clone()));
                 }
-            }
-            _ => {
-                // Ambiguous: multiple confirmed purchases matched; never pick by arrival order.
-                let mut cand_ids: Vec<String> =
-                    hard_matches.iter().map(|(p, _)| p.id.clone()).collect();
-                cand_ids.sort();
-                cand_ids.dedup();
+                1 => {
+                    let (purchase, via) = &hard_matches[0];
+                    if !refund.amount.is_compatible(&purchase.amount) {
+                        pending_refund_allocations.push(PendingRefundAllocation {
+                            refund_settlement_id: refund.id.clone(),
+                            refund_amount: refund.amount.clone(),
+                            unallocated_minor: refund.amount.minor,
+                            status: PendingRefundStatus::CurrencyMismatch,
+                            candidate_purchase_ids: vec![purchase.id.clone()],
+                            reason: format!(
+                                "refund currency {} does not match purchase '{}' currency {}",
+                                refund.amount.currency, purchase.id, purchase.amount.currency
+                            ),
+                        });
+                        issues.push(make_issue(
+                            IssueKind::CurrencyMismatchRefund,
+                            format!(
+                                "refund '{}' ({}) cannot allocate to purchase '{}' ({}): incompatible currency",
+                                refund.id, refund.amount, purchase.id, purchase.amount
+                            ),
+                            refund.supporting_observation_uids.clone(),
+                            vec![refund.id.clone(), purchase.id.clone()],
+                            Some(refund.amount.currency.clone()),
+                            None,
+                            Some(refund.amount.minor),
+                        ));
+                    } else {
+                        auto_requests_by_purchase
+                            .entry(purchase.id.clone())
+                            .or_default()
+                            .push((*refund, via.clone()));
+                    }
+                }
+                _ => {
+                    // Ambiguous: multiple confirmed purchases matched; never pick by arrival order.
+                    let mut cand_ids: Vec<String> =
+                        hard_matches.iter().map(|(p, _)| p.id.clone()).collect();
+                    cand_ids.sort();
+                    cand_ids.dedup();
 
-                for p_id in &cand_ids {
-                    let cid = deterministic_id(
-                        "cand",
-                        "wx-db:ledger:v2:candidate:ambiguous_refund",
-                        &[&refund.id, p_id],
-                    );
-                    match_candidates.push(MatchCandidate {
-                        id: cid,
-                        kind: MatchCandidateKind::AmbiguousRefundTarget,
-                        left_settlement_id: refund.id.clone(),
-                        right_settlement_id: p_id.clone(),
-                        reason: "multiple confirmed purchases share the refund's scoped order identifier; manual disambiguation required".to_string(),
+                    for p_id in &cand_ids {
+                        let cid = deterministic_id(
+                            "cand",
+                            "wx-db:ledger:v2:candidate:ambiguous_refund",
+                            &[&refund.id, p_id],
+                        );
+                        match_candidates.push(MatchCandidate {
+                            id: cid,
+                            kind: MatchCandidateKind::AmbiguousRefundTarget,
+                            left_settlement_id: refund.id.clone(),
+                            right_settlement_id: p_id.clone(),
+                            reason: "multiple confirmed purchases share the refund's scoped order identifier; manual disambiguation required".to_string(),
+                        });
+                    }
+
+                    pending_refund_allocations.push(PendingRefundAllocation {
+                        refund_settlement_id: refund.id.clone(),
+                        refund_amount: refund.amount.clone(),
+                        unallocated_minor: refund.amount.minor,
+                        status: PendingRefundStatus::AmbiguousTarget,
+                        candidate_purchase_ids: cand_ids.clone(),
+                        reason: format!(
+                            "ambiguous refund target: {} confirmed purchases share the same scoped order identifier",
+                            cand_ids.len()
+                        ),
                     });
+
+                    let mut stl_ids = vec![refund.id.clone()];
+                    stl_ids.extend(cand_ids);
+                    issues.push(make_issue(
+                        IssueKind::AmbiguousRefundTarget,
+                        format!(
+                            "confirmed refund '{}' ({}) matched multiple purchases",
+                            refund.id, refund.amount
+                        ),
+                        refund.supporting_observation_uids.clone(),
+                        stl_ids,
+                        Some(refund.amount.currency.clone()),
+                        None,
+                        Some(refund.amount.minor),
+                    ));
                 }
-
-                pending_refund_allocations.push(PendingRefundAllocation {
-                    refund_settlement_id: refund.id.clone(),
-                    refund_amount: refund.amount.clone(),
-                    unallocated_minor: refund.amount.minor,
-                    status: PendingRefundStatus::AmbiguousTarget,
-                    candidate_purchase_ids: cand_ids.clone(),
-                    reason: format!(
-                        "ambiguous refund target: {} confirmed purchases share the same scoped order identifier",
-                        cand_ids.len()
-                    ),
-                });
-
-                let mut stl_ids = vec![refund.id.clone()];
-                stl_ids.extend(cand_ids);
-                issues.push(make_issue(
-                    IssueKind::AmbiguousRefundTarget,
-                    format!(
-                        "confirmed refund '{}' ({}) matched multiple purchases",
-                        refund.id, refund.amount
-                    ),
-                    refund.supporting_observation_uids.clone(),
-                    stl_ids,
-                    Some(refund.amount.currency.clone()),
-                    None,
-                    Some(refund.amount.minor),
-                ));
             }
         }
     }

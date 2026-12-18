@@ -1,0 +1,422 @@
+//! Transactional SQLite FTS5 search helpers for official-account articles and Moments.
+use std::collections::{BTreeMap, HashMap};
+
+use anyhow::Result;
+use rusqlite::params;
+
+use super::{
+    ArticleHit, ArticleSearchQuery, ArticleSearchResponse, MomentSearchQuery, MomentSearchResponse,
+    Snippet, SQL_IN_CHUNK_SIZE,
+};
+use crate::{db::ArchiveDb, lexical};
+
+/// One-shot read-only article search via transactional SQLite FTS5 (`articles_fts`).
+pub fn search_articles(db: &ArchiveDb, q: &ArticleSearchQuery) -> Result<ArticleSearchResponse> {
+    execute_article_search_fts(db, q)
+}
+
+/// One-shot read-only moments search via transactional SQLite FTS5 (`moments_fts`).
+pub fn search_moments_query(db: &ArchiveDb, q: &MomentSearchQuery) -> Result<MomentSearchResponse> {
+    execute_moment_search_fts(db, q)
+}
+
+/// Count-only SQLite FTS5 query for articles matching `q`.
+pub fn count_articles_fts(db: &ArchiveDb, q: &ArticleSearchQuery) -> Result<usize> {
+    let match_expr = lexical::fts5_compile_match_expr(
+        &q.text,
+        None,
+        &["body_pair"],
+        &["body_unit"],
+    )?;
+    let pub_filter = q
+        .publisher
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cnt: i64 = db.conn().query_row(
+        "SELECT COUNT(*)
+         FROM articles_fts f
+         JOIN articles a ON a.id = f.rowid
+         WHERE articles_fts MATCH ?1
+           AND (?2 IS NULL OR a.publisher_id = ?2)
+           AND (?3 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) >= ?3)
+           AND (?4 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) < ?4)",
+        params![match_expr, pub_filter, q.after, q.before],
+        |r| r.get(0),
+    )?;
+    Ok(cnt.max(0) as usize)
+}
+
+/// Count-only SQLite FTS5 query for moments matching `q`.
+pub fn count_moments_fts(db: &ArchiveDb, q: &MomentSearchQuery) -> Result<usize> {
+    let match_expr = lexical::fts5_compile_match_expr(
+        &q.text,
+        None,
+        &["body_pair", "comment_pair"],
+        &["body_unit", "comment_unit"],
+    )?;
+    let author_filter = q
+        .author
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cnt: i64 = db.conn().query_row(
+        "SELECT COUNT(*)
+         FROM moments_fts f
+         JOIN moments m ON m.id = f.rowid
+         WHERE moments_fts MATCH ?1
+           AND (?2 IS NULL OR m.author = ?2)
+           AND (?3 IS NULL OR m.posted_ts >= ?3)
+           AND (?4 IS NULL OR m.posted_ts < ?4)",
+        params![match_expr, author_filter, q.after, q.before],
+        |r| r.get(0),
+    )?;
+    Ok(cnt.max(0) as usize)
+}
+
+pub(super) fn execute_article_search_fts(
+    db: &ArchiveDb,
+    q: &ArticleSearchQuery,
+) -> Result<ArticleSearchResponse> {
+    let limit = if q.limit == 0 { 20 } else { q.limit };
+    let offset: usize = q
+        .cursor
+        .as_deref()
+        .and_then(|c| c.parse::<usize>().ok())
+        .unwrap_or(0);
+    let pub_filter = q
+        .publisher
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let state_filter = q
+        .state
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all");
+
+    let match_expr = lexical::fts5_compile_match_expr(
+        &q.text,
+        None,
+        &["body_pair"],
+        &["body_unit"],
+    )?;
+
+    // 1. Exact state counts across ALL matching articles (no 2,000-row cap!).
+    let mut state_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut unfiltered_total = 0usize;
+    {
+        let mut st = db.conn().prepare(
+            "SELECT a.capture_state, COUNT(*)
+             FROM articles_fts f
+             JOIN articles a ON a.id = f.rowid
+             WHERE articles_fts MATCH ?1
+               AND (?2 IS NULL OR a.publisher_id = ?2)
+               AND (?3 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) >= ?3)
+               AND (?4 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) < ?4)
+             GROUP BY a.capture_state",
+        )?;
+        let mut rows = st.query(params![match_expr, pub_filter, q.after, q.before])?;
+        while let Some(r) = rows.next()? {
+            let cs: String = r.get(0)?;
+            let c = r.get::<_, i64>(1)?.max(0) as usize;
+            unfiltered_total += c;
+            state_counts.insert(cs, c);
+        }
+    }
+
+    let total = match state_filter {
+        None => unfiltered_total,
+        Some("todo") => ["pending", "partial", "blocked", "failed"]
+            .iter()
+            .filter_map(|k| state_counts.get(*k))
+            .sum(),
+        Some(st_name) => state_counts.get(st_name).copied().unwrap_or(0),
+    };
+    if total == 0 || offset >= total {
+        return Ok(ArticleSearchResponse {
+            total,
+            hits: Vec::new(),
+            next_cursor: None,
+            state_counts,
+        });
+    }
+
+    let state_clause = match state_filter {
+        None => "",
+        Some("todo") => " AND a.capture_state IN ('pending', 'partial', 'blocked', 'failed')",
+        Some(_) => " AND a.capture_state = ?5",
+    };
+    let order_clause = if q.relevance {
+        "ORDER BY bm25(articles_fts) ASC, COALESCE(a.published_ts, a.updated_ms / 1000) DESC, a.id DESC"
+    } else {
+        "ORDER BY COALESCE(a.published_ts, a.updated_ms / 1000) DESC, a.id DESC"
+    };
+
+    let sql = format!(
+        "SELECT a.id
+         FROM articles_fts f
+         JOIN articles a ON a.id = f.rowid
+         WHERE articles_fts MATCH ?1
+           AND (?2 IS NULL OR a.publisher_id = ?2)
+           AND (?3 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) >= ?3)
+           AND (?4 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) < ?4)
+           {state_clause}
+         {order_clause}
+         LIMIT ?6 OFFSET ?7"
+    );
+    let mut stmt = db.conn().prepare(&sql)?;
+    let hit_ids: Vec<i64> = stmt
+        .query_map(
+            params![
+                match_expr,
+                pub_filter,
+                q.after,
+                q.before,
+                state_filter,
+                limit as i64,
+                offset as i64
+            ],
+            |r| r.get(0),
+        )?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+
+    let hits = hydrate_article_hits_batch(db, &hit_ids, &q.text)?;
+    let next_offset = offset + hits.len();
+    let next_cursor = (next_offset < total && !hits.is_empty()).then(|| next_offset.to_string());
+
+    Ok(ArticleSearchResponse {
+        total,
+        hits,
+        next_cursor,
+        state_counts,
+    })
+}
+
+struct ArtHydrateRow {
+    canonical_key: String,
+    publisher_id: String,
+    publisher_name: Option<String>,
+    title: Option<String>,
+    published_ts: Option<i64>,
+    capture_state: String,
+    body: String,
+}
+
+fn hydrate_article_hits_batch(
+    db: &ArchiveDb,
+    ids: &[i64],
+    query_text: &str,
+) -> Result<Vec<ArticleHit>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut rows_by_id: HashMap<i64, ArtHydrateRow> = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(SQL_IN_CHUNK_SIZE) {
+        let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT id, canonical_key, publisher_id, publisher_name, title, published_ts,
+                    capture_state, body_text
+             FROM articles WHERE id IN ({placeholders})"
+        );
+        let mut stmt = db.conn().prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            rows_by_id.insert(
+                id,
+                ArtHydrateRow {
+                    canonical_key: r.get(1)?,
+                    publisher_id: r.get(2)?,
+                    publisher_name: r.get(3)?,
+                    title: r.get(4)?,
+                    published_ts: r.get(5)?,
+                    capture_state: r.get(6)?,
+                    body: r.get(7)?,
+                },
+            );
+        }
+    }
+
+    let mut out = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let Some(ArtHydrateRow {
+            canonical_key,
+            publisher_id,
+            publisher_name,
+            title,
+            published_ts,
+            capture_state,
+            body,
+        }) = rows_by_id.remove(&id)
+        else {
+            continue;
+        };
+
+        let mut snippets = Vec::new();
+        if let Some(t) = &title {
+            let spans = lexical::spans(t, query_text).unwrap_or_default();
+            if !spans.is_empty() {
+                snippets.push(Snippet {
+                    kind: "title".into(),
+                    text: t.clone(),
+                    spans,
+                    offset_ms: None,
+                });
+            }
+        }
+        if !body.is_empty() {
+            let spans = lexical::spans(&body, query_text).unwrap_or_default();
+            if !spans.is_empty() {
+                // Return bounded excerpt around first match.
+                let (s0, e0) = spans[0];
+                let start = floor_char_boundary(&body, s0.saturating_sub(80));
+                let end = ceil_char_boundary(&body, (e0 + 160).min(body.len()));
+                let slice = body[start..end].to_string();
+                let adj_spans: Vec<(usize, usize)> = spans
+                    .into_iter()
+                    .filter(|&(a, b)| a >= start && b <= end)
+                    .map(|(a, b)| (a - start, b - start))
+                    .collect();
+                snippets.push(Snippet {
+                    kind: "body".into(),
+                    text: slice,
+                    spans: adj_spans,
+                    offset_ms: None,
+                });
+            }
+        }
+        out.push(ArticleHit {
+            id,
+            canonical_key,
+            publisher_id,
+            publisher_name,
+            title,
+            published_ts,
+            capture_state,
+            snippets,
+        });
+    }
+    Ok(out)
+}
+
+pub(super) fn execute_moment_search_fts(
+    db: &ArchiveDb,
+    q: &MomentSearchQuery,
+) -> Result<MomentSearchResponse> {
+    let limit = if q.limit == 0 { 30 } else { q.limit };
+    let offset: usize = q
+        .cursor
+        .as_deref()
+        .and_then(|c| c.parse::<usize>().ok())
+        .unwrap_or(0);
+    let author_filter = q
+        .author
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let match_expr = lexical::fts5_compile_match_expr(
+        &q.text,
+        None,
+        &["body_pair", "comment_pair"],
+        &["body_unit", "comment_unit"],
+    )?;
+
+    let total: usize = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*)
+             FROM moments_fts f
+             JOIN moments m ON m.id = f.rowid
+             WHERE moments_fts MATCH ?1
+               AND (?2 IS NULL OR m.author = ?2)
+               AND (?3 IS NULL OR m.posted_ts >= ?3)
+               AND (?4 IS NULL OR m.posted_ts < ?4)",
+            params![match_expr, author_filter, q.after, q.before],
+            |r| r.get::<_, i64>(0),
+        )?
+        .max(0) as usize;
+
+    if total == 0 || offset >= total {
+        return Ok(MomentSearchResponse {
+            total,
+            hits: Vec::new(),
+            next_cursor: None,
+        });
+    }
+
+    let mut stmt = db.conn().prepare(
+        "SELECT m.id, m.tid, m.author,
+                COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author),
+                c.avatar_sha256, m.posted_ts, m.text, m.location, m.link_title, m.link_url,
+                m.media_json, m.likes_json, m.comments_json, m.note,
+                (SELECT NULLIF(json_group_array(tag ORDER BY tag), '[]') FROM entity_tags
+                 WHERE entity_kind = 'moment' AND entity_id = m.id)
+         FROM moments_fts f
+         JOIN moments m ON m.id = f.rowid
+         LEFT JOIN contacts c ON c.handle = m.author
+         WHERE moments_fts MATCH ?1
+           AND (?2 IS NULL OR m.author = ?2)
+           AND (?3 IS NULL OR m.posted_ts >= ?3)
+           AND (?4 IS NULL OR m.posted_ts < ?4)
+         ORDER BY m.posted_ts DESC, m.id DESC
+         LIMIT ?5 OFFSET ?6",
+    )?;
+    let hits: Vec<crate::db::MomentRow> = stmt
+        .query_map(
+            params![
+                match_expr,
+                author_filter,
+                q.after,
+                q.before,
+                limit as i64,
+                offset as i64
+            ],
+            |r| {
+                Ok(crate::db::MomentRow {
+                    id: r.get(0)?,
+                    tid: r.get(1)?,
+                    author: r.get(2)?,
+                    author_name: r.get(3)?,
+                    author_avatar: r.get(4)?,
+                    posted_ts: r.get(5)?,
+                    text: r.get(6)?,
+                    location: r.get(7)?,
+                    link_title: r.get(8)?,
+                    link_url: r.get(9)?,
+                    media_json: r.get(10)?,
+                    likes_json: r.get(11)?,
+                    comments_json: r.get(12)?,
+                    note: r.get(13)?,
+                    tags_json: r.get(14)?,
+                })
+            },
+        )?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+
+    let next_offset = offset + hits.len();
+    let next_cursor = (next_offset < total && !hits.is_empty()).then(|| next_offset.to_string());
+
+    Ok(MomentSearchResponse {
+        total,
+        hits,
+        next_cursor,
+    })
+}
+
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}

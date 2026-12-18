@@ -60,6 +60,7 @@ final class SyncManager {
     var onboardingDismissed: Bool = false
 
     let backend: any CollectorBackend
+    let wechatKeyLoader: @Sendable (String) -> String?
     private let queueReader = QueueStateReader()
     var scheduledSyncTask: Task<Void, Never>?
     var activeWatcher: (any CollectorWatcherHandle)?
@@ -75,9 +76,17 @@ final class SyncManager {
 
     init(
         skipAutoStart: Bool = false,
-        backend: any CollectorBackend = makeDefaultCollectorBackend()
+        backend: any CollectorBackend = makeDefaultCollectorBackend(),
+        wechatKeyLoader: (@Sendable (String) -> String?)? = nil
     ) {
         self.backend = backend
+        if let wechatKeyLoader {
+            self.wechatKeyLoader = wechatKeyLoader
+        } else if skipAutoStart {
+            self.wechatKeyLoader = { _ in nil }
+        } else {
+            self.wechatKeyLoader = { KeychainStore.loadWeChatKey(account: $0) }
+        }
         let existed = AppConfig.configFileExists
         let cfg = AppConfig.load()
         self.hasSavedConfigFile = existed
@@ -109,6 +118,22 @@ final class SyncManager {
                 self.scheduleNextSync()
             }
         }
+    }
+
+    func resolveWeChatKeyHex(for account: String) -> String? {
+        if let envKey = ProcessInfo.processInfo.environment["WX_DB_WECHAT_KEY"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !envKey.isEmpty
+        {
+            return envKey
+        }
+        guard let key = wechatKeyLoader(account)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !key.isEmpty
+        else {
+            return nil
+        }
+        return key
     }
 
     private func registerLifecycleObservers() {

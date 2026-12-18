@@ -1,0 +1,729 @@
+//! Domain queries for articles, Moments, emoticons, solitaires, friend requests, saved searches,
+//! tags, statements, and transfers.
+use super::super::*;
+
+impl ArchiveDb {
+    pub fn list_emoticon_packages(&self) -> Result<Vec<EmoticonPackageRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.package_id, p.name, p.author, p.introduction, p.copyright, p.icon_url, p.install_ts,
+                    (SELECT COUNT(*) FROM emoticons e WHERE e.package_id = p.package_id) AS item_count
+             FROM emoticon_packages p
+             ORDER BY COALESCE(p.install_ts, 0) DESC, p.name ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(EmoticonPackageRow {
+                package_id: r.get(0)?,
+                name: r.get(1)?,
+                author: r.get(2)?,
+                introduction: r.get(3)?,
+                copyright: r.get(4)?,
+                icon_url: r.get(5)?,
+                install_ts: r.get(6)?,
+                item_count: r.get(7)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_emoticons(
+        &self,
+        package_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<EmoticonRow>> {
+        self.list_emoticons_page(package_id, 0, limit)
+    }
+
+    /// Indexed paginated emoticon query (blobs first, then unarchived) avoiding full-table sorts.
+    pub fn list_emoticons_page(
+        &self,
+        package_id: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<EmoticonRow>> {
+        let mut out = Vec::new();
+        if let Some(pid) = package_id {
+            let mut stmt = self.conn.prepare(
+                "SELECT md5, package_id, caption, emoticon_type, blob_sha256, cdn_url, thumb_url
+                 FROM emoticons WHERE package_id = ?1 ORDER BY updated_ms DESC LIMIT ?2 OFFSET ?3",
+            )?;
+            let mut rows = stmt.query(params![pid, limit as i64, offset as i64])?;
+            while let Some(r) = rows.next()? {
+                out.push(EmoticonRow {
+                    md5: r.get(0)?,
+                    package_id: r.get(1)?,
+                    caption: r.get(2)?,
+                    emoticon_type: r.get(3)?,
+                    blob_sha256: r.get(4)?,
+                    cdn_url: r.get(5)?,
+                    thumb_url: r.get(6)?,
+                });
+            }
+            return Ok(out);
+        }
+
+        // First slice from the indexed `WHERE blob_sha256 IS NOT NULL` set.
+        let mut stmt = self.conn.prepare(
+            "SELECT md5, package_id, caption, emoticon_type, blob_sha256, cdn_url, thumb_url
+             FROM emoticons
+             WHERE blob_sha256 IS NOT NULL
+             ORDER BY updated_ms DESC
+             LIMIT ?1 OFFSET ?2",
+        )?;
+        let mut rows = stmt.query(params![limit as i64, offset as i64])?;
+        while let Some(r) = rows.next()? {
+            out.push(EmoticonRow {
+                md5: r.get(0)?,
+                package_id: r.get(1)?,
+                caption: r.get(2)?,
+                emoticon_type: r.get(3)?,
+                blob_sha256: r.get(4)?,
+                cdn_url: r.get(5)?,
+                thumb_url: r.get(6)?,
+            });
+        }
+        if out.len() < limit {
+            let with_blob_count: usize = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM emoticons WHERE blob_sha256 IS NOT NULL",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )?
+                .max(0) as usize;
+            let rem_limit = limit - out.len();
+            let rem_offset = offset.saturating_sub(with_blob_count);
+            let mut stmt2 = self.conn.prepare(
+                "SELECT md5, package_id, caption, emoticon_type, blob_sha256, cdn_url, thumb_url
+                 FROM emoticons
+                 WHERE blob_sha256 IS NULL
+                 ORDER BY updated_ms DESC
+                 LIMIT ?1 OFFSET ?2",
+            )?;
+            let mut rows2 = stmt2.query(params![rem_limit as i64, rem_offset as i64])?;
+            while let Some(r) = rows2.next()? {
+                out.push(EmoticonRow {
+                    md5: r.get(0)?,
+                    package_id: r.get(1)?,
+                    caption: r.get(2)?,
+                    emoticon_type: r.get(3)?,
+                    blob_sha256: r.get(4)?,
+                    cdn_url: r.get(5)?,
+                    thumb_url: r.get(6)?,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_solitaires(&self, limit: usize) -> Result<Vec<SolitaireRow>> {
+        self.list_solitaires_filtered(None, limit)
+    }
+
+    pub fn list_solitaires_filtered(
+        &self,
+        room_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SolitaireRow>> {
+        let room_filter = room_id.map(str::trim).filter(|s| !s.is_empty());
+        let mut stmt = self.conn.prepare(
+            "SELECT s.sid, s.room_id,
+                    COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), s.room_id) AS room_title,
+                    s.title, s.header, s.footer, s.content, s.active_ts
+             FROM solitaires s
+             LEFT JOIN contacts c ON c.handle = s.room_id
+             WHERE (?1 IS NULL OR s.room_id = ?1)
+             ORDER BY COALESCE(s.active_ts, 0) DESC LIMIT ?2",
+        )?;
+        let mut rows = stmt.query(params![room_filter, limit as i64])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(SolitaireRow {
+                sid: r.get(0)?,
+                room_id: r.get(1)?,
+                room_title: r.get(2)?,
+                title: r.get(3)?,
+                header: r.get(4)?,
+                footer: r.get(5)?,
+                content: r.get(6)?,
+                active_ts: r.get(7)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_friend_requests(&self, limit: usize) -> Result<Vec<FriendRequestRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.id, f.username,
+                    COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), NULLIF(f.remark,''), f.username) AS display_name,
+                    c.avatar_sha256, f.req_type, f.ts, f.content, f.is_sender, f.scene, f.remark, f.labels_json
+             FROM friend_requests f
+             LEFT JOIN contacts c ON c.handle = f.username
+             ORDER BY f.ts DESC LIMIT ?1",
+        )?;
+        let mut rows = stmt.query([limit as i64])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(FriendRequestRow {
+                id: r.get(0)?,
+                username: r.get(1)?,
+                display_name: r.get(2)?,
+                avatar_sha256: r.get(3)?,
+                req_type: r.get(4)?,
+                ts: r.get(5)?,
+                content: r.get(6)?,
+                is_sender: r.get::<_, i64>(7)? != 0,
+                scene: r.get(8)?,
+                remark: r.get(9)?,
+                labels_json: r.get(10)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_moment_notifications(&self, limit: usize) -> Result<Vec<MomentNotificationRow>> {
+        Ok(self.list_moment_notifications_paged(None, limit)?.items)
+    }
+
+    pub fn list_moment_notifications_paged(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<MomentNotificationPage> {
+        let total: usize = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM moment_notifications", [], |r| {
+                r.get::<_, i64>(0)
+            })?
+            .max(0) as usize;
+        if limit == 0 {
+            return Ok(MomentNotificationPage {
+                total,
+                items: Vec::new(),
+                next_cursor: None,
+            });
+        }
+        let lim = limit.min(200);
+        let parsed = cursor.and_then(|c| {
+            let mut it = c.split(':');
+            let ts = it.next()?.parse::<i64>().ok()?;
+            let id = it.next()?.parse::<i64>().ok()?;
+            Some((ts, id))
+        });
+        let mut rows_vec = Vec::new();
+        let mut has_more = false;
+        let (sql, binds): (&str, Vec<rusqlite::types::Value>) = match parsed {
+            Some((ts, id)) => (
+                "SELECT id, local_id, feed_id, notif_type, ts, from_user, from_nick, to_user, to_nick, content
+                 FROM moment_notifications
+                 WHERE ts < ?1 OR (ts = ?1 AND id < ?2)
+                 ORDER BY ts DESC, id DESC LIMIT ?3",
+                vec![ts.into(), id.into(), ((lim + 1) as i64).into()],
+            ),
+            None => (
+                "SELECT id, local_id, feed_id, notif_type, ts, from_user, from_nick, to_user, to_nick, content
+                 FROM moment_notifications
+                 ORDER BY ts DESC, id DESC LIMIT ?1",
+                vec![((lim + 1) as i64).into()],
+            ),
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(binds.iter()))?;
+        while let Some(r) = rows.next()? {
+            if rows_vec.len() >= lim {
+                has_more = true;
+                break;
+            }
+            rows_vec.push(MomentNotificationRow {
+                id: r.get(0)?,
+                local_id: r.get(1)?,
+                feed_id: r.get(2)?,
+                notif_type: r.get(3)?,
+                ts: r.get(4)?,
+                from_user: r.get(5)?,
+                from_nick: r.get(6)?,
+                to_user: r.get(7)?,
+                to_nick: r.get(8)?,
+                content: r.get(9)?,
+            });
+        }
+        let next_cursor = if has_more {
+            rows_vec.last().map(|r| format!("{}:{}", r.ts, r.id))
+        } else {
+            None
+        };
+        Ok(MomentNotificationPage {
+            total,
+            items: rows_vec,
+            next_cursor,
+        })
+    }
+
+    /// Read an article's `url -> blob_sha256` asset map strictly from the normalized `article_assets` table.
+    pub fn article_assets_map(&self, article_id: i64) -> Result<BTreeMap<String, String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT url, blob_sha256 FROM article_assets WHERE article_id = ?1",
+        )?;
+        let mut rows = stmt.query([article_id])?;
+        let mut map = BTreeMap::new();
+        while let Some(r) = rows.next()? {
+            map.insert(r.get(0)?, r.get(1)?);
+        }
+        Ok(map)
+    }
+
+    /// Aggregate all user-assigned tags across messages, articles, and moments via `entity_tags`.
+    pub fn list_tags(&self) -> Result<Vec<TagCountRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT tag, COUNT(*) AS cnt
+             FROM entity_tags
+             GROUP BY tag
+             ORDER BY cnt DESC, tag ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(TagCountRow {
+                    tag: r.get(0)?,
+                    count: r.get::<_, i64>(1)?.max(0) as usize,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Count articles grouped by `capture_state` (B-12).
+    pub fn article_state_counts(&self) -> Result<BTreeMap<String, usize>> {
+        let mut out = BTreeMap::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT capture_state, COUNT(*) FROM articles GROUP BY capture_state")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            out.insert(r.get(0)?, r.get::<_, i64>(1)?.max(0) as usize);
+        }
+        Ok(out)
+    }
+
+    /// Reset a non-deleted article back to `pending` so the scheduled/CLI fetcher retries it (B-12).
+    pub fn queue_article_refetch(&mut self, article_id: i64) -> Result<bool> {
+        let state: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT capture_state FROM articles WHERE id = ?1",
+                [article_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(st) = state else {
+            bail!("article {article_id} not found");
+        };
+        if st == "deleted" {
+            bail!("deleted articles cannot be refetched");
+        }
+        let now = now_ms();
+        self.conn.execute(
+            "UPDATE articles SET capture_state = 'pending', updated_ms = ?2 WHERE id = ?1",
+            params![article_id, now],
+        )?;
+        Ok(true)
+    }
+
+    /// Saved searches CRUD (B-14).
+    pub fn list_saved_searches(&self) -> Result<Vec<SavedSearchRow>> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id, name, q, filters_json, last_seen_ts, created_ms, updated_ms
+             FROM saved_searches ORDER BY updated_ms DESC, id DESC",
+        ) else {
+            return Ok(Vec::new());
+        };
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(SavedSearchRow {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    q: r.get(2)?,
+                    filters_json: r.get(3)?,
+                    last_seen_ts: r.get(4)?,
+                    created_ms: r.get(5)?,
+                    updated_ms: r.get(6)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn create_saved_search(
+        &mut self,
+        name: &str,
+        q: &str,
+        filters_json: &str,
+    ) -> Result<SavedSearchRow> {
+        let clean_name = name.trim();
+        ensure!(!clean_name.is_empty(), "saved search name must not be empty");
+        let now = now_ms();
+        let last_seen_ts = now / 1000;
+        self.conn.execute(
+            "INSERT INTO saved_searches (name, q, filters_json, last_seen_ts, created_ms, updated_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            params![clean_name, q.trim(), filters_json, last_seen_ts, now],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        Ok(SavedSearchRow {
+            id,
+            name: clean_name.to_string(),
+            q: q.trim().to_string(),
+            filters_json: filters_json.to_string(),
+            last_seen_ts,
+            created_ms: now,
+            updated_ms: now,
+        })
+    }
+
+    pub fn update_saved_search(
+        &mut self,
+        id: i64,
+        name: Option<&str>,
+        last_seen_ts: Option<i64>,
+    ) -> Result<SavedSearchRow> {
+        let cur = self
+            .conn
+            .query_row(
+                "SELECT id, name, q, filters_json, last_seen_ts, created_ms, updated_ms
+                 FROM saved_searches WHERE id = ?1",
+                [id],
+                |r| {
+                    Ok(SavedSearchRow {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        q: r.get(2)?,
+                        filters_json: r.get(3)?,
+                        last_seen_ts: r.get(4)?,
+                        created_ms: r.get(5)?,
+                        updated_ms: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("saved search {id} not found"))?;
+        let new_name = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cur.name)
+            .to_string();
+        let new_seen = last_seen_ts.unwrap_or(cur.last_seen_ts);
+        let now = now_ms();
+        self.conn.execute(
+            "UPDATE saved_searches SET name = ?2, last_seen_ts = ?3, updated_ms = ?4 WHERE id = ?1",
+            params![id, new_name, new_seen, now],
+        )?;
+        Ok(SavedSearchRow {
+            id: cur.id,
+            name: new_name,
+            q: cur.q,
+            filters_json: cur.filters_json,
+            last_seen_ts: new_seen,
+            created_ms: cur.created_ms,
+            updated_ms: now,
+        })
+    }
+
+    pub fn delete_saved_search(&mut self, id: i64) -> Result<bool> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM saved_searches WHERE id = ?1", [id])?;
+        Ok(changed > 0)
+    }
+
+    /// Lightweight fingerprint of `statements` table to cache `ledger_report()` in memory.
+    pub fn statements_fingerprint(&self) -> Result<(i64, i64, i64)> {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(MAX(imported_ms), 0), COALESCE(MAX(id), 0) FROM statements",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(Into::into)
+    }
+
+    /// Record a batch of freshly downloaded emoticon original blobs in a single SQLite transaction.
+    pub fn set_emoticon_blobs_batch(&mut self, items: &[(String, String, u64, String)]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let now = now_ms();
+        let tx = self.conn.transaction()?;
+        for (md5, sha256, bytes, mime) in items {
+            upsert_blob_tx(
+                &tx,
+                sha256,
+                *bytes as i64,
+                Some(mime.as_str()),
+                Some("image"),
+                "present",
+                now,
+            )?;
+            tx.execute(
+                "UPDATE emoticons SET blob_sha256 = ?2, updated_ms = ?3
+                 WHERE md5 = ?1 AND blob_sha256 IS NOT ?2",
+                params![md5.to_ascii_lowercase(), sha256, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_moments(&self, before_ts: Option<i64>, limit: usize) -> Result<Vec<MomentRow>> {
+        let sql = if before_ts.is_some() {
+            "SELECT m.id, m.tid, m.author,
+                    COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author) AS author_name,
+                    c.avatar_sha256, m.posted_ts, m.text, m.location, m.link_title, m.link_url,
+                    m.media_json, m.likes_json, m.comments_json, m.note,
+                    (SELECT NULLIF(json_group_array(tag ORDER BY tag), '[]') FROM entity_tags
+                     WHERE entity_kind = 'moment' AND entity_id = m.id)
+             FROM moments m
+             LEFT JOIN contacts c ON c.handle = m.author
+             WHERE m.posted_ts < ?1
+             ORDER BY m.posted_ts DESC, m.id DESC
+             LIMIT ?2"
+        } else {
+            "SELECT m.id, m.tid, m.author,
+                    COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author) AS author_name,
+                    c.avatar_sha256, m.posted_ts, m.text, m.location, m.link_title, m.link_url,
+                    m.media_json, m.likes_json, m.comments_json, m.note,
+                    (SELECT NULLIF(json_group_array(tag ORDER BY tag), '[]') FROM entity_tags
+                     WHERE entity_kind = 'moment' AND entity_id = m.id)
+             FROM moments m
+             LEFT JOIN contacts c ON c.handle = m.author
+             ORDER BY m.posted_ts DESC, m.id DESC
+             LIMIT ?1"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let mut rows = if let Some(ts) = before_ts {
+            stmt.query(params![ts, limit as i64])?
+        } else {
+            stmt.query(params![limit as i64])?
+        };
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(MomentRow {
+                id: r.get(0)?,
+                tid: r.get(1)?,
+                author: r.get(2)?,
+                author_name: r.get(3)?,
+                author_avatar: r.get(4)?,
+                posted_ts: r.get(5)?,
+                text: r.get(6)?,
+                location: r.get(7)?,
+                link_title: r.get(8)?,
+                link_url: r.get(9)?,
+                media_json: r.get(10)?,
+                likes_json: r.get(11)?,
+                comments_json: r.get(12)?,
+                note: r.get(13)?,
+                tags_json: r.get(14)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn transfers_fingerprint(&self) -> Result<(i64, i64)> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(updated_ms), 0) FROM transfers",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
+    pub fn list_transfers(&self, limit: usize) -> Result<Vec<TransferRow>> {
+        self.list_transfers_filtered(None, None, None, limit)
+    }
+
+    /// Indexed transfer listing pushing `kind` and `[after, before)` predicates into SQL.
+    pub fn list_transfers_filtered(
+        &self,
+        kind: Option<&str>,
+        after: Option<i64>,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<TransferRow>> {
+        let mut conds: Vec<String> = Vec::new();
+        let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(k) = kind {
+            binds.push(k.to_string().into());
+            conds.push(format!("t.kind = ?{}", binds.len()));
+        }
+        if let Some(a) = after {
+            binds.push(a.into());
+            conds.push(format!("t.begin_ts >= ?{}", binds.len()));
+        }
+        if let Some(b) = before {
+            binds.push(b.into());
+            conds.push(format!("t.begin_ts < ?{}", binds.len()));
+        }
+        binds.push((limit as i64).into());
+        let where_sql = if conds.is_empty() {
+            "1=1".to_string()
+        } else {
+            conds.join(" AND ")
+        };
+        let sql = format!(
+            "SELECT t.transfer_id, t.kind, t.room_id, t.payer, t.receiver, t.server_id,
+                    t.status_code, t.begin_ts, t.modified_ts,
+                    m.id, m.outgoing, m.text, m.meta_json, m.sender
+             FROM transfers t
+             LEFT JOIN messages m
+               ON t.room_id IS NOT NULL
+              AND t.server_id IS NOT NULL
+              AND m.msg_key = 'srv:' || t.room_id || ':' || t.server_id
+             WHERE {where_sql}
+             ORDER BY t.begin_ts DESC
+             LIMIT ?{}",
+            binds.len()
+        );
+        struct TransferRawFallback {
+            out_idx: usize,
+            message_id: i64,
+            db_payer: Option<String>,
+            db_receiver: Option<String>,
+            db_status_code: Option<i64>,
+            msg_text: Option<String>,
+            msg_sender: Option<String>,
+        }
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(binds.iter()))?;
+        let mut out = Vec::new();
+        let mut fallbacks: Vec<TransferRawFallback> = Vec::new();
+        while let Some(r) = rows.next()? {
+            let kind: String = r.get(1)?;
+            let db_payer = non_empty_opt(r.get(3)?);
+            let db_receiver = non_empty_opt(r.get(4)?);
+            let db_status_code: Option<i64> = r.get(6)?;
+            let message_id: Option<i64> = r.get(9)?;
+            let outgoing: Option<bool> = r.get::<_, Option<i64>>(10)?.map(|v| v != 0);
+            let msg_text: Option<String> = r.get(11)?;
+            let msg_meta_json: Option<String> = r.get(12)?;
+            let msg_sender = non_empty_opt(r.get(13)?).filter(|s| !is_group_room_id(s));
+
+            let (extracted, is_group_split) = if let Some(meta) =
+                parse_message_meta(msg_meta_json.as_deref())
+            {
+                let (mut ex, gs) = meta.into_transfer_list_fields(&kind);
+                if ex.amount.is_none() || ex.memo.is_none() {
+                    let fb = extract_transfer_msg_fields(&kind, msg_text.as_deref(), None);
+                    if ex.amount.is_none() {
+                        ex.amount = fb.amount;
+                    }
+                    if ex.memo.is_none() {
+                        ex.memo = fb.memo;
+                    }
+                }
+                (ex, gs)
+            } else if let Some(mid) = message_id {
+                let out_idx = out.len();
+                fallbacks.push(TransferRawFallback {
+                    out_idx,
+                    message_id: mid,
+                    db_payer: db_payer.clone(),
+                    db_receiver: db_receiver.clone(),
+                    db_status_code,
+                    msg_text,
+                    msg_sender: msg_sender.clone(),
+                });
+                (ExtractedTransferFields::default(), false)
+            } else {
+                (
+                    extract_transfer_msg_fields(&kind, msg_text.as_deref(), None),
+                    false,
+                )
+            };
+            let payer = db_payer.or(extracted.payer).or(msg_sender);
+            let receiver = db_receiver.or(extracted.receiver);
+            let status_code =
+                refine_transfer_status_code(&kind, db_status_code, extracted.xml_status_code);
+            out.push(TransferRow {
+                transfer_id: r.get(0)?,
+                kind,
+                room_id: non_empty_opt(r.get(2)?),
+                payer,
+                receiver,
+                server_id: r.get(5)?,
+                status_code,
+                begin_ts: r.get(7)?,
+                modified_ts: r.get(8)?,
+                message_id,
+                outgoing,
+                amount: extracted.amount,
+                memo: extracted.memo,
+                is_group_split,
+            });
+        }
+
+        if !fallbacks.is_empty() {
+            let mut fallback_ids: Vec<i64> = fallbacks.iter().map(|f| f.message_id).collect();
+            fallback_ids.sort_unstable();
+            fallback_ids.dedup();
+            let mut raw_by_id: HashMap<i64, String> = HashMap::with_capacity(fallback_ids.len());
+            for chunk in fallback_ids.chunks(450) {
+                let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+                let raw_sql = format!(
+                    "SELECT m.id, m.raw_json, mr.raw_zstd
+                     FROM messages m
+                     LEFT JOIN message_raw mr ON mr.message_id = m.id
+                     WHERE m.id IN ({placeholders})"
+                );
+                let mut raw_stmt = self.conn.prepare(&raw_sql)?;
+                let mut qrows =
+                    raw_stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
+                while let Some(r) = qrows.next()? {
+                    let id: i64 = r.get(0)?;
+                    let raw =
+                        resolve_raw_json(r.get(1)?, r.get::<_, Option<Vec<u8>>>(2)?.as_deref());
+                    raw_by_id.insert(id, raw);
+                }
+            }
+            for fb in fallbacks {
+                let row = &mut out[fb.out_idx];
+                let msg_raw_json = raw_by_id.get(&fb.message_id).map(String::as_str);
+                let extracted =
+                    extract_transfer_msg_fields(&row.kind, fb.msg_text.as_deref(), msg_raw_json);
+                let is_group_split = row.kind == "red_envelope"
+                    && msg_raw_json.is_some_and(wx_protocol::rich::is_group_split_xml);
+                row.payer = fb.db_payer.or(extracted.payer).or(fb.msg_sender);
+                row.receiver = fb.db_receiver.or(extracted.receiver);
+                row.status_code = refine_transfer_status_code(
+                    &row.kind,
+                    fb.db_status_code,
+                    extracted.xml_status_code,
+                );
+                row.amount = extracted.amount;
+                row.memo = extracted.memo;
+                row.is_group_split = is_group_split;
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_statements(&self) -> Result<Vec<StatementRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, blob_sha256, source, period_start, period_end, filename, imported_ms, note
+             FROM statements
+             ORDER BY imported_ms DESC, id DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(StatementRow {
+                    id: r.get(0)?,
+                    blob_sha256: r.get(1)?,
+                    source: r.get(2)?,
+                    period_start: r.get(3)?,
+                    period_end: r.get(4)?,
+                    filename: r.get(5)?,
+                    imported_ms: r.get(6)?,
+                    note: r.get(7)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+}

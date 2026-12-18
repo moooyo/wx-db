@@ -21,6 +21,7 @@ import {
   stripLinkCardPrefix,
 } from '../../lib/api';
 import { useQuery } from '../../lib/query';
+import { useInfiniteQuery } from '../../lib/useInfiniteQuery';
 import type {
   AnchorRect,
   LightboxMedia,
@@ -131,27 +132,13 @@ export function RoomMediaDrawer({
     name: null,
     avatar: null,
   });
-  const [mediaPage, setMediaPage] = useState<RoomMediaPage & { key: string | null }>({
-    key: null,
-    total: null,
-    items: [],
-    next_cursor: null,
-  });
-  const [loadingMoreMedia, setLoadingMoreMedia] = useState(false);
-  const [moreMediaError, setMoreMediaError] = useState(false);
 
   const infoBodyRef = useRef<HTMLDivElement>(null);
-  const mediaReqSeqRef = useRef(0);
-  const loadingMoreMediaRef = useRef(false);
 
   // Reset per-room state when switching rooms.
   useEffect(() => {
     setMemberQ('');
     setMediaSender({ mode: 'all', handle: null, name: null, avatar: null });
-    setMediaPage({ key: null, total: null, items: [], next_cursor: null });
-    setMoreMediaError(false);
-    loadingMoreMediaRef.current = false;
-    setLoadingMoreMedia(false);
   }, [roomId]);
 
   const mediaSenderParam =
@@ -201,101 +188,43 @@ export function RoomMediaDrawer({
     return `/api/rooms/${encodeURIComponent(roomId)}/media?${p.toString()}`;
   }, [visible, roomMetaReady, tabValid, infoTab, roomId, mediaSenderParam]);
 
-  const firstMediaQuery = useQuery<{ key: string; page: RoomMediaPage }>(
-    firstMediaKey,
-    async (signal) => ({
-      key: firstMediaKey!,
-      page: await apiJson<RoomMediaPage>(firstMediaKey!, { signal }),
-    }),
-    { staleTimeMs: 30_000, enabled: Boolean(firstMediaKey) }
-  );
-
-  // Clear stale media items immediately when tab, sender filter, or room changes.
-  useEffect(() => {
-    mediaReqSeqRef.current += 1;
-    loadingMoreMediaRef.current = false;
-    setLoadingMoreMedia(false);
-    setMoreMediaError(false);
-    setMediaPage({ key: null, total: null, items: [], next_cursor: null });
-    if (firstMediaKey && infoBodyRef.current) infoBodyRef.current.scrollTop = 0;
-  }, [firstMediaKey]);
-
-  useEffect(() => {
-    const res = firstMediaQuery.data;
-    if (!res || res.key !== firstMediaKey) return;
-    mediaReqSeqRef.current += 1;
-    loadingMoreMediaRef.current = false;
-    setLoadingMoreMedia(false);
-    setMoreMediaError(false);
-    setMediaPage({
-      key: res.key,
-      total: typeof res.page.total === 'number' ? res.page.total : null,
-      items: res.page.items || [],
-      next_cursor: res.page.next_cursor || null,
-    });
-  }, [firstMediaQuery.data, firstMediaKey]);
-
-  const activeMediaPage: RoomMediaPage =
-    mediaPage.key === firstMediaKey
-      ? mediaPage
-      : { total: null, items: [], next_cursor: null };
-  const mediaPending =
-    firstMediaQuery.loading ||
-    (Boolean(firstMediaKey) && mediaPage.key !== firstMediaKey && !firstMediaQuery.error);
-
-  const loadMoreMedia = async () => {
-    if (
-      !roomId ||
-      infoTab === 'members' ||
-      !activeMediaPage.next_cursor ||
-      mediaPending ||
-      loadingMoreMediaRef.current
-    ) {
-      return;
-    }
-    const reqSeq = mediaReqSeqRef.current;
-    loadingMoreMediaRef.current = true;
-    setLoadingMoreMedia(true);
-    setMoreMediaError(false);
-    try {
+  const mediaQuery = useInfiniteQuery<RoomMediaPage, RoomMediaItem>({
+    key: firstMediaKey,
+    enabled: Boolean(firstMediaKey),
+    fetchPage: (cursor, signal) => {
+      if (cursor == null) {
+        return apiJson<RoomMediaPage>(firstMediaKey!, { signal });
+      }
       const p = new URLSearchParams({
         kind: infoTab,
-        cursor: activeMediaPage.next_cursor,
+        cursor,
         limit: String(MEDIA_PAGE_SIZE),
         count: '0',
       });
       if (mediaSenderParam) p.set('sender', mediaSenderParam);
-      const more = await apiJson<RoomMediaPage>(
-        `/api/rooms/${encodeURIComponent(roomId)}/media?${p.toString()}`
+      return apiJson<RoomMediaPage>(
+        `/api/rooms/${encodeURIComponent(roomId)}/media?${p.toString()}`,
+        { signal }
       );
-      if (reqSeq !== mediaReqSeqRef.current) return;
-      setMediaPage((prev) => {
-        if (prev.key !== firstMediaKey) return prev;
-        const keyOf = (x: RoomMediaItem) =>
-          `${x.message_id}:${x.blob_sha256 || x.thumb_sha256 || x.filename || x.link_title || ''}`;
-        const seen = new Set(prev.items.map(keyOf));
-        const fresh = (more?.items || []).filter((x) => {
-          const k = keyOf(x);
-          if (seen.has(k)) return false;
-          seen.add(k);
-          return true;
-        });
-        return {
-          key: prev.key,
-          total: typeof more?.total === 'number' ? more.total : prev.total,
-          items: [...prev.items, ...fresh],
-          next_cursor: more?.next_cursor || null,
-        };
-      });
-    } catch {
-      if (reqSeq === mediaReqSeqRef.current) setMoreMediaError(true);
-    } finally {
-      if (reqSeq === mediaReqSeqRef.current) {
-        loadingMoreMediaRef.current = false;
-        setLoadingMoreMedia(false);
-      }
-    }
-  };
+    },
+    getItems: (page) => page?.items || [],
+    getNextCursor: (page) => page?.next_cursor || null,
+    getItemKey: (x) =>
+      `${x.message_id}:${x.blob_sha256 || x.thumb_sha256 || x.filename || x.link_title || ''}`,
+    staleTimeMs: 30_000,
+  });
+
+  useEffect(() => {
+    if (firstMediaKey && infoBodyRef.current) infoBodyRef.current.scrollTop = 0;
+  }, [firstMediaKey]);
+
+  const mediaItems = mediaQuery.items;
+  const mediaTotal =
+    typeof mediaQuery.lastPage?.total === 'number'
+      ? mediaQuery.lastPage.total
+      : typeof mediaQuery.firstPage?.total === 'number'
+        ? mediaQuery.firstPage.total
+        : null;
 
   const filteredMembers = useMemo(() => {
     const q = memberQ.trim().toLowerCase();
@@ -400,11 +329,11 @@ export function RoomMediaDrawer({
       );
     }
 
-    if (mediaPending && activeMediaPage.items.length === 0) {
+    if (mediaQuery.loading && mediaItems.length === 0) {
       return <LoadingState />;
     }
 
-    if (!activeMediaPage.items.length) {
+    if (!mediaItems.length) {
       if (mediaSender.mode !== 'all') {
         const who =
           mediaSender.mode === 'self'
@@ -428,14 +357,14 @@ export function RoomMediaDrawer({
           </div>
         );
       }
-      if (firstMediaQuery.error) {
+      if (mediaQuery.error) {
         return (
           <div class="media-empty-filtered">
             <EmptyState text="加载失败" />
             <button
               type="button"
               class="btn btn-secondary btn-sm press"
-              onClick={() => void firstMediaQuery.refetch()}
+              onClick={() => void mediaQuery.refetch()}
             >
               重试
             </button>
@@ -459,12 +388,12 @@ export function RoomMediaDrawer({
                   .reduce((sum, s) => sum + (s.count || 0), 0)
         : null;
     const effectiveTotal =
-      typeof activeMediaPage.total === 'number'
-        ? activeMediaPage.total
+      mediaTotal != null
+        ? mediaTotal
         : derivedSenderTotal != null
           ? derivedSenderTotal
-          : !activeMediaPage.next_cursor
-            ? activeMediaPage.items.length
+          : !mediaQuery.nextCursor
+            ? mediaItems.length
             : null;
     const countLabel =
       effectiveTotal != null
@@ -475,7 +404,7 @@ export function RoomMediaDrawer({
 
     const groups: Array<{ month: string; list: RoomMediaItem[] }> = [];
     let curM: string | null = null;
-    activeMediaPage.items.forEach((it) => {
+    mediaItems.forEach((it) => {
       const mk = fmtMonthKey(it.sent_ts);
       if (mk !== curM) {
         curM = mk;
@@ -672,14 +601,14 @@ export function RoomMediaDrawer({
 
         <InfiniteScrollFooter
           compact
-          hasMore={Boolean(activeMediaPage.next_cursor) && !mediaPending}
-          loading={loadingMoreMedia}
-          error={moreMediaError}
-          cursor={activeMediaPage.next_cursor}
-          onLoadMore={() => void loadMoreMedia()}
+          hasMore={mediaQuery.hasMore}
+          loading={mediaQuery.loadingMore}
+          error={Boolean(mediaQuery.moreError)}
+          cursor={mediaQuery.nextCursor}
+          onLoadMore={() => void mediaQuery.loadMore()}
           endText={
-            activeMediaPage.items.length > 0
-              ? `已加载全部 ${(effectiveTotal ?? activeMediaPage.items.length).toLocaleString('en-US')} 项`
+            mediaItems.length > 0
+              ? `已加载全部 ${(effectiveTotal ?? mediaItems.length).toLocaleString('en-US')} 项`
               : ''
           }
         />

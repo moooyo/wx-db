@@ -19,6 +19,45 @@ use crate::wechat::crypto::DerivedKeyCache;
 
 const FS_EVENT_COALESCE_MS: u64 = 40;
 const MAX_FS_MEDIA_QUEUE: usize = 512;
+const HEARTBEAT_LIVENESS_MS: i64 = 300_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StatusFingerprint {
+    message_shards: usize,
+    media_shards: usize,
+    pending_media: usize,
+    pending_voices: usize,
+    spool: crate::wechat::spool::MemorySpoolStats,
+    last_catchup_sync_ms: Option<i64>,
+    catchup_syncs: u64,
+    catchup_error: Option<String>,
+    watch_mode: String,
+}
+
+impl StatusFingerprint {
+    fn from_status(st: &WatchStatus) -> Self {
+        Self {
+            message_shards: st.message_shards,
+            media_shards: st.media_shards,
+            pending_media: st.pending_media,
+            pending_voices: st.pending_voices,
+            spool: st.spool.clone(),
+            last_catchup_sync_ms: st.last_catchup_sync_ms,
+            catchup_syncs: st.catchup_syncs,
+            catchup_error: st.catchup_error.clone(),
+            watch_mode: st.watch_mode.clone(),
+        }
+    }
+}
+
+fn should_emit_heartbeat(
+    last_fp: Option<&StatusFingerprint>,
+    cur_fp: &StatusFingerprint,
+    now: i64,
+    last_emit_ms: i64,
+) -> bool {
+    last_fp != Some(cur_fp) || now.saturating_sub(last_emit_ms) >= HEARTBEAT_LIVENESS_MS
+}
 
 fn apply_historical_upgrade_result(
     collector: &mut RealtimeCollector,
@@ -541,7 +580,8 @@ pub async fn run_watch_session(
                        last_catchup_sync_ms: Option<i64>,
                        catchup_syncs: u64,
                        catchup_error: Option<&str>,
-                       watch_mode: &str| {
+                       watch_mode: &str,
+                       last_emitted_fp: &mut Option<StatusFingerprint>| {
         let status = build_status(
             kind,
             spool,
@@ -552,6 +592,7 @@ pub async fn run_watch_session(
             catchup_error,
             watch_mode,
         );
+        *last_emitted_fp = Some(StatusFingerprint::from_status(&status));
         sink.on_status(&status);
     };
 
@@ -560,6 +601,7 @@ pub async fn run_watch_session(
     let mut pending_flush_replies: Vec<FlushReply> = Vec::new();
     let mut pending_doctor_replies: Vec<DoctorReply> = Vec::new();
     let mut doctor_inflight: Option<tokio::task::JoinHandle<DoctorTaskResult>> = None;
+    let mut last_emitted_fp: Option<StatusFingerprint> = None;
 
     emit_status(
         "ready",
@@ -570,6 +612,7 @@ pub async fn run_watch_session(
         catchup_syncs,
         catchup_error.as_deref(),
         &watch_mode,
+        &mut last_emitted_fp,
     );
     let mut last_heartbeat_ms = now_ms();
     let mut captured = 0usize;
@@ -590,7 +633,8 @@ pub async fn run_watch_session(
          last_catchup_sync_ms: Option<i64>,
          catchup_syncs: u64,
          catchup_error: Option<&str>,
-         last_heartbeat_ms: &mut i64|
+         last_heartbeat_ms: &mut i64,
+         last_emitted_fp: &mut Option<StatusFingerprint>|
          -> Result<bool> {
             match res {
                 Ok(dres) => {
@@ -608,6 +652,7 @@ pub async fn run_watch_session(
                         catchup_syncs,
                         catchup_error,
                         &watch_mode,
+                        last_emitted_fp,
                     );
                     *last_heartbeat_ms = done_now;
                     Ok(true)
@@ -638,7 +683,8 @@ pub async fn run_watch_session(
          catchup_syncs: &mut u64,
          catchup_error: &mut Option<String>,
          next_catchup_ms: &mut Option<i64>,
-         last_heartbeat_ms: &mut i64| {
+         last_heartbeat_ms: &mut i64,
+         last_emitted_fp: &mut Option<StatusFingerprint>| {
             match res {
                 Ok((sres, warm_kc)) => {
                     collector.merge_key_cache(warm_kc);
@@ -683,6 +729,7 @@ pub async fn run_watch_session(
                 *catchup_syncs,
                 catchup_error.as_deref(),
                 &watch_mode,
+                last_emitted_fp,
             );
             *last_heartbeat_ms = done_now;
         };
@@ -753,6 +800,7 @@ pub async fn run_watch_session(
                     catchup_syncs,
                     catchup_error.as_deref(),
                     &mut last_heartbeat_ms,
+                    &mut last_emitted_fp,
                 )?;
             }
         }
@@ -770,6 +818,7 @@ pub async fn run_watch_session(
                     &mut catchup_error,
                     &mut next_catchup_ms,
                     &mut last_heartbeat_ms,
+                    &mut last_emitted_fp,
                 );
                 emitted_status_this_tick = true;
             }
@@ -909,10 +958,11 @@ pub async fn run_watch_session(
                     catchup_syncs,
                     catchup_error.as_deref(),
                     &watch_mode,
+                    &mut last_emitted_fp,
                 );
                 last_heartbeat_ms = now;
-            } else if now - last_heartbeat_ms >= 15_000 {
-                emit_status(
+            } else {
+                let status = build_status(
                     "heartbeat",
                     &mem_spool,
                     &collector,
@@ -922,7 +972,13 @@ pub async fn run_watch_session(
                     catchup_error.as_deref(),
                     &watch_mode,
                 );
-                last_heartbeat_ms = now;
+                let cur_fp = StatusFingerprint::from_status(&status);
+                if should_emit_heartbeat(last_emitted_fp.as_ref(), &cur_fp, now, last_heartbeat_ms)
+                {
+                    last_emitted_fp = Some(cur_fp);
+                    sink.on_status(&status);
+                    last_heartbeat_ms = now;
+                }
             }
         }
 
@@ -949,7 +1005,7 @@ pub async fn run_watch_session(
                 wait_ms = wait_ms.min(media_wait);
             }
             let hb_rem = last_heartbeat_ms
-                .saturating_add(15_000)
+                .saturating_add(HEARTBEAT_LIVENESS_MS)
                 .saturating_sub(sleep_now)
                 .max(50) as u64;
             wait_ms = wait_ms.min(hb_rem);
@@ -1070,6 +1126,7 @@ pub async fn run_watch_session(
                             catchup_syncs,
                             catchup_error.as_deref(),
                             &mut last_heartbeat_ms,
+                            &mut last_emitted_fp,
                         )?;
                     }
                 }
@@ -1086,6 +1143,7 @@ pub async fn run_watch_session(
                         &mut catchup_error,
                         &mut next_catchup_ms,
                         &mut last_heartbeat_ms,
+                        &mut last_emitted_fp,
                     );
                 }
                 WatchWake::DoctorDone(res) => {
@@ -1114,6 +1172,7 @@ pub async fn run_watch_session(
                                 catchup_syncs,
                                 catchup_error.as_deref(),
                                 &watch_mode,
+                                &mut last_emitted_fp,
                             );
                             last_heartbeat_ms = done_now;
                         }
@@ -1168,6 +1227,7 @@ pub async fn run_watch_session(
                 catchup_syncs,
                 catchup_error.as_deref(),
                 &watch_mode,
+                &mut last_emitted_fp,
             );
             break;
         }
@@ -1288,4 +1348,55 @@ pub async fn run_watch(cfg: WatchConfig) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_status() -> WatchStatus {
+        WatchStatus {
+            kind: "heartbeat".into(),
+            ts_ms: 1_000_000,
+            message_shards: 4,
+            media_shards: 1,
+            pending_media: 0,
+            pending_voices: 0,
+            spool: crate::wechat::spool::MemorySpoolStats::default(),
+            flush: None,
+            last_catchup_sync_ms: None,
+            catchup_syncs: 0,
+            catchup_error: None,
+            watch_mode: "fsevents".into(),
+        }
+    }
+
+    #[test]
+    fn heartbeat_suppressed_when_unchanged_and_emitted_on_change_or_liveness() {
+        let base = sample_status();
+        let fp = StatusFingerprint::from_status(&base);
+
+        // Unchanged status after 15s / 60s must be suppressed.
+        assert!(!should_emit_heartbeat(Some(&fp), &fp, 1_015_000, 1_000_000));
+        assert!(!should_emit_heartbeat(Some(&fp), &fp, 1_060_000, 1_000_000));
+
+        // Any meaningful field change emits immediately even within 1s.
+        let mut changed = base.clone();
+        changed.pending_media = 1;
+        let fp_changed = StatusFingerprint::from_status(&changed);
+        assert!(should_emit_heartbeat(Some(&fp), &fp_changed, 1_000_500, 1_000_000));
+
+        let mut err_changed = base;
+        err_changed.spool.last_error = Some("timeout".into());
+        let fp_err = StatusFingerprint::from_status(&err_changed);
+        assert!(should_emit_heartbeat(Some(&fp), &fp_err, 1_000_500, 1_000_000));
+
+        // Liveness fallback still fires once HEARTBEAT_LIVENESS_MS elapses.
+        assert!(should_emit_heartbeat(
+            Some(&fp),
+            &fp,
+            1_000_000 + HEARTBEAT_LIVENESS_MS,
+            1_000_000
+        ));
+    }
 }

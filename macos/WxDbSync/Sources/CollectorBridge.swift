@@ -26,7 +26,7 @@ struct CollectorRunConfig: Equatable, Sendable {
         catchupIntervalSeconds: Int,
         keyHex: String? = nil,
         pollMs: Int = 250,
-        idlePollMs: Int = 5_000
+        idlePollMs: Int = 30_000
     ) {
         self.wechatDir = config.wechatDir.trimmingCharacters(in: .whitespacesAndNewlines)
         self.wxid = config.wxid.trimmingCharacters(in: .whitespacesAndNewlines)

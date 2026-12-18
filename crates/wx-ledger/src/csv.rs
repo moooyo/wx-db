@@ -4,6 +4,8 @@
 //! preserved raw coordinates and values, strict currency precision checking, and
 //! optional file-level preamble control totals.
 
+use std::sync::OnceLock;
+
 use anyhow::{anyhow, Result};
 use regex::Regex;
 
@@ -330,11 +332,35 @@ fn find_wechat_header(records: &[Vec<String>]) -> Option<(usize, HeaderColumns)>
     None
 }
 
+struct PreambleRegexes {
+    total: Regex,
+    income: Regex,
+    expense: Regex,
+    neutral: Regex,
+}
+
+fn preamble_regexes() -> &'static PreambleRegexes {
+    static REGEXES: OnceLock<PreambleRegexes> = OnceLock::new();
+    REGEXES.get_or_init(|| PreambleRegexes {
+        total: Regex::new(r"共\s*(\d+)\s*笔记录").expect("valid preamble total regex"),
+        income: Regex::new(r"收入[：:]\s*(\d+)\s*笔\s*([^\s,，]+)")
+            .expect("valid preamble income regex"),
+        expense: Regex::new(r"支出[：:]\s*(\d+)\s*笔\s*([^\s,，]+)")
+            .expect("valid preamble expense regex"),
+        neutral: Regex::new(r"中性交易[：:]\s*(\d+)\s*笔\s*([^\s,，]+)")
+            .expect("valid preamble neutral regex"),
+    })
+}
+
 fn parse_preamble_control(preamble: &[Vec<String>], file_id: &str) -> Option<StatementControl> {
-    let re_total = Regex::new(r"共\s*(\d+)\s*笔记录").ok()?;
-    let re_income = Regex::new(r"收入[：:]\s*(\d+)\s*笔\s*([^\s,，]+)").ok()?;
-    let re_expense = Regex::new(r"支出[：:]\s*(\d+)\s*笔\s*([^\s,，]+)").ok()?;
-    let re_neutral = Regex::new(r"中性交易[：:]\s*(\d+)\s*笔\s*([^\s,，]+)").ok()?;
+    if preamble.is_empty() {
+        return None;
+    }
+    let res = preamble_regexes();
+    let re_total = &res.total;
+    let re_income = &res.income;
+    let re_expense = &res.expense;
+    let re_neutral = &res.neutral;
 
     let mut declared_total_rows = None;
     let mut declared_income = None;

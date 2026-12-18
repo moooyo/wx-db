@@ -1,3 +1,5 @@
+import { memo } from 'preact/compat';
+import { useMemo } from 'preact/hooks';
 import { Info } from 'lucide-preact';
 import { fmtDateDivider, fmtTime, parseJsonSafe } from '../../lib/api';
 import type {
@@ -16,7 +18,7 @@ export interface MessageBubbleProps {
   showDivider: boolean;
   riseDelay: number | null;
   isFlashing: boolean;
-  ocrOpen: Record<string, boolean>;
+  isOcrOpen: boolean;
   onToggleOcr: (key: string) => void;
   onOpenLightbox: (media: LightboxMedia) => void;
   onOpenProfile: (handle: string, rect: AnchorRect) => void;
@@ -31,13 +33,13 @@ export interface MessageBubbleProps {
   onJumpToMessage: (msgId: number) => void;
 }
 
-export function MessageBubble({
+export const MessageBubble = memo(function MessageBubble({
   message: m,
   roomId,
   showDivider,
   riseDelay,
   isFlashing,
-  ocrOpen,
+  isOcrOpen,
   onToggleOcr,
   onOpenLightbox,
   onOpenProfile,
@@ -49,7 +51,7 @@ export function MessageBubble({
     m.msg_type === 10000 ||
     m.msg_type === 10002 ||
     (m.msg_type === 49 && m.sub_type === 62);
-  const tags = parseJsonSafe<string[]>(m.tags_json, []);
+  const tags = useMemo(() => parseJsonSafe<string[]>(m.tags_json, []), [m.tags_json]);
 
   return (
     <>
@@ -88,7 +90,7 @@ export function MessageBubble({
             <RichMessageBody
               message={m}
               roomId={roomId}
-              ocrOpen={ocrOpen}
+              isOcrOpen={isOcrOpen}
               onToggleOcr={onToggleOcr}
               onOpenLightbox={onOpenLightbox}
               onOpenForward={onOpenForward}
@@ -122,4 +124,4 @@ export function MessageBubble({
       )}
     </>
   );
-}
+});

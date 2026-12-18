@@ -1,37 +1,12 @@
+//! Response compression, security headers, slow request logging, and blocking DB helpers.
 use super::*;
 
-fn static_decompressed_cache() -> &'static RwLock<HashMap<String, Bytes>> {
-    static CACHE: OnceLock<RwLock<HashMap<String, Bytes>>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
-}
+const DEFAULT_SLOW_HTTP_MS: u64 = 200;
+const COMPRESS_MIN_BYTES: usize = 512;
+const COMPRESS_MAX_BYTES: usize = 16 * 1024 * 1024;
+const COMPRESS_OFFLOAD_MIN_BYTES: usize = 32 * 1024;
 
-fn normalize_etag(tag: &str) -> &str {
-    let trimmed = tag.trim();
-    trimmed
-        .strip_prefix("W/")
-        .or_else(|| trimmed.strip_prefix("w/"))
-        .unwrap_or(trimmed)
-        .trim()
-}
-
-pub(super) fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
-    let Some(raw) = headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-    else {
-        return false;
-    };
-    let trimmed = raw.trim();
-    if trimmed == "*" {
-        return true;
-    }
-    let target = normalize_etag(etag);
-    trimmed
-        .split(',')
-        .any(|candidate| normalize_etag(candidate) == target)
-}
-
-fn parse_accepted_encodings(raw: &str) -> (bool, bool) {
+pub(super) fn parse_accepted_encodings(raw: &str) -> (bool, bool) {
     let mut has_zstd = false;
     let mut has_gzip = false;
     for item in raw.split(',') {
@@ -55,138 +30,7 @@ fn parse_accepted_encodings(raw: &str) -> (bool, bool) {
     (has_zstd, has_gzip)
 }
 
-fn accepted_encodings(headers: &HeaderMap) -> (bool, bool) {
-    headers
-        .get(header::ACCEPT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .map(parse_accepted_encodings)
-        .unwrap_or((false, false))
-}
-
-fn serve_embedded_asset(
-    key: &str,
-    asset: embedded_assets::EmbeddedAsset,
-    headers: &HeaderMap,
-    cache_control: Option<&'static str>,
-) -> Response {
-    let has_compressed = asset.zst.is_some() || asset.gz.is_some();
-
-    if if_none_match_matches(headers, asset.etag) {
-        let mut resp = StatusCode::NOT_MODIFIED.into_response();
-        let h = resp.headers_mut();
-        h.insert(header::ETAG, HeaderValue::from_static(asset.etag));
-        if has_compressed {
-            append_vary_accept_encoding(h);
-        }
-        if let Some(cc) = cache_control {
-            h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cc));
-        }
-        return resp;
-    }
-
-    let (accepts_zstd, accepts_gzip) = accepted_encodings(headers);
-
-    let mut resp = match (accepts_zstd, accepts_gzip, asset.zst, asset.gz, asset.raw) {
-        (true, _, Some(bytes), _, _) => {
-            let mut r = (StatusCode::OK, bytes).into_response();
-            let h = r.headers_mut();
-            h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("zstd"));
-            h.insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
-            r
-        }
-        (_, true, _, Some(bytes), _) => {
-            let mut r = (StatusCode::OK, bytes).into_response();
-            let h = r.headers_mut();
-            h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-            h.insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
-            r
-        }
-        (_, _, _, _, Some(raw)) => {
-            let mut r = (StatusCode::OK, raw).into_response();
-            r.headers_mut()
-                .insert(header::CONTENT_LENGTH, HeaderValue::from(raw.len()));
-            r
-        }
-        (_, _, Some(zst), _, None) => {
-            let cached = static_decompressed_cache()
-                .read()
-                .expect("static_decompressed_cache read")
-                .get(key)
-                .cloned();
-            let plain = match cached {
-                Some(c) => c,
-                None => {
-                    let decoded = zstd::stream::decode_all(zst).unwrap_or_default();
-                    let b = Bytes::from(decoded);
-                    static_decompressed_cache()
-                        .write()
-                        .expect("static_decompressed_cache write")
-                        .insert(key.to_string(), b.clone());
-                    b
-                }
-            };
-            let len = plain.len();
-            let mut r = (StatusCode::OK, plain).into_response();
-            r.headers_mut()
-                .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
-            r
-        }
-        _ => (StatusCode::OK, Bytes::new()).into_response(),
-    };
-
-    let h = resp.headers_mut();
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(asset.mime));
-    h.insert(header::ETAG, HeaderValue::from_static(asset.etag));
-    if has_compressed {
-        append_vary_accept_encoding(h);
-    }
-    if let Some(cc) = cache_control {
-        h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cc));
-    }
-    resp
-}
-
-fn serve_embedded_response(
-    key: &str,
-    headers: &HeaderMap,
-    cache_control: Option<&'static str>,
-) -> Option<Response> {
-    let asset = embedded_assets::get_embedded_asset(key)?;
-    Some(serve_embedded_asset(key, asset, headers, cache_control))
-}
-
-pub(super) async fn serve_index(headers: HeaderMap) -> Response {
-    serve_embedded_response("/index.html", &headers, Some("no-cache"))
-        .unwrap_or_else(|| (StatusCode::NOT_FOUND, "UI index missing").into_response())
-}
-
-pub(super) async fn serve_ui_asset(
-    AxumPath(path): AxumPath<String>,
-    headers: HeaderMap,
-) -> Response {
-    let key = format!("/ui/{}", path.trim_start_matches('/'));
-    serve_embedded_response(
-        &key,
-        &headers,
-        Some("public, max-age=31536000, immutable"),
-    )
-    .unwrap_or_else(|| (StatusCode::NOT_FOUND, "asset not found").into_response())
-}
-
-pub(super) async fn spa_fallback(req: Request) -> Response {
-    let path = req.uri().path();
-    if path.starts_with("/api/") || path.starts_with("/blob/") || path.starts_with("/ui/") {
-        return (StatusCode::NOT_FOUND, "not found").into_response();
-    }
-    // Check if an exact static asset exists at root (e.g. favicon), otherwise serve SPA index.html.
-    if let Some(resp) = serve_embedded_response(path, req.headers(), None) {
-        return resp;
-    }
-    serve_embedded_response("/index.html", req.headers(), Some("no-cache"))
-        .unwrap_or_else(|| (StatusCode::NOT_FOUND, "UI index missing").into_response())
-}
-
-pub(super) fn compress_bytes(bytes: &[u8], encoding: &'static str) -> Option<Vec<u8>> {
+fn compress_bytes(bytes: &[u8], encoding: &'static str) -> Option<Vec<u8>> {
     match encoding {
         "zstd" => zstd::bulk::compress(bytes, 3).ok(),
         "gzip" => {
@@ -318,7 +162,7 @@ pub(super) async fn compression_middleware(req: Request, next: Next) -> Response
     }
 }
 
-pub(super) fn pick_encoding(accept_encoding: &str) -> Option<&'static str> {
+fn pick_encoding(accept_encoding: &str) -> Option<&'static str> {
     let (has_zstd, has_gzip) = parse_accepted_encodings(accept_encoding);
     if has_zstd {
         Some("zstd")
@@ -343,7 +187,7 @@ pub(super) fn append_vary_accept_encoding(headers: &mut HeaderMap) {
     }
 }
 
-pub(super) fn slow_http_threshold_ms() -> u64 {
+fn slow_http_threshold_ms() -> u64 {
     static THRESHOLD: OnceLock<u64> = OnceLock::new();
     *THRESHOLD.get_or_init(|| {
         std::env::var("WX_DB_SLOW_MS")
@@ -353,7 +197,7 @@ pub(super) fn slow_http_threshold_ms() -> u64 {
     })
 }
 
-pub(super) fn sanitize_uri_for_log(uri: &axum::http::Uri) -> String {
+fn sanitize_uri_for_log(uri: &axum::http::Uri) -> String {
     let path = uri.path();
     let Some(query) = uri.query() else {
         return path.to_string();
@@ -414,245 +258,6 @@ pub(super) async fn security_headers_middleware(req: Request, next: Next) -> Res
     resp
 }
 
-
-/// Fixed-length constant-time comparison via SHA-256 digests so token length is not leaked by timing.
-pub(super) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let da = Sha256::digest(a);
-    let db = Sha256::digest(b);
-    let mut diff = 0u8;
-    for (&x, &y) in da.iter().zip(db.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-pub(super) fn is_https_request(headers: &HeaderMap) -> bool {
-    if headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.split(',')
-                .next()
-                .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
-        })
-    {
-        return true;
-    }
-    headers
-        .get(header::FORWARDED)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.to_ascii_lowercase()
-                .split(';')
-                .any(|part| part.trim() == "proto=https")
-        })
-}
-
-pub(super) fn extract_request_token(headers: &HeaderMap) -> Option<&str> {
-    if let Some(auth) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
-        let trimmed = auth.trim();
-        if let Some(tok) = trimmed
-            .strip_prefix("Bearer ")
-            .or_else(|| trimmed.strip_prefix("bearer "))
-        {
-            let tok = tok.trim();
-            if !tok.is_empty() {
-                return Some(tok);
-            }
-        }
-    }
-    if let Some(tok) = headers.get("x-api-token").and_then(|v| v.to_str().ok()) {
-        let tok = tok.trim();
-        if !tok.is_empty() {
-            return Some(tok);
-        }
-    }
-    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
-        for part in cookie_hdr.split(';') {
-            if let Some((k, v)) = part.trim().split_once('=') {
-                if k.trim() == "wx_db_token" {
-                    let v = v.trim();
-                    if !v.is_empty() {
-                        return Some(v);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-pub(super) fn extract_sync_token(headers: &HeaderMap) -> Option<&str> {
-    if let Some(auth) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
-        let trimmed = auth.trim();
-        if let Some(tok) = trimmed
-            .strip_prefix("Bearer ")
-            .or_else(|| trimmed.strip_prefix("bearer "))
-        {
-            let tok = tok.trim();
-            if !tok.is_empty() {
-                return Some(tok);
-            }
-        }
-    }
-    if let Some(tok) = headers.get("x-sync-token").and_then(|v| v.to_str().ok()) {
-        let tok = tok.trim();
-        if !tok.is_empty() {
-            return Some(tok);
-        }
-    }
-    None
-}
-
-pub(super) async fn auth_middleware(State(st): State<Arc<WebState>>, req: Request, next: Next) -> Response {
-    if st.no_auth {
-        return next.run(req).await;
-    }
-    let path = req.uri().path();
-
-    // Least-privilege isolation: `/api/sync/*` ONLY accepts `WX_DB_SYNC_TOKEN` (never browser
-    // cookies or `WX_DB_API_TOKEN`), and fails closed with 503 if `WX_DB_SYNC_TOKEN` is unset.
-    if path.starts_with("/api/sync/") {
-        let Some(expected_sync) = st.sync_token.as_deref() else {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "sync API disabled: set WX_DB_SYNC_TOKEN",
-            )
-                .into_response();
-        };
-        if let Some(provided) = extract_sync_token(req.headers()) {
-            if constant_time_eq(expected_sync.as_bytes(), provided.as_bytes()) {
-                return next.run(req).await;
-            }
-        }
-        return (
-            StatusCode::UNAUTHORIZED,
-            [(
-                header::WWW_AUTHENTICATE,
-                HeaderValue::from_static("Bearer realm=\"wx-db-sync\""),
-            )],
-            "unauthorized",
-        )
-            .into_response();
-    }
-
-    let Some(expected) = st.api_token.as_deref() else {
-        return next.run(req).await;
-    };
-    let is_protected = path.starts_with("/api/") || path.starts_with("/blob/");
-    if !is_protected
-        || path == "/api/auth/status"
-        || path == "/api/auth/login"
-        || path == "/api/auth/logout"
-    {
-        return next.run(req).await;
-    }
-    if let Some(provided) = extract_request_token(req.headers()) {
-        if constant_time_eq(expected.as_bytes(), provided.as_bytes()) {
-            return next.run(req).await;
-        }
-    }
-    (
-        StatusCode::UNAUTHORIZED,
-        [(
-            header::WWW_AUTHENTICATE,
-            HeaderValue::from_static("Bearer realm=\"wx-db\""),
-        )],
-        "unauthorized",
-    )
-        .into_response()
-}
-
-pub(super) async fn api_auth_status(State(st): State<Arc<WebState>>, headers: HeaderMap) -> Response {
-    let Some(expected) = st.api_token.as_deref() else {
-        return Json(serde_json::json!({ "authenticated": true, "auth_enabled": false }))
-            .into_response();
-    };
-    let authenticated = extract_request_token(&headers)
-        .is_some_and(|provided| constant_time_eq(expected.as_bytes(), provided.as_bytes()));
-    Json(serde_json::json!({
-        "authenticated": authenticated,
-        "auth_enabled": true,
-    }))
-    .into_response()
-}
-
-#[derive(Deserialize)]
-pub(super) struct LoginBody {
-    pub(super) token: String,
-}
-
-pub(super) async fn api_auth_login(
-    State(st): State<Arc<WebState>>,
-    headers: HeaderMap,
-    Json(body): Json<LoginBody>,
-) -> Response {
-    let Some(expected) = st.api_token.as_deref() else {
-        return Json(serde_json::json!({ "ok": true, "auth_enabled": false })).into_response();
-    };
-    let now = Instant::now();
-    {
-        let mut fails = st.login_failures.lock().expect("login_failures lock");
-        while fails
-            .front()
-            .is_some_and(|t| now.duration_since(*t) > LOGIN_RATE_WINDOW)
-        {
-            fails.pop_front();
-        }
-        if fails.len() >= LOGIN_MAX_FAILURES {
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                [(header::RETRY_AFTER, HeaderValue::from_static("60"))],
-                "too many failed login attempts",
-            )
-                .into_response();
-        }
-    }
-    if !constant_time_eq(expected.as_bytes(), body.token.trim().as_bytes()) {
-        let mut fails = st.login_failures.lock().expect("login_failures lock");
-        fails.push_back(now);
-        return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
-    }
-    st.login_failures
-        .lock()
-        .expect("login_failures lock")
-        .clear();
-
-    let secure_attr = if is_https_request(&headers) {
-        "; Secure"
-    } else {
-        ""
-    };
-    let cookie = format!(
-        "wx_db_token={expected}; Path=/; HttpOnly; SameSite=Strict{secure_attr}; Max-Age=2592000"
-    );
-    let mut resp = Json(serde_json::json!({ "ok": true, "auth_enabled": true })).into_response();
-    if let Ok(val) = HeaderValue::from_str(&cookie) {
-        resp.headers_mut().insert(header::SET_COOKIE, val);
-    }
-    resp
-}
-
-pub(super) async fn api_auth_logout(headers: HeaderMap) -> Response {
-    let secure_attr = if is_https_request(&headers) {
-        "; Secure"
-    } else {
-        ""
-    };
-    let cookie = format!("wx_db_token=; Path=/; HttpOnly; SameSite=Strict{secure_attr}; Max-Age=0");
-    let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
-    if let Ok(val) = HeaderValue::from_str(&cookie) {
-        resp.headers_mut().insert(header::SET_COOKIE, val);
-    }
-    resp
-}
-
 pub(super) fn err_resp(err: anyhow::Error) -> Response {
     eprintln!("wx-db web request error: {err:#}");
     (StatusCode::BAD_REQUEST, "request failed").into_response()
@@ -687,7 +292,6 @@ pub(super) fn not_found_resp(err: anyhow::Error) -> Response {
     eprintln!("wx-db web not-found error: {err:#}");
     (StatusCode::NOT_FOUND, "not found").into_response()
 }
-
 
 #[cfg(test)]
 mod slow_log_tests {
@@ -770,128 +374,5 @@ mod slow_log_tests {
             "oversized body must pass through intact instead of returning empty 200 OK"
         );
         srv.abort();
-    }
-
-    #[tokio::test]
-    async fn embedded_asset_precompression_and_etag_304() {
-        use super::{embedded_assets::EmbeddedAsset, if_none_match_matches, serve_embedded_asset};
-        use axum::{
-            body::to_bytes,
-            http::{header, HeaderMap, HeaderValue, StatusCode},
-        };
-        use flate2::{read::GzDecoder, write::GzEncoder, Compression};
-        use std::io::{Read, Write};
-
-        let plain_bytes: Vec<u8> = b"console.log('wx-db embedded asset test payload');\n".repeat(40);
-        let zst_bytes: &'static [u8] =
-            Box::leak(zstd::bulk::compress(&plain_bytes, 11).unwrap().into_boxed_slice());
-        let gz_bytes: &'static [u8] = {
-            let mut enc = GzEncoder::new(Vec::new(), Compression::best());
-            enc.write_all(&plain_bytes).unwrap();
-            Box::leak(enc.finish().unwrap().into_boxed_slice())
-        };
-
-        let asset = EmbeddedAsset {
-            mime: "application/javascript; charset=utf-8",
-            etag: "\"0123456789abcdef\"",
-            zst: Some(zst_bytes),
-            gz: Some(gz_bytes),
-            raw: None,
-        };
-
-        // 1. If-None-Match matching variants -> 304 Not Modified with empty body
-        for inm in [
-            "\"0123456789abcdef\"",
-            "W/\"0123456789abcdef\"",
-            "\"aaaa\", \"0123456789abcdef\", \"bbbb\"",
-            "*",
-        ] {
-            let mut hdrs = HeaderMap::new();
-            hdrs.insert(header::IF_NONE_MATCH, HeaderValue::from_str(inm).unwrap());
-            assert!(if_none_match_matches(&hdrs, asset.etag), "should match {inm}");
-            let resp = serve_embedded_asset(
-                "/test/app.js",
-                asset,
-                &hdrs,
-                Some("public, max-age=31536000, immutable"),
-            );
-            assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
-            assert_eq!(
-                resp.headers().get(header::ETAG).unwrap(),
-                "\"0123456789abcdef\""
-            );
-            assert_eq!(
-                resp.headers().get(header::CACHE_CONTROL).unwrap(),
-                "public, max-age=31536000, immutable"
-            );
-            let body = to_bytes(resp.into_body(), 1024).await.unwrap();
-            assert!(body.is_empty());
-        }
-
-        // Non-matching If-None-Match returns 200
-        {
-            let mut hdrs = HeaderMap::new();
-            hdrs.insert(header::IF_NONE_MATCH, HeaderValue::from_static("\"deadbeef\""));
-            assert!(!if_none_match_matches(&hdrs, asset.etag));
-        }
-
-        // 2. Accept-Encoding: zstd, gzip -> serves precompressed zstd directly
-        {
-            let mut hdrs = HeaderMap::new();
-            hdrs.insert(
-                header::ACCEPT_ENCODING,
-                HeaderValue::from_static("gzip, zstd"),
-            );
-            let resp = serve_embedded_asset("/test/app.js", asset, &hdrs, Some("no-cache"));
-            assert_eq!(resp.status(), StatusCode::OK);
-            assert_eq!(resp.headers().get(header::CONTENT_ENCODING).unwrap(), "zstd");
-            assert_eq!(
-                resp.headers().get(header::ETAG).unwrap(),
-                "\"0123456789abcdef\""
-            );
-            assert!(resp
-                .headers()
-                .get(header::VARY)
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .contains("Accept-Encoding"));
-            let body = to_bytes(resp.into_body(), 1024 * 64).await.unwrap();
-            assert_eq!(body.as_ref(), zst_bytes);
-            assert_eq!(zstd::stream::decode_all(body.as_ref()).unwrap(), plain_bytes);
-        }
-
-        // 3. Accept-Encoding: gzip (and zstd;q=0, gzip) -> serves precompressed gzip directly
-        for ae in ["gzip", "zstd;q=0, gzip"] {
-            let mut hdrs = HeaderMap::new();
-            hdrs.insert(header::ACCEPT_ENCODING, HeaderValue::from_static(ae));
-            let resp = serve_embedded_asset("/test/app.js", asset, &hdrs, None);
-            assert_eq!(resp.status(), StatusCode::OK);
-            assert_eq!(resp.headers().get(header::CONTENT_ENCODING).unwrap(), "gzip");
-            assert_eq!(
-                resp.headers().get(header::ETAG).unwrap(),
-                "\"0123456789abcdef\""
-            );
-            let body = to_bytes(resp.into_body(), 1024 * 64).await.unwrap();
-            assert_eq!(body.as_ref(), gz_bytes);
-            let mut dec = GzDecoder::new(body.as_ref());
-            let mut decoded = Vec::new();
-            dec.read_to_end(&mut decoded).unwrap();
-            assert_eq!(decoded, plain_bytes);
-        }
-
-        // 4. Identity fallback (no Accept-Encoding) -> lazily decodes zstd to plain bytes
-        {
-            let hdrs = HeaderMap::new();
-            let resp = serve_embedded_asset("/test/app.js", asset, &hdrs, None);
-            assert_eq!(resp.status(), StatusCode::OK);
-            assert!(resp.headers().get(header::CONTENT_ENCODING).is_none());
-            assert_eq!(
-                resp.headers().get(header::ETAG).unwrap(),
-                "\"0123456789abcdef\""
-            );
-            let body = to_bytes(resp.into_body(), 1024 * 64).await.unwrap();
-            assert_eq!(body.as_ref(), plain_bytes.as_slice());
-        }
     }
 }

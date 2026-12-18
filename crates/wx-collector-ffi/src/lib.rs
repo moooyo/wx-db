@@ -248,7 +248,7 @@ impl CollectorWatcher {
             max_events: None,
             sync_interval_secs: config.catchup_interval_secs,
             idle_poll_ms: if config.idle_poll_ms == 0 {
-                5_000
+                30_000
             } else {
                 config.idle_poll_ms
             },

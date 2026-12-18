@@ -1,0 +1,484 @@
+use std::{collections::HashMap, fs, path::PathBuf};
+
+use anyhow::{bail, Result};
+
+use super::index::{atomic_swap_symlink, live_rebuild_through, load_message_docs_by_ids};
+use super::*;
+use crate::{
+    db::{ArchiveDb, IngestRecord, MessageInput},
+    lexical::{Lexical, LexicalReadOnly},
+};
+
+fn message(id: i64, text: &str) -> IngestRecord {
+    IngestRecord::Message(MessageInput {
+        msg_key: format!("srv:room:{id}"),
+        source_key: None,
+        room_id: "room".into(),
+        sender: "alice".into(),
+        server_id: Some(id),
+        msg_type: 1,
+        sub_type: 0,
+        sent_ts: id,
+        sort_seq: id,
+        outgoing: false,
+        recalled: false,
+        text: text.into(),
+        reply_to_key: None,
+        forwarded_json: None,
+        recall_target_server_id: None,
+        raw_json: "{}".into(),
+        attachments: vec![],
+    })
+}
+
+fn hit_count(db: &ArchiveDb, text: &str) -> Result<usize> {
+    Ok(search_messages(
+        db,
+        &MessageSearchQuery {
+            text: text.into(),
+            skip_facets: true,
+            ..Default::default()
+        },
+    )?
+    .total)
+}
+
+#[test]
+fn routine_sync_leaves_larger_merges_for_explicit_maintenance() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = ArchiveDb::init(dir.path(), "owner")?;
+    for batch in 0..32 {
+        let records: Vec<_> = (1..=40)
+            .map(|n| message(batch * 40 + n, "compaction probe"))
+            .collect();
+        db.ingest_batch(&records)?;
+        assert_eq!(sync_dirty(&db)?, 40);
+    }
+    assert!(!has_pending_messages(&db)?);
+    let index = resolve_active_dir(db.paths())?.join("messages");
+    let segment_count = || -> Result<usize> {
+        Ok(tantivy::Index::open_in_dir(&index)?.searchable_segment_metas()?.len())
+    };
+    let epoch = &db.meta().archive_uid;
+    let sequence = LexicalReadOnly::open(&index, epoch)?.seq();
+    assert_eq!(segment_count()?, 32);
+    assert_eq!(hit_count(&db, "compaction")?, 1_280);
+    assert_eq!(compact_message_index(&db)?, 32);
+    assert_eq!(segment_count()?, 1);
+    assert_eq!(LexicalReadOnly::open(&index, epoch)?.seq(), sequence);
+    assert_eq!(hit_count(&db, "compaction")?, 1_280);
+    assert_eq!(compact_message_index(&db)?, 0);
+    Ok(())
+}
+
+#[test]
+fn appends_use_one_cursor_and_replay_after_a_committed_index_write() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = ArchiveDb::init(dir.path(), "owner")?;
+    db.ingest_batch(&[message(1, "alpha"), message(2, "beta")])?;
+    db.ingest_batch(&[message(3, "gamma")])?;
+    let dirty: i64 = db
+        .conn()
+        .query_row("SELECT count(*) FROM index_dirty", [], |r| r.get(0))?;
+    let first: i64 = db
+        .conn()
+        .query_row("SELECT first_id FROM index_append", [], |r| r.get(0))?;
+    assert_eq!((dirty, first), (0, 1));
+    db.set_annotation("message", 1, None, Some(&["blue".into()]))?;
+    assert_eq!(db.status_summary()?.index_dirty, 3);
+
+    let target = ensure_index_dir(db.paths(), &db.meta().archive_uid)?;
+    {
+        let mut idx =
+            Lexical::open_incremental(&target.join("messages"), &db.meta().archive_uid)?;
+        let docs = load_message_docs_by_ids(&db, &[1])?;
+        // Simulate interruption after the first index commit but before the SQLite cursor update.
+        idx.apply(std::slice::from_ref(&docs[&1]), &[], 1)?;
+    }
+    drop(db);
+    let db = ArchiveDb::open(dir.path())?;
+    assert!(has_pending_messages(&db)?);
+    assert_eq!(sync_dirty(&db)?, 3);
+    assert_eq!(hit_count(&db, "alpha")?, 1);
+    assert_eq!(hit_count(&db, "blue")?, 1);
+    assert_eq!(hit_count(&db, "gamma")?, 1);
+    assert!(!has_pending_messages(&db)?);
+    Ok(())
+}
+
+#[test]
+fn appended_messages_survive_rowid_reuse_and_staged_rebuild() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = ArchiveDb::init(dir.path(), "owner")?;
+    db.ingest_batch(&[message(1, "discarded")])?;
+    sync_dirty(&db)?;
+    db.purge_record("message", 1, false, false)?;
+    db.ingest_batch(&[message(2, "replacement")])?;
+    // SQLite reuses the deleted maximum ID; process its earlier delete and append together.
+    assert_eq!(db.get_message_by_id(1)?.unwrap().server_id, Some(2));
+    assert_eq!(sync_dirty(&db)?, 1);
+    assert_eq!(hit_count(&db, "discarded")?, 0);
+    assert_eq!(hit_count(&db, "replacement")?, 1);
+    let session = rebuild_begin(&db)?;
+    drop(db);
+
+    let stage = session.stage()?;
+    let mut db = ArchiveDb::open(dir.path())?;
+    db.ingest_batch(&[message(3, "arrived")])?;
+    // The live flush clears its cursor while the staged index is still waiting to publish.
+    sync_dirty(&db)?;
+    let report = rebuild_finalize_commit(&db, stage)?;
+    assert_eq!(report.messages_indexed, 2);
+    assert_eq!(hit_count(&db, "arrived")?, 1);
+    assert!(!has_pending_messages(&db)?);
+    Ok(())
+}
+
+#[test]
+fn staged_rebuild_preserves_deletes_already_published_to_live_index() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = ArchiveDb::init(dir.path(), "owner")?;
+    db.ingest_batch(&[
+        message(1, "purgeprobe"),
+        message(2, "pendingpurge"),
+        message(3, "keep"),
+    ])?;
+    sync_dirty(&db)?;
+    let stage = rebuild_begin(&db)?.stage()?;
+
+    db.purge_record("message", 1, true, false)?;
+    sync_dirty(&db)?;
+    assert_eq!(hit_count(&db, "purgeprobe")?, 0);
+    assert!(!has_pending_messages(&db)?);
+    db.purge_record("message", 2, true, false)?;
+    assert!(has_pending_messages(&db)?);
+
+    assert_eq!(rebuild_finalize_commit(&db, stage)?.messages_indexed, 1);
+    assert_eq!(hit_count(&db, "purgeprobe")?, 0);
+    assert_eq!(hit_count(&db, "pendingpurge")?, 0);
+    assert_eq!(hit_count(&db, "keep")?, 1);
+    assert!(!has_pending_messages(&db)?);
+    Ok(())
+}
+
+#[test]
+fn staged_rebuild_replays_enrichment_without_a_message_timestamp_change() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = ArchiveDb::init(dir.path(), "owner")?;
+    db.conn().execute_batch(
+        "INSERT INTO messages (id, msg_key, room_id, sender, msg_type, sent_ts,
+                               sort_seq, raw_json, updated_ms)
+         VALUES (1, 'sample', 'room', 'sender', 34, 1, 1, '', 1);
+         INSERT INTO blobs (sha256, bytes, transcript_text, first_seen_ms)
+         VALUES ('blob', 1, 'original', 1);
+         INSERT INTO message_attachments (message_id, slot, role, blob_sha256)
+         VALUES (1, 'voice', 'voice', 'blob');",
+    )?;
+    rebuild(&db)?;
+    let stage = rebuild_begin(&db)?.stage()?;
+
+    assert_eq!(
+        db.update_blob_enrichment("blob", None, Some("revised"), None, None)?,
+        1
+    );
+    sync_dirty(&db)?;
+    assert!(!has_pending_messages(&db)?);
+    assert_eq!(hit_count(&db, "revised")?, 1);
+
+    assert_eq!(rebuild_finalize_commit(&db, stage)?.messages_indexed, 1);
+    assert_eq!(hit_count(&db, "original")?, 0);
+    assert_eq!(hit_count(&db, "revised")?, 1);
+    Ok(())
+}
+
+#[test]
+fn staged_rebuild_replays_appends_into_gaps_below_the_scan_frontier() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = ArchiveDb::init(dir.path(), "owner")?;
+    db.ingest_batch(&[message(1, "keep"), message(2, "gap"), message(3, "tail")])?;
+    db.purge_record("message", 2, true, false)?;
+    sync_dirty(&db)?;
+    let stage = rebuild_begin(&db)?.stage()?;
+
+    db.purge_record("message", 3, true, false)?;
+    sync_dirty(&db)?;
+    db.ingest_batch(&[message(4, "replacement")])?;
+    assert_eq!(db.get_message_by_id(2)?.unwrap().server_id, Some(4));
+    sync_dirty(&db)?;
+    assert!(!has_pending_messages(&db)?);
+
+    assert_eq!(rebuild_finalize_commit(&db, stage)?.messages_indexed, 2);
+    assert_eq!(hit_count(&db, "replacement")?, 1);
+    assert_eq!(hit_count(&db, "tail")?, 0);
+    Ok(())
+}
+
+#[test]
+fn abandoned_rebuild_releases_its_lease_and_live_flush_discards_tracking() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = ArchiveDb::init(dir.path(), "owner")?;
+    db.ingest_batch(&[message(1, "keep"), message(2, "discard")])?;
+    sync_dirty(&db)?;
+    let stage = rebuild_begin(&db)?.stage()?;
+    let staging = stage.0.staging.path().to_path_buf();
+    assert!(rebuild_begin(&db).is_err());
+    assert!(rebuild(&db).is_err());
+    db.purge_record("message", 2, true, false)?;
+    sync_dirty(&db)?;
+    assert_eq!(live_rebuild_through(&db)?, Some(2));
+
+    drop(stage);
+    assert!(!staging.exists());
+    db.set_annotation("message", 1, Some(Some("change")), None)?;
+    assert_eq!(sync_dirty(&db)?, 1);
+    let tracking_rows: i64 = db.conn().query_row(
+        "SELECT (SELECT COUNT(*) FROM index_rebuild) + (SELECT COUNT(*) FROM index_rebuild_changes)",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(tracking_rows, 0);
+    assert_eq!(hit_count(&db, "change")?, 1);
+    assert_eq!(
+        rebuild_finalize_commit(&db, rebuild_begin(&db)?.stage()?)?.messages_indexed,
+        1
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn rebuild_retry_reclaims_abandoned_generations_before_staging() -> Result<()> {
+    use std::{os::unix::process::ExitStatusExt, process::Command};
+
+    const ROOT: &str = "WX_DB_TEST_INTERRUPTED_REBUILD_ROOT";
+    const PUBLISHED: &str = "WX_DB_TEST_INTERRUPTED_REBUILD_PUBLISHED";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = PathBuf::from(root);
+        let session = rebuild_begin(&ArchiveDb::open(&root)?)?;
+        let staged = session.stage()?;
+        let staging = staged.0.staging.path();
+        fs::write(
+            root.join("interrupted-generation"),
+            staging.file_name().unwrap().to_string_lossy().as_bytes(),
+        )?;
+        let db = ArchiveDb::open(&root)?;
+        if std::env::var_os(PUBLISHED).is_some() {
+            // Stop after the atomic switch but before clearing queues and old generations.
+            // Use an absolute target to exercise both forms of the active link.
+            atomic_swap_symlink(&db.paths().tantivy_link(), staging)?;
+        }
+        Command::new("kill")
+            .args(["-KILL", &std::process::id().to_string()])
+            .status()?;
+        bail!("test process was not killed");
+    }
+
+    for published in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(dir.path(), "owner")?;
+        db.ingest_batch(&[message(1, "visible")])?;
+        sync_dirty(&db)?;
+        let original = resolve_active_dir(db.paths())?;
+        let unrelated = db.paths().views_dir().join("unrelated");
+        fs::create_dir(&unrelated)?;
+        db.ingest_batch(&[message(2, "queued")])?;
+        drop(db);
+
+        let mut child = Command::new(std::env::current_exe()?);
+        child.args([
+            "--exact",
+            "search::tests::rebuild_retry_reclaims_abandoned_generations_before_staging",
+        ]);
+        child.env(ROOT, dir.path()).env_remove(PUBLISHED);
+        if published {
+            child.env(PUBLISHED, "1");
+        }
+        assert_eq!(child.status()?.signal(), Some(9));
+
+        let db = ArchiveDb::open(dir.path())?;
+        let active = resolve_active_dir(db.paths())?;
+        assert_eq!(active != original, published);
+        let generation = fs::read_to_string(dir.path().join("interrupted-generation"))?;
+        let staged = db.paths().views_dir().join(generation);
+        let stale = if published { original } else { staged };
+        assert!(stale.join("messages/meta.json").is_file());
+        assert_eq!(hit_count(&db, "visible")?, 1);
+        assert!(has_pending_messages(&db)?);
+
+        let retry = rebuild_begin(&db)?;
+        assert!(
+            !stale.exists(),
+            "unreferenced generation survived retry setup"
+        );
+        assert_eq!(resolve_active_dir(db.paths())?, active);
+        assert!(unrelated.is_dir());
+        assert_eq!(hit_count(&db, "visible")?, 1);
+        assert_eq!(hit_count(&db, "queued")?, usize::from(published));
+        assert!(has_pending_messages(&db)?);
+        assert_eq!(
+            rebuild_finalize_commit(&db, retry.stage()?)?.messages_indexed,
+            2
+        );
+        assert_eq!(hit_count(&db, "visible")?, 1);
+        assert_eq!(hit_count(&db, "queued")?, 1);
+        assert!(!has_pending_messages(&db)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn rebuild_lock_free_streams_readonly_and_swaps_atomically() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    {
+        let mut db = ArchiveDb::init(dir.path(), "owner")?;
+        db.ingest_batch(&[message(1, "lock_free_rebuild_probe")])?;
+    }
+
+    let rep = rebuild_lock_free(dir.path())?;
+    assert_eq!(rep.messages_indexed, 1);
+
+    let ro = ArchiveDb::open_readonly(dir.path())?;
+    let dirty_left: i64 =
+        ro.conn()
+            .query_row("SELECT COUNT(*) FROM index_dirty", [], |r| r.get(0))?;
+    assert_eq!(dirty_left, 0);
+
+    let reader = SearchReader::open(ro.paths(), &ro.meta().archive_uid)?;
+    let res = reader.search_messages(
+        &ro,
+        &MessageSearchQuery {
+            text: "lock_free_rebuild_probe".into(),
+            limit: 10,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(res.total, 1);
+    Ok(())
+}
+
+#[test]
+fn publish_rebuild_retains_superseded_generation_until_next_rebuild() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = ArchiveDb::init(dir.path(), "owner")?;
+    db.ingest_batch(&[message(1, "generation_probe")])?;
+    sync_dirty(&db)?;
+    let gen1 = fs::canonicalize(resolve_active_dir(db.paths())?)?;
+
+    let stage = rebuild_begin(&db)?.stage()?;
+    // Simulate an older stale generation created before publication.
+    let stale = db.paths().views_dir().join("tantivy-stale-old");
+    fs::create_dir_all(&stale)?;
+
+    rebuild_finalize_commit(&db, stage)?;
+    let gen2 = fs::canonicalize(resolve_active_dir(db.paths())?)?;
+    assert_ne!(gen1, gen2);
+    // The older stale generation is removed, while the just-superseded generation stays openable
+    // for concurrent readers that resolved the symlink right before the swap.
+    assert!(!stale.exists());
+    assert!(gen1.is_dir());
+    let old_reader = LexicalReadOnly::open(&gen1.join("messages"), &db.meta().archive_uid)?;
+    assert_eq!(old_reader.num_docs(), 1);
+    drop(old_reader);
+
+    // The next rebuild reclaims the retained superseded generation before staging.
+    let next = rebuild_begin(&db)?;
+    assert!(!gen1.exists());
+    assert!(gen2.is_dir());
+    rebuild_finalize_commit(&db, next.stage()?)?;
+    assert!(gen2.is_dir());
+    Ok(())
+}
+
+#[test]
+fn pure_appends_skip_delete_term_and_stay_duplicate_free_under_replay() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = ArchiveDb::init(dir.path(), "owner")?;
+    db.ingest_batch(&[message(1, "append_one"), message(2, "append_two")])?;
+    assert_eq!(sync_dirty(&db)?, 2);
+
+    let active = resolve_active_dir(db.paths())?;
+    {
+        let writer =
+            Lexical::open_incremental(&active.join("messages"), &db.meta().archive_uid)?;
+        assert_eq!(writer.max_root_key(), Some(2));
+    }
+
+    // Pure append strictly above max_root_key (index_dirty is empty).
+    db.ingest_batch(&[message(3, "append_three"), message(4, "append_four")])?;
+    let dirty_before: i64 = db
+        .conn()
+        .query_row("SELECT COUNT(*) FROM index_dirty", [], |r| r.get(0))?;
+    assert_eq!(dirty_before, 0);
+    assert_eq!(sync_dirty(&db)?, 2);
+    {
+        let writer =
+            Lexical::open_incremental(&active.join("messages"), &db.meta().archive_uid)?;
+        assert_eq!(writer.max_root_key(), Some(4));
+    }
+
+    // Simulate crash replay: Tantivy already committed IDs 3..=4, SQLite cursor was not
+    // advanced, and a brand-new ID 5 also arrived. Replay must stay duplicate-free.
+    db.ingest_batch(&[message(5, "append_five")])?;
+    db.conn()
+        .execute("UPDATE index_append SET first_id = 3 WHERE singleton = 1", [])?;
+    assert_eq!(sync_dirty(&db)?, 3);
+
+    let ro = LexicalReadOnly::open(&active.join("messages"), &db.meta().archive_uid)?;
+    assert_eq!(ro.num_docs(), 5);
+    for term in [
+        "append_one",
+        "append_two",
+        "append_three",
+        "append_four",
+        "append_five",
+    ] {
+        assert_eq!(hit_count(&db, term)?, 1, "expected 1 hit for {term}");
+    }
+    Ok(())
+}
+
+#[test]
+fn complete_ord_maps_do_not_trigger_redundant_full_fallback() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = ArchiveDb::init(dir.path(), "owner")?;
+    db.ingest_batch(&[message(1, "ord_guard_probe")])?;
+    sync_dirty(&db)?;
+
+    let reader = SearchReader::open(db.paths(), &db.meta().archive_uid)?;
+    let q = MessageSearchQuery {
+        text: "ord_guard_probe".into(),
+        limit: 10,
+        ..Default::default()
+    };
+
+    // Incomplete empty maps trigger the full fallback once.
+    let incomplete = OrdMaps {
+        room_map: HashMap::new(),
+        sender_map: HashMap::new(),
+        is_complete: false,
+    };
+    let mut incomplete_fallbacks = 0usize;
+    let _ = reader.search_messages_with_maps(
+        &db,
+        &q,
+        Some(&incomplete),
+        Some(&mut |_| incomplete_fallbacks += 1),
+    )?;
+    assert_eq!(incomplete_fallbacks, 1);
+
+    // Complete maps with a missing (e.g. transiently purged) ordinal must NOT rescan messages.
+    let complete = OrdMaps {
+        room_map: HashMap::new(),
+        sender_map: HashMap::new(),
+        is_complete: true,
+    };
+    let mut complete_fallbacks = 0usize;
+    let _ = reader.search_messages_with_maps(
+        &db,
+        &q,
+        Some(&complete),
+        Some(&mut |_| complete_fallbacks += 1),
+    )?;
+    assert_eq!(complete_fallbacks, 0);
+    Ok(())
+}

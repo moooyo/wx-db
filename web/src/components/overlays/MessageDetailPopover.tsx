@@ -2,7 +2,7 @@ import { useState } from 'preact/hooks';
 import { apiPost, blobUrl, fmtBytes, fmtFullDateTime, parseJsonSafe } from '../../lib/api';
 import { useMutation } from '../../lib/query';
 import type { AnchorRect, ShowToastFn, WebMessageRow } from '../../lib/ui-types';
-import { TagAutocomplete } from '../Controls';
+import { TagAutocomplete } from '../TagAutocomplete';
 import { Popover } from './Primitives';
 
 export function MessageDetailPopover({

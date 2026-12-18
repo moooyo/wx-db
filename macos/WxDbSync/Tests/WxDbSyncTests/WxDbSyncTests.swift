@@ -348,7 +348,14 @@ struct ModelsAndFormatTests {
         #expect(Format.intervalLabel(180) == "3 分钟")
         #expect(Format.intervalLabel(45) == "45 秒")
         #expect(Format.countdownMMSS(until: base.addingTimeInterval(472), now: base) == "07:52")
+        #expect(Format.countdownCoarse(until: base, now: base) == "即将执行")
+        #expect(Format.countdownCoarse(until: base.addingTimeInterval(35), now: base) == "不足 1 分钟后执行")
+        #expect(Format.countdownCoarse(until: base.addingTimeInterval(472), now: base) == "8 分钟后执行")
+        #expect(Format.countdownCoarse(until: base.addingTimeInterval(3600), now: base) == "1 小时后执行")
         #expect(Format.offlineDuration(since: base.addingTimeInterval(-372), now: base) == "6 分 12 秒")
+        #expect(Format.offlineDurationCoarse(since: base.addingTimeInterval(-30), now: base) == "不足 1 分钟")
+        #expect(Format.offlineDurationCoarse(since: base.addingTimeInterval(-372), now: base) == "6 分钟")
+        #expect(Format.offlineDurationCoarse(since: base.addingTimeInterval(-3900), now: base) == "1 小时 5 分")
         #expect(Format.relativeAgo(base.addingTimeInterval(-10), now: base) == "刚刚")
         #expect(Format.relativeAgo(base.addingTimeInterval(-125), now: base) == "2 分钟前")
         #expect(Format.refreshAgo(nil, now: base) == "尚未刷新")
@@ -657,6 +664,9 @@ private final class MockCollectorBackend: CollectorBackend, @unchecked Sendable 
     var oneShotDoctorCount = 0
     var oneShotSyncCount = 0
     var startWatcherCount = 0
+    var lastDoctorKeyHex: String?
+    var lastSyncKeyHex: String?
+    var lastWatchConfig: CollectorRunConfig?
     var lastHandle: MockWatcherHandle?
     var events: [String] = []
     var nextStopGate: DispatchSemaphore?
@@ -675,7 +685,10 @@ private final class MockCollectorBackend: CollectorBackend, @unchecked Sendable 
         account: String,
         keyHex: String?
     ) async throws -> DoctorReport {
-        lock.withLock { oneShotDoctorCount += 1 }
+        lock.withLock {
+            oneShotDoctorCount += 1
+            lastDoctorKeyHex = keyHex
+        }
         return DoctorReport(
             wechat_dir: wechatDir,
             shards_found: 2,
@@ -690,7 +703,10 @@ private final class MockCollectorBackend: CollectorBackend, @unchecked Sendable 
         config: CollectorRunConfig,
         onLog: (@Sendable (LogLevel, String, String) -> Void)?
     ) async throws -> SyncReport {
-        lock.withLock { oneShotSyncCount += 1 }
+        lock.withLock {
+            oneShotSyncCount += 1
+            lastSyncKeyHex = config.keyHex
+        }
         return SyncReport(
             collected: CollectReport(
                 records_extracted: 5,
@@ -709,6 +725,7 @@ private final class MockCollectorBackend: CollectorBackend, @unchecked Sendable 
     ) async throws -> any CollectorWatcherHandle {
         let (id, gate): (Int, DispatchSemaphore?) = lock.withLock {
             startWatcherCount += 1
+            lastWatchConfig = config
             let g = nextStopGate
             nextStopGate = nil
             events.append("start:\(startWatcherCount)")
@@ -998,5 +1015,66 @@ struct CollectorBridgeAndQueueTests {
             "stop-begin:2:wait=true",
             "stop-end:2",
         ])
+    }
+
+    @Test("SyncManager forwards native Keychain WeChat keyHex and 30s idlePollMs default into collector calls")
+    func nativeWeChatKeyForwardingAndIdlePollDefault() async throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("wx-db-key-test-\(UUID().uuidString)")
+        let wxDir = tmp.appendingPathComponent("wx")
+        let dbStorage = wxDir.appendingPathComponent("db_storage")
+        let spoolDir = tmp.appendingPathComponent("spool")
+        try fm.createDirectory(at: dbStorage, withIntermediateDirectories: true)
+        try fm.createDirectory(at: spoolDir, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: dbStorage.appendingPathComponent("marker"))
+        defer { try? fm.removeItem(at: tmp) }
+
+        #expect(KeychainStore.loadWeChatKey(account: "   ") == nil)
+
+        let expectedHex = String(repeating: "a", count: 64)
+        let mock = MockCollectorBackend()
+        let m = SyncManager(
+            skipAutoStart: true,
+            backend: mock,
+            wechatKeyLoader: { acct in acct == "demo" ? "  \(expectedHex)\n" : nil }
+        )
+        m.config = AppConfig(
+            apiBaseURL: "http://127.0.0.1:9",
+            wechatDir: wxDir.path,
+            wxid: "wxid_mock",
+            account: "demo",
+            spoolDir: spoolDir.path,
+            syncIntervalSeconds: 1800,
+            autoSyncEnabled: true,
+            realtimeEnabled: true
+        )
+        m.hasSavedConfigFile = true
+
+        // Watcher receives trimmed keyHex and 30s default idlePollMs.
+        m.startRealtimeWatcher()
+        for _ in 0 ..< 40 where !m.realtimeRunning {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(mock.lastWatchConfig?.keyHex == expectedHex)
+        #expect(mock.lastWatchConfig?.idlePollMs == 30_000)
+
+        // Stop watcher and verify one-shot doctor & sync also forward keyHex.
+        m.stopRealtimeWatcher(waitForExit: true)
+        m.runDoctor()
+        for _ in 0 ..< 40 where m.isRunningDoctor {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(mock.lastDoctorKeyHex == expectedHex)
+
+        await m.performSync(trigger: .manual)
+        #expect(mock.lastSyncKeyHex == expectedHex)
+
+        // Missing key falls back to nil so Rust CLI/env fallback still works.
+        m.config.account = "missing-acct"
+        m.runDoctor()
+        for _ in 0 ..< 40 where m.isRunningDoctor {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(mock.lastDoctorKeyHex == nil)
     }
 }

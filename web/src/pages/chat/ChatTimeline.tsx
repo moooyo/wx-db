@@ -123,6 +123,7 @@ export function ChatTimeline({
   const rowNodesRef = useRef<Map<number, HTMLDivElement>>(new Map());
   const rowObserverRef = useRef<ResizeObserver | null>(null);
   const measureRafRef = useRef<number | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
 
   const initialBottomRef = useRef(false);
   const pinBottomRef = useRef(false);
@@ -442,10 +443,33 @@ export function ChatTimeline({
     return () => ro.disconnect();
   }, [virtualActive, syncWindow]);
 
+  // Clean up any pending scroll window sync rAF on unmount.
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current != null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleToggleOcr = useCallback(
+    (key: string) => {
+      pinBottomRef.current = false;
+      onToggleOcr(key);
+    },
+    [onToggleOcr]
+  );
+
   const handleScroll = (e: JSX.TargetedUIEvent<HTMLDivElement>) => {
     if (loadingMsgs || initialBottomRef.current) return;
     const el = e.currentTarget;
-    if (virtualActive) syncWindow();
+    if (virtualActive && scrollRafRef.current == null) {
+      scrollRafRef.current = requestAnimationFrame(() => {
+        scrollRafRef.current = null;
+        syncWindow();
+      });
+    }
 
     if (pinBottomRef.current) {
       if (el.scrollTop < lastBottomScrollRef.current - 8) {
@@ -514,11 +538,8 @@ export function ChatTimeline({
                     showDivider={dividers[idx]}
                     riseDelay={riseDelay}
                     isFlashing={flashId === m.id}
-                    ocrOpen={ocrOpen}
-                    onToggleOcr={(key) => {
-                      pinBottomRef.current = false;
-                      onToggleOcr(key);
-                    }}
+                    isOcrOpen={Boolean(ocrOpen[String(m.id)])}
+                    onToggleOcr={handleToggleOcr}
                     onOpenLightbox={onOpenLightbox}
                     onOpenProfile={onOpenProfile}
                     onOpenDetail={onOpenDetail}

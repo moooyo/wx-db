@@ -69,7 +69,8 @@ extension SyncManager {
         let runConfig = CollectorRunConfig(
             from: config,
             syncToken: apiToken,
-            catchupIntervalSeconds: catchupIntervalSecs
+            catchupIntervalSeconds: catchupIntervalSecs,
+            keyHex: resolveWeChatKeyHex(for: config.account)
         )
         guard !runConfig.serverURL.isEmpty, !runConfig.wechatDir.isEmpty, !runConfig.wxid.isEmpty else {
             realtimeError = "配置不完整，实时监听未启动"

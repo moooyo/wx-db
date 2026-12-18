@@ -688,3 +688,149 @@ fn statement_csv_parses_quotes_newlines_control_mismatch_and_serializes_report_j
     let decoded: crate::Report = serde_json::from_str(&json).unwrap();
     assert_eq!(decoded, rep);
 }
+
+#[test]
+fn large_scale_reconcile_preserves_r15_r18_determinism_without_quadratic_blowup() {
+    const PURCHASE_COUNT: usize = 2_000;
+    const HARD_REFUND_COUNT: usize = 300;
+    const FUZZY_REFUND_COUNT: usize = 50;
+    const UNCONFIRMED_CAND_COUNT: usize = 50;
+    const R15_COLLISION_PAIRS: usize = 25;
+
+    let base_ts = 1_742_000_000_i64;
+    let mut obs = Vec::with_capacity(
+        PURCHASE_COUNT
+            + HARD_REFUND_COUNT
+            + FUZZY_REFUND_COUNT
+            + UNCONFIRMED_CAND_COUNT
+            + R15_COLLISION_PAIRS * 2,
+    );
+
+    // 2,000 confirmed purchases across 50 merchants.
+    for i in 0..PURCHASE_COUNT {
+        let merchant = format!("Merchant-{:02}", i % 50);
+        let pid = format!("WX-P-{i:06}");
+        let order = format!("ORD-{i:06}");
+        let minor = 1_000 + ((i % 100) as i64) * 50;
+        obs.push(make_expense(
+            &format!("obs:p:{i:06}"),
+            &merchant,
+            &pid,
+            Some(&order),
+            "CNY",
+            minor,
+            base_ts + (i as i64) * 300,
+        ));
+    }
+
+    // 300 hard-linked refunds (half via OriginalPaymentId, half via MerchantOrderId).
+    for i in 0..HARD_REFUND_COUNT {
+        let merchant = format!("Merchant-{:02}", i % 50);
+        let rpid = format!("WX-R-{i:06}");
+        let minor = 500;
+        if i % 2 == 0 {
+            obs.push(make_refund(
+                &format!("obs:rh:{i:06}"),
+                &merchant,
+                &rpid,
+                None,
+                Some(&format!("WX-P-{i:06}")),
+                "CNY",
+                minor,
+                base_ts + (i as i64) * 300 + 3_600,
+            ));
+        } else {
+            obs.push(make_refund(
+                &format!("obs:rh:{i:06}"),
+                &merchant,
+                &rpid,
+                Some(&format!("ORD-{i:06}")),
+                None,
+                "CNY",
+                minor,
+                base_ts + (i as i64) * 300 + 3_600,
+            ));
+        }
+    }
+
+    // 50 unmatched refunds that must emit FuzzyRefundTarget review candidates.
+    for i in 0..FUZZY_REFUND_COUNT {
+        let target_idx = 500 + i;
+        let merchant = format!("Merchant-{:02}", target_idx % 50);
+        obs.push(make_refund(
+            &format!("obs:rf:{i:06}"),
+            &merchant,
+            &format!("WX-RF-{i:06}"),
+            Some(&format!("UNMATCHED-ORD-{i:06}")),
+            None,
+            "CNY",
+            500,
+            base_ts + (target_idx as i64) * 300 + 7_200,
+        ));
+    }
+
+    // 50 unconfirmed anonymous candidates matching confirmed purchases by (tx_kind, amount, ±24h).
+    for i in 0..UNCONFIRMED_CAND_COUNT {
+        let target_idx = 1_000 + i;
+        let minor = 1_000 + ((target_idx % 100) as i64) * 50;
+        let mut anon = Observation::financial(format!("obs:anon:{i:06}"));
+        anon.occurred_at = Some(base_ts + (target_idx as i64) * 300 + 60);
+        anon.tx_kind = TxKind::Expense;
+        anon.direction = Direction::Outflow;
+        anon.status = ObservationStatus::Unconfirmed;
+        anon.amount = Some(Money::new("CNY", minor).unwrap());
+        anon.authoritative_source = false;
+        anon.counterparty = None;
+        obs.push(anon);
+    }
+
+    // 25 R15 collision pairs: distinct merchants & authoritative PaymentIds sharing a raw order.
+    for i in 0..R15_COLLISION_PAIRS {
+        let shared = format!("SHARED-R15-{i:04}");
+        obs.push(make_expense(
+            &format!("obs:r15a:{i:04}"),
+            &format!("Alpha-{i:04}"),
+            &format!("WX-R15-A-{i:04}"),
+            Some(&shared),
+            "CNY",
+            3_300,
+            base_ts + 900_000 + (i as i64) * 10,
+        ));
+        obs.push(make_expense(
+            &format!("obs:r15b:{i:04}"),
+            &format!("Beta-{i:04}"),
+            &format!("WX-R15-B-{i:04}"),
+            Some(&shared),
+            "CNY",
+            6_700,
+            base_ts + 900_000 + (i as i64) * 10 + 1,
+        ));
+    }
+
+    let rep_fwd = reconcile(&obs).unwrap();
+    let mut rev_obs = obs.clone();
+    rev_obs.reverse();
+    let rep_rev = reconcile(&rev_obs).unwrap();
+
+    // Permutation invariance across 2,450+ observations.
+    assert_eq!(rep_fwd, rep_rev);
+    assert!(rep_fwd.balance_verified);
+    assert_eq!(
+        rep_fwd.confirmed_settlements.len(),
+        PURCHASE_COUNT + HARD_REFUND_COUNT + FUZZY_REFUND_COUNT + R15_COLLISION_PAIRS * 2
+    );
+    assert_eq!(rep_fwd.refund_allocations.len(), HARD_REFUND_COUNT);
+    assert_eq!(
+        rep_fwd.pending_refund_allocations.len(),
+        FUZZY_REFUND_COUNT
+    );
+    assert_eq!(rep_fwd.rejected_matches.len(), R15_COLLISION_PAIRS);
+    assert!(rep_fwd
+        .match_candidates
+        .iter()
+        .any(|c| c.kind == MatchCandidateKind::UnconfirmedToConfirmed));
+    assert!(rep_fwd
+        .match_candidates
+        .iter()
+        .any(|c| c.kind == MatchCandidateKind::FuzzyRefundTarget));
+}

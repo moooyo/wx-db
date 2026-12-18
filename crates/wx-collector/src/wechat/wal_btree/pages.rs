@@ -18,7 +18,7 @@ use wx_sqlcipher_vfs::{
 use crate::wechat::crypto::{decrypt_page, DerivedKeyCache, PAGE_SIZE, SALT_SIZE};
 
 const PAGE_CACHE_CAPACITY: usize = 256;
-const IDLE_REUSE_PEEK_MS: u128 = 2_000;
+const IDLE_REUSE_PEEK_MS: u128 = 30_000;
 
 /// One committed transaction slice observed in `-wal`, in commit order.
 #[derive(Debug, Clone)]

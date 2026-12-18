@@ -384,6 +384,18 @@ enum Format {
         return String(format: "%02d:%02d", mins, secs)
     }
 
+    static func countdownCoarse(until target: Date, now: Date = Date()) -> String {
+        let remaining = max(0, Int(target.timeIntervalSince(now).rounded(.up)))
+        if remaining == 0 { return "即将执行" }
+        if remaining < 60 { return "不足 1 分钟后执行" }
+        let mins = (remaining + 59) / 60
+        if mins < 60 { return "\(mins) 分钟后执行" }
+        let hrs = mins / 60
+        let remMins = mins % 60
+        if remMins == 0 { return "\(hrs) 小时后执行" }
+        return "\(hrs) 小时 \(remMins) 分钟后执行"
+    }
+
     static func offlineDuration(since date: Date, now: Date = Date()) -> String {
         let total = max(0, Int(now.timeIntervalSince(date)))
         if total < 60 { return "\(total) 秒" }
@@ -392,6 +404,15 @@ enum Format {
         if mins < 60 {
             return "\(mins) 分 \(secs) 秒"
         }
+        let hrs = mins / 60
+        return "\(hrs) 小时 \(mins % 60) 分"
+    }
+
+    static func offlineDurationCoarse(since date: Date, now: Date = Date()) -> String {
+        let total = max(0, Int(now.timeIntervalSince(date)))
+        if total < 60 { return "不足 1 分钟" }
+        let mins = total / 60
+        if mins < 60 { return "\(mins) 分钟" }
         let hrs = mins / 60
         return "\(hrs) 小时 \(mins % 60) 分"
     }

@@ -1,6 +1,6 @@
 import type { WebSearchResponse } from '../../lib/ui-types';
 import { SegmentedControl } from '../../components/Motion';
-import { GlassLoupeBars, type LoupeMonthDatum } from '../../components/Controls';
+import { GlassLoupeBars, type LoupeMonthDatum } from './GlassLoupeBars';
 
 export const SEARCH_KINDS = [
   { value: '', label: '全部类型' },

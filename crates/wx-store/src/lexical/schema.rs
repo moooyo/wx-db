@@ -85,15 +85,21 @@ pub struct CommitMeta {
     pub seq: u64,
     pub schema_version: u32,
     pub analyzer_version: String,
+    /// Highest `root_key` ever committed to this index generation, persisted atomically inside
+    /// Tantivy's commit payload so pure appends strictly above this watermark can skip per-doc
+    /// `delete_term` tombstones without risking duplicates on crash replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_root_key: Option<u64>,
 }
 
 impl CommitMeta {
-    pub fn new(epoch: String, seq: u64) -> Self {
+    pub fn with_max_root_key(epoch: String, seq: u64, max_root_key: Option<u64>) -> Self {
         Self {
             epoch,
             seq,
             schema_version: SCHEMA_VERSION,
             analyzer_version: ANALYZER_VERSION.to_string(),
+            max_root_key,
         }
     }
 

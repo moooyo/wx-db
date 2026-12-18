@@ -290,6 +290,9 @@ export function SearchPage({
       )
         .then((ov) => {
           if (!alive || !ov) return;
+          if (ov.counts) {
+            queryClient.set(`/api/search/counts${qs(commonParams)}`, ov.counts);
+          }
           setCounts(ov.counts || null);
           setMsgRes(ov.messages || null);
           setDirRes(ov.directory || { people: [], rooms: [] });

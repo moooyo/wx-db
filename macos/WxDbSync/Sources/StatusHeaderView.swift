@@ -9,30 +9,46 @@ struct StatusHeaderView: View {
     @Namespace private var glassNamespace
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
-            HStack(alignment: .center, spacing: 16) {
-                orbView
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(titleText)
-                        .font(.largeTitle.bold())
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text(subtitleText(now: context.date))
-                        .font(.body)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                        .lineLimit(1)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                trailingCluster(now: context.date)
+        // State-aware scheduling preserves macOS App Nap: mount 1Hz TimelineView ONLY while
+        // actively syncing, 30s cadence while offline, and zero timers in steady healthy/error states.
+        switch manager.appHealth {
+        case .syncing:
+            TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                headerContent(now: context.date)
             }
+        case .offline:
+            TimelineView(.periodic(from: .now, by: 30.0)) { context in
+                headerContent(now: context.date)
+            }
+        case .healthy, .authError, .setupRequired:
+            headerContent(now: nil)
         }
     }
 
     @ViewBuilder
-    private func trailingCluster(now: Date) -> some View {
+    private func headerContent(now: Date?) -> some View {
+        HStack(alignment: .center, spacing: 16) {
+            orbView
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(titleText)
+                    .font(.largeTitle.bold())
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(subtitleText(now: now))
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            trailingCluster(now: now)
+        }
+    }
+
+    @ViewBuilder
+    private func trailingCluster(now: Date?) -> some View {
         switch manager.appHealth {
         case .authError, .setupRequired:
             GlassEffectContainer(spacing: 12) {
@@ -177,7 +193,7 @@ struct StatusHeaderView: View {
         }
     }
 
-    private func subtitleText(now: Date) -> String {
+    private func subtitleText(now: Date?) -> String {
         switch manager.appHealth {
         case .healthy:
             let watchPart: String
@@ -195,7 +211,7 @@ struct StatusHeaderView: View {
             return "\(progress.trigger.rawValue)触发 · \(Format.hms(progress.startedAt)) 开始"
 
         case .offline(let since, let reason):
-            return "已离线 \(Format.offlineDuration(since: since, now: now)) · \(reason)，恢复后自动补传"
+            return "已离线 \(Format.offlineDurationCoarse(since: since, now: now ?? Date())) · \(reason)，恢复后自动补传"
 
         case .authError(let code, let ts, _):
             let timePart = ts.map { " · \(Format.hms($0))" } ?? ""
@@ -207,7 +223,7 @@ struct StatusHeaderView: View {
     }
 
     @ViewBuilder
-    private func metricsGroup(now: Date) -> some View {
+    private func metricsGroup(now: Date?) -> some View {
         switch manager.appHealth {
         case .healthy:
             HStack(spacing: 28) {
@@ -229,7 +245,7 @@ struct StatusHeaderView: View {
             }
 
         case .syncing(let progress):
-            let elapsed = max(0, Int(now.timeIntervalSince(progress.startedAt)))
+            let elapsed = max(0, Int((now ?? Date()).timeIntervalSince(progress.startedAt)))
             HStack(spacing: 28) {
                 HeaderMetric(
                     value: Format.int(progress.recordsExtracted),

@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    time::UNIX_EPOCH,
 };
 
 use anyhow::Result;
@@ -13,10 +14,13 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use wx_protocol::{
-    push::normalize_article_url, sha256_bytes, ArticleInput, IngestRecord, MomentInput,
+    now_ms, push::normalize_article_url, sha256_bytes, ArticleInput, IngestRecord, MomentInput,
 };
 
-use crate::wechat::{media::decode_dat, normalize::table_exists};
+use crate::wechat::{
+    media::decode_dat,
+    normalize::{table_exists, unix_ts_to_yyyy_mm},
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MomentMedia {
@@ -47,52 +51,190 @@ pub struct MomentComment {
     pub ref_id: Option<String>,
 }
 
-/// Lazy path index over `cache/*/Sns/` that reads and decodes media files strictly on demand
-/// for MD5s actually referenced by newly extracted Moments, keeping peak RAM O(single file).
-pub struct SnsMediaCache {
-    v2_key: Option<[u8; 16]>,
-    xor_tail: Option<u8>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileMetaStamp {
+    len: u64,
+    mtime_ns: u128,
+}
+
+fn file_meta_stamp(fp: &Path) -> Option<FileMetaStamp> {
+    let md = fs::metadata(fp).ok()?;
+    let mtime_ns = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some(FileMetaStamp {
+        len: md.len(),
+        mtime_ns,
+    })
+}
+
+#[derive(Default)]
+struct MonthSnsIndex {
     by_filename_md5: HashMap<String, PathBuf>,
     other_files: Vec<PathBuf>,
 }
 
-impl SnsMediaCache {
-    /// Walk `cache/*/Sns/` and index file paths without reading or decoding any file bytes.
-    pub fn index(wechat_dir: &Path, v2_key: Option<[u8; 16]>, xor_tail: Option<u8>) -> Self {
-        let mut by_filename_md5 = HashMap::new();
-        let mut other_files = Vec::new();
-        let cache_root = wechat_dir.join("cache");
-        if let Ok(months) = fs::read_dir(&cache_root) {
-            let mut files = Vec::new();
-            for m in months.flatten() {
-                let sns_dir = m.path().join("Sns");
-                if sns_dir.is_dir() {
-                    walk_files(&sns_dir, &mut files, 0);
-                }
-            }
-            for fp in files {
-                if let Some(stem_md5) = extract_filename_md5(&fp) {
-                    if let Some(prev) = by_filename_md5.insert(stem_md5, fp) {
-                        other_files.push(prev);
-                    }
-                } else {
-                    other_files.push(fp);
-                }
-            }
+fn add_month_and_adjacent(ts: i64, out: &mut HashSet<String>) {
+    if ts <= 0 {
+        return;
+    }
+    let ym = unix_ts_to_yyyy_mm(ts);
+    if let Some((y_str, m_str)) = ym.split_once('-') {
+        if let (Ok(y), Ok(m)) = (y_str.parse::<i64>(), m_str.parse::<i64>()) {
+            out.insert(ym);
+            let (py, pm) = if m == 1 { (y - 1, 12) } else { (y, m - 1) };
+            let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+            out.insert(format!("{py:04}-{pm:02}"));
+            out.insert(format!("{ny:04}-{nm:02}"));
+            return;
         }
+    }
+    out.insert(ym);
+}
+
+/// Derive candidate `YYYY-MM` subdirectories under `cache/*/Sns/` from newly extracted Moments'
+/// `posted_ts` values (plus adjacent months and the current month).
+pub(crate) fn sns_candidate_months(
+    posted_timestamps: impl IntoIterator<Item = i64>,
+    now_secs: i64,
+) -> HashSet<String> {
+    let mut months = HashSet::new();
+    for ts in posted_timestamps {
+        add_month_and_adjacent(ts, &mut months);
+    }
+    add_month_and_adjacent(now_secs, &mut months);
+    months
+}
+
+/// Lazy, month-scoped path index over `cache/*/Sns/` that reads, decodes, and MD5-hashes media
+/// files strictly on demand for candidate months and caches `(len, mtime)` -> decoded MD5 in RAM.
+pub struct SnsMediaCache {
+    cache_root: PathBuf,
+    v2_key: Option<[u8; 16]>,
+    xor_tail: Option<u8>,
+    indexed_months: HashMap<String, MonthSnsIndex>,
+    hashed_files: HashMap<PathBuf, (FileMetaStamp, Option<String>)>,
+    #[cfg(test)]
+    decode_calls: usize,
+}
+
+impl SnsMediaCache {
+    /// Create a lazy index rooted at `<wechat_dir>/cache` without eagerly walking historical months.
+    pub fn index(wechat_dir: &Path, v2_key: Option<[u8; 16]>, xor_tail: Option<u8>) -> Self {
         Self {
+            cache_root: wechat_dir.join("cache"),
             v2_key,
             xor_tail,
-            by_filename_md5,
-            other_files,
+            indexed_months: HashMap::new(),
+            hashed_files: HashMap::new(),
+            #[cfg(test)]
+            decode_calls: 0,
         }
     }
 
-    /// Decode and stage ONLY the media files whose decoded MD5 matches `needed_md5s`.
-    /// Returns a map of `md5 -> sha256`.
+    fn ensure_month_indexed(&mut self, ym: &str) {
+        if self.indexed_months.contains_key(ym) {
+            return;
+        }
+        let mut idx = MonthSnsIndex::default();
+        let sns_dir = self.cache_root.join(ym).join("Sns");
+        if sns_dir.is_dir() {
+            let mut files = Vec::new();
+            walk_files(&sns_dir, &mut files, 0);
+            for fp in files {
+                if let Some(stem_md5) = extract_filename_md5(&fp) {
+                    if let Some(prev) = idx.by_filename_md5.insert(stem_md5, fp) {
+                        idx.other_files.push(prev);
+                    }
+                } else {
+                    idx.other_files.push(fp);
+                }
+            }
+        }
+        self.indexed_months.insert(ym.to_string(), idx);
+    }
+
+    fn target_months(&mut self, candidate_months: &HashSet<String>) -> Vec<String> {
+        let mut months: Vec<String> = if !candidate_months.is_empty() {
+            candidate_months.iter().cloned().collect()
+        } else if let Ok(entries) = fs::read_dir(&self.cache_root) {
+            entries
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        months.sort();
+        for ym in &months {
+            self.ensure_month_indexed(ym);
+        }
+        months
+    }
+
+    fn probe_file(
+        &mut self,
+        fp: &Path,
+        needed_md5s: &HashSet<String>,
+        resolved: &mut HashMap<String, String>,
+        staged_blobs: &mut HashMap<String, Vec<u8>>,
+    ) {
+        let Some(stamp) = file_meta_stamp(fp) else {
+            return;
+        };
+        if !(16..=64 * 1024 * 1024).contains(&stamp.len) {
+            self.hashed_files.insert(fp.to_path_buf(), (stamp, None));
+            return;
+        }
+        if let Some((cached_stamp, cached_md5)) = self.hashed_files.get(fp) {
+            if *cached_stamp == stamp {
+                let Some(md5) = cached_md5.as_deref() else {
+                    return;
+                };
+                if !needed_md5s.contains(md5) || resolved.contains_key(md5) {
+                    return;
+                }
+                let md5 = md5.to_string();
+                #[cfg(test)]
+                {
+                    self.decode_calls += 1;
+                }
+                if let Some(bytes) = decode_sns_file_raw(fp, self.v2_key, self.xor_tail) {
+                    let sha = sha256_bytes(&bytes);
+                    staged_blobs.entry(sha.clone()).or_insert(bytes);
+                    resolved.insert(md5, sha);
+                }
+                return;
+            }
+        }
+
+        #[cfg(test)]
+        {
+            self.decode_calls += 1;
+        }
+        if let Some(bytes) = decode_sns_file_raw(fp, self.v2_key, self.xor_tail) {
+            let actual_md5 = hex::encode(Md5::digest(&bytes));
+            self.hashed_files
+                .insert(fp.to_path_buf(), (stamp, Some(actual_md5.clone())));
+            if needed_md5s.contains(&actual_md5) && !resolved.contains_key(&actual_md5) {
+                let sha = sha256_bytes(&bytes);
+                staged_blobs.entry(sha.clone()).or_insert(bytes);
+                resolved.insert(actual_md5, sha);
+            }
+        } else {
+            self.hashed_files.insert(fp.to_path_buf(), (stamp, None));
+        }
+    }
+
+    /// Decode and stage ONLY the media files in `candidate_months` whose decoded MD5 matches
+    /// `needed_md5s`. Returns a map of `md5 -> sha256`.
     pub fn resolve_needed(
         &mut self,
         needed_md5s: &HashSet<String>,
+        candidate_months: &HashSet<String>,
         staged_blobs: &mut HashMap<String, Vec<u8>>,
     ) -> HashMap<String, String> {
         let mut resolved: HashMap<String, String> = HashMap::new();
@@ -100,51 +242,52 @@ impl SnsMediaCache {
             return resolved;
         }
 
+        let months = self.target_months(candidate_months);
         let mut examined_paths: HashSet<PathBuf> = HashSet::new();
 
         // Fast pass: probe files whose filename stem already matches a needed MD5.
+        let mut fast_paths: Vec<PathBuf> = Vec::new();
         for md5 in needed_md5s {
-            if resolved.contains_key(md5) {
-                continue;
-            }
-            if let Some(fp) = self.by_filename_md5.get(md5).cloned() {
-                examined_paths.insert(fp.clone());
-                if let Some(bytes) = decode_sns_file(&fp, self.v2_key, self.xor_tail) {
-                    let actual_md5 = hex::encode(Md5::digest(&bytes));
-                    if needed_md5s.contains(&actual_md5) {
-                        let sha = sha256_bytes(&bytes);
-                        staged_blobs.entry(sha.clone()).or_insert(bytes);
-                        resolved.insert(actual_md5, sha);
+            for ym in &months {
+                if let Some(fp) = self
+                    .indexed_months
+                    .get(ym)
+                    .and_then(|idx| idx.by_filename_md5.get(md5))
+                {
+                    if examined_paths.insert(fp.clone()) {
+                        fast_paths.push(fp.clone());
                     }
                 }
             }
+        }
+        for fp in fast_paths {
+            if resolved.len() >= needed_md5s.len() {
+                return resolved;
+            }
+            self.probe_file(&fp, needed_md5s, &mut resolved, staged_blobs);
         }
 
         if resolved.len() >= needed_md5s.len() {
             return resolved;
         }
 
-        // Streaming fallback for files whose filenames don't match decoded content MD5:
-        // decode one file at a time and drop non-matching bytes immediately.
-        let fallback_paths = self
-            .other_files
-            .iter()
-            .chain(self.by_filename_md5.values());
+        // Streaming content-MD5 fallback strictly scoped to `candidate_months`:
+        // decode one file at a time, cache `(path, len, mtime) -> md5`, and drop bytes immediately.
+        let mut fallback_paths: Vec<PathBuf> = Vec::new();
+        for ym in &months {
+            if let Some(idx) = self.indexed_months.get(ym) {
+                for fp in idx.other_files.iter().chain(idx.by_filename_md5.values()) {
+                    if !examined_paths.contains(fp) {
+                        fallback_paths.push(fp.clone());
+                    }
+                }
+            }
+        }
         for fp in fallback_paths {
             if resolved.len() >= needed_md5s.len() {
                 break;
             }
-            if examined_paths.contains(fp) {
-                continue;
-            }
-            if let Some(bytes) = decode_sns_file(fp, self.v2_key, self.xor_tail) {
-                let actual_md5 = hex::encode(Md5::digest(&bytes));
-                if needed_md5s.contains(&actual_md5) && !resolved.contains_key(&actual_md5) {
-                    let sha = sha256_bytes(&bytes);
-                    staged_blobs.entry(sha.clone()).or_insert(bytes);
-                    resolved.insert(actual_md5, sha);
-                }
-            }
+            self.probe_file(&fp, needed_md5s, &mut resolved, staged_blobs);
         }
 
         resolved
@@ -172,16 +315,11 @@ fn extract_filename_md5(path: &Path) -> Option<String> {
     }
 }
 
-fn decode_sns_file(
+fn decode_sns_file_raw(
     fp: &Path,
     v2_key: Option<[u8; 16]>,
     xor_tail: Option<u8>,
 ) -> Option<Vec<u8>> {
-    let md = fs::metadata(fp).ok()?;
-    let len = md.len();
-    if !(16..=64 * 1024 * 1024).contains(&len) {
-        return None;
-    }
     let raw = fs::read(fp).ok()?;
     match decode_dat(&raw, v2_key, xor_tail) {
         Ok((dec, _)) => Some(dec),
@@ -240,6 +378,7 @@ pub fn extract_moments_from_conn(
     let mut rows = stmt.query([])?;
     let mut pending_moments: Vec<(MomentInput, Vec<MomentMedia>)> = Vec::new();
     let mut needed_md5s: HashSet<String> = HashSet::new();
+    let mut media_posted_ts: Vec<i64> = Vec::new();
     let mut max_tid: Option<String> = last_tid.clone();
 
     while let Some(r) = rows.next()? {
@@ -275,15 +414,21 @@ pub fn extract_moments_from_conn(
                 continue;
             }
         }
+        let mut moment_has_md5 = false;
         for m in &media_list {
             if let Some(md5) = &m.md5 {
                 needed_md5s.insert(md5.clone());
+                moment_has_md5 = true;
             }
+        }
+        if moment_has_md5 && parsed.posted_ts > 0 {
+            media_posted_ts.push(parsed.posted_ts);
         }
         pending_moments.push((parsed, media_list));
     }
 
-    let md5_to_sha = sns_cache.resolve_needed(&needed_md5s, staged_blobs);
+    let candidate_months = sns_candidate_months(media_posted_ts, now_ms() / 1000);
+    let md5_to_sha = sns_cache.resolve_needed(&needed_md5s, &candidate_months, staged_blobs);
     let mut count = 0usize;
     for (mut parsed, mut media_list) in pending_moments {
         for m in &mut media_list {
@@ -597,5 +742,88 @@ fn handle_sns_text(
             *link_url = Some(val.to_string());
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_jpeg(tag: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0, 1];
+        buf.extend_from_slice(tag);
+        buf.extend_from_slice(&[0xFF, 0xD9]);
+        buf
+    }
+
+    #[test]
+    fn resolve_needed_skips_unrelated_historical_months_and_caches_hashes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let wx_dir = tmp.path();
+
+        // Recent month (2026-12) has a content-MD5-fallback file and an unrelated file.
+        let recent_sns = wx_dir.join("cache/2026-12/Sns");
+        fs::create_dir_all(&recent_sns)?;
+        let recent_photo = sample_jpeg(b"recent-dec-2026-photo");
+        let recent_md5 = hex::encode(Md5::digest(&recent_photo));
+        let recent_path = recent_sns.join("opaque_name_1.dat");
+        fs::write(&recent_path, &recent_photo)?;
+        let other_recent = recent_sns.join("opaque_other.dat");
+        fs::write(&other_recent, sample_jpeg(b"unrelated-recent-photo"))?;
+
+        // Historical month (2022-01) holds a file whose MD5 matches `missing_hd_md5` — if the
+        // fallback ever walked 2022-01, it would decode and match it!
+        let old_sns = wx_dir.join("cache/2022-01/Sns");
+        fs::create_dir_all(&old_sns)?;
+        let old_photo = sample_jpeg(b"historical-2022-photo");
+        let missing_hd_md5 = hex::encode(Md5::digest(&old_photo));
+        let old_path = old_sns.join("opaque_old.dat");
+        fs::write(&old_path, &old_photo)?;
+
+        let mut cache = SnsMediaCache::index(wx_dir, None, None);
+        // 2026-12-18 00:00:00 UTC -> 1797552000
+        let dec_2026_ts = 1_797_552_000i64;
+        let candidate_months = sns_candidate_months([dec_2026_ts], dec_2026_ts);
+        assert!(candidate_months.contains("2026-12"));
+        assert!(!candidate_months.contains("2022-01"));
+
+        let needed: HashSet<String> = [recent_md5.clone(), missing_hd_md5.clone()].into();
+        let mut staged = HashMap::new();
+        let resolved = cache.resolve_needed(&needed, &candidate_months, &mut staged);
+
+        assert!(resolved.contains_key(&recent_md5), "recent month photo must resolve");
+        assert!(
+            !resolved.contains_key(&missing_hd_md5),
+            "historical 2022-01 directory must not be scanned for a 2026-12 Moment"
+        );
+        assert!(
+            !cache.indexed_months.contains_key("2022-01"),
+            "2022-01 must never be walked or indexed"
+        );
+        assert!(
+            !cache.hashed_files.contains_key(&old_path),
+            "files in 2022-01 must never be read or hashed"
+        );
+        let calls_after_first = cache.decode_calls;
+        assert_eq!(calls_after_first, 2, "only the 2 files in 2026-12 should be decoded once");
+
+        // Second tick with the still-missing HD photo MD5 must skip re-decoding unchanged files.
+        let still_missing: HashSet<String> = [missing_hd_md5].into();
+        let resolved2 = cache.resolve_needed(&still_missing, &candidate_months, &mut staged);
+        assert!(resolved2.is_empty());
+        assert_eq!(
+            cache.decode_calls, calls_after_first,
+            "unchanged non-matching files must not be re-read or re-hashed on subsequent ticks"
+        );
+
+        // Mutating a file invalidates its `(len, mtime)` stamp cache and triggers re-hash.
+        let updated_photo = sample_jpeg(b"updated-longer-photo-payload-2026");
+        let updated_md5 = hex::encode(Md5::digest(&updated_photo));
+        fs::write(&other_recent, &updated_photo)?;
+        let need_updated: HashSet<String> = [updated_md5.clone()].into();
+        let resolved3 = cache.resolve_needed(&need_updated, &candidate_months, &mut staged);
+        assert!(resolved3.contains_key(&updated_md5));
+        assert_eq!(cache.decode_calls, calls_after_first + 1);
+        Ok(())
     }
 }

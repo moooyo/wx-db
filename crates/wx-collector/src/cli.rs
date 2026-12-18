@@ -122,8 +122,8 @@ pub enum WechatCmd {
         /// Merged periodic catch-up sync interval in seconds (`0` disables, default 1800s).
         #[arg(long, default_value_t = 1800)]
         sync_interval_secs: u64,
-        /// Fallback safety poll interval in milliseconds when FSEvents/inotify watcher is active (default 5000ms).
-        #[arg(long, default_value_t = 5000)]
+        /// Fallback safety poll interval in milliseconds when FSEvents/inotify watcher is active (default 30000ms).
+        #[arg(long, default_value_t = 30_000)]
         idle_poll_ms: u64,
     },
     /// Read-only diagnostic inspecting an unencrypted iOS Finder backup for WeChat data.

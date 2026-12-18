@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1.7
 # Vulkan GPU-accelerated Whisper.cpp (AMD RADV / Intel ANV / NVIDIA) + concurrent RapidOCR v3
 # (PP-OCRv6 ONNX) HTTP sidecar for `wx-db enrich`.
 #
@@ -38,24 +39,22 @@ RUN git init /tmp/whisper.cpp \
     && install -m 755 /tmp/whisper.cpp/build/bin/whisper-cli /usr/local/bin/whisper-cli \
     && install -m 755 /tmp/whisper.cpp/build/bin/whisper-server /usr/local/bin/whisper-server
 
-FROM debian:trixie-slim
+FROM debian:trixie-slim AS py-builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
-    curl \
     libgl1 \
     libglib2.0-0 \
     libgomp1 \
-    libvulkan1 \
     libxcb1 \
-    mesa-vulkan-drivers \
     python3 \
     python3-pip \
     python3-venv \
     && rm -rf /var/lib/apt/lists/*
 
-RUN python3 -m venv /opt/venv \
-    && /opt/venv/bin/pip install --no-cache-dir \
+RUN --mount=type=cache,id=wx-db-pip,target=/root/.cache/pip \
+    python3 -m venv /opt/venv \
+    && /opt/venv/bin/pip install \
        onnxruntime \
        pillow \
        rapidocr \
@@ -68,6 +67,21 @@ eng = RapidOCR(params={'Det.ocr_version': OCRVersion.PPOCRV6, 'Det.model_type': 
 res = eng(img); \
 assert res.txts, f'PP-OCRv6 warmup failed: {res}'"
 
+FROM debian:trixie-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    libgl1 \
+    libglib2.0-0 \
+    libgomp1 \
+    libvulkan1 \
+    libxcb1 \
+    mesa-vulkan-drivers \
+    python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=py-builder /opt/venv /opt/venv
 COPY --from=whisper-builder /usr/local/bin/whisper-cli /usr/local/bin/whisper-cli
 COPY --from=whisper-builder /usr/local/bin/whisper-server /usr/local/bin/whisper-server
 COPY server.py /app/server.py

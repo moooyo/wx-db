@@ -21,6 +21,7 @@ extension SyncManager {
         doctorError = nil
         let started = Date()
         let account = config.account
+        let keyHex = resolveWeChatKeyHex(for: account)
         let watcher = activeWatcher
         let backendRef = backend
         appendLog("开始只读自检：数据库解密、图片密钥与尾字节检测", level: .info, module: "doctor")
@@ -35,7 +36,7 @@ extension SyncManager {
                         wechatDir: wechatDir,
                         wxid: wxid,
                         account: account,
-                        keyHex: nil
+                        keyHex: keyHex
                     )
                 }
             } catch {
@@ -93,7 +94,8 @@ extension SyncManager {
         let runConfig = CollectorRunConfig(
             from: config,
             syncToken: apiToken,
-            catchupIntervalSeconds: 0
+            catchupIntervalSeconds: 0,
+            keyHex: resolveWeChatKeyHex(for: config.account)
         )
         guard !runConfig.serverURL.isEmpty, !runConfig.wechatDir.isEmpty, !runConfig.wxid.isEmpty else {
             let msg = "请先在「设置」中填写归档服务器地址、微信账号目录和 WXID"

@@ -37,28 +37,7 @@ struct OverviewPage: View {
 
                 Divider()
 
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    let intervalText = "每 \(Format.intervalLabel(manager.config.syncIntervalSeconds))"
-                    let subtitle: String = {
-                        if !manager.config.autoSyncEnabled {
-                            return "\(intervalText) · 已暂停"
-                        }
-                        if let next = manager.nextCatchupDate {
-                            return "\(intervalText) · \(Format.countdownMMSS(until: next, now: context.date)) 后执行"
-                        }
-                        return intervalText
-                    }()
-
-                    ControlToggleRow(
-                        icon: "timer",
-                        title: "定期兜底同步",
-                        subtitle: subtitle,
-                        isOn: Binding(
-                            get: { manager.config.autoSyncEnabled },
-                            set: { manager.toggleAutoSync($0) }
-                        )
-                    )
-                }
+                autoSyncToggleRow
 
                 Divider()
 
@@ -74,6 +53,33 @@ struct OverviewPage: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    @ViewBuilder
+    private var autoSyncToggleRow: some View {
+        let intervalText = "每 \(Format.intervalLabel(manager.config.syncIntervalSeconds))"
+        let binding = Binding(
+            get: { manager.config.autoSyncEnabled },
+            set: { manager.toggleAutoSync($0) }
+        )
+
+        if manager.config.autoSyncEnabled, let next = manager.nextCatchupDate {
+            TimelineView(.periodic(from: .now, by: 30.0)) { context in
+                ControlToggleRow(
+                    icon: "timer",
+                    title: "定期兜底同步",
+                    subtitle: "\(intervalText) · \(Format.countdownCoarse(until: next, now: context.date))",
+                    isOn: binding
+                )
+            }
+        } else {
+            ControlToggleRow(
+                icon: "timer",
+                title: "定期兜底同步",
+                subtitle: manager.config.autoSyncEnabled ? intervalText : "\(intervalText) · 已暂停",
+                isOn: binding
+            )
+        }
     }
 
     private var localPipelineCard: some View {
@@ -138,8 +144,14 @@ struct OverviewPage: View {
                         .font(.headline)
                         .foregroundStyle(.primary)
                     Spacer()
-                    TimelineView(.periodic(from: .now, by: 30)) { context in
-                        Text(Format.refreshAgo(manager.lastRemoteRefreshDate, now: context.date))
+                    if let lastRefresh = manager.lastRemoteRefreshDate {
+                        TimelineView(.periodic(from: .now, by: 60.0)) { context in
+                            Text(Format.refreshAgo(lastRefresh, now: context.date))
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Text(Format.refreshAgo(nil))
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     }

@@ -360,3 +360,69 @@ pub(super) fn maybe_push_fuzzy_settlement_candidate(
     });
 }
 
+struct TimePartitionedSettlements<'a> {
+    timed: Vec<(i64, &'a Settlement)>,
+    untimed: Vec<&'a Settlement>,
+}
+
+/// Deterministic index over `Confirmed` settlements keyed by `(TxKind, Money)` with
+/// binary-searchable `occurred_at` buckets for O(log N) fuzzy candidate lookup.
+pub(super) struct ConfirmedFuzzyIndex<'a> {
+    by_kind_amount: BTreeMap<(TxKind, &'a Money), TimePartitionedSettlements<'a>>,
+}
+
+impl<'a> ConfirmedFuzzyIndex<'a> {
+    pub(super) fn build(settlements: &[&'a Settlement]) -> Self {
+        let mut by_kind_amount: BTreeMap<(TxKind, &'a Money), TimePartitionedSettlements<'a>> =
+            BTreeMap::new();
+        for &s in settlements {
+            if s.status != SettlementStatus::Confirmed {
+                continue;
+            }
+            let bucket = by_kind_amount
+                .entry((s.tx_kind, &s.amount))
+                .or_insert_with(|| TimePartitionedSettlements {
+                    timed: Vec::new(),
+                    untimed: Vec::new(),
+                });
+            if let Some(ts) = s.occurred_at {
+                bucket.timed.push((ts, s));
+            } else {
+                bucket.untimed.push(s);
+            }
+        }
+        for bucket in by_kind_amount.values_mut() {
+            bucket
+                .timed
+                .sort_by(|(t1, s1), (t2, s2)| (t1, s1.id.as_str()).cmp(&(t2, s2.id.as_str())));
+        }
+        Self { by_kind_amount }
+    }
+
+    pub(super) fn emit_fuzzy_candidates(
+        &self,
+        cand: &'a Settlement,
+        out: &mut Vec<MatchCandidate>,
+    ) {
+        let Some(bucket) = self.by_kind_amount.get(&(cand.tx_kind, &cand.amount)) else {
+            return;
+        };
+        if let Some(t) = cand.occurred_at {
+            let min_ts = t.saturating_sub(86_400);
+            let max_ts = t.saturating_add(86_400);
+            let lo = bucket.timed.partition_point(|(ts, _)| *ts < min_ts);
+            let hi = bucket.timed.partition_point(|(ts, _)| *ts <= max_ts);
+            for &(_, confirmed) in &bucket.timed[lo..hi] {
+                maybe_push_fuzzy_settlement_candidate(cand, confirmed, out);
+            }
+        } else {
+            for &(_, confirmed) in &bucket.timed {
+                maybe_push_fuzzy_settlement_candidate(cand, confirmed, out);
+            }
+        }
+        for &confirmed in &bucket.untimed {
+            maybe_push_fuzzy_settlement_candidate(cand, confirmed, out);
+        }
+    }
+}
+

@@ -2576,4 +2576,547 @@ mod sysmsg_tests {
         assert_eq!(kind_of("weixin"), "service");
         Ok(())
     }
+
+    #[test]
+    fn compact_meta_json_avoids_flat_duplication_and_preserves_all_queries() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(tmp.path(), "personal")?;
+
+        let (sticker_sha, sticker_len) = objects::put_bytes(db.paths(), b"fake-sticker-gif")?;
+
+        let transfer_xml = "<msg><appmsg><type>2000</type><wcpayinfo>\
+            <paysubtype>1</paysubtype>\
+            <feedesc>￥88.50</feedesc>\
+            <pay_memo>dinner</pay_memo>\
+            <transferid>tx_compact_1</transferid>\
+            <payer_username>wxid_alice</payer_username>\
+            <receiver_username>wxid_bob</receiver_username>\
+            </wcpayinfo></appmsg></msg>";
+        let transfer_raw = serde_json::json!({ "content": transfer_xml }).to_string();
+
+        let split_xml = "<msg><appmsg><type>2001</type><wcpayinfo>\
+            <sendertitle>Team Lunch</sendertitle>\
+            <sceneid>1002</sceneid>\
+            <innertype>1</innertype>\
+            <nativeurl>wxpay://c2cbizmessagehandler/hongbao/receivehongbao?msgtype=1&amp;channelid=1&amp;sendid=aa_1</nativeurl>\
+            </wcpayinfo><title>发起群收款</title></appmsg></msg>";
+        let split_raw = serde_json::json!({ "content": split_xml }).to_string();
+
+        let sticker_xml = "<msg><emoji md5=\"AABBCCDD00112233445566778899AABB\" /></msg>";
+        let sticker_raw = serde_json::json!({ "content": sticker_xml }).to_string();
+
+        let link_xml = "<msg><appmsg><type>5</type><title>Compact Card</title>\
+            <des>Card description</des>\
+            <url>https://example.org/compact</url>\
+            <sourcedisplayname>CompactApp</sourcedisplayname>\
+            </appmsg></msg>";
+        let link_raw = serde_json::json!({ "content": link_xml }).to_string();
+
+        let legacy_transfer_xml = "<msg><appmsg><type>2000</type><wcpayinfo>\
+            <paysubtype>9</paysubtype>\
+            <feedesc>￥12.00</feedesc>\
+            <pay_memo>legacy refund</pay_memo>\
+            <transferid>tx_legacy_null</transferid>\
+            <payer_username>wxid_bob</payer_username>\
+            <receiver_username>wxid_alice</receiver_username>\
+            </wcpayinfo></appmsg></msg>";
+        let legacy_transfer_raw = serde_json::json!({ "content": legacy_transfer_xml }).to_string();
+
+        db.ingest_batch(&[
+            IngestRecord::Blob(BlobInput {
+                sha256: sticker_sha.clone(),
+                bytes: Some(sticker_len),
+                mime: Some("image/gif".into()),
+                media_kind: Some("image".into()),
+                ocr_text: None,
+                transcript_text: None,
+                transcript_segments_json: None,
+                enrich_model: None,
+            }),
+            IngestRecord::Emoticon(EmoticonInput {
+                md5: "aabbccdd00112233445566778899aabb".into(),
+                package_id: None,
+                caption: Some("wave".into()),
+                emoticon_type: Some(2),
+                blob_sha256: Some(sticker_sha.clone()),
+                cdn_url: None,
+                thumb_url: None,
+                encrypt_url: None,
+                aes_key: None,
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "srv:room_c:101".into(),
+                source_key: None,
+                room_id: "room_c".into(),
+                sender: "wxid_alice".into(),
+                server_id: Some(101),
+                msg_type: 49,
+                sub_type: 2000,
+                sent_ts: 1_700_000_101,
+                sort_seq: 1,
+                outgoing: false,
+                recalled: false,
+                text: "[发起转账 ¥88.50] dinner".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: transfer_raw,
+                attachments: vec![],
+            }),
+            IngestRecord::Transfer(TransferInput {
+                transfer_id: "tx_compact_1".into(),
+                kind: "transfer".into(),
+                room_id: Some("room_c".into()),
+                payer: None,
+                receiver: None,
+                server_id: Some(101),
+                status_code: Some(1),
+                begin_ts: Some(1_700_000_101),
+                modified_ts: Some(1_700_000_101),
+                raw_json: None,
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "srv:room_c:102".into(),
+                source_key: None,
+                room_id: "room_c".into(),
+                sender: "wxid_alice".into(),
+                server_id: Some(102),
+                msg_type: 49,
+                sub_type: 2001,
+                sent_ts: 1_700_000_102,
+                sort_seq: 2,
+                outgoing: false,
+                recalled: false,
+                text: "[群收款] Team Lunch".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: split_raw,
+                attachments: vec![],
+            }),
+            IngestRecord::Transfer(TransferInput {
+                transfer_id: "tx_split_1".into(),
+                kind: "red_envelope".into(),
+                room_id: Some("room_c".into()),
+                payer: Some("wxid_alice".into()),
+                receiver: None,
+                server_id: Some(102),
+                status_code: Some(1),
+                begin_ts: Some(1_700_000_102),
+                modified_ts: Some(1_700_000_102),
+                raw_json: None,
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "srv:room_c:103".into(),
+                source_key: None,
+                room_id: "room_c".into(),
+                sender: "wxid_alice".into(),
+                server_id: Some(103),
+                msg_type: 47,
+                sub_type: 0,
+                sent_ts: 1_700_000_103,
+                sort_seq: 3,
+                outgoing: false,
+                recalled: false,
+                text: "[表情]".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: sticker_raw,
+                attachments: vec![],
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "srv:room_c:104".into(),
+                source_key: None,
+                room_id: "room_c".into(),
+                sender: "wxid_alice".into(),
+                server_id: Some(104),
+                msg_type: 49,
+                sub_type: 5,
+                sent_ts: 1_700_000_104,
+                sort_seq: 4,
+                outgoing: false,
+                recalled: false,
+                text: "[链接] Compact Card".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: link_raw,
+                attachments: vec![],
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "srv:room_c:105".into(),
+                source_key: None,
+                room_id: "room_c".into(),
+                sender: "wxid_bob".into(),
+                server_id: Some(105),
+                msg_type: 49,
+                sub_type: 2000,
+                sent_ts: 1_700_000_105,
+                sort_seq: 5,
+                outgoing: false,
+                recalled: false,
+                text: "[转账]".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: legacy_transfer_raw,
+                attachments: vec![],
+            }),
+            IngestRecord::Transfer(TransferInput {
+                transfer_id: "tx_legacy_null".into(),
+                kind: "transfer".into(),
+                room_id: Some("room_c".into()),
+                payer: None,
+                receiver: None,
+                server_id: Some(105),
+                status_code: Some(3),
+                begin_ts: Some(1_700_000_105),
+                modified_ts: Some(1_700_000_105),
+                raw_json: None,
+            }),
+        ])?;
+
+        // Verify newly written meta_json is compact (rich-only, no duplicated flat keys).
+        for key in [
+            "srv:room_c:101",
+            "srv:room_c:102",
+            "srv:room_c:103",
+            "srv:room_c:104",
+        ] {
+            let meta_json: String = db.conn().query_row(
+                "SELECT meta_json FROM messages WHERE msg_key = ?1",
+                [key],
+                |r| r.get(0),
+            )?;
+            let parsed: serde_json::Value = serde_json::from_str(&meta_json)?;
+            let obj = parsed.as_object().expect("meta_json object");
+            assert!(obj.contains_key("rich"), "{key} must store rich payload");
+            for legacy_flat_key in [
+                "sticker_md5",
+                "link_url",
+                "link_source",
+                "transfer_id",
+                "pay_subtype",
+                "transfer_payer",
+                "transfer_receiver",
+                "transfer_amount",
+                "transfer_memo",
+                "is_group_split",
+            ] {
+                assert!(
+                    !obj.contains_key(legacy_flat_key),
+                    "{key} must not duplicate flat key {legacy_flat_key}: {meta_json}"
+                );
+            }
+        }
+
+        // Delete cold message_raw for the 4 compact rows to prove zero cold-table fallback,
+        // while turning row 105 into a legacy NULL meta_json row to exercise the O03 batch fallback.
+        db.conn().execute_batch(
+            "DELETE FROM message_raw WHERE message_id IN (
+                 SELECT id FROM messages WHERE msg_key IN (
+                     'srv:room_c:101', 'srv:room_c:102', 'srv:room_c:103', 'srv:room_c:104'
+                 )
+             );
+             UPDATE messages SET meta_json = NULL WHERE msg_key = 'srv:room_c:105';",
+        )?;
+
+        let rows = db.room_messages("room_c", None, 20)?;
+        let by_key: HashMap<&str, &MessageRow> =
+            rows.iter().map(|r| (r.msg_key.as_str(), r)).collect();
+
+        // 1. transfer_info_for_messages
+        let tinfo = db.transfer_info_for_messages(&rows)?;
+        let tx1 = tinfo.get(&by_key["srv:room_c:101"].id).expect("tx1 info");
+        assert_eq!(tx1.payer.as_deref(), Some("wxid_alice"));
+        assert_eq!(tx1.receiver.as_deref(), Some("wxid_bob"));
+        assert_eq!(tx1.pay_subtype.as_deref(), Some("1"));
+        assert_eq!(tx1.status_code, Some(1));
+
+        // 2. list_transfers_filtered (compact rich rows + legacy NULL meta_json fallback)
+        let transfers = db.list_transfers_filtered(None, None, None, 20)?;
+        let t_by_id: HashMap<&str, &TransferRow> = transfers
+            .iter()
+            .map(|t| (t.transfer_id.as_str(), t))
+            .collect();
+        let tr1 = t_by_id["tx_compact_1"];
+        assert_eq!(tr1.amount.as_deref(), Some("¥88.50"));
+        assert_eq!(tr1.memo.as_deref(), Some("dinner"));
+        assert_eq!(tr1.payer.as_deref(), Some("wxid_alice"));
+        assert_eq!(tr1.receiver.as_deref(), Some("wxid_bob"));
+        assert!(!tr1.is_group_split);
+
+        let tr_split = t_by_id["tx_split_1"];
+        assert_eq!(tr_split.memo.as_deref(), Some("Team Lunch"));
+        assert!(tr_split.is_group_split);
+
+        let tr_legacy = t_by_id["tx_legacy_null"];
+        assert_eq!(tr_legacy.amount.as_deref(), Some("¥12.00"));
+        assert_eq!(tr_legacy.memo.as_deref(), Some("legacy refund"));
+        assert_eq!(tr_legacy.status_code, Some(4)); // paysubtype=9 refunded wins over db status 3
+
+        // 3. message_sticker_blobs
+        let sblobs = db.message_sticker_blobs(&rows)?;
+        assert_eq!(
+            sblobs.get(&by_key["srv:room_c:103"].id).map(String::as_str),
+            Some(sticker_sha.as_str())
+        );
+
+        // 4. message_link_meta & load_link_card_meta_by_ids (via list_room_media "link")
+        let lmeta = db.message_link_meta(&rows, &HashMap::new())?;
+        let lm = lmeta.get(&by_key["srv:room_c:104"].id).expect("link meta");
+        assert_eq!(lm.url.as_deref(), Some("https://example.org/compact"));
+        assert_eq!(lm.source.as_deref(), Some("CompactApp"));
+
+        let link_page = db.list_room_media("room_c", "link", None, 10, None, true)?;
+        assert_eq!(link_page.items.len(), 1);
+        assert_eq!(
+            link_page.items[0].link_url.as_deref(),
+            Some("https://example.org/compact")
+        );
+        assert_eq!(
+            link_page.items[0].link_source.as_deref(),
+            Some("CompactApp")
+        );
+
+        // 5. Read-only compatibility with legacy flat-only meta_json rows
+        db.conn().execute(
+            "UPDATE messages
+             SET meta_json = '{\"link_url\":\"https://legacy.example/x\",\"link_source\":\"OldApp\"}'
+             WHERE msg_key = 'srv:room_c:104'",
+            [],
+        )?;
+        let rows2 = db.room_messages("room_c", None, 20)?;
+        let lmeta2 = db.message_link_meta(&rows2, &HashMap::new())?;
+        let lm2 = lmeta2
+            .get(&by_key["srv:room_c:104"].id)
+            .expect("legacy flat link meta");
+        assert_eq!(lm2.url.as_deref(), Some("https://legacy.example/x"));
+        assert_eq!(lm2.source.as_deref(), Some("OldApp"));
+        Ok(())
+    }
+
+    #[test]
+    fn v13_index_merge_changed_column_upserts_and_filter_kind_facets() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = ArchiveDb::init(tmp.path(), "personal")?;
+
+        // 1. Fresh DB has composite idx_att_blob(blob_sha256, role) and no idx_att_image_blob.
+        let has_old_idx: bool = db.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'idx_att_image_blob')",
+            [],
+            |r| r.get(0),
+        )?;
+        assert!(!has_old_idx);
+        let idx_sql: String = db.conn().query_row(
+            "SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = 'idx_att_blob'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert!(idx_sql.contains("(blob_sha256, role)"), "got: {idx_sql}");
+
+        // Simulate v12 -> v13 migration and confirm idx_att_image_blob is dropped and idx_att_blob replaced.
+        db.conn().execute_batch(
+            "DROP INDEX idx_att_blob;
+             CREATE INDEX idx_att_blob ON message_attachments (blob_sha256) WHERE blob_sha256 IS NOT NULL;
+             CREATE INDEX idx_att_image_blob ON message_attachments (blob_sha256)
+                 WHERE role = 'image' AND blob_sha256 IS NOT NULL;
+             PRAGMA user_version = 12;",
+        )?;
+        drop(db);
+        let mut db = ArchiveDb::open(tmp.path())?;
+        let ver: i64 = db
+            .conn()
+            .pragma_query_value(None, "user_version", |r| r.get(0))?;
+        assert_eq!(ver, EXTENSIONS_VERSION);
+        let has_old_after: bool = db.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'idx_att_image_blob')",
+            [],
+            |r| r.get(0),
+        )?;
+        assert!(!has_old_after);
+
+        // 2. Changed-column-only upserts for articles & moments skip no-op updates.
+        let art = ArticleInput {
+            canonical_key: "mp:s:o09".into(),
+            publisher_id: "gh_o09".into(),
+            publisher_name: Some("Pub".into()),
+            title: Some("Original Title".into()),
+            author: None,
+            published_ts: Some(1_700_000_000),
+            canonical_url: "https://mp.weixin.qq.com/s/o09".into(),
+            capture_state: "partial".into(),
+            html_sha256: None,
+            body_text: "body content".into(),
+            assets: BTreeMap::new(),
+            force: false,
+            ref_msg_key: None,
+            ref_item_index: 0,
+        };
+        let mom = MomentInput {
+            tid: "mom_o09".into(),
+            author: "wxid_a".into(),
+            posted_ts: 1_700_000_100,
+            text: "moment body".into(),
+            location: None,
+            link_title: None,
+            link_url: None,
+            media_json: None,
+            likes_json: Some("[\"wxid_b\"]".into()),
+            comments_json: None,
+            raw_xml: "<TimelineObject/>".into(),
+        };
+        db.ingest_batch(&[
+            IngestRecord::Article(art.clone()),
+            IngestRecord::Moment(mom.clone()),
+        ])?;
+        db.conn().execute_batch(
+            "UPDATE articles SET updated_ms = 12345 WHERE canonical_key = 'mp:s:o09';
+             UPDATE moments SET updated_ms = 12345 WHERE tid = 'mom_o09';",
+        )?;
+        // Identical re-ingest must perform zero UPDATE (updated_ms stays 12345).
+        db.ingest_batch(&[
+            IngestRecord::Article(art.clone()),
+            IngestRecord::Moment(mom.clone()),
+        ])?;
+        let art_upd: i64 = db.conn().query_row(
+            "SELECT updated_ms FROM articles WHERE canonical_key = 'mp:s:o09'",
+            [],
+            |r| r.get(0),
+        )?;
+        let mom_upd: i64 = db.conn().query_row(
+            "SELECT updated_ms FROM moments WHERE tid = 'mom_o09'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(art_upd, 12345, "no-op article upsert must not rewrite row");
+        assert_eq!(mom_upd, 12345, "no-op moment upsert must not rewrite row");
+
+        // Changing a single field updates it while preserving untouched columns.
+        let mut art2 = art;
+        art2.title = Some("Updated Title".into());
+        let mut mom2 = mom;
+        mom2.likes_json = Some("[\"wxid_b\",\"wxid_c\"]".into());
+        db.ingest_batch(&[IngestRecord::Article(art2), IngestRecord::Moment(mom2)])?;
+        let (art_title, art_body, art_upd2): (Option<String>, String, i64) = db.conn().query_row(
+            "SELECT title, body_text, updated_ms FROM articles WHERE canonical_key = 'mp:s:o09'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(art_title.as_deref(), Some("Updated Title"));
+        assert_eq!(art_body, "body content");
+        assert_ne!(art_upd2, 12345);
+        let (mom_likes, mom_xml, mom_upd2): (Option<String>, String, i64) = db.conn().query_row(
+            "SELECT likes_json, raw_xml, updated_ms FROM moments WHERE tid = 'mom_o09'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(mom_likes.as_deref(), Some("[\"wxid_b\",\"wxid_c\"]"));
+        assert_eq!(mom_xml, "<TimelineObject/>");
+        assert_ne!(mom_upd2, 12345);
+
+        // 3. Collapsed single-query kind facets in filter_messages + enrich_coverage via idx_att_blob.
+        let img_bytes = vec![0xABu8; 12 * 1024];
+        let (img_sha, img_len) = objects::put_bytes(db.paths(), &img_bytes)?;
+        let (aud_sha, aud_len) = objects::put_bytes(db.paths(), b"fake-audio")?;
+        db.ingest_batch(&[
+            IngestRecord::Blob(BlobInput {
+                sha256: img_sha.clone(),
+                bytes: Some(img_len),
+                mime: Some("image/jpeg".into()),
+                media_kind: Some("image".into()),
+                ocr_text: Some("receipt total".into()),
+                transcript_text: None,
+                transcript_segments_json: None,
+                enrich_model: None,
+            }),
+            IngestRecord::Blob(BlobInput {
+                sha256: aud_sha.clone(),
+                bytes: Some(aud_len),
+                mime: Some("audio/ogg".into()),
+                media_kind: Some("audio".into()),
+                ocr_text: None,
+                transcript_text: Some("spoken note".into()),
+                transcript_segments_json: None,
+                enrich_model: None,
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "srv:room_f:1".into(),
+                source_key: None,
+                room_id: "room_f".into(),
+                sender: "wxid_a".into(),
+                server_id: Some(1),
+                msg_type: 3,
+                sub_type: 0,
+                sent_ts: 1_700_000_201,
+                sort_seq: 1,
+                outgoing: false,
+                recalled: false,
+                text: "caption".into(),
+                reply_to_key: None,
+                forwarded_json: Some("[{\"text\":\"fwd\"}]".into()),
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![AttachmentInput {
+                    slot: "main".into(),
+                    role: "image".into(),
+                    quality: "original".into(),
+                    blob_sha256: Some(img_sha),
+                    thumb_sha256: None,
+                    bytes: Some(img_len),
+                    mime: Some("image/jpeg".into()),
+                    filename: Some("receipt.jpg".into()),
+                    duration_ms: None,
+                    width: Some(100),
+                    height: Some(100),
+                }],
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "srv:room_f:2".into(),
+                source_key: None,
+                room_id: "room_f".into(),
+                sender: "wxid_a".into(),
+                server_id: Some(2),
+                msg_type: 34,
+                sub_type: 0,
+                sent_ts: 1_700_000_202,
+                sort_seq: 2,
+                outgoing: false,
+                recalled: false,
+                text: String::new(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![AttachmentInput {
+                    slot: "voice".into(),
+                    role: "voice".into(),
+                    quality: "original".into(),
+                    blob_sha256: Some(aud_sha),
+                    thumb_sha256: None,
+                    bytes: Some(aud_len),
+                    mime: Some("audio/ogg".into()),
+                    filename: None,
+                    duration_ms: Some(1500),
+                    width: None,
+                    height: None,
+                }],
+            }),
+        ])?;
+        assert_eq!(db.enrich_coverage()?, (1, 1, 1, 1));
+
+        let res = db.filter_messages(&crate::search::MessageSearchQuery {
+            room: Some("room_f".into()),
+            limit: 10,
+            ..Default::default()
+        })?;
+        assert_eq!(res.total, 2);
+        assert_eq!(res.facets.kind.get("body"), Some(&1));
+        assert_eq!(res.facets.kind.get("ocr"), Some(&1));
+        assert_eq!(res.facets.kind.get("voice"), Some(&1));
+        assert_eq!(res.facets.kind.get("forward"), Some(&1));
+        assert_eq!(res.facets.kind.get("file"), Some(&1));
+        Ok(())
+    }
 }

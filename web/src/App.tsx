@@ -1,3 +1,4 @@
+import { lazy, Suspense } from 'preact/compat';
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import {
   apiFetch,
@@ -14,15 +15,23 @@ import type {
   ToastItem,
   ToastTone,
 } from './lib/ui-types';
+import { LoadingState } from './components/Motion';
 import { Lightbox, Popover, Rail } from './components/Overlays';
-import { ToastDeck } from './components/Controls';
-import { LoginPage } from './pages/LoginPage';
-import { ChatPage } from './pages/ChatPage';
-import { SearchPage } from './pages/SearchPage';
-import { MomentsPage } from './pages/MomentsPage';
-import { ArticlesPage } from './pages/ArticlesPage';
-import { LedgerPage } from './pages/LedgerPage';
-import { ArchivePage } from './pages/ArchivePage';
+import { ToastDeck } from './components/ToastDeck';
+
+const LoginPage = lazy(() => import('./pages/LoginPage').then((m) => ({ default: m.LoginPage })));
+const ChatPage = lazy(() => import('./pages/ChatPage').then((m) => ({ default: m.ChatPage })));
+const SearchPage = lazy(() => import('./pages/SearchPage').then((m) => ({ default: m.SearchPage })));
+const MomentsPage = lazy(() =>
+  import('./pages/MomentsPage').then((m) => ({ default: m.MomentsPage }))
+);
+const ArticlesPage = lazy(() =>
+  import('./pages/ArticlesPage').then((m) => ({ default: m.ArticlesPage }))
+);
+const LedgerPage = lazy(() => import('./pages/LedgerPage').then((m) => ({ default: m.LedgerPage })));
+const ArchivePage = lazy(() =>
+  import('./pages/ArchivePage').then((m) => ({ default: m.ArchivePage }))
+);
 
 function safeDecodeURIComponent(segment: string): string {
   try {
@@ -150,14 +159,16 @@ export function App() {
 
   if (route.page === 'login') {
     return (
-      <LoginPage
-        onSuccess={() => {
-          setAuthReady(true);
-          const dest =
-            returnToRef.current && returnToRef.current !== '/login' ? returnToRef.current : '/chat';
-          navigate(dest, { replace: true });
-        }}
-      />
+      <Suspense fallback={<LoadingState />}>
+        <LoginPage
+          onSuccess={() => {
+            setAuthReady(true);
+            const dest =
+              returnToRef.current && returnToRef.current !== '/login' ? returnToRef.current : '/chat';
+            navigate(dest, { replace: true });
+          }}
+        />
+      </Suspense>
     );
   }
 
@@ -173,23 +184,27 @@ export function App() {
         onRequestLogout={(rect) => setLogoutRect(rect)}
       />
       <div class="main-stage">
-        {route.page === 'chat' && (
-          <ChatPage
-            roomId={route.roomId}
-            aroundId={loc.params.get('around')}
-            onOpenLightbox={setLightbox}
-            showToast={showToast}
-          />
-        )}
-        {route.page === 'search' && (
-          <SearchPage params={loc.params} onOpenLightbox={setLightbox} showToast={showToast} />
-        )}
-        {route.page === 'moments' && <MomentsPage onOpenLightbox={setLightbox} />}
-        {route.page === 'articles' && (
-          <ArticlesPage articleId={route.articleId} showToast={showToast} />
-        )}
-        {route.page === 'ledger' && <LedgerPage subroute={route.subroute} showToast={showToast} />}
-        {route.page === 'archive' && <ArchivePage onOpenLightbox={setLightbox} />}
+        <Suspense fallback={<LoadingState />}>
+          {route.page === 'chat' && (
+            <ChatPage
+              roomId={route.roomId}
+              aroundId={loc.params.get('around')}
+              onOpenLightbox={setLightbox}
+              showToast={showToast}
+            />
+          )}
+          {route.page === 'search' && (
+            <SearchPage params={loc.params} onOpenLightbox={setLightbox} showToast={showToast} />
+          )}
+          {route.page === 'moments' && <MomentsPage onOpenLightbox={setLightbox} />}
+          {route.page === 'articles' && (
+            <ArticlesPage articleId={route.articleId} showToast={showToast} />
+          )}
+          {route.page === 'ledger' && (
+            <LedgerPage subroute={route.subroute} showToast={showToast} />
+          )}
+          {route.page === 'archive' && <ArchivePage onOpenLightbox={setLightbox} />}
+        </Suspense>
       </div>
 
       <Lightbox

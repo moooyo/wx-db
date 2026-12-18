@@ -150,8 +150,7 @@ CREATE TABLE message_attachments (
     height       INTEGER,
     PRIMARY KEY (message_id, slot)
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX idx_att_blob ON message_attachments (blob_sha256) WHERE blob_sha256 IS NOT NULL;
-CREATE INDEX idx_att_image_blob ON message_attachments (blob_sha256) WHERE role = 'image' AND blob_sha256 IS NOT NULL;
+CREATE INDEX idx_att_blob ON message_attachments (blob_sha256, role) WHERE blob_sha256 IS NOT NULL;
 CREATE INDEX idx_att_thumb ON message_attachments (thumb_sha256) WHERE thumb_sha256 IS NOT NULL;
 
 CREATE TABLE room_media (
@@ -531,6 +530,17 @@ pub(super) fn ensure_extensions(conn: &mut Connection) -> Result<()> {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute_batch(EMOTICON_FETCH_STATE_SCHEMA)?;
         tx.pragma_update(None, "user_version", 12)?;
+        tx.commit()?;
+    }
+    if cur_ver < 13 {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "DROP INDEX IF EXISTS idx_att_image_blob;
+             DROP INDEX IF EXISTS idx_att_blob;
+             CREATE INDEX idx_att_blob ON message_attachments (blob_sha256, role)
+                 WHERE blob_sha256 IS NOT NULL;",
+        )?;
+        tx.pragma_update(None, "user_version", 13)?;
         tx.commit()?;
     }
     Ok(())

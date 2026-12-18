@@ -19,6 +19,7 @@ import {
   safeHttpUrl,
 } from '../lib/api';
 import { queryClient, useMutation, useQuery } from '../lib/query';
+import { useInfiniteQuery } from '../lib/useInfiniteQuery';
 import type {
   ArticleDetailResponse,
   ArticleHit,
@@ -33,7 +34,8 @@ import {
   LoadingState,
   SegmentedControl,
 } from '../components/Motion';
-import { LiquidDropzone, ReadingTimeBar, TagAutocomplete } from '../components/Controls';
+import { TagAutocomplete } from '../components/TagAutocomplete';
+import { LiquidDropzone, ReadingTimeBar } from './articles/ArticleControls';
 
 const ARTICLE_PAGE_SIZE = 60;
 
@@ -45,10 +47,6 @@ export function ArticlesPage({
   showToast: ShowToastFn;
 }) {
   const [filter, setFilter] = useState<'all' | 'complete' | 'todo'>('all');
-  const [list, setList] = useState<ArticleHit[]>([]);
-  const [nextCursor, setNextCursor] = useState<string | null>(null);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [moreError, setMoreError] = useState(false);
   const [stateCounts, setStateCounts] = useState<Record<string, number>>({});
   const [queuedIds, setQueuedIds] = useState<Record<number, boolean>>({});
   const [editOpen, setEditOpen] = useState(false);
@@ -57,34 +55,37 @@ export function ArticlesPage({
   const fileRef = useRef<HTMLInputElement>(null);
   const readerRef = useRef<HTMLElement>(null);
   const listScrollRef = useRef<HTMLDivElement>(null);
-  const listReqSeqRef = useRef(0);
-  const loadingMoreRef = useRef(false);
 
   const listUrl = `/api/articles/search?limit=${ARTICLE_PAGE_SIZE}${
     filter === 'all' ? '' : `&state=${filter}`
   }`;
 
-  const listQuery = useQuery<ArticleSearchResponse>(
-    listUrl,
-    (signal) => apiJson<ArticleSearchResponse>(listUrl, { signal }),
-    { staleTimeMs: 30_000 }
-  );
+  const listQuery = useInfiniteQuery<ArticleSearchResponse, ArticleHit>({
+    key: listUrl,
+    fetchPage: (cursor, signal) =>
+      apiJson<ArticleSearchResponse>(
+        cursor == null
+          ? listUrl
+          : `${listUrl}&count=false&cursor=${encodeURIComponent(cursor)}`,
+        { signal }
+      ),
+    getItems: (page) => page.hits || [],
+    getNextCursor: (page) => page.next_cursor || null,
+    getItemKey: (a) => a.id,
+    staleTimeMs: 30_000,
+  });
 
   useEffect(() => {
     if (listScrollRef.current) listScrollRef.current.scrollTop = 0;
   }, [filter]);
 
   useEffect(() => {
-    const res = listQuery.data;
-    if (!res) return;
-    listReqSeqRef.current += 1;
-    loadingMoreRef.current = false;
-    setLoadingMore(false);
-    setMoreError(false);
-    setList(res.hits || []);
-    setNextCursor(res.next_cursor || null);
-    setStateCounts(res.state_counts || {});
-  }, [listQuery.data, filter]);
+    if (listQuery.firstPage?.state_counts) {
+      setStateCounts(listQuery.firstPage.state_counts);
+    }
+  }, [listQuery.firstPage]);
+
+  const list = listQuery.items;
 
   const detailUrl = articleId ? `/api/articles/${articleId}` : null;
   const detailQuery = useQuery<ArticleDetailResponse>(
@@ -102,33 +103,6 @@ export function ArticlesPage({
       setTags(parseJsonSafe<string[]>(detail.tags_json, []));
     }
   }, [detail?.id, detail?.note, detail?.tags_json]);
-
-  const loadMore = async () => {
-    if (!nextCursor || loadingMoreRef.current || listQuery.loading) return;
-    const reqSeq = listReqSeqRef.current;
-    loadingMoreRef.current = true;
-    setLoadingMore(true);
-    setMoreError(false);
-    try {
-      const res = await apiJson<ArticleSearchResponse>(
-        `${listUrl}&count=false&cursor=${encodeURIComponent(nextCursor)}`
-      );
-      if (reqSeq !== listReqSeqRef.current) return;
-      setList((prev) => {
-        const seen = new Set(prev.map((a) => a.id));
-        const fresh = (res.hits || []).filter((a) => !seen.has(a.id));
-        return [...prev, ...fresh];
-      });
-      setNextCursor(res.next_cursor || null);
-    } catch {
-      if (reqSeq === listReqSeqRef.current) setMoreError(true);
-    } finally {
-      if (reqSeq === listReqSeqRef.current) {
-        loadingMoreRef.current = false;
-        setLoadingMore(false);
-      }
-    }
-  };
 
   const refetchMut = useMutation(
     (id: number) => apiPost(`/api/articles/${id}/refetch`),
@@ -279,11 +253,11 @@ export function ArticlesPage({
               })}
               <InfiniteScrollFooter
                 compact
-                hasMore={Boolean(nextCursor)}
-                loading={loadingMore}
-                error={moreError}
-                cursor={nextCursor}
-                onLoadMore={() => void loadMore()}
+                hasMore={listQuery.hasMore}
+                loading={listQuery.loadingMore}
+                error={Boolean(listQuery.moreError)}
+                cursor={listQuery.nextCursor}
+                onLoadMore={() => void listQuery.loadMore()}
                 endText={`已加载全部 ${list.length.toLocaleString('en-US')} 篇`}
               />
             </>

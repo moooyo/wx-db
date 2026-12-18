@@ -1,0 +1,275 @@
+//! Moments feed, moments search, notifications, and contact hydration.
+use super::super::*;
+
+#[derive(Serialize)]
+pub(super) struct WebMomentRow {
+    #[serde(flatten)]
+    moment: MomentRow,
+    like_names: Vec<String>,
+    comments_resolved: Vec<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+pub(in crate::web) struct MomentNotifParams {
+    cursor: Option<String>,
+    limit: Option<usize>,
+}
+
+pub(in crate::web) async fn api_moment_notifications(
+    State(st): State<Arc<WebState>>,
+    AxumQuery(p): AxumQuery<MomentNotifParams>,
+) -> Response {
+    run_read(st, move |_st, db| {
+        match db.list_moment_notifications_paged(p.cursor.as_deref(), p.limit.unwrap_or(50)) {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => err_resp(e),
+        }
+    })
+    .await
+}
+
+pub(super) fn enrich_moment(
+    moment: MomentRow,
+    cmap: &HashMap<String, (String, Option<String>)>,
+) -> WebMomentRow {
+    let raw_likes: Vec<serde_json::Value> = moment
+        .likes_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    let like_names = raw_likes
+        .iter()
+        .filter_map(|v| {
+            if let Some(u) = v.as_str() {
+                return Some(resolve_contact(cmap, u).0);
+            }
+            let user = v.get("username").and_then(|x| x.as_str()).unwrap_or("");
+            let nick = v.get("nickname").and_then(|x| x.as_str()).unwrap_or("");
+            if !user.is_empty() {
+                let resolved = resolve_contact(cmap, user).0;
+                if resolved != user {
+                    return Some(resolved);
+                }
+            }
+            if !nick.is_empty() {
+                Some(nick.to_string())
+            } else if !user.is_empty() {
+                Some(user.to_string())
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    let raw_comments: Vec<serde_json::Value> = moment
+        .comments_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    let comments_resolved = raw_comments
+        .into_iter()
+        .map(|c| {
+            let user = c
+                .get("username")
+                .or_else(|| c.get("user"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let fallback_nick = c.get("nickname").and_then(|v| v.as_str()).unwrap_or("");
+            let (mut name, avatar) = resolve_contact(cmap, user);
+            if name == user && !fallback_nick.is_empty() {
+                name = fallback_nick.to_string();
+            }
+            let reply_to = c
+                .get("reply_to")
+                .or_else(|| c.get("ref_username"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let reply_to_name = if reply_to.is_empty() {
+                None
+            } else {
+                Some(resolve_contact(cmap, reply_to).0)
+            };
+            serde_json::json!({
+                "user": user,
+                "name": name,
+                "avatar": avatar,
+                "content": c.get("content").and_then(|v| v.as_str()).unwrap_or(""),
+                "reply_to_name": reply_to_name,
+                "ts": c.get("ts").and_then(|v| v.as_i64()).unwrap_or(0),
+            })
+        })
+        .collect();
+    WebMomentRow {
+        moment,
+        like_names,
+        comments_resolved,
+    }
+}
+
+#[derive(Deserialize)]
+pub(in crate::web) struct MomentParams {
+    before_ts: Option<i64>,
+    limit: Option<usize>,
+}
+
+pub(in crate::web) async fn api_moments(
+    State(st): State<Arc<WebState>>,
+    AxumQuery(p): AxumQuery<MomentParams>,
+) -> Response {
+    run_read(st, move |st, db| {
+        let res = (|| -> Result<Vec<WebMomentRow>> {
+            let rows = db.list_moments(p.before_ts, p.limit.unwrap_or(40).clamp(1, 200))?;
+            let cmap = st.cached_contact_display_map(db);
+            Ok(rows
+                .into_iter()
+                .map(|m| enrich_moment(m, &cmap))
+                .collect::<Vec<_>>())
+        })();
+        match res {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => err_resp(e),
+        }
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+pub(in crate::web) struct MomentSearchParams {
+    q: Option<String>,
+    author: Option<String>,
+    after: Option<i64>,
+    before: Option<i64>,
+    cursor: Option<String>,
+    limit: Option<usize>,
+}
+
+pub(in crate::web) async fn api_moments_search(
+    State(st): State<Arc<WebState>>,
+    AxumQuery(p): AxumQuery<MomentSearchParams>,
+) -> Response {
+    run_read(st, move |st, db| {
+        let text = p.q.unwrap_or_default();
+        if text.trim().is_empty() {
+            // Filter-only moments browse when q is empty.
+            let lim = p.limit.unwrap_or(30).clamp(1, 200) as i64;
+            let res = (|| -> Result<serde_json::Value> {
+                let total: usize = db
+                    .conn()
+                    .query_row(
+                        "SELECT COUNT(*) FROM moments
+                         WHERE (?1 IS NULL OR author = ?1)
+                           AND (?2 IS NULL OR posted_ts >= ?2)
+                           AND (?3 IS NULL OR posted_ts < ?3)",
+                        rusqlite::params![p.author.as_deref(), p.after, p.before],
+                        |r| r.get::<_, i64>(0),
+                    )?
+                    .max(0) as usize;
+                let (cur_ts, cur_id) = match p.cursor.as_deref() {
+                    Some(c) => {
+                        if let Some((ts_s, id_s)) = c.split_once(':') {
+                            match (ts_s.parse::<i64>().ok(), id_s.parse::<i64>().ok()) {
+                                (Some(ts), Some(id)) => (Some(ts), Some(id)),
+                                _ => (None, None),
+                            }
+                        } else {
+                            (c.parse::<i64>().ok(), None)
+                        }
+                    }
+                    None => (None, None),
+                };
+                let mut stmt = db.conn().prepare(
+                    "SELECT m.id, m.tid, m.author,
+                            COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author),
+                            c.avatar_sha256, m.posted_ts, m.text, m.location, m.link_title, m.link_url,
+                            m.media_json, m.likes_json, m.comments_json, m.note,
+                            (SELECT NULLIF(json_group_array(tag ORDER BY tag), '[]') FROM entity_tags
+                             WHERE entity_kind = 'moment' AND entity_id = m.id)
+                     FROM moments m
+                     LEFT JOIN contacts c ON c.handle = m.author
+                     WHERE (?1 IS NULL OR m.author = ?1)
+                       AND (?2 IS NULL OR m.posted_ts >= ?2)
+                       AND (?3 IS NULL OR m.posted_ts < ?3)
+                       AND (?4 IS NULL OR m.posted_ts < ?4 OR (?5 IS NOT NULL AND m.posted_ts = ?4 AND m.id < ?5))
+                     ORDER BY m.posted_ts DESC, m.id DESC
+                     LIMIT ?6",
+                )?;
+                let mut rows = stmt.query(rusqlite::params![
+                    p.author.as_deref(),
+                    p.after,
+                    p.before,
+                    cur_ts,
+                    cur_id,
+                    lim + 1
+                ])?;
+                let cmap = st.cached_contact_display_map(db);
+                let mut hits = Vec::new();
+                let mut has_more = false;
+                while let Some(r) = rows.next()? {
+                    if hits.len() >= lim as usize {
+                        has_more = true;
+                        break;
+                    }
+                    let m = MomentRow {
+                        id: r.get(0)?,
+                        tid: r.get(1)?,
+                        author: r.get(2)?,
+                        author_name: r.get(3)?,
+                        author_avatar: r.get(4)?,
+                        posted_ts: r.get(5)?,
+                        text: r.get(6)?,
+                        location: r.get(7)?,
+                        link_title: r.get(8)?,
+                        link_url: r.get(9)?,
+                        media_json: r.get(10)?,
+                        likes_json: r.get(11)?,
+                        comments_json: r.get(12)?,
+                        note: r.get(13)?,
+                        tags_json: r.get(14)?,
+                    };
+                    hits.push(enrich_moment(m, &cmap));
+                }
+                let next_cursor = if has_more {
+                    hits.last()
+                        .map(|h| format!("{}:{}", h.moment.posted_ts, h.moment.id))
+                } else {
+                    None
+                };
+                Ok(serde_json::json!({
+                    "total": total,
+                    "hits": hits,
+                    "next_cursor": next_cursor,
+                }))
+            })();
+            return match res {
+                Ok(v) => Json(v).into_response(),
+                Err(e) => err_resp(e),
+            };
+        }
+
+        let mq = MomentSearchQuery {
+            text,
+            author: p.author,
+            after: p.after,
+            before: p.before,
+            cursor: p.cursor,
+            limit: p.limit.unwrap_or(30).clamp(1, 200),
+        };
+        match search::search_moments_query(db, &mq) {
+            Ok(v) => {
+                let cmap = st.cached_contact_display_map(db);
+                let hits: Vec<WebMomentRow> = v
+                    .hits
+                    .into_iter()
+                    .map(|m| enrich_moment(m, &cmap))
+                    .collect();
+                Json(serde_json::json!({
+                    "total": v.total,
+                    "hits": hits,
+                    "next_cursor": v.next_cursor,
+                }))
+                .into_response()
+            }
+            Err(e) => err_resp(e),
+        }
+    })
+    .await
+}

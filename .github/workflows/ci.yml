@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust workspace
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Check without default features (umbrella)
+        run: cargo check --no-default-features
+
+      - name: Check without default features (wx-server)
+        run: cargo check -p wx-server --no-default-features
+
+      - name: Test workspace
+        run: cargo test --workspace
+
+      - name: Smoke test demo seeder
+        run: |
+          cargo build --bin wx-db
+          demo_dir="$(mktemp -d)"
+          trap 'rm -rf "$demo_dir"' EXIT
+          python3 scripts/seed_demo.py --root "$demo_dir" --bin target/debug/wx-db
+
+  web:
+    name: Web frontend
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+      - name: Build bundle
+        run: npm run build
+
+  ops-lint:
+    name: Ops scripts syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Python syntax check
+        run: python3 -m py_compile scripts/seed_demo.py ops/enrich-sidecar/server.py
+
+      - name: Shell syntax check
+        run: bash -n ops/backup-restic.sh ops/deploy-remote.sh scripts/demo-web.sh
+
+  macos-swift:
+    name: macOS WxDbSync SwiftPM tests
+    # Package.swift targets .macOS(.v26) / Swift 6.2; CollectorBridge guards FFI via
+    # `#if canImport(wx_collector_ffiFFI)`, so unit tests run without pre-building XCFrameworks.
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Swift test
+        run: swift test --package-path macos/WxDbSync

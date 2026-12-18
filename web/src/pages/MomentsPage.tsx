@@ -1,5 +1,5 @@
 import type { JSX } from 'preact';
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useRef, useState } from 'preact/hooks';
 import {
   Bell,
   ArrowUp,
@@ -19,6 +19,7 @@ import {
   safeHttpUrl,
 } from '../lib/api';
 import { useQuery } from '../lib/query';
+import { useInfiniteQuery } from '../lib/useInfiniteQuery';
 import type {
   LightboxMedia,
   MomentNotificationPage,
@@ -34,32 +35,32 @@ import {
 } from '../components/Motion';
 import { Drawer } from '../components/Overlays';
 
+const MOMENTS_PAGE_SIZE = 30;
+
 export function MomentsPage({
   onOpenLightbox,
 }: {
   onOpenLightbox: (media: LightboxMedia) => void;
 }) {
-  const [items, setItems] = useState<WebMomentRow[]>([]);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [moreError, setMoreError] = useState(false);
-  const [hasMore, setHasMore] = useState(true);
   const [notifOpen, setNotifOpen] = useState(false);
-  const [pagedNotifs, setPagedNotifs] = useState<{
-    first: MomentNotificationPage;
-    page: MomentNotificationPage;
-  }>();
-  const [loadingMoreNotifs, setLoadingMoreNotifs] = useState(false);
-  const [notifError, setNotifError] = useState(false);
   const [showTop, setShowTop] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const loadingMoreRef = useRef(false);
-  const loadingMoreNotifsRef = useRef(false);
 
-  const momentsQuery = useQuery<WebMomentRow[]>(
-    '/api/moments?limit=30',
-    (signal) => apiJson<WebMomentRow[]>('/api/moments?limit=30', { signal }).catch(() => []),
-    { staleTimeMs: 30_000 }
-  );
+  const momentsQuery = useInfiniteQuery<WebMomentRow[], WebMomentRow, number>({
+    key: `/api/moments?limit=${MOMENTS_PAGE_SIZE}`,
+    fetchPage: (beforeTs, signal) =>
+      apiJson<WebMomentRow[]>(
+        beforeTs == null
+          ? `/api/moments?limit=${MOMENTS_PAGE_SIZE}`
+          : `/api/moments?before_ts=${beforeTs}&limit=${MOMENTS_PAGE_SIZE}`,
+        { signal }
+      ),
+    getItems: (page) => page || [],
+    getNextCursor: (page) =>
+      page && page.length >= MOMENTS_PAGE_SIZE ? page[page.length - 1].posted_ts : null,
+    getItemKey: (m) => m.id,
+    staleTimeMs: 30_000,
+  });
 
   const notifCountUrl = '/api/moment-notifications?limit=0';
   const notifCountQuery = useQuery<Pick<MomentNotificationPage, 'total'>>(
@@ -67,78 +68,30 @@ export function MomentsPage({
     (signal) => apiJson(notifCountUrl, { signal }),
     { staleTimeMs: 30_000 }
   );
-  const notifListUrl = '/api/moment-notifications?limit=30';
-  const notifsQuery = useQuery<MomentNotificationPage>(
-    notifListUrl,
-    (signal) => apiJson(notifListUrl, { signal }),
-    { enabled: notifOpen, keepPreviousData: true, staleTimeMs: 30_000 }
-  );
-  const firstNotifPage = notifsQuery.data;
-  // Keep appended pages across reopen, but not after the first page is refreshed.
-  const notifPage =
-    pagedNotifs && pagedNotifs.first === firstNotifPage ? pagedNotifs.page : firstNotifPage;
-  const notifTotal = firstNotifPage?.total ?? notifCountQuery.data?.total ?? 0;
-  const notifs = notifPage?.items ?? [];
-  const notifCursor = notifPage?.next_cursor ?? null;
 
-  useEffect(() => {
-    const m = momentsQuery.data;
-    if (!m) return;
-    setItems(m);
-    setHasMore(m.length >= 30);
-  }, [momentsQuery.data]);
+  const notifsQuery = useInfiniteQuery<
+    MomentNotificationPage,
+    MomentNotificationPage['items'][number]
+  >({
+    key: '/api/moment-notifications?limit=30',
+    enabled: notifOpen,
+    fetchPage: (cursor, signal) =>
+      apiJson<MomentNotificationPage>(
+        cursor == null
+          ? '/api/moment-notifications?limit=30'
+          : `/api/moment-notifications?cursor=${encodeURIComponent(cursor)}&limit=50`,
+        { signal }
+      ),
+    getItems: (page) => page.items || [],
+    getNextCursor: (page) => page.next_cursor || null,
+    getItemKey: (n) => n.id,
+    staleTimeMs: 30_000,
+  });
 
-  useEffect(() => {
-    setNotifError(false);
-  }, [firstNotifPage]);
-
-  const loadMore = async () => {
-    if (loadingMoreRef.current || !hasMore || items.length === 0) return;
-    const lastTs = items[items.length - 1].posted_ts;
-    loadingMoreRef.current = true;
-    setLoadingMore(true);
-    setMoreError(false);
-    try {
-      const next = await apiJson<WebMomentRow[]>(`/api/moments?before_ts=${lastTs}&limit=30`);
-      if (!next || next.length === 0) {
-        setHasMore(false);
-      } else {
-        setItems((prev) => {
-          const seen = new Set(prev.map((m) => m.id));
-          const fresh = next.filter((m) => !seen.has(m.id));
-          return [...prev, ...fresh];
-        });
-        if (next.length < 30) setHasMore(false);
-      }
-    } catch {
-      setMoreError(true);
-    } finally {
-      loadingMoreRef.current = false;
-      setLoadingMore(false);
-    }
-  };
-
-  const loadMoreNotifs = async () => {
-    if (!notifOpen || !firstNotifPage || !notifCursor || loadingMoreNotifsRef.current) return;
-    loadingMoreNotifsRef.current = true;
-    setLoadingMoreNotifs(true);
-    setNotifError(false);
-    try {
-      const res = await apiJson<MomentNotificationPage>(
-        `/api/moment-notifications?cursor=${encodeURIComponent(notifCursor)}&limit=50`
-      );
-      const seen = new Set(notifs.map((n) => n.id));
-      setPagedNotifs({
-        first: firstNotifPage,
-        page: { ...res, items: [...notifs, ...res.items.filter((n) => !seen.has(n.id))] },
-      });
-    } catch {
-      setNotifError(true);
-    } finally {
-      loadingMoreNotifsRef.current = false;
-      setLoadingMoreNotifs(false);
-    }
-  };
+  const items = momentsQuery.items;
+  const loading = momentsQuery.loading && items.length === 0;
+  const notifTotal = notifsQuery.firstPage?.total ?? notifCountQuery.data?.total ?? 0;
+  const notifs = notifsQuery.items;
 
   const handleScroll = (e: JSX.TargetedUIEvent<HTMLDivElement>) => {
     setShowTop(e.currentTarget.scrollTop > 480);
@@ -154,8 +107,6 @@ export function MomentsPage({
     }
     grouped[grouped.length - 1].list.push(m);
   });
-
-  const loading = momentsQuery.loading && items.length === 0;
 
   return (
     <div ref={scrollRef} class="page-scroll" onScroll={handleScroll}>
@@ -261,12 +212,7 @@ export function MomentsPage({
                                       loading="lazy"
                                     />
                                   ) : (
-                                    <video
-                                      src={`${blobUrl(it.blob_sha256)}#t=0.001`}
-                                      muted
-                                      playsInline
-                                      preload="metadata"
-                                    />
+                                    <video muted playsInline preload="none" aria-hidden="true" />
                                   )}
                                   <span class="moment-play" aria-hidden="true">
                                     <Play size={18} fill="currentColor" />
@@ -374,11 +320,11 @@ export function MomentsPage({
 
         {!loading && items.length > 0 && (
           <InfiniteScrollFooter
-            hasMore={hasMore}
-            loading={loadingMore}
-            error={moreError}
+            hasMore={momentsQuery.hasMore}
+            loading={momentsQuery.loadingMore}
+            error={Boolean(momentsQuery.moreError)}
             cursor={items[items.length - 1]?.id}
-            onLoadMore={() => void loadMore()}
+            onLoadMore={() => void momentsQuery.loadMore()}
             loadingText="载入更早的朋友圈…"
             endText="— 已到底部 —"
           />
@@ -412,7 +358,7 @@ export function MomentsPage({
           subtitle={`共 ${notifTotal} 条互动`}
           onClose={() => setNotifOpen(false)}
         >
-          {!firstNotifPage ? (
+          {!notifsQuery.firstPage ? (
             notifsQuery.error ? (
               <EmptyState
                 text="互动通知加载失败"
@@ -462,11 +408,11 @@ export function MomentsPage({
               ))}
               <InfiniteScrollFooter
                 compact
-                hasMore={Boolean(notifCursor)}
-                loading={loadingMoreNotifs}
-                error={notifError}
-                cursor={notifCursor}
-                onLoadMore={() => void loadMoreNotifs()}
+                hasMore={notifsQuery.hasMore}
+                loading={notifsQuery.loadingMore}
+                error={Boolean(notifsQuery.moreError)}
+                cursor={notifsQuery.nextCursor}
+                onLoadMore={() => void notifsQuery.loadMore()}
                 endText={`已加载全部 ${notifs.length.toLocaleString('en-US')} 条`}
               />
             </div>

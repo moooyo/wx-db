@@ -75,7 +75,7 @@ impl MemorySpoolConfig {
 }
 
 /// Snapshot of live [`MemorySpool`] state for telemetry and UI display.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct MemorySpoolStats {
     pub mem_bytes: usize,
     pub max_mem_bytes: usize,
