@@ -2044,8 +2044,6 @@ impl ArchiveDb {
                 Some((ts, seq, id))
             });
 
-            // Combine covering partial index `idx_messages_room_link` (bounded to `lim + 1` rows)
-            // with `idx_article_refs_room_msg` so even million-message rooms finish in <2ms.
             let mut binds: Vec<rusqlite::types::Value> = vec![room_id.to_string().into()];
             let sender_bind_idx = match sender_filter {
                 SenderFilter::Handle(h) => {
@@ -2074,7 +2072,7 @@ impl ArchiveDb {
             };
             let cur_sql = match cur_bind_start {
                 Some(p) => format!(
-                    " AND (m.sent_ts < ?{p} OR (m.sent_ts = ?{p} AND (m.sort_seq < ?{p1} OR (m.sort_seq = ?{p1} AND m.id < ?{p2}))))",
+                    " AND (m.sent_ts, m.sort_seq, m.id) < (?{p}, ?{p1}, ?{p2})",
                     p = p,
                     p1 = p + 1,
                     p2 = p + 2,
@@ -2082,36 +2080,59 @@ impl ArchiveDb {
                 None => String::new(),
             };
 
+            // Try the newest eight messages per requested link in rooms with enough references.
+            // If that prefix fills the page and its lookahead, no older row can enter the page.
+            // Otherwise take the top distinct messages from each branch before merging them.
+            // LIMIT 0 skips the unused scans rather than filtering their rows after reading.
             let sql = format!(
-                "WITH cand(id, sent_ts, sort_seq, sender, outgoing) AS (
+                "WITH recent AS MATERIALIZED (
+                     SELECT m.id, m.sent_ts, m.sort_seq, m.msg_type, m.sub_type, m.sender, m.outgoing
+                     FROM messages m INDEXED BY idx_messages_timeline
+                     WHERE m.room_id = ?1 {cur_sql}
+                     ORDER BY m.sent_ts DESC, m.sort_seq DESC, m.id DESC
+                     LIMIT CASE WHEN EXISTS (
+                         SELECT 1 FROM article_refs WHERE room_id = ?1 LIMIT 1 OFFSET (?{lim_bind} - 1)
+                     ) THEN (?{lim_bind} * 8) ELSE 0 END
+                 ), probe AS MATERIALIZED (
+                     SELECT m.id, m.sent_ts, m.sort_seq FROM recent m
+                     WHERE ((m.msg_type = 49 AND m.sub_type IN (3, 4, 5, 24, 44, 53, 68, 92, 135))
+                            OR EXISTS (SELECT 1 FROM article_refs ar WHERE ar.room_id = ?1 AND ar.message_id = m.id))
+                       {sender_sql}
+                     ORDER BY m.sent_ts DESC, m.sort_seq DESC, m.id DESC LIMIT ?{lim_bind}
+                 ), filled AS MATERIALIZED (
+                     SELECT COUNT(*) = ?{lim_bind} AS yes FROM probe
+                 ), fallback AS (
                      SELECT * FROM (
-                         SELECT m.id, m.sent_ts, m.sort_seq, m.sender, m.outgoing
-                         FROM messages m
+                         SELECT m.id, m.sent_ts, m.sort_seq FROM messages m INDEXED BY idx_messages_room_link
                          WHERE m.room_id = ?1
-                           AND m.msg_type = 49
-                           AND m.sub_type IN (3, 4, 5, 24, 44, 53, 68, 92, 135)
-                           {sender_sql}
-                           {cur_sql}
+                           AND m.msg_type = 49 AND m.sub_type IN (3, 4, 5, 24, 44, 53, 68, 92, 135)
+                           {sender_sql} {cur_sql}
                          ORDER BY m.sent_ts DESC, m.sort_seq DESC, m.id DESC
-                         LIMIT ?{lim_bind}
+                         LIMIT CASE WHEN (SELECT yes FROM filled) THEN 0 ELSE ?{lim_bind} END
                      )
                      UNION
-                     SELECT m.id, m.sent_ts, m.sort_seq, m.sender, m.outgoing
-                     FROM article_refs ar
-                     JOIN messages m ON m.id = ar.message_id
-                     WHERE ar.room_id = ?1
-                       {sender_sql}
-                       {cur_sql}
+                     SELECT * FROM (
+                         SELECT DISTINCT m.id, m.sent_ts, m.sort_seq
+                         FROM article_refs ar
+                         JOIN messages m ON m.id = ar.message_id
+                         WHERE ar.room_id = ?1 AND m.room_id = ?1 {sender_sql} {cur_sql}
+                         ORDER BY m.sent_ts DESC, m.sort_seq DESC, m.id DESC
+                         LIMIT CASE WHEN (SELECT yes FROM filled) THEN 0 ELSE ?{lim_bind} END
+                     )
+                 ), cand AS MATERIALIZED (
+                     SELECT * FROM probe WHERE (SELECT yes FROM filled)
+                     UNION ALL
+                     SELECT * FROM fallback
+                     ORDER BY sent_ts DESC, sort_seq DESC, id DESC LIMIT ?{lim_bind}
                  )
-                 SELECT cand.id, cand.sent_ts, cand.sort_seq, cand.sender, cand.outgoing,
-                        COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), NULLIF(rm.display_name,''), cand.sender),
+                 SELECT cand.id, cand.sent_ts, cand.sort_seq, m.sender, m.outgoing,
+                        COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), NULLIF(rm.display_name,''), m.sender),
                         m.text
                  FROM cand
                  JOIN messages m ON m.id = cand.id
-                 LEFT JOIN contacts c ON c.handle = cand.sender
-                 LEFT JOIN room_members rm ON rm.room_id = ?1 AND rm.member_id = cand.sender
-                 ORDER BY cand.sent_ts DESC, cand.sort_seq DESC, cand.id DESC
-                 LIMIT ?{lim_bind}"
+                 LEFT JOIN contacts c ON c.handle = m.sender
+                 LEFT JOIN room_members rm ON rm.room_id = ?1 AND rm.member_id = m.sender
+                 ORDER BY cand.sent_ts DESC, cand.sort_seq DESC, cand.id DESC"
             );
 
             let mut stmt = self.conn.prepare(&sql)?;
@@ -2166,12 +2187,16 @@ impl ArchiveDb {
                     "SELECT r.message_id, a.id, a.title, a.canonical_url, a.capture_state
                      FROM article_refs r
                      JOIN articles a ON a.id = r.article_id
-                     WHERE r.message_id IN ({})
+                     WHERE r.message_id IN ({}) AND r.room_id = ?{}
                      ORDER BY r.message_id ASC, r.item_index ASC",
-                    placeholders.join(",")
+                    placeholders.join(","),
+                    items.len() + 1,
                 );
-                let id_params: Vec<rusqlite::types::Value> =
-                    items.iter().map(|it| it.message_id.into()).collect();
+                let id_params: Vec<rusqlite::types::Value> = items
+                    .iter()
+                    .map(|it| it.message_id.into())
+                    .chain(std::iter::once(room_id.to_owned().into()))
+                    .collect();
                 let mut ast = self.conn.prepare(&art_sql)?;
                 let mut arows = ast.query(rusqlite::params_from_iter(id_params.iter()))?;
                 type ArticleSummaryRow = (i64, Option<String>, Option<String>, Option<String>);
@@ -2365,7 +2390,7 @@ impl ArchiveDb {
                      SELECT m.id, m.sender, m.outgoing
                      FROM article_refs ar
                      JOIN messages m ON m.id = ar.message_id
-                     WHERE ar.room_id = ?1
+                     WHERE ar.room_id = ?1 AND m.room_id = ?1
                  ),
                  agg(sender, is_self, cnt) AS (
                      SELECT sender, CASE WHEN outgoing != 0 THEN 1 ELSE 0 END, COUNT(*)

@@ -17,6 +17,104 @@ fn archive_writers_use_full_wal_sync_on_init_and_reopen() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn dense_link_pages_stop_before_scanning_the_room_history() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = ArchiveDb::init(tmp.path(), "test-owner")?;
+    db.conn().execute_batch(
+        "INSERT INTO articles (id, canonical_key, publisher_id, canonical_url, updated_ms)
+         VALUES (1, 'a', 'p', 'https://example.test/a', 0);
+         WITH RECURSIVE seq(id) AS (VALUES (1) UNION ALL SELECT id + 1 FROM seq WHERE id < 10000)
+         INSERT INTO messages (id, msg_key, room_id, sender, msg_type, sub_type, sent_ts,
+                               sort_seq, raw_json, updated_ms)
+         SELECT id, 'msg' || id, 'dense', 'sender', 1, 0, id, 0, '{}', 0 FROM seq;
+         INSERT INTO article_refs (article_id, message_id, room_id)
+         SELECT 1, id, room_id FROM messages;",
+    )?;
+
+    let mut cursor = None;
+    for first_id in [10_000, 9_980, 200] {
+        if first_id == 200 {
+            cursor = Some("201:0:201".to_owned());
+        }
+        // Abort any query that does work proportional to the 10,000-reference history.
+        db.conn().progress_handler(30_000, Some(|| true));
+        let page = db.list_room_media("dense", "link", cursor.as_deref(), 20, None, false);
+        db.conn().progress_handler(0, None::<fn() -> bool>);
+        let page = page?;
+        let ids = page.items.iter().map(|it| it.message_id).collect::<Vec<_>>();
+        assert_eq!(ids, (first_id - 19..=first_id).rev().collect::<Vec<_>>());
+        assert!(page.items.iter().all(|it| it.article_id == Some(1)));
+        assert_eq!(page.total, None);
+        cursor = page.next_cursor;
+        assert_eq!(cursor, Some(format!("{}:0:{}", first_id - 19, first_id - 19)));
+    }
+    Ok(())
+}
+
+#[test]
+fn sparse_link_pages_merge_distinct_messages_in_timeline_order() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = ArchiveDb::init(tmp.path(), "test-owner")?;
+    db.conn().execute_batch(
+        "INSERT INTO articles (id, canonical_key, publisher_id, canonical_url, updated_ms)
+         VALUES (1, 'a', 'p', 'https://example.test/a', 0),
+                (2, 'b', 'p', 'https://example.test/b', 0),
+                (3, 'c', 'p', 'https://example.test/c', 0);
+         INSERT INTO messages (id, msg_key, room_id, sender, outgoing, msg_type, sub_type,
+                               sent_ts, sort_seq, raw_json, updated_ms)
+         VALUES (1, 'm1', 'sparse', 'alice', 0, 1, 0, 400, 0, '{}', 0),
+                (2, 'm2', 'sparse', 'owner', 1, 49, 5, 400, 0, '{}', 0),
+                (3, 'm3', 'sparse', 'alice', 0, 1, 0, 400, 1, '{}', 0),
+                (4, 'm4', 'sparse', 'bob', 0, 49, 5, 200, 0, '{}', 0),
+                (5, 'm5', 'elsewhere', 'bob', 0, 49, 5, 500, 0, '{}', 0),
+                (6, 'm6', 'sparse', 'alice', 0, 1, 0, 150, 0, '{}', 0),
+                (7, 'm7', 'sparse', 'alice', 0, 49, 5, 100, 0, '{}', 0);
+         WITH RECURSIVE seq(id) AS (VALUES (8) UNION ALL SELECT id + 1 FROM seq WHERE id < 100)
+         INSERT INTO messages (id, msg_key, room_id, sender, msg_type, sub_type, sent_ts,
+                               sort_seq, raw_json, updated_ms)
+         SELECT id, 'plain' || id, 'sparse', 'alice', 1, 0, 600 + id, 0, '{}', 0 FROM seq;
+         INSERT INTO article_refs (article_id, message_id, item_index, room_id)
+         VALUES (1, 1, 1, 'sparse'), (2, 1, 0, 'sparse'), (1, 2, 0, 'sparse'),
+                (1, 3, 0, 'sparse'), (3, 3, 1, 'sparse'), (1, 5, 0, 'sparse'),
+                (1, 6, 0, 'elsewhere'), (1, 7, 0, 'elsewhere');",
+    )?;
+
+    for (sender, expected) in [
+        (None, vec![3, 2, 1, 4, 7]),
+        (Some("alice"), vec![3, 1, 7]),
+        (Some("self"), vec![2]),
+        (Some("other"), vec![3, 1, 4, 7]),
+        (Some("unknown"), vec![]),
+    ] {
+        let mut cursor = None;
+        let mut ids = Vec::new();
+        loop {
+            let page = db.list_room_media("sparse", "link", cursor.as_deref(), 2, sender, true)?;
+            if cursor.is_none() {
+                assert_eq!(page.total, Some(expected.len()));
+            } else {
+                assert_eq!(page.total, None);
+            }
+            for item in page.items {
+                if item.message_id == 1 {
+                    assert_eq!(item.article_id, Some(2));
+                } else if item.message_id == 7 {
+                    assert!(item.article_id.is_none());
+                }
+                ids.push(item.message_id);
+            }
+            assert!(ids.len() <= expected.len(), "duplicate or excluded message");
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(ids, expected);
+    }
+    Ok(())
+}
+
 mod sysmsg_tests {
     use super::*;
 
