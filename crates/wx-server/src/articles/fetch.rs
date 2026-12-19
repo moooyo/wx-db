@@ -1,6 +1,6 @@
 //! Polite, allowlisted offline HTTP fetcher for observed official-account articles.
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap},
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
@@ -184,6 +184,10 @@ fn looks_like_svg(bytes: &[u8]) -> bool {
         return head.windows(4).any(|w| w.eq_ignore_ascii_case(b"<svg"));
     }
     false
+}
+
+pub(crate) fn strip_url_fragment(url: &str) -> &str {
+    url.split('#').next().unwrap_or(url)
 }
 
 pub(crate) fn is_unsigned_long_wechat_url(raw_url: &str) -> bool {
@@ -899,10 +903,17 @@ async fn fetch_one(
                     .map_err(|_| FetchOneError::Transient)?,
             };
 
-            // Deduplicate image URLs within this article so repeated (including failing) URLs
-            // are fetched at most once. Skip decorative SVG URLs (mmbiz_svg / mmecoa_svg).
-            let mut seen_urls: HashSet<String> = HashSet::new();
-            let mut missing_urls: Vec<String> = Vec::new();
+            // Deduplicate image URLs by fragment-stripped base URL so WeChat's `#imgIndex=N`
+            // suffixes on repeated icons only trigger one HTTP request and reuse the blob hash
+            // across every matching slot. Skip decorative SVG URLs (mmbiz_svg / mmecoa_svg).
+            let mut base_to_sha: HashMap<String, String> = HashMap::new();
+            for (saved_url, sha) in &assets {
+                base_to_sha
+                    .entry(strip_url_fragment(saved_url).to_string())
+                    .or_insert_with(|| sha.clone());
+            }
+            let mut group_idx: HashMap<String, usize> = HashMap::new();
+            let mut missing_groups: Vec<(String, Vec<String>)> = Vec::new();
             for img in &doc.images {
                 let Some(url) = img.url.as_deref() else {
                     continue;
@@ -910,17 +921,29 @@ async fn fetch_one(
                 if extract::is_svg_image_url(url) || assets.contains_key(url) {
                     continue;
                 }
-                if seen_urls.insert(url.to_string()) {
-                    missing_urls.push(url.to_string());
+                let base = strip_url_fragment(url);
+                if let Some(sha) = base_to_sha.get(base) {
+                    assets.insert(url.to_string(), sha.clone());
+                    continue;
+                }
+                if let Some(&idx) = group_idx.get(base) {
+                    let raw_urls = &mut missing_groups[idx].1;
+                    if !raw_urls.iter().any(|u| u == url) {
+                        raw_urls.push(url.to_string());
+                    }
+                } else {
+                    let idx = missing_groups.len();
+                    group_idx.insert(base.to_string(), idx);
+                    missing_groups.push((base.to_string(), vec![url.to_string()]));
                 }
             }
 
             let mut missing_any = false;
-            for url in missing_urls {
+            for (base_url, raw_urls) in missing_groups {
                 match http
                     .fetch(
                         RequestKind::Image,
-                        &url,
+                        &base_url,
                         MAX_IMAGE_BYTES,
                         policy.image_timeout,
                         downloads,
@@ -931,7 +954,9 @@ async fn fetch_one(
                         let sha = stage_blob(paths, tracker, image.bytes)
                             .await
                             .map_err(|_| FetchOneError::Transient)?;
-                        assets.insert(url, sha);
+                        for raw_url in raw_urls {
+                            assets.insert(raw_url, sha.clone());
+                        }
                     }
                     Ok(image) if looks_like_svg(&image.bytes) => {
                         // Never store or serve raw SVG from `/blob/`; skip decorative SVG responses

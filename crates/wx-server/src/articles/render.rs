@@ -300,6 +300,12 @@ fn render_document_with_stats(
         .iter()
         .map(|im| (im.slot.as_str(), im.url.as_deref()))
         .collect();
+    let mut assets_by_base: BTreeMap<&str, &str> = BTreeMap::new();
+    for (url, sha) in assets {
+        assets_by_base
+            .entry(super::fetch::strip_url_fragment(url))
+            .or_insert(sha.as_str());
+    }
 
     let estimated_cap: usize = doc
         .nodes
@@ -349,7 +355,12 @@ fn render_document_with_stats(
                     .slot
                     .as_deref()
                     .and_then(|s| img_by_slot.get(s).copied().flatten())
-                    .and_then(|u| assets.get(u))
+                    .and_then(|u| {
+                        assets
+                            .get(u)
+                            .map(String::as_str)
+                            .or_else(|| assets_by_base.get(super::fetch::strip_url_fragment(u)).copied())
+                    })
                     .filter(|h| objects::validate_sha256(h).is_ok());
                 out.push_str("<figure>");
                 if let Some(hash) = sha {

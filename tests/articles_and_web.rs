@@ -2289,6 +2289,8 @@ async fn article_fetcher_skips_svg_extracts_cgi_data_and_retries_intermittent_ve
     let verify_flaky_srv = Arc::clone(&verify_flaky);
     let svg_requests = Arc::new(AtomicUsize::new(0));
     let svg_requests_srv = Arc::clone(&svg_requests);
+    let real_img_requests = Arc::new(AtomicUsize::new(0));
+    let real_img_requests_srv = Arc::clone(&real_img_requests);
     let base_holder: Arc<std::sync::OnceLock<String>> = Arc::new(std::sync::OnceLock::new());
     let base_for_srv = Arc::clone(&base_holder);
 
@@ -2308,7 +2310,8 @@ async fn article_fetcher_skips_svg_extracts_cgi_data_and_retries_intermittent_ve
                                      <p>正文内容</p>
                                      <img data-src="{b}/mmbiz_svg/icon/640?wx_fmt=svg">
                                      <img data-src="{b}/img-surprise-svg.png">
-                                     <img data-src="{b}/img-real.png">
+                                     <img data-src="{b}/img-real.png#imgIndex=0">
+                                     <img data-src="{b}/img-real.png#imgIndex=1">
                                    </div></div></body></html>"#
                             ),
                         )
@@ -2411,7 +2414,13 @@ async fn article_fetcher_skips_svg_extracts_cgi_data_and_retries_intermittent_ve
         )
         .route(
             "/img-real.png",
-            get(|| async { ([(header::CONTENT_TYPE, "image/png")], minimal_png()) }),
+            get(move || {
+                let hits = Arc::clone(&real_img_requests_srv);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    ([(header::CONTENT_TYPE, "image/png")], minimal_png())
+                }
+            }),
         );
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -2515,8 +2524,10 @@ async fn article_fetcher_skips_svg_extracts_cgi_data_and_retries_intermittent_ve
     assert_eq!(r1.attempted, 2);
     assert_eq!(r1.completed, 2);
     assert_eq!(r1.partial, 0);
-    // Decorative `/mmbiz_svg/` URL was never requested over HTTP.
+    // Decorative `/mmbiz_svg/` URL was never requested over HTTP, and `#imgIndex=0/1`
+    // duplicates in article-svg only issued one image HTTP request (+1 for article-gallery-cgi).
     assert_eq!(svg_requests.load(Ordering::SeqCst), 0);
+    assert_eq!(real_img_requests.load(Ordering::SeqCst), 2);
 
     let db = ArchiveDb::open_readonly(root)?;
     let svg_id: i64 = db.conn().query_row(
@@ -2526,7 +2537,8 @@ async fn article_fetcher_skips_svg_extracts_cgi_data_and_retries_intermittent_ve
     )?;
     let rendered_svg = render::render_offline(&db, svg_id)?;
     assert_eq!(rendered_svg.capture_state, "complete");
-    assert_eq!(rendered_svg.asset_count, 1);
+    assert_eq!(rendered_svg.asset_count, 2);
+    assert_eq!(rendered_svg.safe_html.matches("/blob/").count(), 2);
 
     let cgi_id: i64 = db.conn().query_row(
         "SELECT id FROM articles WHERE canonical_key = 'mp:fix:cgi8:1'",
