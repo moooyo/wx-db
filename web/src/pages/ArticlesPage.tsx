@@ -380,13 +380,26 @@ export function ArticlesPage({
                       ? `正文被拦截：${formatFailureReason(detail.failure_reason)}`
                       : '正文被拦截，可导入 .mhtml 补全'}
                   </span>
-                  <button
-                    type="button"
-                    class="btn btn-primary btn-sm press"
-                    onClick={() => fileRef.current?.click()}
-                  >
-                    导入 .mhtml
-                  </button>
+                  <div style={{ display: 'flex', gap: '8px', flexShrink: 0 }}>
+                    {detail.failure_reason !== 'unsigned_url' && (
+                      <button
+                        type="button"
+                        class="btn btn-secondary btn-sm press"
+                        disabled={Boolean(queuedIds[detail.id]) || refetchMut.loading}
+                        onClick={() => void refetchMut.mutate(detail.id).catch(() => {})}
+                      >
+                        <RefreshCw size={13} aria-hidden="true" />
+                        {queuedIds[detail.id] ? '已加入队列' : '重新抓取'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      class="btn btn-primary btn-sm press"
+                      onClick={() => fileRef.current?.click()}
+                    >
+                      导入 .mhtml
+                    </button>
+                  </div>
                 </div>
               )}
 
