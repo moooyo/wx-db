@@ -23,6 +23,7 @@ export interface ChatTimelineHandle {
 
 export interface ChatTimelineProps {
   roomId: string;
+  isGroup: boolean;
   aroundId: string | null;
   senderFilterHandle: string | null;
   messages: WebMessageRow[];
@@ -117,6 +118,7 @@ function scrollElementToCenter(
  */
 export function ChatTimeline({
   roomId,
+  isGroup,
   aroundId,
   senderFilterHandle,
   messages,
@@ -734,6 +736,7 @@ export function ChatTimeline({
                   <MessageBubble
                     message={m}
                     roomId={roomId}
+                    isGroup={isGroup}
                     showDivider={dividers[idx]}
                     riseDelay={riseDelay}
                     isFlashing={flashId === m.id}

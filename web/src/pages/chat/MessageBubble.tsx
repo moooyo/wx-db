@@ -15,6 +15,7 @@ import { RichMessageBody } from '../../components/RichMessages';
 export interface MessageBubbleProps {
   message: WebMessageRow;
   roomId: string;
+  isGroup: boolean;
   showDivider: boolean;
   riseDelay: number | null;
   isFlashing: boolean;
@@ -36,6 +37,7 @@ export interface MessageBubbleProps {
 export const MessageBubble = memo(function MessageBubble({
   message: m,
   roomId,
+  isGroup,
   showDivider,
   riseDelay,
   isFlashing,
@@ -80,7 +82,7 @@ export const MessageBubble = memo(function MessageBubble({
 
           <div class="msg-body">
             <div class="msg-head">
-              {!m.outgoing && <span class="msg-sender">{m.sender_name}</span>}
+              {isGroup && !m.outgoing && <span class="msg-sender">{m.sender_name}</span>}
               <span class="msg-ts">{fmtTime(m.sent_ts)}</span>
               {m.recalled && <KindChip kind="recalled" />}
             </div>

@@ -238,8 +238,8 @@
     --ink: #F5F5F7;
     --ink-2: #E5E5EA;
     --ink-3: #AEAEB2;
-    --muted: rgba(235, 235, 245, .66);
-    --subtle: rgba(235, 235, 245, .48);
+    --muted: rgba(235, 235, 245, .68);
+    --subtle: rgba(235, 235, 245, .55);
     --faint: rgba(235, 235, 245, .28);
 
     --line: rgba(255, 255, 255, .12);

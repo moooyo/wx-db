@@ -298,6 +298,11 @@ export function fmtMonthKey(ts: number): string {
   return `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, '0')}`;
 }
 
+export function isGroupRoomId(roomId: string | null | undefined): boolean {
+  if (!roomId) return false;
+  return roomId.endsWith('@chatroom') || roomId.endsWith('@im.chatroom');
+}
+
 export function fmtDuration(ms: number | null | undefined): string {
   if (!ms || ms <= 0) return '0:00';
   const totalSec = Math.round(ms / 1000);

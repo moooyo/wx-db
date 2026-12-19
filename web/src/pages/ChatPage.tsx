@@ -1,7 +1,7 @@
 import type { JSX } from 'preact';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { MessageSquare } from 'lucide-preact';
-import { apiJson, apiPost, navigate } from '../lib/api';
+import { apiJson, apiPost, isGroupRoomId, navigate } from '../lib/api';
 import { queryClient, useQuery } from '../lib/query';
 import type {
   AnchorRect,
@@ -552,6 +552,7 @@ export function ChatPage({
 
             <ChatTimeline
               roomId={roomId}
+              isGroup={activeKind === 'group' || isGroupRoomId(roomId)}
               aroundId={aroundId}
               senderFilterHandle={senderFilter?.handle ?? null}
               messages={messages}
