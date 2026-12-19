@@ -305,7 +305,8 @@ impl ArchiveDb {
         Ok(out)
     }
 
-    /// Reset a non-deleted article back to `pending` so the scheduled/CLI fetcher retries it (B-12).
+    /// Reset a non-deleted article back to `pending` and clear any prior retry/backoff state
+    /// so the scheduled/CLI fetcher retries it cleanly (B-12).
     pub fn queue_article_refetch(&mut self, article_id: i64) -> Result<bool> {
         let state: Option<String> = self
             .conn
@@ -322,10 +323,16 @@ impl ArchiveDb {
             bail!("deleted articles cannot be refetched");
         }
         let now = now_ms();
-        self.conn.execute(
+        let tx = self.conn.transaction()?;
+        tx.execute(
             "UPDATE articles SET capture_state = 'pending', updated_ms = ?2 WHERE id = ?1",
             params![article_id, now],
         )?;
+        tx.execute(
+            "DELETE FROM article_fetch_state WHERE article_id = ?1",
+            [article_id],
+        )?;
+        tx.commit()?;
         Ok(true)
     }
 

@@ -20,6 +20,7 @@ use crate::articles::fetch::{ArticleRequestGate, FetchSelection, SCHEDULED_CAPTU
 const MIN_ARTICLE_CAPTURE_INTERVAL: Duration = Duration::from_secs(60);
 const FETCH_ARTICLES_JOB: &str = "fetch-articles";
 const REFILL_ARTICLE_IMAGES_JOB: &str = "refill-article-images";
+const MAX_MANUAL_ARTICLE_QUEUE: usize = 128;
 
 #[derive(Debug, Clone, Default, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -71,6 +72,8 @@ impl Drop for MaintenanceJobGuard {
 pub(super) struct MaintenanceRegistry {
     jobs: Arc<Mutex<HashMap<String, MaintenanceJobState>>>,
     article_requests: Arc<ArticleRequestGate>,
+    manual_articles: Mutex<std::collections::VecDeque<i64>>,
+    manual_article_notify: tokio::sync::Notify,
 }
 
 impl MaintenanceRegistry {
@@ -90,6 +93,35 @@ impl MaintenanceRegistry {
         Self {
             jobs: Arc::new(Mutex::new(map)),
             ..Self::default()
+        }
+    }
+
+    pub(super) fn enqueue_manual_article(&self, article_id: i64) {
+        let mut q = self
+            .manual_articles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !q.contains(&article_id) && q.len() < MAX_MANUAL_ARTICLE_QUEUE {
+            q.push_back(article_id);
+        }
+        drop(q);
+        self.manual_article_notify.notify_one();
+    }
+
+    fn pop_manual_article(&self) -> Option<i64> {
+        self.manual_articles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+    }
+
+    fn requeue_manual_article_front(&self, article_id: i64) {
+        let mut q = self
+            .manual_articles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !q.contains(&article_id) {
+            q.push_front(article_id);
         }
     }
 
@@ -330,25 +362,53 @@ pub(super) fn spawn_background_maintenance(
                 if *shutdown.borrow() {
                     break;
                 }
+                let mut scheduled_due = false;
                 tokio::select! {
                     _ = shutdown.changed() => break,
-                    _ = tokio::time::sleep_until(next) => {}
+                    _ = tokio::time::sleep_until(next) => { scheduled_due = true; }
+                    _ = st.maintenance.manual_article_notify.notified() => {}
                 }
                 if *shutdown.borrow() {
                     break;
                 }
-                // Base each round on the actual tick, not on a backlog of missed ticks.
-                next = tokio::time::Instant::now() + period;
-                if let Some(job_guard) = st.maintenance.try_start(FETCH_ARTICLES_JOB) {
-                    let (changed, err) =
-                        match run_fetch_articles_job(&st, FetchSelection::ScheduledCapture).await {
-                            Ok(rep) => report_article_round("article-capture", rep),
-                            Err(e) => (false, Some(format!("article capture: {e:#}"))),
+                // Drain owner-queued manual refetches first (works for any article age,
+                // including historical articles outside the 30-day scheduled capture window).
+                while let Some(article_id) = st.maintenance.pop_manual_article() {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                    if let Some(job_guard) = st.maintenance.try_start(FETCH_ARTICLES_JOB) {
+                        let (changed, err) = match run_fetch_articles_job(
+                            &st,
+                            FetchSelection::SingleArticle(article_id),
+                        )
+                        .await
+                        {
+                            Ok(rep) => report_article_round("article-manual", rep),
+                            Err(e) => (false, Some(format!("article manual refetch: {e:#}"))),
                         };
-                    MaintenanceRegistry::finish(&st, job_guard, changed, err).await;
-                    let now = tokio::time::Instant::now();
-                    if next <= now {
-                        next = now + period;
+                        MaintenanceRegistry::finish(&st, job_guard, changed, err).await;
+                    } else {
+                        st.maintenance.requeue_manual_article_front(article_id);
+                        break;
+                    }
+                }
+                if scheduled_due && !*shutdown.borrow() {
+                    // Base each round on the actual tick, not on a backlog of missed ticks.
+                    next = tokio::time::Instant::now() + period;
+                    if let Some(job_guard) = st.maintenance.try_start(FETCH_ARTICLES_JOB) {
+                        let (changed, err) =
+                            match run_fetch_articles_job(&st, FetchSelection::ScheduledCapture)
+                                .await
+                            {
+                                Ok(rep) => report_article_round("article-capture", rep),
+                                Err(e) => (false, Some(format!("article capture: {e:#}"))),
+                            };
+                        MaintenanceRegistry::finish(&st, job_guard, changed, err).await;
+                        let now = tokio::time::Instant::now();
+                        if next <= now {
+                            next = now + period;
+                        }
                     }
                 }
             }

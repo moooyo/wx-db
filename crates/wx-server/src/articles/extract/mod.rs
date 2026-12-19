@@ -243,9 +243,12 @@ pub fn extract(raw: &[u8]) -> Result<Document> {
     if scan.challenge_evidence.is_none()
         && scan.notice_text.is_none()
         && scan.body.is_none()
-        && cgi_data::detect_verify_script(html_str)
     {
-        scan.challenge_evidence = Some(ChallengeEvidence::VerificationScript);
+        if cgi_data::detect_verify_script(html_str) {
+            scan.challenge_evidence = Some(ChallengeEvidence::VerificationScript);
+        } else if cgi_data::detect_private_shell(html_str) {
+            scan.wechat_shell = true;
+        }
     }
 
     let blocked_by_notice = scan.challenge_evidence.is_some() || scan.notice_text.is_some();

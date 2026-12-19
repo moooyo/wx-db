@@ -26,6 +26,15 @@ pub(super) fn detect_verify_script(html: &str) -> bool {
         || html.contains("seajs.use(\"secitptpage/template/verify.js\")")
 }
 
+/// Detects WeChat's Vite SPA private/restricted article shell (`res.wx.qq.com/mmbizappmsg/.../assets/private*.js`),
+/// which never serves public static article content and should not be retried repeatedly.
+pub(super) fn detect_private_shell(html: &str) -> bool {
+    html.contains("res.wx.qq.com/mmbizappmsg/")
+        && (html.contains("/assets/private.")
+            || html.contains("/assets/private_vite_entry.")
+            || html.contains("/assets/private-legacy."))
+}
+
 #[derive(Default)]
 struct CgiDataFields {
     item_show_type: Option<u32>,

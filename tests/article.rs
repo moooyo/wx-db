@@ -728,4 +728,24 @@ fn svg_interactive_layout_extracts_raster_images_and_foreignobject_without_split
     );
 }
 
+#[test]
+fn vite_private_article_shell_is_classified_as_unsupported_template() {
+    let private_html = br#"<!DOCTYPE html>
+<html>
+<head>
+  <link rel="stylesheet" href="//res.wx.qq.com/mmbizappmsg/zh_CN/htmledition/js/assets/private_vite_entry.abc123.css">
+  <script type="module" crossorigin src="//res.wx.qq.com/mmbizappmsg/zh_CN/htmledition/js/assets/private.abc123.js"></script>
+</head>
+<body>
+  <script>window.cgiData = { nick_name: "Demo", is_black_user: "0" * 1 };</script>
+</body>
+</html>"#;
+    let doc = extract(private_html).unwrap();
+    assert_eq!(doc.kind, DocumentKind::UnsupportedTemplate);
+    assert_eq!(doc.completeness, Completeness::Unsupported);
+    assert!(doc.nodes.is_empty());
+    assert!(doc.gaps.iter().any(|g| g.kind == GapKind::UnsupportedTemplate));
+}
+
+
 

@@ -1037,6 +1037,48 @@ mod selection_tests {
     }
 
     #[test]
+    fn queue_article_refetch_clears_fetch_state_and_single_article_selects_older_rows() -> Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(tmp.path(), "test")?;
+        let now_ms = crate::db::now_ms();
+        let old_pub = (now_ms / 1000) - 90 * 24 * 60 * 60;
+        db.conn().execute(
+            "INSERT INTO articles (id, canonical_key, publisher_id, canonical_url,
+                                    published_ts, capture_state, updated_ms)
+             VALUES (42, 'test:42', 'pub', 'https://mp.weixin.qq.com/s/old-slug', ?1, 'failed', ?2)",
+            rusqlite::params![old_pub, now_ms],
+        )?;
+        db.conn().execute(
+            "INSERT INTO article_fetch_state (article_id, attempts, next_retry_ms)
+             VALUES (42, 6, ?1)",
+            [now_ms + 86_400_000],
+        )?;
+
+        assert!(db.queue_article_refetch(42)?);
+        let state: String = db
+            .conn()
+            .query_row("SELECT capture_state FROM articles WHERE id = 42", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(state, "pending");
+        let fs_cnt: i64 = db.conn().query_row(
+            "SELECT COUNT(*) FROM article_fetch_state WHERE article_id = 42",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(fs_cnt, 0);
+
+        // ScheduledCapture still ignores >30d articles, while SingleArticle selects it directly.
+        assert!(query_pending_rows(&db, 10, FetchSelection::ScheduledCapture)?.is_empty());
+        let rows = query_pending_rows(&db, 1, FetchSelection::SingleArticle(42))?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, 42);
+        assert_eq!(rows[0].attempts, 0);
+        Ok(())
+    }
+
+    #[test]
     fn unsigned_long_wechat_urls_are_detected_and_skipped_by_scheduled_capture() -> Result<()> {
         assert!(is_unsigned_long_wechat_url(
             "https://mp.weixin.qq.com/s?__biz=MzA=&mid=1&idx=1&sn=abc"

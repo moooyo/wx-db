@@ -226,7 +226,11 @@ pub(in crate::web) async fn api_article_refetch(
         .run(move |db| db.queue_article_refetch(id))
         .await;
     match res {
-        Ok(queued) => Json(serde_json::json!({ "queued": queued })).into_response(),
+        Ok(queued) => {
+            st.after_write(false).await;
+            st.maintenance.enqueue_manual_article(id);
+            Json(serde_json::json!({ "queued": queued })).into_response()
+        }
         Err(e) => err_resp(e),
     }
 }
