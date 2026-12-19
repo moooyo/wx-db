@@ -74,7 +74,7 @@
   height: 42px;
   border-radius: 14px;
   background: linear-gradient(160deg, #1E1E1C 0%, #0E0E0D 100%);
-  color: var(--paper);
+  color: #FFFFFF;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -83,6 +83,16 @@
   font-weight: 600;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .24), 0 8px 16px -8px rgba(17, 17, 16, .45);
   flex: 0 0 42px;
+}
+@media (prefers-color-scheme: dark) {
+  .rm-transfer-orb {
+    background: linear-gradient(160deg, #3A3A3E 0%, #2C2C30 100%);
+    color: #F5F5F7;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, .20),
+      inset 0 0 0 0.5px rgba(255, 255, 255, .14),
+      0 8px 16px -8px rgba(0, 0, 0, .60);
+  }
 }
 .rm-transfer-flow {
   display: flex;

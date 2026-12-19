@@ -80,9 +80,7 @@ export const MessageBubble = memo(function MessageBubble({
 
           <div class="msg-body">
             <div class="msg-head">
-              <span class={`msg-sender ${m.outgoing ? 'me' : ''}`}>
-                {m.outgoing ? '我' : m.sender_name}
-              </span>
+              {!m.outgoing && <span class="msg-sender">{m.sender_name}</span>}
               <span class="msg-ts">{fmtTime(m.sent_ts)}</span>
               {m.recalled && <KindChip kind="recalled" />}
             </div>

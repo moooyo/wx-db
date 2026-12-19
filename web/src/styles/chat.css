@@ -351,7 +351,6 @@
   flex-direction: row-reverse;
 }
 .msg-sender { font-size: var(--fs-small); font-weight: 600; color: var(--ink); }
-.msg-sender.me { color: var(--sys-green); }
 .msg-ts { font-family: var(--font-mono); font-size: var(--fs-micro); color: var(--subtle); }
 .msg-text {
   font-size: var(--fs-body);
@@ -437,12 +436,12 @@
     background: transparent;
     box-shadow: none;
     padding: 0;
-    top: 4px;
+    top: 2px;
     right: 6px;
   }
   .msg-tools .icon-btn {
-    width: 26px;
-    height: 26px;
+    width: 24px;
+    height: 24px;
   }
   .msg-row.outgoing .msg-tools {
     right: auto;
