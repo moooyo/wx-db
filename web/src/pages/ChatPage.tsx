@@ -373,10 +373,24 @@ export function ChatPage({
     }
   };
 
-  const openRoom = useCallback((rid: string, around: number | null = null) => {
-    setSenderFilter(null);
-    navigate(`/chat/${encodeURIComponent(rid)}${around ? `?around=${around}` : ''}`);
-  }, []);
+  const openRoom = useCallback(
+    (rid: string, around: number | null = null) => {
+      setSenderFilter(null);
+      if (
+        around != null &&
+        rid === roomId &&
+        aroundId != null &&
+        String(around) === aroundId &&
+        timelineHandleRef.current?.scrollToMessage(around)
+      ) {
+        setFlashId(null);
+        requestAnimationFrame(() => setFlashId(around));
+        return;
+      }
+      navigate(`/chat/${encodeURIComponent(rid)}${around ? `?around=${around}` : ''}`);
+    },
+    [roomId, aroundId]
+  );
 
   const toggleRoomPin = async (
     targetRoom: Pick<RoomSummary, 'room_id' | 'pinned_ts'> & Partial<RoomSummary>,

@@ -90,6 +90,25 @@ function findIndexAtOffset(offsets: number[], targetY: number): number {
   return lo;
 }
 
+function scrollElementToCenter(
+  scroller: HTMLElement,
+  target: HTMLElement,
+  behavior: ScrollBehavior
+): number {
+  const scrollerRect = scroller.getBoundingClientRect();
+  const targetRect = target.getBoundingClientRect();
+  const targetTopInScroller = targetRect.top - scrollerRect.top + scroller.scrollTop;
+  const desiredTop = targetTopInScroller - (scroller.clientHeight - targetRect.height) / 2;
+  const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  const clamped = Math.max(0, Math.min(maxTop, desiredTop));
+  if (behavior === 'smooth') {
+    scroller.scrollTo({ top: clamped, behavior: 'smooth' });
+  } else {
+    scroller.scrollTop = clamped;
+  }
+  return scroller.scrollTop;
+}
+
 /**
  * Dynamic-height windowed virtualized chat timeline.
  * Keeps mounted DOM nodes bounded when hundreds/thousands of messages are loaded,
@@ -128,12 +147,17 @@ export function ChatTimeline({
   const initialBottomRef = useRef(false);
   const pinBottomRef = useRef(false);
   const pendingAroundRef = useRef<number | null>(null);
+  const pinTargetRef = useRef<number | null>(null);
+  const pendingVirtualTargetRef = useRef<number | null>(null);
   const lastBottomScrollRef = useRef(0);
+  const lastPinScrollRef = useRef(0);
+  const suppressLoadUntilRef = useRef(0);
   const prependAnchorRef = useRef<{
     prevScrollHeight: number;
     prevScrollTop: number;
     anchorMsgId: number | null;
     anchorOffsetTop: number;
+    hasAnchorOffset: boolean;
   } | null>(null);
 
   const [measureTick, setMeasureTick] = useState(0);
@@ -212,12 +236,17 @@ export function ChatTimeline({
   }, []);
 
   // Reset measured cache and scroll flags whenever the room/around/sender query changes.
-  useEffect(() => {
+  useLayoutEffect(() => {
     heightsRef.current.clear();
     prependAnchorRef.current = null;
-    initialBottomRef.current = !aroundId;
-    pinBottomRef.current = !aroundId;
-    pendingAroundRef.current = aroundId ? Number(aroundId) : null;
+    pendingVirtualTargetRef.current = null;
+    suppressLoadUntilRef.current = 0;
+    const anchor = aroundId ? Number(aroundId) : null;
+    const validAnchor = anchor != null && Number.isFinite(anchor) ? anchor : null;
+    initialBottomRef.current = validAnchor == null;
+    pinBottomRef.current = validAnchor == null;
+    pendingAroundRef.current = validAnchor;
+    pinTargetRef.current = validAnchor;
   }, [roomId, aroundId, senderFilterHandle]);
 
   // Shared ResizeObserver measuring all currently mounted message wrappers.
@@ -225,9 +254,10 @@ export function ChatTimeline({
     if (typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver((entries) => {
       const scroller = scrollerRef.current;
+      const scrollerTop = scroller ? scroller.getBoundingClientRect().top : 0;
       let changed = false;
       let aboveDelta = 0;
-      const curScrollTop = scroller?.scrollTop ?? 0;
+      const pinned = pinBottomRef.current || pinTargetRef.current != null;
 
       for (const entry of entries) {
         const el = entry.target as HTMLElement;
@@ -240,19 +270,15 @@ export function ChatTimeline({
         if (prevH !== nextH) {
           heightsRef.current.set(id, nextH);
           changed = true;
-          if (scroller && !pinBottomRef.current && prevH !== undefined) {
-            const idxAttr = el.dataset.msgIdx;
-            if (idxAttr !== undefined) {
-              const rowTop = layoutRef.current.offsets[Number(idxAttr)] ?? 0;
-              if (rowTop < curScrollTop) {
-                aboveDelta += nextH - prevH;
-              }
+          if (scroller && !pinned && prevH !== undefined) {
+            if (el.getBoundingClientRect().top < scrollerTop) {
+              aboveDelta += nextH - prevH;
             }
           }
         }
       }
 
-      if (aboveDelta !== 0 && scroller && !pinBottomRef.current) {
+      if (aboveDelta !== 0 && scroller && !pinned) {
         scroller.scrollTop += aboveDelta;
       }
       if (changed && measureRafRef.current == null) {
@@ -294,25 +320,32 @@ export function ChatTimeline({
 
   // Scroll to target message (virtualization-aware).
   const scrollToMessage = useCallback(
-    (targetId: number): boolean => {
+    (targetId: number, behavior: ScrollBehavior = 'smooth'): boolean => {
       const idx = messages.findIndex((m) => m.id === targetId);
       if (idx === -1) return false;
       pinBottomRef.current = false;
-      const existing = document.getElementById(`msg-${targetId}`);
-      if (existing) {
-        existing.scrollIntoView({ block: 'center', behavior: 'smooth' });
-        return true;
-      }
       const scroller = scrollerRef.current;
       if (!scroller) return false;
+      const existing = document.getElementById(`msg-${targetId}`);
+      if (existing) {
+        pendingVirtualTargetRef.current = null;
+        if (behavior === 'smooth') {
+          pinTargetRef.current = null;
+          suppressLoadUntilRef.current = performance.now() + 700;
+        }
+        lastPinScrollRef.current = scrollElementToCenter(scroller, existing, behavior);
+        return true;
+      }
       const targetOffset = layoutRef.current.offsets[idx] ?? 0;
       const viewH = scroller.clientHeight || 720;
+      if (behavior === 'smooth') {
+        pinTargetRef.current = null;
+      }
+      suppressLoadUntilRef.current = performance.now() + 700;
+      pendingVirtualTargetRef.current = targetId;
       scroller.scrollTop = Math.max(0, targetOffset - viewH * 0.42);
+      lastPinScrollRef.current = scroller.scrollTop;
       setWindowRange(computeWindowForScroll(scroller.scrollTop, viewH, messages.length));
-      requestAnimationFrame(() => {
-        const mounted = document.getElementById(`msg-${targetId}`);
-        mounted?.scrollIntoView({ block: 'center', behavior: 'auto' });
-      });
       return true;
     },
     [messages, computeWindowForScroll]
@@ -321,20 +354,26 @@ export function ChatTimeline({
   // Expose imperative actions to ChatPage.
   useEffect(() => {
     handleRef.current = {
-      scrollToMessage,
+      scrollToMessage: (targetId: number) => scrollToMessage(targetId, 'smooth'),
       preparePrependAnchor: () => {
         const el = scrollerRef.current;
         if (!el) return;
         const firstVisible = messages[0]?.id ?? null;
+        const anchorEl =
+          firstVisible != null ? document.getElementById(`msg-${firstVisible}`) : null;
         prependAnchorRef.current = {
           prevScrollHeight: el.scrollHeight,
           prevScrollTop: el.scrollTop,
           anchorMsgId: firstVisible,
-          anchorOffsetTop: 0,
+          anchorOffsetTop: anchorEl
+            ? anchorEl.getBoundingClientRect().top - el.getBoundingClientRect().top
+            : 0,
+          hasAnchorOffset: Boolean(anchorEl),
         };
       },
       releaseBottomPin: () => {
         pinBottomRef.current = false;
+        pinTargetRef.current = null;
       },
     };
     return () => {
@@ -351,6 +390,24 @@ export function ChatTimeline({
       const snap = prependAnchorRef.current;
       prependAnchorRef.current = null;
       pinBottomRef.current = false;
+      pinTargetRef.current = null;
+
+      const anchorEl =
+        snap.hasAnchorOffset && snap.anchorMsgId != null
+          ? document.getElementById(`msg-${snap.anchorMsgId}`)
+          : null;
+      if (anchorEl) {
+        const nextOffsetTop =
+          anchorEl.getBoundingClientRect().top - el.getBoundingClientRect().top;
+        el.scrollTop += nextOffsetTop - snap.anchorOffsetTop;
+        if (messages.length > VIRTUAL_THRESHOLD) {
+          setMeasureTick((t) => t + 1);
+          setWindowRange(
+            computeWindowForScroll(el.scrollTop, el.clientHeight || 720, messages.length)
+          );
+        }
+        return;
+      }
 
       if (messages.length > VIRTUAL_THRESHOLD && snap.anchorMsgId != null) {
         const newIdx = messages.findIndex((m) => m.id === snap.anchorMsgId);
@@ -371,7 +428,9 @@ export function ChatTimeline({
     if (pendingAroundRef.current != null && messages.length > 0) {
       const targetId = pendingAroundRef.current;
       pendingAroundRef.current = null;
-      scrollToMessage(targetId);
+      if (!scrollToMessage(targetId, 'auto')) {
+        pinTargetRef.current = null;
+      }
       return;
     }
 
@@ -391,6 +450,72 @@ export function ChatTimeline({
       syncWindow();
     }
   }, [messages, loadingMsgs, computeWindowForScroll, scrollTimelineToBottom, scrollToMessage, syncWindow]);
+
+  // Complete virtualized jump-to-message once the target row is mounted into the window.
+  useLayoutEffect(() => {
+    const targetId = pendingVirtualTargetRef.current;
+    if (targetId == null) return;
+    const scroller = scrollerRef.current;
+    const mounted = document.getElementById(`msg-${targetId}`);
+    if (!scroller || !mounted) return;
+    pendingVirtualTargetRef.current = null;
+    lastPinScrollRef.current = scrollElementToCenter(scroller, mounted, 'auto');
+    syncWindow();
+  }, [windowRange, messages, syncWindow]);
+
+  // Keep aroundId anchor centered while lazy images/media settle.
+  useEffect(() => {
+    if (!roomId || loadingMsgs || !aroundId || messages.length === 0) return;
+    const scroller = scrollerRef.current;
+    const inner = innerRef.current;
+    if (!scroller || !inner) return;
+
+    const keepTargetCentered = () => {
+      const targetId = pinTargetRef.current;
+      if (targetId == null) return;
+      const targetEl = document.getElementById(`msg-${targetId}`);
+      if (!targetEl) return;
+      lastPinScrollRef.current = scrollElementToCenter(scroller, targetEl, 'auto');
+    };
+    const releasePin = () => {
+      pinTargetRef.current = null;
+      suppressLoadUntilRef.current = 0;
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.key === 'ArrowUp' ||
+        e.key === 'ArrowDown' ||
+        e.key === 'PageUp' ||
+        e.key === 'PageDown' ||
+        e.key === 'Home' ||
+        e.key === 'End' ||
+        e.key === ' '
+      ) {
+        releasePin();
+      }
+    };
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(keepTargetCentered);
+      ro.observe(inner);
+      ro.observe(scroller);
+    }
+    scroller.addEventListener('load', keepTargetCentered, true);
+    scroller.addEventListener('wheel', releasePin, { passive: true });
+    scroller.addEventListener('touchstart', releasePin, { passive: true });
+    window.addEventListener('keydown', onKeyDown);
+
+    const settleTimer = setTimeout(releasePin, 3000);
+    return () => {
+      clearTimeout(settleTimer);
+      ro?.disconnect();
+      scroller.removeEventListener('load', keepTargetCentered, true);
+      scroller.removeEventListener('wheel', releasePin);
+      scroller.removeEventListener('touchstart', releasePin);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [roomId, aroundId, senderFilterHandle, loadingMsgs, messages.length]);
 
   // Keep timeline pinned to the bottom while initial lazy images/media settle.
   useEffect(() => {
@@ -456,6 +581,7 @@ export function ChatTimeline({
   const handleToggleOcr = useCallback(
     (key: string) => {
       pinBottomRef.current = false;
+      pinTargetRef.current = null;
       onToggleOcr(key);
     },
     [onToggleOcr]
@@ -479,6 +605,15 @@ export function ChatTimeline({
         return;
       }
     }
+    if (pinTargetRef.current != null) {
+      if (Math.abs(el.scrollTop - lastPinScrollRef.current) > 8) {
+        pinTargetRef.current = null;
+      } else {
+        lastPinScrollRef.current = el.scrollTop;
+        return;
+      }
+    }
+    if (performance.now() < suppressLoadUntilRef.current) return;
     if (el.scrollTop < 120) onLoadOlder();
     if (hasNewer && el.scrollHeight - el.scrollTop - el.clientHeight < 120) onLoadNewer();
   };
@@ -499,7 +634,17 @@ export function ChatTimeline({
       : 0;
 
   return (
-    <div ref={scrollerRef} class="timeline-scroll" onScroll={handleScroll}>
+    <div
+      ref={scrollerRef}
+      class="timeline-scroll"
+      onScroll={handleScroll}
+      onWheel={() => {
+        suppressLoadUntilRef.current = 0;
+      }}
+      onTouchStart={() => {
+        suppressLoadUntilRef.current = 0;
+      }}
+    >
       <div ref={innerRef} class="timeline-inner">
         {loadingOlder && (
           <div
@@ -524,7 +669,7 @@ export function ChatTimeline({
               const idx = renderStart + offset;
               const tailIdx = messages.length - 1 - idx;
               const riseDelay =
-                !virtualActive && tailIdx < 10 ? (9 - Math.min(9, tailIdx)) * 50 : null;
+                !virtualActive && !aroundId && tailIdx < 10 ? (9 - Math.min(9, tailIdx)) * 50 : null;
               return (
                 <div
                   key={m.id}

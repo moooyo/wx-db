@@ -33,13 +33,29 @@ export function StickerCard({ sha256, alt }: { sha256: string; alt: string }) {
   );
 }
 
+function fitMessageImageBox(
+  width: number | null | undefined,
+  height: number | null | undefined
+): { width?: number; height?: number } {
+  if (!width || !height || width <= 0 || height <= 0) return {};
+  const scale = Math.min(1, 320 / width, 260 / height);
+  return {
+    width: Math.max(1, Math.round(width * scale)),
+    height: Math.max(1, Math.round(height * scale)),
+  };
+}
+
 export function LivePhotoCard({
   imageSha,
   liveVideoSha,
+  width,
+  height,
   onOpenLightbox,
 }: {
   imageSha: string;
   liveVideoSha: string | null;
+  width?: number | null;
+  height?: number | null;
   onOpenLightbox: () => void;
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -77,6 +93,8 @@ export function LivePhotoCard({
     setWithSound(false);
   };
 
+  const imgBox = fitMessageImageBox(width, height);
+
   return (
     <div
       class={`rm-live-wrap ${liveActive ? 'playing' : ''}`}
@@ -87,7 +105,13 @@ export function LivePhotoCard({
         className={`msg-img-card rm-live-card ${liveActive ? 'playing' : ''}`}
         onClick={onOpenLightbox}
       >
-        <img src={blobUrl(imageSha, { thumb: 480 })} alt="实况照片" loading="lazy" />
+        <img
+          src={blobUrl(imageSha, { thumb: 480 })}
+          alt="实况照片"
+          loading="lazy"
+          width={imgBox.width}
+          height={imgBox.height}
+        />
         {liveVideoSha && (
           <video
             ref={videoRef}
@@ -160,6 +184,7 @@ export function MessageAttachments({
         if (a.role === 'image') {
           const sha = a.blob_sha256 || a.thumb_sha256;
           const pairedLiveSha = liveVideo?.blob_sha256 || null;
+          const imgBox = fitMessageImageBox(a.width, a.height);
           return (
             <div key={a.slot} class="msg-img-wrap">
               {sha ? (
@@ -167,6 +192,8 @@ export function MessageAttachments({
                   <LivePhotoCard
                     imageSha={sha}
                     liveVideoSha={pairedLiveSha}
+                    width={a.width}
+                    height={a.height}
                     onOpenLightbox={() =>
                       onOpenLightbox({
                         sha256: a.blob_sha256 || sha,
@@ -189,7 +216,13 @@ export function MessageAttachments({
                       })
                     }
                   >
-                    <img src={blobUrl(sha, { thumb: 480 })} alt="图片" loading="lazy" />
+                    <img
+                      src={blobUrl(sha, { thumb: 480 })}
+                      alt="图片"
+                      loading="lazy"
+                      width={imgBox.width}
+                      height={imgBox.height}
+                    />
                   </SheenCard>
                 )
               ) : (
