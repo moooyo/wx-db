@@ -56,7 +56,7 @@ function estimateRowHeight(m: WebMessageRow, showDivider: boolean): number {
     (m.msg_type === 49 && m.sub_type === 62);
   if (isSystem) return h + 32;
 
-  h += 58;
+  h += 70;
   if (m.reply_preview) h += 36;
   if (m.sticker_sha256) h += 116;
   else if (m.forwarded_json) h += 126;
@@ -64,8 +64,8 @@ function estimateRowHeight(m: WebMessageRow, showDivider: boolean): number {
   else if (m.rich?.kind === 'location' || m.rich?.kind === 'link_card') h += 130;
   else if (m.articles && m.articles.length > 0) h += 112 + (m.articles.length - 1) * 44;
   else if (m.text) {
-    const lines = Math.max(1, Math.min(12, m.text.split('\n').length + Math.floor(m.text.length / 44)));
-    h += Math.max(0, lines - 1) * 23;
+    const lines = Math.max(1, Math.min(12, m.text.split('\n').length + Math.floor(m.text.length / 32)));
+    h += Math.max(0, lines - 1) * 24;
   }
 
   for (const a of m.attachments || []) {

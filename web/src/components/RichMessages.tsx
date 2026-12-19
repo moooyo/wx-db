@@ -170,7 +170,9 @@ export function RichMessageBody({
 
     // 14. Plain text (with frosted veil when recalled)
     if (m.text) {
-      return <div class={`msg-text ${m.recalled ? 'rm-recalled-veil' : ''}`}>{m.text}</div>;
+      return (
+        <div class={`msg-text msg-bubble ${m.recalled ? 'rm-recalled-veil' : ''}`}>{m.text}</div>
+      );
     }
     return null;
   };

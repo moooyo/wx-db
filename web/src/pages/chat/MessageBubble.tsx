@@ -64,9 +64,9 @@ export const MessageBubble = memo(function MessageBubble({
       ) : (
         <div
           id={`msg-${m.id}`}
-          class={`msg-row ${riseDelay != null ? 'rise' : ''} ${m.recalled ? 'recalled' : ''} ${
-            isFlashing ? 'flash' : ''
-          }`}
+          class={`msg-row ${m.outgoing ? 'outgoing' : 'incoming'} ${riseDelay != null ? 'rise' : ''} ${
+            m.recalled ? 'recalled' : ''
+          } ${isFlashing ? 'flash' : ''}`}
           style={riseDelay != null ? { animationDelay: `${riseDelay}ms` } : undefined}
         >
           <button

@@ -93,6 +93,15 @@
   /* Semantic Apple System Green (positive / synced / income) */
   --sys-green: #248A3D;
 
+  /* Chat message bubbles (WeChat-inspired left/right distinction) */
+  --bubble-in-bg: #F2F2F7;
+  --bubble-in-fg: #1D1D1F;
+  --bubble-ctx-in-bg: #F2F2F7;
+  --bubble-out-bg: #95EC69;
+  --bubble-out-fg: #111D12;
+  --bubble-out-mark-bg: rgba(255, 255, 255, .60);
+  --bubble-out-mark-fg: #0B190D;
+
   /* Accent: Vermilion (red packets only) */
   --vermilion: #D93829;
   --vermilion-soft: rgba(255, 59, 48, .10);
@@ -264,6 +273,13 @@
     --mark: rgba(10, 132, 255, .30);
 
     --sys-green: #30D158;
+    --bubble-in-bg: #262629;
+    --bubble-in-fg: #F5F5F7;
+    --bubble-ctx-in-bg: #323236;
+    --bubble-out-bg: #3EB575;
+    --bubble-out-fg: #0B1910;
+    --bubble-out-mark-bg: rgba(255, 255, 255, .36);
+    --bubble-out-mark-fg: #07140C;
     --vermilion: #FF6961;
     --vermilion-soft: rgba(255, 69, 58, .18);
 

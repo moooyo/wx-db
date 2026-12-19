@@ -1,7 +1,7 @@
 import { ExternalLink } from 'lucide-preact';
 import { fmtFullDateTime, fmtShortDate, navigate } from '../../lib/api';
 import type { ContextDrawerState, SameImageDrawerState } from '../../lib/ui-types';
-import { EmptyState, HighlightText, LoadingState } from '../../components/Motion';
+import { Avatar, EmptyState, HighlightText, KindChip, LoadingState } from '../../components/Motion';
 import { Drawer } from '../../components/Overlays';
 
 export interface SearchDrawersProps {
@@ -44,39 +44,52 @@ export function SearchDrawers({
           {!ctxDrawer.rows ? (
             <LoadingState />
           ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+            <div class="ctx-msg-list">
               {ctxDrawer.rows.map((m) => {
                 const isTarget = m.id === ctxDrawer.hit.id;
+                const isSystem =
+                  m.msg_type === 10000 ||
+                  m.msg_type === 10002 ||
+                  (m.msg_type === 49 && m.sub_type === 62);
+                if (isSystem) {
+                  return (
+                    <div
+                      key={m.id}
+                      class={`msg-row system ${isTarget ? 'ctx-target flash' : ''}`}
+                    >
+                      {m.text}
+                    </div>
+                  );
+                }
+                const bodyText = m.text || '[媒体消息]';
                 return (
                   <div
                     key={m.id}
-                    class={isTarget ? 'flash' : ''}
-                    style={{
-                      padding: '10px 12px',
-                      borderRadius: '12px',
-                      background: isTarget ? 'var(--jade-tint)' : 'var(--paper)',
-                    }}
+                    class={`msg-row ctx-msg-row ${m.outgoing ? 'outgoing' : 'incoming'} ${
+                      m.recalled ? 'recalled' : ''
+                    } ${isTarget ? 'ctx-target flash' : ''}`}
                   >
-                    <div
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        marginBottom: '3px',
-                      }}
-                    >
-                      <strong style={{ fontSize: 'var(--fs-meta)' }}>
-                        {m.outgoing ? '我' : m.sender_name}
-                      </strong>
-                      <span class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
-                        {fmtShortDate(m.sent_ts)}
-                      </span>
-                    </div>
-                    <div class="msg-text" style={{ fontSize: 'var(--fs-small)' }}>
-                      {isTarget ? (
-                        <HighlightText text={m.text} query={urlQ} />
-                      ) : (
-                        m.text || '[媒体消息]'
-                      )}
+                    <Avatar
+                      id={m.sender}
+                      name={m.sender_name}
+                      sha256={m.sender_avatar}
+                      size={30}
+                    />
+                    <div class="msg-body">
+                      <div class="msg-head">
+                        <span class={`msg-sender ${m.outgoing ? 'me' : ''}`}>
+                          {m.outgoing ? '我' : m.sender_name}
+                        </span>
+                        <span class="msg-ts">{fmtShortDate(m.sent_ts)}</span>
+                        {m.recalled && <KindChip kind="recalled" />}
+                      </div>
+                      <div class={`msg-text msg-bubble ${m.recalled ? 'rm-recalled-veil' : ''}`}>
+                        {isTarget ? (
+                          <HighlightText text={bodyText} query={urlQ} />
+                        ) : (
+                          bodyText
+                        )}
+                      </div>
                     </div>
                   </div>
                 );
