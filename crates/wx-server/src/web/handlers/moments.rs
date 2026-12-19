@@ -108,6 +108,10 @@ pub(super) fn enrich_moment(
 #[derive(Deserialize)]
 pub(in crate::web) struct MomentParams {
     before_ts: Option<i64>,
+    before_id: Option<i64>,
+    after_ts: Option<i64>,
+    after_id: Option<i64>,
+    around: Option<i64>,
     limit: Option<usize>,
 }
 
@@ -116,8 +120,16 @@ pub(in crate::web) async fn api_moments(
     AxumQuery(p): AxumQuery<MomentParams>,
 ) -> Response {
     run_read(st, move |st, db| {
+        let lim = p.limit.unwrap_or(40).clamp(1, 200);
         let res = (|| -> Result<Vec<WebMomentRow>> {
-            let rows = db.list_moments(p.before_ts, p.limit.unwrap_or(40).clamp(1, 200))?;
+            let rows = if let Some(around_id) = p.around {
+                let half = (lim / 2).max(1);
+                db.moment_context(around_id, half, half)?
+            } else if let (Some(ts), Some(id)) = (p.after_ts, p.after_id) {
+                db.list_moments_after((ts, id), lim)?
+            } else {
+                db.list_moments_before(p.before_ts, p.before_id, lim)?
+            };
             let cmap = st.cached_contact_display_map(db);
             Ok(rows
                 .into_iter()

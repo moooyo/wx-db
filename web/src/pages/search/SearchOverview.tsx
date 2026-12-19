@@ -248,7 +248,7 @@ export function SearchOverview({
                 key={m.id}
                 type="button"
                 class="suggest-row"
-                onClick={() => navigate('/moments')}
+                onClick={() => navigate(`/moments?around=${m.id}`)}
               >
                 <span class="truncate">
                   {m.author_name}：{m.text}

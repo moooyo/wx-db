@@ -3089,4 +3089,37 @@ mod sysmsg_tests {
         assert_eq!(res.facets.kind.get("file"), Some(&1));
         Ok(())
     }
+
+    #[test]
+    fn moment_context_and_bidirectional_keyset_pagination() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = ArchiveDb::init(tmp.path(), "personal")?;
+
+        // Insert 7 moments including two with equal posted_ts to verify (posted_ts, id) tie-breaking.
+        let timestamps = [100, 200, 300, 300, 400, 500, 600];
+        let mut ids = Vec::new();
+        for (i, ts) in timestamps.iter().enumerate() {
+            db.conn.execute(
+                "INSERT INTO moments (tid, author, posted_ts, text, raw_xml, updated_ms)
+                 VALUES (?1, 'wxid_a', ?2, ?3, '<xml/>', 1)",
+                params![format!("tid_{i}"), ts, format!("moment {i}")],
+            )?;
+            ids.push(db.conn.last_insert_rowid());
+        }
+
+        // Newest-first order is ids[6], ids[5], ids[4], ids[3], ids[2], ids[1], ids[0].
+        let ctx = db.moment_context(ids[3], 2, 2)?;
+        let ctx_ids: Vec<i64> = ctx.iter().map(|m| m.id).collect();
+        assert_eq!(ctx_ids, vec![ids[5], ids[4], ids[3], ids[2], ids[1]]);
+
+        let newer = db.list_moments_after((500, ids[5]), 10)?;
+        assert_eq!(newer.iter().map(|m| m.id).collect::<Vec<_>>(), vec![ids[6]]);
+
+        let older = db.list_moments_before(Some(200), Some(ids[1]), 10)?;
+        assert_eq!(older.iter().map(|m| m.id).collect::<Vec<_>>(), vec![ids[0]]);
+
+        // Missing moment ID returns an error.
+        assert!(db.moment_context(999_999, 2, 2).is_err());
+        Ok(())
+    }
 }

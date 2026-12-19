@@ -473,8 +473,12 @@ impl ArchiveDb {
         Ok(())
     }
 
-    pub fn list_moments(&self, before_ts: Option<i64>, limit: usize) -> Result<Vec<MomentRow>> {
-        let sql = if before_ts.is_some() {
+    fn query_moments_sql<P: rusqlite::Params>(
+        &self,
+        clause: &str,
+        params: P,
+    ) -> Result<Vec<MomentRow>> {
+        let sql = format!(
             "SELECT m.id, m.tid, m.author,
                     COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author) AS author_name,
                     c.avatar_sha256, m.posted_ts, m.text, m.location, m.link_title, m.link_url,
@@ -483,27 +487,10 @@ impl ArchiveDb {
                      WHERE entity_kind = 'moment' AND entity_id = m.id)
              FROM moments m
              LEFT JOIN contacts c ON c.handle = m.author
-             WHERE m.posted_ts < ?1
-             ORDER BY m.posted_ts DESC, m.id DESC
-             LIMIT ?2"
-        } else {
-            "SELECT m.id, m.tid, m.author,
-                    COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author) AS author_name,
-                    c.avatar_sha256, m.posted_ts, m.text, m.location, m.link_title, m.link_url,
-                    m.media_json, m.likes_json, m.comments_json, m.note,
-                    (SELECT NULLIF(json_group_array(tag ORDER BY tag), '[]') FROM entity_tags
-                     WHERE entity_kind = 'moment' AND entity_id = m.id)
-             FROM moments m
-             LEFT JOIN contacts c ON c.handle = m.author
-             ORDER BY m.posted_ts DESC, m.id DESC
-             LIMIT ?1"
-        };
-        let mut stmt = self.conn.prepare(sql)?;
-        let mut rows = if let Some(ts) = before_ts {
-            stmt.query(params![ts, limit as i64])?
-        } else {
-            stmt.query(params![limit as i64])?
-        };
+             {clause}"
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let mut rows = stmt.query(params)?;
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
             out.push(MomentRow {
@@ -525,6 +512,84 @@ impl ArchiveDb {
             });
         }
         Ok(out)
+    }
+
+    pub fn list_moments(&self, before_ts: Option<i64>, limit: usize) -> Result<Vec<MomentRow>> {
+        self.list_moments_before(before_ts, None, limit)
+    }
+
+    /// List moments in newest-first `(posted_ts DESC, id DESC)` order before an optional keyset cursor.
+    pub fn list_moments_before(
+        &self,
+        before_ts: Option<i64>,
+        before_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<MomentRow>> {
+        match (before_ts, before_id) {
+            (Some(ts), Some(id)) => self.query_moments_sql(
+                "WHERE (m.posted_ts, m.id) < (?1, ?2)
+                 ORDER BY m.posted_ts DESC, m.id DESC
+                 LIMIT ?3",
+                params![ts, id, limit as i64],
+            ),
+            (Some(ts), None) => self.query_moments_sql(
+                "WHERE m.posted_ts < ?1
+                 ORDER BY m.posted_ts DESC, m.id DESC
+                 LIMIT ?2",
+                params![ts, limit as i64],
+            ),
+            (None, _) => self.query_moments_sql(
+                "ORDER BY m.posted_ts DESC, m.id DESC
+                 LIMIT ?1",
+                params![limit as i64],
+            ),
+        }
+    }
+
+    /// Forward keyset pagination for loading newer moments above an `around` anchor, returned newest-first.
+    pub fn list_moments_after(
+        &self,
+        after_ts_id: (i64, i64),
+        limit: usize,
+    ) -> Result<Vec<MomentRow>> {
+        let (ts, id) = after_ts_id;
+        let mut rows = self.query_moments_sql(
+            "WHERE (m.posted_ts, m.id) > (?1, ?2)
+             ORDER BY m.posted_ts ASC, m.id ASC
+             LIMIT ?3",
+            params![ts, id, limit as i64],
+        )?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    /// Fetch moments context around `moment_id` (up to `newer` newer and `older` older), returned newest-first.
+    pub fn moment_context(
+        &self,
+        moment_id: i64,
+        newer: usize,
+        older: usize,
+    ) -> Result<Vec<MomentRow>> {
+        let anchor: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT posted_ts FROM moments WHERE id = ?1",
+                [moment_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(posted_ts) = anchor else {
+            bail!("moment {moment_id} not found");
+        };
+
+        let mut newer_rows = self.list_moments_after((posted_ts, moment_id), newer)?;
+        let center = self.query_moments_sql("WHERE m.id = ?1", [moment_id])?;
+        let older_rows =
+            self.list_moments_before(Some(posted_ts), Some(moment_id), older)?;
+
+        newer_rows.extend(center);
+        newer_rows.extend(older_rows);
+        Ok(newer_rows)
     }
 
     pub fn transfers_fingerprint(&self) -> Result<(i64, i64)> {

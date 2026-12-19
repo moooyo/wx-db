@@ -196,7 +196,9 @@ export function App() {
           {route.page === 'search' && (
             <SearchPage params={loc.params} onOpenLightbox={setLightbox} showToast={showToast} />
           )}
-          {route.page === 'moments' && <MomentsPage onOpenLightbox={setLightbox} />}
+          {route.page === 'moments' && (
+            <MomentsPage aroundId={loc.params.get('around')} onOpenLightbox={setLightbox} />
+          )}
           {route.page === 'articles' && (
             <ArticlesPage articleId={route.articleId} showToast={showToast} />
           )}

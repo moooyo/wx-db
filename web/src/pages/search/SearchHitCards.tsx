@@ -484,17 +484,23 @@ export function SearchScopeResults({
     return (
       <>
         {momRes.hits.map((m) => (
-          <div key={m.id} class="card moment-card">
-            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px' }}>
-              <strong>{m.author_name}</strong>
+          <button
+            key={m.id}
+            type="button"
+            class="card moment-card press"
+            style={{ width: '100%', textAlign: 'left', border: 0, cursor: 'pointer', display: 'block' }}
+            onClick={() => navigate(`/moments?around=${m.id}`)}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', marginBottom: '6px' }}>
+              <strong style={{ color: 'var(--ink)' }}>{m.author_name}</strong>
               <span class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
-                {fmtFullDateTime(m.posted_ts)}
+                {fmtFullDateTime(m.posted_ts)} · 定位 →
               </span>
             </div>
             <div class="msg-text">
               <HighlightText text={m.text} query={urlQ} />
             </div>
-          </div>
+          </button>
         ))}
         <InfiniteScrollFooter
           hasMore={Boolean(momRes.next_cursor)}

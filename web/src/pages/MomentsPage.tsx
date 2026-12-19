@@ -1,5 +1,5 @@
 import type { JSX } from 'preact';
-import { useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import {
   Bell,
   ArrowUp,
@@ -9,12 +9,14 @@ import {
   MessageCircle,
   Aperture,
   Play,
+  RotateCcw,
 } from 'lucide-preact';
 import {
   apiJson,
   blobUrl,
   fmtFullDateTime,
   fmtShortDate,
+  navigate,
   parseJsonSafe,
   safeHttpUrl,
 } from '../lib/api';
@@ -36,31 +38,316 @@ import {
 import { Drawer } from '../components/Overlays';
 
 const MOMENTS_PAGE_SIZE = 30;
+const MOMENTS_CONTEXT_HALF = Math.max(1, Math.floor(MOMENTS_PAGE_SIZE / 2));
+
+function scrollMomentToCenter(scroller: HTMLElement, target: HTMLElement): number {
+  const scrollerRect = scroller.getBoundingClientRect();
+  const targetRect = target.getBoundingClientRect();
+  const targetTopInScroller = targetRect.top - scrollerRect.top + scroller.scrollTop;
+  const desiredTop = targetTopInScroller - (scroller.clientHeight - targetRect.height) / 2;
+  const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  scroller.scrollTop = Math.max(0, Math.min(maxTop, desiredTop));
+  return scroller.scrollTop;
+}
 
 export function MomentsPage({
+  aroundId = null,
   onOpenLightbox,
 }: {
+  aroundId?: string | null;
   onOpenLightbox: (media: LightboxMedia) => void;
 }) {
+  const parsedAround = aroundId ? Number(aroundId) : null;
+  const anchorId = parsedAround != null && Number.isFinite(parsedAround) ? parsedAround : null;
+  const isContextMode = anchorId != null;
+
   const [notifOpen, setNotifOpen] = useState(false);
   const [showTop, setShowTop] = useState(false);
-  const scrollRef = useRef<HTMLDivElement>(null);
+  const [ctxItems, setCtxItems] = useState<WebMomentRow[]>([]);
+  const [ctxLoading, setCtxLoading] = useState(isContextMode);
+  const [ctxError, setCtxError] = useState(false);
+  const [hasNewer, setHasNewer] = useState(false);
+  const [hasOlder, setHasOlder] = useState(false);
+  const [loadingNewer, setLoadingNewer] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [olderError, setOlderError] = useState(false);
+  const [flashId, setFlashId] = useState<number | null>(null);
 
-  const momentsQuery = useInfiniteQuery<WebMomentRow[], WebMomentRow, number>({
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const innerRef = useRef<HTMLDivElement>(null);
+  const ctxGenRef = useRef(0);
+  const newerAbortRef = useRef<AbortController | null>(null);
+  const olderAbortRef = useRef<AbortController | null>(null);
+  const loadingNewerRef = useRef(false);
+  const loadingOlderRef = useRef(false);
+  const pendingAroundRef = useRef<number | null>(null);
+  const pinTargetRef = useRef<number | null>(null);
+  const lastPinScrollRef = useRef(0);
+  const prependAnchorRef = useRef<{ anchorId: number; anchorOffsetTop: number } | null>(null);
+
+  const momentsQuery = useInfiniteQuery<WebMomentRow[], WebMomentRow, { ts: number; id: number }>({
     key: `/api/moments?limit=${MOMENTS_PAGE_SIZE}`,
-    fetchPage: (beforeTs, signal) =>
+    enabled: !isContextMode,
+    fetchPage: (cursor, signal) =>
       apiJson<WebMomentRow[]>(
-        beforeTs == null
+        cursor == null
           ? `/api/moments?limit=${MOMENTS_PAGE_SIZE}`
-          : `/api/moments?before_ts=${beforeTs}&limit=${MOMENTS_PAGE_SIZE}`,
+          : `/api/moments?before_ts=${cursor.ts}&before_id=${cursor.id}&limit=${MOMENTS_PAGE_SIZE}`,
         { signal }
       ),
     getItems: (page) => page || [],
-    getNextCursor: (page) =>
-      page && page.length >= MOMENTS_PAGE_SIZE ? page[page.length - 1].posted_ts : null,
+    getNextCursor: (page) => {
+      if (!page || page.length < MOMENTS_PAGE_SIZE) return null;
+      const last = page[page.length - 1];
+      return { ts: last.posted_ts, id: last.id };
+    },
     getItemKey: (m) => m.id,
     staleTimeMs: 30_000,
   });
+
+  // Load context window whenever `?around=<id>` changes.
+  useEffect(() => {
+    const gen = ++ctxGenRef.current;
+    newerAbortRef.current?.abort();
+    newerAbortRef.current = null;
+    olderAbortRef.current?.abort();
+    olderAbortRef.current = null;
+    loadingNewerRef.current = false;
+    loadingOlderRef.current = false;
+    prependAnchorRef.current = null;
+    setLoadingNewer(false);
+    setLoadingOlder(false);
+    setOlderError(false);
+
+    if (anchorId == null) {
+      pendingAroundRef.current = null;
+      pinTargetRef.current = null;
+      setCtxItems([]);
+      setCtxLoading(false);
+      setCtxError(false);
+      setHasNewer(false);
+      setHasOlder(false);
+      setFlashId(null);
+      if (scrollRef.current) scrollRef.current.scrollTop = 0;
+      return;
+    }
+
+    pendingAroundRef.current = anchorId;
+    pinTargetRef.current = anchorId;
+    const ctrl = new AbortController();
+    setCtxLoading(true);
+    setCtxError(false);
+    setCtxItems([]);
+    setHasNewer(false);
+    setHasOlder(false);
+
+    apiJson<WebMomentRow[]>(`/api/moments?around=${anchorId}&limit=${MOMENTS_PAGE_SIZE}`, {
+      signal: ctrl.signal,
+    })
+      .then((rows) => {
+        if (ctrl.signal.aborted || gen !== ctxGenRef.current) return;
+        const list = rows || [];
+        const anchorIdx = list.findIndex((m) => m.id === anchorId);
+        setFlashId(anchorId);
+        setCtxItems(list);
+        if (anchorIdx >= 0) {
+          setHasNewer(anchorIdx >= MOMENTS_CONTEXT_HALF);
+          setHasOlder(list.length - 1 - anchorIdx >= MOMENTS_CONTEXT_HALF);
+        } else {
+          setHasNewer(list.length >= MOMENTS_CONTEXT_HALF);
+          setHasOlder(list.length >= MOMENTS_CONTEXT_HALF);
+        }
+        setCtxLoading(false);
+      })
+      .catch(() => {
+        if (ctrl.signal.aborted || gen !== ctxGenRef.current) return;
+        pendingAroundRef.current = null;
+        pinTargetRef.current = null;
+        setCtxItems([]);
+        setCtxError(true);
+        setCtxLoading(false);
+      });
+
+    return () => {
+      ctrl.abort();
+      newerAbortRef.current?.abort();
+      newerAbortRef.current = null;
+      olderAbortRef.current?.abort();
+      olderAbortRef.current = null;
+    };
+  }, [anchorId]);
+
+  // Center the target moment synchronously before paint, or preserve scroll anchor after prepending newer items.
+  useLayoutEffect(() => {
+    const scroller = scrollRef.current;
+    if (!scroller || !isContextMode || ctxLoading) return;
+
+    if (prependAnchorRef.current) {
+      const snap = prependAnchorRef.current;
+      prependAnchorRef.current = null;
+      const anchorEl = document.getElementById(`moment-${snap.anchorId}`);
+      if (anchorEl) {
+        const nextTop = anchorEl.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+        scroller.scrollTop += nextTop - snap.anchorOffsetTop;
+      }
+      return;
+    }
+
+    if (pendingAroundRef.current != null && ctxItems.length > 0) {
+      const targetId = pendingAroundRef.current;
+      pendingAroundRef.current = null;
+      const targetEl = document.getElementById(`moment-${targetId}`);
+      if (targetEl) {
+        lastPinScrollRef.current = scrollMomentToCenter(scroller, targetEl);
+      } else {
+        pinTargetRef.current = null;
+      }
+    }
+  }, [ctxItems, ctxLoading, isContextMode]);
+
+  // Keep target moment centered while lazy images settle; release immediately on user scroll.
+  useEffect(() => {
+    if (!isContextMode || ctxLoading || ctxItems.length === 0) return;
+    const scroller = scrollRef.current;
+    const inner = innerRef.current;
+    if (!scroller || !inner) return;
+
+    const keepTargetCentered = () => {
+      const targetId = pinTargetRef.current;
+      if (targetId == null) return;
+      const targetEl = document.getElementById(`moment-${targetId}`);
+      if (!targetEl) return;
+      lastPinScrollRef.current = scrollMomentToCenter(scroller, targetEl);
+    };
+    const releasePin = () => {
+      pinTargetRef.current = null;
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.key === 'ArrowUp' ||
+        e.key === 'ArrowDown' ||
+        e.key === 'PageUp' ||
+        e.key === 'PageDown' ||
+        e.key === 'Home' ||
+        e.key === 'End' ||
+        e.key === ' '
+      ) {
+        releasePin();
+      }
+    };
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(keepTargetCentered);
+      ro.observe(inner);
+      ro.observe(scroller);
+    }
+    scroller.addEventListener('load', keepTargetCentered, true);
+    scroller.addEventListener('wheel', releasePin, { passive: true });
+    scroller.addEventListener('touchstart', releasePin, { passive: true });
+    window.addEventListener('keydown', onKeyDown);
+
+    const settleTimer = setTimeout(releasePin, 3000);
+    return () => {
+      clearTimeout(settleTimer);
+      ro?.disconnect();
+      scroller.removeEventListener('load', keepTargetCentered, true);
+      scroller.removeEventListener('wheel', releasePin);
+      scroller.removeEventListener('touchstart', releasePin);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isContextMode, anchorId, ctxLoading, ctxItems.length]);
+
+  const loadNewerCtx = async () => {
+    if (!isContextMode || loadingNewerRef.current || !hasNewer || ctxItems.length === 0) return;
+    pinTargetRef.current = null;
+    const gen = ctxGenRef.current;
+    const first = ctxItems[0];
+    newerAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    newerAbortRef.current = ctrl;
+    loadingNewerRef.current = true;
+    setLoadingNewer(true);
+    try {
+      const newer = await apiJson<WebMomentRow[]>(
+        `/api/moments?after_ts=${first.posted_ts}&after_id=${first.id}&limit=${MOMENTS_PAGE_SIZE}`,
+        { signal: ctrl.signal }
+      );
+      if (ctrl.signal.aborted || gen !== ctxGenRef.current) return;
+      if (!newer || newer.length === 0) {
+        setHasNewer(false);
+      } else {
+        const scroller = scrollRef.current;
+        const anchorEl = document.getElementById(`moment-${first.id}`);
+        if (scroller && anchorEl) {
+          prependAnchorRef.current = {
+            anchorId: first.id,
+            anchorOffsetTop:
+              anchorEl.getBoundingClientRect().top - scroller.getBoundingClientRect().top,
+          };
+        }
+        setCtxItems((prev) => {
+          const seen = new Set(prev.map((m) => m.id));
+          const fresh = newer.filter((m) => !seen.has(m.id));
+          return fresh.length ? [...fresh, ...prev] : prev;
+        });
+        if (newer.length < MOMENTS_PAGE_SIZE) setHasNewer(false);
+      }
+    } catch {
+      // ignore aborted or transient error; user can retry via button
+    } finally {
+      if (newerAbortRef.current === ctrl) newerAbortRef.current = null;
+      if (gen === ctxGenRef.current) {
+        loadingNewerRef.current = false;
+        setLoadingNewer(false);
+      }
+    }
+  };
+
+  const loadOlderCtx = async () => {
+    if (
+      !isContextMode ||
+      pinTargetRef.current != null ||
+      loadingOlderRef.current ||
+      !hasOlder ||
+      ctxItems.length === 0
+    ) {
+      return;
+    }
+    const gen = ctxGenRef.current;
+    const last = ctxItems[ctxItems.length - 1];
+    olderAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    olderAbortRef.current = ctrl;
+    loadingOlderRef.current = true;
+    setLoadingOlder(true);
+    setOlderError(false);
+    try {
+      const older = await apiJson<WebMomentRow[]>(
+        `/api/moments?before_ts=${last.posted_ts}&before_id=${last.id}&limit=${MOMENTS_PAGE_SIZE}`,
+        { signal: ctrl.signal }
+      );
+      if (ctrl.signal.aborted || gen !== ctxGenRef.current) return;
+      if (!older || older.length === 0) {
+        setHasOlder(false);
+      } else {
+        setCtxItems((prev) => {
+          const seen = new Set(prev.map((m) => m.id));
+          const fresh = older.filter((m) => !seen.has(m.id));
+          return fresh.length ? [...prev, ...fresh] : prev;
+        });
+        if (older.length < MOMENTS_PAGE_SIZE) setHasOlder(false);
+      }
+    } catch {
+      if (!ctrl.signal.aborted && gen === ctxGenRef.current) setOlderError(true);
+    } finally {
+      if (olderAbortRef.current === ctrl) olderAbortRef.current = null;
+      if (gen === ctxGenRef.current) {
+        loadingOlderRef.current = false;
+        setLoadingOlder(false);
+      }
+    }
+  };
 
   const notifCountUrl = '/api/moment-notifications?limit=0';
   const notifCountQuery = useQuery<Pick<MomentNotificationPage, 'total'>>(
@@ -88,13 +375,21 @@ export function MomentsPage({
     staleTimeMs: 30_000,
   });
 
-  const items = momentsQuery.items;
-  const loading = momentsQuery.loading && items.length === 0;
+  const items = isContextMode ? ctxItems : momentsQuery.items;
+  const loading = isContextMode ? ctxLoading : momentsQuery.loading && items.length === 0;
   const notifTotal = notifsQuery.firstPage?.total ?? notifCountQuery.data?.total ?? 0;
   const notifs = notifsQuery.items;
 
   const handleScroll = (e: JSX.TargetedUIEvent<HTMLDivElement>) => {
-    setShowTop(e.currentTarget.scrollTop > 480);
+    const el = e.currentTarget;
+    if (pinTargetRef.current != null) {
+      if (Math.abs(el.scrollTop - lastPinScrollRef.current) > 8) {
+        pinTargetRef.current = null;
+      } else {
+        lastPinScrollRef.current = el.scrollTop;
+      }
+    }
+    setShowTop(el.scrollTop > 480);
   };
 
   const grouped: Array<{ year: number | string; list: WebMomentRow[] }> = [];
@@ -109,23 +404,67 @@ export function MomentsPage({
   });
 
   return (
-    <div ref={scrollRef} class="page-scroll" onScroll={handleScroll}>
-      <div class="page-inner reading">
+    <div
+      ref={scrollRef}
+      class="page-scroll"
+      style={isContextMode ? { overflowAnchor: 'none' } : undefined}
+      onScroll={handleScroll}
+    >
+      <div ref={innerRef} class="page-inner reading">
         <div class="page-head">
           <h1 class="page-title">朋友圈</h1>
-          <button
-            type="button"
-            class="btn btn-secondary press"
-            onClick={() => setNotifOpen(true)}
-          >
-            <Bell size={15} aria-hidden="true" />
-            <span>赞与评论</span>
-            <span class="mono subtle">{notifTotal}</span>
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            {isContextMode && (
+              <button
+                type="button"
+                class="btn btn-secondary press"
+                onClick={() => navigate('/moments')}
+              >
+                <RotateCcw size={14} aria-hidden="true" />
+                <span>回到最新</span>
+              </button>
+            )}
+            <button
+              type="button"
+              class="btn btn-secondary press"
+              onClick={() => setNotifOpen(true)}
+            >
+              <Bell size={15} aria-hidden="true" />
+              <span>赞与评论</span>
+              <span class="mono subtle">{notifTotal}</span>
+            </button>
+          </div>
         </div>
+
+        {isContextMode && !loading && hasNewer && (
+          <div style={{ textAlign: 'center', marginBottom: '16px' }}>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm press"
+              disabled={loadingNewer}
+              onClick={() => void loadNewerCtx()}
+            >
+              {loadingNewer ? '正在载入更新的朋友圈…' : '载入更新的朋友圈'}
+            </button>
+          </div>
+        )}
 
         {loading ? (
           <LoadingState />
+        ) : ctxError ? (
+          <EmptyState
+            icon={Aperture}
+            text="未找到对应的朋友圈动态"
+            action={
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm press"
+                onClick={() => navigate('/moments')}
+              >
+                查看最新朋友圈
+              </button>
+            }
+          />
         ) : items.length === 0 ? (
           <EmptyState icon={Aperture} text="暂无朋友圈记录" />
         ) : (
@@ -153,11 +492,14 @@ export function MomentsPage({
                     : media.length === 2 || media.length === 4
                       ? 'two'
                       : '';
+                const useRise = !isContextMode && idx < 10;
+                const isFlashing = flashId === m.id;
                 return (
                   <article
                     key={m.id}
-                    class={`card moment-card ${idx < 10 ? 'rise' : ''}`}
-                    style={idx < 10 ? { animationDelay: `${idx * 30}ms` } : undefined}
+                    id={`moment-${m.id}`}
+                    class={`card moment-card ${useRise ? 'rise' : ''} ${isFlashing ? 'flash' : ''}`}
+                    style={useRise ? { animationDelay: `${idx * 30}ms` } : undefined}
                   >
                     <div
                       style={{
@@ -320,11 +662,11 @@ export function MomentsPage({
 
         {!loading && items.length > 0 && (
           <InfiniteScrollFooter
-            hasMore={momentsQuery.hasMore}
-            loading={momentsQuery.loadingMore}
-            error={Boolean(momentsQuery.moreError)}
+            hasMore={isContextMode ? hasOlder : momentsQuery.hasMore}
+            loading={isContextMode ? loadingOlder : momentsQuery.loadingMore}
+            error={isContextMode ? olderError : Boolean(momentsQuery.moreError)}
             cursor={items[items.length - 1]?.id}
-            onLoadMore={() => void momentsQuery.loadMore()}
+            onLoadMore={() => void (isContextMode ? loadOlderCtx() : momentsQuery.loadMore())}
             loadingText="载入更早的朋友圈…"
             endText="— 已到底部 —"
           />

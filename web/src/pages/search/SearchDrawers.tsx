@@ -108,6 +108,8 @@ export function SearchDrawers({
                     onCloseSameImg();
                     if (r.kind === 'message' && r.room_id) {
                       navigate(`/chat/${encodeURIComponent(r.room_id)}?around=${r.id}`);
+                    } else if (r.kind === 'moment' && r.id) {
+                      navigate(`/moments?around=${r.id}`);
                     } else {
                       navigate('/moments');
                     }
