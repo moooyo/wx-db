@@ -707,16 +707,32 @@ pub(super) struct FetchArticlesQuery {
     #[serde(flatten)]
     job: AdminJobQuery,
     partial_id: Option<String>,
+    article_id: Option<String>,
 }
 
 pub(super) async fn api_admin_fetch_articles(
     State(st): State<Arc<WebState>>,
     AxumQuery(q): AxumQuery<FetchArticlesQuery>,
 ) -> Response {
-    let (selection, job_name) = match q.partial_id.as_deref().map(str::parse::<i64>).transpose() {
-        Ok(Some(id)) => (FetchSelection::RefillArticle(id), REFILL_ARTICLE_IMAGES_JOB),
-        Ok(None) => (FetchSelection::Pending, FETCH_ARTICLES_JOB),
-        Err(_) => return (StatusCode::BAD_REQUEST, "invalid partial_id").into_response(),
+    if q.partial_id.is_some() && q.article_id.is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "cannot specify both partial_id and article_id",
+        )
+            .into_response();
+    }
+    let (selection, job_name) = if let Some(raw) = q.partial_id.as_deref() {
+        match raw.parse::<i64>() {
+            Ok(id) => (FetchSelection::RefillArticle(id), REFILL_ARTICLE_IMAGES_JOB),
+            Err(_) => return (StatusCode::BAD_REQUEST, "invalid partial_id").into_response(),
+        }
+    } else if let Some(raw) = q.article_id.as_deref() {
+        match raw.parse::<i64>() {
+            Ok(id) => (FetchSelection::SingleArticle(id), FETCH_ARTICLES_JOB),
+            Err(_) => return (StatusCode::BAD_REQUEST, "invalid article_id").into_response(),
+        }
+    } else {
+        (FetchSelection::Pending, FETCH_ARTICLES_JOB)
     };
     let Some(job_guard) = st.maintenance.try_start(job_name) else {
         return (StatusCode::CONFLICT, format!("{job_name} already running")).into_response();

@@ -526,7 +526,7 @@ fn cgi_data_new_picture_gallery_item_show_type_8_extracts_images_and_text() {
       nick_name: 'Photo Desk',
       author: 'Lin',
       title: 'Gallery Title',
-      content_noencode: 'First paragraph.\x0a\x0a{zwsp}\x0aSecond line with \x3ca class=\x22wx_topic_link\x22\x3e#TopicOne\x3c/a\x3e \x26amp; quote \x22hi\x22.',
+      content_noencode: 'First paragraph.\x0a\x0a{zwsp}\x0a\x26nbsp;\x0aSecond line with \x3ca class=\x22wx_topic_link\x22\x3e#TopicOne\x3c/a\x3e \x26amp; quote \x22hi\x22.',
       create_time: '2026-12-18 10:00',
       item_show_type: '8' * 1,
       picture_page_info_list: [

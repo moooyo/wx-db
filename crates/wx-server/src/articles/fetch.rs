@@ -217,6 +217,7 @@ pub enum FetchSelection {
     ScheduledCapture,
     RefillNext,
     RefillArticle(i64),
+    SingleArticle(i64),
 }
 
 impl FetchSelection {
@@ -301,6 +302,10 @@ fn query_pending_rows(
             "WHERE a.id = ?1 AND a.capture_state = 'partial' AND a.html_sha256 IS NOT NULL",
             vec![id],
         ),
+        FetchSelection::SingleArticle(id) => select(
+            "WHERE a.id = ?1 AND a.capture_state != 'complete'",
+            vec![id],
+        ),
     };
     let mut stmt = db.conn().prepare(&sql)?;
     let mut collected = stmt
@@ -347,6 +352,9 @@ where
         let rows = query_pending_rows(&ro, limit, selection)?;
         if matches!(selection, FetchSelection::RefillArticle(_)) && rows.is_empty() {
             anyhow::bail!("target article has no partial capture with archived HTML");
+        }
+        if matches!(selection, FetchSelection::SingleArticle(_)) && rows.is_empty() {
+            anyhow::bail!("target article not found or already complete");
         }
         Ok((paths, rows))
     })

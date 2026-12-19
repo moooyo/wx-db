@@ -145,8 +145,11 @@ fn emit_text_paragraphs(raw: &str, state: &mut State) -> usize {
     for line in raw.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
         let cleaned = strip_inline_html(line);
         let text = normalize_inline(&cleaned);
-        // Skip empty or zero-width-space-only separator lines common in WeChat posts.
-        if text.trim_matches(['\u{200b}', '\u{feff}', ' ']).is_empty() {
+        // Skip empty, NBSP-only, or zero-width-space-only separator lines common in WeChat posts.
+        if text
+            .chars()
+            .all(|c| c.is_whitespace() || matches!(c, '\u{200b}' | '\u{feff}'))
+        {
             continue;
         }
         if state.push_node(simple_node(NodeKind::Paragraph, text)).is_some() {

@@ -107,6 +107,24 @@
   line-height: 1.85;
   color: var(--ink-2);
 }
+.article-html figure {
+  margin: 16px 0;
+}
+.article-html figcaption {
+  margin-top: 6px;
+  font-size: 13px;
+  color: var(--muted);
+  text-align: center;
+}
+.article-html .missing-img {
+  padding: 14px 16px;
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+  background: var(--sunken);
+  color: var(--muted);
+  font-size: 13px;
+  text-align: center;
+}
 .article-html img { max-width: 100%; border-radius: 12px; margin: 12px 0; display: block; }
 .article-html blockquote {
   margin: 16px 0;
