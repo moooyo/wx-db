@@ -523,9 +523,9 @@ fn cgi_data_new_picture_gallery_item_show_type_8_extracts_images_and_text() {
     if (window.cgiDataNew) {{ console.log('guard'); }}
     window.cgiDataNew = {{
       base_resp: {{ ret: '0' * 1 }},
-      nick_name: 'Photo Desk',
+      nick_name: 'Photo &amp; Desk',
       author: 'Lin',
-      title: 'Gallery Title',
+      title: '&lt;Gallery&gt; Title &amp; More',
       content_noencode: 'First paragraph.\x0a\x0a{zwsp}\x0a\x26nbsp;\x0aSecond line with \x3ca class=\x22wx_topic_link\x22\x3e#TopicOne\x3c/a\x3e \x26amp; quote \x22hi\x22.',
       create_time: '2026-12-18 10:00',
       item_show_type: '8' * 1,
@@ -559,9 +559,9 @@ fn cgi_data_new_picture_gallery_item_show_type_8_extracts_images_and_text() {
         doc.hints.body_source.as_deref(),
         Some("cgiDataNew:picture_page")
     );
-    assert_eq!(doc.title.as_deref(), Some("Gallery Title"));
+    assert_eq!(doc.title.as_deref(), Some("<Gallery> Title & More"));
     let byline = doc.byline.as_ref().unwrap();
-    assert_eq!(byline.publisher.as_deref(), Some("Photo Desk"));
+    assert_eq!(byline.publisher.as_deref(), Some("Photo & Desk"));
     assert_eq!(byline.author.as_deref(), Some("Lin"));
     assert_eq!(byline.published_at.as_deref(), Some("2026-12-18 10:00"));
     assert_eq!(doc.images.len(), 2);

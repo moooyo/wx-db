@@ -69,21 +69,21 @@ pub(super) fn extract_cgi_data_new(
         scan.dom_title = fields
             .title
             .as_deref()
-            .map(normalize_inline)
+            .map(decode_metadata_field)
             .filter(|s| !s.is_empty());
     }
     if scan.byline.publisher.is_none() {
         scan.byline.publisher = fields
             .nick_name
             .as_deref()
-            .map(normalize_inline)
+            .map(decode_metadata_field)
             .filter(|s| !s.is_empty());
     }
     if scan.byline.author.is_none() {
         scan.byline.author = fields
             .author
             .as_deref()
-            .map(normalize_inline)
+            .map(decode_metadata_field)
             .filter(|s| !s.is_empty());
     }
     if scan.byline.published_at.is_none() {
@@ -175,6 +175,17 @@ fn emit_text_paragraphs(raw: &str, state: &mut State) -> usize {
         }
     }
     count
+}
+
+fn decode_metadata_field(raw: &str) -> String {
+    let decoded = if raw.contains('&') {
+        let escaped = raw.replace('<', "&lt;");
+        let frag = Html::parse_fragment(&escaped);
+        collect_plain_text(*frag.root_element(), 4096).unwrap_or_default()
+    } else {
+        raw.to_string()
+    };
+    normalize_inline(&decoded)
 }
 
 fn strip_inline_html(line: &str) -> String {
