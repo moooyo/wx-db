@@ -680,3 +680,52 @@ fn secitptpage_verify_script_is_classified_as_challenge_without_false_positives(
     assert!(!adoc.gaps.iter().any(|g| g.kind == GapKind::ChallengePage));
 }
 
+#[test]
+fn svg_interactive_layout_extracts_raster_images_and_foreignobject_without_splitting_icons() {
+    let html = wechat_page(
+        "",
+        r#"<div id="js_content">
+             <p>Inline <svg viewBox="0 0 10 10"><path d="M0 0h10v10z"/></svg> icon stays intact.</p>
+             <svg style="background-image: url(&quot;https://mmecoa.qpic.cn/mmecoa_jpg/bg1/0?wx_fmt=jpeg&quot;);">
+               <g><image href="https://mmbiz.qpic.cn/mmbiz_png/frame1/0?wx_fmt=png" width="1080" height="720"/></g>
+               <g><image href="https://mmbiz.qpic.cn/mmbiz_png/frame1/0?wx_fmt=png" width="1080" height="720"/></g>
+               <g><image href="https://mmbiz.qpic.cn/mmbiz_svg/deco/0?wx_fmt=svg"/></g>
+               <foreignObject width="1080" height="1000">
+                 <p>Embedded foreignObject caption</p>
+                 <img data-src="https://mmecoa.qpic.cn/mmecoa_jpg/fo1/0?wx_fmt=jpeg" alt="FO Pic">
+               </foreignObject>
+             </svg>
+           </div>"#,
+    );
+
+    let doc = extract(&html).unwrap();
+    assert_eq!(doc.kind, DocumentKind::RichText);
+    assert_eq!(doc.images.len(), 3);
+    assert_eq!(
+        doc.images[0].url.as_deref(),
+        Some("https://mmecoa.qpic.cn/mmecoa_jpg/bg1/0?wx_fmt=jpeg")
+    );
+    assert_eq!(
+        doc.images[1].url.as_deref(),
+        Some("https://mmbiz.qpic.cn/mmbiz_png/frame1/0?wx_fmt=png")
+    );
+    assert_eq!(
+        doc.images[2].url.as_deref(),
+        Some("https://mmecoa.qpic.cn/mmecoa_jpg/fo1/0?wx_fmt=jpeg")
+    );
+    let paragraphs: Vec<&str> = doc
+        .nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Paragraph)
+        .map(|n| n.text.as_str())
+        .collect();
+    assert_eq!(
+        paragraphs,
+        vec![
+            "Inline icon stays intact.",
+            "Embedded foreignObject caption",
+        ]
+    );
+}
+
+

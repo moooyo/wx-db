@@ -1,4 +1,6 @@
 //! Ordered rich-text and static gallery extraction from a selected subtree.
+use std::collections::HashSet;
+
 use super::*;
 
 #[derive(Default)]
@@ -153,6 +155,10 @@ pub(super) fn walk_body(
             Node::Text(t) => run.text.push_str(t),
             Node::Element(el) => {
                 let tag = el.name();
+                if tag == "svg" {
+                    extract_svg_media(child, depth + 1, quote_depth, list_depth, run, state);
+                    continue;
+                }
                 if is_ignored_tag(tag) {
                     continue;
                 }
@@ -459,6 +465,78 @@ fn extract_media(node: TreeNode<'_>, el: &Element, state: &mut State) {
         format!("unsupported embedded element <{tag}>"),
         None,
     );
+}
+
+/// Extracts raster images (`<svg style="background-image: url(...)">`, `<image href="...">`,
+/// and `<foreignObject>` HTML content) from WeChat interactive SVG layout articles without
+/// ever preserving raw `<svg>` markup. Pure vector icons with no embedded raster media or
+/// `<foreignObject>` content emit nothing and leave the surrounding inline run intact.
+fn extract_svg_media(
+    svg_node: TreeNode<'_>,
+    depth: usize,
+    quote_depth: u8,
+    list_depth: u8,
+    run: &mut InlineRun,
+    state: &mut State,
+) {
+    let mut seen_urls: HashSet<String> = HashSet::new();
+    let mut stack = vec![(svg_node, depth)];
+    while let Some((cur, d)) = stack.pop() {
+        if !state.step_body_dom() {
+            break;
+        }
+        if !state.check_depth(d) {
+            continue;
+        }
+        if let Some(el) = as_el(cur) {
+            let tag = el.name();
+            if matches!(tag, "script" | "style" | "noscript" | "template") {
+                continue;
+            }
+            if let Some(bg_url) = extract_css_bg_url(el) {
+                if seen_urls.insert(bg_url.clone()) {
+                    flush_run(run, quote_depth, state);
+                    emit_figure_image(
+                        Some(bg_url),
+                        Some("style"),
+                        ImageRole::Background,
+                        None,
+                        None,
+                        Vec::new(),
+                        state,
+                    );
+                }
+            }
+            if tag == "image" {
+                for attr in ["href", "xlink:href", "data-src"] {
+                    if let UrlVal::Valid(u) = check_url(el.attr(attr)) {
+                        if !is_svg_image_url(&u) && seen_urls.insert(u.clone()) {
+                            flush_run(run, quote_depth, state);
+                            emit_figure_image(
+                                Some(u),
+                                Some("svg-image"),
+                                ImageRole::Inline,
+                                None,
+                                None,
+                                Vec::new(),
+                                state,
+                            );
+                        }
+                        break;
+                    }
+                }
+                continue;
+            }
+            if tag.eq_ignore_ascii_case("foreignobject") {
+                flush_run(run, quote_depth, state);
+                let mut sub = InlineRun::default();
+                walk_body(cur, d + 1, quote_depth, list_depth, &mut sub, state);
+                flush_run(&mut sub, quote_depth, state);
+                continue;
+            }
+        }
+        push_children_rev(&mut stack, cur, d + 1);
+    }
 }
 
 /// Returns true for non-raster SVG asset URLs (such as WeChat's `mmbiz_svg` / `mmecoa_svg`
