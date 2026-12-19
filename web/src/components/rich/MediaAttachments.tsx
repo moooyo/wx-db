@@ -1,5 +1,5 @@
 import { useRef, useState } from 'preact/hooks';
-import { CircleDot, Film, Play, ScanText } from 'lucide-preact';
+import { CircleDot, Download, Film, Play, ScanText } from 'lucide-preact';
 import { blobUrl, fmtBytes, isPlayableVideo } from '../../lib/api';
 import type { AttachmentRow, LightboxMedia, WebMessageRow } from '../../lib/ui-types';
 import { SheenCard } from '../Motion';
@@ -363,26 +363,44 @@ export function MessageAttachments({
         const ext = fname.includes('.')
           ? (fname.split('.').pop() || 'FILE').slice(0, 4).toUpperCase()
           : 'FILE';
-        return (
-          <a
-            key={a.slot}
-            href={a.blob_sha256 ? blobUrl(a.blob_sha256, { raw: true }) : '#'}
-            target="_blank"
-            rel="noopener noreferrer"
-            class="rm-file sheen"
-          >
+        const downloadable =
+          Boolean(a.blob_sha256) && a.blob_status !== 'missing' && a.blob_status !== 'purged';
+        const fileMeta = (
+          <>
             <span class="rm-file-badge">{ext}</span>
             <div style={{ flex: 1, minWidth: 0 }}>
               <div class="truncate" style={{ color: 'var(--ink)', fontWeight: 550 }}>
                 {fname}
               </div>
-              <div class="mono subtle" style={{ fontSize: 'var(--fs-micro)', marginTop: '2px' }}>
+              <div class="mono subtle" style={{ fontSize: 'var(--fs-micro)', marginTop: '3px' }}>
                 {a.bytes != null ? fmtBytes(a.bytes) : '离线文件'}
               </div>
-              <div class="rm-file-bar" aria-hidden="true">
-                <i />
-              </div>
             </div>
+          </>
+        );
+        if (!downloadable) {
+          return (
+            <div key={a.slot} class="rm-file unavailable">
+              {fileMeta}
+              <span class="chip" style={{ flexShrink: 0 }}>
+                {a.blob_status === 'purged' ? '已清理' : '文件缺失'}
+              </span>
+            </div>
+          );
+        }
+        return (
+          <a
+            key={a.slot}
+            href={blobUrl(a.blob_sha256, { raw: true })}
+            target="_blank"
+            rel="noopener noreferrer"
+            class="rm-file sheen"
+            title={`下载 ${fname}`}
+          >
+            {fileMeta}
+            <span class="rm-file-action" aria-hidden="true">
+              <Download size={15} />
+            </span>
           </a>
         );
       })}

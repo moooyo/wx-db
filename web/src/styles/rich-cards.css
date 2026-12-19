@@ -208,7 +208,7 @@
   cursor: pointer;
 }
 
-/* ---- Precision File Download Bar (49, 6) ---- */
+/* ---- File Attachment Card (49, 6) ---- */
 .rm-file {
   margin-top: 6px;
   width: min(370px, 100%);
@@ -220,6 +220,15 @@
   align-items: center;
   gap: 13px;
   color: inherit;
+  text-decoration: none;
+  transition: background-color 160ms ease, box-shadow 160ms ease;
+}
+.rm-file:hover:not(.unavailable) {
+  background: var(--hover-2);
+}
+.rm-file.unavailable {
+  cursor: default;
+  opacity: .76;
 }
 .rm-file-badge {
   width: 40px;
@@ -248,22 +257,22 @@
   background: linear-gradient(225deg, var(--paper) 50%, var(--line) 50%);
   border-radius: 0 10px 0 3px;
 }
-.rm-file-bar {
-  height: 3px;
-  border-radius: 2px;
+.rm-file-action {
+  width: 30px;
+  height: 30px;
+  border-radius: 9999px;
   background: var(--sunken);
-  margin-top: 6px;
-  overflow: hidden;
+  color: var(--subtle);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: background-color 180ms ease, color 180ms ease;
 }
-.rm-file-bar > i {
-  display: block;
-  width: 32%;
-  height: 100%;
-  background: var(--jade);
-  border-radius: 2px;
-  transition: width 520ms var(--ease-glide);
+.rm-file:hover .rm-file-action {
+  background: var(--jade-tint);
+  color: var(--jade);
 }
-.rm-file:hover .rm-file-bar > i { width: 100%; }
 
 /* ---- Apple Maps Route / Location Pin Card (48, 0 & 49, 17) ---- */
 .rm-map {
