@@ -301,6 +301,17 @@
   height: 1px;
   background: var(--line-soft);
 }
+.time-divider {
+  text-align: center;
+  margin: 14px 0 8px;
+  color: var(--subtle);
+  font-family: var(--font-mono);
+  font-size: var(--fs-micro);
+  letter-spacing: 0.04em;
+}
+.ctx-time-divider {
+  margin: 8px 0 4px;
+}
 .msg-row {
   position: relative;
   display: flex;
@@ -371,7 +382,7 @@
 .msg-bubble::before {
   content: "";
   position: absolute;
-  top: 13px;
+  top: 14px;
   width: 8px;
   height: 8px;
   border-radius: 1.5px;
@@ -403,18 +414,19 @@
 /* Avoid backdrop-filter on per-row hidden toolbars (prevents 50+ blur passes per scroll frame) */
 .msg-tools {
   position: absolute;
-  top: 6px;
+  top: 50%;
   right: 10px;
   display: flex;
   align-items: center;
+  justify-content: center;
   gap: 2px;
-  padding: 3px 4px;
+  padding: 3px;
   border-radius: 9999px;
   background: var(--popover-bg);
   box-shadow: var(--glass-rim), var(--glass-shadow);
   opacity: 0;
   pointer-events: none;
-  transform: translateY(-2px) scale(.96);
+  transform: translateY(-50%) scale(.94);
   transition: opacity 150ms ease, transform 200ms var(--ease-press);
 }
 .msg-row.outgoing .msg-tools {
@@ -426,17 +438,23 @@
 .msg-tools.confirming {
   opacity: 1;
   pointer-events: auto;
-  transform: none;
+  transform: translateY(-50%);
 }
 @media (hover: none), (max-width: 760px) {
+  .msg-row.incoming .msg-body {
+    padding-right: 28px;
+  }
+  .msg-row.outgoing .msg-body {
+    padding-left: 28px;
+  }
   .msg-tools {
     opacity: .72;
     pointer-events: auto;
-    transform: none;
+    transform: translateY(-50%);
     background: transparent;
     box-shadow: none;
     padding: 0;
-    top: 2px;
+    top: 50%;
     right: 6px;
   }
   .msg-tools .icon-btn {
@@ -458,7 +476,7 @@
   }
   .msg-bubble,
   .msg-row .rm-quote {
-    max-width: 88%;
+    max-width: 100%;
   }
 }
 .msg-annotations {

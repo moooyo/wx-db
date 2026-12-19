@@ -12,6 +12,7 @@
   --rail-bg: #FFFFFF;
   --list-bg: #FFFFFF;
   --card: #FFFFFF;
+  --card-inset: #F5F5F7;
   --sunken: #F5F5F7;
   --pinned-bg: #F2F2F6;
   --pinned-hover: #E8E9F0;
@@ -55,8 +56,8 @@
   --ink-2: #2C2C2E;
   --ink-3: #48484A;
   --muted: rgba(60, 60, 67, .74);
-  --subtle: rgba(60, 60, 67, .54);
-  --faint: rgba(60, 60, 67, .34);
+  --subtle: rgba(60, 60, 67, .64);
+  --faint: rgba(60, 60, 67, .46);
 
   /* Apple Hairline Separators */
   --line: rgba(60, 60, 67, .11);
@@ -200,6 +201,7 @@
     --rail-bg: #18181A;
     --list-bg: #1C1C1E;
     --card: #242426;
+    --card-inset: #1A1A1D;
     --sunken: #2C2C2E;
     --pinned-bg: #27272B;
     --pinned-hover: #303035;
@@ -240,7 +242,7 @@
     --ink-3: #AEAEB2;
     --muted: rgba(235, 235, 245, .68);
     --subtle: rgba(235, 235, 245, .55);
-    --faint: rgba(235, 235, 245, .28);
+    --faint: rgba(235, 235, 245, .40);
 
     --line: rgba(255, 255, 255, .12);
     --line-pane: rgba(255, 255, 255, .085);

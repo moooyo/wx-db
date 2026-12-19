@@ -782,7 +782,7 @@ export function MomentsPage({
                       border: 0,
                       padding: '10px 12px',
                       borderRadius: '12px',
-                      background: 'var(--paper)',
+                      background: 'var(--card-inset)',
                       fontSize: 'var(--fs-small)',
                       cursor: targetId != null ? 'pointer' : 'default',
                     }}

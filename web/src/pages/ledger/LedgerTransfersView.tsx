@@ -231,7 +231,7 @@ export function LedgerTransfersView({ dateRange }: { dateRange: DateRangeValue }
                             <span
                               style={
                                 t.payer_is_self
-                                  ? { fontWeight: 600, color: 'var(--jade)' }
+                                  ? { fontWeight: 600, color: 'var(--jade-ink)' }
                                   : undefined
                               }
                             >
@@ -247,7 +247,7 @@ export function LedgerTransfersView({ dateRange }: { dateRange: DateRangeValue }
                             <span
                               style={
                                 t.receiver_is_self
-                                  ? { fontWeight: 600, color: 'var(--jade)' }
+                                  ? { fontWeight: 600, color: 'var(--jade-ink)' }
                                   : undefined
                               }
                             >

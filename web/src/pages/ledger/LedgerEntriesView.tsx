@@ -198,7 +198,7 @@ export function LedgerEntriesView({
                       <th>时间</th>
                       <th>对方</th>
                       <th>类型 / 分类</th>
-                      <th>来源</th>
+                      <th style={{ whiteSpace: 'nowrap' }}>来源</th>
                       <th class="num">金额</th>
                     </tr>
                   </thead>
@@ -227,7 +227,9 @@ export function LedgerEntriesView({
                           <td>
                             <span class="chip">{it.category || fmtTxKind(it.tx_kind)}</span>
                           </td>
-                          <td class="subtle">{it.source === 'statement' ? '账单文件' : '微信'}</td>
+                          <td class="subtle" style={{ whiteSpace: 'nowrap' }}>
+                            {it.source === 'statement' ? '账单文件' : '微信'}
+                          </td>
                           <td
                             class="num"
                             style={{
@@ -338,7 +340,7 @@ export function LedgerEntriesView({
                     style={{
                       padding: '8px 10px',
                       borderRadius: '10px',
-                      background: 'var(--paper)',
+                      background: 'var(--card-inset)',
                     }}
                   >
                     待匹配退款 · <span class="mono">{pr.refund_settlement_id?.slice(0, 12)}</span>
@@ -350,7 +352,7 @@ export function LedgerEntriesView({
                     style={{
                       padding: '8px 10px',
                       borderRadius: '10px',
-                      background: 'var(--paper)',
+                      background: 'var(--card-inset)',
                     }}
                   >
                     疑似匹配候选 · {mc.kind}
@@ -410,7 +412,7 @@ export function LedgerEntriesView({
                       style={{
                         padding: '9px 11px',
                         borderRadius: '10px',
-                        background: 'var(--paper)',
+                        background: 'var(--card-inset)',
                         fontSize: 'var(--fs-meta)',
                       }}
                     >

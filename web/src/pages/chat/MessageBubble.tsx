@@ -11,12 +11,13 @@ import type {
 } from '../../lib/ui-types';
 import { Avatar, KindChip } from '../../components/Motion';
 import { RichMessageBody } from '../../components/RichMessages';
+import type { DividerKind } from './ChatTimeline';
 
 export interface MessageBubbleProps {
   message: WebMessageRow;
   roomId: string;
   isGroup: boolean;
-  showDivider: boolean;
+  dividerKind: DividerKind;
   riseDelay: number | null;
   isFlashing: boolean;
   isOcrOpen: boolean;
@@ -38,7 +39,7 @@ export const MessageBubble = memo(function MessageBubble({
   message: m,
   roomId,
   isGroup,
-  showDivider,
+  dividerKind,
   riseDelay,
   isFlashing,
   isOcrOpen,
@@ -54,10 +55,19 @@ export const MessageBubble = memo(function MessageBubble({
     m.msg_type === 10002 ||
     (m.msg_type === 49 && m.sub_type === 62);
   const tags = useMemo(() => parseJsonSafe<string[]>(m.tags_json, []), [m.tags_json]);
+  const showSender = isGroup && !m.outgoing;
+  const showHead = showSender || m.recalled;
+  const timeLabel = fmtTime(m.sent_ts);
 
   return (
     <>
-      {showDivider && <div class="date-divider">{fmtDateDivider(m.sent_ts)}</div>}
+      {dividerKind === 'date' && (
+        <div class="date-divider">
+          {fmtDateDivider(m.sent_ts)}
+          {timeLabel ? ` ${timeLabel}` : ''}
+        </div>
+      )}
+      {dividerKind === 'time' && timeLabel && <div class="time-divider">{timeLabel}</div>}
 
       {isSystem ? (
         <div id={`msg-${m.id}`} class="msg-row system">
@@ -81,11 +91,12 @@ export const MessageBubble = memo(function MessageBubble({
           </button>
 
           <div class="msg-body">
-            <div class="msg-head">
-              {isGroup && !m.outgoing && <span class="msg-sender">{m.sender_name}</span>}
-              <span class="msg-ts">{fmtTime(m.sent_ts)}</span>
-              {m.recalled && <KindChip kind="recalled" />}
-            </div>
+            {showHead && (
+              <div class="msg-head">
+                {showSender && <span class="msg-sender">{m.sender_name}</span>}
+                {m.recalled && <KindChip kind="recalled" />}
+              </div>
+            )}
 
             <RichMessageBody
               message={m}

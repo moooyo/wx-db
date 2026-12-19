@@ -14,6 +14,9 @@ import { MessageBubble } from './MessageBubble';
 const VIRTUAL_THRESHOLD = 80;
 const OVERSCAN_PX = 900;
 const ROW_GAP = 4;
+const TIME_DIVIDER_GAP_SECS = 300;
+
+export type DividerKind = 'none' | 'date' | 'time';
 
 export interface ChatTimelineHandle {
   scrollToMessage: (targetId: number) => boolean;
@@ -49,15 +52,16 @@ export interface ChatTimelineProps {
   onJumpToMessage: (msgId: number) => void;
 }
 
-function estimateRowHeight(m: WebMessageRow, showDivider: boolean): number {
-  let h = showDivider ? 46 : 0;
+function estimateRowHeight(m: WebMessageRow, divider: DividerKind, isGroup: boolean): number {
+  let h = divider === 'date' ? 46 : divider === 'time' ? 34 : 0;
   const isSystem =
     m.msg_type === 10000 ||
     m.msg_type === 10002 ||
     (m.msg_type === 49 && m.sub_type === 62);
   if (isSystem) return h + 32;
 
-  h += 70;
+  const hasHead = (isGroup && !m.outgoing) || m.recalled;
+  h += hasHead ? 72 : 56;
   if (m.reply_preview) h += 36;
   if (m.sticker_sha256) h += 116;
   else if (m.forwarded_json) h += 126;
@@ -170,16 +174,27 @@ export function ChatTimeline({
 
   const virtualActive = messages.length > VIRTUAL_THRESHOLD;
 
-  // Precompute whether each message opens a new date divider.
-  const dividers = useMemo(() => {
-    const flags: boolean[] = new Array(messages.length);
+  // Precompute WeChat-style date/time dividers: new calendar day shows date + time,
+  // same-day gaps >= 5 minutes show a centered HH:MM marker.
+  const dividers = useMemo<DividerKind[]>(() => {
+    const kinds: DividerKind[] = new Array(messages.length);
     let prevDay: string | null = null;
+    let lastShownTs: number | null = null;
     for (let i = 0; i < messages.length; i++) {
-      const dk = fmtDateKey(messages[i].sent_ts);
-      flags[i] = dk !== prevDay;
-      prevDay = dk;
+      const ts = messages[i].sent_ts;
+      const dk = fmtDateKey(ts);
+      if (dk !== prevDay) {
+        kinds[i] = 'date';
+        prevDay = dk;
+        lastShownTs = ts;
+      } else if (lastShownTs == null || ts - lastShownTs >= TIME_DIVIDER_GAP_SECS) {
+        kinds[i] = 'time';
+        lastShownTs = ts;
+      } else {
+        kinds[i] = 'none';
+      }
     }
-    return flags;
+    return kinds;
   }, [messages]);
 
   // Compute cumulative Y offsets from measured heights (with smart estimates for unmeasured rows).
@@ -191,12 +206,12 @@ export function ChatTimeline({
     const cache = heightsRef.current;
     for (let i = 0; i < n; i++) {
       offsets[i] = y;
-      const h = cache.get(messages[i].id) ?? estimateRowHeight(messages[i], dividers[i]);
+      const h = cache.get(messages[i].id) ?? estimateRowHeight(messages[i], dividers[i], isGroup);
       heights[i] = h;
       y += h + ROW_GAP;
     }
     return { offsets, heights, totalHeight: Math.max(0, y - (n > 0 ? ROW_GAP : 0)) };
-  }, [messages, dividers, measureTick]);
+  }, [messages, dividers, isGroup, measureTick]);
 
   const layoutRef = useRef(layout);
   layoutRef.current = layout;
@@ -737,7 +752,7 @@ export function ChatTimeline({
                     message={m}
                     roomId={roomId}
                     isGroup={isGroup}
-                    showDivider={dividers[idx]}
+                    dividerKind={dividers[idx]}
                     riseDelay={riseDelay}
                     isFlashing={flashId === m.id}
                     isOcrOpen={Boolean(ocrOpen[String(m.id)])}
