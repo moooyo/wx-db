@@ -223,20 +223,22 @@ export function SearchScopeResults({
           )}
         </div>
 
-        <SearchFacetsSidebar
-          msgRes={msgRes}
-          urlKind={urlKind}
-          urlRoom={urlRoom}
-          urlSender={urlSender}
-          urlHasImage={urlHasImage}
-          topRooms={topRooms}
-          topSenders={topSenders}
-          facetTitles={facetTitles}
-          onSelectKind={(k) => onUpdateUrl({ kind: k })}
-          onToggleRoom={(rid) => onUpdateUrl({ room: rid })}
-          onToggleSender={(sid) => onUpdateUrl({ sender: sid })}
-          onToggleHasImage={() => onUpdateUrl({ has_image: urlHasImage ? '' : '1' })}
-        />
+        <div class="search-facets-desktop">
+          <SearchFacetsSidebar
+            msgRes={msgRes}
+            urlKind={urlKind}
+            urlRoom={urlRoom}
+            urlSender={urlSender}
+            urlHasImage={urlHasImage}
+            topRooms={topRooms}
+            topSenders={topSenders}
+            facetTitles={facetTitles}
+            onSelectKind={(k) => onUpdateUrl({ kind: k })}
+            onToggleRoom={(rid) => onUpdateUrl({ room: rid })}
+            onToggleSender={(sid) => onUpdateUrl({ sender: sid })}
+            onToggleHasImage={() => onUpdateUrl({ has_image: urlHasImage ? '' : '1' })}
+          />
+        </div>
       </div>
     );
   }
@@ -323,6 +325,7 @@ export function SearchScopeResults({
               >
                 {sha && (
                   <SheenCard
+                    ariaLabel={`预览来自 ${h.room_title || '会话'} 的图片`}
                     style={{
                       border: 0,
                       padding: 0,

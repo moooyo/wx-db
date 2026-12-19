@@ -1,5 +1,5 @@
 import type { RefObject } from 'preact';
-import { Clock, Search, Star, X } from 'lucide-preact';
+import { Clock, Search, SlidersHorizontal, Star, X } from 'lucide-preact';
 import { navigate } from '../../lib/api';
 import type {
   DateRangeValue,
@@ -10,6 +10,19 @@ import type {
 } from '../../lib/ui-types';
 import { Avatar, EmptyState, SegmentedControl } from '../../components/Motion';
 import { DateRangePillPicker } from '../../components/DateRangePicker';
+
+const KIND_LABELS: Record<string, string> = {
+  body: '正文',
+  ocr: '图片文字',
+  voice: '语音转写',
+  file: '文件',
+  forward: '合并转发',
+};
+
+function fmtKindLabel(kind?: string | null): string {
+  if (!kind) return '';
+  return KIND_LABELS[kind] || kind;
+}
 
 export const SEARCH_SCOPES = [
   { value: 'all', label: '全部' },
@@ -54,6 +67,9 @@ export interface SearchFilterBarProps {
   onSaveSearch: () => void;
   onCommitRecent: () => void;
   onUpdateUrl: (patch: Record<string, string | number>) => void;
+  showMobileFilterBtn?: boolean;
+  mobileFilterCount?: number;
+  onOpenMobileFilters?: () => void;
 }
 
 export function SearchFilterBar({
@@ -82,6 +98,9 @@ export function SearchFilterBar({
   onSaveSearch,
   onCommitRecent,
   onUpdateUrl,
+  showMobileFilterBtn = false,
+  mobileFilterCount = 0,
+  onOpenMobileFilters,
 }: SearchFilterBarProps) {
   const scopeItems = SEARCH_SCOPES.map((s) => ({
     value: s.value,
@@ -105,7 +124,7 @@ export function SearchFilterBar({
             before={urlBefore}
             onChange={onChangeDateRange}
           />
-          <span class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
+          <span class="mono subtle search-shortcut-hint" style={{ fontSize: 'var(--fs-micro)' }}>
             ⌘K / 聚焦 · &quot;短语&quot; · -排除
           </span>
         </div>
@@ -185,7 +204,7 @@ export function SearchFilterBar({
               />
             </button>
           )}
-          <button type="button" class="btn btn-primary press" onClick={onCommitRecent}>
+          <button type="button" class="btn btn-primary press token-submit-btn" onClick={onCommitRecent}>
             搜索
           </button>
         </div>
@@ -308,13 +327,28 @@ export function SearchFilterBar({
       </div>
 
       {showScopeTabs && (
-        <div style={{ marginBottom: '20px', overflowX: 'auto' }}>
-          <SegmentedControl
-            ariaLabel="检索范围"
-            value={urlScope}
-            onChange={(sc) => onUpdateUrl({ scope: sc })}
-            items={scopeItems}
-          />
+        <div class="search-scope-row">
+          <div style={{ overflowX: 'auto', flex: '1 1 auto', minWidth: 0 }}>
+            <SegmentedControl
+              ariaLabel="检索范围"
+              value={urlScope}
+              onChange={(sc) => onUpdateUrl({ scope: sc })}
+              items={scopeItems}
+            />
+          </div>
+          {showMobileFilterBtn && onOpenMobileFilters && (
+            <button
+              type="button"
+              class={`btn btn-secondary btn-sm press search-mobile-filter-btn ${
+                mobileFilterCount > 0 ? 'has-active' : ''
+              }`}
+              onClick={onOpenMobileFilters}
+            >
+              <SlidersHorizontal size={14} aria-hidden="true" />
+              <span>筛选</span>
+              {mobileFilterCount > 0 && <span class="chip jade mono">{mobileFilterCount}</span>}
+            </button>
+          )}
         </div>
       )}
     </>
@@ -324,6 +358,7 @@ export function SearchFilterBar({
 export function SearchLanding({
   recent,
   saved,
+  roomTitleMap = {},
   onSelectRecent,
   onRemoveRecent,
   onOpenSaved,
@@ -331,6 +366,7 @@ export function SearchLanding({
 }: {
   recent: RecentSearchEntry[];
   saved: WebSavedSearchRow[];
+  roomTitleMap?: Record<string, string>;
   onSelectRecent: (entry: RecentSearchEntry) => void;
   onRemoveRecent: (idx: number) => void;
   onOpenSaved: (entry: WebSavedSearchRow) => void;
@@ -360,7 +396,14 @@ export function SearchLanding({
                   style={{ flex: 1 }}
                   onClick={() => onSelectRecent(r)}
                 >
-                  <span class="truncate">{r.q || r.filters?.kind || '筛选条件'}</span>
+                  <span class="truncate">
+                    {r.q ||
+                      (r.filters?.kind ? fmtKindLabel(r.filters.kind) : '') ||
+                      (r.filters?.room
+                        ? `在：${roomTitleMap[r.filters.room] || r.filters.room}`
+                        : '') ||
+                      '筛选条件'}
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -416,8 +459,9 @@ export function SearchLanding({
                   <div class="subtle truncate" style={{ fontSize: 'var(--fs-meta)', marginTop: '3px' }}>
                     {[
                       s.q,
-                      s.filters?.kind && `类型:${s.filters.kind}`,
-                      s.filters?.room && `在:${s.filters.room}`,
+                      s.filters?.kind && `类型：${fmtKindLabel(s.filters.kind)}`,
+                      s.filters?.room &&
+                        `在：${roomTitleMap[s.filters.room] || s.filters.room}`,
                     ]
                       .filter(Boolean)
                       .join(' · ')}

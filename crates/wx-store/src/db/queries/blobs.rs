@@ -117,12 +117,16 @@ impl ArchiveDb {
                             continue;
                         }
                         let role = if list.is_empty() { "original" } else { "forward" };
+                        let mut sender_name: String = r.get(4)?;
+                        if sender_name == self.meta.account {
+                            sender_name = "我".into();
+                        }
                         list.push(BlobRefItem {
                             kind: "message".into(),
                             id: r.get(1)?,
                             room_id: Some(r.get(2)?),
                             room_title: Some(r.get(3)?),
-                            sender_name: r.get(4)?,
+                            sender_name,
                             ts: r.get(5)?,
                             role: role.into(),
                         });
@@ -152,12 +156,16 @@ impl ArchiveDb {
                     if *cnt < 100 {
                         *cnt += 1;
                         if let Some(list) = out.get_mut(&sha) {
+                            let mut sender_name: String = r.get(2)?;
+                            if sender_name == self.meta.account {
+                                sender_name = "我".into();
+                            }
                             list.push(BlobRefItem {
                                 kind: "moment".into(),
                                 id: r.get(1)?,
                                 room_id: None,
                                 room_title: None,
-                                sender_name: r.get(2)?,
+                                sender_name,
                                 ts: r.get(3)?,
                                 role: "moment".into(),
                             });
@@ -175,7 +183,9 @@ impl ArchiveDb {
                          UNION
                          SELECT blob_sha256, article_id, 'article_asset' FROM article_assets WHERE blob_sha256 IN ({ph})
                      )
-                     SELECT matched.sha, a.id, COALESCE(a.publisher_name, a.publisher_id),
+                     SELECT matched.sha, a.id,
+                            COALESCE(NULLIF(a.title, ''), NULLIF(a.publisher_name, ''), a.publisher_id),
+                            COALESCE(NULLIF(a.publisher_name, ''), a.publisher_id),
                             COALESCE(a.published_ts, a.captured_ms / 1000, 0), matched.role
                      FROM matched
                      JOIN articles a ON a.id = matched.article_id"
@@ -190,10 +200,10 @@ impl ArchiveDb {
                                 kind: "article".into(),
                                 id: r.get(1)?,
                                 room_id: None,
-                                room_title: None,
-                                sender_name: r.get(2)?,
-                                ts: r.get(3)?,
-                                role: r.get(4)?,
+                                room_title: Some(r.get(2)?),
+                                sender_name: r.get(3)?,
+                                ts: r.get(4)?,
+                                role: r.get(5)?,
                             });
                         }
                     }
@@ -328,6 +338,41 @@ impl ArchiveDb {
                 let sha: String = r.get(0)?;
                 let cnt = r.get::<_, i64>(1)?.max(0) as usize;
                 *out.entry(sha).or_default() += cnt;
+            }
+
+            let art_sql = format!(
+                "SELECT sha, COUNT(*) FROM (
+                     SELECT html_sha256 AS sha, id AS article_id, 'article_html' AS role FROM articles WHERE html_sha256 IN ({ph})
+                     UNION
+                     SELECT blob_sha256 AS sha, article_id, 'article_asset' AS role FROM article_assets WHERE blob_sha256 IN ({ph})
+                 ) GROUP BY sha"
+            );
+            let mut stmt = self.conn.prepare(&art_sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+            while let Some(r) = rows.next()? {
+                let sha: String = r.get(0)?;
+                let cnt = r.get::<_, i64>(1)?.max(0) as usize;
+                *out.entry(sha).or_default() += cnt;
+            }
+
+            for extra_sql in [
+                format!(
+                    "SELECT avatar_sha256, COUNT(*) FROM contacts WHERE avatar_sha256 IN ({ph}) GROUP BY avatar_sha256"
+                ),
+                format!(
+                    "SELECT blob_sha256, COUNT(*) FROM emoticons WHERE blob_sha256 IN ({ph}) GROUP BY blob_sha256"
+                ),
+                format!(
+                    "SELECT blob_sha256, COUNT(*) FROM statements WHERE blob_sha256 IN ({ph}) GROUP BY blob_sha256"
+                ),
+            ] {
+                let mut stmt = self.conn.prepare(&extra_sql)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+                while let Some(r) = rows.next()? {
+                    let sha: String = r.get(0)?;
+                    let cnt = r.get::<_, i64>(1)?.max(0) as usize;
+                    *out.entry(sha).or_default() += cnt;
+                }
             }
         }
         Ok(out)

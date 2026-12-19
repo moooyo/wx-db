@@ -79,13 +79,15 @@ export function LedgerPage({
               before={dateRange.before}
               onChange={handleDateRangeChange}
             />
-            <ExportFormatPill
-              from={dateRange.after}
-              to={dateRange.before}
-              onExported={(fmt) =>
-                showToast?.(`已开始导出 ${fmt === 'beancount' ? 'Beancount' : 'CSV'} 账单`)
-              }
-            />
+            {subroute === 'entries' && (
+              <ExportFormatPill
+                from={dateRange.after}
+                to={dateRange.before}
+                onExported={(fmt) =>
+                  showToast?.(`已开始导出 ${fmt === 'beancount' ? 'Beancount' : 'CSV'} 账单`)
+                }
+              />
+            )}
           </div>
         </div>
 

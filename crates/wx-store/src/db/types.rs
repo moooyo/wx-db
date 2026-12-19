@@ -416,6 +416,14 @@ pub struct MomentNotificationRow {
     pub to_user: Option<String>,
     pub to_nick: Option<String>,
     pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_avatar: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moment_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moment_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moment_thumb_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -495,6 +503,8 @@ pub struct StatusSummary {
     pub articles_pending: i64,
     pub moments: i64,
     pub emoticons: i64,
+    pub friend_requests: i64,
+    pub solitaires: i64,
     pub statements: i64,
     pub index_dirty: i64,
     pub last_message_ts: Option<i64>,

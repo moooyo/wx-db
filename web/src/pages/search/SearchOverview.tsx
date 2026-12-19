@@ -163,18 +163,26 @@ export function SearchOverview({
               </button>
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '10px' }}>
-              {imgRes.hits.slice(0, 4).map((h) => (
-                <button
-                  key={h.id}
-                  type="button"
-                  class="media-thumb"
-                  onClick={() => onOpenContext(h)}
-                >
-                  {h.attachment?.blob_sha256 && (
-                    <img src={blobUrl(h.attachment.blob_sha256, { thumb: 240 })} alt="" />
-                  )}
-                </button>
-              ))}
+              {imgRes.hits.slice(0, 4).map((h) => {
+                const thumbSha = h.attachment?.thumb_sha256 || h.attachment?.blob_sha256;
+                return (
+                  <button
+                    key={h.id}
+                    type="button"
+                    class="media-thumb"
+                    aria-label={`查看 ${h.sender_name || '联系人'} 的图片上下文`}
+                    onClick={() => onOpenContext(h)}
+                  >
+                    {thumbSha ? (
+                      <img src={blobUrl(thumbSha, { thumb: 240 })} alt="" loading="lazy" />
+                    ) : (
+                      <span class="subtle" style={{ fontSize: 'var(--fs-micro)' }}>
+                        暂无缩略图
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
             </div>
           </section>
         )}
@@ -198,7 +206,9 @@ export function SearchOverview({
                 class="suggest-row"
                 onClick={() => onOpenContext(h)}
               >
-                <span class="truncate">{h.attachment?.filename || h.snippets?.[0]?.text}</span>
+                <span class="truncate">
+                  {h.attachment?.filename || h.snippets?.[0]?.text || '[未命名文件]'}
+                </span>
                 <span class="mono subtle">{fmtShortDate(h.sent_ts)}</span>
               </button>
             ))}

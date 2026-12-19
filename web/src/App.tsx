@@ -205,7 +205,12 @@ export function App() {
           {route.page === 'ledger' && (
             <LedgerPage subroute={route.subroute} showToast={showToast} />
           )}
-          {route.page === 'archive' && <ArchivePage onOpenLightbox={setLightbox} />}
+          {route.page === 'archive' && (
+            <ArchivePage
+              onOpenLightbox={setLightbox}
+              onRequestLogout={(rect) => setLogoutRect(rect)}
+            />
+          )}
         </Suspense>
       </div>
 

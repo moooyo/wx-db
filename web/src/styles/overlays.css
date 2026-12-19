@@ -663,9 +663,105 @@
   border-top: 1px solid var(--line-inner);
 }
 .drp-presets .chip { border: 0; cursor: pointer; }
+.drp-ym-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink);
+  cursor: pointer;
+}
+.drp-ym-toggle:hover { background: var(--hover); }
+.drp-ym-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 4px 0;
+}
+.drp-year-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  justify-content: center;
+}
+.drp-year-strip .chip { border: 0; cursor: pointer; }
+.drp-year-strip .chip.active {
+  background: var(--jade);
+  color: #FFFFFF;
+}
+.drp-month-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
+.drp-month-btn {
+  height: 34px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--sunken);
+  color: var(--ink-2);
+  font-size: var(--fs-meta);
+  cursor: pointer;
+}
+.drp-month-btn:hover { background: var(--hover); }
+.drp-month-btn.active {
+  background: var(--jade);
+  color: #FFFFFF;
+  font-weight: 600;
+}
 
+/* Lightbox multi-image prev/next arrows & counter */
+.lb-nav {
+  position: fixed;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 52;
+  width: 42px;
+  height: 42px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--glass-bg-elevated);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  box-shadow: var(--glass-rim), var(--glass-shadow);
+  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.lb-nav:hover { background: var(--card); }
+.lb-prev { left: 20px; }
+.lb-next { right: 20px; }
+.lb-counter {
+  font-size: 12px;
+  color: var(--ink-2);
+  padding: 0 6px;
+  white-space: nowrap;
+}
+
+/* Collapsible technical metadata in MessageDetailPopover */
+.msg-tech-details {
+  border-top: 1px solid var(--line-inner);
+  padding-top: 8px;
+}
+.msg-tech-details summary {
+  cursor: pointer;
+  user-select: none;
+  font-size: var(--fs-meta);
+}
+
+.moment-notif-item:hover:not(:disabled) {
+  background: var(--hover-2) !important;
+}
 
 @media (max-width: 760px) {
+  .lb-prev { left: 10px; }
+  .lb-next { right: 10px; }
+  .lb-nav { width: 36px; height: 36px; }
   .popover {
     left: 12px !important;
     right: 12px !important;

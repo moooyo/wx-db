@@ -44,7 +44,7 @@ export type TagCountRow = { tag: string, count: number, };
 
 export type SavedSearchRow = { id: number, name: string, q: string, filters_json: string, last_seen_ts: number, created_ms: number, updated_ms: number, };
 
-export type MomentNotificationRow = { id: number, local_id: number, feed_id: string | null, notif_type: number | null, ts: number, from_user: string | null, from_nick: string | null, to_user: string | null, to_nick: string | null, content: string | null, };
+export type MomentNotificationRow = { id: number, local_id: number, feed_id: string | null, notif_type: number | null, ts: number, from_user: string | null, from_nick: string | null, to_user: string | null, to_nick: string | null, content: string | null, from_avatar?: string | null, moment_id?: number | null, moment_text?: string | null, moment_thumb_sha256?: string | null, };
 
 export type MomentNotificationPage = { total: number, items: Array<MomentNotificationRow>, next_cursor: string | null, };
 

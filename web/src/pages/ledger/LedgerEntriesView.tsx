@@ -1,5 +1,12 @@
 import { AlertCircle, CheckCircle2, FileSpreadsheet, Receipt } from 'lucide-preact';
-import { apiJson, fmtFullDateTime, fmtMinorMoney, fmtShortDate, qs } from '../../lib/api';
+import {
+  apiJson,
+  currencySymbol,
+  fmtFullDateTime,
+  fmtMinorMoney,
+  fmtShortDate,
+  qs,
+} from '../../lib/api';
 import { useQuery } from '../../lib/query';
 import { useInfiniteQuery } from '../../lib/useInfiniteQuery';
 import type {
@@ -17,6 +24,22 @@ import {
   SegmentedControl,
 } from '../../components/Motion';
 import { PillCombobox } from './LedgerControls';
+
+function fmtTxKind(kind: string): string {
+  const map: Record<string, string> = {
+    expense: '支出',
+    income: '收入',
+    refund: '退款',
+    transfer: '转账',
+    neutral: '中性',
+  };
+  return map[kind?.toLowerCase()] || kind || '未分类';
+}
+
+function fmtEntryAmount(it: LedgerEntry, fallbackCurrency: string): string {
+  const cur = it.amount?.currency || fallbackCurrency;
+  return `${currencySymbol(cur)}${it.amount_formatted}`;
+}
 
 export interface LedgerEntriesViewProps {
   month: string;
@@ -83,6 +106,7 @@ export function LedgerEntriesView({
   const issues = issuesQuery.data ?? null;
   const statements = statementsQuery.data ?? [];
 
+  const hasDateRange = Boolean(dateRange.after || dateRange.before);
   const totalIssueCount =
     (issues?.issues?.length || 0) +
     (issues?.pending_refunds?.length || 0) +
@@ -105,9 +129,12 @@ export function LedgerEntriesView({
           <PillCombobox
             ariaLabel="选择月份"
             placeholder="筛选月份…"
-            value={month}
-            onChange={onChangeMonth}
+            value={hasDateRange ? '__custom__' : month}
+            onChange={(next) => {
+              if (next !== '__custom__') onChangeMonth(next);
+            }}
             options={[
+              ...(hasDateRange ? [{ value: '__custom__', label: '按日期范围筛选' }] : []),
               { value: 'all', label: '全部月份' },
               ...(summary?.months || []).map((m) => ({ value: m, label: m })),
             ]}
@@ -153,7 +180,7 @@ export function LedgerEntriesView({
         </div>
       </div>
 
-      <div class="search-msg-grid" style={{ gridTemplateColumns: 'minmax(0, 1fr) 310px' }}>
+      <div class="ledger-msg-grid">
         <div>
           {entries.length === 0 ? (
             <div class="card">
@@ -164,7 +191,7 @@ export function LedgerEntriesView({
             </div>
           ) : (
             <>
-              <div class="data-table-wrap">
+              <div class="data-table-wrap ledger-desktop-table">
                 <table class="data-table">
                   <thead>
                     <tr>
@@ -185,7 +212,7 @@ export function LedgerEntriesView({
                       const sign = dir === 'inflow' ? '+' : dir === 'outflow' ? '-' : '';
                       const amtColor =
                         dir === 'inflow'
-                          ? 'var(--jade)'
+                          ? 'var(--sys-green)'
                           : dir === 'neutral'
                             ? 'var(--subtle)'
                             : 'var(--ink)';
@@ -198,7 +225,7 @@ export function LedgerEntriesView({
                             {it.counterparty || '—'}
                           </td>
                           <td>
-                            <span class="chip">{it.category || it.tx_kind}</span>
+                            <span class="chip">{it.category || fmtTxKind(it.tx_kind)}</span>
                           </td>
                           <td class="subtle">{it.source === 'statement' ? '账单文件' : '微信'}</td>
                           <td
@@ -206,16 +233,50 @@ export function LedgerEntriesView({
                             style={{
                               color: amtColor,
                               fontWeight: 550,
+                              whiteSpace: 'nowrap',
                             }}
                           >
                             {sign}
-                            {it.amount_formatted} {it.amount?.currency}
+                            {fmtEntryAmount(it, currency)}
                           </td>
                         </tr>
                       );
                     })}
                   </tbody>
                 </table>
+              </div>
+
+              <div class="ledger-mobile-list">
+                {entries.map((it) => {
+                  const dir =
+                    it.direction ||
+                    (it.tx_kind === 'income' || it.tx_kind === 'refund' ? 'inflow' : 'outflow');
+                  const sign = dir === 'inflow' ? '+' : dir === 'outflow' ? '-' : '';
+                  const amtColor =
+                    dir === 'inflow'
+                      ? 'var(--sys-green)'
+                      : dir === 'neutral'
+                        ? 'var(--subtle)'
+                        : 'var(--ink)';
+                  return (
+                    <div key={`m-${String(it.id)}`} class="ledger-mobile-card">
+                      <div class="ledger-mobile-top">
+                        <strong class="truncate">{it.counterparty || '—'}</strong>
+                        <span class="mono" style={{ color: amtColor, fontWeight: 600, flexShrink: 0 }}>
+                          {sign}
+                          {fmtEntryAmount(it, currency)}
+                        </span>
+                      </div>
+                      <div class="ledger-mobile-meta">
+                        <span class="chip">{it.category || fmtTxKind(it.tx_kind)}</span>
+                        <span class="subtle">{it.source === 'statement' ? '账单文件' : '微信'}</span>
+                        <span class="mono subtle" style={{ marginLeft: 'auto' }}>
+                          {fmtShortDate(it.occurred_at)}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
               <InfiniteScrollFooter
                 hasMore={entriesQuery.hasMore}

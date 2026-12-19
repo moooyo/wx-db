@@ -1,5 +1,14 @@
-import { useEffect, useRef, useState } from 'preact/hooks';
-import { X, MapPin, ZoomIn, ZoomOut, CircleDot, ExternalLink } from 'lucide-preact';
+import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import {
+  X,
+  MapPin,
+  ZoomIn,
+  ZoomOut,
+  CircleDot,
+  ExternalLink,
+  ChevronLeft,
+  ChevronRight,
+} from 'lucide-preact';
 import { blobUrl } from '../../lib/api';
 import type { LightboxMedia } from '../../lib/ui-types';
 
@@ -12,6 +21,11 @@ export function Lightbox({
   onClose: () => void;
   onLocate?: (roomId: string, messageId: number) => void;
 }) {
+  const gallery = media?.items && media.items.length > 1 ? media.items : null;
+  const initialIndex = gallery
+    ? Math.max(0, Math.min(gallery.length - 1, media?.index ?? 0))
+    : 0;
+  const [activeIdx, setActiveIdx] = useState(initialIndex);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
@@ -27,6 +41,12 @@ export function Lightbox({
     moved: false,
   });
 
+  useEffect(() => {
+    setActiveIdx(initialIndex);
+  }, [media, initialIndex]);
+
+  const currentMedia = gallery ? gallery[activeIdx] || media : media;
+
   const resetPan = () => {
     panRef.current = { x: 0, y: 0 };
     setPan({ x: 0, y: 0 });
@@ -36,7 +56,15 @@ export function Lightbox({
     setZoom(1);
     resetPan();
     setLiveMode(false);
-  }, [media?.sha256, media?.liveVideoSha256]);
+  }, [currentMedia?.sha256, currentMedia?.liveVideoSha256]);
+
+  const stepGallery = useCallback(
+    (delta: number) => {
+      if (!gallery) return;
+      setActiveIdx((i) => (i + delta + gallery.length) % gallery.length);
+    },
+    [gallery]
+  );
 
   const applyZoom = (next: number) => {
     const clamped = Math.max(1, Math.min(4, Number(next.toFixed(2))));
@@ -47,20 +75,26 @@ export function Lightbox({
   };
 
   useEffect(() => {
-    if (!media) return;
+    if (!currentMedia) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
-      else if (media.kind !== 'video' && (e.key === '+' || e.key === '=')) {
+      else if (gallery && e.key === 'ArrowLeft') {
+        e.preventDefault();
+        stepGallery(-1);
+      } else if (gallery && e.key === 'ArrowRight') {
+        e.preventDefault();
+        stepGallery(1);
+      } else if (currentMedia.kind !== 'video' && (e.key === '+' || e.key === '=')) {
         e.preventDefault();
         setZoom((z) => Math.min(4, Number((z + 0.5).toFixed(2))));
-      } else if (media.kind !== 'video' && e.key === '-') {
+      } else if (currentMedia.kind !== 'video' && e.key === '-') {
         e.preventDefault();
         setZoom((z) => {
           const nz = Math.max(1, Number((z - 0.5).toFixed(2)));
           if (nz <= 1.01) resetPan();
           return nz;
         });
-      } else if (media.kind !== 'video' && (e.key === '0' || e.key.toLowerCase() === 'r')) {
+      } else if (currentMedia.kind !== 'video' && (e.key === '0' || e.key.toLowerCase() === 'r')) {
         e.preventDefault();
         setZoom(1);
         resetPan();
@@ -68,13 +102,13 @@ export function Lightbox({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [media, onClose]);
+  }, [currentMedia, gallery, stepGallery, onClose]);
 
-  if (!media) return null;
-  const src = blobUrl(media.sha256);
-  const hasLive = Boolean(media.liveVideoSha256);
-  const isVideo = media.kind === 'video' || (hasLive && liveMode);
-  const videoSrc = media.kind === 'video' ? src : blobUrl(media.liveVideoSha256);
+  if (!currentMedia) return null;
+  const src = blobUrl(currentMedia.sha256);
+  const hasLive = Boolean(currentMedia.liveVideoSha256);
+  const isVideo = currentMedia.kind === 'video' || (hasLive && liveMode);
+  const videoSrc = currentMedia.kind === 'video' ? src : blobUrl(currentMedia.liveVideoSha256);
 
   return (
     <div
@@ -95,6 +129,35 @@ export function Lightbox({
       >
         <X size={18} strokeWidth={2} aria-hidden="true" />
       </button>
+
+      {gallery && (
+        <>
+          <button
+            type="button"
+            class="lb-nav lb-prev press"
+            aria-label="上一张"
+            title="上一张 (←)"
+            onClick={(e) => {
+              e.stopPropagation();
+              stepGallery(-1);
+            }}
+          >
+            <ChevronLeft size={20} strokeWidth={2} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            class="lb-nav lb-next press"
+            aria-label="下一张"
+            title="下一张 (→)"
+            onClick={(e) => {
+              e.stopPropagation();
+              stepGallery(1);
+            }}
+          >
+            <ChevronRight size={20} strokeWidth={2} aria-hidden="true" />
+          </button>
+        </>
+      )}
 
       <div
         class="lb-stage"
@@ -121,7 +184,7 @@ export function Lightbox({
           <img
             ref={imgRef}
             src={src}
-            alt={media.alt || '原图预览'}
+            alt={currentMedia.alt || '原图预览'}
             draggable={false}
             class={`lb-img ${zoom > 1 ? 'zoomed' : ''} ${dragging ? 'dragging' : ''}`}
             style={{
@@ -177,9 +240,17 @@ export function Lightbox({
       </div>
 
       <div class="lb-pill pop-in" role="toolbar" aria-label="媒体工具条">
-        {media.notice && (
+        {gallery && (
           <>
-            <span class="lb-notice">{media.notice}</span>
+            <span class="lb-counter mono">
+              {activeIdx + 1} / {gallery.length}
+            </span>
+            <span class="lb-sep" aria-hidden="true" />
+          </>
+        )}
+        {currentMedia.notice && (
+          <>
+            <span class="lb-notice">{currentMedia.notice}</span>
             <span class="lb-sep" aria-hidden="true" />
           </>
         )}
@@ -233,13 +304,13 @@ export function Lightbox({
             <span class="lb-sep" aria-hidden="true" />
           </>
         )}
-        {media.roomId && media.messageId != null && onLocate && (
+        {currentMedia.roomId && currentMedia.messageId != null && onLocate && (
           <button
             type="button"
             class="lb-btn press"
             onClick={() => {
-              if (media.roomId && media.messageId != null) {
-                onLocate(media.roomId, media.messageId);
+              if (currentMedia.roomId && currentMedia.messageId != null) {
+                onLocate(currentMedia.roomId, currentMedia.messageId);
               }
               onClose();
             }}
@@ -249,7 +320,7 @@ export function Lightbox({
           </button>
         )}
         <a
-          href={blobUrl(media.sha256, { raw: true })}
+          href={blobUrl(currentMedia.sha256, { raw: true })}
           target="_blank"
           rel="noopener noreferrer"
           class="lb-btn"

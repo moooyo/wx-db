@@ -587,6 +587,60 @@ export function ChatTimeline({
     [onToggleOcr]
   );
 
+  // Collect timeline image/video items so Lightbox supports Prev/Next navigation within the room.
+  const timelineGallery = useMemo<LightboxMedia[]>(() => {
+    const out: LightboxMedia[] = [];
+    for (const m of messages) {
+      const atts = m.attachments || [];
+      const liveAtt = atts.find(
+        (a) => (a.role === 'live_video' || a.slot === 'main_live_video') && a.blob_sha256
+      );
+      for (const a of atts) {
+        if (a.role === 'image' && a.blob_sha256) {
+          out.push({
+            sha256: a.blob_sha256,
+            liveVideoSha256: liveAtt?.blob_sha256 || null,
+            kind: 'image',
+            roomId,
+            messageId: m.id,
+            alt: a.filename || `${m.sender_name || '联系人'} 发送的图片`,
+          });
+        } else if (a.role === 'video' && a.blob_sha256) {
+          out.push({
+            sha256: a.blob_sha256,
+            kind: 'video',
+            roomId,
+            messageId: m.id,
+            alt: a.filename || `${m.sender_name || '联系人'} 发送的视频`,
+          });
+        }
+      }
+    }
+    return out;
+  }, [messages, roomId]);
+
+  const handleOpenLightboxWithGallery = useCallback(
+    (media: LightboxMedia) => {
+      if (media.items && media.items.length > 1) {
+        onOpenLightbox(media);
+        return;
+      }
+      if (timelineGallery.length > 1) {
+        const idx = timelineGallery.findIndex(
+          (it) =>
+            it.sha256 === media.sha256 &&
+            (media.messageId == null || it.messageId === media.messageId)
+        );
+        if (idx >= 0) {
+          onOpenLightbox({ ...media, items: timelineGallery, index: idx });
+          return;
+        }
+      }
+      onOpenLightbox(media);
+    },
+    [onOpenLightbox, timelineGallery]
+  );
+
   const handleScroll = (e: JSX.TargetedUIEvent<HTMLDivElement>) => {
     if (loadingMsgs || initialBottomRef.current) return;
     const el = e.currentTarget;
@@ -685,7 +739,7 @@ export function ChatTimeline({
                     isFlashing={flashId === m.id}
                     isOcrOpen={Boolean(ocrOpen[String(m.id)])}
                     onToggleOcr={handleToggleOcr}
-                    onOpenLightbox={onOpenLightbox}
+                    onOpenLightbox={handleOpenLightboxWithGallery}
                     onOpenProfile={onOpenProfile}
                     onOpenDetail={onOpenDetail}
                     onOpenForward={onOpenForward}

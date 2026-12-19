@@ -73,14 +73,14 @@ export function LedgerTransfersView({ dateRange }: { dateRange: DateRangeValue }
         </div>
         <div
           class="find-field"
-          style={{ width: 'min(280px, 100%)', borderRadius: '9999px' }}
+          style={{ width: 'min(300px, 100%)', borderRadius: '9999px' }}
         >
           <Search size={14} class="subtle" aria-hidden="true" />
           <input
             type="text"
             value={transferQ}
             onInput={(e) => setTransferQ(e.currentTarget.value)}
-            placeholder="搜索转出人、接收方、会话、备注、金额…"
+            placeholder="搜索对方、会话、备注或金额…"
             aria-label="筛选转账记录"
           />
           {transferQ && (
@@ -97,40 +97,66 @@ export function LedgerTransfersView({ dateRange }: { dateRange: DateRangeValue }
         </div>
       </div>
 
-      <div class="stat-grid" style={{ maxWidth: '520px' }}>
-        <div class="stat-card">
-          <div class="stat-k">收到（{summary?.in_count || 0} 笔）</div>
-          <div class="stat-v jade">
-            {(() => {
-              const bc = summary?.by_currency;
-              const parts = bc
-                ? Object.entries(bc)
-                    .filter(([, v]) => v.in_sum_cents > 0)
-                    .map(([cur, v]) => fmtMinorMoney(v.in_sum_cents, 2, cur))
-                : [];
-              return parts.length
-                ? parts.join(' + ')
-                : fmtMinorMoney(summary?.in_sum_cents || 0, 2, 'CNY');
-            })()}
+      {(() => {
+        const settledInCount = items.filter(
+          (t) => t.direction === 'in' && t.status_text === '已收款'
+        ).length;
+        const unsettledInCount = items.filter(
+          (t) =>
+            t.direction === 'in' &&
+            (t.status_text === '待收款' || t.status_text === '已退还' || t.status_text === '已过期')
+        ).length;
+        const unsettledOutCount = items.filter(
+          (t) =>
+            t.direction === 'out' &&
+            (t.status_text === '待收款' || t.status_text === '已退还' || t.status_text === '已过期')
+        ).length;
+        return (
+          <div class="stat-grid" style={{ maxWidth: '560px' }}>
+            <div class="stat-card">
+              <div class="stat-k">
+                收到（{summary?.in_count || 0} 笔
+                {unsettledInCount > 0 ? ` · 实收 ${settledInCount} 笔` : ''}）
+              </div>
+              <div class="stat-v jade">
+                {(() => {
+                  const bc = summary?.by_currency;
+                  const parts = bc
+                    ? Object.entries(bc)
+                        .filter(([, v]) => v.in_sum_cents > 0)
+                        .map(([cur, v]) => fmtMinorMoney(v.in_sum_cents, 2, cur))
+                    : [];
+                  return parts.length
+                    ? parts.join(' + ')
+                    : fmtMinorMoney(summary?.in_sum_cents || 0, 2, 'CNY');
+                })()}
+              </div>
+              {unsettledInCount > 0 && (
+                <div class="stat-sub">含 {unsettledInCount} 笔待收款 / 已退还记录</div>
+              )}
+            </div>
+            <div class="stat-card">
+              <div class="stat-k">转出（{summary?.out_count || 0} 笔）</div>
+              <div class="stat-v">
+                {(() => {
+                  const bc = summary?.by_currency;
+                  const parts = bc
+                    ? Object.entries(bc)
+                        .filter(([, v]) => v.out_sum_cents > 0)
+                        .map(([cur, v]) => fmtMinorMoney(v.out_sum_cents, 2, cur))
+                    : [];
+                  return parts.length
+                    ? parts.join(' + ')
+                    : fmtMinorMoney(summary?.out_sum_cents || 0, 2, 'CNY');
+                })()}
+              </div>
+              {unsettledOutCount > 0 && (
+                <div class="stat-sub">含 {unsettledOutCount} 笔待收款 / 已退还记录</div>
+              )}
+            </div>
           </div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-k">转出（{summary?.out_count || 0} 笔）</div>
-          <div class="stat-v">
-            {(() => {
-              const bc = summary?.by_currency;
-              const parts = bc
-                ? Object.entries(bc)
-                    .filter(([, v]) => v.out_sum_cents > 0)
-                    .map(([cur, v]) => fmtMinorMoney(v.out_sum_cents, 2, cur))
-                : [];
-              return parts.length
-                ? parts.join(' + ')
-                : fmtMinorMoney(summary?.out_sum_cents || 0, 2, 'CNY');
-            })()}
-          </div>
-        </div>
-      </div>
+        );
+      })()}
 
       {!items.length ? (
         <div class="card">
@@ -138,7 +164,7 @@ export function LedgerTransfersView({ dateRange }: { dateRange: DateRangeValue }
         </div>
       ) : (
         <>
-          <div class="data-table-wrap">
+          <div class="data-table-wrap ledger-desktop-table">
             <table class="data-table">
               <thead>
                 <tr>
@@ -155,17 +181,29 @@ export function LedgerTransfersView({ dateRange }: { dateRange: DateRangeValue }
                   const payerText = t.payer_is_self ? '我' : t.payer_name;
                   const receiverText = t.receiver_is_self ? '我' : t.receiver_name;
                   const hasFlow = Boolean(payerText || receiverText);
-                  const amtColor =
-                    t.direction === 'in'
-                      ? 'var(--jade)'
+                  const isVoid = t.status_text === '已退还' || t.status_text === '已过期';
+                  const isPending = t.status_text === '待收款';
+                  const amtColor = isVoid
+                    ? 'var(--subtle)'
+                    : isPending
+                      ? 'var(--warn-ink)'
+                      : t.direction === 'in'
+                        ? 'var(--sys-green)'
+                        : t.direction === 'out'
+                          ? 'var(--ink)'
+                          : 'var(--subtle)';
+                  const amtPrefix = isVoid
+                    ? ''
+                    : t.direction === 'in'
+                      ? '+'
                       : t.direction === 'out'
-                        ? 'var(--ink)'
-                        : 'var(--subtle)';
-                  const amtPrefix =
-                    t.direction === 'in' ? '+' : t.direction === 'out' ? '-' : '';
+                        ? '-'
+                        : '';
                   return (
                     <tr key={t.transfer_id}>
-                      <td class="mono subtle">{fmtShortDate(t.begin_ts)}</td>
+                      <td class="mono subtle" style={{ whiteSpace: 'nowrap' }}>
+                        {fmtShortDate(t.begin_ts)}
+                      </td>
                       <td>
                         {t.room_id ? (
                           <a
@@ -239,6 +277,8 @@ export function LedgerTransfersView({ dateRange }: { dateRange: DateRangeValue }
                         style={{
                           color: amtColor,
                           fontWeight: 550,
+                          whiteSpace: 'nowrap',
+                          textDecoration: isVoid ? 'line-through' : undefined,
                         }}
                       >
                         {amtPrefix}
@@ -249,6 +289,92 @@ export function LedgerTransfersView({ dateRange }: { dateRange: DateRangeValue }
                 })}
               </tbody>
             </table>
+          </div>
+
+          <div class="ledger-mobile-list">
+            {items.map((t) => {
+              const payerText = t.payer_is_self ? '我' : t.payer_name;
+              const receiverText = t.receiver_is_self ? '我' : t.receiver_name;
+              const hasFlow = Boolean(payerText || receiverText);
+              const isVoid = t.status_text === '已退还' || t.status_text === '已过期';
+              const isPending = t.status_text === '待收款';
+              const amtColor = isVoid
+                ? 'var(--subtle)'
+                : isPending
+                  ? 'var(--warn-ink)'
+                  : t.direction === 'in'
+                    ? 'var(--sys-green)'
+                    : t.direction === 'out'
+                      ? 'var(--ink)'
+                      : 'var(--subtle)';
+              const amtPrefix = isVoid
+                ? ''
+                : t.direction === 'in'
+                  ? '+'
+                  : t.direction === 'out'
+                    ? '-'
+                    : '';
+              const openChat = () => {
+                if (t.room_id) {
+                  navigate(
+                    `/chat/${encodeURIComponent(t.room_id)}${
+                      t.message_id ? `?around=${t.message_id}` : ''
+                    }`
+                  );
+                }
+              };
+              return (
+                <div
+                  key={`m-${t.transfer_id}`}
+                  class={`ledger-mobile-card ${t.room_id ? 'clickable' : ''}`}
+                  onClick={openChat}
+                >
+                  <div class="ledger-mobile-top">
+                    <div class="truncate" style={{ fontWeight: 550, color: 'var(--ink)' }}>
+                      {hasFlow
+                        ? `${payerText || '—'} → ${receiverText || '—'}`
+                        : t.counterpart_name || '—'}
+                    </div>
+                    <span
+                      class="mono"
+                      style={{
+                        color: amtColor,
+                        fontWeight: 600,
+                        flexShrink: 0,
+                        textDecoration: isVoid ? 'line-through' : undefined,
+                      }}
+                    >
+                      {amtPrefix}
+                      {t.amount || '—'}
+                    </span>
+                  </div>
+                  {t.memo && (
+                    <div class="muted" style={{ fontSize: 'var(--fs-meta)' }}>
+                      {t.memo}
+                    </div>
+                  )}
+                  <div class="ledger-mobile-meta">
+                    <span
+                      class={`chip ${
+                        t.status_text === '已收款'
+                          ? 'jade'
+                          : t.status_text === '待收款'
+                            ? 'warn'
+                            : ''
+                      }`}
+                    >
+                      {t.status_text || '已记录'}
+                    </span>
+                    {t.room_id && (
+                      <span class="subtle truncate">{t.room_title || t.room_id}</span>
+                    )}
+                    <span class="mono subtle" style={{ marginLeft: 'auto', flexShrink: 0 }}>
+                      {fmtShortDate(t.begin_ts)}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
           </div>
           <InfiniteScrollFooter
             hasMore={transfersQuery.hasMore}

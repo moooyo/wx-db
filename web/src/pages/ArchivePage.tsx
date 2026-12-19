@@ -1,9 +1,20 @@
 import { useState } from 'preact/hooks';
-import { ShieldCheck, Cpu, Smile, UserPlus, ListOrdered, Search, X } from 'lucide-preact';
-import { apiJson, blobUrl, fmtFullDateTime, fmtShortDate, fmtTime } from '../lib/api';
+import {
+  ShieldCheck,
+  Cpu,
+  Smile,
+  UserPlus,
+  ListOrdered,
+  Search,
+  X,
+  LogOut,
+  ChevronRight,
+} from 'lucide-preact';
+import { apiJson, blobUrl, fmtFullDateTime, fmtShortDate, fmtTime, navigate } from '../lib/api';
 import { useQuery } from '../lib/query';
 import { useInfiniteQuery } from '../lib/useInfiniteQuery';
 import type {
+  AnchorRect,
   ArchiveStatusResponse,
   EmoticonPackageRow,
   EmoticonRow,
@@ -52,8 +63,10 @@ const EMOTICON_PAGE_SIZE = 48;
 
 export function ArchivePage({
   onOpenLightbox,
+  onRequestLogout,
 }: {
   onOpenLightbox?: (media: LightboxMedia) => void;
+  onRequestLogout?: (rect: AnchorRect) => void;
 }) {
   const [tab, setTab] = useState<'emoticons' | 'requests' | 'solitaires'>('emoticons');
   const [activePkg, setActivePkg] = useState('');
@@ -173,12 +186,25 @@ export function ArchivePage({
             style={{
               display: 'inline-flex',
               alignItems: 'center',
-              gap: '8px',
+              gap: '10px',
               fontSize: 'var(--fs-meta)',
+              flexWrap: 'wrap',
             }}
           >
-            <span class="pulse" aria-hidden="true" />
-            <span class="mono subtle">已同步 {syncTime}</span>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+              <span class="pulse" aria-hidden="true" />
+              <span class="mono subtle">已同步 {syncTime}</span>
+            </span>
+            {onRequestLogout && (
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm press archive-mobile-logout"
+                onClick={(e) => onRequestLogout(e.currentTarget.getBoundingClientRect())}
+              >
+                <LogOut size={13} aria-hidden="true" />
+                退出登录
+              </button>
+            )}
           </div>
         </div>
 
@@ -230,10 +256,14 @@ export function ArchivePage({
               }}
             >
               <span class="subtle">完整性校验</span>
-              <span class="mono">
-                {status.last_verify_ms
-                  ? fmtFullDateTime(Math.floor(status.last_verify_ms / 1000))
-                  : '尚未校验'}
+              <span>
+                {status.last_verify_ms ? (
+                  <span class="mono">
+                    {fmtFullDateTime(Math.floor(status.last_verify_ms / 1000))}
+                  </span>
+                ) : (
+                  <span class="chip warn">尚未校验</span>
+                )}
               </span>
               <span class="subtle">最近备份</span>
               <span>
@@ -304,7 +334,21 @@ export function ArchivePage({
                 </span>
               </span>
               <span class="subtle">文章待处理</span>
-              <span class="mono">{(status.articles_pending || 0).toLocaleString('en-US')} 篇</span>
+              <span>
+                {(status.articles_pending || 0) > 0 ? (
+                  <button
+                    type="button"
+                    class="chip warn press"
+                    style={{ border: 0, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '3px' }}
+                    onClick={() => navigate('/articles?state=todo')}
+                  >
+                    <span class="mono">{(status.articles_pending || 0).toLocaleString('en-US')}</span> 篇
+                    <ChevronRight size={12} aria-hidden="true" />
+                  </button>
+                ) : (
+                  <span class="mono">0 篇</span>
+                )}
+              </span>
             </div>
           </section>
         </div>
@@ -323,12 +367,12 @@ export function ArchivePage({
               {
                 value: 'requests',
                 label: '好友验证',
-                ...(requests !== null ? { count: requests.length } : {}),
+                count: status.friend_requests ?? requests?.length ?? 0,
               },
               {
                 value: 'solitaires',
                 label: '群接龙',
-                ...(solitaires !== null ? { count: solitaires.length } : {}),
+                count: status.solitaires ?? solitaires?.length ?? 0,
               },
             ]}
           />
@@ -615,11 +659,22 @@ export function ArchivePage({
                         style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}
                       >
                         <strong class="truncate">{s.title || '群接龙'}</strong>
-                        {s.room_title && (
-                          <span class="chip truncate" style={{ maxWidth: '220px' }}>
-                            {s.room_title}
-                          </span>
-                        )}
+                        {s.room_title &&
+                          (s.room_id ? (
+                            <button
+                              type="button"
+                              class="chip truncate press"
+                              style={{ maxWidth: '220px', border: 0, cursor: 'pointer' }}
+                              title={`打开会话 ${s.room_title}`}
+                              onClick={() => navigate(`/chat/${encodeURIComponent(s.room_id!)}`)}
+                            >
+                              {s.room_title}
+                            </button>
+                          ) : (
+                            <span class="chip truncate" style={{ maxWidth: '220px' }}>
+                              {s.room_title}
+                            </span>
+                          ))}
                       </div>
                       <span
                         class="mono subtle"

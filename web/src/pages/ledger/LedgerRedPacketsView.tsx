@@ -207,9 +207,22 @@ export function LedgerRedPacketsView({ dateRange }: { dateRange: DateRangeValue 
                       {fmtShortDate(rp.begin_ts)}
                     </div>
                   </div>
-                  <span class={`chip ${rp.is_group_split ? 'warn' : 'vermilion'}`}>
-                    {rp.status_text || (rp.is_group_split ? '群收款' : '红包')}
-                  </span>
+                  {(() => {
+                    const stText =
+                      !rp.status_text || rp.status_text === '红包'
+                        ? rp.is_group_split
+                          ? '群收款'
+                          : '待领取'
+                        : rp.status_text;
+                    const chipTone = rp.is_group_split
+                      ? 'warn'
+                      : stText === '已过期'
+                        ? ''
+                        : stText === '已领取' || stText === '已领完'
+                          ? 'jade'
+                          : 'vermilion';
+                    return <span class={`chip ${chipTone}`}>{stText}</span>;
+                  })()}
                 </div>
               </SheenCard>
             ))}

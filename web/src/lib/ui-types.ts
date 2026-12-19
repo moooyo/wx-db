@@ -53,6 +53,8 @@ export interface LightboxMedia {
   alt?: string;
   notice?: string;
   filename?: string;
+  items?: LightboxMedia[];
+  index?: number;
 }
 
 export interface DateRangeValue {
@@ -425,6 +427,8 @@ export interface ArchiveStatusResponse {
   articles_total: number;
   articles_pending?: number;
   emoticons?: number;
+  friend_requests?: number;
+  solitaires?: number;
   last_ingest_ms?: number | null;
   last_message_ts?: number | null;
   last_verify_ms?: number | null;
@@ -461,6 +465,7 @@ export interface FriendRequestRow {
 
 export interface SolitaireRow {
   sid: string;
+  room_id?: string | null;
   title: string | null;
   room_title: string | null;
   header: string | null;

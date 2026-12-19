@@ -65,6 +65,8 @@ pub(in crate::web) async fn api_status(State(st): State<Arc<WebState>>) -> Respo
                 "articles_pending": v.articles_pending,
                 "moments": v.moments,
                 "emoticons": v.emoticons,
+                "friend_requests": v.friend_requests,
+                "solitaires": v.solitaires,
                 "statements": v.statements,
                 "index_dirty": v.index_dirty,
                 "last_message_ts": v.last_message_ts,

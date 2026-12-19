@@ -1,6 +1,6 @@
 import type { JSX } from 'preact';
 import { useRef, useState } from 'preact/hooks';
-import { ArrowRight, Loader2 } from 'lucide-preact';
+import { ArrowRight, Eye, EyeOff, Loader2 } from 'lucide-preact';
 import { ApiError, apiFetch } from '../lib/api';
 
 const HEX_BG = Array.from({ length: 40 }, (_, i) => {
@@ -12,6 +12,7 @@ const HEX_BG = Array.from({ length: 40 }, (_, i) => {
 
 export function LoginPage({ onSuccess }: { onSuccess: () => void }) {
   const [token, setToken] = useState('');
+  const [showToken, setShowToken] = useState(false);
   const [phase, setPhase] = useState<'idle' | 'verifying' | 'error' | 'done'>('idle');
   const [errMsg, setErrMsg] = useState('');
   const [shaking, setShaking] = useState(false);
@@ -91,10 +92,12 @@ export function LoginPage({ onSuccess }: { onSuccess: () => void }) {
           class="serif"
           style={{
             margin: 0,
-            fontSize: '32px',
+            fontSize: 'clamp(22px, 6.2vw, 32px)',
             fontWeight: 600,
             letterSpacing: '0.02em',
             color: '#F4F4F2',
+            textWrap: 'balance',
+            textAlign: 'center',
           }}
         >
           你的微信，只存在你这里。
@@ -121,7 +124,7 @@ export function LoginPage({ onSuccess }: { onSuccess: () => void }) {
               <>
                 <input
                   ref={inputRef}
-                  type="password"
+                  type={showToken ? 'text' : 'password'}
                   class="login-input"
                   value={token}
                   onInput={(e) => {
@@ -135,6 +138,33 @@ export function LoginPage({ onSuccess }: { onSuccess: () => void }) {
                   autoFocus
                   aria-label="访问令牌"
                 />
+                <button
+                  type="button"
+                  class="press"
+                  aria-label={showToken ? '隐藏访问令牌' : '显示访问令牌'}
+                  title={showToken ? '隐藏令牌' : '显示令牌'}
+                  onClick={() => setShowToken((v) => !v)}
+                  style={{
+                    width: '34px',
+                    height: '34px',
+                    marginRight: '4px',
+                    borderRadius: '17px',
+                    border: 0,
+                    background: 'transparent',
+                    color: 'rgba(244, 244, 242, 0.72)',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    cursor: 'pointer',
+                    flex: '0 0 34px',
+                  }}
+                >
+                  {showToken ? (
+                    <EyeOff size={16} aria-hidden="true" />
+                  ) : (
+                    <Eye size={16} aria-hidden="true" />
+                  )}
+                </button>
                 <button
                   type="submit"
                   class="press"
@@ -159,7 +189,11 @@ export function LoginPage({ onSuccess }: { onSuccess: () => void }) {
               </>
             )}
           </div>
-          <div style={{ minHeight: '20px', fontSize: 'var(--fs-meta)', color: '#F59E94' }}>
+          <div
+            role="alert"
+            aria-live="polite"
+            style={{ minHeight: '20px', fontSize: 'var(--fs-meta)', color: '#F59E94' }}
+          >
             {errMsg}
           </div>
         </form>

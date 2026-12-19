@@ -452,25 +452,49 @@ impl ArchiveDb {
                 });
             } else {
                 if q.has_image {
-                    if let Some(img_att) = row_atts.into_iter().find(|a| a.role == "image") {
-                        hit_attachment = Some(to_hit_att(&img_att));
-                        if let Some(ocr) = img_att.ocr_text.filter(|s| !s.trim().is_empty()) {
+                    if let Some(img_att) = row_atts.iter().find(|a| a.role == "image") {
+                        hit_attachment = Some(to_hit_att(img_att));
+                        if let Some(ocr) = img_att.ocr_text.as_deref().filter(|s| !s.trim().is_empty()) {
                             snippets.push(crate::search::Snippet {
                                 kind: "ocr".to_string(),
-                                text: ocr,
+                                text: ocr.to_string(),
                                 spans: Vec::new(),
                                 offset_ms: None,
                             });
                         }
                     }
                 }
-                if snippets.is_empty() && !text.trim().is_empty() {
-                    snippets.push(crate::search::Snippet {
-                        kind: "body".to_string(),
-                        text,
-                        spans: Vec::new(),
-                        offset_ms: None,
-                    });
+                if snippets.is_empty() {
+                    if !text.trim().is_empty() {
+                        snippets.push(crate::search::Snippet {
+                            kind: "body".to_string(),
+                            text,
+                            spans: Vec::new(),
+                            offset_ms: None,
+                        });
+                    } else if let Some(att) = row_atts.first() {
+                        let fallback = if let Some(fname) =
+                            att.filename.as_deref().filter(|s| !s.trim().is_empty())
+                        {
+                            format!("[文件] {fname}")
+                        } else {
+                            let has_live = row_atts.iter().any(|a| a.role == "live_video");
+                            match att.role.as_str() {
+                                "image" if has_live => "[实况照片]".to_string(),
+                                "image" => "[图片]".to_string(),
+                                "video" | "live_video" => "[视频]".to_string(),
+                                "audio" | "voice" => "[语音]".to_string(),
+                                "file" => "[文件]".to_string(),
+                                _ => "[附件]".to_string(),
+                            }
+                        };
+                        snippets.push(crate::search::Snippet {
+                            kind: "body".to_string(),
+                            text: fallback,
+                            spans: Vec::new(),
+                            offset_ms: None,
+                        });
+                    }
                 }
             }
             last_cursor_tuple = Some((sent_ts, sort_seq, id));

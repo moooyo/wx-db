@@ -386,6 +386,14 @@ impl ArchiveDb {
             .conn
             .query_row("SELECT COUNT(*) FROM emoticons", [], |r| r.get(0))
             .unwrap_or(0);
+        let friend_requests: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM friend_requests", [], |r| r.get(0))
+            .unwrap_or(0);
+        let solitaires: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM solitaires", [], |r| r.get(0))
+            .unwrap_or(0);
         let local = self.load_local_state()?;
 
         // Derive last_ingest_ms from O(1) rightmost index/PK probes (plus any legacy
@@ -414,6 +422,8 @@ impl ArchiveDb {
             articles_pending,
             moments,
             emoticons,
+            friend_requests,
+            solitaires,
             statements,
             index_dirty,
             last_message_ts,

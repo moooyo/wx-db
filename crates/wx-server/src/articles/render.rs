@@ -379,7 +379,7 @@ fn render_document_with_stats(
                     }
                 } else {
                     missing += 1;
-                    out.push_str("<div class=\"missing-img\">[Image unavailable offline]</div>");
+                    out.push_str("<div class=\"missing-img\">[图片未离线保存]</div>");
                 }
                 if !node.text.trim().is_empty() {
                     out.push_str("<figcaption>");
@@ -450,7 +450,7 @@ mod tests {
         );
         let rendered = render_document(&doc, &assets);
         assert!(!rendered.contains("onerror"));
-        assert!(rendered.contains("Image unavailable offline"));
+        assert!(rendered.contains("图片未离线保存"));
     }
 
     #[test]

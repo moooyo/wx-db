@@ -529,49 +529,62 @@ export function MomentsPage({
                       </div>
                     )}
 
-                    {media.length > 0 && (
-                      <div class={`moment-grid ${gridClass}`}>
-                        {media.slice(0, 9).map((it, mi) => {
-                          const isVideo = it.kind === 'video';
-                          return (
-                            <SheenCard
-                              key={mi}
-                              className="moment-img"
-                              onClick={() =>
-                                onOpenLightbox({
-                                  sha256: it.blob_sha256,
-                                  kind: isVideo ? 'video' : 'image',
-                                  alt: m.author_name,
-                                })
-                              }
-                            >
-                              {isVideo ? (
-                                <>
-                                  {it.thumb_sha256 ? (
-                                    <img
-                                      src={blobUrl(it.thumb_sha256, { thumb: 480 })}
-                                      alt="视频封面"
-                                      loading="lazy"
-                                    />
-                                  ) : (
-                                    <video muted playsInline preload="none" aria-hidden="true" />
-                                  )}
-                                  <span class="moment-play" aria-hidden="true">
-                                    <Play size={18} fill="currentColor" />
-                                  </span>
-                                </>
-                              ) : (
-                                <img
-                                  src={blobUrl(it.blob_sha256, { thumb: 480 })}
-                                  alt=""
-                                  loading="lazy"
-                                />
-                              )}
-                            </SheenCard>
-                          );
-                        })}
-                      </div>
-                    )}
+                    {media.length > 0 && (() => {
+                      const visibleMedia = media.slice(0, 9);
+                      const galleryItems: LightboxMedia[] = visibleMedia.map((item, idx) => ({
+                        sha256: item.blob_sha256,
+                        kind: item.kind === 'video' ? 'video' : 'image',
+                        alt: `${m.author_name} 的动态媒体 ${idx + 1}`,
+                      }));
+                      return (
+                        <div class={`moment-grid ${gridClass}`}>
+                          {visibleMedia.map((it, mi) => {
+                            const isVideo = it.kind === 'video';
+                            return (
+                              <SheenCard
+                                key={mi}
+                                className="moment-img"
+                                ariaLabel={
+                                  isVideo
+                                    ? `播放 ${m.author_name} 的视频`
+                                    : `预览 ${m.author_name} 的第 ${mi + 1} 张图片`
+                                }
+                                onClick={() =>
+                                  onOpenLightbox({
+                                    ...galleryItems[mi],
+                                    items: galleryItems.length > 1 ? galleryItems : undefined,
+                                    index: mi,
+                                  })
+                                }
+                              >
+                                {isVideo ? (
+                                  <>
+                                    {it.thumb_sha256 ? (
+                                      <img
+                                        src={blobUrl(it.thumb_sha256, { thumb: 480 })}
+                                        alt="视频封面"
+                                        loading="lazy"
+                                      />
+                                    ) : (
+                                      <video muted playsInline preload="none" aria-hidden="true" />
+                                    )}
+                                    <span class="moment-play" aria-hidden="true">
+                                      <Play size={18} fill="currentColor" />
+                                    </span>
+                                  </>
+                                ) : (
+                                  <img
+                                    src={blobUrl(it.blob_sha256, { thumb: 480 })}
+                                    alt=""
+                                    loading="lazy"
+                                  />
+                                )}
+                              </SheenCard>
+                            );
+                          })}
+                        </div>
+                      );
+                    })()}
 
                     {(m.link_title || m.link_url) &&
                       (() => {
@@ -721,33 +734,124 @@ export function MomentsPage({
             <EmptyState text="暂无互动通知" />
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-              {notifs.map((n) => (
-                <div
-                  key={n.id}
-                  style={{
-                    padding: '10px 12px',
-                    borderRadius: '12px',
-                    background: 'var(--paper)',
-                    fontSize: 'var(--fs-small)',
-                  }}
-                >
-                  <div
+              {notifs.map((n) => {
+                const matchedLocal =
+                  n.moment_id != null
+                    ? items.find((m) => m.id === n.moment_id)
+                    : n.feed_id
+                      ? items.find((m) => m.tid === n.feed_id)
+                      : undefined;
+                const targetId = n.moment_id ?? matchedLocal?.id ?? null;
+                const localMedia = matchedLocal
+                  ? parseJsonSafe<WebMomentMediaItem[]>(matchedLocal.media_json, [])
+                  : [];
+                const previewThumb =
+                  n.moment_thumb_sha256 ||
+                  localMedia[0]?.thumb_sha256 ||
+                  localMedia[0]?.blob_sha256 ||
+                  null;
+                const previewText = (n.moment_text || matchedLocal?.text || '').trim();
+                const senderName = n.from_nick || n.from_user || '联系人';
+
+                const jumpToMoment = () => {
+                  if (targetId == null) return;
+                  setNotifOpen(false);
+                  const targetEl = document.getElementById(`moment-${targetId}`);
+                  if (targetEl && scrollRef.current) {
+                    scrollMomentToCenter(scrollRef.current, targetEl);
+                    setFlashId(targetId);
+                    setTimeout(() => setFlashId((cur) => (cur === targetId ? null : cur)), 2200);
+                  } else {
+                    navigate(`/moments?around=${targetId}`);
+                  }
+                };
+
+                return (
+                  <button
+                    key={n.id}
+                    type="button"
+                    disabled={targetId == null}
+                    onClick={jumpToMoment}
+                    class={`moment-notif-item ${targetId != null ? 'press' : ''}`}
                     style={{
                       display: 'flex',
-                      justifyContent: 'space-between',
-                      marginBottom: '4px',
+                      alignItems: 'flex-start',
+                      gap: '10px',
+                      width: '100%',
+                      textAlign: 'left',
+                      border: 0,
+                      padding: '10px 12px',
+                      borderRadius: '12px',
+                      background: 'var(--paper)',
+                      fontSize: 'var(--fs-small)',
+                      cursor: targetId != null ? 'pointer' : 'default',
                     }}
                   >
-                    <strong>{n.from_nick || n.from_user || '联系人'}</strong>
-                    <span class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
-                      {fmtShortDate(n.ts)}
-                    </span>
-                  </div>
-                  <div class="muted">
-                    {n.content || (n.notif_type === 1 ? '赞了你的朋友圈' : '评论了朋友圈')}
-                  </div>
-                </div>
-              ))}
+                    <Avatar
+                      id={n.from_user || n.id}
+                      name={senderName}
+                      sha256={n.from_avatar}
+                      size={32}
+                    />
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          gap: '8px',
+                          marginBottom: '3px',
+                        }}
+                      >
+                        <strong class="truncate" style={{ color: 'var(--ink)' }}>
+                          {senderName}
+                        </strong>
+                        <span
+                          class="mono subtle"
+                          style={{ fontSize: 'var(--fs-micro)', flexShrink: 0 }}
+                        >
+                          {fmtShortDate(n.ts)}
+                        </span>
+                      </div>
+                      <div class="muted" style={{ lineHeight: 1.45 }}>
+                        {n.content || (n.notif_type === 1 ? '赞了你的朋友圈' : '评论了朋友圈')}
+                      </div>
+                      {previewText && !previewThumb && (
+                        <div
+                          class="subtle truncate"
+                          style={{
+                            fontSize: 'var(--fs-micro)',
+                            marginTop: '4px',
+                            paddingLeft: '8px',
+                            borderLeft: '2px solid var(--line)',
+                          }}
+                        >
+                          {previewText}
+                        </div>
+                      )}
+                    </div>
+                    {previewThumb ? (
+                      <img
+                        src={blobUrl(previewThumb, { thumb: 240 })}
+                        alt=""
+                        loading="lazy"
+                        style={{
+                          width: '44px',
+                          height: '44px',
+                          borderRadius: '8px',
+                          objectFit: 'cover',
+                          flexShrink: 0,
+                          background: 'var(--sunken)',
+                        }}
+                      />
+                    ) : previewText ? null : targetId != null ? (
+                      <span class="chip" style={{ flexShrink: 0 }}>
+                        查看
+                      </span>
+                    ) : null}
+                  </button>
+                );
+              })}
               <InfiniteScrollFooter
                 compact
                 hasMore={notifsQuery.hasMore}

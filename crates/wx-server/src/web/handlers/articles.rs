@@ -77,16 +77,16 @@ pub(in crate::web) async fn api_article_search(
                     (total, db.article_state_counts()?)
                 };
 
-                if let Some((cur_upd, cur_id)) = p.cursor.as_deref().and_then(|c| {
+                if let Some((cur_sort, cur_id)) = p.cursor.as_deref().and_then(|c| {
                     let mut it = c.split(':');
                     Some((it.next()?.parse::<i64>().ok()?, it.next()?.parse::<i64>().ok()?))
                 }) {
                     let i1 = binds.len() + 1;
                     let i2 = i1 + 1;
-                    binds.push(cur_upd.into());
+                    binds.push(cur_sort.into());
                     binds.push(cur_id.into());
                     conds.push(format!(
-                        "(updated_ms < ?{i1} OR (updated_ms = ?{i1} AND id < ?{i2}))"
+                        "(COALESCE(published_ts, updated_ms / 1000) < ?{i1} OR (COALESCE(published_ts, updated_ms / 1000) = ?{i1} AND id < ?{i2}))"
                     ));
                 }
                 binds.push((lim + 1).into());
@@ -97,9 +97,9 @@ pub(in crate::web) async fn api_article_search(
                 };
                 let sql = format!(
                     "SELECT id, canonical_key, publisher_id, publisher_name, title, published_ts,
-                            capture_state, updated_ms, canonical_url,
+                            capture_state, COALESCE(published_ts, updated_ms / 1000) AS sort_ts, canonical_url,
                             (SELECT last_error FROM article_fetch_state WHERE article_id = articles.id)
-                     FROM articles WHERE {where_sql} ORDER BY updated_ms DESC, id DESC LIMIT ?{}",
+                     FROM articles WHERE {where_sql} ORDER BY sort_ts DESC, id DESC LIMIT ?{}",
                     binds.len()
                 );
                 let mut stmt = db.conn().prepare(&sql)?;

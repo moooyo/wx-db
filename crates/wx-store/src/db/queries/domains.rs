@@ -215,16 +215,26 @@ impl ArchiveDb {
         let mut has_more = false;
         let (sql, binds): (&str, Vec<rusqlite::types::Value>) = match parsed {
             Some((ts, id)) => (
-                "SELECT id, local_id, feed_id, notif_type, ts, from_user, from_nick, to_user, to_nick, content
-                 FROM moment_notifications
-                 WHERE ts < ?1 OR (ts = ?1 AND id < ?2)
-                 ORDER BY ts DESC, id DESC LIMIT ?3",
+                "SELECT mn.id, mn.local_id, mn.feed_id, mn.notif_type, mn.ts, mn.from_user,
+                        COALESCE(NULLIF(fc.remark,''), NULLIF(fc.nickname,''), NULLIF(mn.from_nick,''), mn.from_user),
+                        mn.to_user, mn.to_nick, mn.content,
+                        fc.avatar_sha256, m.id, m.text, m.media_json
+                 FROM moment_notifications mn
+                 LEFT JOIN contacts fc ON fc.handle = mn.from_user
+                 LEFT JOIN moments m ON m.tid = mn.feed_id
+                 WHERE mn.ts < ?1 OR (mn.ts = ?1 AND mn.id < ?2)
+                 ORDER BY mn.ts DESC, mn.id DESC LIMIT ?3",
                 vec![ts.into(), id.into(), ((lim + 1) as i64).into()],
             ),
             None => (
-                "SELECT id, local_id, feed_id, notif_type, ts, from_user, from_nick, to_user, to_nick, content
-                 FROM moment_notifications
-                 ORDER BY ts DESC, id DESC LIMIT ?1",
+                "SELECT mn.id, mn.local_id, mn.feed_id, mn.notif_type, mn.ts, mn.from_user,
+                        COALESCE(NULLIF(fc.remark,''), NULLIF(fc.nickname,''), NULLIF(mn.from_nick,''), mn.from_user),
+                        mn.to_user, mn.to_nick, mn.content,
+                        fc.avatar_sha256, m.id, m.text, m.media_json
+                 FROM moment_notifications mn
+                 LEFT JOIN contacts fc ON fc.handle = mn.from_user
+                 LEFT JOIN moments m ON m.tid = mn.feed_id
+                 ORDER BY mn.ts DESC, mn.id DESC LIMIT ?1",
                 vec![((lim + 1) as i64).into()],
             ),
         };
@@ -235,6 +245,17 @@ impl ArchiveDb {
                 has_more = true;
                 break;
             }
+            let media_json: Option<String> = r.get(13)?;
+            let moment_thumb_sha256 = media_json.as_deref().and_then(|s| {
+                let arr: Vec<serde_json::Value> = serde_json::from_str(s).ok()?;
+                let first = arr.first()?;
+                first
+                    .get("thumb_sha256")
+                    .or_else(|| first.get("blob_sha256"))
+                    .and_then(|v| v.as_str())
+                    .filter(|h| !h.is_empty())
+                    .map(str::to_string)
+            });
             rows_vec.push(MomentNotificationRow {
                 id: r.get(0)?,
                 local_id: r.get(1)?,
@@ -246,6 +267,10 @@ impl ArchiveDb {
                 to_user: r.get(7)?,
                 to_nick: r.get(8)?,
                 content: r.get(9)?,
+                from_avatar: r.get(10)?,
+                moment_id: r.get(11)?,
+                moment_text: r.get(12)?,
+                moment_thumb_sha256,
             });
         }
         let next_cursor = if has_more {

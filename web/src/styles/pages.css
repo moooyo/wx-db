@@ -224,10 +224,48 @@
 }
 
 
+/* Ledger responsive layout & mobile card list */
+.ledger-msg-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 310px;
+  gap: 24px;
+  align-items: start;
+}
+.ledger-mobile-list {
+  display: none;
+  flex-direction: column;
+  gap: 10px;
+}
+.ledger-mobile-card {
+  padding: 12px 14px;
+  border-radius: var(--r-card);
+  background: var(--card);
+  box-shadow: var(--ring);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ledger-mobile-card.clickable { cursor: pointer; }
+.ledger-mobile-card.clickable:hover { background: var(--hover-2); }
+.ledger-mobile-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: var(--fs-small);
+}
+.ledger-mobile-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-micro);
+}
+
 /* Responsive breakpoints: 1180px & 760px */
 @media (max-width: 1180px) {
   .info-pane.desktop-pane { display: none; }
-  .search-msg-grid { grid-template-columns: 1fr; }
+  .search-msg-grid,
+  .ledger-msg-grid { grid-template-columns: 1fr; }
 }
 @media (max-width: 760px) {
   .shell { flex-direction: column-reverse; }
@@ -242,22 +280,30 @@
     justify-content: space-around;
   }
   .rail-nav { flex-direction: row; justify-content: space-around; flex: 1; width: auto; }
-  .rail-item { width: 48px; height: 46px; }
-  .rail-foot { width: auto; padding-top: 0; }
-  .rail-foot::before { display: none; }
-  .rail-logout { width: 48px; height: 46px; }
+  .rail-item { width: 52px; height: 46px; }
+  .rail-foot { display: none; }
+  .archive-mobile-logout { display: inline-flex; }
+  .stat-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    margin-bottom: 16px;
+  }
+  .stat-card { padding: 13px 14px; }
+  .stat-v { font-size: clamp(16px, 4.6vw, 20px); }
+  .ledger-desktop-table { display: none; }
+  .ledger-mobile-list { display: flex; }
   .chat-list-pane, .articles-list { flex: 1 1 100%; width: 100%; border-right: 0; }
   .chat-layout.has-room .chat-list-pane { display: none; }
   .chat-layout:not(.has-room) .chat-main-pane { display: none; }
   .chat-header-back { display: inline-flex; }
-  .chat-header { padding: 0 10px; gap: 6px; }
+  .chat-header { padding: 0 8px; gap: 4px; }
   .chat-header-id { gap: 8px; padding: 4px; margin-left: -2px; }
-  .chat-header-actions { gap: 2px; }
+  .chat-header-actions { gap: 4px; }
   .chat-header-actions .icon-btn,
-  .chat-header-back { width: 32px; height: 32px; }
+  .chat-header-back { width: 38px; height: 38px; flex-shrink: 0; }
   .chat-header-sub { font-size: 11px; }
   .articles-layout.has-article .articles-list { display: none; }
   .articles-layout:not(.has-article) .articles-reader { display: none; }
-  .page-scroll { padding: 20px 16px 48px; }
+  .page-scroll { padding: 16px 14px 48px; }
   .card-grid-2, .suggest-cols { grid-template-columns: 1fr; }
 }

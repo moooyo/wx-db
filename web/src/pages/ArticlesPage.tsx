@@ -6,6 +6,8 @@ import {
   ArrowLeft,
   Tag,
   MessageSquare,
+  Search,
+  X,
 } from 'lucide-preact';
 import {
   apiFetch,
@@ -65,7 +67,13 @@ export function ArticlesPage({
   articleId: string | null;
   showToast: ShowToastFn;
 }) {
-  const [filter, setFilter] = useState<'all' | 'complete' | 'todo'>('all');
+  const [filter, setFilter] = useState<'all' | 'complete' | 'todo' | 'deleted'>(() => {
+    const st = new URLSearchParams(window.location.search).get('state');
+    if (st === 'complete' || st === 'todo' || st === 'deleted') return st;
+    return 'all';
+  });
+  const [searchInput, setSearchInput] = useState('');
+  const [debouncedQ, setDebouncedQ] = useState('');
   const [stateCounts, setStateCounts] = useState<Record<string, number>>({});
   const [queuedIds, setQueuedIds] = useState<Record<number, boolean>>({});
   const [editOpen, setEditOpen] = useState(false);
@@ -75,9 +83,14 @@ export function ArticlesPage({
   const readerRef = useRef<HTMLElement>(null);
   const listScrollRef = useRef<HTMLDivElement>(null);
 
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedQ(searchInput.trim()), 200);
+    return () => clearTimeout(t);
+  }, [searchInput]);
+
   const listUrl = `/api/articles/search?limit=${ARTICLE_PAGE_SIZE}${
     filter === 'all' ? '' : `&state=${filter}`
-  }`;
+  }${debouncedQ ? `&q=${encodeURIComponent(debouncedQ)}` : ''}`;
 
   const listQuery = useInfiniteQuery<ArticleSearchResponse, ArticleHit>({
     key: listUrl,
@@ -188,12 +201,14 @@ export function ArticlesPage({
 
   const totalCount = Object.values(stateCounts).reduce((a, b) => a + b, 0);
   const completeCount = stateCounts.complete || 0;
+  const deletedCount = stateCounts.deleted || 0;
   const todoCount =
     (stateCounts.pending || 0) +
     (stateCounts.partial || 0) +
     (stateCounts.blocked || 0) +
     (stateCounts.failed || 0);
   const safeCanonicalUrl = safeHttpUrl(detail?.canonical_url);
+  const savedTags = detail ? parseJsonSafe<string[]>(detail.tags_json, []) : [];
 
   return (
     <div class={`articles-layout ${articleId ? 'has-article' : ''}`}>
@@ -201,9 +216,30 @@ export function ArticlesPage({
         <div class="chat-list-top">
           <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between' }}>
             <h1 class="pane-title">文章</h1>
-            <span class="mono subtle" style={{ fontSize: 'var(--fs-meta)' }}>
-              {totalCount.toLocaleString('en-US')}
+            <span class="subtle" style={{ fontSize: 'var(--fs-micro)' }}>
+              按发布时间倒序 · <span class="mono">{totalCount.toLocaleString('en-US')}</span> 篇
             </span>
+          </div>
+          <div class="find-field" style={{ borderRadius: '9999px' }}>
+            <Search size={14} class="subtle" aria-hidden="true" />
+            <input
+              type="text"
+              value={searchInput}
+              onInput={(e) => setSearchInput(e.currentTarget.value)}
+              placeholder="搜索标题、正文、公众号…"
+              aria-label="搜索文章"
+            />
+            {searchInput && (
+              <button
+                type="button"
+                class="icon-btn"
+                style={{ width: '22px', height: '22px' }}
+                aria-label="清空文章搜索"
+                onClick={() => setSearchInput('')}
+              >
+                <X size={13} aria-hidden="true" />
+              </button>
+            )}
           </div>
           <SegmentedControl
             ariaLabel="文章状态筛选"
@@ -213,6 +249,9 @@ export function ArticlesPage({
               { value: 'all', label: '全部', count: totalCount },
               { value: 'complete', label: '已离线', count: completeCount },
               { value: 'todo', label: '待处理', count: todoCount },
+              ...(deletedCount > 0
+                ? [{ value: 'deleted' as const, label: '已删除', count: deletedCount }]
+                : []),
             ]}
           />
         </div>
@@ -315,6 +354,7 @@ export function ArticlesPage({
               title={detail.title || detail.canonical_key}
               publisher={detail.publisher_name || detail.publisher_id}
               html={detail.safe_html || ''}
+              onBack={() => navigate('/articles')}
             />
             <article class="article-prose">
               <div
@@ -370,17 +410,18 @@ export function ArticlesPage({
                     marginBottom: '18px',
                     background: 'var(--danger-soft)',
                     display: 'flex',
+                    flexWrap: 'wrap',
                     alignItems: 'center',
                     justifyContent: 'space-between',
-                    gap: '12px',
+                    gap: '10px 12px',
                   }}
                 >
-                  <span style={{ color: 'var(--danger-ink)', fontWeight: 500 }}>
+                  <span style={{ color: 'var(--danger-ink)', fontWeight: 500, minWidth: '180px', flex: '1 1 auto' }}>
                     {formatFailureReason(detail.failure_reason)
                       ? `正文被拦截：${formatFailureReason(detail.failure_reason)}`
                       : '正文被拦截，可导入 .mhtml 补全'}
                   </span>
-                  <div style={{ display: 'flex', gap: '8px', flexShrink: 0 }}>
+                  <div style={{ display: 'flex', gap: '8px', flexShrink: 0, flexWrap: 'wrap' }}>
                     {detail.failure_reason !== 'unsigned_url' && (
                       <button
                         type="button"
@@ -411,12 +452,13 @@ export function ArticlesPage({
                     marginBottom: '18px',
                     background: 'var(--warn-soft)',
                     display: 'flex',
+                    flexWrap: 'wrap',
                     alignItems: 'center',
                     justifyContent: 'space-between',
-                    gap: '12px',
+                    gap: '10px 12px',
                   }}
                 >
-                  <span style={{ color: 'var(--warn-ink)', fontWeight: 500 }}>
+                  <span style={{ color: 'var(--warn-ink)', fontWeight: 500, minWidth: '180px', flex: '1 1 auto' }}>
                     {detail.capture_state === 'partial'
                       ? `${detail.missing_images || '部分'} 张图片未能保存`
                       : detail.capture_state === 'failed'
@@ -535,9 +577,27 @@ export function ArticlesPage({
                 </span>
               </div>
 
-              {detail.note && (
-                <div class="ocr-box" style={{ marginBottom: '16px' }}>
-                  备注：{detail.note}
+              {!editOpen && (detail.note || savedTags.length > 0) && (
+                <div
+                  class="ocr-box"
+                  style={{
+                    marginBottom: '16px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '8px',
+                  }}
+                >
+                  {detail.note && <div>备注：{detail.note}</div>}
+                  {savedTags.length > 0 && (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px' }}>
+                      <Tag size={12} class="subtle" aria-hidden="true" />
+                      {savedTags.map((t) => (
+                        <span key={t} class="chip jade">
+                          #{t}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
 

@@ -98,34 +98,71 @@ export function SearchDrawers({
             <EmptyState text="暂无记录" />
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-              {sameImgDrawer.refs.map((r, i) => (
-                <button
-                  key={i}
-                  type="button"
-                  class="room-item"
-                  style={{ background: 'var(--paper)' }}
-                  onClick={() => {
-                    onCloseSameImg();
-                    if (r.kind === 'message' && r.room_id) {
-                      navigate(`/chat/${encodeURIComponent(r.room_id)}?around=${r.id}`);
-                    } else if (r.kind === 'moment' && r.id) {
-                      navigate(`/moments?around=${r.id}`);
-                    } else {
-                      navigate('/moments');
-                    }
-                  }}
-                >
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ fontWeight: 550 }}>{r.room_title || '朋友圈'}</div>
-                    <div class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
-                      {r.sender_name} · {fmtFullDateTime(r.ts)}
+              {sameImgDrawer.refs.map((r, i) => {
+                const refTitle =
+                  r.kind === 'article'
+                    ? r.room_title || r.sender_name || '公众号文章'
+                    : r.kind === 'moment'
+                      ? '朋友圈'
+                      : r.kind === 'contact'
+                        ? r.sender_name || '联系人头像'
+                        : r.kind === 'emoticon'
+                          ? r.sender_name || '收藏表情'
+                          : r.kind === 'statement'
+                            ? r.sender_name || '账单文件'
+                            : r.room_title || '会话消息';
+                const roleLabel =
+                  r.kind === 'article'
+                    ? r.role === 'article_html'
+                      ? '文章正文'
+                      : '文章配图'
+                    : r.kind === 'moment'
+                      ? '朋友圈'
+                      : r.kind === 'contact'
+                        ? '头像'
+                        : r.kind === 'emoticon'
+                          ? '表情'
+                          : r.kind === 'statement'
+                            ? '账单'
+                            : r.role === 'original'
+                              ? '原图'
+                              : '转发';
+                return (
+                  <button
+                    key={i}
+                    type="button"
+                    class="room-item"
+                    style={{ background: 'var(--paper)' }}
+                    onClick={() => {
+                      onCloseSameImg();
+                      if (r.kind === 'message' && r.room_id) {
+                        navigate(`/chat/${encodeURIComponent(r.room_id)}?around=${r.id}`);
+                      } else if (r.kind === 'moment' && r.id) {
+                        navigate(`/moments?around=${r.id}`);
+                      } else if (r.kind === 'article' && r.id) {
+                        navigate(`/articles/${r.id}`);
+                      } else if (r.kind === 'statement') {
+                        navigate('/ledger');
+                      } else if (r.kind === 'emoticon' || r.kind === 'contact') {
+                        navigate('/archive');
+                      } else {
+                        navigate('/moments');
+                      }
+                    }}
+                  >
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div class="truncate" style={{ fontWeight: 550 }}>
+                        {refTitle}
+                      </div>
+                      <div class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
+                        {r.sender_name}
+                        {r.ts > 0 ? ` · ${fmtFullDateTime(r.ts)}` : ''}
+                      </div>
                     </div>
-                  </div>
-                  <span class={`chip ${r.role === 'original' ? 'jade' : ''}`}>
-                    {r.role === 'original' ? '原图' : r.role === 'moment' ? '朋友圈' : '转发'}
-                  </span>
-                </button>
-              ))}
+                    <span class={`chip ${r.role === 'original' ? 'jade' : ''}`}>{roleLabel}</span>
+                  </button>
+                );
+              })}
             </div>
           )}
         </Drawer>

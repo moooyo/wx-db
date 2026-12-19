@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'preact/hooks';
-import { Calendar, ChevronLeft, ChevronRight, X } from 'lucide-preact';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { Calendar, ChevronDown, ChevronLeft, ChevronRight, X } from 'lucide-preact';
 import type { DateRangeValue } from '../lib/ui-types';
 
 const WEEK_HEADERS = ['一', '二', '三', '四', '五', '六', '日'] as const;
+const MONTH_LABELS = ['1月', '2月', '3月', '4月', '5月', '6月', '7月', '8月', '9月', '10月', '11月', '12月'] as const;
 
 function toDayStart(d: Date): Date {
   return new Date(d.getFullYear(), d.getMonth(), d.getDate());
@@ -57,6 +58,8 @@ export function DateRangePillPicker({
   align = 'left',
 }: DateRangePillPickerProps) {
   const [open, setOpen] = useState(false);
+  const [ymOpen, setYmOpen] = useState(false);
+  const [cardPos, setCardPos] = useState<{ top: number; left: number } | null>(null);
   const startDate = fromUnixStart(after);
   const endDate = fromUnixEndExclusive(before);
 
@@ -68,11 +71,54 @@ export function DateRangePillPicker({
     return new Date(base.getFullYear(), base.getMonth(), 1);
   });
   const wrapRef = useRef<HTMLDivElement>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setDraftStart(fromUnixStart(after));
     setDraftEnd(fromUnixEndExclusive(before));
   }, [after, before]);
+
+  useEffect(() => {
+    if (!open) setYmOpen(false);
+  }, [open]);
+
+  // Keep calendar popover clamped inside the viewport on narrow/mobile screens.
+  useLayoutEffect(() => {
+    if (!open) {
+      setCardPos(null);
+      return;
+    }
+    const updatePos = () => {
+      const wrap = wrapRef.current;
+      if (!wrap) return;
+      const rect = wrap.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const margin = 12;
+      const cardW = Math.min(304, vw - margin * 2);
+      const cardH = cardRef.current?.offsetHeight || 348;
+      let left = align === 'right' ? rect.right - cardW : rect.left;
+      if (vw <= 640) {
+        left = (vw - cardW) / 2;
+      } else {
+        left = Math.max(margin, Math.min(left, vw - cardW - margin));
+      }
+      let top = rect.bottom + 8;
+      if (top + cardH > vh - margin && rect.top - cardH - 8 >= margin) {
+        top = rect.top - cardH - 8;
+      } else {
+        top = Math.max(margin, Math.min(top, vh - cardH - margin));
+      }
+      setCardPos({ top: Math.round(top), left: Math.round(left) });
+    };
+    updatePos();
+    window.addEventListener('resize', updatePos);
+    window.addEventListener('scroll', updatePos, true);
+    return () => {
+      window.removeEventListener('resize', updatePos);
+      window.removeEventListener('scroll', updatePos, true);
+    };
+  }, [open, align, ymOpen]);
 
   useEffect(() => {
     if (!open) return;
@@ -206,87 +252,153 @@ export function DateRangePillPicker({
 
       {open && (
         <div
-          class={`drp-card pop-in ${align === 'right' ? 'align-right' : ''}`}
+          ref={cardRef}
+          class="drp-card pop-in"
           role="dialog"
           aria-label="选择日期范围"
+          style={
+            cardPos
+              ? {
+                  position: 'fixed',
+                  top: `${cardPos.top}px`,
+                  left: `${cardPos.left}px`,
+                  right: 'auto',
+                  width: 'min(304px, calc(100vw - 24px))',
+                }
+              : undefined
+          }
         >
           <div class="drp-head">
             <button
               type="button"
               class="icon-btn"
-              aria-label="上个月"
-              onClick={() => setViewMonth(new Date(y, m - 1, 1))}
+              aria-label={ymOpen ? '上一年' : '上个月'}
+              onClick={() =>
+                setViewMonth(ymOpen ? new Date(y - 1, m, 1) : new Date(y, m - 1, 1))
+              }
             >
               <ChevronLeft size={16} aria-hidden="true" />
             </button>
-            <strong class="mono" style={{ fontSize: 'var(--fs-small)', color: 'var(--ink)' }}>
-              {y} · {String(m + 1).padStart(2, '0')}
-            </strong>
+            <button
+              type="button"
+              class="drp-ym-toggle press"
+              aria-expanded={ymOpen}
+              title={ymOpen ? '返回日历' : '快速切换年份和月份'}
+              onClick={() => setYmOpen((v) => !v)}
+            >
+              <strong class="mono" style={{ fontSize: 'var(--fs-small)', color: 'var(--ink)' }}>
+                {ymOpen ? `${y} 年` : `${y} · ${String(m + 1).padStart(2, '0')}`}
+              </strong>
+              <ChevronDown
+                size={13}
+                aria-hidden="true"
+                style={{
+                  transform: ymOpen ? 'rotate(180deg)' : 'none',
+                  transition: 'transform 160ms ease',
+                }}
+              />
+            </button>
             <button
               type="button"
               class="icon-btn"
-              aria-label="下个月"
-              onClick={() => setViewMonth(new Date(y, m + 1, 1))}
+              aria-label={ymOpen ? '下一年' : '下个月'}
+              onClick={() =>
+                setViewMonth(ymOpen ? new Date(y + 1, m, 1) : new Date(y, m + 1, 1))
+              }
             >
               <ChevronRight size={16} aria-hidden="true" />
             </button>
           </div>
 
-          <div class="drp-weekdays">
-            {WEEK_HEADERS.map((w) => (
-              <span key={w}>{w}</span>
-            ))}
-          </div>
+          {ymOpen ? (
+            <div class="drp-ym-panel">
+              <div class="drp-year-strip">
+                {Array.from({ length: 7 }, (_, i) => new Date().getFullYear() - 5 + i).map((yr) => (
+                  <button
+                    key={yr}
+                    type="button"
+                    class={`chip mono press ${yr === y ? 'active' : ''}`}
+                    onClick={() => setViewMonth(new Date(yr, m, 1))}
+                  >
+                    {yr}
+                  </button>
+                ))}
+              </div>
+              <div class="drp-month-grid">
+                {MONTH_LABELS.map((ml, mi) => (
+                  <button
+                    key={ml}
+                    type="button"
+                    class={`drp-month-btn press ${mi === m ? 'active' : ''}`}
+                    onClick={() => {
+                      setViewMonth(new Date(y, mi, 1));
+                      setYmOpen(false);
+                    }}
+                  >
+                    {ml}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <>
+              <div class="drp-weekdays">
+                {WEEK_HEADERS.map((w) => (
+                  <span key={w}>{w}</span>
+                ))}
+              </div>
 
-          <div class="drp-weeks" onPointerLeave={() => setHoverDate(null)}>
-            {weeks.map((week, wi) => {
-              let bandStart = -1;
-              let bandEnd = -1;
-              if (rangeLo && rangeHi) {
-                week.forEach((cell, ci) => {
-                  if (cell.date >= rangeLo && cell.date <= rangeHi) {
-                    if (bandStart === -1) bandStart = ci;
-                    bandEnd = ci;
+              <div class="drp-weeks" onPointerLeave={() => setHoverDate(null)}>
+                {weeks.map((week, wi) => {
+                  let bandStart = -1;
+                  let bandEnd = -1;
+                  if (rangeLo && rangeHi) {
+                    week.forEach((cell, ci) => {
+                      if (cell.date >= rangeLo && cell.date <= rangeHi) {
+                        if (bandStart === -1) bandStart = ci;
+                        bandEnd = ci;
+                      }
+                    });
                   }
-                });
-              }
-              return (
-                <div key={wi} class="drp-week">
-                  {bandStart !== -1 && (
-                    <span
-                      class="drp-band"
-                      aria-hidden="true"
-                      style={{
-                        left: `calc(${(bandStart / 7) * 100}% + 2px)`,
-                        width: `calc(${((bandEnd - bandStart + 1) / 7) * 100}% - 4px)`,
-                      }}
-                    />
-                  )}
-                  {week.map((cell, ci) => {
-                    const isStart = Boolean(rangeLo && sameDay(cell.date, rangeLo));
-                    const isEnd = Boolean(rangeHi && sameDay(cell.date, rangeHi));
-                    const isIn = Boolean(
-                      rangeLo && rangeHi && cell.date > rangeLo && cell.date < rangeHi
-                    );
-                    const isToday = sameDay(cell.date, toDayStart(new Date()));
-                    return (
-                      <button
-                        key={ci}
-                        type="button"
-                        class={`drp-cell ${!cell.inMonth ? 'out' : ''} ${
-                          isStart || isEnd ? 'endpoint' : ''
-                        } ${isIn ? 'in-range' : ''} ${isToday ? 'today' : ''}`}
-                        onPointerEnter={() => setHoverDate(cell.date)}
-                        onClick={() => handleCellClick(cell.date)}
-                      >
-                        <span class="mono">{cell.date.getDate()}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              );
-            })}
-          </div>
+                  return (
+                    <div key={wi} class="drp-week">
+                      {bandStart !== -1 && (
+                        <span
+                          class="drp-band"
+                          aria-hidden="true"
+                          style={{
+                            left: `calc(${(bandStart / 7) * 100}% + 2px)`,
+                            width: `calc(${((bandEnd - bandStart + 1) / 7) * 100}% - 4px)`,
+                          }}
+                        />
+                      )}
+                      {week.map((cell, ci) => {
+                        const isStart = Boolean(rangeLo && sameDay(cell.date, rangeLo));
+                        const isEnd = Boolean(rangeHi && sameDay(cell.date, rangeHi));
+                        const isIn = Boolean(
+                          rangeLo && rangeHi && cell.date > rangeLo && cell.date < rangeHi
+                        );
+                        const isToday = sameDay(cell.date, toDayStart(new Date()));
+                        return (
+                          <button
+                            key={ci}
+                            type="button"
+                            class={`drp-cell ${!cell.inMonth ? 'out' : ''} ${
+                              isStart || isEnd ? 'endpoint' : ''
+                            } ${isIn ? 'in-range' : ''} ${isToday ? 'today' : ''}`}
+                            onPointerEnter={() => setHoverDate(cell.date)}
+                            onClick={() => handleCellClick(cell.date)}
+                          >
+                            <span class="mono">{cell.date.getDate()}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          )}
 
           <div class="drp-presets">
             <button type="button" class="chip press" onClick={() => applyPreset('7d')}>

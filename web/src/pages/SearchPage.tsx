@@ -23,6 +23,7 @@ import type {
   LedgerEntriesResponse,
   LightboxMedia,
   MomentSearchResponse,
+  RoomsPageResponse,
   SameImageDrawerState,
   SearchCountsResponse,
   SearchLedgerBundle,
@@ -35,12 +36,13 @@ import type {
   WebSearchResponse,
 } from '../lib/ui-types';
 import { EmptyState, LoadingState } from '../components/Motion';
+import { Drawer } from '../components/Overlays';
 import {
   SearchFilterBar,
   SearchLanding,
   type ActiveFilterToken,
 } from './search/SearchFilterBar';
-import { SEARCH_KINDS } from './search/SearchFacetsSidebar';
+import { SEARCH_KINDS, SearchFacetsSidebar } from './search/SearchFacetsSidebar';
 import { SearchOverview } from './search/SearchOverview';
 import { SearchScopeResults, type PaginatedScope } from './search/SearchHitCards';
 import { SearchDrawers } from './search/SearchDrawers';
@@ -108,6 +110,7 @@ export function SearchPage({
   const [histYear, setHistYear] = useState(() => String(new Date().getFullYear()));
   const [ctxDrawer, setCtxDrawer] = useState<ContextDrawerState | null>(null);
   const [sameImgDrawer, setSameImgDrawer] = useState<SameImageDrawerState | null>(null);
+  const [mobileFacetsOpen, setMobileFacetsOpen] = useState(false);
 
   const inputRef = useRef<HTMLInputElement>(null);
   const searchReqSeqRef = useRef(0);
@@ -135,6 +138,17 @@ export function SearchPage({
     { staleTimeMs: 30_000 }
   );
   const saved = savedQuery.data ?? [];
+
+  // Lightweight room-title map so filter tokens and saved searches display Chinese room titles instead of raw IDs.
+  const roomsLookupQuery = useQuery<RoomsPageResponse>(
+    '/api/rooms?limit=300',
+    (signal) =>
+      apiJson<RoomsPageResponse>('/api/rooms?limit=300', { signal }).catch(() => ({
+        items: [],
+        next_cursor: null,
+      })),
+    { staleTimeMs: 60_000 }
+  );
 
   // Global keyboard shortcuts: Cmd/Ctrl+K or / to focus, Esc to dismiss suggest panel
   useEffect(() => {
@@ -668,7 +682,28 @@ export function SearchPage({
     }
   };
 
-  const facetTitles = msgRes?.facet_titles || {};
+  const facetTitles = useMemo<Record<string, string>>(() => {
+    const map: Record<string, string> = {};
+    for (const r of roomsLookupQuery.data?.items || []) {
+      if (r.room_id && r.title) map[r.room_id] = r.title;
+    }
+    for (const r of dirRes.rooms) {
+      if (r.room_id && r.title) map[r.room_id] = r.title;
+    }
+    for (const p of dirRes.people) {
+      if (p.handle && p.display_name) map[p.handle] = p.display_name;
+    }
+    for (const h of [...(msgRes?.hits || []), ...(imgRes?.hits || []), ...(fileRes?.hits || [])]) {
+      if (h.room_id && h.room_title) map[h.room_id] = h.room_title;
+      if (h.sender && h.sender_name) map[h.sender] = h.sender_name;
+    }
+    Object.assign(map, msgRes?.facet_titles || {});
+    return map;
+  }, [roomsLookupQuery.data, dirRes, msgRes, imgRes, fileRes]);
+
+  const mobileFilterCount =
+    (urlKind ? 1 : 0) + (urlRoom ? 1 : 0) + (urlSender ? 1 : 0) + (urlHasImage ? 1 : 0);
+
   const tokens: ActiveFilterToken[] = [];
   if (urlRoom) tokens.push({ key: 'room', label: '在', value: facetTitles[urlRoom] || urlRoom });
   if (urlSender) {
@@ -765,12 +800,16 @@ export function SearchPage({
           onSaveSearch={() => void handleSaveSearch()}
           onCommitRecent={commitRecent}
           onUpdateUrl={(patch) => updateUrl(patch)}
+          showMobileFilterBtn={urlScope === 'messages'}
+          mobileFilterCount={mobileFilterCount}
+          onOpenMobileFilters={() => setMobileFacetsOpen(true)}
         />
 
         {!hasCriteria ? (
           <SearchLanding
             recent={recent}
             saved={saved}
+            roomTitleMap={facetTitles}
             onSelectRecent={(r) =>
               updateUrl({
                 q: r.q || '',
@@ -842,6 +881,38 @@ export function SearchPage({
           />
         )}
       </div>
+
+      {mobileFacetsOpen && urlScope === 'messages' && (
+        <Drawer
+          title="筛选条件"
+          subtitle={mobileFilterCount > 0 ? `已启用 ${mobileFilterCount} 项` : undefined}
+          onClose={() => setMobileFacetsOpen(false)}
+          footer={
+            <button
+              type="button"
+              class="btn btn-primary press"
+              onClick={() => setMobileFacetsOpen(false)}
+            >
+              完成
+            </button>
+          }
+        >
+          <SearchFacetsSidebar
+            msgRes={msgRes}
+            urlKind={urlKind}
+            urlRoom={urlRoom}
+            urlSender={urlSender}
+            urlHasImage={urlHasImage}
+            topRooms={topRooms}
+            topSenders={topSenders}
+            facetTitles={facetTitles}
+            onSelectKind={(k) => updateUrl({ kind: k })}
+            onToggleRoom={(rid) => updateUrl({ room: rid })}
+            onToggleSender={(sid) => updateUrl({ sender: sid })}
+            onToggleHasImage={() => updateUrl({ has_image: urlHasImage ? '' : '1' })}
+          />
+        </Drawer>
+      )}
 
       <SearchDrawers
         urlQ={urlQ}

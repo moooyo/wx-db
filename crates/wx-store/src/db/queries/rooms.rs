@@ -324,10 +324,21 @@ impl ArchiveDb {
         let mut rows = stmt.query([room_id])?;
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
+            let member_id: String = r.get(0)?;
+            let mut display_name: String = r.get(1)?;
+            let room_nickname: Option<String> = r.get(2)?;
+            if display_name == member_id && member_id == self.meta.account {
+                display_name = room_nickname
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("我")
+                    .to_string();
+            }
             out.push(RoomMemberRow {
-                member_id: r.get(0)?,
-                display_name: r.get(1)?,
-                room_nickname: r.get(2)?,
+                member_id,
+                display_name,
+                room_nickname,
                 avatar_sha256: r.get(3)?,
                 is_owner: r.get::<_, i64>(4)? != 0,
             });

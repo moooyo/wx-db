@@ -289,6 +289,33 @@ impl ContactIndex {
             }
         }
 
+        // Ensure the archive owner's own account resolves to "我" when no explicit contact display name exists.
+        if let Ok(owner) = conn.query_row(
+            "SELECT account FROM meta WHERE singleton = 1",
+            [],
+            |r| r.get::<_, String>(0),
+        ) {
+            let owner = owner.trim();
+            if !owner.is_empty() {
+                match profiles.get_mut(owner) {
+                    Some(meta) if meta.display_name == owner => {
+                        meta.display_name = "我".to_string();
+                    }
+                    None => {
+                        profiles.insert(
+                            owner.to_string(),
+                            ProfileMeta {
+                                kind: "person".to_string(),
+                                display_name: "我".to_string(),
+                                avatar_sha256: None,
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         let display_map: HashMap<String, (String, Option<String>)> = profiles
             .iter()
             .map(|(h, p)| (h.clone(), (p.display_name.clone(), p.avatar_sha256.clone())))

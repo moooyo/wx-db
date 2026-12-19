@@ -1,6 +1,6 @@
 import type { RefObject } from 'preact';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { ArrowUp, CheckCircle2, Clock, Upload } from 'lucide-preact';
+import { ArrowLeft, ArrowUp, CheckCircle2, Clock, Upload } from 'lucide-preact';
 
 export interface LiquidDropzoneProps {
   accept?: string;
@@ -142,11 +142,13 @@ export function ReadingTimeBar({
   title,
   publisher,
   html,
+  onBack,
 }: {
   scrollRef: RefObject<HTMLElement>;
   title?: string | null;
   publisher?: string | null;
   html: string;
+  onBack?: () => void;
 }) {
   const [visible, setVisible] = useState(false);
   const ringRef = useRef<SVGCircleElement>(null);
@@ -197,8 +199,20 @@ export function ReadingTimeBar({
   }, [scrollRef, html, title, totalMins, circ]);
 
   return (
-    <div class={`rtb-wrap ${visible ? 'visible' : ''}`} aria-hidden={!visible}>
+    <div class={`rtb-wrap ${visible ? 'visible' : ''}`} inert={!visible}>
       <div class="rtb-pill">
+        {onBack && (
+          <button
+            type="button"
+            class="rtb-back press"
+            aria-label="返回文章列表"
+            title="返回列表"
+            tabIndex={visible ? 0 : -1}
+            onClick={onBack}
+          >
+            <ArrowLeft size={14} aria-hidden="true" />
+          </button>
+        )}
         <svg class="rtb-ring" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">
           <circle class="rtb-ring-bg" cx="12" cy="12" r={r} />
           <circle
@@ -233,7 +247,11 @@ export function ReadingTimeBar({
           class="rtb-top press"
           aria-label="回到文章顶部"
           title="回到顶部"
-          onClick={() => scrollRef?.current?.scrollTo({ top: 0, behavior: 'smooth' })}
+          tabIndex={visible ? 0 : -1}
+          onClick={(e) => {
+            e.currentTarget.blur();
+            scrollRef?.current?.scrollTo({ top: 0, behavior: 'smooth' });
+          }}
         >
           <ArrowUp size={13} aria-hidden="true" />
         </button>

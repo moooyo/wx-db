@@ -401,6 +401,7 @@ export interface SheenCardProps {
   children?: ComponentChildren;
   style?: JSX.CSSProperties;
   title?: string;
+  ariaLabel?: string;
   href?: string;
   target?: string;
   rel?: string;
@@ -419,6 +420,7 @@ export function SheenCard({
   children,
   style,
   title,
+  ariaLabel,
   href,
   target,
   rel,
@@ -473,6 +475,7 @@ export function SheenCard({
     class: `sheen ${className}`,
     style,
     title,
+    'aria-label': ariaLabel,
     onPointerEnter: handleEnter,
     onPointerMove: handleMove,
     onPointerLeave: handleLeave,

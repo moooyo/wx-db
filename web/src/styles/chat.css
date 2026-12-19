@@ -368,6 +368,17 @@
   pointer-events: auto;
   transform: none;
 }
+@media (hover: none), (max-width: 760px) {
+  .msg-tools {
+    opacity: .72;
+    pointer-events: auto;
+    transform: none;
+    background: transparent;
+    box-shadow: none;
+    top: 4px;
+    right: 6px;
+  }
+}
 .msg-annotations {
   display: flex;
   flex-wrap: wrap;

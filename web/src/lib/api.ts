@@ -321,6 +321,16 @@ export function fmtBytes(bytes: number | null | undefined): string {
   return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
 }
 
+export function currencySymbol(currency = 'CNY'): string {
+  const code = (currency || 'CNY').toUpperCase();
+  if (code === 'CNY' || code === 'RMB' || code === 'JPY') return '¥';
+  if (code === 'USD') return '$';
+  if (code === 'EUR') return '€';
+  if (code === 'GBP') return '£';
+  if (code === 'HKD') return 'HK$';
+  return `${code} `;
+}
+
 export function fmtMinorMoney(minor: number, scale = 2, currency = 'CNY'): string {
   const neg = minor < 0;
   const abs = Math.abs(minor || 0);
@@ -329,13 +339,7 @@ export function fmtMinorMoney(minor: number, scale = 2, currency = 'CNY'): strin
     minimumFractionDigits: scale,
     maximumFractionDigits: scale,
   });
-  const sym =
-    currency === 'CNY' || currency === 'JPY'
-      ? '¥'
-      : currency === 'USD'
-        ? '$'
-        : `${currency} `;
-  return `${neg ? '-' : ''}${sym}${val}`;
+  return `${neg ? '-' : ''}${currencySymbol(currency)}${val}`;
 }
 
 export function monthToUnixRange(ym: string | null | undefined): {

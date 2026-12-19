@@ -151,6 +151,7 @@ export function MediaSenderFilter({
   };
 
   const hasHandle = value.mode === 'handle' && Boolean(value.handle);
+  const showPicker = group || senders.length > 2 || hasHandle;
 
   return (
     <div class="media-filter-bar" role="group" aria-label="按发送者筛选">
@@ -185,6 +186,7 @@ export function MediaSenderFilter({
         )}
       </div>
 
+      {showPicker && (
       <div ref={pickerRef} class={`media-picker-wrap ${open ? 'open' : ''}`}>
         <div class={`media-picker-box ${hasHandle ? 'has-value' : ''}`}>
           <button
@@ -331,6 +333,7 @@ export function MediaSenderFilter({
           </div>
         )}
       </div>
+      )}
     </div>
   );
 }
