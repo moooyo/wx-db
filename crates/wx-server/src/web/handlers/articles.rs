@@ -96,7 +96,9 @@ pub(in crate::web) async fn api_article_search(
                     conds.join(" AND ")
                 };
                 let sql = format!(
-                    "SELECT id, canonical_key, publisher_id, publisher_name, title, published_ts, capture_state, updated_ms
+                    "SELECT id, canonical_key, publisher_id, publisher_name, title, published_ts,
+                            capture_state, updated_ms, canonical_url,
+                            (SELECT last_error FROM article_fetch_state WHERE article_id = articles.id)
                      FROM articles WHERE {where_sql} ORDER BY updated_ms DESC, id DESC LIMIT ?{}",
                     binds.len()
                 );
@@ -120,7 +122,14 @@ pub(in crate::web) async fn api_article_search(
                             let resolved = resolve_contact(&cmap, &publisher_id).0;
                             (resolved != publisher_id).then_some(resolved)
                         });
+                    let capture_state: String = r.get(6)?;
                     let upd: i64 = r.get(7)?;
+                    let canonical_url: String = r.get(8)?;
+                    let failure_reason = article_render::effective_failure_reason(
+                        &capture_state,
+                        &canonical_url,
+                        r.get(9)?,
+                    );
                     last_pair = Some((upd, id));
                     hits.push(search::ArticleHit {
                         id,
@@ -129,7 +138,8 @@ pub(in crate::web) async fn api_article_search(
                         publisher_name,
                         title: r.get(4)?,
                         published_ts: r.get(5)?,
-                        capture_state: r.get(6)?,
+                        capture_state,
+                        failure_reason,
                         snippets: vec![],
                     });
                 }

@@ -233,6 +233,7 @@ export interface ArticleDetailResponse {
   author: string | null;
   published_ts: number | null;
   capture_state: string;
+  failure_reason?: string | null;
   safe_html: string | null;
   missing_images?: number | null;
   note: string | null;

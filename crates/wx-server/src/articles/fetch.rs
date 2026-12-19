@@ -147,12 +147,18 @@ struct PendingRow {
     assets: BTreeMap<String, String>,
 }
 
+struct BackoffUpdate {
+    state: String,
+    attempts: i64,
+    last_error: Option<String>,
+}
+
 struct FetchBatchOutcome {
     report: FetchReport,
     batch_records: Vec<IngestRecord>,
     synced_objects: objects::ConfirmedObjects,
-    /// `(article_id, Some((capture_state, new_attempts))` to backoff, or `None` to clear.
-    backoff_updates: Vec<(i64, Option<(String, i64)>)>,
+    /// `(article_id, Some(update))` to backoff, or `None` to clear.
+    backoff_updates: Vec<(i64, Option<BackoffUpdate>)>,
     has_searchable_changes: bool,
 }
 
@@ -161,6 +167,7 @@ struct FetchOneResult {
     record: IngestRecord,
     pause_source: bool,
     permanent_failure: bool,
+    failure_reason: Option<String>,
 }
 
 fn looks_like_svg(bytes: &[u8]) -> bool {
@@ -179,7 +186,7 @@ fn looks_like_svg(bytes: &[u8]) -> bool {
     false
 }
 
-fn is_unsigned_long_wechat_url(raw_url: &str) -> bool {
+pub(crate) fn is_unsigned_long_wechat_url(raw_url: &str) -> bool {
     let Ok(parsed) = Url::parse(raw_url) else {
         return false;
     };
@@ -439,7 +446,7 @@ async fn execute_fetch_batch(
     let mut report = FetchReport::default();
     let mut downloads = DownloadStats::default();
     let mut batch_records: Vec<IngestRecord> = Vec::with_capacity(rows.len());
-    let mut backoff_updates: Vec<(i64, Option<(String, i64)>)> = Vec::with_capacity(rows.len());
+    let mut backoff_updates: Vec<(i64, Option<BackoffUpdate>)> = Vec::with_capacity(rows.len());
     let mut has_searchable_changes = false;
     let mut fetched_html_any = false;
     let mut source_paused = false;
@@ -492,6 +499,7 @@ async fn execute_fetch_batch(
                 record,
                 pause_source,
                 permanent_failure,
+                failure_reason,
             }) => {
                 source_paused |= pause_source;
                 if state == "partial"
@@ -515,12 +523,26 @@ async fn execute_fetch_batch(
                         report.partial += 1;
                         has_searchable_changes = true;
                         if !downloads.budget_exhausted && !downloads.paused {
-                            backoff_updates.push((row.id, Some((state, row.attempts + 1))));
+                            backoff_updates.push((
+                                row.id,
+                                Some(BackoffUpdate {
+                                    state,
+                                    attempts: row.attempts + 1,
+                                    last_error: Some("partial_images".into()),
+                                }),
+                            ));
                         }
                     }
                     "blocked" => {
                         report.blocked += 1;
-                        backoff_updates.push((row.id, Some((state, row.attempts + 1))));
+                        backoff_updates.push((
+                            row.id,
+                            Some(BackoffUpdate {
+                                state,
+                                attempts: row.attempts + 1,
+                                last_error: failure_reason,
+                            }),
+                        ));
                     }
                     _ => {
                         report.failed += 1;
@@ -529,7 +551,14 @@ async fn execute_fetch_batch(
                         } else {
                             row.attempts + 1
                         };
-                        backoff_updates.push((row.id, Some((state, next_attempts))));
+                        backoff_updates.push((
+                            row.id,
+                            Some(BackoffUpdate {
+                                state,
+                                attempts: next_attempts,
+                                last_error: failure_reason,
+                            }),
+                        ));
                     }
                 }
                 batch_records.push(record);
@@ -544,18 +573,25 @@ async fn execute_fetch_batch(
             Err(err) if matches!(selection, FetchSelection::RefillNext) => {
                 // Leave the archived article intact. Back off so a broken original cannot
                 // monopolize the small scheduled queue.
-                let attempts = match err {
-                    FetchOneError::Permanent => MAX_ARTICLE_FETCH_ATTEMPTS,
-                    FetchOneError::Transient => row.attempts + 1,
+                let (attempts, reason) = match err {
+                    FetchOneError::Permanent => (MAX_ARTICLE_FETCH_ATTEMPTS, "oversize_html"),
+                    FetchOneError::Transient => (row.attempts + 1, "fetch_error"),
                     FetchOneError::Budget | FetchOneError::Paused => unreachable!("handled above"),
                 };
-                backoff_updates.push((row.id, Some(("partial".into(), attempts))));
+                backoff_updates.push((
+                    row.id,
+                    Some(BackoffUpdate {
+                        state: "partial".into(),
+                        attempts,
+                        last_error: Some(reason.into()),
+                    }),
+                ));
                 report.failed += 1;
             }
             Err(err) => {
-                let next_attempts = match err {
-                    FetchOneError::Permanent => MAX_ARTICLE_FETCH_ATTEMPTS,
-                    FetchOneError::Transient => row.attempts + 1,
+                let (next_attempts, reason) = match err {
+                    FetchOneError::Permanent => (MAX_ARTICLE_FETCH_ATTEMPTS, "oversize_html"),
+                    FetchOneError::Transient => (row.attempts + 1, "fetch_error"),
                     FetchOneError::Budget | FetchOneError::Paused => unreachable!("handled above"),
                 };
                 batch_records.push(IngestRecord::Article(ArticleInput {
@@ -574,7 +610,14 @@ async fn execute_fetch_batch(
                     ref_msg_key: None,
                     ref_item_index: 0,
                 }));
-                backoff_updates.push((row.id, Some(("failed".into(), next_attempts))));
+                backoff_updates.push((
+                    row.id,
+                    Some(BackoffUpdate {
+                        state: "failed".into(),
+                        attempts: next_attempts,
+                        last_error: Some(reason.into()),
+                    }),
+                ));
                 report.failed += 1;
             }
         }
@@ -607,18 +650,24 @@ fn commit_fetch_batch(db: &mut ArchiveDb, outcome: FetchBatchOutcome) -> Result<
         conn.execute_batch("BEGIN IMMEDIATE;")?;
         let res = (|| -> Result<()> {
             let mut upsert_stmt = conn.prepare(
-                "INSERT INTO article_fetch_state (article_id, attempts, next_retry_ms)
-                 VALUES (?1, ?2, ?3)
+                "INSERT INTO article_fetch_state (article_id, attempts, next_retry_ms, last_error)
+                 VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(article_id) DO UPDATE SET
                    attempts = excluded.attempts,
-                   next_retry_ms = excluded.next_retry_ms",
+                   next_retry_ms = excluded.next_retry_ms,
+                   last_error = excluded.last_error",
             )?;
             let mut delete_stmt =
                 conn.prepare("DELETE FROM article_fetch_state WHERE article_id = ?1")?;
             for (art_id, next_state) in outcome.backoff_updates {
-                if let Some((st, att)) = next_state {
-                    let retry_at = done_ms.saturating_add(next_backoff_ms(&st, att));
-                    upsert_stmt.execute(rusqlite::params![art_id, att, retry_at])?;
+                if let Some(upd) = next_state {
+                    let retry_at = done_ms.saturating_add(next_backoff_ms(&upd.state, upd.attempts));
+                    upsert_stmt.execute(rusqlite::params![
+                        art_id,
+                        upd.attempts,
+                        retry_at,
+                        upd.last_error
+                    ])?;
                 } else {
                     delete_stmt.execute([art_id])?;
                 }
@@ -922,11 +971,20 @@ async fn fetch_one(
         ref_item_index: 0,
     });
 
+    let failure_reason = if doc.challenge_evidence.is_some()
+        && is_unsigned_long_wechat_url(&row.canonical_url)
+    {
+        Some("unsigned_url".into())
+    } else {
+        doc.failure_reason.clone()
+    };
+
     Ok(FetchOneResult {
         state: capture_state,
         record,
         pause_source,
         permanent_failure,
+        failure_reason,
     })
 }
 

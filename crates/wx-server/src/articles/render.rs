@@ -101,12 +101,29 @@ pub struct RenderedArticle {
     pub published_ts: Option<i64>,
     pub captured_ms: Option<i64>,
     pub capture_state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
     pub asset_count: usize,
     pub missing_images: usize,
     pub refs: Vec<ArticleRefInfo>,
     pub note: Option<String>,
     pub tags_json: Option<String>,
     pub safe_html: String,
+}
+
+pub(crate) fn effective_failure_reason(
+    capture_state: &str,
+    canonical_url: &str,
+    stored: Option<String>,
+) -> Option<String> {
+    if matches!(capture_state, "complete" | "deleted") {
+        return None;
+    }
+    stored.filter(|s| !s.is_empty()).or_else(|| {
+        (matches!(capture_state, "blocked" | "pending")
+            && super::fetch::is_unsigned_long_wechat_url(canonical_url))
+        .then(|| "unsigned_url".into())
+    })
 }
 
 struct ArticleRow {
@@ -119,6 +136,7 @@ struct ArticleRow {
     published_ts: Option<i64>,
     captured_ms: Option<i64>,
     capture_state: String,
+    failure_reason: Option<String>,
     html_sha256: Option<String>,
     body_text: String,
     note: Option<String>,
@@ -149,20 +167,26 @@ where
             "SELECT canonical_key, canonical_url, publisher_id, publisher_name, title, author,
                     published_ts, captured_ms, capture_state, html_sha256, body_text,
                     note, (SELECT NULLIF(json_group_array(tag ORDER BY tag), '[]') FROM entity_tags
-                           WHERE entity_kind = 'article' AND entity_id = articles.id), updated_ms
+                           WHERE entity_kind = 'article' AND entity_id = articles.id), updated_ms,
+                    (SELECT last_error FROM article_fetch_state WHERE article_id = articles.id)
              FROM articles WHERE id = ?1",
             [article_id],
             |r| {
+                let canonical_url: String = r.get(1)?;
+                let capture_state: String = r.get(8)?;
+                let failure_reason =
+                    effective_failure_reason(&capture_state, &canonical_url, r.get(14)?);
                 Ok(ArticleRow {
                     canonical_key: r.get(0)?,
-                    canonical_url: r.get(1)?,
+                    canonical_url,
                     publisher_id: r.get(2)?,
                     publisher_name: r.get(3)?,
                     title: r.get(4)?,
                     author: r.get(5)?,
                     published_ts: r.get(6)?,
                     captured_ms: r.get(7)?,
-                    capture_state: r.get(8)?,
+                    capture_state,
+                    failure_reason,
                     html_sha256: r.get(9)?,
                     body_text: r.get(10)?,
                     note: r.get(11)?,
@@ -223,6 +247,7 @@ where
         published_ts: row.published_ts,
         captured_ms: row.captured_ms,
         capture_state: row.capture_state,
+        failure_reason: row.failure_reason,
         asset_count: assets.len(),
         missing_images,
         refs,

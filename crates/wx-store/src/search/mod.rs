@@ -149,6 +149,8 @@ pub struct ArticleHit {
     pub title: Option<String>,
     pub published_ts: Option<i64>,
     pub capture_state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
     pub snippets: Vec<Snippet>,
 }
 

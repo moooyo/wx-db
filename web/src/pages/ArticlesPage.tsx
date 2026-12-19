@@ -39,6 +39,25 @@ import { LiquidDropzone, ReadingTimeBar } from './articles/ArticleControls';
 
 const ARTICLE_PAGE_SIZE = 60;
 
+const ARTICLE_FAILURE_REASON_LABEL: Record<string, string> = {
+  private_article: '根据作者隐私设置，无法查看该内容',
+  paywall_preview: '付费阅读文章，未登录仅限试读',
+  video_template: '视频或音频模板，暂不支持离线归档',
+  unsupported_template: '不支持的微信页面模板（如空转载卡片）',
+  unrelated_page: '未识别到有效公众号正文',
+  unsigned_url: '链接缺少 chksm 签名，需通过浏览器导入 .mhtml',
+  verify_script: '触发微信安全验证（verify.html），等待自动重试',
+  verify_challenge: '触发微信验证码拦截，可导入 .mhtml 补全',
+  partial_images: '部分配图尚未下载完成，等待补图',
+  oversize_html: '原文 HTML 体积或嵌套深度超限',
+  fetch_error: '网络请求或超时失败，等待自动重试',
+};
+
+function formatFailureReason(reason?: string | null): string | null {
+  if (!reason) return null;
+  return ARTICLE_FAILURE_REASON_LABEL[reason] || reason;
+}
+
 export function ArticlesPage({
   articleId,
   showToast,
@@ -246,7 +265,12 @@ export function ArticlesPage({
                           flexShrink: 0,
                         }}
                       >
-                        <span class={`chip ${st.cls}`}>{st.label}</span>
+                        <span
+                          class={`chip ${st.cls}`}
+                          title={formatFailureReason(a.failure_reason) || undefined}
+                        >
+                          {st.label}
+                        </span>
                         <span class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
                           {fmtFullDate(a.published_ts)}
                         </span>
@@ -352,7 +376,9 @@ export function ArticlesPage({
                   }}
                 >
                   <span style={{ color: 'var(--danger-ink)', fontWeight: 500 }}>
-                    正文被拦截，可导入 .mhtml 补全
+                    {formatFailureReason(detail.failure_reason)
+                      ? `正文被拦截：${formatFailureReason(detail.failure_reason)}`
+                      : '正文被拦截，可导入 .mhtml 补全'}
                   </span>
                   <button
                     type="button"
@@ -381,8 +407,12 @@ export function ArticlesPage({
                     {detail.capture_state === 'partial'
                       ? `${detail.missing_images || '部分'} 张图片未能保存`
                       : detail.capture_state === 'failed'
-                        ? '抓取失败，可重新加入队列'
-                        : '等待抓取'}
+                        ? formatFailureReason(detail.failure_reason)
+                          ? `抓取失败：${formatFailureReason(detail.failure_reason)}`
+                          : '抓取失败，可重新加入队列'
+                        : formatFailureReason(detail.failure_reason)
+                          ? `等待抓取：${formatFailureReason(detail.failure_reason)}`
+                          : '等待抓取'}
                   </span>
                   <button
                     type="button"
@@ -484,7 +514,10 @@ export function ArticlesPage({
                 {detail.published_ts && (
                   <span class="mono">· {fmtFullDateTime(detail.published_ts)}</span>
                 )}
-                <span class={`chip ${(ARTICLE_STATE_CHIP[detail.capture_state] || {}).cls || ''}`}>
+                <span
+                  class={`chip ${(ARTICLE_STATE_CHIP[detail.capture_state] || {}).cls || ''}`}
+                  title={formatFailureReason(detail.failure_reason) || undefined}
+                >
                   {(ARTICLE_STATE_CHIP[detail.capture_state] || { label: detail.capture_state }).label}
                 </span>
               </div>

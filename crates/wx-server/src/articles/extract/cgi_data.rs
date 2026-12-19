@@ -57,6 +57,10 @@ pub(super) fn extract_cgi_data_new(
 ) -> Option<bool> {
     let fields = parse_cgi_data_new(html)?;
     let show_type = fields.item_show_type?;
+    if show_type == 5 || show_type == 7 {
+        scan.media_template = true;
+        return None;
+    }
     if show_type != 8 && show_type != 10 {
         return None;
     }

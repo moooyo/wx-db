@@ -62,7 +62,7 @@ export type StructuredFacets = { room: { [key in string]: number }, sender: { [k
 
 export type MessageSearchResponse = { total: number, facets: StructuredFacets, hits: Array<MessageHit>, next_cursor: string | null, };
 
-export type ArticleHit = { id: number, canonical_key: string, publisher_id: string, publisher_name: string | null, title: string | null, published_ts: number | null, capture_state: string, snippets: Array<Snippet>, };
+export type ArticleHit = { id: number, canonical_key: string, publisher_id: string, publisher_name: string | null, title: string | null, published_ts: number | null, capture_state: string, failure_reason?: string | null, snippets: Array<Snippet>, };
 
 export type ArticleSearchResponse = { total: number, hits: Array<ArticleHit>, next_cursor: string | null, state_counts: { [key in string]: number }, };
 

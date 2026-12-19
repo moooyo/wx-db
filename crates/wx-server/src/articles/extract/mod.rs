@@ -47,6 +47,8 @@ pub struct Document {
     pub notice: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) challenge_evidence: Option<ChallengeEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
     pub hints: Hints,
     pub nodes: Vec<ContentNode>,
     pub images: Vec<Illustration>,
@@ -248,6 +250,7 @@ pub fn extract(raw: &[u8]) -> Result<Document> {
             scan.challenge_evidence = Some(ChallengeEvidence::VerificationScript);
         } else if cgi_data::detect_private_shell(html_str) {
             scan.wechat_shell = true;
+            scan.private_shell = true;
         }
     }
 
@@ -311,6 +314,29 @@ pub fn extract(raw: &[u8]) -> Result<Document> {
     let byline = (!scan.byline.is_empty()).then(|| scan.byline.clone());
 
     let (kind, completeness, notice) = classify(&scan, cgi_gallery, &mut state);
+    let failure_reason = match kind {
+        DocumentKind::Challenge => Some(
+            if scan.challenge_evidence == Some(ChallengeEvidence::VerificationScript) {
+                "verify_script"
+            } else {
+                "verify_challenge"
+            }
+            .into(),
+        ),
+        DocumentKind::PaywallPreview => Some("paywall_preview".into()),
+        DocumentKind::UnsupportedTemplate => Some(
+            if scan.private_shell {
+                "private_article"
+            } else if scan.media_template {
+                "video_template"
+            } else {
+                "unsupported_template"
+            }
+            .into(),
+        ),
+        DocumentKind::Unrelated => Some("unrelated_page".into()),
+        _ => None,
+    };
     let inventory_complete = !state.truncated
         && !state.has_unsupported_media
         && completeness != Completeness::Unsupported;
@@ -323,6 +349,7 @@ pub fn extract(raw: &[u8]) -> Result<Document> {
         byline,
         notice,
         challenge_evidence: scan.challenge_evidence,
+        failure_reason,
         hints: state.hints,
         nodes: state.nodes,
         images: state.images,
@@ -448,6 +475,7 @@ struct Scan<'a> {
     notice_text: Option<String>,
     wechat_shell: bool,
     media_template: bool,
+    private_shell: bool,
 }
 
 fn scan_document<'a>(root: TreeNode<'a>, state: &mut State) -> Scan<'a> {
@@ -461,6 +489,7 @@ fn scan_document<'a>(root: TreeNode<'a>, state: &mut State) -> Scan<'a> {
         notice_text: None,
         wechat_shell: false,
         media_template: false,
+        private_shell: false,
     };
 
     let mut stack = vec![(root, 0usize)];

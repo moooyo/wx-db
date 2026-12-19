@@ -200,6 +200,7 @@ struct ArtHydrateRow {
     title: Option<String>,
     published_ts: Option<i64>,
     capture_state: String,
+    failure_reason: Option<String>,
     body: String,
 }
 
@@ -216,7 +217,9 @@ fn hydrate_article_hits_batch(
         let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let sql = format!(
             "SELECT id, canonical_key, publisher_id, publisher_name, title, published_ts,
-                    capture_state, body_text
+                    capture_state,
+                    (SELECT last_error FROM article_fetch_state WHERE article_id = articles.id),
+                    body_text
              FROM articles WHERE id IN ({placeholders})"
         );
         let mut stmt = db.conn().prepare(&sql)?;
@@ -232,7 +235,8 @@ fn hydrate_article_hits_batch(
                     title: r.get(4)?,
                     published_ts: r.get(5)?,
                     capture_state: r.get(6)?,
-                    body: r.get(7)?,
+                    failure_reason: r.get(7)?,
+                    body: r.get(8)?,
                 },
             );
         }
@@ -247,6 +251,7 @@ fn hydrate_article_hits_batch(
             title,
             published_ts,
             capture_state,
+            failure_reason,
             body,
         }) = rows_by_id.remove(&id)
         else {
@@ -294,6 +299,7 @@ fn hydrate_article_hits_batch(
             title,
             published_ts,
             capture_state,
+            failure_reason,
             snippets,
         });
     }

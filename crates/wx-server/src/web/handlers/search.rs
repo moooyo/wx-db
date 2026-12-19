@@ -543,7 +543,9 @@ pub(in crate::web) async fn api_search_overview(
                 .max(0) as usize;
             let mut hits = Vec::new();
             if let Ok(mut stmt) = db.conn().prepare(
-                "SELECT id, canonical_key, publisher_id, publisher_name, title, published_ts, capture_state
+                "SELECT id, canonical_key, publisher_id, publisher_name, title, published_ts,
+                        capture_state,
+                        (SELECT last_error FROM article_fetch_state WHERE article_id = articles.id)
                  FROM articles
                  WHERE (?1 IS NULL OR COALESCE(published_ts, updated_ms / 1000) >= ?1)
                    AND (?2 IS NULL OR COALESCE(published_ts, updated_ms / 1000) < ?2)
@@ -570,6 +572,7 @@ pub(in crate::web) async fn api_search_overview(
                                 title: r.get(4).ok().flatten(),
                                 published_ts: r.get(5).ok().flatten(),
                                 capture_state,
+                                failure_reason: r.get(7).ok().flatten(),
                                 snippets: vec![],
                             });
                         }

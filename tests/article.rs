@@ -648,6 +648,7 @@ fn cgi_data_new_text_post_item_show_type_10_extracts_paragraphs_and_ignores_vide
 
     let vdoc = extract(video_html).unwrap();
     assert_eq!(vdoc.kind, DocumentKind::UnsupportedTemplate);
+    assert_eq!(vdoc.failure_reason.as_deref(), Some("video_template"));
     assert!(vdoc.nodes.is_empty());
 }
 
@@ -742,6 +743,7 @@ fn vite_private_article_shell_is_classified_as_unsupported_template() {
 </html>"#;
     let doc = extract(private_html).unwrap();
     assert_eq!(doc.kind, DocumentKind::UnsupportedTemplate);
+    assert_eq!(doc.failure_reason.as_deref(), Some("private_article"));
     assert_eq!(doc.completeness, Completeness::Unsupported);
     assert!(doc.nodes.is_empty());
     assert!(doc.gaps.iter().any(|g| g.kind == GapKind::UnsupportedTemplate));

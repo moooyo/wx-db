@@ -2555,20 +2555,30 @@ async fn article_fetcher_skips_svg_extracts_cgi_data_and_retries_intermittent_ve
     assert_eq!(r2.blocked, 1);
     assert!(r2.source_paused);
 
-    // Video template is permanently exhausted (attempts = 6); flaky verify is backed off (attempts = 1).
+    // Video template is permanently exhausted (attempts = 6) with `video_template` reason;
+    // flaky verify is backed off (attempts = 1) with `verify_script` reason.
     let db = ArchiveDb::open(root)?;
-    let vid_att: i64 = db.conn().query_row(
-        "SELECT fs.attempts FROM article_fetch_state fs JOIN articles a ON a.id = fs.article_id
+    let (vid_id, vid_att, vid_err): (i64, i64, Option<String>) = db.conn().query_row(
+        "SELECT a.id, fs.attempts, fs.last_error FROM article_fetch_state fs JOIN articles a ON a.id = fs.article_id
          WHERE a.canonical_key = 'mp:fix:vid5:1'",
         [],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     assert_eq!(vid_att, 6);
-    let verify_id: i64 = db.conn().query_row(
-        "SELECT id FROM articles WHERE canonical_key = 'mp:fix:verify:1' AND capture_state = 'blocked'",
+    assert_eq!(vid_err.as_deref(), Some("video_template"));
+    let rendered_vid = render::render_offline(&db, vid_id)?;
+    assert_eq!(
+        rendered_vid.failure_reason.as_deref(),
+        Some("video_template")
+    );
+    let (verify_id, verify_err): (i64, Option<String>) = db.conn().query_row(
+        "SELECT a.id, fs.last_error FROM articles a
+         JOIN article_fetch_state fs ON fs.article_id = a.id
+         WHERE a.canonical_key = 'mp:fix:verify:1' AND a.capture_state = 'blocked'",
         [],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
+    assert_eq!(verify_err.as_deref(), Some("verify_script"));
     // Simulate backoff elapsed for the flaky verify article; scheduled capture retries it
     // (using a fresh request gate to simulate the 5-minute intermittent pause elapsing).
     db.conn().execute(

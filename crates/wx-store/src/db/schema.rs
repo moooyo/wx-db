@@ -398,7 +398,8 @@ CREATE TABLE enrich_attempts (
 CREATE TABLE article_fetch_state (
     article_id    INTEGER PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE,
     attempts      INTEGER NOT NULL DEFAULT 0,
-    next_retry_ms INTEGER NOT NULL
+    next_retry_ms INTEGER NOT NULL,
+    last_error    TEXT
 ) STRICT;
 
 CREATE TABLE maintenance_jobs (
@@ -485,6 +486,19 @@ pub(super) fn ensure_extensions(conn: &mut Connection) -> Result<()> {
                  WHERE blob_sha256 IS NOT NULL;",
         )?;
         tx.pragma_update(None, "user_version", 13)?;
+        tx.commit()?;
+    }
+    if cur_ver < 14 {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let has_last_error: bool = tx
+            .prepare("PRAGMA table_info(article_fetch_state)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|name| name == "last_error");
+        if !has_last_error {
+            tx.execute_batch("ALTER TABLE article_fetch_state ADD COLUMN last_error TEXT;")?;
+        }
+        tx.pragma_update(None, "user_version", 14)?;
         tx.commit()?;
     }
     Ok(())
