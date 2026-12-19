@@ -476,3 +476,207 @@ fn bounds_reject_oversize_utf8_hostile_nesting_and_cap_truncation() {
     assert_eq!(doc.nodes.len(), MAX_OUTPUT_NODES);
     assert!(doc.gaps.iter().any(|g| g.kind == GapKind::OutputNodeLimit));
 }
+
+#[test]
+fn decorative_svg_urls_are_skipped_without_broken_slots_or_media_gaps() {
+    let html = wechat_page(
+        "",
+        r#"<div id="js_content">
+             <p>Lead paragraph.</p>
+             <img data-src="https://mmbiz.qpic.cn/mmbiz_svg/abc123/640?wx_fmt=svg&amp;from=appmsg#imgIndex=0" alt="icon">
+             <img data-src="https://mmecoa.qpic.cn/mmecoa_svg/def456/640?from=appmsg#imgIndex=1">
+             <section style="background-image: url('https://mmbiz.qpic.cn/mmbiz_svg/bg789/640?wx_fmt=svg')"></section>
+             <img data-src="https://mmbiz.qpic.cn/mmbiz_jpg/realphoto/640?wx_fmt=jpeg" alt="Real Photo">
+           </div>"#,
+    );
+    let doc = extract(&html).unwrap();
+    assert_eq!(doc.kind, DocumentKind::RichText);
+    assert_eq!(doc.completeness, Completeness::Extracted);
+    assert!(doc.inventory_complete);
+    assert!(doc.gaps.is_empty());
+    assert_eq!(doc.images.len(), 1);
+    assert_eq!(
+        doc.images[0].url.as_deref(),
+        Some("https://mmbiz.qpic.cn/mmbiz_jpg/realphoto/640?wx_fmt=jpeg")
+    );
+    assert_eq!(doc.images[0].alt.as_deref(), Some("Real Photo"));
+}
+
+#[test]
+fn cgi_data_new_picture_gallery_item_show_type_8_extracts_images_and_text() {
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta property="og:title" content="Gallery Title" />
+  <meta property="og:url" content="https://mp.weixin.qq.com/s?__biz=MzA=&amp;mid=1&amp;idx=1&amp;sn=a&amp;chksm=b" />
+</head>
+<body>
+  <div id="js_article" class="rich_media">
+    <div id="img_swiper_content" class="share_media_swiper_content">
+      <div id="img_list" class="share_media"></div>
+      <svg viewBox="0 0 10 10"></svg>
+    </div>
+  </div>
+  <script>
+    if (window.cgiDataNew) {{ console.log('guard'); }}
+    window.cgiDataNew = {{
+      base_resp: {{ ret: '0' * 1 }},
+      nick_name: 'Photo Desk',
+      author: 'Lin',
+      title: 'Gallery Title',
+      content_noencode: 'First paragraph.\x0a\x0a{zwsp}\x0aSecond line with \x3ca class=\x22wx_topic_link\x22\x3e#TopicOne\x3c/a\x3e \x26amp; quote \x22hi\x22.',
+      create_time: '2026-12-18 10:00',
+      item_show_type: '8' * 1,
+      picture_page_info_list: [
+        {{
+          cdn_url: 'https://mmbiz.qpic.cn/mmbiz_jpg/pic1/0?wx_fmt=jpeg',
+          width: '1080' * 1,
+          watermark_info: {{
+            cdn_url: 'https://mmbiz.qpic.cn/mmbiz_jpg/nested_watermark/0?wx_fmt=jpeg'
+          }},
+          live_photo: {{
+            format_info: [ {{ cdn_url: 'http://318.wxapp.tc.qq.com/video' }} ]
+          }}
+        }},
+        {{
+          cdn_url: 'https://mmecoa.qpic.cn/sz_mmecoa_png/pic2/0?wx_fmt=png',
+          width: '900' * 1
+        }}
+      ],
+      text_page_info: {{ content: '' }}
+    }};
+  </script>
+</body>
+</html>"#,
+        zwsp = '\u{200b}'
+    );
+    let doc = extract(html.as_bytes()).unwrap();
+    assert_eq!(doc.kind, DocumentKind::Gallery);
+    assert_eq!(doc.completeness, Completeness::Extracted);
+    assert_eq!(
+        doc.hints.body_source.as_deref(),
+        Some("cgiDataNew:picture_page")
+    );
+    assert_eq!(doc.title.as_deref(), Some("Gallery Title"));
+    let byline = doc.byline.as_ref().unwrap();
+    assert_eq!(byline.publisher.as_deref(), Some("Photo Desk"));
+    assert_eq!(byline.author.as_deref(), Some("Lin"));
+    assert_eq!(byline.published_at.as_deref(), Some("2026-12-18 10:00"));
+    assert_eq!(doc.images.len(), 2);
+    assert_eq!(
+        doc.images[0].url.as_deref(),
+        Some("https://mmbiz.qpic.cn/mmbiz_jpg/pic1/0?wx_fmt=jpeg")
+    );
+    assert_eq!(
+        doc.images[1].url.as_deref(),
+        Some("https://mmecoa.qpic.cn/sz_mmecoa_png/pic2/0?wx_fmt=png")
+    );
+    assert_eq!(doc.images[0].role, ImageRole::Gallery);
+    let paragraphs: Vec<&str> = doc
+        .nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Paragraph)
+        .map(|n| n.text.as_str())
+        .collect();
+    assert_eq!(
+        paragraphs,
+        vec![
+            "First paragraph.",
+            "Second line with #TopicOne & quote \"hi\"."
+        ]
+    );
+}
+
+#[test]
+fn cgi_data_new_text_post_item_show_type_10_extracts_paragraphs_and_ignores_video_type_5() {
+    let text_html = br#"<!DOCTYPE html>
+<html>
+<head>
+  <meta property="og:url" content="https://mp.weixin.qq.com/s/short-slug" />
+</head>
+<body>
+  <script>
+    window.cgiDataNew = {
+      nick_name: 'Text Account',
+      title: 'Brief Note',
+      content_noencode: '',
+      create_time: '2026-12-18 12:30',
+      item_show_type: '10' * 1,
+      picture_page_info_list: [],
+      text_page_info: {
+        content: 'Line one.\x0a\x0aLine two.'
+      }
+    };
+  </script>
+</body>
+</html>"#;
+
+    let doc = extract(text_html).unwrap();
+    assert_eq!(doc.kind, DocumentKind::ShortText);
+    assert_eq!(doc.completeness, Completeness::Extracted);
+    assert_eq!(
+        doc.hints.body_source.as_deref(),
+        Some("cgiDataNew:text_page")
+    );
+    assert_eq!(doc.title.as_deref(), Some("Brief Note"));
+    assert_eq!(
+        doc.byline.as_ref().and_then(|b| b.publisher.as_deref()),
+        Some("Text Account")
+    );
+    assert_eq!(doc.plain_text(), "Line one.\nLine two.");
+
+    let video_html = br#"<!DOCTYPE html>
+<html>
+<head>
+  <meta property="og:url" content="https://mp.weixin.qq.com/s/video-slug" />
+</head>
+<body>
+  <div id="js_article" class="rich_media"></div>
+  <script>
+    window.cgiDataNew = {
+      nick_name: 'Video Account',
+      title: 'Video Post',
+      content_noencode: 'Video caption only',
+      item_show_type: '5' * 1,
+      picture_page_info_list: []
+    };
+  </script>
+</body>
+</html>"#;
+
+    let vdoc = extract(video_html).unwrap();
+    assert_eq!(vdoc.kind, DocumentKind::UnsupportedTemplate);
+    assert!(vdoc.nodes.is_empty());
+}
+
+#[test]
+fn secitptpage_verify_script_is_classified_as_challenge_without_false_positives() {
+    let verify_html = br#"<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title></title></head>
+<body>
+  <div class="weui-msg"><div id="tips" style="display:none;"></div></div>
+  <script>var PAGE_MID='mmbizwap:secitptpage/verify.html';</script>
+  <script>seajs.use('secitptpage/template/verify.js');</script>
+</body>
+</html>"#;
+    let doc = extract(verify_html).unwrap();
+    assert_eq!(doc.kind, DocumentKind::Challenge);
+    assert_eq!(doc.completeness, Completeness::NoticeOnly);
+    assert!(doc.nodes.is_empty());
+    assert!(doc.gaps.iter().any(|g| g.kind == GapKind::ChallengePage));
+    let encoded = serde_json::to_value(&doc).unwrap();
+    assert_eq!(encoded["challenge_evidence"], "verification_script");
+
+    // An article with a real #js_content discussing the verification script is NOT blocked.
+    let article_html = wechat_page(
+        "",
+        r#"<div id="js_content"><p>WeChat uses PAGE_MID='mmbizwap:secitptpage/verify.html' for JS verification.</p></div>"#,
+    );
+    let adoc = extract(&article_html).unwrap();
+    assert_eq!(adoc.kind, DocumentKind::ShortText);
+    assert!(!adoc.gaps.iter().any(|g| g.kind == GapKind::ChallengePage));
+}
+

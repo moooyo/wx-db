@@ -16,7 +16,7 @@ pub use network::ArticleRequestGate;
 use network::{ArticleHttp, DownloadStats, FetchErr, RequestKind};
 
 use crate::{
-    articles::extract::{self, DocumentKind},
+    articles::extract::{self, ChallengeEvidence, DocumentKind},
     db::{ArchiveDb, ArchivePaths, ArticleInput, IngestRecord},
     media_http::is_valid_raster_image,
     objects, search,
@@ -160,6 +160,23 @@ struct FetchOneResult {
     state: String,
     record: IngestRecord,
     pause_source: bool,
+    permanent_failure: bool,
+}
+
+fn looks_like_svg(bytes: &[u8]) -> bool {
+    let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let start = trimmed
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(trimmed.len());
+    let head = &trimmed[start..trimmed.len().min(start + 512)];
+    if head.len() >= 4 && head[..4].eq_ignore_ascii_case(b"<svg") {
+        return true;
+    }
+    if head.len() >= 5 && head[..5].eq_ignore_ascii_case(b"<?xml") {
+        return head.windows(4).any(|w| w.eq_ignore_ascii_case(b"<svg"));
+    }
+    false
 }
 
 fn is_unsigned_long_wechat_url(raw_url: &str) -> bool {
@@ -231,21 +248,36 @@ fn query_pending_rows(
             if limit == 0 {
                 return Ok(Vec::new());
             }
-            // Capture only recent pending articles (last 30 days) newest-first without scanning
-            // older historical backlog. Skip unsigned long `/s?...` WeChat URLs lacking `chksm=`,
-            // which reliably return per-URL verification prompts rather than article content.
+            // Capture recent articles (last 30 days) newest-first without scanning older historical
+            // backlog: prioritize fresh `pending` rows, then retry due `failed`/`blocked` rows
+            // according to `article_fetch_state` backoff. Always skip unsigned long `/s?...`
+            // WeChat URLs lacking `chksm=`, which reliably redirect to verification prompts.
             const UNSIGNED_WECHAT_GUARD: &str =
                 "NOT (a.canonical_url LIKE '%://mp.weixin.qq.com/s?%' AND a.canonical_url NOT LIKE '%chksm=%')";
             let now_secs = now / 1000;
             select(
                 &format!(
-                    "WHERE a.capture_state = 'pending'
-                       AND {UNSIGNED_WECHAT_GUARD}
+                    "WHERE {UNSIGNED_WECHAT_GUARD}
                        AND a.published_ts BETWEEN ?1 AND ?2
-                     ORDER BY a.published_ts DESC, a.id DESC
-                     LIMIT ?3"
+                       AND (
+                         a.capture_state = 'pending'
+                         OR (
+                           a.capture_state IN ('failed', 'blocked')
+                           AND COALESCE(fs.attempts, 0) < ?3
+                           AND COALESCE(fs.next_retry_ms, 0) <= ?4
+                         )
+                       )
+                     ORDER BY CASE a.capture_state WHEN 'pending' THEN 0 ELSE 1 END,
+                              a.published_ts DESC, a.id DESC
+                     LIMIT ?5"
                 ),
-                vec![now_secs - SCHEDULED_CAPTURE_MAX_AGE_SECS, now_secs, limit],
+                vec![
+                    now_secs - SCHEDULED_CAPTURE_MAX_AGE_SECS,
+                    now_secs,
+                    MAX_ARTICLE_FETCH_ATTEMPTS,
+                    now,
+                    limit,
+                ],
             )
         }
         FetchSelection::Pending => select(
@@ -451,6 +483,7 @@ async fn execute_fetch_batch(
                 state,
                 record,
                 pause_source,
+                permanent_failure,
             }) => {
                 source_paused |= pause_source;
                 if state == "partial"
@@ -483,7 +516,12 @@ async fn execute_fetch_batch(
                     }
                     _ => {
                         report.failed += 1;
-                        backoff_updates.push((row.id, Some((state, row.attempts + 1))));
+                        let next_attempts = if permanent_failure {
+                            MAX_ARTICLE_FETCH_ATTEMPTS
+                        } else {
+                            row.attempts + 1
+                        };
+                        backoff_updates.push((row.id, Some((state, next_attempts))));
                     }
                 }
                 batch_records.push(record);
@@ -742,6 +780,15 @@ async fn fetch_one(
                     evidence.label(),
                     html_bytes.len(),
                 );
+            } else if evidence == ChallengeEvidence::VerificationScript {
+                let sustained = policy.request_gate.note_verify_script_challenge(host);
+                let scope = if sustained { "sustained" } else { "intermittent" };
+                eprintln!(
+                    "[article-classify] result=blocked evidence={} scope={scope} response_bytes={}",
+                    evidence.label(),
+                    html_bytes.len(),
+                );
+                pause_source = true;
             } else {
                 eprintln!(
                     "[article-classify] result=blocked evidence={} response_bytes={}",
@@ -751,24 +798,34 @@ async fn fetch_one(
                 policy.request_gate.pause_challenge(host);
                 pause_source = true;
             }
-        } else if matches!(
-            doc.kind,
-            DocumentKind::UnsupportedTemplate | DocumentKind::Unrelated | DocumentKind::PaywallPreview
-        ) {
-            let keyword_only = std::str::from_utf8(&html_bytes)
-                .is_ok_and(|html| html.contains("wappoc_appmsgcaptcha") || html.contains("环境异常"));
-            let evidence = if keyword_only {
-                "keyword_only"
-            } else {
-                "no_verification_evidence"
-            };
-            eprintln!(
-                "[article-classify] result=failed document_kind={:?} evidence={evidence} response_bytes={}",
+        } else {
+            policy.request_gate.clear_verify_script_streak(host);
+            if matches!(
                 doc.kind,
-                html_bytes.len(),
-            );
+                DocumentKind::UnsupportedTemplate
+                    | DocumentKind::Unrelated
+                    | DocumentKind::PaywallPreview
+            ) {
+                let keyword_only = std::str::from_utf8(&html_bytes).is_ok_and(|html| {
+                    html.contains("wappoc_appmsgcaptcha") || html.contains("环境异常")
+                });
+                let evidence = if keyword_only {
+                    "keyword_only"
+                } else {
+                    "no_verification_evidence"
+                };
+                eprintln!(
+                    "[article-classify] result=failed document_kind={:?} evidence={evidence} response_bytes={}",
+                    doc.kind,
+                    html_bytes.len(),
+                );
+            }
         }
     }
+    let permanent_failure = matches!(
+        doc.kind,
+        DocumentKind::UnsupportedTemplate | DocumentKind::PaywallPreview
+    );
     let mut assets = row.assets.clone();
 
     let (capture_state, body_text, html_sha) = match doc.kind {
@@ -786,14 +843,14 @@ async fn fetch_one(
             };
 
             // Deduplicate image URLs within this article so repeated (including failing) URLs
-            // are fetched at most once.
+            // are fetched at most once. Skip decorative SVG URLs (mmbiz_svg / mmecoa_svg).
             let mut seen_urls: HashSet<String> = HashSet::new();
             let mut missing_urls: Vec<String> = Vec::new();
             for img in &doc.images {
                 let Some(url) = img.url.as_deref() else {
                     continue;
                 };
-                if assets.contains_key(url) {
+                if extract::is_svg_image_url(url) || assets.contains_key(url) {
                     continue;
                 }
                 if seen_urls.insert(url.to_string()) {
@@ -818,6 +875,10 @@ async fn fetch_one(
                             .await
                             .map_err(|_| FetchOneError::Transient)?;
                         assets.insert(url, sha);
+                    }
+                    Ok(image) if looks_like_svg(&image.bytes) => {
+                        // Never store or serve raw SVG from `/blob/`; skip decorative SVG responses
+                        // without trapping the article in an infinite partial refill loop.
                     }
                     Err(FetchErr::Budget | FetchErr::Paused) => {
                         missing_any = true;
@@ -857,6 +918,7 @@ async fn fetch_one(
         state: capture_state,
         record,
         pause_source,
+        permanent_failure,
     })
 }
 
@@ -865,10 +927,11 @@ mod selection_tests {
     use super::*;
 
     #[test]
-    fn scheduled_capture_only_selects_recent_30_day_pending_articles() -> Result<()> {
+    fn scheduled_capture_prioritizes_recent_pending_then_due_retries() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let db = ArchiveDb::init(tmp.path(), "test")?;
-        let now = crate::db::now_ms() / 1000;
+        let now_ms = crate::db::now_ms();
+        let now = now_ms / 1000;
         let within_30d = Some(now - 20 * 24 * 60 * 60);
         let older_than_30d = Some(now - 31 * 24 * 60 * 60);
         let future = Some(now + 600);
@@ -880,6 +943,13 @@ mod selection_tests {
                 rusqlite::params![id, published_ts, state, updated_ms],
             )
         };
+        let set_fetch_state = |id: i64, attempts: i64, next_retry_ms: i64| {
+            db.conn().execute(
+                "INSERT INTO article_fetch_state (article_id, attempts, next_retry_ms)
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![id, attempts, next_retry_ms],
+            )
+        };
         for id in 1..=5 {
             insert(id, id, older_than_30d, "pending")?;
         }
@@ -889,8 +959,19 @@ mod selection_tests {
         insert(16, 16, future, "pending")?;
         insert(17, 17, None, "pending")?;
         insert(18, -1, Some(now - 10), "partial")?;
+        // Due retryable failed & blocked rows within 30d.
         insert(19, -1, Some(now - 10), "failed")?;
-        insert(20, -1, Some(now - 10), "blocked")?;
+        set_fetch_state(19, 1, now_ms - 1_000)?;
+        insert(20, -1, Some(now - 20), "blocked")?;
+        set_fetch_state(20, 1, now_ms - 1_000)?;
+        // Backed-off (future next_retry_ms) and exhausted (attempts >= max) rows must be skipped.
+        insert(21, -1, Some(now - 5), "failed")?;
+        set_fetch_state(21, 1, now_ms + 3_600_000)?;
+        insert(22, -1, Some(now - 5), "failed")?;
+        set_fetch_state(22, MAX_ARTICLE_FETCH_ATTEMPTS, now_ms - 1_000)?;
+        // Older (>30d) failed row must also be skipped.
+        insert(23, -1, older_than_30d, "failed")?;
+        set_fetch_state(23, 1, now_ms - 1_000)?;
 
         let ids = |limit| -> Result<Vec<i64>> {
             Ok(
@@ -900,6 +981,7 @@ mod selection_tests {
                     .collect(),
             )
         };
+        // Fresh pending rows always precede retries (newest first, capped at 2).
         assert_eq!(ids(100)?, vec![14, 13]);
         assert_eq!(ids(1)?, vec![14]);
         assert!(ids(0)?.is_empty());
@@ -908,13 +990,42 @@ mod selection_tests {
             "UPDATE articles SET capture_state = 'complete' WHERE id IN (13, 14)",
             [],
         )?;
-        assert_eq!(ids(100)?, vec![15]);
+        // Remaining pending row (15) still beats newer due failed row (19).
+        assert_eq!(ids(100)?, vec![15, 19]);
 
         db.conn()
             .execute("UPDATE articles SET capture_state = 'complete' WHERE id = 15", [])?;
-        // Older (>30d), future, and undated pending rows are not scanned by scheduled capture.
+        // Once pending is drained, due 30d failed/blocked rows are retried newest-first.
+        assert_eq!(ids(100)?, vec![19, 20]);
+
+        db.conn().execute(
+            "UPDATE articles SET capture_state = 'complete' WHERE id IN (19, 20)",
+            [],
+        )?;
+        // Older (>30d), future, undated, partial, backed-off, and exhausted rows are excluded.
         assert!(ids(100)?.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn looks_like_svg_detects_xml_and_plain_svg_payloads() {
+        assert!(looks_like_svg(b"  <svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"));
+        assert!(looks_like_svg(
+            b"\xEF\xBB\xBF<?xml version=\"1.0\"?><svg viewBox=\"0 0 10 10\"/>"
+        ));
+        assert!(!looks_like_svg(b"\x89PNG\r\n\x1a\n"));
+        assert!(!looks_like_svg(b"<html><body>not svg</body></html>"));
+    }
+
+    #[test]
+    fn verify_script_challenge_escalates_only_on_consecutive_hits() {
+        let gate = ArticleRequestGate::default();
+        assert!(!gate.note_verify_script_challenge("mp.weixin.qq.com"));
+        // A clean page fetch resets the streak.
+        gate.clear_verify_script_streak("mp.weixin.qq.com");
+        assert!(!gate.note_verify_script_challenge("mp.weixin.qq.com"));
+        // Second consecutive hit escalates to sustained 24-hour pause.
+        assert!(gate.note_verify_script_challenge("mp.weixin.qq.com"));
     }
 
     #[test]

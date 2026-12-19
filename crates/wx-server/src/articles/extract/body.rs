@@ -43,7 +43,7 @@ pub(super) fn inventory_body(root: TreeNode<'_>) -> Resources {
             if matches!(tag, "script" | "style" | "noscript" | "template") {
                 continue;
             }
-            if tag == "img" {
+            if tag == "img" && !is_svg_only_img_el(el) {
                 out.images += 1;
             }
             if matches!(
@@ -65,8 +65,19 @@ pub(super) fn inventory_body(root: TreeNode<'_>) -> Resources {
                 if contains_ignore_ascii_case(style, "background") {
                     let mut rest = style;
                     while let Some(idx) = find_ignore_ascii_case(rest, "url(") {
-                        out.backgrounds += 1;
-                        rest = &rest[idx + 4..];
+                        let after = &rest[idx + 4..];
+                        let is_svg = after
+                            .find(')')
+                            .map(|end| {
+                                after[..end]
+                                    .trim()
+                                    .trim_matches(|c| c == '"' || c == '\'')
+                            })
+                            .is_some_and(is_svg_image_url);
+                        if !is_svg {
+                            out.backgrounds += 1;
+                        }
+                        rest = after;
                     }
                 }
             }
@@ -450,14 +461,62 @@ fn extract_media(node: TreeNode<'_>, el: &Element, state: &mut State) {
     );
 }
 
+/// Returns true for non-raster SVG asset URLs (such as WeChat's `mmbiz_svg` / `mmecoa_svg`
+/// decorative dividers and icons) that must not be stored or served inline from `/blob/`.
+pub(crate) fn is_svg_image_url(raw: &str) -> bool {
+    let without_frag = raw.split('#').next().unwrap_or(raw).trim();
+    let (path_part, query_part) = match without_frag.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (without_frag, None),
+    };
+    if contains_ignore_ascii_case(path_part, "/mmbiz_svg/")
+        || contains_ignore_ascii_case(path_part, "/mmecoa_svg/")
+        || (path_part.len() >= 4 && path_part[path_part.len() - 4..].eq_ignore_ascii_case(".svg"))
+    {
+        return true;
+    }
+    if let Some(query) = query_part {
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k.eq_ignore_ascii_case("wx_fmt") && v.eq_ignore_ascii_case("svg") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_svg_only_img_el(el: &Element) -> bool {
+    let mut saw_svg = false;
+    for attr in ["data-src", "data-original", "data-actualsrc", "src"] {
+        if let UrlVal::Valid(u) = check_url(el.attr(attr)) {
+            if is_svg_image_url(&u) {
+                saw_svg = true;
+            } else {
+                return false;
+            }
+        }
+    }
+    for u in parse_srcset(el.attr("data-srcset").or_else(|| el.attr("srcset"))) {
+        if is_svg_image_url(&u) {
+            saw_svg = true;
+        } else {
+            return false;
+        }
+    }
+    saw_svg
+}
+
 fn emit_image_el(el: &Element, role: ImageRole, caption: Option<String>, state: &mut State) {
     let alt = el
         .attr("alt")
         .map(normalize_inline)
         .filter(|s| !s.is_empty());
-    let (mut chosen, mut saw_oversize) = (None, false);
+    let (mut chosen, mut saw_oversize, mut saw_svg) = (None, false, false);
     for attr in ["data-src", "data-original", "data-actualsrc", "src"] {
         match check_url(el.attr(attr)) {
+            UrlVal::Valid(u) if is_svg_image_url(&u) => saw_svg = true,
             UrlVal::Valid(u) => {
                 chosen = Some((u, attr));
                 break;
@@ -468,6 +527,10 @@ fn emit_image_el(el: &Element, role: ImageRole, caption: Option<String>, state: 
     }
     let mut alternates = Vec::new();
     for u in parse_srcset(el.attr("data-srcset").or_else(|| el.attr("srcset"))) {
+        if is_svg_image_url(&u) {
+            saw_svg = true;
+            continue;
+        }
         if chosen.is_none() {
             chosen = Some((u, "srcset"));
         } else if chosen.as_ref().is_some_and(|(c, _)| c != &u)
@@ -476,6 +539,11 @@ fn emit_image_el(el: &Element, role: ImageRole, caption: Option<String>, state: 
         {
             alternates.push(u);
         }
+    }
+    if chosen.is_none() && saw_svg {
+        // Decorative SVG icons/dividers are intentionally skipped so they neither trigger
+        // infinite image-refill retries nor render broken offline placeholders.
+        return;
     }
     let (url, src) = match chosen {
         Some((u, s)) => (Some(u), Some(s)),
@@ -497,7 +565,7 @@ fn emit_image_el(el: &Element, role: ImageRole, caption: Option<String>, state: 
     }
 }
 
-fn emit_figure_image(
+pub(super) fn emit_figure_image(
     url: Option<String>,
     source: Option<&str>,
     role: ImageRole,
@@ -559,12 +627,12 @@ fn extract_css_bg_url(el: &Element) -> Option<String> {
         .trim()
         .trim_matches(|c| c == '"' || c == '\'');
     match check_url(Some(inner)) {
-        UrlVal::Valid(u) => Some(u),
+        UrlVal::Valid(u) if !is_svg_image_url(&u) => Some(u),
         _ => None,
     }
 }
 
-fn simple_node(kind: NodeKind, text: String) -> ContentNode {
+pub(super) fn simple_node(kind: NodeKind, text: String) -> ContentNode {
     ContentNode {
         id: String::new(),
         kind,

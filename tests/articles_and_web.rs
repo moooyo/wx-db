@@ -2280,3 +2280,322 @@ async fn p0_snapshot_stream_fts5_without_tantivy_and_tantivy_filter_only() -> Re
 
     Ok(())
 }
+
+#[tokio::test]
+async fn article_fetcher_skips_svg_extracts_cgi_data_and_retries_intermittent_verify() -> Result<()>
+{
+    use axum::http::header;
+    let verify_flaky = Arc::new(AtomicBool::new(true));
+    let verify_flaky_srv = Arc::clone(&verify_flaky);
+    let svg_requests = Arc::new(AtomicUsize::new(0));
+    let svg_requests_srv = Arc::clone(&svg_requests);
+    let base_holder: Arc<std::sync::OnceLock<String>> = Arc::new(std::sync::OnceLock::new());
+    let base_for_srv = Arc::clone(&base_holder);
+
+    let app = Router::new()
+        .route(
+            "/article-svg",
+            get({
+                let base = Arc::clone(&base_for_srv);
+                move || {
+                    let b = base.get().unwrap().clone();
+                    async move {
+                        (
+                            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                            format!(
+                                r#"<!DOCTYPE html><html><body><div id="js_article"><h1 id="activity-name">SVG Article</h1>
+                                   <div id="js_content">
+                                     <p>正文内容</p>
+                                     <img data-src="{b}/mmbiz_svg/icon/640?wx_fmt=svg">
+                                     <img data-src="{b}/img-surprise-svg.png">
+                                     <img data-src="{b}/img-real.png">
+                                   </div></div></body></html>"#
+                            ),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/article-gallery-cgi",
+            get({
+                let base = Arc::clone(&base_for_srv);
+                move || {
+                    let b = base.get().unwrap().clone();
+                    async move {
+                        (
+                            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                            format!(
+                                r#"<!DOCTYPE html><html><head>
+                                     <meta property="og:url" content="https://mp.weixin.qq.com/s/gallery-1" />
+                                   </head><body>
+                                     <div id="js_article" class="rich_media"></div>
+                                     <script>
+                                       window.cgiDataNew = {{
+                                         nick_name: '小绿书号',
+                                         title: '图文标题',
+                                         content_noencode: '第一段\x0a第二段',
+                                         item_show_type: '8' * 1,
+                                         picture_page_info_list: [
+                                           {{ cdn_url: '{b}/img-real.png', width: '800' * 1 }}
+                                         ]
+                                       }};
+                                     </script>
+                                   </body></html>"#
+                            ),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/article-video-5",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    r#"<!DOCTYPE html><html><head>
+                         <meta property="og:url" content="https://mp.weixin.qq.com/s/video-5" />
+                       </head><body>
+                         <div id="js_article" class="rich_media"></div>
+                         <script>window.cgiDataNew = { item_show_type: '5' * 1 };</script>
+                       </body></html>"#,
+                )
+            }),
+        )
+        .route(
+            "/article-verify-flaky",
+            get(move || {
+                let flaky = Arc::clone(&verify_flaky_srv);
+                async move {
+                    if flaky.swap(false, Ordering::SeqCst) {
+                        (
+                            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                            r#"<!DOCTYPE html><html><body>
+                                 <div class="weui-msg"></div>
+                                 <script>var PAGE_MID='mmbizwap:secitptpage/verify.html';</script>
+                               </body></html>"#,
+                        )
+                    } else {
+                        (
+                            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                            r#"<!DOCTYPE html><html><body><div id="js_article">
+                                 <h1 id="activity-name">Recovered Article</h1>
+                                 <div id="js_content"><p>偶发验证恢复后的完整正文。</p></div>
+                               </div></body></html>"#,
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/mmbiz_svg/icon/640",
+            get(move || {
+                let hits = Arc::clone(&svg_requests_srv);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        [(header::CONTENT_TYPE, "image/svg+xml")],
+                        "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+                    )
+                }
+            }),
+        )
+        .route(
+            "/img-surprise-svg.png",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "image/svg+xml")],
+                    "  <svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+                )
+            }),
+        )
+        .route(
+            "/img-real.png",
+            get(|| async { ([(header::CONTENT_TYPE, "image/png")], minimal_png()) }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let base = format!("http://{addr}");
+    base_holder.set(base.clone()).unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = tempfile::tempdir()?;
+    let mut db = ArchiveDb::init(tmp.path(), "owner_test")?;
+    let now_s = wx_db::db::now_ms() / 1000;
+    let records = vec![
+        IngestRecord::Article(ArticleInput {
+            canonical_key: "mp:fix:svg:1".into(),
+            publisher_id: "gh_fix".into(),
+            publisher_name: None,
+            title: Some("SVG Article".into()),
+            author: None,
+            published_ts: Some(now_s - 10),
+            canonical_url: format!("{base}/article-svg"),
+            capture_state: "pending".into(),
+            html_sha256: None,
+            body_text: String::new(),
+            assets: Default::default(),
+            force: false,
+            ref_msg_key: None,
+            ref_item_index: 0,
+        }),
+        IngestRecord::Article(ArticleInput {
+            canonical_key: "mp:fix:cgi8:1".into(),
+            publisher_id: "gh_fix".into(),
+            publisher_name: None,
+            title: Some("Gallery CGI".into()),
+            author: None,
+            published_ts: Some(now_s - 20),
+            canonical_url: format!("{base}/article-gallery-cgi"),
+            capture_state: "pending".into(),
+            html_sha256: None,
+            body_text: String::new(),
+            assets: Default::default(),
+            force: false,
+            ref_msg_key: None,
+            ref_item_index: 0,
+        }),
+        IngestRecord::Article(ArticleInput {
+            canonical_key: "mp:fix:vid5:1".into(),
+            publisher_id: "gh_fix".into(),
+            publisher_name: None,
+            title: Some("Video 5".into()),
+            author: None,
+            published_ts: Some(now_s - 30),
+            canonical_url: format!("{base}/article-video-5"),
+            capture_state: "pending".into(),
+            html_sha256: None,
+            body_text: String::new(),
+            assets: Default::default(),
+            force: false,
+            ref_msg_key: None,
+            ref_item_index: 0,
+        }),
+        IngestRecord::Article(ArticleInput {
+            canonical_key: "mp:fix:verify:1".into(),
+            publisher_id: "gh_fix".into(),
+            publisher_name: None,
+            title: Some("Verify Flaky".into()),
+            author: None,
+            published_ts: Some(now_s - 40),
+            canonical_url: format!("{base}/article-verify-flaky"),
+            capture_state: "pending".into(),
+            html_sha256: None,
+            body_text: String::new(),
+            assets: Default::default(),
+            force: false,
+            ref_msg_key: None,
+            ref_item_index: 0,
+        }),
+    ];
+    db.ingest_batch(&records)?;
+    drop(db);
+
+    let policy = FetchPolicy {
+        allowed_hosts: vec!["127.0.0.1".into()],
+        allow_private_ips: true,
+        min_delay_ms: 0,
+        max_delay_ms: 0,
+        ..Default::default()
+    };
+    let root = tmp.path();
+
+    // Round 1 (ScheduledCapture picks newest 2: article-svg & article-gallery-cgi).
+    let r1 = fetch::fetch_pending_with_commit(
+        root,
+        &policy,
+        2,
+        fetch::FetchSelection::ScheduledCapture,
+        |apply| async move { apply(&mut ArchiveDb::open(root)?) },
+    )
+    .await?;
+    assert_eq!(r1.attempted, 2);
+    assert_eq!(r1.completed, 2);
+    assert_eq!(r1.partial, 0);
+    // Decorative `/mmbiz_svg/` URL was never requested over HTTP.
+    assert_eq!(svg_requests.load(Ordering::SeqCst), 0);
+
+    let db = ArchiveDb::open_readonly(root)?;
+    let svg_id: i64 = db.conn().query_row(
+        "SELECT id FROM articles WHERE canonical_key = 'mp:fix:svg:1'",
+        [],
+        |r| r.get(0),
+    )?;
+    let rendered_svg = render::render_offline(&db, svg_id)?;
+    assert_eq!(rendered_svg.capture_state, "complete");
+    assert_eq!(rendered_svg.asset_count, 1);
+
+    let cgi_id: i64 = db.conn().query_row(
+        "SELECT id FROM articles WHERE canonical_key = 'mp:fix:cgi8:1'",
+        [],
+        |r| r.get(0),
+    )?;
+    let rendered_cgi = render::render_offline(&db, cgi_id)?;
+    assert_eq!(rendered_cgi.capture_state, "complete");
+    assert_eq!(rendered_cgi.publisher_name.as_deref(), Some("小绿书号"));
+    assert_eq!(rendered_cgi.asset_count, 1);
+    assert!(rendered_cgi.safe_html.contains("/blob/"));
+    assert!(rendered_cgi.safe_html.contains("第一段"));
+    drop(db);
+
+    // Round 2 (picks article-video-5 & article-verify-flaky).
+    let r2 = fetch::fetch_pending_with_commit(
+        root,
+        &policy,
+        2,
+        fetch::FetchSelection::ScheduledCapture,
+        |apply| async move { apply(&mut ArchiveDb::open(root)?) },
+    )
+    .await?;
+    assert_eq!(r2.attempted, 2);
+    assert_eq!(r2.failed, 1);
+    assert_eq!(r2.blocked, 1);
+    assert!(r2.source_paused);
+
+    // Video template is permanently exhausted (attempts = 6); flaky verify is backed off (attempts = 1).
+    let db = ArchiveDb::open(root)?;
+    let vid_att: i64 = db.conn().query_row(
+        "SELECT fs.attempts FROM article_fetch_state fs JOIN articles a ON a.id = fs.article_id
+         WHERE a.canonical_key = 'mp:fix:vid5:1'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(vid_att, 6);
+    let verify_id: i64 = db.conn().query_row(
+        "SELECT id FROM articles WHERE canonical_key = 'mp:fix:verify:1' AND capture_state = 'blocked'",
+        [],
+        |r| r.get(0),
+    )?;
+    // Simulate backoff elapsed for the flaky verify article; scheduled capture retries it
+    // (using a fresh request gate to simulate the 5-minute intermittent pause elapsing).
+    db.conn().execute(
+        "UPDATE article_fetch_state SET next_retry_ms = 0 WHERE article_id = ?1",
+        [verify_id],
+    )?;
+    drop(db);
+
+    let policy_after_pause = FetchPolicy {
+        allowed_hosts: vec!["127.0.0.1".into()],
+        allow_private_ips: true,
+        min_delay_ms: 0,
+        max_delay_ms: 0,
+        ..Default::default()
+    };
+    let r3 = fetch::fetch_pending_with_commit(
+        root,
+        &policy_after_pause,
+        2,
+        fetch::FetchSelection::ScheduledCapture,
+        |apply| async move { apply(&mut ArchiveDb::open(root)?) },
+    )
+    .await?;
+    // Only the flaky verify article is retried (the permanently exhausted video template is skipped).
+    assert_eq!(r3.attempted, 1);
+    assert_eq!(r3.completed, 1);
+    assert_eq!(r3.failed, 0);
+
+    Ok(())
+}

@@ -7,13 +7,15 @@ use anyhow::{ensure, Context, Result};
 use scraper::{node::Element, Html, Node};
 use serde::{Deserialize, Serialize};
 mod body;
+mod cgi_data;
 mod preflight;
+pub(crate) use body::is_svg_image_url;
 use body::{
     contains_ignore_ascii_case, extract_gallery, flush_run, inventory_body, walk_body,
 };
 use preflight::preflight_check;
 
-pub const PARSER_VERSION: &str = "wechat_static_html_v2";
+pub const PARSER_VERSION: &str = "wechat_static_html_v3";
 pub const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_DOM_NODES: usize = 32_768;
 pub const MAX_DOM_DEPTH: usize = 128;
@@ -72,6 +74,7 @@ pub(super) enum ChallengeEvidence {
     VerificationImage,
     VerificationPrompt,
     NoticePrompt,
+    VerificationScript,
 }
 
 impl ChallengeEvidence {
@@ -81,6 +84,7 @@ impl ChallengeEvidence {
             Self::VerificationImage => "verification_image",
             Self::VerificationPrompt => "verification_prompt",
             Self::NoticePrompt => "notice_prompt",
+            Self::VerificationScript => "verification_script",
         }
     }
 }
@@ -234,16 +238,18 @@ pub fn extract(raw: &[u8]) -> Result<Document> {
 
     let parsed = Html::parse_document(html_str);
     let mut state = State::default();
-    let scan = scan_document(parsed.tree.root(), &mut state);
+    let mut scan = scan_document(parsed.tree.root(), &mut state);
 
-    let title = scan
-        .dom_title
-        .clone()
-        .or_else(|| state.hints.og_title.clone())
-        .or_else(|| state.hints.page_title.clone());
-    let byline = (!scan.byline.is_empty()).then(|| scan.byline.clone());
+    if scan.challenge_evidence.is_none()
+        && scan.notice_text.is_none()
+        && scan.body.is_none()
+        && cgi_data::detect_verify_script(html_str)
+    {
+        scan.challenge_evidence = Some(ChallengeEvidence::VerificationScript);
+    }
 
     let blocked_by_notice = scan.challenge_evidence.is_some() || scan.notice_text.is_some();
+    let mut cgi_gallery = false;
     if !blocked_by_notice {
         if let Some((body_node, body_source, is_gallery)) = scan.body {
             state.hints.body_source = Some(body_source.into());
@@ -277,9 +283,31 @@ pub fn extract(raw: &[u8]) -> Result<Document> {
                 );
             }
         }
+        // Client-rendered WeChat templates (`item_show_type` 8 and 10) ship an empty
+        // `.share_media_swiper_content` shell (or no body container at all) and populate
+        // content from `window.cgiDataNew`.
+        if state.nodes.is_empty() && state.images.is_empty() && scan.wechat_shell {
+            let had_unsupported = state.has_unsupported_media;
+            let gap_len = state.gaps.len();
+            if let Some(is_gallery) = cgi_data::extract_cgi_data_new(html_str, &mut scan, &mut state)
+            {
+                cgi_gallery = is_gallery;
+                if had_unsupported {
+                    state.has_unsupported_media = false;
+                    state.gaps.drain(..gap_len);
+                }
+            }
+        }
     }
 
-    let (kind, completeness, notice) = classify(&scan, &mut state);
+    let title = scan
+        .dom_title
+        .clone()
+        .or_else(|| state.hints.og_title.clone())
+        .or_else(|| state.hints.page_title.clone());
+    let byline = (!scan.byline.is_empty()).then(|| scan.byline.clone());
+
+    let (kind, completeness, notice) = classify(&scan, cgi_gallery, &mut state);
     let inventory_complete = !state.truncated
         && !state.has_unsupported_media
         && completeness != Completeness::Unsupported;
@@ -583,7 +611,11 @@ fn inspect_meta(el: &Element, scan: &mut Scan<'_>, state: &mut State) {
     }
 }
 
-fn classify(scan: &Scan<'_>, state: &mut State) -> (DocumentKind, Completeness, Option<String>) {
+fn classify(
+    scan: &Scan<'_>,
+    cgi_gallery: bool,
+    state: &mut State,
+) -> (DocumentKind, Completeness, Option<String>) {
     // Structural challenge/notice markers always take precedence over apparent body text.
     if scan.challenge_evidence.is_some() {
         state.push_gap(
@@ -611,7 +643,7 @@ fn classify(scan: &Scan<'_>, state: &mut State) -> (DocumentKind, Completeness, 
     }
 
     let has_content = !state.nodes.is_empty() || !state.images.is_empty();
-    let is_gallery_region = scan.body.is_some_and(|(_, _, g)| g);
+    let is_gallery_region = cgi_gallery || scan.body.is_some_and(|(_, _, g)| g);
 
     if has_content {
         if scan.paywall_detected {

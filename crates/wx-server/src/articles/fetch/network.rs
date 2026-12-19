@@ -15,7 +15,9 @@ const MAX_REDIRECTS: usize = 5;
 const PAGE_GAP: Duration = Duration::from_secs(3);
 const IMAGE_GAP: Duration = Duration::from_secs(2);
 const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(3600);
+const INTERMITTENT_CHALLENGE_PAUSE: Duration = Duration::from_secs(5 * 60);
 const CHALLENGE_PAUSE: Duration = Duration::from_secs(24 * 3600);
+const SUSTAINED_VERIFY_SCRIPT_THRESHOLD: u32 = 2;
 const ARTICLE_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 #[derive(Debug, Default)]
@@ -23,6 +25,7 @@ pub struct ArticleRequestGate {
     page: AsyncMutex<Option<Instant>>,
     image: AsyncMutex<Option<Instant>>,
     pauses: Mutex<HashMap<String, i64>>,
+    consecutive_verify_scripts: Mutex<HashMap<String, u32>>,
 }
 
 impl ArticleRequestGate {
@@ -43,6 +46,36 @@ impl ArticleRequestGate {
 
     pub(super) fn pause_challenge(&self, host: &str) {
         self.pause(host, CHALLENGE_PAUSE);
+    }
+
+    /// Records a JS-rendered `secitptpage/verify.html` challenge on a signed/short URL.
+    /// An isolated hit pauses briefly (5 min) while consecutive hits escalate to the 24-hour pause.
+    /// Returns `true` when escalated to the sustained 24-hour pause.
+    pub(super) fn note_verify_script_challenge(&self, host: &str) -> bool {
+        let streak = {
+            let mut counts = self
+                .consecutive_verify_scripts
+                .lock()
+                .expect("article verify script streaks");
+            let entry = counts.entry(host.to_owned()).or_default();
+            *entry = entry.saturating_add(1);
+            *entry
+        };
+        if streak >= SUSTAINED_VERIFY_SCRIPT_THRESHOLD {
+            self.pause_challenge(host);
+            true
+        } else {
+            self.pause(host, INTERMITTENT_CHALLENGE_PAUSE);
+            false
+        }
+    }
+
+    pub(super) fn clear_verify_script_streak(&self, host: &str) {
+        let mut counts = self
+            .consecutive_verify_scripts
+            .lock()
+            .expect("article verify script streaks");
+        counts.remove(host);
     }
 }
 
