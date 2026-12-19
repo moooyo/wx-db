@@ -292,7 +292,17 @@ export function SearchOverview({
                   key={`t-${t.transfer_id}`}
                   type="button"
                   class="suggest-row"
-                  onClick={() => onUpdateUrl({ scope: 'ledger' })}
+                  onClick={() => {
+                    if (t.room_id) {
+                      navigate(
+                        `/chat/${encodeURIComponent(t.room_id)}${
+                          t.message_id ? `?around=${t.message_id}` : ''
+                        }`
+                      );
+                    } else {
+                      onUpdateUrl({ scope: 'ledger' });
+                    }
+                  }}
                 >
                   <span class="truncate">
                     {t.counterpart_name ||

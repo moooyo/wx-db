@@ -562,6 +562,7 @@ export function SearchScopeResults({
           <tr>
             <th>时间</th>
             <th>类型</th>
+            <th>会话</th>
             <th>对方 / 备注</th>
             <th class="num">金额</th>
           </tr>
@@ -573,6 +574,7 @@ export function SearchScopeResults({
               <td>
                 <span class="chip">账单流水</span>
               </td>
+              <td class="subtle">—</td>
               <td>{e.counterparty || '—'}</td>
               <td class="num">
                 {e.amount_formatted} {e.amount?.currency}
@@ -589,11 +591,29 @@ export function SearchScopeResults({
                   ? 'var(--ink)'
                   : 'var(--subtle)';
             const amtPrefix = t.direction === 'in' ? '+' : t.direction === 'out' ? '-' : '';
+            const chatHref = t.room_id
+              ? `/chat/${encodeURIComponent(t.room_id)}${t.message_id ? `?around=${t.message_id}` : ''}`
+              : null;
             return (
               <tr key={`t-${t.transfer_id}`}>
                 <td class="mono subtle">{fmtShortDate(t.begin_ts)}</td>
                 <td>
                   <span class="chip">{t.kind === 'red_envelope' ? '红包' : '转账'}</span>
+                </td>
+                <td>
+                  {chatHref ? (
+                    <a
+                      href={chatHref}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        navigate(chatHref);
+                      }}
+                    >
+                      {t.room_title || t.room_id}
+                    </a>
+                  ) : (
+                    '—'
+                  )}
                 </td>
                 <td>
                   {t.kind === 'transfer' && (pLabel || rLabel) ? (

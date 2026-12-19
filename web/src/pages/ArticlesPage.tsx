@@ -97,6 +97,10 @@ export function ArticlesPage({
   const detail = detailQuery.data ?? null;
 
   useEffect(() => {
+    if (readerRef.current) readerRef.current.scrollTop = 0;
+  }, [articleId]);
+
+  useEffect(() => {
     setEditOpen(false);
     if (detail) {
       setNote(detail.note || '');
