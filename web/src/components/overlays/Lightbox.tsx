@@ -14,12 +14,20 @@ import type { LightboxMedia } from '../../lib/ui-types';
 
 const MIN_ZOOM = 1;
 const DEFAULT_MAX_ZOOM = 8;
-const ABSOLUTE_MAX_ZOOM = 16;
+const ABSOLUTE_MAX_ZOOM = 24;
 const BUTTON_ZOOM_FACTOR = 1.25;
-const WHEEL_SENSITIVITY = 0.002;
-const PINCH_WHEEL_SENSITIVITY = 0.01;
+const WHEEL_SENSITIVITY = 0.0011;
+const PINCH_WHEEL_SENSITIVITY = 0.0065;
 const DOUBLE_TAP_MS = 300;
 const DOUBLE_TAP_DIST_PX = 28;
+const INERTIA_FRICTION_PER_FRAME = 0.925;
+const INERTIA_MIN_START_SPEED = 0.08; // px/ms
+const INERTIA_STOP_SPEED = 0.02; // px/ms
+const INERTIA_STALE_MS = 65;
+const WHEEL_NAV_THRESHOLD = 48;
+const WHEEL_NAV_COOLDOWN_MS = 420;
+const WHEEL_NAV_IDLE_RESET_MS = 140;
+const TOUCH_SWIPE_MIN_PX = 55;
 
 interface ViewState {
   zoom: number;
@@ -77,6 +85,10 @@ function formatTransform(v: ViewState): string {
   return `translate3d(${v.x.toFixed(2)}px, ${v.y.toFixed(2)}px, 0) scale(${v.zoom.toFixed(4)})`;
 }
 
+function prefersReducedMotion(): boolean {
+  return typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+}
+
 export function Lightbox({
   media,
   onClose,
@@ -93,6 +105,7 @@ export function Lightbox({
   const [activeIdx, setActiveIdx] = useState(initialIndex);
   const [uiView, setUiView] = useState<ViewState>({ zoom: 1, x: 0, y: 0 });
   const [maxZoom, setMaxZoom] = useState(DEFAULT_MAX_ZOOM);
+  const [nativeZoom, setNativeZoom] = useState(1);
   const [pannable, setPannable] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [animating, setAnimating] = useState(false);
@@ -103,7 +116,9 @@ export function Lightbox({
   const imgRef = useRef<HTMLImageElement>(null);
   const viewRef = useRef<ViewState>({ zoom: 1, x: 0, y: 0 });
   const maxZoomRef = useRef(DEFAULT_MAX_ZOOM);
+  const nativeZoomRef = useRef(1);
   const rafRef = useRef(0);
+  const inertiaRafRef = useRef(0);
   const suppressClickUntilRef = useRef(0);
   const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const dragRef = useRef({
@@ -113,13 +128,33 @@ export function Lightbox({
     startY: 0,
     baseX: 0,
     baseY: 0,
+    lastX: 0,
+    lastY: 0,
+    lastTime: 0,
+    vx: 0,
+    vy: 0,
     moved: false,
+  });
+  const swipeRef = useRef({
+    active: false,
+    pointerId: -1,
+    startX: 0,
+    startY: 0,
+    dx: 0,
+    dy: 0,
   });
   const pinchRef = useRef({
     active: false,
     prevDist: 0,
     prevMidX: 0,
     prevMidY: 0,
+  });
+  const wheelNavRef = useRef({
+    accum: 0,
+    lockUntil: 0,
+    lastTs: 0,
+    lastMag: 0,
+    lockedMomentum: false,
   });
   const lastTapRef = useRef({ time: 0, x: 0, y: 0 });
   const safariGestureRef = useRef({ active: false, lastScale: 1 });
@@ -133,6 +168,13 @@ export function Lightbox({
   const isVideo = Boolean(
     currentMedia && (currentMedia.kind === 'video' || (hasLive && liveMode))
   );
+
+  const stopInertia = useCallback(() => {
+    if (inertiaRafRef.current) {
+      cancelAnimationFrame(inertiaRafRef.current);
+      inertiaRafRef.current = 0;
+    }
+  }, []);
 
   const readMetrics = useCallback((): StageMetrics | null => {
     const stage = stageRef.current;
@@ -193,9 +235,55 @@ export function Lightbox({
     [readMetrics]
   );
 
+  const startInertia = useCallback(
+    (initialVx: number, initialVy: number) => {
+      stopInertia();
+      if (prefersReducedMotion()) return;
+      if (Math.hypot(initialVx, initialVy) < INERTIA_MIN_START_SPEED) return;
+
+      let vx = initialVx;
+      let vy = initialVy;
+      let prevTs = performance.now();
+
+      const step = (now: number) => {
+        const dt = Math.min(32, Math.max(1, now - prevTs));
+        prevTs = now;
+        const metrics = readMetrics();
+        const cur = viewRef.current;
+        if (!metrics || !isMetricsPannable(cur.zoom, metrics)) {
+          inertiaRafRef.current = 0;
+          return;
+        }
+
+        const rawX = cur.x + vx * dt;
+        const rawY = cur.y + vy * dt;
+        const clamped = clampPan(rawX, rawY, cur.zoom, metrics);
+        if (Math.abs(clamped.x - rawX) > 0.01) vx = 0;
+        if (Math.abs(clamped.y - rawY) > 0.01) vy = 0;
+
+        commitView({ zoom: cur.zoom, x: clamped.x, y: clamped.y }, false, metrics);
+
+        const decay = Math.pow(INERTIA_FRICTION_PER_FRAME, dt / 16.67);
+        vx *= decay;
+        vy *= decay;
+
+        if (Math.hypot(vx, vy) < INERTIA_STOP_SPEED) {
+          inertiaRafRef.current = 0;
+          return;
+        }
+        inertiaRafRef.current = requestAnimationFrame(step);
+      };
+
+      inertiaRafRef.current = requestAnimationFrame(step);
+    },
+    [commitView, readMetrics, stopInertia]
+  );
+
   const resetViewImmediate = useCallback(() => {
+    stopInertia();
     pointersRef.current.clear();
     dragRef.current.active = false;
+    swipeRef.current.active = false;
     pinchRef.current.active = false;
     safariGestureRef.current.active = false;
     setDragging(false);
@@ -213,26 +301,35 @@ export function Lightbox({
     setAnimating(false);
     setPannable(false);
     setUiView(zero);
-  }, []);
+  }, [stopInertia]);
 
-  const recomputeMaxZoom = useCallback(() => {
+  const recomputeImageMetrics = useCallback(() => {
     const img = imgRef.current;
     if (!img || !img.naturalWidth || !img.naturalHeight) {
       maxZoomRef.current = DEFAULT_MAX_ZOOM;
+      nativeZoomRef.current = 1;
       setMaxZoom(DEFAULT_MAX_ZOOM);
+      setNativeZoom(1);
       return;
     }
     const baseW = img.offsetWidth;
     const baseH = img.offsetHeight;
     if (baseW <= 0 || baseH <= 0) return;
     const nativeRatio = Math.max(1, img.naturalWidth / baseW, img.naturalHeight / baseH);
-    const nextMax = Math.min(ABSOLUTE_MAX_ZOOM, Math.max(DEFAULT_MAX_ZOOM, Math.ceil(nativeRatio * 2)));
+    const nextMax = Math.min(
+      ABSOLUTE_MAX_ZOOM,
+      Math.max(DEFAULT_MAX_ZOOM, Math.ceil(nativeRatio * 2))
+    );
+    const clampedNative = Math.min(nextMax, nativeRatio);
     maxZoomRef.current = nextMax;
+    nativeZoomRef.current = clampedNative;
     setMaxZoom(nextMax);
+    setNativeZoom(clampedNative);
   }, []);
 
   const zoomAtPoint = useCallback(
     (nextZoomRaw: number, clientX: number, clientY: number, animate = false) => {
+      stopInertia();
       const metrics = readMetrics();
       const nextZoom = clampZoom(nextZoomRaw, maxZoomRef.current);
       const cur = viewRef.current;
@@ -248,11 +345,12 @@ export function Lightbox({
       const clamped = clampPan(rawX, rawY, nextZoom, metrics);
       commitView({ zoom: nextZoom, x: clamped.x, y: clamped.y }, animate, metrics);
     },
-    [commitView, readMetrics]
+    [commitView, readMetrics, stopInertia]
   );
 
   const zoomCentered = useCallback(
     (nextZoomRaw: number, animate = false) => {
+      stopInertia();
       const metrics = readMetrics();
       if (!metrics) {
         const z = clampZoom(nextZoomRaw, maxZoomRef.current);
@@ -261,11 +359,24 @@ export function Lightbox({
       }
       zoomAtPoint(nextZoomRaw, metrics.centerX, metrics.centerY, animate);
     },
-    [commitView, readMetrics, zoomAtPoint]
+    [commitView, readMetrics, stopInertia, zoomAtPoint]
   );
+
+  const toggleNativeZoom = useCallback(() => {
+    const target = nativeZoomRef.current;
+    if (target <= 1.05) return;
+    const cur = viewRef.current.zoom;
+    if (Math.abs(cur - target) / target < 0.04) {
+      stopInertia();
+      commitView({ zoom: 1, x: 0, y: 0 }, true);
+    } else {
+      zoomCentered(target, true);
+    }
+  }, [commitView, stopInertia, zoomCentered]);
 
   const toggleSmartZoomAt = useCallback(
     (clientX: number, clientY: number) => {
+      stopInertia();
       const cur = viewRef.current;
       if (cur.zoom > 1.05) {
         commitView({ zoom: 1, x: 0, y: 0 }, true);
@@ -281,27 +392,47 @@ export function Lightbox({
       }
       zoomAtPoint(Math.min(maxZoomRef.current, target), clientX, clientY, true);
     },
-    [commitView, readMetrics, zoomAtPoint]
+    [commitView, readMetrics, stopInertia, zoomAtPoint]
+  );
+
+  const stepGallery = useCallback(
+    (delta: number) => {
+      if (!gallery) return;
+      stopInertia();
+      setActiveIdx((i) => (i + delta + gallery.length) % gallery.length);
+    },
+    [gallery, stopInertia]
   );
 
   useEffect(() => {
     resetViewImmediate();
     maxZoomRef.current = DEFAULT_MAX_ZOOM;
+    nativeZoomRef.current = 1;
     setMaxZoom(DEFAULT_MAX_ZOOM);
+    setNativeZoom(1);
     setLiveMode(false);
-  }, [currentMedia?.sha256, currentMedia?.liveVideoSha256, resetViewImmediate]);
+    // Measure immediately if image is already cached in memory.
+    const raf = requestAnimationFrame(() => {
+      if (imgRef.current?.complete && imgRef.current.naturalWidth > 0) {
+        recomputeImageMetrics();
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [currentMedia?.sha256, currentMedia?.liveVideoSha256, resetViewImmediate, recomputeImageMetrics]);
 
   useEffect(() => {
     return () => {
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
+      stopInertia();
     };
-  }, []);
+  }, [stopInertia]);
 
-  // Re-clamp pan and refresh maxZoom on viewport resize.
+  // Re-clamp pan and refresh zoom bounds on viewport resize.
   useEffect(() => {
     if (!currentMedia || isVideo) return;
     const onResize = () => {
-      recomputeMaxZoom();
+      stopInertia();
+      recomputeImageMetrics();
       const metrics = readMetrics();
       const cur = viewRef.current;
       const z = clampZoom(cur.zoom, maxZoomRef.current);
@@ -310,25 +441,71 @@ export function Lightbox({
     };
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
-  }, [currentMedia, isVideo, recomputeMaxZoom, readMetrics, commitView]);
+  }, [currentMedia, isVideo, recomputeImageMetrics, readMetrics, commitView, stopInertia]);
 
-  // Stepless wheel & trackpad pinch (non-passive so browser page zoom is suppressed).
+  // Stepless wheel zoom, trackpad pinch, and momentum-safe wheel gallery navigation.
   useEffect(() => {
     if (!currentMedia || isVideo) return;
     const root = rootRef.current;
     const stage = stageRef.current;
     if (!root || !stage) return;
 
+    const handleWheelNav = (delta: number) => {
+      if (!gallery) return;
+      const nav = wheelNavRef.current;
+      const now = performance.now();
+      const mag = Math.abs(delta);
+      const gap = now - nav.lastTs;
+
+      // Reset momentum lock once the previous inertial stream stops or a fresh flick rises.
+      if (gap > WHEEL_NAV_IDLE_RESET_MS) {
+        nav.accum = 0;
+        nav.lockedMomentum = false;
+      } else if (nav.lockedMomentum && now > nav.lockUntil && mag > nav.lastMag * 1.45 + 6) {
+        nav.lockedMomentum = false;
+        nav.accum = 0;
+      }
+
+      nav.lastTs = now;
+      nav.lastMag = mag;
+
+      if (nav.lockedMomentum || now < nav.lockUntil) return;
+
+      nav.accum += delta;
+      if (Math.abs(nav.accum) >= WHEEL_NAV_THRESHOLD) {
+        const dir = nav.accum > 0 ? 1 : -1;
+        nav.accum = 0;
+        nav.lockUntil = now + WHEEL_NAV_COOLDOWN_MS;
+        nav.lockedMomentum = true;
+        stepGallery(dir);
+      }
+    };
+
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       if (safariGestureRef.current.active && e.ctrlKey) return;
-      let dy = e.deltaY;
-      if (e.deltaMode === 1) dy *= 32;
-      else if (e.deltaMode === 2) dy *= 300;
+
+      const scaleUnit = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? 300 : 1;
+      const dx = e.deltaX * scaleUnit;
+      const dy = e.deltaY * scaleUnit;
+
+      // Shift+wheel switches gallery photos from any mouse; horizontal swipe switches at 100%.
+      if (!e.ctrlKey && gallery) {
+        if (e.shiftKey) {
+          const navDelta = Math.abs(dx) >= Math.abs(dy) ? dx : dy;
+          if (navDelta !== 0) handleWheelNav(navDelta);
+          return;
+        }
+        if (viewRef.current.zoom <= 1.01 && Math.abs(dx) > Math.abs(dy) * 1.25 && Math.abs(dx) > 4) {
+          handleWheelNav(dx);
+          return;
+        }
+      }
+
       if (dy === 0) return;
 
       const sensitivity = e.ctrlKey ? PINCH_WHEEL_SENSITIVITY : WHEEL_SENSITIVITY;
-      const clampLimit = e.ctrlKey ? 80 : 150;
+      const clampLimit = e.ctrlKey ? 60 : 120;
       const clampedDy = Math.max(-clampLimit, Math.min(clampLimit, dy));
       const factor = Math.exp(-clampedDy * sensitivity);
       const onToolbar = Boolean((e.target as HTMLElement | null)?.closest('.lb-pill'));
@@ -342,6 +519,7 @@ export function Lightbox({
     const onGestureStart = (ev: Event) => {
       const e = ev as SafariGestureEvent;
       e.preventDefault();
+      stopInertia();
       safariGestureRef.current = { active: true, lastScale: 1 };
     };
 
@@ -369,9 +547,9 @@ export function Lightbox({
       stage.removeEventListener('gesturechange', onGestureChange);
       stage.removeEventListener('gestureend', onGestureEnd);
     };
-  }, [currentMedia, isVideo, zoomAtPoint, zoomCentered]);
+  }, [currentMedia, gallery, isVideo, stepGallery, stopInertia, zoomAtPoint, zoomCentered]);
 
-  // Global pointer tracking for smooth 1-finger pan and 2-finger pinch+pan.
+  // Global pointer tracking for inertial 1-finger pan, touch swipe, and 2-finger pinch+pan.
   useEffect(() => {
     if (!currentMedia || isVideo) return;
 
@@ -394,6 +572,7 @@ export function Lightbox({
       if (pointersRef.current.size >= 2) {
         const pair = getTwoPointers();
         if (!pair) return;
+        swipeRef.current.active = false;
         const pinch = pinchRef.current;
         if (!pinch.active || pinch.prevDist <= 0) {
           pinchRef.current = {
@@ -431,6 +610,12 @@ export function Lightbox({
         return;
       }
 
+      const sw = swipeRef.current;
+      if (sw.active && sw.pointerId === e.pointerId) {
+        sw.dx = e.clientX - sw.startX;
+        sw.dy = e.clientY - sw.startY;
+      }
+
       const dg = dragRef.current;
       if (!dg.active || dg.pointerId !== e.pointerId) return;
       const dx = e.clientX - dg.startX;
@@ -440,9 +625,21 @@ export function Lightbox({
         setDragging(true);
       }
       if (!dg.moved) return;
+
       const metrics = readMetrics();
       const cur = viewRef.current;
       const clamped = clampPan(dg.baseX + dx, dg.baseY + dy, cur.zoom, metrics);
+      const now = performance.now();
+      const dt = now - dg.lastTime;
+      if (dt > 0 && dt < 100) {
+        const ivx = (clamped.x - dg.lastX) / dt;
+        const ivy = (clamped.y - dg.lastY) / dt;
+        dg.vx = dg.vx * 0.35 + ivx * 0.65;
+        dg.vy = dg.vy * 0.35 + ivy * 0.65;
+      }
+      dg.lastX = clamped.x;
+      dg.lastY = clamped.y;
+      dg.lastTime = now;
       commitView({ zoom: cur.zoom, x: clamped.x, y: clamped.y }, false, metrics);
     };
 
@@ -459,6 +656,7 @@ export function Lightbox({
             const entry = pointersRef.current.entries().next().value;
             if (entry && isMetricsPannable(viewRef.current.zoom, readMetrics())) {
               const [remId, remPt] = entry;
+              const now = performance.now();
               dragRef.current = {
                 active: true,
                 pointerId: remId,
@@ -466,6 +664,11 @@ export function Lightbox({
                 startY: remPt.y,
                 baseX: viewRef.current.x,
                 baseY: viewRef.current.y,
+                lastX: viewRef.current.x,
+                lastY: viewRef.current.y,
+                lastTime: now,
+                vx: 0,
+                vy: 0,
                 moved: true,
               };
               setDragging(true);
@@ -475,13 +678,35 @@ export function Lightbox({
         return;
       }
 
+      const sw = swipeRef.current;
+      if (sw.active && sw.pointerId === e.pointerId) {
+        sw.active = false;
+        if (
+          e.type === 'pointerup' &&
+          gallery &&
+          viewRef.current.zoom <= 1.01 &&
+          Math.abs(sw.dx) >= TOUCH_SWIPE_MIN_PX &&
+          Math.abs(sw.dx) > Math.abs(sw.dy) * 1.4
+        ) {
+          suppressClickUntilRef.current = performance.now() + 300;
+          stepGallery(sw.dx < 0 ? 1 : -1);
+          return;
+        }
+      }
+
       const dg = dragRef.current;
       if (dg.active && dg.pointerId === e.pointerId) {
         const wasMoved = dg.moved;
+        const stale = performance.now() - dg.lastTime > INERTIA_STALE_MS;
+        const releaseVx = stale ? 0 : dg.vx;
+        const releaseVy = stale ? 0 : dg.vy;
         dg.active = false;
         setDragging(false);
         if (wasMoved) {
           suppressClickUntilRef.current = performance.now() + 300;
+          if (e.type === 'pointerup') {
+            startInertia(releaseVx, releaseVy);
+          }
           return;
         }
       }
@@ -511,15 +736,7 @@ export function Lightbox({
       window.removeEventListener('pointerup', onPointerEnd);
       window.removeEventListener('pointercancel', onPointerEnd);
     };
-  }, [currentMedia, isVideo, readMetrics, commitView, toggleSmartZoomAt]);
-
-  const stepGallery = useCallback(
-    (delta: number) => {
-      if (!gallery) return;
-      setActiveIdx((i) => (i + delta + gallery.length) % gallery.length);
-    },
-    [gallery]
-  );
+  }, [currentMedia, gallery, isVideo, readMetrics, commitView, startInertia, stepGallery, toggleSmartZoomAt]);
 
   useEffect(() => {
     if (!currentMedia) return;
@@ -541,17 +758,21 @@ export function Lightbox({
       } else if (!isVideo && (e.key === '-' || e.key === '_')) {
         e.preventDefault();
         zoomCentered(viewRef.current.zoom / BUTTON_ZOOM_FACTOR, true);
+      } else if (!isVideo && !e.metaKey && !e.ctrlKey && !e.altKey && e.key === '1') {
+        e.preventDefault();
+        toggleNativeZoom();
       } else if (
         !isVideo &&
         (e.key === '0' || (!e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'r'))
       ) {
         e.preventDefault();
+        stopInertia();
         commitView({ zoom: 1, x: 0, y: 0 }, true);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [currentMedia, gallery, isVideo, stepGallery, onClose, zoomCentered, commitView]);
+  }, [currentMedia, gallery, isVideo, stepGallery, onClose, zoomCentered, toggleNativeZoom, stopInertia, commitView]);
 
   if (!currentMedia) return null;
   const src = blobUrl(currentMedia.sha256);
@@ -559,11 +780,14 @@ export function Lightbox({
   const sliderVal = zoomToSlider(uiView.zoom, maxZoom);
   const zoomPct = Math.round(uiView.zoom * 100);
   const isZoomed = uiView.zoom > 1.005;
+  const canNativeZoom = nativeZoom > 1.05;
+  const isAtNative = canNativeZoom && Math.abs(uiView.zoom - nativeZoom) / nativeZoom < 0.04;
 
   const handleStagePointerDown = (e: PointerEvent) => {
     if (isVideo) return;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
 
+    stopInertia();
     pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
     if (pointersRef.current.size === 2) {
@@ -577,21 +801,39 @@ export function Lightbox({
         prevMidY: (a.y + b.y) / 2,
       };
       dragRef.current.active = false;
+      swipeRef.current.active = false;
       setDragging(false);
       suppressClickUntilRef.current = performance.now() + 300;
       return;
     }
 
-    if (pointersRef.current.size === 1 && isMetricsPannable(viewRef.current.zoom, readMetrics())) {
-      dragRef.current = {
-        active: true,
-        pointerId: e.pointerId,
-        startX: e.clientX,
-        startY: e.clientY,
-        baseX: viewRef.current.x,
-        baseY: viewRef.current.y,
-        moved: false,
-      };
+    if (pointersRef.current.size === 1) {
+      if (isMetricsPannable(viewRef.current.zoom, readMetrics())) {
+        const now = performance.now();
+        dragRef.current = {
+          active: true,
+          pointerId: e.pointerId,
+          startX: e.clientX,
+          startY: e.clientY,
+          baseX: viewRef.current.x,
+          baseY: viewRef.current.y,
+          lastX: viewRef.current.x,
+          lastY: viewRef.current.y,
+          lastTime: now,
+          vx: 0,
+          vy: 0,
+          moved: false,
+        };
+      } else if (e.pointerType === 'touch' && gallery && viewRef.current.zoom <= 1.01) {
+        swipeRef.current = {
+          active: true,
+          pointerId: e.pointerId,
+          startX: e.clientX,
+          startY: e.clientY,
+          dx: 0,
+          dy: 0,
+        };
+      }
     }
   };
 
@@ -623,7 +865,7 @@ export function Lightbox({
             type="button"
             class="lb-nav lb-prev press"
             aria-label="上一张"
-            title="上一张 (←)"
+            title="上一张 (← / Shift+滚轮)"
             onClick={(e) => {
               e.stopPropagation();
               stepGallery(-1);
@@ -635,7 +877,7 @@ export function Lightbox({
             type="button"
             class="lb-nav lb-next press"
             aria-label="下一张"
-            title="下一张 (→)"
+            title="下一张 (→ / Shift+滚轮)"
             onClick={(e) => {
               e.stopPropagation();
               stepGallery(1);
@@ -674,7 +916,7 @@ export function Lightbox({
             style={{
               transform: formatTransform(viewRef.current),
             }}
-            onLoad={recomputeMaxZoom}
+            onLoad={recomputeImageMetrics}
             onTransitionEnd={(e) => {
               if (e.propertyName === 'transform') setAnimating(false);
             }}
@@ -761,10 +1003,30 @@ export function Lightbox({
             </button>
             <button
               type="button"
+              class={`lb-btn lb-native mono press ${isAtNative ? 'active' : ''}`}
+              aria-label="1:1 原始像素"
+              aria-pressed={isAtNative}
+              disabled={!canNativeZoom}
+              title={
+                canNativeZoom
+                  ? isAtNative
+                    ? '恢复适应屏幕 (1)'
+                    : `1:1 原始像素 · ${Math.round(nativeZoom * 100)}% (1)`
+                  : '当前已是 1:1 原始像素'
+              }
+              onClick={toggleNativeZoom}
+            >
+              1:1
+            </button>
+            <button
+              type="button"
               class={`lb-btn lb-pct mono press ${isZoomed ? 'zoomed' : ''}`}
               aria-label="重置缩放"
               title="点击恢复 100% (0)"
-              onClick={() => commitView({ zoom: 1, x: 0, y: 0 }, true)}
+              onClick={() => {
+                stopInertia();
+                commitView({ zoom: 1, x: 0, y: 0 }, true);
+              }}
             >
               {zoomPct}%
             </button>
