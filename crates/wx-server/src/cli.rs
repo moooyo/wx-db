@@ -85,6 +85,21 @@ pub enum ServerCmd {
         #[arg(long, default_value_t = 5000)]
         max_delay_ms: u64,
     },
+    /// Losslessly compact existing archived article HTML (zstd-15) and PNG/GIF images (lossless WebP).
+    CompactArticleBlobs {
+        /// Only compact archived article HTML blobs.
+        #[arg(long)]
+        html_only: bool,
+        /// Only compact PNG/GIF article image blobs.
+        #[arg(long)]
+        images_only: bool,
+        /// Maximum number of blobs to compact (0 = all).
+        #[arg(long, default_value_t = 0)]
+        limit: usize,
+        /// Report potential savings without modifying `objects/` or `archive.db`.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Download archived emoticon originals politely from allowlisted WeChat CDN hosts into `objects/`.
     FetchEmoticons {
         #[arg(long, default_value_t = 100)]
@@ -424,6 +439,21 @@ pub async fn dispatch(root: &Path, cmd: ServerCmd) -> Result<()> {
                 ..Default::default()
             };
             let rep = article_fetch::fetch_pending_lock_free(root, &policy, limit).await?;
+            print_json(&rep)
+        }
+        ServerCmd::CompactArticleBlobs {
+            html_only,
+            images_only,
+            limit,
+            dry_run,
+        } => {
+            let opts = crate::articles::compact::CompactOptions {
+                compact_html: !images_only || html_only,
+                compact_images: !html_only || images_only,
+                limit,
+                dry_run,
+            };
+            let rep = crate::articles::compact::compact_article_blobs_lock_free(root, opts).await?;
             print_json(&rep)
         }
         ServerCmd::FetchEmoticons {

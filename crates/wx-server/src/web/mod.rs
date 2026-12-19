@@ -451,6 +451,10 @@ fn build_router_and_state(root: PathBuf, config: WebConfig) -> Result<ServerRunt
             post(api_admin_fetch_articles),
         )
         .route(
+            "/api/admin/maintenance/compact-article-blobs",
+            post(api_admin_compact_article_blobs),
+        )
+        .route(
             "/api/admin/maintenance/fetch-emoticons",
             post(api_admin_fetch_emoticons),
         )

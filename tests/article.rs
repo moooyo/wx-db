@@ -368,8 +368,20 @@ fn af08_paywall_preview_is_labeled_and_not_extracted_complete() {
     let doc = extract(&html).unwrap();
     assert_eq!(doc.kind, DocumentKind::PaywallPreview);
     assert_eq!(doc.completeness, Completeness::PreviewOnly);
+    assert_eq!(doc.failure_reason.as_deref(), Some("paywall_preview"));
     assert_eq!(doc.nodes.len(), 1);
     assert!(doc.gaps.iter().any(|g| g.kind == GapKind::PaywallPreview));
+
+    // Modern WeChat paywall filter element without preview paragraphs is also PaywallPreview.
+    let modern_paywall = wechat_page(
+        "",
+        r#"<div id="js_content" class="rich_media_content">
+             <p class="js_pay_preview_filter"><mp-pay-preview-filter data-offset="0"></mp-pay-preview-filter></p>
+           </div>"#,
+    );
+    let mdoc = extract(&modern_paywall).unwrap();
+    assert_eq!(mdoc.kind, DocumentKind::PaywallPreview);
+    assert_eq!(mdoc.failure_reason.as_deref(), Some("paywall_preview"));
 }
 
 #[test]

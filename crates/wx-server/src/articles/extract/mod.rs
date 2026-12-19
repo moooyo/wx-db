@@ -839,6 +839,7 @@ fn scan_classes(el: &Element) -> ClassFlags {
             "pay_area"
             | "paid_content_preview"
             | "pay_preview"
+            | "js_pay_preview_filter"
             | "js_pay_btn"
             | "read_more_pay"
             | "pay_content_preview"
@@ -870,6 +871,7 @@ fn is_ignored_tag(tag: &str) -> bool {
 
 fn is_paywall_el(el: &Element, id: &str, class_match: bool) -> bool {
     class_match
+        || el.name().eq_ignore_ascii_case("mp-pay-preview-filter")
         || matches!(
             id,
             "js_pay_area"

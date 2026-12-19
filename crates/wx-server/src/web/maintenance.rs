@@ -904,6 +904,104 @@ pub(super) async fn api_admin_enrich(
     }
 }
 
+#[derive(Deserialize)]
+pub(super) struct CompactArticleBlobsQuery {
+    #[serde(flatten)]
+    job: AdminJobQuery,
+    html: Option<String>,
+    images: Option<String>,
+    limit: Option<usize>,
+    dry_run: Option<String>,
+}
+
+fn parse_bool_param(v: Option<&str>, default: bool) -> bool {
+    match v.map(str::trim) {
+        Some("0" | "false" | "FALSE" | "no") => false,
+        Some("1" | "true" | "TRUE" | "yes") => true,
+        _ => default,
+    }
+}
+
+async fn run_compact_article_blobs_job(
+    st: &Arc<WebState>,
+    opts: crate::articles::compact::CompactOptions,
+) -> Result<crate::articles::compact::CompactReport> {
+    let root = st.paths.root().to_path_buf();
+    let wa = st.write_actor.clone();
+    let rep = crate::articles::compact::compact_article_blobs_with_commit(
+        &root,
+        opts,
+        move |apply| {
+            let wa = wa.clone();
+            async move { wa.run(apply).await }
+        },
+    )
+    .await?;
+    eprintln!(
+        "[article-compact] html={}/{} images={}/{} skipped={} removed={} saved_bytes={} dry_run={}",
+        rep.compacted_html,
+        rep.scanned_html,
+        rep.compacted_images,
+        rep.scanned_images,
+        rep.skipped,
+        rep.blobs_removed,
+        rep.bytes_saved,
+        rep.dry_run
+    );
+    if !rep.dry_run && (rep.compacted_html > 0 || rep.compacted_images > 0) {
+        st.after_write(false).await;
+    }
+    Ok(rep)
+}
+
+pub(super) async fn api_admin_compact_article_blobs(
+    State(st): State<Arc<WebState>>,
+    AxumQuery(q): AxumQuery<CompactArticleBlobsQuery>,
+) -> Response {
+    let opts = crate::articles::compact::CompactOptions {
+        compact_html: parse_bool_param(q.html.as_deref(), true),
+        compact_images: parse_bool_param(q.images.as_deref(), true),
+        limit: q.limit.unwrap_or(0),
+        dry_run: parse_bool_param(q.dry_run.as_deref(), false),
+    };
+    let Some(job_guard) = st.maintenance.try_start("compact-article-blobs") else {
+        return (
+            StatusCode::CONFLICT,
+            "compact-article-blobs already running",
+        )
+            .into_response();
+    };
+    if q.job.is_async() {
+        let st_bg = Arc::clone(&st);
+        tokio::spawn(async move {
+            let (changed, err) = match run_compact_article_blobs_job(&st_bg, opts).await {
+                Ok(rep) => (
+                    !rep.dry_run && (rep.compacted_html > 0 || rep.compacted_images > 0),
+                    None,
+                ),
+                Err(e) => (false, Some(format!("{e:#}"))),
+            };
+            MaintenanceRegistry::finish(&st_bg, job_guard, changed, err).await;
+        });
+        return (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "accepted": true, "job": "compact-article-blobs" })),
+        )
+            .into_response();
+    }
+    match run_compact_article_blobs_job(&st, opts).await {
+        Ok(rep) => {
+            let changed = !rep.dry_run && (rep.compacted_html > 0 || rep.compacted_images > 0);
+            MaintenanceRegistry::finish(&st, job_guard, changed, None).await;
+            Json(rep).into_response()
+        }
+        Err(e) => {
+            MaintenanceRegistry::finish(&st, job_guard, false, Some(format!("{e:#}"))).await;
+            err_resp(e)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

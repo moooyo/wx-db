@@ -701,7 +701,7 @@ fn commit_fetch_batch(db: &mut ArchiveDb, outcome: FetchBatchOutcome) -> Result<
     Ok(outcome.report)
 }
 
-async fn stage_blob(
+async fn stage_image_blob(
     paths: &ArchivePaths,
     tracker: &Arc<Mutex<objects::BatchSyncTracker>>,
     bytes: Vec<u8>,
@@ -709,10 +709,11 @@ async fn stage_blob(
     let paths = paths.clone();
     let tracker = Arc::clone(tracker);
     tokio::task::spawn_blocking(move || -> Result<String> {
+        let optimized = super::compress::optimize_lossless_image(bytes);
         let mut guard = tracker
             .lock()
             .map_err(|_| anyhow!("batch sync tracker mutex poisoned"))?;
-        let (sha, _) = guard.put_bytes_staged(&paths, &bytes)?;
+        let (sha, _) = guard.put_bytes_staged(&paths, &optimized)?;
         Ok(sha)
     })
     .await
@@ -951,7 +952,7 @@ async fn fetch_one(
                     .await
                 {
                     Ok(image) if is_valid_raster_image(&image.bytes) => {
-                        let sha = stage_blob(paths, tracker, image.bytes)
+                        let sha = stage_image_blob(paths, tracker, image.bytes)
                             .await
                             .map_err(|_| FetchOneError::Transient)?;
                         for raw_url in raw_urls {

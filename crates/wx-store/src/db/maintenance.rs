@@ -448,5 +448,129 @@ impl ArchiveDb {
         }
         wx_ledger::reconcile(&observations)
     }
+
+    /// Atomically swap compacted article HTML or image blobs (already fsynced into `objects/`
+    /// via `ConfirmedObjects`) in SQLite, then physically delete old blobs only when zero
+    /// references remain across all 8 indexed reference sites.
+    pub fn replace_article_blobs_with_synced_objects(
+        &mut self,
+        replacements: &[ArticleBlobReplacement],
+        _synced: objects::ConfirmedObjects,
+    ) -> Result<ArticleBlobReplaceOutcome> {
+        if replacements.is_empty() {
+            return Ok(ArticleBlobReplaceOutcome::default());
+        }
+        let now = now_ms();
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let mut candidate_old = BTreeSet::new();
+        let mut replaced_html = BTreeSet::new();
+        let mut replaced = 0usize;
+
+        for rep in replacements {
+            if rep.old_sha == rep.new_sha {
+                continue;
+            }
+            objects::validate_sha256(&rep.old_sha)?;
+            objects::validate_sha256(&rep.new_sha)?;
+
+            let old_enrich: Option<[Option<String>; 4]> = tx
+                .query_row(
+                    "SELECT ocr_text, transcript_text, transcript_segments_json, enrich_model
+                     FROM blobs WHERE sha256 = ?1",
+                    [&rep.old_sha],
+                    |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]),
+                )
+                .optional()?;
+            let [ocr, tr, tr_seg, model] = old_enrich.unwrap_or([None, None, None, None]);
+
+            tx.execute(
+                "INSERT INTO blobs (
+                    sha256, bytes, mime, media_kind, status,
+                    ocr_text, transcript_text, transcript_segments_json, enrich_model, first_seen_ms
+                 ) VALUES (?1, ?2, ?3, ?4, 'present', ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(sha256) DO UPDATE SET
+                   bytes = excluded.bytes,
+                   mime = COALESCE(excluded.mime, blobs.mime),
+                   media_kind = COALESCE(excluded.media_kind, blobs.media_kind),
+                   status = 'present',
+                   ocr_text = COALESCE(blobs.ocr_text, excluded.ocr_text),
+                   transcript_text = COALESCE(blobs.transcript_text, excluded.transcript_text),
+                   transcript_segments_json = COALESCE(
+                       blobs.transcript_segments_json, excluded.transcript_segments_json
+                   ),
+                   enrich_model = COALESCE(blobs.enrich_model, excluded.enrich_model)",
+                params![
+                    rep.new_sha,
+                    rep.new_bytes as i64,
+                    rep.new_mime,
+                    rep.new_media_kind,
+                    ocr,
+                    tr,
+                    tr_seg,
+                    model,
+                    now
+                ],
+            )?;
+
+            let changed_rows = match rep.kind {
+                ArticleBlobKind::Html => {
+                    let n = tx.execute(
+                        "UPDATE articles SET html_sha256 = ?1, updated_ms = ?2
+                         WHERE html_sha256 = ?3",
+                        params![rep.new_sha, now, rep.old_sha],
+                    )?;
+                    if n > 0 {
+                        replaced_html.insert(rep.old_sha.clone());
+                    }
+                    n
+                }
+                ArticleBlobKind::Asset => {
+                    tx.execute(
+                        "UPDATE articles SET updated_ms = ?1
+                         WHERE id IN (SELECT article_id FROM article_assets WHERE blob_sha256 = ?2)",
+                        params![now, rep.old_sha],
+                    )?;
+                    tx.execute(
+                        "UPDATE article_assets SET blob_sha256 = ?1 WHERE blob_sha256 = ?2",
+                        params![rep.new_sha, rep.old_sha],
+                    )?
+                }
+            };
+            if changed_rows > 0 {
+                replaced += 1;
+                candidate_old.insert(rep.old_sha.clone());
+            }
+        }
+
+        let mut removed_shas = Vec::new();
+        for old_sha in candidate_old {
+            if blob_ref_count_tx(&tx, &old_sha)? == 0 {
+                tx.execute("DELETE FROM blobs WHERE sha256 = ?1", [&old_sha])?;
+                removed_shas.push(old_sha);
+            }
+        }
+
+        tx.commit()?;
+
+        for sha in &removed_shas {
+            let _ = objects::remove_object_and_derivatives(&self.paths, sha);
+        }
+        for html_sha in &replaced_html {
+            let deriv = self
+                .paths
+                .derivatives_dir()
+                .join(&html_sha[..2])
+                .join(format!("{html_sha}.article-doc.v1.zst"));
+            let _ = fs::remove_file(deriv);
+        }
+
+        Ok(ArticleBlobReplaceOutcome {
+            replaced,
+            blobs_removed: removed_shas.len(),
+        })
+    }
 }
 

@@ -366,6 +366,28 @@ pub struct SolitaireRow {
     pub active_ts: Option<i64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ArticleBlobKind {
+    Html,
+    Asset,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArticleBlobReplacement {
+    pub kind: ArticleBlobKind,
+    pub old_sha: String,
+    pub new_sha: String,
+    pub new_bytes: u64,
+    pub new_mime: Option<String>,
+    pub new_media_kind: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ArticleBlobReplaceOutcome {
+    pub replaced: usize,
+    pub blobs_removed: usize,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct FriendRequestRow {
     pub id: i64,

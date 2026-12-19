@@ -4,6 +4,8 @@ use std::io::Read as _;
 
 use anyhow::{Context, Result};
 
+pub mod compact;
+pub(crate) mod compress;
 pub mod extract;
 pub mod fetch;
 pub mod import;
@@ -12,7 +14,7 @@ pub use wx_protocol::push;
 pub mod render;
 
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
-const ARTICLE_HTML_ZSTD_LEVEL: i32 = 3;
+const ARTICLE_HTML_ZSTD_LEVEL: i32 = 15;
 
 /// Compress fetched UTF-8 article HTML with zstd before writing it into `objects/`.
 pub(crate) fn encode_archived_html(raw: &[u8]) -> Result<Vec<u8>> {
