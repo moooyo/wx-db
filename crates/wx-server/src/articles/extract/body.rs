@@ -45,7 +45,7 @@ pub(super) fn inventory_body(root: TreeNode<'_>) -> Resources {
             if matches!(tag, "script" | "style" | "noscript" | "template") {
                 continue;
             }
-            if tag == "img" && !is_svg_only_img_el(el) {
+            if tag == "img" && !is_svg_only_img_el(el) && !is_tiny_decorative_img(node, el) {
                 out.images += 1;
             }
             if matches!(
@@ -103,7 +103,7 @@ pub(super) fn extract_gallery(root: TreeNode<'_>, caption: Option<String>, state
                 continue;
             }
             if el.name() == "img" {
-                emit_image_el(el, ImageRole::Gallery, None, state);
+                emit_image_el(node, el, ImageRole::Gallery, None, state);
                 continue;
             }
             if has_class(
@@ -260,7 +260,7 @@ pub(super) fn walk_body(
                     }
                     "table" => extract_table(child, depth + 1, state),
                     "figure" => extract_figure(child, depth + 1, state),
-                    "img" => emit_image_el(el, ImageRole::Inline, None, state),
+                    "img" => emit_image_el(child, el, ImageRole::Inline, None, state),
                     "video"
                     | "audio"
                     | "iframe"
@@ -320,7 +320,7 @@ fn collect_cell_child(child: TreeNode<'_>, depth: usize, run: &mut InlineRun, st
             }
             match el.name() {
                 "br" => run.text.push(BR_SENTINEL),
-                "img" => emit_image_el(el, ImageRole::Inline, None, state),
+                "img" => emit_image_el(child, el, ImageRole::Inline, None, state),
                 "a" => {
                     if run.links.len() < 32 {
                         if let UrlVal::Valid(u) = check_url(el.attr("href")) {
@@ -407,7 +407,7 @@ fn extract_figure(fig: TreeNode<'_>, depth: usize, state: &mut State) {
                 continue;
             }
             if el.name() == "img" {
-                imgs.push(el);
+                imgs.push((cur, el));
                 continue;
             }
         }
@@ -419,8 +419,9 @@ fn extract_figure(fig: TreeNode<'_>, depth: usize, state: &mut State) {
         }
         return;
     }
-    for (idx, img_el) in imgs.into_iter().enumerate() {
+    for (idx, (img_node, img_el)) in imgs.into_iter().enumerate() {
         emit_image_el(
+            img_node,
             img_el,
             ImageRole::Inline,
             (idx == 0).then(|| caption.clone()).flatten(),
@@ -586,11 +587,126 @@ fn is_svg_only_img_el(el: &Element) -> bool {
     saw_svg
 }
 
-fn emit_image_el(el: &Element, role: ImageRole, caption: Option<String>, state: &mut State) {
+const TINY_DECORATIVE_MAX_PX: u16 = 24;
+const PRESERVED_DISPLAY_WIDTH_MAX_PX: u16 = 640;
+
+fn parse_css_px_value(raw: &str) -> Option<u16> {
+    let trimmed = raw
+        .split('!')
+        .next()
+        .unwrap_or(raw)
+        .trim();
+    let num_str = trimmed
+        .strip_suffix("px")
+        .or_else(|| trimmed.strip_suffix("PX"))?
+        .trim();
+    let val: f32 = num_str.parse().ok()?;
+    if !val.is_finite() || val < 1.0 || val > 4096.0 {
+        return None;
+    }
+    Some(val.round() as u16)
+}
+
+fn element_explicit_px_width(el: &Element, is_img: bool) -> Option<u16> {
+    let mut min_px: Option<u16> = None;
+    let mut css_declared_width = false;
+    if let Some(style) = el.attr("style") {
+        for decl in style.split(';') {
+            let Some((prop, val)) = decl.split_once(':') else {
+                continue;
+            };
+            let prop = prop.trim();
+            if prop.eq_ignore_ascii_case("width") {
+                css_declared_width = true;
+                if let Some(px) = parse_css_px_value(val) {
+                    min_px = Some(min_px.map_or(px, |m| m.min(px)));
+                }
+            } else if prop.eq_ignore_ascii_case("max-width") {
+                if let Some(px) = parse_css_px_value(val) {
+                    min_px = Some(min_px.map_or(px, |m| m.min(px)));
+                }
+            }
+        }
+    }
+    if is_img && !css_declared_width {
+        if let Some(raw_w) = el.attr("width").map(str::trim) {
+            if let Some(px) = raw_w
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 1.0 && *v <= 4096.0)
+                .map(|v| v.round() as u16)
+                .or_else(|| parse_css_px_value(raw_w))
+            {
+                min_px = Some(min_px.map_or(px, |m| m.min(px)));
+            }
+        }
+    }
+    min_px
+}
+
+/// Infers the smallest explicit CSS/HTML pixel display width from an `<img>` and up to 3
+/// enclosing layout wrappers inside the article body (stopping at `#js_content` / `body`).
+fn infer_display_width_px(img_node: TreeNode<'_>) -> Option<u16> {
+    let mut min_px: Option<u16> = None;
+    let mut cur = Some(img_node);
+    for depth in 0..=3 {
+        let Some(node) = cur else {
+            break;
+        };
+        if let Some(el) = as_el(node) {
+            if depth > 0
+                && (el.id() == Some("js_content")
+                    || has_class(el, &["rich_media_content"])
+                    || matches!(el.name(), "body" | "html"))
+            {
+                break;
+            }
+            if let Some(px) = element_explicit_px_width(el, depth == 0) {
+                min_px = Some(min_px.map_or(px, |m| m.min(px)));
+            }
+        }
+        cur = node.parent();
+    }
+    min_px
+}
+
+fn has_meaningful_alt(alt: Option<&str>) -> bool {
+    alt.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|s| !matches!(s, "图片" | "image" | "img" | "icon"))
+}
+
+fn is_tiny_decorative_img(node: TreeNode<'_>, el: &Element) -> bool {
     let alt = el
         .attr("alt")
         .map(normalize_inline)
         .filter(|s| !s.is_empty());
+    if has_meaningful_alt(alt.as_deref()) {
+        return false;
+    }
+    infer_display_width_px(node).is_some_and(|w| w <= TINY_DECORATIVE_MAX_PX)
+}
+
+fn emit_image_el(
+    node: TreeNode<'_>,
+    el: &Element,
+    role: ImageRole,
+    caption: Option<String>,
+    state: &mut State,
+) {
+    let alt = el
+        .attr("alt")
+        .map(normalize_inline)
+        .filter(|s| !s.is_empty());
+    let display_width_px = infer_display_width_px(node);
+    if caption.is_none()
+        && !has_meaningful_alt(alt.as_deref())
+        && display_width_px.is_some_and(|w| w <= TINY_DECORATIVE_MAX_PX)
+    {
+        // Tiny decorative corner accents / bullet specks (e.g. 8px-24px wrappers around
+        // high-resolution transparent PNGs) would otherwise blow up to full reader width.
+        return;
+    }
     let (mut chosen, mut saw_oversize, mut saw_svg) = (None, false, false);
     for attr in ["data-src", "data-original", "data-actualsrc", "src"] {
         match check_url(el.attr(attr)) {
@@ -628,6 +744,13 @@ fn emit_image_el(el: &Element, role: ImageRole, caption: Option<String>, state: 
         None => (None, None),
     };
     let slot = emit_figure_image(url.clone(), src, role, alt, caption, alternates, state);
+    if slot.is_some() {
+        if let Some(w) = display_width_px.filter(|&w| w <= PRESERVED_DISPLAY_WIDTH_MAX_PX) {
+            if let Some(img) = state.images.last_mut() {
+                img.display_width_px = Some(w);
+            }
+        }
+    }
     if url.is_none() {
         if let Some(slot) = slot {
             let (gk, msg) = if saw_oversize {
@@ -661,6 +784,7 @@ pub(super) fn emit_figure_image(
         caption: caption.clone(),
         node_id: None,
         alternates,
+        display_width_px: None,
     })?;
     let mut n = simple_node(NodeKind::Figure, caption.or(alt).unwrap_or_default());
     n.slot = Some(slot.clone());
@@ -733,6 +857,7 @@ fn blank_img(role: ImageRole) -> Illustration {
         caption: None,
         node_id: None,
         alternates: Vec::new(),
+        display_width_px: None,
     }
 }
 

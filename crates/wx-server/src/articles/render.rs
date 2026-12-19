@@ -295,10 +295,10 @@ fn render_document_with_stats(
     doc: &extract::Document,
     assets: &BTreeMap<String, String>,
 ) -> (String, usize) {
-    let img_by_slot: BTreeMap<&str, Option<&str>> = doc
+    let img_by_slot: BTreeMap<&str, (Option<&str>, Option<u16>)> = doc
         .images
         .iter()
-        .map(|im| (im.slot.as_str(), im.url.as_deref()))
+        .map(|im| (im.slot.as_str(), (im.url.as_deref(), im.display_width_px)))
         .collect();
     let mut assets_by_base: BTreeMap<&str, &str> = BTreeMap::new();
     for (url, sha) in assets {
@@ -351,10 +351,12 @@ fn render_document_with_stats(
                 out.push_str("</pre>\n");
             }
             NodeKind::Figure => {
-                let sha = node
+                let (img_url, display_w) = node
                     .slot
                     .as_deref()
-                    .and_then(|s| img_by_slot.get(s).copied().flatten())
+                    .and_then(|s| img_by_slot.get(s).copied())
+                    .unwrap_or((None, None));
+                let sha = img_url
                     .and_then(|u| {
                         assets
                             .get(u)
@@ -364,10 +366,17 @@ fn render_document_with_stats(
                     .filter(|h| objects::validate_sha256(h).is_ok());
                 out.push_str("<figure>");
                 if let Some(hash) = sha {
-                    let _ = write!(
-                        out,
-                        "<img src=\"/blob/{hash}\" loading=\"lazy\" alt=\"illustration\">"
-                    );
+                    if let Some(w) = display_w {
+                        let _ = write!(
+                            out,
+                            "<img src=\"/blob/{hash}\" loading=\"lazy\" alt=\"illustration\" style=\"width: min({w}px, 100%); height: auto;\">"
+                        );
+                    } else {
+                        let _ = write!(
+                            out,
+                            "<img src=\"/blob/{hash}\" loading=\"lazy\" alt=\"illustration\">"
+                        );
+                    }
                 } else {
                     missing += 1;
                     out.push_str("<div class=\"missing-img\">[Image unavailable offline]</div>");

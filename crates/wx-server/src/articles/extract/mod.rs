@@ -15,7 +15,7 @@ use body::{
 };
 use preflight::preflight_check;
 
-pub const PARSER_VERSION: &str = "wechat_static_html_v3";
+pub const PARSER_VERSION: &str = "wechat_static_html_v4";
 pub const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_DOM_NODES: usize = 32_768;
 pub const MAX_DOM_DEPTH: usize = 128;
@@ -186,6 +186,8 @@ pub struct Illustration {
     pub node_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alternates: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_width_px: Option<u16>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

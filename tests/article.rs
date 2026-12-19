@@ -761,5 +761,38 @@ fn vite_private_article_shell_is_classified_as_unsupported_template() {
     assert!(doc.gaps.iter().any(|g| g.kind == GapKind::UnsupportedTemplate));
 }
 
+#[test]
+fn tiny_decorative_wrappers_are_skipped_and_medium_icons_preserve_display_width() {
+    let html = wechat_page(
+        "",
+        r#"<div id="js_content">
+             <p>Headline</p>
+             <section style="display: inline-block; width: 8px; height: auto;">
+               <img data-src="https://mmecoa.qpic.cn/mmecoa_png/tiny-tri/640?wx_fmt=png" data-w="1500" style="width: 100%;">
+             </section>
+             <section style="display: inline-block; width: 48px;">
+               <img data-src="https://mmecoa.qpic.cn/mmecoa_png/small-icon/640?wx_fmt=png" style="width: 100%;">
+             </section>
+             <img data-src="https://mmecoa.qpic.cn/mmecoa_jpg/hero/640?wx_fmt=jpeg" style="width: 100%;">
+           </div>"#,
+    );
+    let doc = extract(&html).unwrap();
+    assert_eq!(doc.kind, DocumentKind::RichText);
+    assert!(doc.inventory_complete);
+    assert!(doc.gaps.is_empty());
+    assert_eq!(doc.images.len(), 2);
+    assert_eq!(
+        doc.images[0].url.as_deref(),
+        Some("https://mmecoa.qpic.cn/mmecoa_png/small-icon/640?wx_fmt=png")
+    );
+    assert_eq!(doc.images[0].display_width_px, Some(48));
+    assert_eq!(
+        doc.images[1].url.as_deref(),
+        Some("https://mmecoa.qpic.cn/mmecoa_jpg/hero/640?wx_fmt=jpeg")
+    );
+    assert_eq!(doc.images[1].display_width_px, None);
+}
+
+
 
 
