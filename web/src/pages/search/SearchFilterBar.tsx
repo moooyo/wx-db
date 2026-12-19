@@ -431,7 +431,7 @@ export function SearchLanding({
                 class="card"
                 style={{
                   padding: '12px 14px',
-                  background: 'var(--paper)',
+                  background: 'var(--card-inset)',
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'space-between',

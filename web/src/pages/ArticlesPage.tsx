@@ -515,7 +515,7 @@ export function ArticlesPage({
                       padding: '8px 10px',
                       borderRadius: '10px',
                       border: 0,
-                      background: 'var(--paper)',
+                      background: 'var(--card-inset)',
                       boxShadow: 'var(--ring)',
                     }}
                   />

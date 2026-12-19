@@ -169,7 +169,7 @@ export function SearchDrawers({
                     key={i}
                     type="button"
                     class="room-item"
-                    style={{ background: 'var(--paper)' }}
+                    style={{ background: 'var(--card-inset)' }}
                     onClick={() => {
                       onCloseSameImg();
                       if (r.kind === 'message' && r.room_id) {

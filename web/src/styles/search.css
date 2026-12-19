@@ -27,7 +27,7 @@
   color: var(--ink);
   font-size: var(--fs-meta);
 }
-.tok b { color: var(--subtle); font-weight: 500; }
+.tok b { color: var(--muted); font-weight: 500; }
 .tok button {
   border: 0;
   background: transparent;

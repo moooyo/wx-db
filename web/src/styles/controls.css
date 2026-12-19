@@ -410,7 +410,7 @@
 }
 .glb-col.hot .glb-label,
 .glb-col.active .glb-label {
-  color: var(--jade);
+  color: var(--jade-ink);
   font-weight: 600;
 }
 
@@ -446,7 +446,7 @@
   color: var(--ink);
   box-shadow: var(--glass-rim), var(--glass-shadow);
 }
-.glb-readout-cnt { color: var(--jade); font-weight: 600; }
+.glb-readout-cnt { color: var(--jade-ink); font-weight: 600; }
 .glb-lens {
   margin-top: 24px;
   width: 52px;
@@ -463,6 +463,21 @@
     inset 0 -1px 0 rgba(var(--accent-rgb), .20),
     inset 0 0 0 1px rgba(255, 255, 255, .72),
     0 12px 26px -12px rgba(0, 0, 0, .18);
+}
+@media (prefers-color-scheme: dark) {
+  .glb-lens {
+    background: linear-gradient(
+      165deg,
+      rgba(255, 255, 255, .14),
+      rgba(255, 255, 255, .04) 55%,
+      rgba(var(--accent-rgb), .14)
+    );
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, .28),
+      inset 0 -1px 0 rgba(var(--accent-rgb), .28),
+      inset 0 0 0 1px rgba(255, 255, 255, .18),
+      0 12px 26px -10px rgba(0, 0, 0, .55);
+  }
 }
 
 /* ---- 5. Lightbox Zoom Stage & Floating Apple Liquid Glass Pill ---- */
@@ -684,7 +699,7 @@
   min-height: 38px;
   padding: 5px 8px;
   border-radius: 12px;
-  background: var(--paper);
+  background: var(--card-inset);
   box-shadow: var(--ring);
   cursor: text;
   transition: box-shadow .22s ease, background .22s ease;
