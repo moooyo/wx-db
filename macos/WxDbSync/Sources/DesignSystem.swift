@@ -1,23 +1,13 @@
 import AppKit
 import SwiftUI
 
-/// Design tokens aligned with macOS 26 / 27 Liquid Glass HIG:
-/// - Prefer semantic system colors & vibrancy (`.primary`, `.secondary`, `.accentColor`, `.background.secondary`)
-///   so text over Liquid Glass, Increase Contrast, Reduce Transparency, and user Accent Color work natively.
-/// - Keep high-contrast WCAG-checked fills (`*Fill`, `*Text`) strictly for status emblems, badges, and pills.
+/// Design tokens matching `design-tokens.json` and `Assets.xcassets/Colors/Wx*.colorset`.
+/// Loads asset-catalog colors in the compiled `.app` bundle and falls back to exact 4-appearance
+/// dynamic `NSColor` definitions during headless `swift test`.
 enum DS {
-    private static func dynamic(
-        light: (CGFloat, CGFloat, CGFloat, CGFloat),
-        dark: (CGFloat, CGFloat, CGFloat, CGFloat)
-    ) -> Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
-            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            let c = isDark ? dark : light
-            return NSColor(srgbRed: c.0, green: c.1, blue: c.2, alpha: c.3)
-        })
-    }
+    private typealias RGBA = (CGFloat, CGFloat, CGFloat, CGFloat)
 
-    private static func hex(_ rgb: UInt32, alpha: CGFloat = 1.0) -> (CGFloat, CGFloat, CGFloat, CGFloat) {
+    private static func hex(_ rgb: UInt32, alpha: CGFloat = 1.0) -> RGBA {
         (
             CGFloat((rgb >> 16) & 0xFF) / 255.0,
             CGFloat((rgb >> 8) & 0xFF) / 255.0,
@@ -26,244 +16,533 @@ enum DS {
         )
     }
 
-    // MARK: - Semantic Accent & Primary Action
+    private static func assetColor(
+        _ name: String,
+        light: RGBA,
+        dark: RGBA,
+        lightHC: RGBA? = nil,
+        darkHC: RGBA? = nil
+    ) -> Color {
+        if let catalog = NSColor(named: NSColor.Name(name)) {
+            return Color(nsColor: catalog)
+        }
+        return dynamic(light: light, dark: dark, lightHC: lightHC ?? light, darkHC: darkHC ?? dark)
+    }
 
-    static let accent = Color.accentColor
-    static let accentText = dynamic(light: hex(0x0068D6), dark: hex(0x5AB4FF))
-    static let accentTint = dynamic(light: hex(0x0088FF, alpha: 0.12), dark: hex(0x0091FF, alpha: 0.20))
-    static let action = Color(nsColor: NSColor(srgbRed: 0.0, green: 0x71 / 255.0, blue: 0xE3 / 255.0, alpha: 1.0))
+    private static func dynamic(
+        light: RGBA,
+        dark: RGBA,
+        lightHC: RGBA,
+        darkHC: RGBA
+    ) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let match = appearance.bestMatch(from: [
+                .accessibilityHighContrastDarkAqua,
+                .accessibilityHighContrastVibrantDark,
+                .accessibilityHighContrastAqua,
+                .accessibilityHighContrastVibrantLight,
+                .darkAqua,
+                .vibrantDark,
+                .aqua,
+                .vibrantLight,
+            ])
+            let c: RGBA
+            switch match {
+            case .accessibilityHighContrastDarkAqua, .accessibilityHighContrastVibrantDark:
+                c = darkHC
+            case .accessibilityHighContrastAqua, .accessibilityHighContrastVibrantLight:
+                c = lightHC
+            case .darkAqua, .vibrantDark:
+                c = dark
+            default:
+                c = light
+            }
+            return NSColor(srgbRed: c.0, green: c.1, blue: c.2, alpha: c.3)
+        })
+    }
 
-    // MARK: - Semantic Status Colors (Accessible ≥4.5:1 Text, ≥3:1 Icon Fills)
+    // MARK: - 22 Asset Catalog Color Tokens
 
-    static let green = Color.green
-    static let greenText = dynamic(light: hex(0x1A7F37), dark: hex(0x4CDB72))
-    static let greenTint = dynamic(light: hex(0x34C759, alpha: 0.13), dark: hex(0x30D158, alpha: 0.15))
-    static let greenFill = Color(nsColor: NSColor(srgbRed: 0x24 / 255.0, green: 0xA1 / 255.0, blue: 0x48 / 255.0, alpha: 1.0))
+    static let window = assetColor(
+        "WxWindow",
+        light: hex(0xFFFFFF),
+        dark: hex(0x1E1E20)
+    )
+    static let groupFill = assetColor(
+        "WxGroupFill",
+        light: hex(0x000000, alpha: 0.038),
+        dark: hex(0xFFFFFF, alpha: 0.055),
+        lightHC: hex(0x000000, alpha: 0.05),
+        darkHC: hex(0xFFFFFF, alpha: 0.08)
+    )
+    static let tile = assetColor(
+        "WxTile",
+        light: hex(0xFFFFFF),
+        dark: hex(0x3A3A3F)
+    )
+    static let secondaryLabel = assetColor(
+        "WxSecondaryLabel",
+        light: hex(0x5C5C61),
+        dark: hex(0xAEAEB2),
+        lightHC: hex(0x38383C),
+        darkHC: hex(0xDADADE)
+    )
+    static let tertiaryLabel = assetColor(
+        "WxTertiaryLabel",
+        light: hex(0x8A8A8F),
+        dark: hex(0x8E8E93),
+        lightHC: hex(0x5C5C61),
+        darkHC: hex(0xB4B4BA)
+    )
+    static let separator = assetColor(
+        "WxSeparator",
+        light: hex(0x000000, alpha: 0.08),
+        dark: hex(0xFFFFFF, alpha: 0.09),
+        lightHC: hex(0x000000, alpha: 0.32),
+        darkHC: hex(0xFFFFFF, alpha: 0.40)
+    )
+    static let accentText = assetColor(
+        "WxAccentText",
+        light: hex(0x0068D6),
+        dark: hex(0x5AB4FF),
+        lightHC: hex(0x0049AD),
+        darkHC: hex(0x9AD3FF)
+    )
+    static let accentTint = assetColor(
+        "WxAccentTint",
+        light: hex(0x0088FF, alpha: 0.12),
+        dark: hex(0x0091FF, alpha: 0.20)
+    )
+    static let action = assetColor(
+        "WxAction",
+        light: hex(0x0071E3),
+        dark: hex(0x0071E3),
+        lightHC: hex(0x0053B3),
+        darkHC: hex(0x0A64C8)
+    )
+    static let greenText = assetColor(
+        "WxGreenText",
+        light: hex(0x1A7F37),
+        dark: hex(0x4CDB72),
+        lightHC: hex(0x00591F),
+        darkHC: hex(0x8CF0A8)
+    )
+    static let greenTint = assetColor(
+        "WxGreenTint",
+        light: hex(0x34C759, alpha: 0.14),
+        dark: hex(0x30D158, alpha: 0.15)
+    )
+    static let greenFill = assetColor(
+        "WxGreenFill",
+        light: hex(0x24A148),
+        dark: hex(0x24A148),
+        lightHC: hex(0x00702B),
+        darkHC: hex(0x00702B)
+    )
+    static let orangeText = assetColor(
+        "WxOrangeText",
+        light: hex(0xA64B00),
+        dark: hex(0xFFA552),
+        lightHC: hex(0x7A3500),
+        darkHC: hex(0xFFC793)
+    )
+    static let orangeTint = assetColor(
+        "WxOrangeTint",
+        light: hex(0xFF8D28, alpha: 0.15),
+        dark: hex(0xFF9230, alpha: 0.16)
+    )
+    static let orangeFill = assetColor(
+        "WxOrangeFill",
+        light: hex(0xB35500),
+        dark: hex(0xB35500),
+        lightHC: hex(0x8A3D00),
+        darkHC: hex(0x8A3D00)
+    )
+    static let redText = assetColor(
+        "WxRedText",
+        light: hex(0xC8001A),
+        dark: hex(0xFF8A8C),
+        lightHC: hex(0x9E0012),
+        darkHC: hex(0xFFB3B5)
+    )
+    static let redTint = assetColor(
+        "WxRedTint",
+        light: hex(0xFF383C, alpha: 0.10),
+        dark: hex(0xFF4245, alpha: 0.16)
+    )
+    static let redFill = assetColor(
+        "WxRedFill",
+        light: hex(0xE0242B),
+        dark: hex(0xE0242B),
+        lightHC: hex(0xB3001B),
+        darkHC: hex(0xB3001B)
+    )
+    static let neutralFill = assetColor(
+        "WxNeutralFill",
+        light: hex(0x6E6E73),
+        dark: hex(0x6E6E73),
+        lightHC: hex(0x55555A),
+        darkHC: hex(0x55555A)
+    )
+    static let sunken = assetColor(
+        "WxSunken",
+        light: hex(0x000000, alpha: 0.05),
+        dark: hex(0xFFFFFF, alpha: 0.07)
+    )
+    static let track = assetColor(
+        "WxTrack",
+        light: hex(0x000000, alpha: 0.09),
+        dark: hex(0xFFFFFF, alpha: 0.13),
+        lightHC: hex(0x000000, alpha: 0.24),
+        darkHC: hex(0xFFFFFF, alpha: 0.30)
+    )
+    static let flowIdle = assetColor(
+        "WxFlowIdle",
+        light: hex(0xC2C2C8),
+        dark: hex(0x55555B),
+        lightHC: hex(0x77777D),
+        darkHC: hex(0x8E8E93)
+    )
 
-    static let orange = Color.orange
-    static let orangeText = dynamic(light: hex(0xA64B00), dark: hex(0xFFA552))
-    static let orangeTint = dynamic(light: hex(0xFF8D28, alpha: 0.14), dark: hex(0xFF9230, alpha: 0.16))
-    static let orangeFill = Color(nsColor: NSColor(srgbRed: 0xB3 / 255.0, green: 0x55 / 255.0, blue: 0.0, alpha: 1.0))
+    // MARK: - Additional System-Aligned Semantic Tokens
 
-    static let red = Color.red
-    static let redText = dynamic(light: hex(0xC8001A), dark: hex(0xFF7275))
-    static let redTint = dynamic(light: hex(0xFF383C, alpha: 0.10), dark: hex(0xFF4245, alpha: 0.15))
-    static let redFill = Color(nsColor: NSColor(srgbRed: 0xE0 / 255.0, green: 0x24 / 255.0, blue: 0x2B / 255.0, alpha: 1.0))
+    static let accent = dynamic(
+        light: hex(0x0088FF),
+        dark: hex(0x0091FF),
+        lightHC: hex(0x1E6EF4),
+        darkHC: hex(0x5CB8FF)
+    )
+    static let orange = dynamic(
+        light: hex(0xFF8D28),
+        dark: hex(0xFF9230),
+        lightHC: hex(0xC55300),
+        darkHC: hex(0xFFA056)
+    )
+    static let red = dynamic(
+        light: hex(0xFF383C),
+        dark: hex(0xFF4245),
+        lightHC: hex(0xE9152D),
+        darkHC: hex(0xFF6165)
+    )
+    static let buttonFill = dynamic(
+        light: hex(0x000000, alpha: 0.065),
+        dark: hex(0xFFFFFF, alpha: 0.12),
+        lightHC: hex(0x000000, alpha: 0.065),
+        darkHC: hex(0xFFFFFF, alpha: 0.12)
+    )
+    static let controlSurface = dynamic(
+        light: hex(0xFFFFFF),
+        dark: hex(0x3A3A3E),
+        lightHC: hex(0xFFFFFF),
+        darkHC: hex(0x3A3A3E)
+    )
+    static let segmentThumb = dynamic(
+        light: hex(0xFFFFFF),
+        dark: hex(0x5A5A5F),
+        lightHC: hex(0xFFFFFF),
+        darkHC: hex(0x5A5A5F)
+    )
+    static let fieldBackground = dynamic(
+        light: hex(0xFFFFFF),
+        dark: hex(0x1C1C1E),
+        lightHC: hex(0xFFFFFF),
+        darkHC: hex(0x1C1C1E)
+    )
+    static let fieldBorder = dynamic(
+        light: hex(0x000000, alpha: 0.16),
+        dark: hex(0xFFFFFF, alpha: 0.16),
+        lightHC: hex(0x000000, alpha: 0.60),
+        darkHC: hex(0xFFFFFF, alpha: 0.60)
+    )
+    static let highContrastBorder = dynamic(
+        light: hex(0x000000, alpha: 0.50),
+        dark: hex(0xFFFFFF, alpha: 0.50),
+        lightHC: hex(0x000000, alpha: 0.50),
+        darkHC: hex(0xFFFFFF, alpha: 0.50)
+    )
+    static let hoverOverlay = dynamic(
+        light: hex(0x000000, alpha: 0.045),
+        dark: hex(0xFFFFFF, alpha: 0.06),
+        lightHC: hex(0x000000, alpha: 0.06),
+        darkHC: hex(0xFFFFFF, alpha: 0.08)
+    )
+    static let pressedOverlay = dynamic(
+        light: hex(0x000000, alpha: 0.10),
+        dark: hex(0xFFFFFF, alpha: 0.14),
+        lightHC: hex(0x000000, alpha: 0.14),
+        darkHC: hex(0xFFFFFF, alpha: 0.18)
+    )
 
-    // MARK: - System Semantic Surfaces & Separators
+    // MARK: - Layout Constants (HANDOFF §4.1 & design-tokens.json)
 
-    static let tertiaryLabel = Color(nsColor: .tertiaryLabelColor)
-    static let separator = Color(nsColor: .separatorColor)
-    static let windowBackground = Color(nsColor: .windowBackgroundColor)
-    static let sunken = Color(nsColor: .quaternarySystemFill)
-    static let track = Color(nsColor: .tertiarySystemFill)
-
-    // MARK: - Spacing & Corner Radii (4pt Grid, Concentric Hierarchy)
-
-    static let contentInsetH: CGFloat = 32
-    static let contentTop: CGFloat = 36
-    static let headerToCards: CGFloat = 36
-    static let cardGap: CGFloat = 20
-    static let cardPaddingV: CGFloat = 16
-    static let cardPaddingH: CGFloat = 18
-    static let cardRadius: CGFloat = 16
-    static let onboardingCardRadius: CGFloat = 14
+    static let sidebarWidth: CGFloat = 212
+    static let pagePaddingX: CGFloat = 32
+    static let pagePaddingBottom: CGFloat = 28
+    static let headerHeight: CGFloat = 104
+    static let headerPaddingTop: CGFloat = 28
+    static let secondaryColumnWidth: CGFloat = 332
+    static let columnGap: CGFloat = 32
+    static let groupRadius: CGFloat = 14
+    static let flowBandRadius: CGFloat = 16
+    static let flowTileRadius: CGFloat = 12
+    static let panelWidth: CGFloat = 340
+    static let settingsWidth: CGFloat = 720
+    static let onboardingWidth: CGFloat = 640
 }
 
-// MARK: - Solid Content Card (Content Layer — Strictly Opaque, Concentric Container)
+// MARK: - Proportional Column Row Layout (Zero GeometryReader Quirks)
 
-struct ContentCard<Content: View>: View {
-    var paddingV: CGFloat = DS.cardPaddingV
-    var paddingH: CGFloat = DS.cardPaddingH
-    var cornerRadius: CGFloat = DS.cardRadius
-    var fillHeight: Bool = false
+/// Lays out children horizontally with exact proportional widths and zero inter-column ambiguity.
+struct ProportionalRowLayout: Layout {
+    let weights: [CGFloat]
+    var alignment: VerticalAlignment = .top
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let totalWidth = proposal.width ?? 600
+        let sum = max(0.001, weights.reduce(0, +))
+        var maxHeight: CGFloat = 0
+        for (idx, subview) in subviews.enumerated() {
+            let w = idx < weights.count ? totalWidth * (weights[idx] / sum) : 0
+            let sz = subview.sizeThatFits(ProposedViewSize(width: w, height: proposal.height))
+            maxHeight = max(maxHeight, sz.height)
+        }
+        return CGSize(width: totalWidth, height: maxHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let sum = max(0.001, weights.reduce(0, +))
+        var x = bounds.minX
+        for (idx, subview) in subviews.enumerated() {
+            let w = idx < weights.count ? bounds.width * (weights[idx] / sum) : 0
+            let sz = subview.sizeThatFits(ProposedViewSize(width: w, height: bounds.height))
+            let y: CGFloat
+            switch alignment {
+            case .center:
+                y = bounds.minY + (bounds.height - sz.height) / 2
+            case .bottom:
+                y = bounds.maxY - sz.height
+            default:
+                y = bounds.minY
+            }
+            subview.place(
+                at: CGPoint(x: x, y: y),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: w, height: sz.height)
+            )
+            x += w
+        }
+    }
+}
+
+// MARK: - Main Two-Column Grid (Single Source of Truth for x = 916 Alignment Rail)
+
+struct MainGrid<Lead: View, Side: View>: View {
+    var alignment: VerticalAlignment = .top
+    @ViewBuilder var lead: () -> Lead
+    @ViewBuilder var side: () -> Side
+
+    var body: some View {
+        HStack(alignment: alignment, spacing: DS.columnGap) {
+            lead()
+                .frame(maxWidth: .infinity, alignment: .leading)
+            side()
+                .frame(width: DS.secondaryColumnWidth, alignment: .leading)
+        }
+    }
+}
+
+// MARK: - Subtle Flat Group Container (No Border Unless Increase Contrast)
+
+struct WxGroupBox<Content: View>: View {
+    var cornerRadius: CGFloat = DS.groupRadius
+    var paddingHorizontal: CGFloat = 16
+    var paddingTop: CGFloat = 0
+    var paddingBottom: CGFloat = 0
     @Environment(\.colorSchemeContrast) private var contrast
     @ViewBuilder let content: () -> Content
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         content()
-            .padding(.vertical, paddingV)
-            .padding(.horizontal, paddingH)
-            .frame(maxWidth: .infinity, maxHeight: fillHeight ? .infinity : nil, alignment: .topLeading)
-            .background(.background.secondary, in: shape)
-            .overlay(
-                shape.strokeBorder(
-                    DS.separator.opacity(contrast == .increased ? 1.0 : 0.65),
-                    lineWidth: contrast == .increased ? 1.25 : 0.75
-                )
-            )
-            .containerShape(shape)
+            .padding(.horizontal, paddingHorizontal)
+            .padding(.top, paddingTop)
+            .padding(.bottom, paddingBottom)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(DS.groupFill, in: shape)
+            .overlay {
+                if contrast == .increased {
+                    shape.strokeBorder(DS.highContrastBorder, lineWidth: 1)
+                }
+            }
     }
 }
 
-// MARK: - Status Orb (52pt Hero / 36pt Popover)
+// MARK: - 1pt Semantic Separator
+
+struct WxDivider: View {
+    var body: some View {
+        Rectangle()
+            .fill(DS.separator)
+            .frame(height: 1)
+    }
+}
+
+// MARK: - Status Orb (No Halo Ring — 44pt Header / 38pt Menu Bar Panel)
 
 struct StatusOrb: View {
-    let icon: String
-    let fill: Color
-    let ring: Color
-    let shadowColor: Color
-    var size: CGFloat = 52
-    var iconSize: CGFloat = 24
-    var showHalo: Bool = true
+    let status: AppStatus
+    var size: CGFloat = 44
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var fillColor: Color {
+        switch status {
+        case .healthy: DS.greenFill
+        case .syncing: DS.action
+        case .offline: DS.orangeFill
+        case .authError, .serviceUnavailable: DS.redFill
+        case .paused, .setup: DS.neutralFill
+        }
+    }
+
+    private var iconName: String {
+        switch status {
+        case .healthy: "checkmark"
+        case .syncing: "arrow.triangle.2.circlepath"
+        case .offline: "wifi.slash"
+        case .authError: "key"
+        case .serviceUnavailable: "exclamationmark.icloud"
+        case .paused: "pause"
+        case .setup: "gearshape"
+        }
+    }
+
+    private var iconSize: CGFloat {
+        let isCompact = size <= 38
+        switch status {
+        case .authError, .paused:
+            return isCompact ? 17 : 20
+        default:
+            return isCompact ? 19 : 22
+        }
+    }
 
     var body: some View {
         ZStack {
-            if showHalo {
-                Circle()
-                    .fill(ring)
-                    .frame(width: size + 12, height: size + 12)
-            }
             Circle()
-                .fill(fill)
+                .fill(fillColor)
                 .frame(width: size, height: size)
-                .shadow(color: shadowColor.opacity(0.28), radius: 8, x: 0, y: 4)
-            Image(systemName: icon)
+            Image(systemName: iconName)
                 .font(.system(size: iconSize, weight: .semibold))
                 .foregroundStyle(.white)
         }
         .frame(width: size, height: size)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.28), value: status)
         .accessibilityHidden(true)
     }
 }
 
-// MARK: - Status Pill
+// MARK: - Circular Status Indicator (16pt / 18pt / 20pt / 22pt)
 
-struct StatusPill: View {
-    let text: String
-    let dotColor: Color
-    let textColor: Color
-    let background: Color
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(dotColor)
-                .frame(width: 6, height: 6)
-            Text(text)
-                .font(.callout.weight(.semibold))
-                .foregroundStyle(textColor)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 3)
-        .background(background, in: Capsule())
-    }
+enum CheckIconState: Equatable {
+    case ok
+    case bad
+    case running
+    case skipped
+    case pendingOutline
 }
 
-// MARK: - Small Circular Check / Error Badge (18pt / 20pt / 22pt)
-
-struct ResultCircleBadge: View {
-    let success: Bool
+struct WxCheckDot: View {
+    let state: CheckIconState
     var size: CGFloat = 18
+    var accessibilityLabelText: String?
 
     var body: some View {
         ZStack {
-            Circle()
-                .fill(success ? DS.greenFill : DS.redFill)
-                .frame(width: size, height: size)
-            Image(systemName: success ? "checkmark" : "xmark")
-                .font(.system(size: size * 0.56, weight: .bold))
-                .foregroundStyle(.white)
+            switch state {
+            case .ok:
+                Circle().fill(DS.greenFill)
+                Image(systemName: "checkmark")
+                    .font(.system(size: size * 0.56, weight: .bold))
+                    .foregroundStyle(.white)
+            case .bad:
+                Circle().fill(DS.redFill)
+                Image(systemName: "xmark")
+                    .font(.system(size: size * 0.56, weight: .bold))
+                    .foregroundStyle(.white)
+            case .running:
+                Circle().fill(DS.accentTint)
+                WxSpinnerArc(size: size * 0.52, lineWidth: 1.8, color: DS.accent)
+            case .skipped:
+                Circle().fill(DS.neutralFill)
+                Image(systemName: "minus")
+                    .font(.system(size: size * 0.56, weight: .bold))
+                    .foregroundStyle(.white)
+            case .pendingOutline:
+                Circle().strokeBorder(DS.tertiaryLabel, lineWidth: 1.5)
+            }
         }
-        .accessibilityLabel(success ? "成功" : "失败")
+        .frame(width: size, height: size)
+        .accessibilityLabel(accessibilityLabelText ?? defaultLabel)
+    }
+
+    private var defaultLabel: String {
+        switch state {
+        case .ok: "通过"
+        case .bad: "失败"
+        case .running: "检查中"
+        case .skipped: "未检查"
+        case .pendingOutline: "等待"
+        }
     }
 }
 
-// MARK: - Trigger Tag Pill
+// MARK: - Reduce-Motion-Aware Spinning Arc (1s linear)
 
-struct TriggerTag: View {
-    let trigger: SyncTrigger
-
-    var body: some View {
-        let isManual = trigger == .manual
-        Text(trigger.rawValue)
-            .font(.callout)
-            .foregroundStyle(isManual ? DS.accentText : .secondary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 2)
-            .background(
-                isManual ? DS.accentTint : DS.sunken,
-                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-            )
-    }
-}
-
-// MARK: - Horizontal Progress Track Bar
-
-struct ProgressTrackBar: View {
-    let fraction: Double?
-    let tint: Color
-    var height: CGFloat = 6
-    var accessibilityLabelText: String = "进度"
+struct WxSpinnerArc: View {
+    var size: CGFloat = 16
+    var lineWidth: CGFloat = 2.4
+    var color: Color = DS.accent
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Group {
-            if let fraction {
-                let clamped = min(1.0, max(0.0, fraction))
-                GeometryReader { geo in
-                    let fillWidth = clamped > 0 ? max(height, geo.size.width * clamped) : 0
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(DS.track)
-                        Capsule()
-                            .fill(tint)
-                            .frame(width: fillWidth)
-                    }
-                }
-                .accessibilityLabel(accessibilityLabelText)
-                .accessibilityValue("\(Int((clamped * 100).rounded()))%")
-            } else {
-                IndeterminateProgressBar(tint: tint, height: height, reduceMotion: reduceMotion)
-                    .accessibilityLabel(accessibilityLabelText)
-                    .accessibilityValue("进行中")
-            }
-        }
-        .frame(height: height)
-    }
-}
-
-private struct IndeterminateProgressBar: View {
-    let tint: Color
-    let height: CGFloat
-    let reduceMotion: Bool
-    @State private var phase: CGFloat = 0.0
-
-    var body: some View {
-        GeometryReader { geo in
-            let segWidth = max(height * 4, geo.size.width * 0.34)
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(DS.track)
-                Capsule()
-                    .fill(tint)
-                    .frame(width: segWidth)
-                    .offset(x: reduceMotion ? (geo.size.width - segWidth) * 0.5 : phase * (geo.size.width - segWidth))
-            }
-            .clipShape(Capsule())
-            .onAppear {
-                guard !reduceMotion else { return }
-                phase = 0.0
-                withAnimation(.easeInOut(duration: 1.25).repeatForever(autoreverses: true)) {
-                    phase = 1.0
-                }
+        if reduceMotion {
+            Circle()
+                .trim(from: 0, to: 0.72)
+                .stroke(color, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+                .frame(width: size, height: size)
+        } else {
+            TimelineView(.animation) { context in
+                let angle = context.date.timeIntervalSinceReferenceDate
+                    .truncatingRemainder(dividingBy: 1.0) * 360.0
+                Circle()
+                    .trim(from: 0, to: 0.72)
+                    .stroke(color, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+                    .rotationEffect(.degrees(angle - 90))
+                    .frame(width: size, height: size)
             }
         }
     }
 }
 
-// MARK: - App Logo View (Automatic Light / Dark Asset)
+// MARK: - App Logo (Auto Light / Dark via Assets.xcassets/WxLogo)
 
-struct AppLogoView: View {
+struct WxLogoView: View {
     let size: CGFloat
-    var dropShadow: Bool = false
-    @Environment(\.colorScheme) private var colorScheme
+
+    private static let hasCompiledAssets: Bool = {
+        Bundle.main.url(forResource: "Assets", withExtension: "car") != nil
+    }()
 
     var body: some View {
         Group {
-            if let img = Self.loadLogoImage(isDark: colorScheme == .dark) {
-                Image(nsImage: img)
+            if Self.hasCompiledAssets {
+                Image("WxLogo")
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+            } else if let named = NSImage(named: NSImage.Name("WxLogo")) {
+                Image(nsImage: named)
                     .resizable()
                     .interpolation(.high)
                     .aspectRatio(contentMode: .fit)
@@ -275,34 +554,492 @@ struct AppLogoView: View {
             }
         }
         .frame(width: size, height: size)
-        .shadow(
-            color: dropShadow
-                ? (colorScheme == .dark ? Color.black.opacity(0.45) : Color(red: 8 / 255, green: 140 / 255, blue: 80 / 255).opacity(0.28))
-                : .clear,
-            radius: dropShadow ? 6 : 0,
-            x: 0,
-            y: dropShadow ? 4 : 0
-        )
-    }
-
-    private static func loadLogoImage(isDark: Bool) -> NSImage? {
-        if let named = NSImage(named: "AppLogo") {
-            return named
-        }
-        let fileName = isDark ? "AppIcon-Dark-1024" : "AppIcon-Light-1024"
-        if let url = Bundle.main.url(forResource: fileName, withExtension: "png") {
-            return NSImage(contentsOf: url)
-        }
-        return nil
+        .accessibilityLabel("WxDbSync")
     }
 }
 
-// MARK: - Formatting Utilities
+// MARK: - Neutral Capsule Segmented Control (HANDOFF §1, §4.5–4.7, §6)
+
+struct WxSegmentOption<Value: Hashable>: Identifiable {
+    let value: Value
+    let label: String
+    var id: Value { value }
+}
+
+struct WxSegmentedPicker<Selection: Hashable>: View {
+    let options: [WxSegmentOption<Selection>]
+    @Binding var selection: Selection
+    var accessibilityLabelText: String = "分段选择"
+
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Namespace private var thumbNamespace
+    @State private var hoveredValue: Selection?
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(options) { option in
+                let isSelected = option.value == selection
+                Button {
+                    guard isEnabled, selection != option.value else { return }
+                    if reduceMotion {
+                        selection = option.value
+                    } else {
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) {
+                            selection = option.value
+                        }
+                    }
+                } label: {
+                    Text(option.label)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Color.primary)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .padding(.horizontal, 13)
+                        .frame(height: 26)
+                        .frame(maxWidth: .infinity)
+                        .background {
+                            if isSelected {
+                                Capsule()
+                                    .fill(DS.segmentThumb)
+                                    .shadow(
+                                        color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.16),
+                                        radius: 2.5,
+                                        x: 0,
+                                        y: 1
+                                    )
+                                    .overlay {
+                                        if contrast == .increased {
+                                            Capsule().strokeBorder(DS.fieldBorder, lineWidth: 1)
+                                        }
+                                    }
+                                    .matchedGeometryEffect(id: "seg-thumb", in: thumbNamespace)
+                            } else if hoveredValue == option.value && isEnabled {
+                                Capsule().fill(DS.hoverOverlay)
+                            }
+                        }
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(!isEnabled)
+                .onHover { hovering in
+                    hoveredValue = hovering ? option.value : (hoveredValue == option.value ? nil : hoveredValue)
+                }
+                .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+            }
+        }
+        .padding(2)
+        .background(DS.sunken, in: Capsule())
+        .overlay {
+            if contrast == .increased {
+                Capsule().strokeBorder(DS.fieldBorder, lineWidth: 1)
+            }
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .onKeyPress(.leftArrow) {
+            moveSelection(delta: -1)
+        }
+        .onKeyPress(.rightArrow) {
+            moveSelection(delta: 1)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(accessibilityLabelText)
+    }
+
+    private func moveSelection(delta: Int) -> KeyPress.Result {
+        guard isEnabled, let idx = options.firstIndex(where: { $0.value == selection }) else {
+            return .ignored
+        }
+        let next = (idx + delta + options.count) % options.count
+        if reduceMotion {
+            selection = options[next].value
+        } else {
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) {
+                selection = options[next].value
+            }
+        }
+        return .handled
+    }
+}
+
+// MARK: - Content-Layer Capsule Buttons (Neutral Gray / Primary Blue)
+
+struct WxCapsuleButtonStyle: ButtonStyle {
+    var prominent: Bool = false
+    var small: Bool = false
+    var height: CGFloat?
+    var horizontalPadding: CGFloat?
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorSchemeContrast) private var contrast
+    @State private var isHovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let resolvedHeight = height ?? (small ? 26 : 30)
+        let resolvedPadding = horizontalPadding ?? (small ? 12 : 14)
+
+        configuration.label
+            .font(.system(size: small ? 12 : 13, weight: prominent ? .semibold : .medium))
+            .foregroundStyle(prominent ? Color.white : Color.primary)
+            .opacity(isEnabled ? 1.0 : 0.42)
+            .padding(.horizontal, resolvedPadding)
+            .frame(height: resolvedHeight)
+            .background {
+                Capsule()
+                    .fill(prominent ? DS.action : DS.buttonFill)
+                    .opacity(isEnabled ? 1.0 : (prominent ? 0.45 : 0.78))
+                    .overlay {
+                        if configuration.isPressed {
+                            Capsule().fill(prominent ? Color.black.opacity(0.16) : DS.pressedOverlay)
+                        } else if isHovered && isEnabled {
+                            Capsule().fill(prominent ? Color.white.opacity(0.10) : DS.hoverOverlay)
+                        }
+                    }
+                    .overlay {
+                        if prominent {
+                            Capsule()
+                                .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.5)
+                        } else if contrast == .increased {
+                            Capsule()
+                                .strokeBorder(DS.fieldBorder, lineWidth: 1)
+                        }
+                    }
+            }
+            .shadow(
+                color: prominent && isEnabled ? DS.action.opacity(0.24) : .clear,
+                radius: prominent ? 6 : 0,
+                x: 0,
+                y: prominent ? 2 : 0
+            )
+            .contentShape(Capsule())
+            .onHover { isHovered = $0 }
+    }
+}
+
+// MARK: - Action Text Link (with Hover/High-Contrast Underline & Press Feedback)
+
+struct WxActionLink: View {
+    let title: String
+    var showChevron: Bool = false
+    let action: () -> Void
+    @Environment(\.colorSchemeContrast) private var contrast
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 2) {
+                Text(title)
+                    .underline(isHovered || contrast == .increased)
+                if showChevron {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                }
+            }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(DS.accentText)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(WxPressOpacityButtonStyle())
+        .onHover { isHovered = $0 }
+    }
+}
+
+struct WxPressOpacityButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.55 : 1.0)
+    }
+}
+
+// MARK: - Unified Text & Token Input Fields (30pt Height, 8pt Radius, Semantic Error Border)
+
+struct WxTextField: View {
+    let placeholder: String
+    @Binding var text: String
+    var isError: Bool = false
+    var monospaced: Bool = false
+    var onSubmit: (() -> Void)?
+
+    var body: some View {
+        TextField("", text: $text, prompt: Text(placeholder))
+            .labelsHidden()
+            .textFieldStyle(.plain)
+            .font(monospaced ? .system(size: 12, design: .monospaced) : .system(size: 13))
+            .padding(.horizontal, 12)
+            .frame(height: 32)
+            .background(
+                DS.fieldBackground,
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(isError ? DS.red : DS.fieldBorder, lineWidth: isError ? 1.5 : 1)
+                    .allowsHitTesting(false)
+            )
+            .onSubmit { onSubmit?() }
+    }
+}
+
+struct WxTokenField: View {
+    @Binding var token: String
+    @Binding var reveal: Bool
+    var isError: Bool = false
+    var placeholder: String = "粘贴 Sync Token"
+    var onSubmit: (() -> Void)?
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Group {
+                if reveal {
+                    TextField("", text: $token, prompt: Text(placeholder))
+                        .font(.system(size: 12, design: .monospaced))
+                } else {
+                    SecureField("", text: $token, prompt: Text(placeholder))
+                        .font(.system(size: 13))
+                }
+            }
+            .labelsHidden()
+            .textFieldStyle(.plain)
+            .frame(maxWidth: .infinity)
+            .onSubmit { onSubmit?() }
+
+            HStack(spacing: 2) {
+                InlineFieldIconButton(
+                    systemName: "clipboard",
+                    helpText: "从剪贴板粘贴",
+                    accessibilityLabelText: "从剪贴板粘贴"
+                ) {
+                    if let str = NSPasteboard.general.string(forType: .string)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines),
+                       !str.isEmpty
+                    {
+                        token = str
+                    }
+                }
+
+                InlineFieldIconButton(
+                    systemName: reveal ? "eye.slash" : "eye",
+                    helpText: "显示或隐藏",
+                    accessibilityLabelText: "显示或隐藏 Token"
+                ) {
+                    reveal.toggle()
+                }
+            }
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 5)
+        .frame(height: 32)
+        .background(
+            DS.fieldBackground,
+            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(isError ? DS.red : DS.fieldBorder, lineWidth: isError ? 1.5 : 1)
+                .allowsHitTesting(false)
+        )
+    }
+}
+
+private struct InlineFieldIconButton: View {
+    let systemName: String
+    let helpText: String
+    let accessibilityLabelText: String
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 13, weight: .regular))
+                .foregroundStyle(isHovered ? Color.primary : DS.secondaryLabel)
+                .frame(width: 26, height: 24)
+                .background(
+                    isHovered ? DS.hoverOverlay : .clear,
+                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                )
+        }
+        .buttonStyle(.plain)
+        .help(helpText)
+        .accessibilityLabel(accessibilityLabelText)
+        .onHover { isHovered = $0 }
+    }
+}
+
+// MARK: - Horizontal Progress Track (6pt Height)
+
+struct WxProgressTrack: View {
+    let fraction: Double
+    let tint: Color
+    var height: CGFloat = 6
+    var accessibilityLabelText: String = "进度"
+
+    var body: some View {
+        let clamped = min(1.0, max(0.0, fraction))
+        GeometryReader { geo in
+            let fillWidth = clamped > 0 ? max(height, geo.size.width * clamped) : 0
+            ZStack(alignment: .leading) {
+                Capsule().fill(DS.track)
+                Capsule()
+                    .fill(tint)
+                    .frame(width: fillWidth)
+            }
+        }
+        .frame(height: height)
+        .accessibilityLabel(accessibilityLabelText)
+        .accessibilityValue("\(Int((clamped * 100).rounded()))%")
+    }
+}
+
+// MARK: - Window Drag Handle for Hidden-Titlebar Status Header
+
+struct WindowDragHandle: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        DraggableHeaderNSView()
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    private final class DraggableHeaderNSView: NSView {
+        override var mouseDownCanMoveWindow: Bool { true }
+
+        override func mouseDown(with event: NSEvent) {
+            window?.performDrag(with: event)
+        }
+    }
+}
+
+// MARK: - Menu Bar Icon Renderer (HANDOFF §5)
+
+enum MenuBarIconRenderer {
+    /// Generates the menu bar `NSImage` for the given global status:
+    /// - `.healthy`: monochrome template `WxMenuBarIcon` (19x16)
+    /// - `.syncing`: monochrome template `arrow.triangle.2.circlepath` (non-rotating)
+    /// - `.paused` / `.setup`: monochrome template `WxMenuBarIcon` at 50% opacity
+    /// - `.offline` / `.authError` / `.serviceUnavailable`: non-template dynamic-appearance composite
+    ///   matching light/dark menu bar with a 1.5pt transparent halo gap around the 11pt colored badge.
+    static func image(for status: AppStatus) -> NSImage {
+        switch status {
+        case .syncing:
+            let config = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
+            if let sym = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: "正在同步")?
+                .withSymbolConfiguration(config)
+            {
+                sym.isTemplate = true
+                return sym
+            }
+            return baseTemplateIcon(alpha: 1.0)
+
+        case .paused, .setup:
+            return baseTemplateIcon(alpha: 0.5)
+
+        case .healthy:
+            return baseTemplateIcon(alpha: 1.0)
+
+        case .offline:
+            return badgedIcon(
+                badgeColor: NSColor(srgbRed: 0xB3 / 255.0, green: 0x55 / 255.0, blue: 0, alpha: 1.0),
+                symbol: "–"
+            )
+
+        case .authError, .serviceUnavailable:
+            return badgedIcon(
+                badgeColor: NSColor(srgbRed: 0xE0 / 255.0, green: 0x24 / 255.0, blue: 0x2B / 255.0, alpha: 1.0),
+                symbol: "!"
+            )
+        }
+    }
+
+    private static func loadBaseGlyph() -> NSImage? {
+        if let named = NSImage(named: NSImage.Name("WxMenuBarIcon")) {
+            return named
+        }
+        return NSImage(systemSymbolName: "icloud.and.arrow.up", accessibilityDescription: "WxDbSync")
+    }
+
+    private static func baseTemplateIcon(alpha: CGFloat) -> NSImage {
+        let size = NSSize(width: 19, height: 16)
+        let img = NSImage(size: size, flipped: false) { rect in
+            guard let glyph = loadBaseGlyph() else { return false }
+            glyph.draw(in: rect, from: .zero, operation: .sourceOver, fraction: alpha)
+            return true
+        }
+        img.isTemplate = true
+        return img
+    }
+
+    private static func badgedIcon(badgeColor: NSColor, symbol: String) -> NSImage {
+        let canvasSize = NSSize(width: 24, height: 18)
+        let img = NSImage(size: canvasSize, flipped: false) { _ in
+            let isDarkBar = NSAppearance.currentDrawing().bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let glyphColor = isDarkBar
+                ? NSColor(white: 1.0, alpha: 0.92)
+                : NSColor(white: 0.0, alpha: 0.88)
+
+            // Draw tinted silhouette (19x16 aligned to standard menu bar vertical baseline)
+            let glyphRect = NSRect(x: 0, y: 1, width: 19, height: 16)
+            if let glyph = loadBaseGlyph() {
+                let tinted = NSImage(size: glyphRect.size, flipped: false) { r in
+                    glyph.draw(in: r, from: .zero, operation: .sourceOver, fraction: 1.0)
+                    glyphColor.setFill()
+                    r.fill(using: .sourceAtop)
+                    return true
+                }
+                tinted.draw(in: glyphRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+            }
+
+            // Cut 1.5pt transparent ring around the 11pt badge at bottom-right
+            let badgeDiameter: CGFloat = 11
+            let gap: CGFloat = 1.5
+            let badgeRect = NSRect(
+                x: canvasSize.width - badgeDiameter,
+                y: 0,
+                width: badgeDiameter,
+                height: badgeDiameter
+            )
+            let cutoutRect = badgeRect.insetBy(dx: -gap, dy: -gap)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current?.compositingOperation = .copy
+            NSColor.clear.setFill()
+            NSBezierPath(ovalIn: cutoutRect).fill()
+            NSGraphicsContext.restoreGraphicsState()
+
+            // Fill colored badge circle
+            badgeColor.setFill()
+            NSBezierPath(ovalIn: badgeRect).fill()
+
+            // Draw centered white symbol ('–' or '!')
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 9, weight: .heavy),
+                .foregroundColor: NSColor.white,
+            ]
+            let attrStr = NSAttributedString(string: symbol, attributes: attrs)
+            let strSize = attrStr.size()
+            let drawOrigin = NSPoint(
+                x: badgeRect.midX - strSize.width / 2,
+                y: badgeRect.midY - strSize.height / 2 + 0.5
+            )
+            attrStr.draw(at: drawOrigin)
+            return true
+        }
+        img.isTemplate = false
+        return img
+    }
+}
+
+// MARK: - Formatting Utilities (Exact Copy Alignment with HANDOFF.md & prototype.html)
 
 enum Format {
     private static let timeHMSFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
+    private static let timeHMFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
         return f
     }()
 
@@ -312,9 +1049,9 @@ enum Format {
         return f
     }()
 
-    private static let monthDayTimeFormatter: DateFormatter = {
+    private static let monthDayCNFormatter: DateFormatter = {
         let f = DateFormatter()
-        f.dateFormat = "MM-dd HH:mm:ss"
+        f.dateFormat = "M月d日"
         return f
     }()
 
@@ -322,99 +1059,81 @@ enum Format {
         NumberFormatter.localizedString(from: NSNumber(value: n), number: .decimal)
     }
 
-    static func bytes(_ bytes: Int64) -> String {
-        let formatter = ByteCountFormatter()
-        formatter.allowedUnits = [.useBytes, .useKB, .useMB, .useGB]
-        formatter.countStyle = .file
-        return formatter.string(fromByteCount: bytes)
+    static func mibCompact(_ bytes: Int64) -> String {
+        let usedMiB = Double(bytes) / (1024.0 * 1024.0)
+        if usedMiB < 0.05 { return "0" }
+        return String(format: "%.1f", usedMiB)
     }
 
     static func mibPair(usedBytes: Int64, maxBytes: Int64) -> String {
-        let usedMiB = Double(usedBytes) / (1024.0 * 1024.0)
         let maxMiB = max(1, Int((Double(maxBytes) / (1024.0 * 1024.0)).rounded()))
-        return String(format: "%.1f / %d MiB", usedMiB, maxMiB)
+        return "\(mibCompact(usedBytes)) / \(maxMiB) MiB"
     }
 
-    static func mibValue(_ bytes: Int64) -> String {
-        let usedMiB = Double(bytes) / (1024.0 * 1024.0)
-        return String(format: "%.1f", usedMiB)
+    static func mbDecimal(_ bytes: Int64) -> String {
+        let mb = Double(bytes) / 1_000_000.0
+        return String(format: "%.1f", max(0.0, mb))
     }
 
     static func hms(_ date: Date) -> String {
         timeHMSFormatter.string(from: date)
     }
 
+    static func hm(_ date: Date) -> String {
+        timeHMFormatter.string(from: date)
+    }
+
     static func hmsMillis(_ date: Date) -> String {
         timeHMSMillisFormatter.string(from: date)
     }
 
-    static func relativeDayTime(_ date: Date, now: Date = Date()) -> String {
+    static func historyDayLabel(_ date: Date, now: Date = Date()) -> String {
         let cal = Calendar.current
         if cal.isDate(date, inSameDayAs: now) {
-            return "今天 \(timeHMSFormatter.string(from: date))"
+            return "今天"
         }
         if let yesterday = cal.date(byAdding: .day, value: -1, to: now),
            cal.isDate(date, inSameDayAs: yesterday)
         {
-            return "昨天 \(timeHMSFormatter.string(from: date))"
+            return "昨天"
         }
-        return monthDayTimeFormatter.string(from: date)
+        return monthDayCNFormatter.string(from: date)
+    }
+
+    static func shortRecentTime(_ date: Date, now: Date = Date()) -> String {
+        let day = historyDayLabel(date, now: now)
+        let hmStr = timeHMFormatter.string(from: date)
+        return day == "今天" ? hmStr : "\(day) \(hmStr)"
     }
 
     static func relativeAgo(_ date: Date, now: Date = Date()) -> String {
         let secs = max(0, Int(now.timeIntervalSince(date)))
-        if secs < 45 { return "刚刚" }
+        if secs < 60 { return "刚刚" }
         if secs < 3600 { return "\(secs / 60) 分钟前" }
         if secs < 86400 { return "\(secs / 3600) 小时前" }
         return "\(secs / 86400) 天前"
     }
 
-    static func refreshAgo(_ date: Date?, now: Date = Date()) -> String {
-        guard let date else { return "尚未刷新" }
-        let secs = max(0, Int(now.timeIntervalSince(date)))
-        if secs < 45 { return "刚刚刷新" }
-        if secs < 3600 { return "\(secs / 60) 分钟前刷新" }
-        return "\(secs / 3600) 小时前刷新"
-    }
-
-    static func countdownMMSS(until target: Date, now: Date = Date()) -> String {
-        let remaining = max(0, Int(target.timeIntervalSince(now).rounded(.up)))
-        let mins = remaining / 60
-        let secs = remaining % 60
-        return String(format: "%02d:%02d", mins, secs)
-    }
-
-    static func countdownCoarse(until target: Date, now: Date = Date()) -> String {
-        let remaining = max(0, Int(target.timeIntervalSince(now).rounded(.up)))
-        if remaining == 0 { return "即将执行" }
-        if remaining < 60 { return "不足 1 分钟后执行" }
-        let mins = (remaining + 59) / 60
-        if mins < 60 { return "\(mins) 分钟后执行" }
-        let hrs = mins / 60
-        let remMins = mins % 60
-        if remMins == 0 { return "\(hrs) 小时后执行" }
-        return "\(hrs) 小时 \(remMins) 分钟后执行"
-    }
-
-    static func offlineDuration(since date: Date, now: Date = Date()) -> String {
-        let total = max(0, Int(now.timeIntervalSince(date)))
-        if total < 60 { return "\(total) 秒" }
-        let mins = total / 60
-        let secs = total % 60
+    static func span(seconds: Int) -> String {
+        let s = max(0, seconds)
+        if s < 60 {
+            return "\(s) 秒"
+        }
+        let mins = s / 60
+        let remSecs = s % 60
         if mins < 60 {
-            return "\(mins) 分 \(secs) 秒"
+            return String(format: "%d 分 %02d 秒", mins, remSecs)
         }
         let hrs = mins / 60
-        return "\(hrs) 小时 \(mins % 60) 分"
+        return String(format: "%d 小时 %02d 分", hrs, mins % 60)
     }
 
-    static func offlineDurationCoarse(since date: Date, now: Date = Date()) -> String {
-        let total = max(0, Int(now.timeIntervalSince(date)))
-        if total < 60 { return "不足 1 分钟" }
-        let mins = total / 60
-        if mins < 60 { return "\(mins) 分钟" }
-        let hrs = mins / 60
-        return "\(hrs) 小时 \(mins % 60) 分"
+    static func span(since date: Date, now: Date = Date()) -> String {
+        span(seconds: Int(now.timeIntervalSince(date)))
+    }
+
+    static func span(until target: Date, now: Date = Date()) -> String {
+        span(seconds: Int(target.timeIntervalSince(now).rounded(.up)))
     }
 
     static func intervalLabel(_ seconds: Int) -> String {
@@ -422,6 +1141,12 @@ enum Format {
             return "\(seconds / 60) 分钟"
         }
         return "\(seconds) 秒"
+    }
+
+    static func spillIntervalLabel(_ seconds: Int) -> String {
+        if seconds == 60 { return "60 秒" }
+        if seconds < 60 { return "\(seconds) 秒" }
+        return "\(seconds / 60) 分钟"
     }
 
     static func durationSeconds(_ seconds: Double) -> String {
@@ -434,5 +1159,16 @@ enum Format {
             return "~" + path.dropFirst(home.count)
         }
         return path
+    }
+
+    static func wechatContainerDisplayPath(_ wechatDir: String) -> String {
+        let trimmed = wechatDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "~/Library/Containers/…/xwechat_files" }
+        let parent = URL(fileURLWithPath: trimmed).deletingLastPathComponent().path
+        let abbrev = abbreviateHomePath(parent)
+        if abbrev.contains("com.tencent.xinWeChat/Data/Documents/xwechat_files") {
+            return "~/Library/Containers/…/xwechat_files"
+        }
+        return abbrev
     }
 }

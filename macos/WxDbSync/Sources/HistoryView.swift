@@ -1,11 +1,17 @@
 import SwiftUI
 
+/// Sync History page implementing HANDOFF §4.5:
+/// - Conditional live-sync progress group at top (4 steps when step progress exists; title + elapsed only when indeterminate)
+/// - Sticky filter bar + 8-column header pinned seamlessly below StatusHeader via `LazyVStack(pinnedViews: .sectionHeaders)`
+/// - Quiet gray success rows (no checkmarks), red icon + "查看日志" + indented consequence line for failures
 struct HistoryPage: View {
     enum Filter: Hashable {
-        case all, succeeded, failed
+        case all
+        case succeeded
+        case failed
     }
 
-    let manager: SyncManager
+    @Bindable var manager: SyncManager
     @State private var filter: Filter = .all
 
     private var succeededCount: Int {
@@ -18,134 +24,250 @@ struct HistoryPage: View {
 
     private var filteredEntries: [SyncHistoryEntry] {
         switch filter {
-        case .all: manager.history
-        case .succeeded: manager.history.filter(\.success)
-        case .failed: manager.history.filter { !$0.success }
+        case .all:
+            manager.history
+        case .succeeded:
+            manager.history.filter(\.success)
+        case .failed:
+            manager.history.filter { !$0.success }
         }
     }
 
-    private var averageDurationText: String {
-        guard !manager.history.isEmpty else { return "平均耗时 —" }
-        let avg = manager.history.reduce(0.0) { $0 + $1.durationSeconds } / Double(manager.history.count)
-        return "平均耗时 \(Format.durationSeconds(avg))"
-    }
+    private let leadWeights: [CGFloat] = [7, 11, 9, 9, 9, 8, 9]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DS.cardGap) {
-            if case .syncing = manager.appHealth {
-                currentSyncCard()
+        LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
+            if case .syncing(let progress) = manager.appStatus {
+                liveSyncGroup(progress: progress)
+                    .padding(.bottom, 14)
             }
 
-            ContentCard(paddingV: 14, paddingH: 18) {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 16) {
-                        Text("同步历史")
-                            .font(.headline)
-                            .foregroundStyle(.primary)
+            Section {
+                if filteredEntries.isEmpty {
+                    Text("首次同步完成后，记录会显示在这里")
+                        .font(.system(size: 12))
+                        .foregroundStyle(DS.secondaryLabel)
+                        .padding(.vertical, 14)
+                } else {
+                    let displayRows = Array(filteredEntries.prefix(30))
+                    ForEach(Array(displayRows.enumerated()), id: \.element.id) { index, item in
+                        let dayLabel = Format.historyDayLabel(item.timestamp)
+                        let prevDayLabel = index > 0 ? Format.historyDayLabel(displayRows[index - 1].timestamp) : nil
+                        let showDay = dayLabel != prevDayLabel
 
-                        Picker("筛选同步记录", selection: $filter) {
-                            Text("全部 \(manager.history.count)").tag(Filter.all)
-                            Text("成功 \(succeededCount)").tag(Filter.succeeded)
-                            Text("失败 \(failedCount)").tag(Filter.failed)
+                        if index > 0 {
+                            WxDivider()
                         }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .controlSize(.small)
-                        .fixedSize()
+                        historyRow(item: item, dayLabel: dayLabel, showDay: showDay)
+                    }
+                }
+            } header: {
+                pinnedHeader
+            }
+        }
+    }
 
+    // MARK: - Live Sync Progress Group
+
+    private func liveSyncGroup(progress: SyncProgress) -> some View {
+        TimelineView(.periodic(from: .now, by: 1.0)) { context in
+            let elapsed = max(0, Int(context.date.timeIntervalSince(progress.startedAt)))
+            WxGroupBox(cornerRadius: DS.groupRadius, paddingHorizontal: 20, paddingTop: 16, paddingBottom: 18) {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 8) {
+                        Text(progress.kind.liveTitle)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.primary)
                         Spacer()
-
-                        Text(averageDurationText)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
+                        Text("\(Format.hms(progress.startedAt)) 开始，已用 \(elapsed) 秒")
+                            .font(.system(size: 12))
+                            .foregroundStyle(DS.secondaryLabel)
                             .monospacedDigit()
                     }
 
-                    SyncHistoryTable(
-                        entries: Array(filteredEntries.prefix(30)),
-                        includeDayPrefix: true
-                    )
+                    // HANDOFF §9: Omit the 4-step breakdown when the engine cannot report step progress.
+                    if let activeStep = progress.step {
+                        HStack(alignment: .top, spacing: 16) {
+                            ForEach(SyncStepStage.allCases, id: \.rawValue) { stage in
+                                let isDone = stage.rawValue < activeStep.rawValue
+                                let isCurrent = stage == activeStep
+                                let dotState: CheckIconState = isDone ? .ok : (isCurrent ? .running : .pendingOutline)
+                                let note = progress.stepNote(for: stage, trackedTables: manager.trackedTableCount)
+
+                                HStack(alignment: .top, spacing: 10) {
+                                    WxCheckDot(
+                                        state: dotState,
+                                        size: 22,
+                                        accessibilityLabelText: isDone ? "已完成" : (isCurrent ? "进行中" : "未开始")
+                                    )
+                                    VStack(alignment: .leading, spacing: 0) {
+                                        Text(stage.title(isBackfill: progress.isBackfill))
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(stage.rawValue > activeStep.rawValue ? DS.secondaryLabel : Color.primary)
+                                            .frame(height: 22, alignment: .leading)
+                                        if !note.isEmpty {
+                                            Text(note)
+                                                .font(.system(size: 12))
+                                                .foregroundStyle(DS.secondaryLabel)
+                                                .monospacedDigit()
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
-    private func currentSyncCard() -> some View {
-        ContentCard(paddingV: 16, paddingH: 18) {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("当前同步")
-                    .font(.headline)
+    // MARK: - Pinned Filter Bar + Column Header
+
+    private var pinnedHeader: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 14) {
+                Text("最近 30 次")
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.primary)
 
-                ProgressTrackBar(fraction: nil, tint: DS.accent, height: 6, accessibilityLabelText: "当前同步进度")
+                WxSegmentedPicker(
+                    options: [
+                        WxSegmentOption(value: Filter.all, label: "全部"),
+                        WxSegmentOption(value: Filter.succeeded, label: "成功 \(succeededCount)"),
+                        WxSegmentOption(value: Filter.failed, label: "失败 \(failedCount)"),
+                    ],
+                    selection: $filter,
+                    accessibilityLabelText: "筛选同步记录"
+                )
+
+                Spacer(minLength: 0)
             }
+            .frame(height: 44)
+
+            MainGrid(alignment: .center) {
+                ProportionalRowLayout(weights: leadWeights, alignment: .center) {
+                    tableHeaderText("日期", alignment: .leading)
+                    tableHeaderText("时间", alignment: .leading)
+                    tableHeaderText("触发", alignment: .leading)
+                    tableHeaderText("记录", alignment: .trailing)
+                    tableHeaderText("媒体", alignment: .trailing)
+                    tableHeaderText("批次", alignment: .trailing)
+                    tableHeaderText("耗时", alignment: .trailing)
+                }
+            } side: {
+                tableHeaderText("结果", alignment: .leading)
+            }
+            .padding(.top, 4)
+            .padding(.bottom, 8)
+
+            WxDivider()
         }
+        .background(DS.window)
+        .zIndex(1)
     }
-}
 
-struct SyncHistoryTable: View {
-    let entries: [SyncHistoryEntry]
-    let includeDayPrefix: Bool
+    private func tableHeaderText(_ title: String, alignment: Alignment) -> some View {
+        Text(title)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(DS.secondaryLabel)
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: alignment)
+    }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 12) {
-                Color.clear.frame(width: 22, height: 1)
-                Text("时间")
-                    .frame(width: includeDayPrefix ? 124 : 84, alignment: .leading)
-                Text("触发")
-                    .frame(width: 68, alignment: .leading)
-                Text("摘要")
+    // MARK: - Table Row
+
+    private func historyRow(item: SyncHistoryEntry, dayLabel: String, showDay: Bool) -> some View {
+        let hideCounts = !item.success || item.isNoChange
+        let recText = hideCounts ? "" : Format.int(item.recordsExtracted)
+        let medText = (hideCounts || item.blobsStaged == 0) ? "" : Format.int(item.blobsStaged)
+        let batText = hideCounts ? "" : Format.int(item.batchesDelivered)
+
+        return MainGrid(alignment: .top) {
+            ProportionalRowLayout(weights: leadWeights, alignment: .top) {
+                Text(showDay ? dayLabel : "")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                Text("耗时")
-                    .frame(width: 68, alignment: .trailing)
+                    .accessibilityLabel(dayLabel)
+
+                Text(Format.hms(item.timestamp))
+                    .font(.system(size: 13))
+                    .foregroundStyle(.primary)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                Text(item.trigger.rawValue)
+                    .font(.system(size: 13))
+                    .foregroundStyle(DS.secondaryLabel)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                Text(recText)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.primary)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+
+                Text(medText)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.primary)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+
+                Text(batText)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.primary)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+
+                Text(Format.durationSeconds(item.durationSeconds))
+                    .font(.system(size: 13))
+                    .foregroundStyle(DS.secondaryLabel)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
             }
-            .font(.callout.weight(.medium))
-            .foregroundStyle(.secondary)
-            .padding(.vertical, 6)
-
-            if entries.isEmpty {
-                Divider()
-                Text("暂无同步记录")
-                    .font(.body)
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical, 14)
+        } side: {
+            if item.success {
+                Text(item.isNoChange ? "无变更" : "成功")
+                    .font(.system(size: 13))
+                    .foregroundStyle(DS.secondaryLabel)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                ForEach(entries) { item in
-                    Divider()
-                    HStack(spacing: 12) {
-                        ResultCircleBadge(success: item.success, size: 18)
-                            .frame(width: 22, alignment: .leading)
+                HStack(alignment: .top, spacing: 7) {
+                    WxCheckDot(state: .bad, size: 16)
+                        .padding(.top, 1)
 
-                        Text(includeDayPrefix ? Format.relativeDayTime(item.timestamp) : Format.hms(item.timestamp))
-                            .font(.body)
-                            .foregroundStyle(.primary)
-                            .monospacedDigit()
-                            .frame(width: includeDayPrefix ? 124 : 84, alignment: .leading)
-
-                        TriggerTag(trigger: item.trigger)
-                            .frame(width: 68, alignment: .leading)
-
-                        Text(item.summary)
-                            .font(.body)
-                            .foregroundStyle(
-                                !item.success
-                                    ? DS.redText
-                                    : (item.isNoChange ? Color.secondary : Color.primary)
-                            )
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-
-                        Text(Format.durationSeconds(item.durationSeconds))
-                            .font(.body)
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
-                            .frame(width: 68, alignment: .trailing)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(alignment: .center, spacing: 12) {
+                            Text(item.summary)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(DS.redText)
+                                .lineLimit(1)
+                            WxActionLink(title: "查看日志") {
+                                manager.diagnosticsLogFilter = .errorsOnly
+                                manager.selectedSection = .diagnostics
+                            }
+                        }
+                        if let detail = item.failureDetail, !detail.isEmpty {
+                            Text(detail)
+                                .font(.system(size: 12))
+                                .foregroundStyle(DS.secondaryLabel)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
-                    .padding(.vertical, 9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
+        .padding(.vertical, 10)
     }
 }

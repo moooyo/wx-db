@@ -1,495 +1,806 @@
 import AppKit
 import SwiftUI
 
-/// Native macOS 26 / 27 `Settings` scene content:
-/// - Toolbar Liquid Glass tab switcher via `TabView` inside `Settings`
-/// - Native `Form` + `.formStyle(.grouped)` + `LabeledContent` + native `.segmented` `Picker`
-/// - Soft scroll edge transition into sticky bottom Liquid Glass action bar (`GlassEffectContainer`)
+/// Settings window implementing HANDOFF §6:
+/// - Seamless unified window background with centered tab title and macOS 26/27 Liquid Glass pill tab switcher
+/// - Smooth window height resize per tab (`服务器` ~337, `同步` ~568, `数据源` ~422)
+/// - No global save bar: Sync & Data Source changes apply immediately with a 1.8s inline green "✓ 已生效" indicator
+/// - Server tab verifies URL & Token before saving (Enter to submit, "还原", and "仍要保存" on 401/503/timeout)
 struct SettingsWindowView: View {
     @Bindable var manager: SyncManager
 
-    @State private var draftConfig: AppConfig = AppConfig.defaultConfig()
+    @State private var draftURL: String = ""
     @State private var draftToken: String = ""
-    @State private var draftLoginItem: Bool = false
-    @State private var initializedDraft: Bool = false
-
     @State private var revealToken: Bool = false
-    @State private var testResult: ConnectionTestResult?
-    @State private var isTestingDraft: Bool = false
-    @State private var isSaving: Bool = false
-    @State private var savedBanner: Bool = false
+    @State private var serverOutcome: ServerVerificationOutcome?
+    @State private var lastVerifiedResult: ConnectionTestResult?
+    @State private var lastTestWasSave: Bool = false
+
+    @State private var draftKeychainAccount: String = ""
+
+    @State private var savedBadgeGroup: SavedGroup?
+    @State private var savedBadgeTask: Task<Void, Never>?
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Namespace private var tabThumbNamespace
+
+    private enum SavedGroup: Equatable {
+        case sched
+        case mem
+        case src
+        case spool
+    }
 
     var body: some View {
-        TabView(selection: $manager.selectedSettingsTab) {
-            Tab(SettingsTab.server.rawValue, systemImage: SettingsTab.server.icon, value: SettingsTab.server) {
-                settingsPane(idealFormHeight: 280) {
-                    serverFormSections
-                }
-            }
+        VStack(spacing: 0) {
+            floatingTabBar
+                .padding(.top, 10)
+                .padding(.bottom, 14)
 
-            Tab(SettingsTab.sync.rawValue, systemImage: SettingsTab.sync.icon, value: SettingsTab.sync) {
-                settingsPane(idealFormHeight: 540) {
-                    syncFormSections
+            // Active tab content
+            Group {
+                switch manager.selectedSettingsTab {
+                case .server:
+                    serverTabContent
+                case .sync:
+                    syncTabContent
+                case .source:
+                    sourceTabContent
                 }
             }
-
-            Tab(SettingsTab.source.rawValue, systemImage: SettingsTab.source.icon, value: SettingsTab.source) {
-                settingsPane(idealFormHeight: 380) {
-                    sourceFormSections
-                }
-            }
+            .frame(width: DS.settingsWidth, alignment: .topLeading)
         }
-        .frame(width: 720)
+        .frame(width: DS.settingsWidth)
+        .fixedSize(horizontal: false, vertical: true)
+        .overlay(alignment: .top) {
+            ZStack {
+                WindowDragHandle()
+                Text(manager.selectedSettingsTab.rawValue)
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.primary)
+                    .allowsHitTesting(false)
+            }
+            .frame(height: 28)
+            .frame(maxWidth: .infinity)
+            .frame(maxHeight: .infinity, alignment: .top)
+            .ignoresSafeArea(.container, edges: .top)
+        }
+        .background(DS.window.ignoresSafeArea())
+        .background(SettingsWindowChromeConfigurator(title: manager.selectedSettingsTab.rawValue))
         .windowMinimizeBehavior(.disabled)
         .windowResizeBehavior(.disabled)
         .windowFullScreenBehavior(.disabled)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: manager.selectedSettingsTab)
         .onAppear {
-            syncDraftFromManager()
-            seedInitialTestResultIfNeeded()
+            syncServerDraftFromManager()
+            draftKeychainAccount = manager.config.account
+            manager.refreshPermissions()
         }
-        .onChange(of: draftConfig) { _, _ in
-            if isDirty { savedBanner = false }
+        .onChange(of: manager.config.apiBaseURL) { _, newValue in
+            if !isServerDirty {
+                draftURL = newValue
+            }
         }
-        .onChange(of: draftToken) { _, _ in
-            if isDirty { savedBanner = false }
+        .onChange(of: manager.apiToken) { _, newValue in
+            if !isServerDirty {
+                draftToken = newValue
+            }
         }
-        .onChange(of: draftLoginItem) { _, _ in
-            if isDirty { savedBanner = false }
+        .onChange(of: manager.config.account) { _, newValue in
+            if draftKeychainAccount != newValue {
+                draftKeychainAccount = newValue
+            }
         }
     }
 
-    private func settingsPane<Sections: View>(
-        idealFormHeight: CGFloat,
-        @ViewBuilder sections: () -> Sections
-    ) -> some View {
-        VStack(spacing: 0) {
-            Form {
-                sections()
-            }
-            .formStyle(.grouped)
-            .scrollEdgeEffectStyle(.soft, for: .bottom)
-            .frame(height: idealFormHeight)
+    // MARK: - Floating Liquid Glass Pill Tab Bar
 
-            footerActionBar
+    private var floatingTabBar: some View {
+        HStack(spacing: 0) {
+            ForEach(SettingsTab.allCases) { tab in
+                let isSelected = manager.selectedSettingsTab == tab
+                Button {
+                    guard manager.selectedSettingsTab != tab else { return }
+                    if reduceMotion {
+                        manager.selectedSettingsTab = tab
+                    } else {
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) {
+                            manager.selectedSettingsTab = tab
+                        }
+                    }
+                } label: {
+                    VStack(spacing: 2) {
+                        Image(systemName: tab.icon)
+                            .font(.system(size: 17, weight: .medium))
+                            .foregroundStyle(isSelected ? DS.accentText : DS.secondaryLabel)
+                        Text(tab.rawValue)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(isSelected ? Color.primary : DS.secondaryLabel)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 48)
+                    .background {
+                        if isSelected {
+                            Capsule()
+                                .fill(DS.buttonFill)
+                                .matchedGeometryEffect(id: "settings-tab-thumb", in: tabThumbNamespace)
+                        }
+                    }
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+            }
         }
-        .frame(width: 720)
+        .padding(4)
+        .frame(width: 264, height: 56)
+        .background {
+            if reduceTransparency {
+                Capsule()
+                    .fill(DS.groupFill)
+                    .overlay(Capsule().strokeBorder(DS.fieldBorder, lineWidth: 1))
+            } else {
+                Capsule()
+                    .fill(Color.clear)
+                    .glassEffect(.regular, in: .capsule)
+                    .overlay {
+                        if contrast == .increased {
+                            Capsule().strokeBorder(DS.fieldBorder, lineWidth: 1)
+                        }
+                    }
+            }
+        }
+        .onKeyPress(.leftArrow) {
+            moveTab(delta: -1)
+        }
+        .onKeyPress(.rightArrow) {
+            moveTab(delta: 1)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("设置分页")
+    }
+
+    private func moveTab(delta: Int) -> KeyPress.Result {
+        let all = SettingsTab.allCases
+        guard let idx = all.firstIndex(of: manager.selectedSettingsTab) else { return .ignored }
+        let next = all[(idx + delta + all.count) % all.count]
+        if reduceMotion {
+            manager.selectedSettingsTab = next
+        } else {
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) {
+                manager.selectedSettingsTab = next
+            }
+        }
+        return .handled
     }
 
     // MARK: - Tab 1: Server
 
-    @ViewBuilder
-    private var serverFormSections: some View {
-        let hasTokenError = (testResult?.succeeded == false && (testResult?.httpStatus == 401 || testResult?.httpStatus == 503))
-            || (testResult == nil && manager.appHealth.isAuthError)
+    private var isServerDirty: Bool {
+        draftURL != manager.config.apiBaseURL || draftToken != manager.apiToken
+    }
 
-        Section {
-            LabeledContent("服务器地址") {
-                TextField("", text: $draftConfig.apiBaseURL, prompt: Text(verbatim: "https://archive.example.com"))
-                    .labelsHidden()
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 360)
-            }
+    private var serverTabContent: some View {
+        let outcome = serverOutcome
+        let isRunning = outcome?.isRunning == true
+        let showForceSave = isServerDirty && lastTestWasSave && (outcome?.canForceSave == true)
 
-            LabeledContent("Sync Token") {
-                TokenInputField(
-                    token: $draftToken,
-                    reveal: $revealToken,
-                    isError: hasTokenError,
-                    width: 360
-                )
-            }
-        } header: {
-            Text("归档服务器")
-        } footer: {
-            Text("专用 Token 只能写入同步数据和查看汇总，无法读取聊天内容；保存在 macOS 钥匙串。")
-        }
+        return VStack(alignment: .leading, spacing: 0) {
+            WxGroupBox {
+                VStack(spacing: 0) {
+                    // Row 1: Server URL
+                    HStack(spacing: 12) {
+                        Text("服务器地址")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
 
-        Section("连接测试") {
-            HStack(spacing: 14) {
-                Button {
-                    runDraftConnectionTest()
-                } label: {
-                    HStack(spacing: 6) {
-                        if isTestingDraft {
-                            ProgressView().controlSize(.mini)
+                        WxTextField(
+                            placeholder: "https://archive.example.com",
+                            text: Binding(
+                                get: { draftURL },
+                                set: { newValue in
+                                    guard newValue != draftURL else { return }
+                                    draftURL = newValue
+                                    serverOutcome = nil
+                                }
+                            ),
+                            isError: outcome?.highlightsURL == true,
+                            onSubmit: { handleServerSubmit() }
+                        )
+                        .frame(width: 380)
+                    }
+                    .frame(minHeight: 54)
+
+                    WxDivider()
+
+                    // Row 2: Sync Token
+                    HStack(spacing: 12) {
+                        Text("Sync Token")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                        WxTokenField(
+                            token: Binding(
+                                get: { draftToken },
+                                set: { newValue in
+                                    guard newValue != draftToken else { return }
+                                    draftToken = newValue
+                                    serverOutcome = nil
+                                }
+                            ),
+                            reveal: $revealToken,
+                            isError: outcome?.highlightsToken == true,
+                            onSubmit: { handleServerSubmit() }
+                        )
+                        .frame(width: 380)
+                    }
+                    .frame(minHeight: 54)
+
+                    WxDivider()
+
+                    // Row 3: Fixed-height Verification Status + Action Buttons
+                    HStack(spacing: 12) {
+                        HStack(spacing: 10) {
+                            if let outcome {
+                                outcomeIcon(outcome)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(outcome.title)
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(outcome.isFailure ? DS.redText : Color.primary)
+                                        .monospacedDigit()
+                                    Text(outcome.subtitle)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(DS.secondaryLabel)
+                                        .lineLimit(1)
+                                }
+                            }
                         }
-                        Text(isTestingDraft ? "测试中…" : "测试连接")
-                    }
-                    .padding(.horizontal, 4)
-                }
-                .buttonStyle(.bordered)
-                .buttonBorderShape(.capsule)
-                .disabled(isTestingDraft)
+                        .frame(maxWidth: .infinity, alignment: .leading)
 
-                if let res = testResult {
-                    ResultCircleBadge(success: res.succeeded, size: 20)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(res.title)
-                            .font(.headline)
-                            .foregroundStyle(res.succeeded ? DS.greenText : DS.redText)
-                        Text(res.subtitle)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    }
-                } else {
-                    Text("点击测试服务器连通性与 Token 权限")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
+                        if showForceSave {
+                            Button("仍要保存") {
+                                forceSaveServerSettings()
+                            }
+                            .buttonStyle(WxCapsuleButtonStyle(prominent: false))
+                            .disabled(isRunning)
+                        }
 
-                Spacer(minLength: 0)
+                        if !isServerDirty {
+                            Button("测试连接") {
+                                runServerVerification(saveOnSuccess: false)
+                            }
+                            .buttonStyle(WxCapsuleButtonStyle(prominent: false))
+                            .disabled(isRunning)
+                        } else {
+                            Button("还原") {
+                                syncServerDraftFromManager()
+                                serverOutcome = nil
+                                lastVerifiedResult = nil
+                                lastTestWasSave = false
+                            }
+                            .buttonStyle(WxCapsuleButtonStyle(prominent: false))
+                            .disabled(isRunning)
+
+                            Button("验证并保存") {
+                                runServerVerification(saveOnSuccess: true)
+                            }
+                            .buttonStyle(WxCapsuleButtonStyle(prominent: true))
+                            .disabled(isRunning)
+                        }
+                    }
+                    .frame(minHeight: 54)
+                }
             }
-            .padding(.vertical, 2)
+
+            Text("Token 只能写入同步数据和查看汇总，读不到聊天内容；保存在 macOS 钥匙串。")
+                .font(.system(size: 12))
+                .foregroundStyle(DS.secondaryLabel)
+                .padding(.top, 8)
+                .padding(.horizontal, 4)
         }
+        .padding(.top, 4)
+        .padding(.horizontal, 32)
+        .padding(.bottom, 28)
+    }
+
+    @ViewBuilder
+    private func outcomeIcon(_ outcome: ServerVerificationOutcome) -> some View {
+        switch outcome {
+        case .verifying:
+            WxSpinnerArc(size: 16, lineWidth: 2.2, color: DS.accent)
+                .frame(width: 20, height: 20)
+        case .testOK, .saved:
+            WxCheckDot(state: .ok, size: 20)
+        case .unauthorized401, .unavailable503, .timeout, .badURL:
+            WxCheckDot(state: .bad, size: 20)
+        }
+    }
+
+    private func syncServerDraftFromManager() {
+        draftURL = manager.config.apiBaseURL
+        draftToken = manager.apiToken
+        if serverOutcome == nil {
+            if manager.appStatus.isAuthError || manager.detectedAuthErrorCode == 401 {
+                serverOutcome = .unauthorized401
+            } else if manager.appStatus.isServiceUnavailable || manager.detectedAuthErrorCode == 503 {
+                serverOutcome = .unavailable503
+            }
+        }
+    }
+
+    private func handleServerSubmit() {
+        guard serverOutcome?.isRunning != true else { return }
+        runServerVerification(saveOnSuccess: isServerDirty)
+    }
+
+    private func runServerVerification(saveOnSuccess: Bool) {
+        let url = draftURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tok = draftToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        lastTestWasSave = saveOnSuccess
+        lastVerifiedResult = nil
+
+        guard AppConfig.isValidServerURL(url) else {
+            serverOutcome = .badURL
+            return
+        }
+
+        serverOutcome = .verifying(host: AppConfig.hostDisplay(for: url))
+        Task {
+            let result = await manager.testConnection(baseURL: url, token: tok)
+            lastVerifiedResult = result
+            let mapped = ServerVerificationOutcome.from(connectionResult: result)
+            if mapped.isSuccess && saveOnSuccess {
+                manager.saveServerSettings(baseURL: url, token: tok, verifiedResult: result, forced: false)
+                draftURL = manager.config.apiBaseURL
+                draftToken = manager.apiToken
+                serverOutcome = .saved
+            } else {
+                serverOutcome = mapped
+            }
+        }
+    }
+
+    private func forceSaveServerSettings() {
+        let url = draftURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tok = draftToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        manager.saveServerSettings(baseURL: url, token: tok, verifiedResult: lastVerifiedResult, forced: true)
+        draftURL = manager.config.apiBaseURL
+        draftToken = manager.apiToken
+        serverOutcome = .saved
+        lastTestWasSave = false
     }
 
     // MARK: - Tab 2: Sync
 
-    @ViewBuilder
-    private var syncFormSections: some View {
-        Section("启动") {
-            Toggle(isOn: $draftLoginItem) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("开机自启")
-                    Text("登录 macOS 时在菜单栏静默启动")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+    private var syncTabContent: some View {
+        let schedEnabled = manager.config.autoSyncEnabled
+        let memEnabled = manager.config.pureMemoryMode
+
+        return VStack(alignment: .leading, spacing: 20) {
+            // Group 1: Launch at Login
+            WxGroupBox {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("登录时启动")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.primary)
+                        Text("在菜单栏静默运行，不打开窗口")
+                            .font(.system(size: 12))
+                            .foregroundStyle(DS.secondaryLabel)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Toggle("登录时启动", isOn: Binding(
+                        get: { manager.loginItemEnabled },
+                        set: { manager.toggleLoginItem($0) }
+                    ))
+                    .toggleStyle(.switch)
+                    .labelsHidden()
                 }
+                .frame(minHeight: 52)
+            }
+
+            // Group 2: Scheduled Catch-up Sync
+            VStack(alignment: .leading, spacing: 0) {
+                sectionHeader("定期兜底同步", showSaved: savedBadgeGroup == .sched)
+
+                WxGroupBox {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("同步间隔")
+                                .font(.system(size: 13))
+                                .foregroundStyle(.primary)
+                            if !schedEnabled {
+                                Text("已关闭，可在概览中打开")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(DS.secondaryLabel)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        WxSegmentedPicker(
+                            options: [
+                                WxSegmentOption(value: 180, label: "3 分钟"),
+                                WxSegmentOption(value: 600, label: "10 分钟"),
+                                WxSegmentOption(value: 1800, label: "30 分钟"),
+                                WxSegmentOption(value: 3600, label: "60 分钟"),
+                            ],
+                            selection: Binding(
+                                get: { manager.config.syncIntervalSeconds },
+                                set: {
+                                    manager.updateSyncInterval($0)
+                                    flashSaved(.sched)
+                                }
+                            ),
+                            accessibilityLabelText: "同步间隔"
+                        )
+                    }
+                    .frame(minHeight: 52)
+                    .disabled(!schedEnabled)
+                    .opacity(schedEnabled ? 1.0 : 0.4)
+                }
+            }
+
+            // Group 3: Real-time Capture
+            VStack(alignment: .leading, spacing: 0) {
+                sectionHeader("实时采集", showSaved: savedBadgeGroup == .mem)
+
+                WxGroupBox {
+                    VStack(spacing: 0) {
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("纯内存模式")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(.primary)
+                                Text("数据在内存里攒批直推，日常不写硬盘")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(DS.secondaryLabel)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                            Toggle("纯内存模式", isOn: Binding(
+                                get: { manager.config.pureMemoryMode },
+                                set: {
+                                    manager.togglePureMemoryMode($0)
+                                    flashSaved(.mem)
+                                }
+                            ))
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                        }
+                        .frame(minHeight: 52)
+
+                        WxDivider()
+
+                        HStack(spacing: 12) {
+                            Text("内存上限")
+                                .font(.system(size: 13))
+                                .foregroundStyle(.primary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                            WxSegmentedPicker(
+                                options: [
+                                    WxSegmentOption(value: 32, label: "32 MiB"),
+                                    WxSegmentOption(value: 64, label: "64 MiB"),
+                                    WxSegmentOption(value: 128, label: "128 MiB"),
+                                    WxSegmentOption(value: 256, label: "256 MiB"),
+                                ],
+                                selection: Binding(
+                                    get: { manager.config.maxMemorySpoolMiB },
+                                    set: {
+                                        manager.updateMemorySpoolMiB($0)
+                                        flashSaved(.mem)
+                                    }
+                                ),
+                                accessibilityLabelText: "内存上限"
+                            )
+                        }
+                        .frame(minHeight: 52)
+                        .disabled(!memEnabled)
+                        .opacity(memEnabled ? 1.0 : 0.4)
+
+                        WxDivider()
+
+                        HStack(spacing: 12) {
+                            Text("断网多久后写入硬盘")
+                                .font(.system(size: 13))
+                                .foregroundStyle(.primary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                            WxSegmentedPicker(
+                                options: [
+                                    WxSegmentOption(value: 30, label: "30 秒"),
+                                    WxSegmentOption(value: 60, label: "60 秒"),
+                                    WxSegmentOption(value: 300, label: "5 分钟"),
+                                ],
+                                selection: Binding(
+                                    get: { manager.config.spillAfterSeconds },
+                                    set: {
+                                        manager.updateSpillAfterSeconds($0)
+                                        flashSaved(.mem)
+                                    }
+                                ),
+                                accessibilityLabelText: "断网多久后写入硬盘"
+                            )
+                        }
+                        .frame(minHeight: 52)
+                        .disabled(!memEnabled)
+                        .opacity(memEnabled ? 1.0 : 0.4)
+
+                        WxDivider()
+
+                        HStack(spacing: 12) {
+                            Text("推送间隔")
+                                .font(.system(size: 13))
+                                .foregroundStyle(.primary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                            WxSegmentedPicker(
+                                options: [
+                                    WxSegmentOption(value: 2, label: "2 秒"),
+                                    WxSegmentOption(value: 5, label: "5 秒"),
+                                    WxSegmentOption(value: 10, label: "10 秒"),
+                                ],
+                                selection: Binding(
+                                    get: { manager.config.flushIntervalSeconds },
+                                    set: {
+                                        manager.updateFlushIntervalSeconds($0)
+                                        flashSaved(.mem)
+                                    }
+                                ),
+                                accessibilityLabelText: "推送间隔"
+                            )
+                        }
+                        .frame(minHeight: 52)
+                        .disabled(!memEnabled)
+                        .opacity(memEnabled ? 1.0 : 0.4)
+                    }
+                }
+
+                Text("内存到达上限、离线时遇到撤回，或退出 App 时，也会立即写入硬盘。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(DS.secondaryLabel)
+                    .padding(.top, 8)
+                    .padding(.horizontal, 4)
             }
         }
-
-        Section("定期兜底同步") {
-            Toggle(isOn: $draftConfig.autoSyncEnabled) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("启用")
-                    Text("按周期增量补同步；App 启动与 Mac 唤醒后也会自动触发")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            LabeledContent("同步间隔") {
-                Picker("同步间隔", selection: $draftConfig.syncIntervalSeconds) {
-                    Text("3 分钟").tag(180)
-                    Text("10 分钟").tag(600)
-                    Text("30 分钟").tag(1800)
-                    Text("60 分钟").tag(3600)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-            }
-            .disabled(!draftConfig.autoSyncEnabled)
-        }
-
-        Section {
-            Toggle(isOn: $draftConfig.realtimeEnabled) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("启用")
-                    Text("监听微信数据库变化，秒级推送并在撤回前留存")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            LabeledContent("内存缓冲上限") {
-                Picker("内存缓冲上限", selection: $draftConfig.maxMemorySpoolMiB) {
-                    Text("32 MiB").tag(32)
-                    Text("64 MiB").tag(64)
-                    Text("128 MiB").tag(128)
-                    Text("256 MiB").tag(256)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-            }
-            .disabled(!draftConfig.realtimeEnabled)
-
-            LabeledContent("断网溢写落盘阈值") {
-                Picker("断网溢写落盘阈值", selection: $draftConfig.spillAfterSeconds) {
-                    Text("30 秒").tag(30)
-                    Text("60 秒").tag(60)
-                    Text("5 分钟").tag(300)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-            }
-            .disabled(!draftConfig.realtimeEnabled)
-
-            LabeledContent("正常攒批推送间隔") {
-                Picker("正常攒批推送间隔", selection: $draftConfig.flushIntervalSeconds) {
-                    Text("2 秒").tag(2)
-                    Text("5 秒").tag(5)
-                    Text("10 秒").tag(10)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-            }
-            .disabled(!draftConfig.realtimeEnabled)
-        } header: {
-            Text("纯内存实时采集")
-        } footer: {
-            Text("仅在断网超时、内存到达上限、离线遇撤回或退出时，才写入本机硬盘队列。")
-        }
+        .padding(.top, 4)
+        .padding(.horizontal, 32)
+        .padding(.bottom, 28)
     }
 
     // MARK: - Tab 3: Data Source
 
-    @ViewBuilder
-    private var sourceFormSections: some View {
-        let inferredWxid = AppConfig.inferWxid(from: draftConfig.wechatDir)
-        let isAutoDetected = inferredWxid != nil && inferredWxid == draftConfig.wxid
+    private var sourceTabContent: some View {
+        let labelWidth: CGFloat = 132
 
-        Section("本地微信") {
-            LabeledContent("微信账号目录") {
-                HStack(spacing: 12) {
-                    Text(draftConfig.wechatDir.isEmpty ? "未选择目录" : Format.abbreviateHomePath(draftConfig.wechatDir))
-                        .font(.callout.monospaced())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .frame(maxWidth: 340, alignment: .trailing)
+        return VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 0) {
+                sectionHeader("本机微信", showSaved: savedBadgeGroup == .src)
 
-                    Button("选择…") {
-                        chooseWeChatDirectory()
+                WxGroupBox {
+                    VStack(spacing: 0) {
+                        // Row 1: WeChat Account
+                        HStack(spacing: 12) {
+                            Text("微信账号")
+                                .font(.system(size: 13))
+                                .foregroundStyle(.primary)
+                                .frame(width: labelWidth, alignment: .leading)
+
+                            Text(Format.wechatContainerDisplayPath(manager.config.wechatDir))
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(DS.secondaryLabel)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                            accountPopupMenu
+                        }
+                        .frame(minHeight: 52)
+
+                        WxDivider()
+
+                        // Row 2: Keychain Account
+                        HStack(spacing: 12) {
+                            Text("密钥钥匙串账户")
+                                .font(.system(size: 13))
+                                .foregroundStyle(.primary)
+                                .frame(width: labelWidth, alignment: .leading)
+
+                            WxTextField(
+                                placeholder: "personal",
+                                text: $draftKeychainAccount,
+                                onSubmit: { commitKeychainAccount() }
+                            )
+                            .onChange(of: draftKeychainAccount) { _, newValue in
+                                let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if trimmed != manager.config.account && !trimmed.isEmpty {
+                                    manager.updateKeychainAccount(trimmed)
+                                    flashSaved(.src)
+                                }
+                            }
+                        }
+                        .frame(minHeight: 52)
+
+                        WxDivider()
+
+                        // Row 3: Full Disk Access
+                        HStack(spacing: 12) {
+                            Text("完全磁盘访问")
+                                .font(.system(size: 13))
+                                .foregroundStyle(.primary)
+                                .frame(width: labelWidth, alignment: .leading)
+
+                            HStack(spacing: 7) {
+                                WxCheckDot(state: manager.hasFullDiskAccess ? .ok : .bad, size: 18)
+                                Text(manager.hasFullDiskAccess ? "已授权，仅读取" : "未授权")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(manager.hasFullDiskAccess ? Color.primary : DS.redText)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                            Button("打开系统设置…") {
+                                manager.openFullDiskAccessSettings()
+                            }
+                            .buttonStyle(WxCapsuleButtonStyle(prominent: false, small: true))
+                        }
+                        .frame(minHeight: 52)
                     }
-                    .buttonStyle(.bordered)
-                    .buttonBorderShape(.capsule)
-                    .controlSize(.small)
                 }
             }
 
-            LabeledContent("WXID") {
-                if isAutoDetected {
-                    HStack(spacing: 10) {
-                        Text(draftConfig.wxid)
-                            .font(.callout.monospaced())
+            VStack(alignment: .leading, spacing: 0) {
+                sectionHeader("硬盘队列", showSaved: savedBadgeGroup == .spool)
+
+                WxGroupBox {
+                    HStack(spacing: 12) {
+                        Text("暂存目录")
+                            .font(.system(size: 13))
                             .foregroundStyle(.primary)
+                            .frame(width: labelWidth, alignment: .leading)
 
-                        Text("自动识别")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(DS.greenText)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 3)
-                            .background(DS.greenTint, in: Capsule())
+                        Text(Format.abbreviateHomePath(manager.config.spoolDir))
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(DS.secondaryLabel)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                        spoolPopupMenu
                     }
+                    .frame(minHeight: 52)
+                }
+            }
+        }
+        .padding(.top, 4)
+        .padding(.horizontal, 32)
+        .padding(.bottom, 28)
+    }
+
+    private var accountPopupMenu: some View {
+        let currentWxid = manager.config.wxid.isEmpty ? "选择账号" : manager.config.wxid
+        let accounts: [DiscoveredWeChatAccount] = {
+            var list = manager.discoveredAccounts
+            if !manager.config.wxid.isEmpty && !list.contains(where: { $0.wxid == manager.config.wxid }) {
+                list.insert(DiscoveredWeChatAccount(dir: manager.config.wechatDir, wxid: manager.config.wxid), at: 0)
+            }
+            return list
+        }()
+
+        return Menu {
+            ForEach(accounts) { acct in
+                Button {
+                    manager.selectWeChatAccount(dir: acct.dir, wxid: acct.wxid)
+                    flashSaved(.src)
+                } label: {
+                    if acct.wxid == manager.config.wxid {
+                        Label(acct.wxid, systemImage: "checkmark")
+                    } else {
+                        Text(acct.wxid)
+                    }
+                }
+            }
+            if !accounts.isEmpty {
+                Divider()
+            }
+            Button("选择文件夹…") {
+                chooseWeChatDirectory()
+            }
+        } label: {
+            PopupCapsuleLabel(title: currentWxid, monospaced: !manager.config.wxid.isEmpty)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("微信账号：\(currentWxid)")
+    }
+
+    private var spoolPopupMenu: some View {
+        let currentLabel = manager.config.spoolDisplayName
+        let defaultPath = AppConfig.defaultSpoolDirPath
+        let docsPath = AppConfig.documentsSpoolDirPath
+
+        return Menu {
+            Button {
+                manager.updateSpoolDir(defaultPath)
+                flashSaved(.spool)
+            } label: {
+                if currentLabel == "默认位置" {
+                    Label("默认位置", systemImage: "checkmark")
                 } else {
-                    TextField("", text: $draftConfig.wxid, prompt: Text(verbatim: "wxid_..."))
-                        .labelsHidden()
-                        .textFieldStyle(.roundedBorder)
-                        .font(.callout.monospaced())
-                        .frame(width: 260)
+                    Text("默认位置")
                 }
             }
 
-            LabeledContent("解密钥匙串账户名") {
-                TextField("", text: $draftConfig.account, prompt: Text(verbatim: "personal"))
-                    .labelsHidden()
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 260)
-            }
-        }
-
-        Section("本机暂存") {
-            LabeledContent("Spool 暂存目录") {
-                HStack(spacing: 12) {
-                    Text(Format.abbreviateHomePath(draftConfig.spoolDir))
-                        .font(.callout.monospaced())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .frame(maxWidth: 320, alignment: .trailing)
-
-                    Button("在访达中显示") {
-                        manager.revealSpoolInFinder()
-                    }
-                    .buttonStyle(.bordered)
-                    .buttonBorderShape(.capsule)
-                    .controlSize(.small)
+            Button {
+                manager.updateSpoolDir(docsPath)
+                flashSaved(.spool)
+            } label: {
+                if currentLabel == "文稿 / WxDbSync" {
+                    Label("文稿 / WxDbSync", systemImage: "checkmark")
+                } else {
+                    Text("文稿 / WxDbSync")
                 }
             }
-        }
 
-        Section("权限") {
-            LabeledContent("完全磁盘访问权限") {
-                HStack(spacing: 12) {
-                    HStack(spacing: 6) {
-                        ResultCircleBadge(success: manager.hasFullDiskAccess, size: 18)
-                        Text(manager.hasFullDiskAccess ? "已授权 · 只读访问" : "未授权")
-                            .font(.body.weight(.semibold))
-                            .foregroundStyle(manager.hasFullDiskAccess ? DS.greenText : DS.redText)
-                    }
-
-                    Button("打开系统设置…") {
-                        manager.openFullDiskAccessSettings()
-                    }
-                    .buttonStyle(.bordered)
-                    .buttonBorderShape(.capsule)
-                    .controlSize(.small)
-                }
-            }
-        }
-    }
-
-    // MARK: - Sticky Bottom Action Bar (Liquid Glass Control Cluster)
-
-    private var footerActionBar: some View {
-        VStack(spacing: 0) {
             Divider()
-            HStack(spacing: 10) {
-                Circle()
-                    .fill(footerDotColor)
-                    .frame(width: 8, height: 8)
 
-                Text(footerStatusText)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+            Button("选择文件夹…") {
+                chooseSpoolDirectory()
+            }
+        } label: {
+            PopupCapsuleLabel(title: currentLabel, monospaced: false)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("暂存目录：\(currentLabel)")
+    }
 
-                Spacer()
+    // MARK: - Helpers
 
-                GlassEffectContainer(spacing: 10) {
-                    HStack(spacing: 10) {
-                        Button("还原") {
-                            syncDraftFromManager()
-                            savedBanner = false
-                        }
-                        .buttonStyle(.glass)
-                        .buttonBorderShape(.capsule)
-                        .disabled(!isDirty || isSaving)
-
-                        Button {
-                            saveAndApply()
-                        } label: {
-                            Text(isSaving ? "保存中…" : "保存并应用")
-                                .font(.body.weight(.semibold))
-                                .padding(.horizontal, 4)
-                        }
-                        .buttonStyle(.glassProminent)
-                        .buttonBorderShape(.capsule)
-                        .tint(DS.action)
-                        .disabled(!isDirty || isSaving)
-                    }
+    private func sectionHeader(_ title: String, showSaved: Bool) -> some View {
+        HStack {
+            Text(title)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.primary)
+            Spacer()
+            if showSaved {
+                HStack(spacing: 4) {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 11, weight: .bold))
+                    Text("已生效")
+                        .font(.system(size: 12, weight: .semibold))
                 }
+                .foregroundStyle(DS.greenText)
+                .transition(.opacity)
             }
-            .padding(.vertical, 14)
-            .padding(.horizontal, 24)
         }
-        .background(DS.windowBackground)
+        .padding(.horizontal, 4)
+        .padding(.bottom, 8)
     }
 
-    // MARK: - Dirty Change Tracking & Actions
-
-    private var draftDiff: SettingsDraftDiff {
-        SettingsDraftDiff(
-            savedConfig: manager.config,
-            savedToken: manager.apiToken,
-            savedLoginItem: manager.loginItemEnabled,
-            draftConfig: draftConfig,
-            draftToken: draftToken,
-            draftLoginItem: draftLoginItem,
-            initialized: initializedDraft,
-            savedBanner: savedBanner
-        )
-    }
-
-    private var isDirty: Bool {
-        draftDiff.isDirty
-    }
-
-    private var footerDotColor: Color {
-        draftDiff.isDirty ? DS.orange : DS.green
-    }
-
-    private var footerStatusText: String {
-        draftDiff.footerStatusText
-    }
-
-    private func syncDraftFromManager() {
-        draftConfig = manager.config
-        draftToken = manager.apiToken
-        draftLoginItem = manager.loginItemEnabled
-        initializedDraft = true
-    }
-
-    private func seedInitialTestResultIfNeeded() {
-        guard testResult == nil else { return }
-        if let err = manager.remoteError {
-            let ts = Format.hms(manager.lastRemoteErrorDate ?? Date())
-            if manager.remoteHTTPStatus == 401 {
-                testResult = ConnectionTestResult(
-                    succeeded: false,
-                    httpStatus: 401,
-                    latencyMs: manager.remoteLatencyMs,
-                    title: "401 · Token 无效或已吊销",
-                    subtitle: "服务端拒绝了这个 Token，请在服务端重新生成后粘贴 · \(ts)",
-                    testedAt: manager.lastRemoteErrorDate ?? Date(),
-                    remoteStatus: nil
-                )
-            } else if manager.remoteHTTPStatus == 503 {
-                testResult = ConnectionTestResult(
-                    succeeded: false,
-                    httpStatus: 503,
-                    latencyMs: manager.remoteLatencyMs,
-                    title: "503 · 服务端未开启同步接口",
-                    subtitle: "请在服务端环境变量中配置 WX_DB_SYNC_TOKEN 后重试 · \(ts)",
-                    testedAt: manager.lastRemoteErrorDate ?? Date(),
-                    remoteStatus: nil
-                )
-            } else {
-                testResult = ConnectionTestResult(
-                    succeeded: false,
-                    httpStatus: manager.remoteHTTPStatus,
-                    latencyMs: manager.remoteLatencyMs,
-                    title: err,
-                    subtitle: "请检查网络或服务器地址 · \(ts)",
-                    testedAt: manager.lastRemoteErrorDate ?? Date(),
-                    remoteStatus: nil
-                )
-            }
-        } else if let ms = manager.remoteLatencyMs, let st = manager.remoteStatus {
-            let ts = Format.hms(manager.lastRemoteRefreshDate ?? Date())
-            testResult = ConnectionTestResult(
-                succeeded: true,
-                httpStatus: 200,
-                latencyMs: ms,
-                title: "连接成功 · \(ms) ms",
-                subtitle: "服务端同步接口已开启 · \(ts) 测试",
-                testedAt: manager.lastRemoteRefreshDate ?? Date(),
-                remoteStatus: st
-            )
+    private func flashSaved(_ group: SavedGroup) {
+        savedBadgeGroup = group
+        savedBadgeTask?.cancel()
+        savedBadgeTask = Task {
+            try? await Task.sleep(for: .seconds(1.8))
+            guard !Task.isCancelled else { return }
+            savedBadgeGroup = nil
         }
     }
 
-    private func runDraftConnectionTest() {
-        guard !isTestingDraft else { return }
-        isTestingDraft = true
-        let url = draftConfig.apiBaseURL
-        let tok = draftToken
-        Task {
-            let res = await manager.testConnection(baseURL: url, token: tok)
-            testResult = res
-            isTestingDraft = false
-        }
-    }
-
-    private func saveAndApply() {
-        guard isDirty, !isSaving else { return }
-        isSaving = true
-        let cfg = draftConfig
-        let tok = draftToken
-        let login = draftLoginItem
-        Task {
-            await manager.applyConfiguration(newConfig: cfg, newToken: tok, loginItem: login)
-            syncDraftFromManager()
-            testResult = nil
-            seedInitialTestResultIfNeeded()
-            isSaving = false
-            savedBanner = true
-        }
+    private func commitKeychainAccount() {
+        let trimmed = draftKeychainAccount.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != manager.config.account else { return }
+        manager.updateKeychainAccount(trimmed)
+        flashSaved(.src)
     }
 
     private func chooseWeChatDirectory() {
@@ -498,130 +809,111 @@ struct SettingsWindowView: View {
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
         panel.message = "选择本地微信账号目录（通常以 wxid_ 开头）"
-        if !draftConfig.wechatDir.isEmpty {
-            panel.directoryURL = URL(fileURLWithPath: draftConfig.wechatDir, isDirectory: true)
+        if !manager.config.wechatDir.isEmpty {
+            panel.directoryURL = URL(fileURLWithPath: manager.config.wechatDir, isDirectory: true)
         }
         if panel.runModal() == .OK, let url = panel.url {
-            draftConfig.wechatDir = url.path
-            if let inferred = AppConfig.inferWxid(from: url.path) {
-                draftConfig.wxid = inferred
-            }
+            let inferred = AppConfig.inferWxid(from: url.path) ?? url.lastPathComponent
+            manager.selectWeChatAccount(dir: url.path, wxid: inferred)
+            flashSaved(.src)
+        }
+    }
+
+    private func chooseSpoolDirectory() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        panel.message = "选择硬盘队列暂存目录"
+        if !manager.config.spoolDir.isEmpty {
+            panel.directoryURL = URL(fileURLWithPath: manager.config.spoolDir, isDirectory: true)
+        }
+        if panel.runModal() == .OK, let url = panel.url {
+            manager.updateSpoolDir(url.path)
+            flashSaved(.spool)
         }
     }
 }
 
-/// Native rounded-border token field with inline visibility toggle and semantic error outline.
-struct TokenInputField: View {
-    @Binding var token: String
-    @Binding var reveal: Bool
-    var isError: Bool = false
-    var width: CGFloat? = nil
+private struct PopupCapsuleLabel: View {
+    let title: String
+    let monospaced: Bool
+    @Environment(\.colorSchemeContrast) private var contrast
+    @State private var isHovered = false
 
     var body: some View {
-        HStack(spacing: 6) {
-            Group {
-                if reveal {
-                    TextField("", text: $token, prompt: Text("输入 Sync Token"))
-                        .font(.body.monospaced())
-                } else {
-                    SecureField("", text: $token, prompt: Text("输入 Sync Token"))
-                }
-            }
-            .labelsHidden()
-            .textFieldStyle(.roundedBorder)
-            .overlay {
-                if isError {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(DS.red, lineWidth: 1.5)
-                        .allowsHitTesting(false)
-                }
-            }
-
-            Button {
-                reveal.toggle()
-            } label: {
-                Image(systemName: reveal ? "eye.slash" : "eye")
-                    .font(.callout)
-            }
-            .buttonStyle(.borderless)
-            .foregroundStyle(.secondary)
-            .help(reveal ? "隐藏 Token" : "显示 Token 明文")
-            .accessibilityLabel(reveal ? "隐藏 Token" : "显示 Token 明文")
+        HStack(spacing: 4) {
+            Text(title)
+                .font(monospaced ? .system(size: 12, design: .monospaced) : .system(size: 12, weight: .medium))
+                .foregroundStyle(.primary)
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(DS.secondaryLabel)
         }
-        .frame(width: width)
+        .padding(.leading, 12)
+        .padding(.trailing, 8)
+        .frame(height: 26)
+        .background(
+            Capsule()
+                .fill(DS.buttonFill)
+                .overlay {
+                    if isHovered {
+                        Capsule().fill(DS.hoverOverlay)
+                    }
+                }
+        )
+        .overlay {
+            if contrast == .increased {
+                Capsule().strokeBorder(DS.fieldBorder, lineWidth: 1)
+            }
+        }
+        .contentShape(Capsule())
+        .onHover { isHovered = $0 }
     }
 }
 
-/// Pure, testable diff calculator for Settings draft dirty state and footer summary copy.
-struct SettingsDraftDiff: Equatable, Sendable {
-    let savedConfig: AppConfig
-    let savedToken: String
-    let savedLoginItem: Bool
-    let draftConfig: AppConfig
-    let draftToken: String
-    let draftLoginItem: Bool
-    let initialized: Bool
-    let savedBanner: Bool
+/// Configures the native `Settings` `NSWindow` for a seamless titlebar (eliminating classic
+/// toolbar separation seams) and clears unexpected initial auto-focus on first appear.
+private struct SettingsWindowChromeConfigurator: NSViewRepresentable {
+    let title: String
 
-    var pendingChanges: [String] {
-        var changes: [String] = []
-        if draftConfig.apiBaseURL != savedConfig.apiBaseURL {
-            changes.append("服务器地址")
-        }
-        if draftToken != savedToken {
-            changes.append("Sync Token")
-        }
-        if draftLoginItem != savedLoginItem {
-            changes.append("开机自启 \(savedLoginItem ? "开" : "关") → \(draftLoginItem ? "开" : "关")")
-        }
-        if draftConfig.autoSyncEnabled != savedConfig.autoSyncEnabled {
-            changes.append("定期兜底同步 \(savedConfig.autoSyncEnabled ? "开" : "关") → \(draftConfig.autoSyncEnabled ? "开" : "关")")
-        }
-        if draftConfig.syncIntervalSeconds != savedConfig.syncIntervalSeconds {
-            changes.append("同步间隔 \(Format.intervalLabel(savedConfig.syncIntervalSeconds)) → \(Format.intervalLabel(draftConfig.syncIntervalSeconds))")
-        }
-        if draftConfig.realtimeEnabled != savedConfig.realtimeEnabled {
-            changes.append("纯内存实时采集 \(savedConfig.realtimeEnabled ? "开" : "关") → \(draftConfig.realtimeEnabled ? "开" : "关")")
-        }
-        if draftConfig.maxMemorySpoolMiB != savedConfig.maxMemorySpoolMiB {
-            changes.append("内存缓冲上限 \(savedConfig.maxMemorySpoolMiB) MiB → \(draftConfig.maxMemorySpoolMiB) MiB")
-        }
-        if draftConfig.spillAfterSeconds != savedConfig.spillAfterSeconds {
-            changes.append("断网溢写落盘阈值 \(Format.intervalLabel(savedConfig.spillAfterSeconds)) → \(Format.intervalLabel(draftConfig.spillAfterSeconds))")
-        }
-        if draftConfig.flushIntervalSeconds != savedConfig.flushIntervalSeconds {
-            changes.append("正常攒批推送间隔 \(Format.intervalLabel(savedConfig.flushIntervalSeconds)) → \(Format.intervalLabel(draftConfig.flushIntervalSeconds))")
-        }
-        if draftConfig.wechatDir != savedConfig.wechatDir {
-            changes.append("微信账号目录")
-        }
-        if draftConfig.wxid != savedConfig.wxid {
-            changes.append("WXID")
-        }
-        if draftConfig.account != savedConfig.account {
-            changes.append("解密钥匙串账户名")
-        }
-        if draftConfig.spoolDir != savedConfig.spoolDir {
-            changes.append("Spool 暂存目录")
-        }
-        return changes
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        apply(to: view, coordinator: context.coordinator)
+        return view
     }
 
-    var isDirty: Bool {
-        initialized && !pendingChanges.isEmpty
+    func updateNSView(_ nsView: NSView, context: Context) {
+        apply(to: nsView, coordinator: context.coordinator)
     }
 
-    var footerStatusText: String {
-        if isDirty {
-            let list = pendingChanges
-            if list.count == 1, let first = list.first {
-                return "1 项更改未保存：\(first)"
+    private func apply(to view: NSView, coordinator: Coordinator) {
+        DispatchQueue.main.async {
+            guard let window = view.window else { return }
+            window.title = title
+            window.titleVisibility = .hidden
+            window.titlebarAppearsTransparent = true
+            window.titlebarSeparatorStyle = .none
+            window.toolbar = nil
+            window.styleMask.insert(.fullSizeContentView)
+            window.backgroundColor = NSColor(named: NSColor.Name("WxWindow")) ?? NSColor(DS.window)
+            window.isMovableByWindowBackground = true
+            window.standardWindowButton(.miniaturizeButton)?.isEnabled = false
+            window.standardWindowButton(.zoomButton)?.isEnabled = false
+            if !coordinator.clearedInitialFocus {
+                coordinator.clearedInitialFocus = true
+                window.initialFirstResponder = nil
+                DispatchQueue.main.async {
+                    window.makeFirstResponder(nil)
+                }
             }
-            return "\(list.count) 项更改未保存：\(list.prefix(2).joined(separator: "、"))"
         }
-        if savedBanner {
-            return "已保存并应用 · 连接与监听状态已刷新"
-        }
-        return "当前配置已生效"
+    }
+
+    final class Coordinator {
+        var clearedInitialFocus = false
     }
 }

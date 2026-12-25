@@ -2,6 +2,13 @@ import Foundation
 import OSLog
 import Security
 
+/// Discovered local WeChat account directory inside `xwechat_files`.
+struct DiscoveredWeChatAccount: Identifiable, Equatable, Sendable {
+    let dir: String
+    let wxid: String
+    var id: String { dir }
+}
+
 /// Persisted non-secret collector & remote settings stored in `gui-config.json`.
 struct AppConfig: Codable, Equatable, Sendable {
     var apiBaseURL: String
@@ -12,6 +19,7 @@ struct AppConfig: Codable, Equatable, Sendable {
     var syncIntervalSeconds: Int
     var autoSyncEnabled: Bool
     var realtimeEnabled: Bool
+    var pureMemoryMode: Bool
     var maxMemorySpoolMiB: Int
     var spillAfterSeconds: Int
     var flushIntervalSeconds: Int
@@ -19,7 +27,7 @@ struct AppConfig: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case apiBaseURL, wechatDir, wxid, account, spoolDir
         case syncIntervalSeconds, autoSyncEnabled
-        case realtimeEnabled, maxMemorySpoolMiB, spillAfterSeconds, flushIntervalSeconds
+        case realtimeEnabled, pureMemoryMode, maxMemorySpoolMiB, spillAfterSeconds, flushIntervalSeconds
     }
 
     init(
@@ -31,6 +39,7 @@ struct AppConfig: Codable, Equatable, Sendable {
         syncIntervalSeconds: Int,
         autoSyncEnabled: Bool,
         realtimeEnabled: Bool = true,
+        pureMemoryMode: Bool = true,
         maxMemorySpoolMiB: Int = 64,
         spillAfterSeconds: Int = 60,
         flushIntervalSeconds: Int = 5
@@ -43,6 +52,7 @@ struct AppConfig: Codable, Equatable, Sendable {
         self.syncIntervalSeconds = syncIntervalSeconds
         self.autoSyncEnabled = autoSyncEnabled
         self.realtimeEnabled = realtimeEnabled
+        self.pureMemoryMode = pureMemoryMode
         self.maxMemorySpoolMiB = maxMemorySpoolMiB
         self.spillAfterSeconds = spillAfterSeconds
         self.flushIntervalSeconds = flushIntervalSeconds
@@ -59,9 +69,20 @@ struct AppConfig: Codable, Equatable, Sendable {
         syncIntervalSeconds = try c.decodeIfPresent(Int.self, forKey: .syncIntervalSeconds) ?? d.syncIntervalSeconds
         autoSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoSyncEnabled) ?? d.autoSyncEnabled
         realtimeEnabled = try c.decodeIfPresent(Bool.self, forKey: .realtimeEnabled) ?? true
+        pureMemoryMode = try c.decodeIfPresent(Bool.self, forKey: .pureMemoryMode) ?? true
         maxMemorySpoolMiB = try c.decodeIfPresent(Int.self, forKey: .maxMemorySpoolMiB) ?? 64
         spillAfterSeconds = try c.decodeIfPresent(Int.self, forKey: .spillAfterSeconds) ?? 60
         flushIntervalSeconds = try c.decodeIfPresent(Int.self, forKey: .flushIntervalSeconds) ?? 5
+    }
+
+    static var defaultSpoolDirPath: String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return "\(home)/Library/Application Support/WxDbSync/spool"
+    }
+
+    static var documentsSpoolDirPath: String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return "\(home)/Documents/WxDbSync"
     }
 
     static func defaultConfig() -> AppConfig {
@@ -69,29 +90,39 @@ struct AppConfig: Codable, Equatable, Sendable {
         let env = ProcessInfo.processInfo.environment
         let detected = discoverWeChatAccount(home: home)
         return AppConfig(
-            apiBaseURL: env["WX_DB_SERVER_URL"] ?? "http://127.0.0.1:8787",
+            apiBaseURL: env["WX_DB_SERVER_URL"] ?? "",
             wechatDir: env["WX_DB_WECHAT_DIR"] ?? detected.dir,
             wxid: env["WX_DB_WXID"] ?? detected.wxid,
             account: env["WX_DB_ACCOUNT"] ?? "personal",
-            spoolDir: env["WX_DB_SPOOL_DIR"] ?? "\(home)/Library/Application Support/wx-db",
-            syncIntervalSeconds: 1800,
+            spoolDir: env["WX_DB_SPOOL_DIR"] ?? defaultSpoolDirPath,
+            syncIntervalSeconds: 600,
             autoSyncEnabled: true,
             realtimeEnabled: true,
+            pureMemoryMode: true,
             maxMemorySpoolMiB: 64,
             spillAfterSeconds: 60,
             flushIntervalSeconds: 5
         )
     }
 
-    static func discoverWeChatAccount(home: String) -> (dir: String, wxid: String) {
+    static func discoverWeChatAccounts(home: String) -> [DiscoveredWeChatAccount] {
         let base = "\(home)/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files"
-        if let items = try? FileManager.default.contentsOfDirectory(atPath: base) {
-            for name in items.sorted() where name.hasPrefix("wxid_") {
+        guard let items = try? FileManager.default.contentsOfDirectory(atPath: base) else {
+            return []
+        }
+        return items.sorted()
+            .filter { $0.hasPrefix("wxid_") }
+            .map { name in
                 let full = "\(base)/\(name)"
                 let parts = name.split(separator: "_")
                 let wxid = parts.count >= 2 ? "\(parts[0])_\(parts[1])" : name
-                return (full, wxid)
+                return DiscoveredWeChatAccount(dir: full, wxid: wxid)
             }
+    }
+
+    static func discoverWeChatAccount(home: String) -> (dir: String, wxid: String) {
+        if let first = discoverWeChatAccounts(home: home).first {
+            return (first.dir, first.wxid)
         }
         return ("", "")
     }
@@ -101,6 +132,26 @@ struct AppConfig: Codable, Equatable, Sendable {
         guard name.hasPrefix("wxid_") else { return nil }
         let parts = name.split(separator: "_")
         return parts.count >= 2 ? "\(parts[0])_\(parts[1])" : name
+    }
+
+    static func isValidServerURL(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains(where: \.isWhitespace),
+              let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host,
+              !host.isEmpty
+        else {
+            return false
+        }
+        if scheme == "https" {
+            return host.contains(".") || host == "localhost"
+        }
+        if scheme == "http" {
+            return host == "127.0.0.1" || host == "localhost" || host == "::1"
+        }
+        return false
     }
 
     static var configFileURL: URL {
@@ -139,7 +190,11 @@ struct AppConfig: Codable, Equatable, Sendable {
     }
 
     var serverHostDisplay: String {
-        let trimmed = apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        Self.hostDisplay(for: apiBaseURL)
+    }
+
+    static func hostDisplay(for rawURL: String) -> String {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "未配置服务器" }
         if let url = URL(string: trimmed), let host = url.host, !host.isEmpty {
             if let port = url.port {
@@ -148,6 +203,20 @@ struct AppConfig: Codable, Equatable, Sendable {
             return host
         }
         return trimmed
+    }
+
+    var spoolDisplayName: String {
+        let normalized = URL(fileURLWithPath: spoolDir).standardizedFileURL.path
+        let defaultNorm = URL(fileURLWithPath: Self.defaultSpoolDirPath).standardizedFileURL.path
+        let docsNorm = URL(fileURLWithPath: Self.documentsSpoolDirPath).standardizedFileURL.path
+        if normalized == defaultNorm {
+            return "默认位置"
+        }
+        if normalized == docsNorm {
+            return "文稿 / WxDbSync"
+        }
+        let last = URL(fileURLWithPath: normalized).lastPathComponent
+        return last.isEmpty ? normalized : last
     }
 }
 
@@ -344,6 +413,10 @@ struct PendingUpgradeItem: Decodable, Identifiable, Equatable, Sendable {
         role.lowercased().contains("video")
     }
 
+    var isImage: Bool {
+        role.lowercased().contains("image")
+    }
+
     var roleDisplay: String {
         switch role.lowercased() {
         case let r where r.contains("video"): "视频"
@@ -413,28 +486,121 @@ enum SyncPhase: Equatable, Sendable {
     case syncing
     case succeeded
     case failed(String)
-
-    var label: String {
-        switch self {
-        case .idle: "待命"
-        case .syncing: "正在同步…"
-        case .succeeded: "已同步"
-        case .failed: "同步异常"
-        }
-    }
 }
 
-enum SyncTrigger: String, Equatable, Sendable {
+enum SyncKind: String, Equatable, Sendable {
     case manual = "手动"
     case scheduled = "定期"
     case startup = "启动"
     case wake = "唤醒"
+    case backfill = "补传"
+    case initial = "首次"
+    case recovery = "恢复"
+
+    var liveTitle: String {
+        switch self {
+        case .backfill: "补传积压数据"
+        default: "\(rawValue)同步"
+        }
+    }
+}
+
+typealias SyncTrigger = SyncKind
+
+enum SyncStepStage: Int, CaseIterable, Equatable, Sendable {
+    case cursor = 0
+    case extract = 1
+    case media = 2
+    case ack = 3
+
+    func title(isBackfill: Bool) -> String {
+        switch self {
+        case .cursor: isBackfill ? "连接服务器" : "读取游标"
+        case .extract: isBackfill ? "补传批次" : "提取变更"
+        case .media: "上传媒体"
+        case .ack: "送达确认"
+        }
+    }
+}
+
+struct SyncProgress: Equatable, Sendable {
+    let kind: SyncKind
+    let startedAt: Date
+    let step: SyncStepStage?
+    let fraction: Double?
+    let completedRecords: Int
+    let totalRecords: Int
+    let completedMedia: Int
+    let totalMedia: Int
+    let completedBatches: Int
+    let totalBatches: Int
+
+    init(
+        kind: SyncKind,
+        startedAt: Date,
+        step: SyncStepStage? = nil,
+        fraction: Double? = nil,
+        completedRecords: Int = 0,
+        totalRecords: Int = 0,
+        completedMedia: Int = 0,
+        totalMedia: Int = 0,
+        completedBatches: Int = 0,
+        totalBatches: Int = 0
+    ) {
+        self.kind = kind
+        self.startedAt = startedAt
+        self.step = step
+        self.fraction = fraction
+        self.completedRecords = completedRecords
+        self.totalRecords = totalRecords
+        self.completedMedia = completedMedia
+        self.totalMedia = totalMedia
+        self.completedBatches = completedBatches
+        self.totalBatches = totalBatches
+    }
+
+    var isBackfill: Bool { kind == .backfill }
+    var isInitial: Bool { kind == .initial }
+
+    var percent: Int? {
+        guard let fraction else { return nil }
+        return min(99, max(0, Int(floor(fraction * 100))))
+    }
+
+    func stepNote(for stage: SyncStepStage, trackedTables: Int) -> String {
+        let currentIndex = step?.rawValue ?? -1
+        switch stage {
+        case .cursor:
+            return isBackfill ? "已恢复" : "\(trackedTables) 张表"
+        case .extract:
+            if isBackfill {
+                return "\(completedBatches) / \(totalBatches) 批"
+            }
+            return "\(Format.int(completedRecords)) / \(Format.int(totalRecords)) 条"
+        case .media:
+            if currentIndex > 1 {
+                return "\(Format.int(completedMedia)) / \(Format.int(totalMedia)) 个"
+            }
+            return "\(Format.int(totalMedia)) 个"
+        case .ack:
+            return currentIndex > 2 ? "等待回执" : ""
+        }
+    }
+
+    func activeSubtitle(trackedTables: Int) -> String {
+        if let step {
+            let name = step.title(isBackfill: isBackfill)
+            let note = stepNote(for: step, trackedTables: trackedTables)
+            return note.isEmpty ? name : "\(name)，\(note)"
+        }
+        return "\(kind.rawValue)触发，\(Format.hms(startedAt)) 开始"
+    }
 }
 
 struct SyncHistoryEntry: Identifiable, Equatable, Sendable {
     let id = UUID()
     let timestamp: Date
-    let trigger: SyncTrigger
+    let trigger: SyncKind
     let durationSeconds: Double
     let recordsExtracted: Int
     let blobsStaged: Int
@@ -442,39 +608,60 @@ struct SyncHistoryEntry: Identifiable, Equatable, Sendable {
     let success: Bool
     let summary: String
     let isNoChange: Bool
+    let failureDetail: String?
+
+    init(
+        timestamp: Date,
+        trigger: SyncKind,
+        durationSeconds: Double,
+        recordsExtracted: Int,
+        blobsStaged: Int,
+        batchesDelivered: Int,
+        success: Bool,
+        summary: String,
+        isNoChange: Bool,
+        failureDetail: String? = nil
+    ) {
+        self.timestamp = timestamp
+        self.trigger = trigger
+        self.durationSeconds = durationSeconds
+        self.recordsExtracted = recordsExtracted
+        self.blobsStaged = blobsStaged
+        self.batchesDelivered = batchesDelivered
+        self.success = success
+        self.summary = summary
+        self.isNoChange = isNoChange
+        self.failureDetail = failureDetail
+    }
 }
 
-enum SetupReason: Equatable, Sendable {
-    case missingFullDiskAccess
-    case missingServer
-    case missingWeChatAccount
+enum SetupNeed: Equatable, Sendable {
+    case diskAccess
+    case server
+    case wechatAccount
 
-    var shortDescription: String {
+    var subtitle: String {
         switch self {
-        case .missingFullDiskAccess: "缺少完全磁盘访问权限"
-        case .missingServer: "尚未配置归档服务器"
-        case .missingWeChatAccount: "未检测到本地微信账号目录"
+        case .diskAccess: "还没有完全磁盘访问权限"
+        case .server: "还没有连接归档服务器"
+        case .wechatAccount: "没有找到本机微信账号"
         }
     }
 }
 
-struct SyncProgress: Equatable, Sendable {
-    let trigger: SyncTrigger
-    let startedAt: Date
-    let recordsExtracted: Int
-    let pendingBlobs: Int
-    let deliveredBatches: Int
-}
-
-enum AppHealth: Equatable, Sendable {
-    case setupRequired(reason: SetupReason)
+/// Unified global state model driving the menu bar icon, panel, status header, flow band, and badges.
+/// Priority order (top to bottom): setup > syncing > offline > authError / serviceUnavailable > paused > healthy.
+enum AppStatus: Equatable, Sendable {
+    case setup(SetupNeed)
+    case syncing(SyncProgress)
+    case offline(since: Date, batches: Int)
+    case authError
+    case serviceUnavailable
+    case paused
     case healthy
-    case syncing(progress: SyncProgress)
-    case offline(since: Date, reason: String)
-    case authError(code: Int, timestamp: Date?, message: String)
 
-    var isAuthError: Bool {
-        if case .authError = self { return true }
+    var isSetup: Bool {
+        if case .setup = self { return true }
         return false
     }
 
@@ -483,9 +670,53 @@ enum AppHealth: Equatable, Sendable {
         return false
     }
 
-    var isSetupRequired: Bool {
-        if case .setupRequired = self { return true }
+    var isOffline: Bool {
+        if case .offline = self { return true }
         return false
+    }
+
+    var isAuthError: Bool {
+        if case .authError = self { return true }
+        return false
+    }
+
+    var isServiceUnavailable: Bool {
+        if case .serviceUnavailable = self { return true }
+        return false
+    }
+
+    var isServerRejected: Bool {
+        isAuthError || isServiceUnavailable
+    }
+
+    var isPaused: Bool {
+        if case .paused = self { return true }
+        return false
+    }
+
+    var title: String {
+        switch self {
+        case .setup:
+            "需要完成设置"
+        case .syncing(let progress):
+            if progress.isInitial {
+                "正在首次同步"
+            } else if progress.isBackfill {
+                "正在补传"
+            } else {
+                "正在同步"
+            }
+        case .offline:
+            "服务器不可达"
+        case .authError:
+            "Sync Token 无效"
+        case .serviceUnavailable:
+            "同步接口未开启"
+        case .paused:
+            "实时监听已关闭"
+        case .healthy:
+            "同步运行正常"
+        }
     }
 }
 
@@ -503,6 +734,11 @@ struct LogEntry: Identifiable, Equatable, Sendable {
     let message: String
 }
 
+enum DiagnosticsLogFilter: Hashable, Sendable {
+    case all
+    case errorsOnly
+}
+
 struct ConnectionTestResult: Equatable, Sendable {
     let succeeded: Bool
     let httpStatus: Int?
@@ -511,6 +747,103 @@ struct ConnectionTestResult: Equatable, Sendable {
     let subtitle: String
     let testedAt: Date
     let remoteStatus: RemoteStatus?
+}
+
+enum ServerVerificationOutcome: Equatable, Sendable {
+    case verifying(host: String)
+    case testOK(latencyMs: Int)
+    case saved
+    case unauthorized401
+    case unavailable503
+    case timeout
+    case badURL
+
+    var isRunning: Bool {
+        if case .verifying = self { return true }
+        return false
+    }
+
+    var isSuccess: Bool {
+        switch self {
+        case .testOK, .saved: true
+        default: false
+        }
+    }
+
+    var isFailure: Bool {
+        switch self {
+        case .unauthorized401, .unavailable503, .timeout, .badURL: true
+        default: false
+        }
+    }
+
+    var canForceSave: Bool {
+        switch self {
+        case .unauthorized401, .unavailable503, .timeout: true
+        default: false
+        }
+    }
+
+    var highlightsURL: Bool {
+        switch self {
+        case .timeout, .badURL: true
+        default: false
+        }
+    }
+
+    var highlightsToken: Bool {
+        switch self {
+        case .unauthorized401, .unavailable503: true
+        default: false
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .verifying: "正在验证"
+        case .testOK(let ms): "连接成功，\(ms) ms"
+        case .saved: "已保存并生效"
+        case .unauthorized401: "401，Token 无效"
+        case .unavailable503: "503，同步接口未开启"
+        case .timeout: "连接超时"
+        case .badURL: "地址格式不对"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .verifying(let host): host
+        case .testOK: "同步接口已开启"
+        case .saved: "连接与监听已刷新"
+        case .unauthorized401: "在服务器重新生成，再粘贴到这里"
+        case .unavailable503: "在服务器配置 WX_DB_SYNC_TOKEN 后重试"
+        case .timeout: "检查网络，或确认地址是否正确"
+        case .badURL: "需要以 https:// 开头"
+        }
+    }
+
+    var onboardingErrorNote: String? {
+        switch self {
+        case .unauthorized401: "Token 无效。请在服务器重新生成，再粘贴到这里。"
+        case .unavailable503: "服务器未开启同步接口（503）。请先在服务器开启后再试。"
+        case .timeout: "连接超时。检查网络，或确认地址是否正确。"
+        case .badURL: "地址需要以 https:// 开头。"
+        case .verifying, .testOK, .saved: nil
+        }
+    }
+
+    static func from(connectionResult: ConnectionTestResult) -> ServerVerificationOutcome {
+        if connectionResult.succeeded {
+            return .testOK(latencyMs: connectionResult.latencyMs ?? 0)
+        }
+        if connectionResult.httpStatus == 401 {
+            return .unauthorized401
+        }
+        if connectionResult.httpStatus == 503 {
+            return .unavailable503
+        }
+        return .timeout
+    }
 }
 
 enum SidebarSection: String, CaseIterable, Identifiable {

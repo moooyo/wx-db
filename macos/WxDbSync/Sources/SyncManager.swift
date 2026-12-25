@@ -16,16 +16,25 @@ final class SyncManager {
     var lastRemoteRefreshDate: Date?
     var lastRemoteErrorDate: Date?
     var lastSuccessfulPushDate: Date?
+    var lastConnectionCheckDate: Date?
     var isTestingAPI: Bool = false
+    var isCheckingConnection: Bool = false
+    var connectionRunningStep: Int?
 
     var queue: SpoolQueueSnapshot = SpoolQueueSnapshot()
     var phase: SyncPhase = .idle
     var isSyncing: Bool = false
-    var activeSyncTrigger: SyncTrigger = .manual
+    var activeSyncTrigger: SyncKind = .manual
     var activeSyncStartedAt: Date?
+    var activeSyncProgress: SyncProgress?
     var lastSyncDate: Date?
+    var lastSyncRecordCount: Int?
     var nextSyncDate: Date?
     var offlineSince: Date?
+    var lastSpillDate: Date?
+    var syncDoneFlash: Bool = false
+    var isRetryingSync: Bool = false
+    var retryFailedBanner: Bool = false
 
     var hasFullDiskAccess: Bool = false
     var lastPermissionCheckDate: Date?
@@ -33,9 +42,11 @@ final class SyncManager {
     var doctorReport: DoctorReport?
     var doctorError: String?
     var isRunningDoctor: Bool = false
+    var doctorRunningStep: Int?
     var lastDoctorDate: Date?
     var lastDoctorDuration: Double?
     var wechatVersion: String?
+    var discoveredAccounts: [DiscoveredWeChatAccount] = []
 
     var logEntries: [LogEntry] = []
     var history: [SyncHistoryEntry] = []
@@ -53,21 +64,28 @@ final class SyncManager {
     var realtimeCatchupSyncs: UInt64 = 0
     var realtimeLastCatchupDate: Date?
     var realtimeCatchupError: String?
+    var directPushPulseActive: Bool = false
 
     // UI navigation coordination across scenes
     var selectedSection: SidebarSection = .overview
     var selectedSettingsTab: SettingsTab = .sync
+    var diagnosticsLogFilter: DiagnosticsLogFilter = .all
     var onboardingDismissed: Bool = false
 
     let backend: any CollectorBackend
     let wechatKeyLoader: @Sendable (String) -> String?
+    let permissionProbe: (@Sendable (String) -> Bool)?
     private let queueReader = QueueStateReader()
     var scheduledSyncTask: Task<Void, Never>?
+    var syncDoneFlashTask: Task<Void, Never>?
+    var retryBannerTask: Task<Void, Never>?
+    var directPulseTask: Task<Void, Never>?
     var activeWatcher: (any CollectorWatcherHandle)?
     var watchGeneration: UInt64 = 0
     var watchStartTask: Task<Void, Never>?
     var watchRestartTask: Task<Void, Never>?
     var stoppingWatcherTask: Task<Void, Never>?
+    var consecutiveWatcherExits: Int = 0
     var isTerminating: Bool = false
     var lastStatusRefreshDate: Date = .distantPast
     var lastCatchupSyncMs: Int64 = 0
@@ -77,9 +95,11 @@ final class SyncManager {
     init(
         skipAutoStart: Bool = false,
         backend: any CollectorBackend = makeDefaultCollectorBackend(),
-        wechatKeyLoader: (@Sendable (String) -> String?)? = nil
+        wechatKeyLoader: (@Sendable (String) -> String?)? = nil,
+        permissionProbe: (@Sendable (String) -> Bool)? = nil
     ) {
         self.backend = backend
+        self.permissionProbe = permissionProbe
         if let wechatKeyLoader {
             self.wechatKeyLoader = wechatKeyLoader
         } else if skipAutoStart {
@@ -102,9 +122,8 @@ final class SyncManager {
         refreshPermissions()
         refreshQueue()
 
-        let versionSuffix = wechatVersion.map { " · 微信 \($0)" } ?? ""
-        let wxidSuffix = cfg.wxid.isEmpty ? "" : " · \(cfg.wxid)"
-        appendLog("WxDbSync 已启动\(versionSuffix)\(wxidSuffix)", level: .info, module: "app")
+        let versionSuffix = wechatVersion.map { "，微信 \($0)" } ?? ""
+        appendLog("WxDbSync 已启动\(versionSuffix)", level: .info, module: "app")
 
         registerLifecycleObservers()
 
@@ -173,55 +192,56 @@ final class SyncManager {
         }
     }
 
-    // MARK: - Derived Global State
+    // MARK: - Unified Global State (HANDOFF §3 & §9)
+
+    var setupNeed: SetupNeed? {
+        if !hasFullDiskAccess {
+            return .diskAccess
+        }
+        let serverURL = config.apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if serverURL.isEmpty
+            || (!hasSavedConfigFile && apiToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && remoteStatus == nil)
+        {
+            return .server
+        }
+        if config.wechatDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || config.wxid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            return .wechatAccount
+        }
+        return nil
+    }
 
     var needsInitialSetup: Bool {
-        if !hasFullDiskAccess { return true }
-        let serverURL = config.apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let wechatDir = config.wechatDir.trimmingCharacters(in: .whitespacesAndNewlines)
-        let wxid = config.wxid.trimmingCharacters(in: .whitespacesAndNewlines)
-        if serverURL.isEmpty || wechatDir.isEmpty || wxid.isEmpty {
-            return true
-        }
-        if !hasSavedConfigFile && apiToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && remoteStatus == nil {
-            return true
-        }
-        return false
+        setupNeed != nil
     }
 
     var shouldPresentOnboardingOnLaunch: Bool {
         needsInitialSetup && !onboardingDismissed
     }
 
-    var appHealth: AppHealth {
+    var appStatus: AppStatus {
+        if let need = setupNeed {
+            return .setup(need)
+        }
         if isSyncing {
-            let progress = SyncProgress(
-                trigger: activeSyncTrigger,
-                startedAt: activeSyncStartedAt ?? Date(),
-                recordsExtracted: realtimeSpool?.pending_records ?? 0,
-                pendingBlobs: realtimeSpool?.pending_blobs ?? queue.stagedFileCount,
-                deliveredBatches: 0
+            let progress = activeSyncProgress ?? SyncProgress(
+                kind: activeSyncTrigger,
+                startedAt: activeSyncStartedAt ?? Date()
             )
-            return .syncing(progress: progress)
+            return .syncing(progress)
         }
-        if !hasFullDiskAccess {
-            return .setupRequired(reason: .missingFullDiskAccess)
-        }
-        let serverURL = config.apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if serverURL.isEmpty || (!hasSavedConfigFile && apiToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && remoteStatus == nil) {
-            return .setupRequired(reason: .missingServer)
-        }
-        if config.wechatDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || config.wxid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        {
-            return .setupRequired(reason: .missingWeChatAccount)
+        if detectedOfflineReason != nil {
+            return .offline(
+                since: offlineSince ?? lastRemoteErrorDate ?? Date(),
+                batches: remainingBatchCount
+            )
         }
         if let code = detectedAuthErrorCode {
-            let msg = remoteError ?? realtimeError ?? phaseErrorText ?? "HTTP \(code)"
-            return .authError(code: code, timestamp: lastRemoteErrorDate, message: msg)
+            return code == 503 ? .serviceUnavailable : .authError
         }
-        if let offlineReason = detectedOfflineReason {
-            return .offline(since: offlineSince ?? lastRemoteErrorDate ?? Date(), reason: offlineReason)
+        if !config.realtimeEnabled {
+            return .paused
         }
         return .healthy
     }
@@ -234,13 +254,13 @@ final class SyncManager {
     static func detectAuthErrorCode(in text: String) -> Int? {
         let lower = text.lowercased()
         if lower.range(of: #"\b(?:http|status)\s*[:=]?\s*401\b"#, options: .regularExpression) != nil
-            || lower.range(of: #"\b401\s+(?:unauthorized|·)"#, options: .regularExpression) != nil
+            || lower.range(of: #"\b401\s+(?:unauthorized|·|，)"#, options: .regularExpression) != nil
             || lower.contains("unauthorized")
         {
             return 401
         }
         if lower.range(of: #"\b(?:http|status)\s*[:=]?\s*503\b"#, options: .regularExpression) != nil
-            || lower.range(of: #"\b503\s+(?:service unavailable|·)"#, options: .regularExpression) != nil
+            || lower.range(of: #"\b503\s+(?:service unavailable|·|，)"#, options: .regularExpression) != nil
             || lower.contains("service unavailable")
         {
             return 503
@@ -265,10 +285,12 @@ final class SyncManager {
             || lower.contains("error sending request")
             || text.contains("超时")
             || text.contains("无法连接")
+            || text.contains("连接失败")
+            || text.contains("不可达")
             || text.contains("网络")
     }
 
-    private var detectedAuthErrorCode: Int? {
+    var detectedAuthErrorCode: Int? {
         if let code = remoteHTTPStatus, code == 401 || code == 503 {
             return code
         }
@@ -281,9 +303,9 @@ final class SyncManager {
         return nil
     }
 
-    private var detectedOfflineReason: String? {
+    var detectedOfflineReason: String? {
         for raw in [remoteError, realtimeError, realtimeSpool?.last_error, phaseErrorText] {
-            if let err = raw, !err.isEmpty {
+            if let err = raw, !err.isEmpty, Self.detectAuthErrorCode(in: err) == nil {
                 return summarizeOfflineReason(err)
             }
         }
@@ -304,6 +326,8 @@ final class SyncManager {
         return String(raw.prefix(48))
     }
 
+    // MARK: - Derived Counters & Badges
+
     var doctorFailureCount: Int {
         if doctorError != nil { return 1 }
         guard let doc = doctorReport else { return 0 }
@@ -318,11 +342,36 @@ final class SyncManager {
     }
 
     var diagnosticsBadgeCount: Int {
-        doctorFailureCount + (appHealth.isAuthError ? 1 : 0)
+        let doctorCount = isRunningDoctor ? 0 : doctorFailureCount
+        return doctorCount + (appStatus.isServerRejected ? 1 : 0)
+    }
+
+    var completedBackfillBatches: Int {
+        if isSyncing, let progress = activeSyncProgress, progress.isBackfill {
+            return progress.completedBatches
+        }
+        return 0
+    }
+
+    var remainingOutboxBatches: [OutboxBatchFile] {
+        let drop = min(queue.outboxBatches.count, max(0, completedBackfillBatches))
+        return Array(queue.outboxBatches.dropFirst(drop))
+    }
+
+    var remainingBatchCount: Int {
+        remainingOutboxBatches.count
     }
 
     var queueBadgeCount: Int {
-        queue.outboxBatches.count
+        remainingBatchCount
+    }
+
+    var totalWatchedShards: Int {
+        realtimeMessageShards + realtimeMediaShards
+    }
+
+    var trackedTableCount: Int {
+        queue.cursorCount
     }
 
     var nextCatchupDate: Date? {
@@ -333,15 +382,6 @@ final class SyncManager {
             return base.addingTimeInterval(TimeInterval(max(30, config.syncIntervalSeconds)))
         }
         return nil
-    }
-
-    var maskedTokenDisplay: String {
-        let tok = apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !tok.isEmpty else { return "未设置" }
-        if tok.count <= 8 {
-            return String(repeating: "•", count: tok.count)
-        }
-        return "\(tok.prefix(4))••••••••\(tok.suffix(4))"
     }
 
     var memoryUsedBytes: Int64 {
@@ -361,25 +401,99 @@ final class SyncManager {
     }
 
     var hasBacklog: Bool {
-        queue.outboxBatches.count > 0
+        remainingBatchCount > 0
             || (realtimeSpool?.has_disk_spillover ?? false)
             || (realtimeSpool?.pending_records ?? 0) > 0
             || (realtimeSpool?.pending_blobs ?? 0) > 0
     }
 
-    // MARK: - Configuration & Controls
+    var lastDiskSpillTime: Date? {
+        if let explicit = lastSpillDate {
+            return explicit
+        }
+        return queue.outboxBatches.map(\.modified).max()
+    }
 
-    func saveConfiguration() {
+    var remainingDiskBytes: Int64 {
+        remainingOutboxBatches.reduce(0) { $0 + $1.bytes } + queue.stagedTotalBytes
+    }
+
+    func mainHeaderSubtitle(now: Date = Date()) -> String {
+        if retryFailedBanner {
+            switch appStatus {
+            case .offline:
+                return "刚刚重试仍无法连接，联网后会自动补传"
+            case .authError:
+                return "刚刚重试仍返回 401，请更新 Token"
+            case .serviceUnavailable:
+                return "刚刚重试仍返回 503，请先在服务器开启同步接口"
+            default:
+                break
+            }
+        }
+
+        switch appStatus {
+        case .setup(let need):
+            return need.subtitle
+        case .syncing(let progress):
+            return progress.activeSubtitle(trackedTables: trackedTableCount)
+        case .offline(let since, let batches):
+            let storage = batches > 0 ? "数据暂存在硬盘" : "数据暂存在内存"
+            return "已离线 \(Format.span(since: since, now: now))，\(storage)，联网后自动补传"
+        case .authError:
+            return "服务器返回 401，推送已暂停；本地采集不受影响"
+        case .serviceUnavailable:
+            return "服务器返回 503，推送已暂停；本地采集不受影响"
+        case .paused:
+            if config.autoSyncEnabled {
+                return "每 \(Format.intervalLabel(config.syncIntervalSeconds))同步一次，撤回的消息无法留存"
+            }
+            return "自动同步已全部关闭，只能手动同步"
+        case .healthy:
+            guard let last = lastSyncDate else {
+                return "等待首次同步"
+            }
+            let elapsed = max(0, Int(now.timeIntervalSince(last)))
+            if elapsed < 60 {
+                if let count = lastSyncRecordCount, count > 0 {
+                    return "上次同步：刚刚，\(Format.int(count)) 条记录"
+                }
+                return "上次同步：刚刚"
+            }
+            return "上次同步 \(Format.relativeAgo(last, now: now))"
+        }
+    }
+
+    func panelShortSubtitle(now: Date = Date()) -> String {
+        switch appStatus {
+        case .offline(let since, _):
+            return "已离线 \(Format.span(since: since, now: now))"
+        case .authError, .serviceUnavailable:
+            return "推送已暂停，数据已暂存"
+        case .paused:
+            if config.autoSyncEnabled {
+                return "每 \(Format.intervalLabel(config.syncIntervalSeconds))同步一次"
+            }
+            return "只能手动同步"
+        case .setup, .syncing, .healthy:
+            return mainHeaderSubtitle(now: now)
+        }
+    }
+
+    // MARK: - Configuration & Immediate-Apply Settings Helpers
+
+    func saveConfiguration(restartWatcherIfNeeded: Bool = true) {
         config.save()
         hasSavedConfigFile = true
         let keychainStatus = KeychainStore.saveToken(apiToken)
         refreshPermissions()
         refreshQueue()
         if keychainStatus == errSecSuccess {
-            appendLog("已保存配置并更新钥匙串 Token", level: .info, module: "app")
+            appendLog("服务器设置已保存，连接与监听已刷新", level: .info, module: "app")
         } else {
             appendLog("已保存配置，但更新钥匙串 Token 失败（OSStatus \(keychainStatus)）", level: .error, module: "app")
         }
+        guard restartWatcherIfNeeded else { return }
         if config.realtimeEnabled && hasFullDiskAccess {
             restartRealtimeWatcher()
         } else {
@@ -388,21 +502,132 @@ final class SyncManager {
         scheduleNextSync()
     }
 
-    func applyConfiguration(newConfig: AppConfig, newToken: String, loginItem: Bool? = nil) async {
-        config = newConfig
-        apiToken = newToken
-        if let loginItem, loginItem != loginItemEnabled {
-            toggleLoginItem(loginItem)
+    func saveServerSettings(
+        baseURL: String,
+        token: String,
+        verifiedResult: ConnectionTestResult?,
+        forced: Bool = false
+    ) {
+        let wasAuthError = appStatus.isServerRejected
+        let bufferedRecords = realtimeSpool?.pending_records ?? 0
+        config.apiBaseURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        apiToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        config.save()
+        hasSavedConfigFile = true
+        let keychainStatus = KeychainStore.saveToken(apiToken)
+        if keychainStatus != errSecSuccess {
+            appendLog("已保存配置，但更新钥匙串 Token 失败（OSStatus \(keychainStatus)）", level: .error, module: "app")
         }
-        saveConfiguration()
-        await refreshRemoteStatus()
+        if let verifiedResult {
+            applyRemoteStatusResult(verifiedResult)
+            if verifiedResult.succeeded {
+                realtimeError = nil
+                realtimeCatchupError = nil
+                lastConnectionCheckDate = verifiedResult.testedAt
+                appendLog("服务器设置已保存，连接与监听已刷新", level: .info, module: "app")
+            } else if forced {
+                appendLog("服务器设置已保存，尚未验证", level: .warn, module: "push")
+            }
+        } else if forced {
+            appendLog("服务器设置已保存，尚未验证", level: .warn, module: "push")
+        }
+        if config.realtimeEnabled && hasFullDiskAccess {
+            restartRealtimeWatcher()
+        } else {
+            stopRealtimeWatcher(waitForExit: false)
+        }
+        scheduleNextSync()
+
+        if verifiedResult?.succeeded == true && (wasAuthError || bufferedRecords > 0) && hasFullDiskAccess {
+            triggerSyncNow(trigger: .recovery)
+        }
+    }
+
+    func updateSyncInterval(_ seconds: Int) {
+        guard config.syncIntervalSeconds != seconds else { return }
+        config.syncIntervalSeconds = seconds
+        persistAndApplySyncSettings()
+    }
+
+    func togglePureMemoryMode(_ enabled: Bool) {
+        guard config.pureMemoryMode != enabled else { return }
+        config.pureMemoryMode = enabled
+        persistAndApplySyncSettings()
+    }
+
+    func updateMemorySpoolMiB(_ mib: Int) {
+        guard config.maxMemorySpoolMiB != mib else { return }
+        config.maxMemorySpoolMiB = mib
+        persistAndApplySyncSettings()
+    }
+
+    func updateSpillAfterSeconds(_ seconds: Int) {
+        guard config.spillAfterSeconds != seconds else { return }
+        config.spillAfterSeconds = seconds
+        persistAndApplySyncSettings()
+    }
+
+    func updateFlushIntervalSeconds(_ seconds: Int) {
+        guard config.flushIntervalSeconds != seconds else { return }
+        config.flushIntervalSeconds = seconds
+        persistAndApplySyncSettings()
+    }
+
+    func selectWeChatAccount(dir: String, wxid: String) {
+        let trimmedDir = dir.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedWxid = wxid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard config.wechatDir != trimmedDir || config.wxid != trimmedWxid else { return }
+        config.wechatDir = trimmedDir
+        config.wxid = trimmedWxid
+        config.save()
+        hasSavedConfigFile = true
+        refreshPermissions()
+        appendLog("已切换账号目录：\(trimmedWxid)，监听已重启", level: .info, module: "app")
+        if config.realtimeEnabled && hasFullDiskAccess {
+            restartRealtimeWatcher()
+        }
+    }
+
+    func updateKeychainAccount(_ account: String) {
+        let trimmed = account.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard config.account != trimmed else { return }
+        config.account = trimmed
+        config.save()
+        hasSavedConfigFile = true
+        if config.realtimeEnabled && hasFullDiskAccess {
+            restartRealtimeWatcher()
+        }
+    }
+
+    func updateSpoolDir(_ path: String) {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, config.spoolDir != trimmed else { return }
+        config.spoolDir = trimmed
+        config.save()
+        hasSavedConfigFile = true
+        refreshQueue()
+        appendLog("暂存目录已更改", level: .info, module: "app")
+        if config.realtimeEnabled && hasFullDiskAccess {
+            restartRealtimeWatcher()
+        }
+    }
+
+    private func persistAndApplySyncSettings() {
+        config.save()
+        hasSavedConfigFile = true
+        if config.realtimeEnabled && hasFullDiskAccess && (activeWatcher != nil || watchStartTask != nil || watchRestartTask != nil) {
+            restartRealtimeWatcher()
+        } else {
+            scheduleNextSync()
+        }
     }
 
     func completeOnboarding(
         serverURL: String,
         token: String,
         enableRealtime: Bool,
-        enableLoginItem: Bool
+        enableLoginItem: Bool,
+        startInitialSync: Bool = true
     ) async {
         config.apiBaseURL = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
         config.realtimeEnabled = enableRealtime
@@ -413,8 +638,8 @@ final class SyncManager {
         }
         saveConfiguration()
         await refreshRemoteStatus()
-        if !config.realtimeEnabled && hasFullDiskAccess {
-            await performSync(trigger: .startup)
+        if startInitialSync && hasFullDiskAccess {
+            triggerSyncNow(trigger: .initial)
         }
     }
 
@@ -423,7 +648,7 @@ final class SyncManager {
         config.autoSyncEnabled = enabled
         config.save()
         hasSavedConfigFile = true
-        appendLog(enabled ? "已开启定期兜底同步" : "已暂停定期兜底同步", level: .info, module: "sync")
+        appendLog(enabled ? "已开启定期兜底同步" : "已关闭定期兜底同步", level: .info, module: "sync")
         if config.realtimeEnabled && (activeWatcher != nil || watchStartTask != nil || watchRestartTask != nil) {
             restartRealtimeWatcher()
         } else {
@@ -436,6 +661,7 @@ final class SyncManager {
         config.realtimeEnabled = enabled
         config.save()
         hasSavedConfigFile = true
+        appendLog(enabled ? "实时监听已打开" : "实时监听已关闭", level: enabled ? .info : .warn, module: "watch")
         if enabled {
             startRealtimeWatcher()
         } else {
@@ -448,14 +674,19 @@ final class SyncManager {
 
     func refreshPermissions() {
         lastPermissionCheckDate = Date()
-        if config.wechatDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let home = FileManager.default.homeDirectoryForCurrentUser.path
-            let detected = AppConfig.discoverWeChatAccount(home: home)
-            if !detected.dir.isEmpty {
-                config.wechatDir = detected.dir
-                if config.wxid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    config.wxid = detected.wxid
-                }
+        if let permissionProbe {
+            hasFullDiskAccess = permissionProbe(config.wechatDir)
+            return
+        }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let allAccounts = AppConfig.discoverWeChatAccounts(home: home)
+        discoveredAccounts = allAccounts
+        if config.wechatDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let first = allAccounts.first
+        {
+            config.wechatDir = first.dir
+            if config.wxid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                config.wxid = first.wxid
             }
         }
         let dir = config.wechatDir.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -511,9 +742,31 @@ final class SyncManager {
         applyRemoteStatusResult(result)
     }
 
+    func runDiagnosticsConnectionCheck() {
+        guard !isCheckingConnection else { return }
+        isCheckingConnection = true
+        connectionRunningStep = 0
+        Task {
+            let stepTask = Task {
+                for step in 0 ..< 3 {
+                    connectionRunningStep = step
+                    try? await Task.sleep(for: .milliseconds(250))
+                    if Task.isCancelled { return }
+                }
+            }
+            let result = await testConnection(baseURL: config.apiBaseURL, token: apiToken)
+            stepTask.cancel()
+            applyRemoteStatusResult(result)
+            lastConnectionCheckDate = result.testedAt
+            connectionRunningStep = nil
+            isCheckingConnection = false
+        }
+    }
+
     func applyRemoteStatusResult(_ result: ConnectionTestResult) {
         remoteHTTPStatus = result.httpStatus
         remoteLatencyMs = result.latencyMs
+        lastConnectionCheckDate = result.testedAt
         if result.succeeded, let status = result.remoteStatus {
             remoteStatus = status
             remoteError = nil
@@ -565,6 +818,16 @@ final class SyncManager {
             } else {
                 self.scheduleNextSync()
             }
+        }
+    }
+
+    func flashDirectPushPulse() {
+        directPushPulseActive = true
+        directPulseTask?.cancel()
+        directPulseTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1.8))
+            guard !Task.isCancelled else { return }
+            self?.directPushPulseActive = false
         }
     }
 

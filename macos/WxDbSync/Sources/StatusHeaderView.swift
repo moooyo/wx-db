@@ -1,405 +1,374 @@
 import SwiftUI
 
-/// Shared status header rendered at the top of every main-window page.
-/// Adjacent Liquid Glass controls are grouped in a `GlassEffectContainer` per WWDC 25/26 HIG.
+/// Shared 104pt status header pinned at the top of every main-window page (HANDOFF §4.3).
+/// Trailing metrics and sync button live in the 332pt `MainGrid` secondary column so their
+/// leading edge locks onto the global `x = 916` vertical rail.
 struct StatusHeaderView: View {
     let manager: SyncManager
+    var opaqueBackground: Bool = false
     let openSettingsServer: () -> Void
     let openOnboarding: () -> Void
-    @Namespace private var glassNamespace
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
-        // State-aware scheduling preserves macOS App Nap: mount 1Hz TimelineView ONLY while
-        // actively syncing, 30s cadence while offline, and zero timers in steady healthy/error states.
-        switch manager.appHealth {
-        case .syncing:
-            TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                headerContent(now: context.date)
+        Group {
+            switch manager.appStatus {
+            case .syncing, .offline:
+                TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                    headerContent(now: context.date)
+                }
+            case .healthy:
+                TimelineView(.periodic(from: .now, by: 30.0)) { context in
+                    headerContent(now: context.date)
+                }
+            case .authError, .serviceUnavailable, .paused, .setup:
+                headerContent(now: Date())
             }
-        case .offline:
-            TimelineView(.periodic(from: .now, by: 30.0)) { context in
-                headerContent(now: context.date)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: DS.headerHeight, alignment: .top)
+        .background {
+            ZStack {
+                if opaqueBackground || reduceTransparency || contrast == .increased {
+                    DS.window
+                } else {
+                    DS.window.opacity(0.93)
+                        .mask(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .black, location: 0.0),
+                                    .init(color: .black, location: 0.84),
+                                    .init(color: .clear, location: 1.0),
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                }
+                WindowDragHandle()
             }
-        case .healthy, .authError, .setupRequired:
-            headerContent(now: nil)
         }
     }
 
-    @ViewBuilder
-    private func headerContent(now: Date?) -> some View {
-        HStack(alignment: .center, spacing: 16) {
-            orbView
+    private func headerContent(now: Date) -> some View {
+        let status = manager.appStatus
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text(titleText)
-                    .font(.largeTitle.bold())
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Text(subtitleText(now: now))
-                    .font(.body)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-                    .lineLimit(1)
+        return MainGrid(alignment: .center) {
+            HStack(alignment: .center, spacing: 14) {
+                StatusOrb(status: status, size: 44)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(status.title)
+                        .font(.system(size: 22, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    Text(manager.mainHeaderSubtitle(now: now))
+                        .font(.system(size: 13))
+                        .foregroundStyle(DS.secondaryLabel)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+        } side: {
+            HStack(alignment: .center, spacing: 16) {
+                switch status {
+                case .authError:
+                    Spacer(minLength: 0)
+                    HeaderFixButton(title: "更新 Token…", action: openSettingsServer)
 
-            trailingCluster(now: now)
-        }
-    }
+                case .setup:
+                    Spacer(minLength: 0)
+                    HeaderFixButton(title: "完成设置…", action: openOnboarding)
 
-    @ViewBuilder
-    private func trailingCluster(now: Date?) -> some View {
-        switch manager.appHealth {
-        case .authError, .setupRequired:
-            GlassEffectContainer(spacing: 12) {
-                HStack(alignment: .center, spacing: 12) {
-                    if case .authError = manager.appHealth {
-                        Button {
-                            Task { await manager.refreshRemoteStatus() }
-                        } label: {
-                            Text(manager.isTestingAPI ? "测试中…" : "重新测试")
-                                .font(.body.weight(.medium))
-                                .padding(.horizontal, 6)
-                        }
-                        .buttonStyle(.glass)
-                        .buttonBorderShape(.capsule)
-                        .controlSize(.large)
-                        .disabled(manager.isTestingAPI)
-                        .glassEffectID("retest", in: glassNamespace)
+                default:
+                    metricsStrip(status: status)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
 
-                        Button {
-                            openSettingsServer()
-                        } label: {
-                            Text("更新 Token…")
-                                .font(.body.weight(.semibold))
-                                .padding(.horizontal, 8)
-                        }
-                        .buttonStyle(.glassProminent)
-                        .buttonBorderShape(.capsule)
-                        .tint(DS.action)
-                        .controlSize(.large)
-                        .glassEffectID("fix-token", in: glassNamespace)
-                    } else {
-                        Button {
-                            openOnboarding()
-                        } label: {
-                            Text("完成设置")
-                                .font(.body.weight(.semibold))
-                                .padding(.horizontal, 8)
-                        }
-                        .buttonStyle(.glassProminent)
-                        .buttonBorderShape(.capsule)
-                        .tint(DS.action)
-                        .controlSize(.large)
-                        .glassEffectID("setup", in: glassNamespace)
-                    }
-
-                    HStack(spacing: 20) {
-                        Rectangle()
-                            .fill(DS.separator)
-                            .frame(width: 1, height: 36)
-
-                        SyncCircleButton(health: manager.appHealth, glassNamespace: glassNamespace) {
-                            manager.triggerSyncNow(trigger: .manual)
-                        }
-                    }
-                    .padding(.leading, 4)
+                SyncCircleButton(
+                    status: status,
+                    isRetrying: manager.isRetryingSync,
+                    isDoneFlash: manager.syncDoneFlash
+                ) {
+                    manager.triggerSyncOrRetry()
                 }
             }
-
-        default:
-            HStack(alignment: .center, spacing: 0) {
-                metricsGroup(now: now)
-
-                HStack(spacing: 20) {
-                    Rectangle()
-                        .fill(DS.separator)
-                        .frame(width: 1, height: 36)
-
-                    GlassEffectContainer(spacing: 12) {
-                        SyncCircleButton(health: manager.appHealth, glassNamespace: glassNamespace) {
-                            manager.triggerSyncNow(trigger: .manual)
-                        }
-                    }
-                }
-                .padding(.leading, 20)
-            }
+            .frame(width: DS.secondaryColumnWidth, alignment: .trailing)
         }
+        .padding(.top, DS.headerPaddingTop)
+        .padding(.horizontal, DS.pagePaddingX)
     }
 
-    @ViewBuilder
-    private var orbView: some View {
-        switch manager.appHealth {
-        case .healthy:
-            StatusOrb(
-                icon: "checkmark",
-                fill: DS.greenFill,
-                ring: DS.greenTint,
-                shadowColor: DS.greenFill,
-                size: 52,
-                iconSize: 24
-            )
-        case .syncing:
-            StatusOrb(
-                icon: "arrow.triangle.2.circlepath",
-                fill: DS.action,
-                ring: DS.accentTint,
-                shadowColor: DS.action,
-                size: 52,
-                iconSize: 23
-            )
-        case .offline:
-            StatusOrb(
-                icon: "wifi.slash",
-                fill: DS.orangeFill,
-                ring: DS.orangeTint,
-                shadowColor: DS.orangeFill,
-                size: 52,
-                iconSize: 22
-            )
-        case .authError:
-            StatusOrb(
-                icon: "key",
-                fill: DS.redFill,
-                ring: DS.redTint,
-                shadowColor: DS.redFill,
-                size: 52,
-                iconSize: 22
-            )
-        case .setupRequired:
-            StatusOrb(
-                icon: "lock",
-                fill: DS.orangeFill,
-                ring: DS.orangeTint,
-                shadowColor: DS.orangeFill,
-                size: 52,
-                iconSize: 22
-            )
-        }
-    }
+    private func metricsStrip(status: AppStatus) -> some View {
+        let directRecords = Format.int(manager.realtimeSpool?.delivered_records_total ?? 0)
+        let recalls = Format.int(manager.realtimeSpool?.recalls_captured_total ?? 0)
 
-    private var titleText: String {
-        switch manager.appHealth {
-        case .healthy:
-            "同步运行正常"
-        case .syncing:
-            "正在同步…"
-        case .offline:
-            "服务器不可达，已切换硬盘兜底"
-        case .authError(let code, _, _):
-            code == 503 ? "推送已暂停：服务端未开启同步接口" : "推送已暂停：Sync Token 无效"
-        case .setupRequired:
-            "需要完成初始设置"
-        }
-    }
-
-    private func subtitleText(now: Date?) -> String {
-        switch manager.appHealth {
-        case .healthy:
-            let watchPart: String
-            if manager.realtimeRunning {
-                watchPart = "实时监听 \(manager.realtimeMessageShards) 个消息分片、\(manager.realtimeMediaShards) 个语音分片"
+        return HStack(alignment: .center, spacing: 8) {
+            if case .offline(_, let batches) = status {
+                HeaderMetricCell(value: "\(batches)", unit: "批", label: "待补传")
             } else {
-                watchPart = "实时监听已暂停"
-            }
-            if let last = manager.lastSyncDate {
-                return "\(watchPart) · 上次同步 \(Format.hms(last))"
-            }
-            return "\(watchPart) · 等待首次同步"
-
-        case .syncing(let progress):
-            return "\(progress.trigger.rawValue)触发 · \(Format.hms(progress.startedAt)) 开始"
-
-        case .offline(let since, let reason):
-            return "已离线 \(Format.offlineDurationCoarse(since: since, now: now ?? Date())) · \(reason)，恢复后自动补传"
-
-        case .authError(let code, let ts, _):
-            let timePart = ts.map { " · \(Format.hms($0))" } ?? ""
-            return "服务端返回 \(code)\(timePart) · 本地采集不受影响"
-
-        case .setupRequired(let reason):
-            return "\(reason.shortDescription) · 完成后将自动开始同步"
-        }
-    }
-
-    @ViewBuilder
-    private func metricsGroup(now: Date?) -> some View {
-        switch manager.appHealth {
-        case .healthy:
-            HStack(spacing: 28) {
-                HeaderMetric(
+                HeaderMetricCell(
                     value: manager.remoteLatencyMs.map(String.init) ?? "—",
-                    unit: manager.remoteLatencyMs != nil ? " ms" : nil,
+                    unit: manager.remoteLatencyMs != nil ? "ms" : nil,
                     label: "服务器延迟"
                 )
-                HeaderMetric(
-                    value: Format.int(manager.realtimeSpool?.delivered_records_total ?? 0),
-                    unit: nil,
-                    label: "本次运行直推"
-                )
-                HeaderMetric(
-                    value: Format.int(manager.realtimeSpool?.recalls_captured_total ?? 0),
-                    unit: nil,
-                    label: "防撤回捕获"
-                )
             }
-
-        case .syncing(let progress):
-            let elapsed = max(0, Int((now ?? Date()).timeIntervalSince(progress.startedAt)))
-            HStack(spacing: 28) {
-                HeaderMetric(
-                    value: Format.int(progress.recordsExtracted),
-                    unit: nil,
-                    label: "已提取记录"
-                )
-                HeaderMetric(
-                    value: Format.int(progress.pendingBlobs),
-                    unit: nil,
-                    label: "待上传媒体"
-                )
-                HeaderMetric(
-                    value: "\(elapsed)",
-                    unit: " s",
-                    label: "已用时"
-                )
-            }
-
-        case .offline:
-            let diskParts = splitFormattedBytes(manager.queue.totalDiskBytes)
-            HStack(spacing: 28) {
-                HeaderMetric(
-                    value: "\(manager.queue.outboxBatches.count)",
-                    unit: " 批",
-                    label: "待补传"
-                )
-                HeaderMetric(
-                    value: Format.int(manager.realtimeSpool?.pending_blobs ?? manager.queue.stagedFileCount),
-                    unit: nil,
-                    label: "暂存媒体"
-                )
-                HeaderMetric(
-                    value: diskParts.number,
-                    unit: diskParts.unit.map { " \($0)" },
-                    label: "硬盘占用"
-                )
-            }
-
-        case .authError, .setupRequired:
-            EmptyView()
+            HeaderMetricCell(value: directRecords, unit: nil, label: "本次直推")
+            HeaderMetricCell(value: recalls, unit: nil, label: "防撤回")
         }
-    }
-
-    private func splitFormattedBytes(_ bytes: Int64) -> (number: String, unit: String?) {
-        let formatted = Format.bytes(bytes)
-        let parts = formatted.split(separator: " ", maxSplits: 1)
-        if parts.count == 2 {
-            return (String(parts[0]), String(parts[1]))
-        }
-        return (formatted, nil)
     }
 }
 
-private struct HeaderMetric: View {
+private struct HeaderMetricCell: View {
     let value: String
     let unit: String?
     let label: String
 
     var body: some View {
-        VStack(alignment: .trailing, spacing: 2) {
+        VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: 0) {
                 Text(value)
-                    .font(.title.weight(.semibold))
+                    .font(.system(size: 20, weight: .semibold))
                     .foregroundStyle(.primary)
                     .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                 if let unit {
-                    Text(unit)
-                        .font(.body.weight(.medium))
-                        .foregroundStyle(.secondary)
+                    Text(" \(unit)")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(DS.secondaryLabel)
+                        .lineLimit(1)
                 }
             }
+            .frame(height: 27, alignment: .leading)
+
             Text(label)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: true, vertical: false)
+                .font(.system(size: 12))
+                .foregroundStyle(DS.secondaryLabel)
+                .lineLimit(1)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
-// MARK: - 44pt Circular Sync Button (Liquid Glass)
-
-struct SyncCircleButton: View {
-    let health: AppHealth
-    let glassNamespace: Namespace.ID
+/// Prominent 44pt capsule fix button rendered beside the circular sync button on auth/setup states.
+private struct HeaderFixButton: View {
+    let title: String
     let action: () -> Void
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var spinAngle: Double = 0
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
-        switch health {
-        case .syncing:
-            Button(action: {}) {
-                ZStack {
-                    Circle()
-                        .stroke(DS.track, lineWidth: 3)
-                        .frame(width: 38, height: 38)
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 18)
+                .frame(height: 44)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(HeaderFixButtonStyle(reduceTransparency: reduceTransparency))
+    }
+}
 
-                    Circle()
-                        .trim(from: 0, to: 0.35)
-                        .stroke(DS.accent, style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                        .rotationEffect(.degrees(reduceMotion ? -90 : spinAngle - 90))
-                        .frame(width: 38, height: 38)
+private struct HeaderFixButtonStyle: ButtonStyle {
+    let reduceTransparency: Bool
 
-                    Image(systemName: "arrow.triangle.2.circlepath")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(DS.accent)
+    func makeBody(configuration: Configuration) -> some View {
+        Group {
+            if reduceTransparency {
+                configuration.label
+                    .background(DS.action, in: Capsule())
+                    .overlay {
+                        if configuration.isPressed {
+                            Capsule().fill(Color.black.opacity(0.16))
+                        }
+                    }
+            } else {
+                configuration.label
+                    .glassEffect(.regular.tint(DS.action).interactive(), in: .capsule)
+            }
+        }
+        .shadow(color: DS.action.opacity(0.28), radius: 8, x: 0, y: 3)
+    }
+}
+
+// MARK: - 44×44 Circular Liquid Glass Sync Button (HANDOFF §4.3 & controls/01–07)
+
+struct SyncCircleButton: View {
+    let status: AppStatus
+    let isRetrying: Bool
+    let isDoneFlash: Bool
+    let action: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    private var isProminent: Bool {
+        switch status {
+        case .healthy, .offline, .paused:
+            return !isRetrying && !isDoneFlash
+        case .syncing, .authError, .serviceUnavailable, .setup:
+            return false
+        }
+    }
+
+    private var isDisabled: Bool {
+        status.isSyncing || status.isSetup || isRetrying
+    }
+
+    private var helpText: String {
+        if case .syncing(let progress) = status {
+            if let pct = progress.percent {
+                return "正在同步，\(pct)%"
+            }
+            return "正在同步"
+        }
+        if isRetrying { return "正在重试" }
+        if isDoneFlash { return "已同步" }
+        return "立即同步"
+    }
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                switch status {
+                case .syncing(let progress):
+                    if let pct = progress.percent {
+                        Circle()
+                            .stroke(DS.track, lineWidth: 3)
+                            .frame(width: 38, height: 38)
+                        Circle()
+                            .trim(from: 0, to: CGFloat(pct) / 100.0)
+                            .stroke(DS.accent, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                            .frame(width: 38, height: 38)
+                        Text("\(pct)")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .monospacedDigit()
+                    } else {
+                        WxSpinnerArc(size: 20, lineWidth: 2.5, color: DS.accent)
+                    }
+
+                default:
+                    if isRetrying {
+                        WxSpinnerArc(size: 20, lineWidth: 2.5, color: DS.accent)
+                    } else if isDoneFlash {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 20, weight: .bold))
+                            .foregroundStyle(.white)
+                    } else {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 19, weight: .semibold))
+                            .foregroundStyle(isProminent ? Color.white : Color.primary)
+                    }
                 }
-                .frame(width: 44, height: 44)
             }
-            .buttonStyle(.glass)
-            .buttonBorderShape(.circle)
-            .disabled(true)
-            .glassEffectID("sync-circle", in: glassNamespace)
-            .help("同步中…")
-            .accessibilityLabel("立即同步")
-            .accessibilityValue("进行中")
-            .onAppear {
-                guard !reduceMotion else { return }
-                spinAngle = 0
-                withAnimation(.linear(duration: 1.1).repeatForever(autoreverses: false)) {
-                    spinAngle = 360
+            .frame(width: 44, height: 44)
+            .contentShape(Circle())
+        }
+        .buttonStyle(
+            SyncCircleStyle(
+                visualKind: visualKind,
+                reduceMotion: reduceMotion,
+                reduceTransparency: reduceTransparency,
+                increasedContrast: contrast == .increased
+            )
+        )
+        .disabled(isDisabled)
+        .help(helpText)
+        .accessibilityLabel(helpText)
+    }
+
+    private enum VisualKind: Equatable {
+        case prominentBlue
+        case doneGreen
+        case neutralSurface
+        case neutralGlass
+    }
+
+    private var visualKind: VisualKind {
+        if status.isSyncing || isRetrying {
+            return .neutralSurface
+        }
+        if isDoneFlash {
+            return .doneGreen
+        }
+        if isProminent {
+            return .prominentBlue
+        }
+        return .neutralGlass
+    }
+
+    private struct SyncCircleStyle: ButtonStyle {
+        let visualKind: VisualKind
+        let reduceMotion: Bool
+        let reduceTransparency: Bool
+        let increasedContrast: Bool
+
+        func makeBody(configuration: Configuration) -> some View {
+            Group {
+                switch visualKind {
+                case .prominentBlue:
+                    if reduceTransparency {
+                        configuration.label
+                            .background(DS.action, in: Circle())
+                            .overlay {
+                                if configuration.isPressed {
+                                    Circle().fill(Color.black.opacity(0.16))
+                                }
+                            }
+                    } else {
+                        configuration.label
+                            .glassEffect(.regular.tint(DS.action).interactive(), in: .circle)
+                    }
+
+                case .doneGreen:
+                    configuration.label
+                        .background(DS.greenFill, in: Circle())
+
+                case .neutralSurface:
+                    configuration.label
+                        .background(DS.controlSurface, in: Circle())
+                        .overlay(
+                            Circle()
+                                .strokeBorder(DS.fieldBorder, lineWidth: 1)
+                        )
+                        .shadow(color: Color.black.opacity(0.10), radius: 6, x: 0, y: 2)
+
+                case .neutralGlass:
+                    if reduceTransparency {
+                        configuration.label
+                            .background(DS.controlSurface, in: Circle())
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(DS.fieldBorder, lineWidth: 1)
+                            )
+                    } else {
+                        configuration.label
+                            .glassEffect(.regular.interactive(), in: .circle)
+                            .overlay {
+                                if increasedContrast {
+                                    Circle().strokeBorder(DS.fieldBorder, lineWidth: 1)
+                                }
+                            }
+                    }
                 }
             }
-            .onDisappear {
-                spinAngle = 0
-            }
-
-        case .authError, .setupRequired:
-            Button(action: action) {
-                Image(systemName: "arrow.triangle.2.circlepath")
-                    .font(.system(size: 19, weight: .semibold))
-                    .frame(width: 32, height: 32)
-            }
-            .buttonStyle(.glass)
-            .buttonBorderShape(.circle)
-            .controlSize(.large)
-            .disabled(health.isSetupRequired)
-            .glassEffectID("sync-circle", in: glassNamespace)
-            .help("立即同步")
-            .accessibilityLabel("立即同步")
-
-        case .healthy, .offline:
-            Button(action: action) {
-                Image(systemName: "arrow.triangle.2.circlepath")
-                    .font(.system(size: 19, weight: .semibold))
-                    .frame(width: 32, height: 32)
-            }
-            .buttonStyle(.glassProminent)
-            .buttonBorderShape(.circle)
-            .controlSize(.large)
-            .tint(DS.action)
-            .glassEffectID("sync-circle", in: glassNamespace)
-            .help("立即同步")
-            .accessibilityLabel("立即同步")
+            .shadow(
+                color: visualKind == .prominentBlue ? DS.action.opacity(0.32) : .clear,
+                radius: visualKind == .prominentBlue ? 8 : 0,
+                x: 0,
+                y: visualKind == .prominentBlue ? 4 : 0
+            )
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 1.05 : 1.0)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.28), value: visualKind)
+            .animation(reduceMotion ? nil : .spring(response: 0.18, dampingFraction: 0.65), value: configuration.isPressed)
         }
     }
 }

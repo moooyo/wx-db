@@ -61,7 +61,6 @@ extension SyncManager {
         }
         refreshPermissions()
         guard hasFullDiskAccess else {
-            realtimeError = "缺少完全磁盘访问权限，实时监听未启动"
             scheduleNextSync()
             return
         }
@@ -73,7 +72,6 @@ extension SyncManager {
             keyHex: resolveWeChatKeyHex(for: config.account)
         )
         guard !runConfig.serverURL.isEmpty, !runConfig.wechatDir.isEmpty, !runConfig.wxid.isEmpty else {
-            realtimeError = "配置不完整，实时监听未启动"
             scheduleNextSync()
             return
         }
@@ -128,6 +126,7 @@ extension SyncManager {
                 }
                 self.watchStartTask = nil
                 self.activeWatcher = handle
+                self.consecutiveWatcherExits = 0
                 if !self.realtimeRunning { self.realtimeRunning = true }
                 self.realtimeStartedAt = Date()
                 if self.realtimeError != nil { self.realtimeError = nil }
@@ -136,7 +135,7 @@ extension SyncManager {
                 self.scheduleNextSync()
                 let catchupNote = catchupIntervalSecs > 0 ? "，内置补同步 \(catchupIntervalSecs)s" : "，已关闭定期补同步"
                 self.appendLog(
-                    "实时监听已启动（进程内引擎，上限 \(runConfig.maxMemoryMiB) MiB，断网 \(runConfig.spillAfterSeconds)s 落盘\(catchupNote)）",
+                    "实时监听已启动（上限 \(runConfig.maxMemoryMiB) MiB，断网 \(runConfig.spillAfterSeconds)s 落盘\(catchupNote)）",
                     level: .info,
                     module: "watch"
                 )
@@ -144,8 +143,6 @@ extension SyncManager {
                 guard let self, self.watchGeneration == generation else { return }
                 self.watchStartTask = nil
                 let msg = "启动实时监听失败：\(error.localizedDescription)"
-                self.realtimeError = msg
-                self.lastRemoteErrorDate = Date()
                 self.appendLog(msg, level: .error, module: "watch")
                 self.scheduleNextSync()
             }
@@ -187,11 +184,16 @@ extension SyncManager {
         manualSyncEchoDeadline = .distantPast
         scheduleNextSync()
 
+        // HANDOFF §9: Keep global status unchanged during auto-restart; log WARN first, ERROR on consecutive failures.
         if !isTerminating && config.realtimeEnabled {
+            consecutiveWatcherExits += 1
             let reason = (errorMessage ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            realtimeError = reason.isEmpty ? "实时监听意外退出，5 秒后自动重启" : reason
-            lastRemoteErrorDate = Date()
-            appendLog("实时监听意外退出\(reason.isEmpty ? "" : "：\(reason)")，5 秒后自动重启", level: .warn, module: "watch")
+            let level: LogLevel = consecutiveWatcherExits >= 2 ? .error : .warn
+            appendLog(
+                "实时监听意外退出\(reason.isEmpty ? "" : "：\(reason)")，5 秒后自动重启",
+                level: level,
+                module: "watch"
+            )
             watchRestartTask = Task { [weak self] in
                 try? await Task.sleep(for: .seconds(5))
                 guard let self, !Task.isCancelled else { return }
@@ -211,7 +213,7 @@ extension SyncManager {
             realtimeSpool = st.spool
             if st.spool.recalls_captured_total > prevRecalls {
                 let diff = st.spool.recalls_captured_total - prevRecalls
-                appendLog("捕获撤回事件，已在撤回前留存 \(diff) 条消息", level: .info, module: "watch")
+                appendLog("捕获撤回，已在撤回前留存 \(diff) 条消息", level: .info, module: "watch")
             }
         }
         if realtimeWatchMode != st.watch_mode { realtimeWatchMode = st.watch_mode }
@@ -273,14 +275,20 @@ extension SyncManager {
         if st.type == "flush", let fl = st.flush {
             if let err = fl.error {
                 recordRemoteFailureTimestamp(err)
-                let spillNote = fl.spilled_to_disk ? "（已自动溢写硬盘队列）" : ""
-                appendLog("推送失败：\(err)\(spillNote)", level: .error, module: "push")
-                if fl.spilled_to_disk { refreshQueue() }
+                if fl.spilled_to_disk {
+                    lastSpillDate = Date()
+                    appendLog("写入硬盘队列：\(err)", level: .warn, module: "spool")
+                    refreshQueue()
+                } else {
+                    appendLog("推送失败：\(err)", level: .error, module: "push")
+                }
             } else if fl.mem_records_delivered > 0 || fl.disk_batches_delivered > 0 {
                 let now = Date()
                 lastSyncDate = now
                 lastSuccessfulPushDate = now
+                lastSyncRecordCount = fl.mem_records_delivered
                 if remoteError == nil { offlineSince = nil }
+                flashDirectPushPulse()
                 let summary = "直推 \(fl.mem_records_delivered) 条记录，媒体 \(fl.mem_blobs_delivered)"
                     + (fl.disk_batches_delivered > 0 ? "，补传硬盘 \(fl.disk_batches_delivered) 批" : "")
                 appendLog(summary, level: .info, module: "push")
@@ -288,8 +296,7 @@ extension SyncManager {
                 refreshRemoteStatusIfThrottled()
             }
         } else if st.type == "ready" {
-            let modeSuffix = st.watch_mode.map { "，监听模式=\($0)" } ?? ""
-            appendLog("就绪：监听 \(st.message_shards) 个消息分片、\(st.media_shards) 个语音分片\(modeSuffix)", level: .info, module: "watch")
+            appendLog("开始监听 \(st.message_shards) 个消息分片、\(st.media_shards) 个语音分片", level: .info, module: "watch")
         }
     }
 

@@ -18,6 +18,7 @@ private func makeConfiguredManager() -> SyncManager {
         syncIntervalSeconds: 600,
         autoSyncEnabled: true,
         realtimeEnabled: true,
+        pureMemoryMode: true,
         maxMemorySpoolMiB: 64,
         spillAfterSeconds: 60,
         flushIntervalSeconds: 5
@@ -34,6 +35,7 @@ private func makeConfiguredManager() -> SyncManager {
     m.lastSyncDate = Date().addingTimeInterval(-120)
     m.lastSuccessfulPushDate = Date().addingTimeInterval(-120)
     m.lastRemoteRefreshDate = Date().addingTimeInterval(-10)
+    m.lastConnectionCheckDate = Date().addingTimeInterval(-10)
     m.remoteStatus = RemoteStatus(
         archive_uid: "uid-test",
         account: "personal",
@@ -53,7 +55,7 @@ private func makeConfiguredManager() -> SyncManager {
         corrupt_blobs: 0
     )
     m.realtimeSpool = MemorySpoolStatus(
-        mem_bytes: 3_355_443,
+        mem_bytes: 0,
         max_mem_bytes: 67_108_864,
         pending_records: 0,
         pending_blobs: 0,
@@ -124,69 +126,75 @@ private func renderHeadless<V: View>(
     return rep
 }
 
-// MARK: - 1. AppHealth State Machine & Derived Counters
+// MARK: - 1. AppStatus State Machine & Priority Rules (HANDOFF §3 & §9)
 
-@Suite("AppHealth & SyncManager State")
+@Suite("AppStatus & SyncManager State")
 @MainActor
-struct AppHealthStateTests {
-    @Test("Healthy state when permissions, config, and server are all OK")
+struct AppStatusStateTests {
+    @Test("Healthy state when permissions, config, realtime, and server are all OK")
     func healthyBaseline() {
         let m = makeConfiguredManager()
-        #expect(m.appHealth == .healthy)
+        #expect(m.appStatus == .healthy)
         #expect(!m.needsInitialSetup)
         #expect(!m.hasBacklog)
         #expect(m.queueBadgeCount == 0)
         #expect(m.diagnosticsBadgeCount == 0)
+        #expect(m.totalWatchedShards == 14)
     }
 
-    @Test("Syncing state takes highest priority over healthy or error states")
-    func syncingOverrides() {
+    @Test("Priority order follows HANDOFF §3: setup > syncing > offline > authError > paused > healthy")
+    func statusPriorityOrder() {
         let m = makeConfiguredManager()
+        m.config.realtimeEnabled = false
+        #expect(m.appStatus == .paused)
+
+        m.remoteHTTPStatus = 401
+        m.remoteError = "401 · Token 无效"
+        #expect(m.appStatus == .authError)
+
+        // Network connectivity error takes precedence over 401 per §3.
+        m.realtimeError = "The request timed out."
+        #expect(m.appStatus.isOffline)
+
+        // Syncing takes precedence over offline & authError.
         m.isSyncing = true
         m.activeSyncTrigger = .manual
         m.activeSyncStartedAt = Date()
-        m.remoteHTTPStatus = 401
+        #expect(m.appStatus.isSyncing)
 
-        if case .syncing(let progress) = m.appHealth {
-            #expect(progress.trigger == .manual)
-        } else {
-            Issue.record("Expected .syncing, got \(m.appHealth)")
-        }
+        // Missing setup (e.g. FDA revoked) takes highest priority over syncing.
+        m.hasFullDiskAccess = false
+        #expect(m.appStatus == .setup(.diskAccess))
     }
 
-    @Test("Setup required reasons resolve in deterministic order")
-    func setupRequiredReasons() {
+    @Test("Setup need resolves deterministically: diskAccess -> server -> wechatAccount")
+    func setupNeedOrder() {
         let m = makeConfiguredManager()
         m.hasFullDiskAccess = false
-        #expect(m.appHealth == .setupRequired(reason: .missingFullDiskAccess))
+        #expect(m.appStatus == .setup(.diskAccess))
 
         m.hasFullDiskAccess = true
         m.config.apiBaseURL = "   "
-        #expect(m.appHealth == .setupRequired(reason: .missingServer))
+        #expect(m.appStatus == .setup(.server))
 
         m.config.apiBaseURL = "https://archive.example.com"
         m.config.wxid = ""
-        #expect(m.appHealth == .setupRequired(reason: .missingWeChatAccount))
+        #expect(m.appStatus == .setup(.wechatAccount))
     }
 
-    @Test("Auth errors (401 / 503) surface as authError and increment diagnostics badge")
-    func authErrorDetection() {
+    @Test("Auth 401 and 503 map cleanly and stack with doctor failures on diagnostics badge")
+    func authAnd503Detection() {
         let m = makeConfiguredManager()
         m.remoteHTTPStatus = 401
         m.remoteError = "401 · Token 无效或已吊销"
-
-        if case .authError(let code, _, _) = m.appHealth {
-            #expect(code == 401)
-        } else {
-            Issue.record("Expected .authError(401), got \(m.appHealth)")
-        }
+        #expect(m.appStatus == .authError)
         #expect(m.diagnosticsBadgeCount == 1)
 
-        // Doctor error stacks on top of authError badge count.
+        // Doctor failure stacks with 401 on diagnostics badge.
         m.doctorReport = DoctorReport(
             wechat_dir: m.config.wechatDir,
-            shards_found: 12,
-            shards_decrypted: 11,
+            shards_found: 19,
+            shards_decrypted: 18,
             v2_key_detected: true,
             xor_tail_key: 0x2A,
             errors: ["message_3.db：file is not a database"]
@@ -194,20 +202,17 @@ struct AppHealthStateTests {
         #expect(m.doctorFailureCount == 1)
         #expect(m.diagnosticsBadgeCount == 2)
 
-        // 503 via realtime watcher error string also maps to authError(503).
+        // 503 via watcher error string maps to .serviceUnavailable (§9).
         m.remoteHTTPStatus = nil
         m.remoteError = nil
         m.realtimeError = "HTTP 503 Service Unavailable"
-        if case .authError(let code, _, _) = m.appHealth {
-            #expect(code == 503)
-        } else {
-            Issue.record("Expected .authError(503), got \(m.appHealth)")
-        }
+        #expect(m.appStatus == .serviceUnavailable)
+        #expect(m.appStatus.title == "同步接口未开启")
 
         // Arbitrary numbers containing 401/503 in paths, rowids, or sizes must NOT trigger authError.
         m.realtimeError = nil
         m.phase = .failed("failed reading page 401 in wxid_5032/message_0.db (5032 bytes)")
-        #expect(!m.appHealth.isAuthError)
+        #expect(!m.appStatus.isServerRejected)
         #expect(SyncManager.detectAuthErrorCode(in: "HTTP 401") == 401)
         #expect(SyncManager.detectAuthErrorCode(in: "status 503") == 503)
         #expect(SyncManager.detectAuthErrorCode(in: "page 401 in wxid_5032") == nil)
@@ -227,77 +232,101 @@ struct AppHealthStateTests {
             remoteStatus: status
         )
 
-        // Local SQLCipher/keychain failure must survive a healthy /api/sync/status ping.
         m.phase = .failed("WeChat key not found in macOS Keychain")
         m.offlineSince = Date()
         m.applyRemoteStatusResult(okPing)
         #expect(m.phase == .failed("WeChat key not found in macOS Keychain"))
         #expect(m.offlineSince != nil)
 
-        // Remote connectivity failure CAN be cleared when the server comes back healthy.
         m.phase = .failed("The request timed out.")
         m.applyRemoteStatusResult(okPing)
         #expect(m.phase == .succeeded)
         #expect(m.offlineSince == nil)
     }
 
-    @Test("Network failures map to offline with summarized reason and queue badge")
-    func offlineDetection() {
+    @Test("Offline and backfill reduce remaining batch count and queue badge accurately")
+    func offlineAndBackfillQueueBadge() {
         let m = makeConfiguredManager()
-        let since = Date().addingTimeInterval(-300)
+        let since = Date().addingTimeInterval(-372)
         m.offlineSince = since
         m.remoteError = "The request timed out."
         m.queue.outboxBatches = [
-            OutboxBatchFile(id: "b1", name: "batch-1.jsonl", bytes: 4_096, modified: Date()),
-            OutboxBatchFile(id: "b2", name: "batch-2.jsonl", bytes: 8_192, modified: Date()),
+            OutboxBatchFile(id: "b1", name: "batch-1.ndjson.zst", bytes: 600_000, modified: Date()),
+            OutboxBatchFile(id: "b2", name: "batch-2.ndjson.zst", bytes: 1_400_000, modified: Date()),
+            OutboxBatchFile(id: "b3", name: "batch-3.ndjson.zst", bytes: 1_500_000, modified: Date()),
         ]
 
-        if case .offline(let detectedSince, let reason) = m.appHealth {
+        if case .offline(let detectedSince, let batches) = m.appStatus {
             #expect(detectedSince == since)
-            #expect(reason == "连接超时")
+            #expect(batches == 3)
         } else {
-            Issue.record("Expected .offline, got \(m.appHealth)")
+            Issue.record("Expected .offline, got \(m.appStatus)")
         }
+        #expect(m.queueBadgeCount == 3)
+
+        // During backfill after 1 batch completes, remaining badge drops to 2.
+        m.remoteError = nil
+        m.isSyncing = true
+        m.activeSyncProgress = SyncProgress(
+            kind: .backfill,
+            startedAt: Date(),
+            step: .extract,
+            fraction: 0.4,
+            completedBatches: 1,
+            totalBatches: 3
+        )
+        #expect(m.remainingBatchCount == 2)
         #expect(m.queueBadgeCount == 2)
-        #expect(m.hasBacklog)
     }
 
-    @Test("Token masking and memory usage fraction calculations")
-    func tokenMaskAndMemoryFraction() {
+    @Test("Subtitles and paused copy match HANDOFF §3 verbatim")
+    func exactSubtitleCopy() {
+        let now = Date(timeIntervalSince1970: 1_765_936_800)
         let m = makeConfiguredManager()
-        m.apiToken = "wxs_12345678903f9a"
-        #expect(m.maskedTokenDisplay == "wxs_••••••••3f9a")
 
-        m.apiToken = "short"
-        #expect(m.maskedTokenDisplay == "•••••")
+        // Within 1 minute with records
+        m.lastSyncDate = now.addingTimeInterval(-20)
+        m.lastSyncRecordCount = 30
+        #expect(m.mainHeaderSubtitle(now: now) == "上次同步：刚刚，30 条记录")
 
-        m.apiToken = "   "
-        #expect(m.maskedTokenDisplay == "未设置")
+        // 2 minutes ago
+        m.lastSyncDate = now.addingTimeInterval(-125)
+        #expect(m.mainHeaderSubtitle(now: now) == "上次同步 2 分钟前")
 
-        m.realtimeSpool = MemorySpoolStatus(
-            mem_bytes: 33_554_432,
-            max_mem_bytes: 67_108_864,
-            pending_records: 5,
-            pending_blobs: 1,
-            has_disk_spillover: false,
-            delivered_records_total: 0,
-            delivered_blobs_total: 0,
-            spills_total: 0,
-            recalls_captured_total: 0,
-            last_error: nil
-        )
-        #expect(abs(m.memoryUsageFraction - 0.5) < 0.001)
+        // Paused with scheduled sync on vs off
+        m.config.realtimeEnabled = false
+        m.config.autoSyncEnabled = true
+        #expect(m.mainHeaderSubtitle(now: now) == "每 10 分钟同步一次，撤回的消息无法留存")
+        #expect(m.panelShortSubtitle(now: now) == "每 10 分钟同步一次")
+
+        m.config.autoSyncEnabled = false
+        #expect(m.mainHeaderSubtitle(now: now) == "自动同步已全部关闭，只能手动同步")
+        #expect(m.panelShortSubtitle(now: now) == "只能手动同步")
+
+        // Offline retry failed banner
+        m.config.realtimeEnabled = true
+        m.remoteError = "连接超时"
+        m.offlineSince = now.addingTimeInterval(-372)
+        m.retryFailedBanner = true
+        #expect(m.mainHeaderSubtitle(now: now) == "刚刚重试仍无法连接，联网后会自动补传")
     }
 }
 
-// MARK: - 2. Models & Formatters
+// MARK: - 2. Models, URL Validation & Formatting Utilities
 
 @Suite("Models & Formatting Utilities")
 struct ModelsAndFormatTests {
-    @Test("AppConfig infers wxid and formats server host cleanly")
-    func configInferenceAndHost() {
+    @Test("AppConfig validates server URLs, infers wxid, and formats host cleanly")
+    func configInferenceAndValidation() {
         #expect(AppConfig.inferWxid(from: "/path/to/wxid_8k2m4q9r7t_a1b2") == "wxid_8k2m4q9r7t")
         #expect(AppConfig.inferWxid(from: "/path/to/other_dir") == nil)
+
+        #expect(AppConfig.isValidServerURL("https://archive.example.com"))
+        #expect(AppConfig.isValidServerURL("http://127.0.0.1:8787"))
+        #expect(AppConfig.isValidServerURL("http://localhost:8787"))
+        #expect(!AppConfig.isValidServerURL("http://archive.example.com"))
+        #expect(!AppConfig.isValidServerURL("archive.example.com"))
+        #expect(!AppConfig.isValidServerURL(""))
 
         var cfg = AppConfig.defaultConfig()
         cfg.apiBaseURL = "https://archive.example.com"
@@ -310,7 +339,7 @@ struct ModelsAndFormatTests {
         #expect(cfg.serverHostDisplay == "未配置服务器")
     }
 
-    @Test("AppConfig partial JSON decodes with sensible defaults")
+    @Test("AppConfig partial JSON decodes with pureMemoryMode and defaults")
     func partialConfigDecode() throws {
         let json = #"{"apiBaseURL":"https://sync.example.com","syncIntervalSeconds":600}"#
         let decoded = try JSONDecoder().decode(AppConfig.self, from: Data(json.utf8))
@@ -320,11 +349,13 @@ struct ModelsAndFormatTests {
         #expect(decoded.spillAfterSeconds == 60)
         #expect(decoded.flushIntervalSeconds == 5)
         #expect(decoded.realtimeEnabled)
+        #expect(decoded.pureMemoryMode)
     }
 
     @Test("PendingUpgradeItem maps roles and quality labels")
     func pendingUpgradeLabels() {
         let img = PendingUpgradeItem(msg_key: "1", room_id: "r", role: "image", media_md5: "abc", current_quality: "thumb", expires_ms: 0)
+        #expect(img.isImage)
         #expect(!img.isVideo)
         #expect(img.roleDisplay == "图片")
         #expect(img.qualityDisplay == "缩略图")
@@ -341,26 +372,51 @@ struct ModelsAndFormatTests {
         #expect(voice.id != file.id)
     }
 
-    @Test("Format helpers produce stable Chinese copy and monospaced values")
+    @Test("Format helpers produce exact HANDOFF Chinese copy and tabular values")
     func formatHelpers() {
         let base = Date(timeIntervalSince1970: 1_765_936_800)
+        #expect(Format.mibCompact(0) == "0")
         #expect(Format.mibPair(usedBytes: 3_355_443, maxBytes: 67_108_864) == "3.2 / 64 MiB")
+        #expect(Format.mbDecimal(62_200_000) == "62.2")
         #expect(Format.intervalLabel(180) == "3 分钟")
-        #expect(Format.intervalLabel(45) == "45 秒")
-        #expect(Format.countdownMMSS(until: base.addingTimeInterval(472), now: base) == "07:52")
-        #expect(Format.countdownCoarse(until: base, now: base) == "即将执行")
-        #expect(Format.countdownCoarse(until: base.addingTimeInterval(35), now: base) == "不足 1 分钟后执行")
-        #expect(Format.countdownCoarse(until: base.addingTimeInterval(472), now: base) == "8 分钟后执行")
-        #expect(Format.countdownCoarse(until: base.addingTimeInterval(3600), now: base) == "1 小时后执行")
-        #expect(Format.offlineDuration(since: base.addingTimeInterval(-372), now: base) == "6 分 12 秒")
-        #expect(Format.offlineDurationCoarse(since: base.addingTimeInterval(-30), now: base) == "不足 1 分钟")
-        #expect(Format.offlineDurationCoarse(since: base.addingTimeInterval(-372), now: base) == "6 分钟")
-        #expect(Format.offlineDurationCoarse(since: base.addingTimeInterval(-3900), now: base) == "1 小时 5 分")
+        #expect(Format.intervalLabel(600) == "10 分钟")
+        #expect(Format.spillIntervalLabel(30) == "30 秒")
+        #expect(Format.spillIntervalLabel(60) == "60 秒")
+        #expect(Format.spillIntervalLabel(300) == "5 分钟")
+        #expect(Format.span(seconds: 48) == "48 秒")
+        #expect(Format.span(seconds: 372) == "6 分 12 秒")
+        #expect(Format.span(seconds: 425) == "7 分 05 秒")
         #expect(Format.relativeAgo(base.addingTimeInterval(-10), now: base) == "刚刚")
         #expect(Format.relativeAgo(base.addingTimeInterval(-125), now: base) == "2 分钟前")
-        #expect(Format.refreshAgo(nil, now: base) == "尚未刷新")
-        #expect(Format.refreshAgo(base.addingTimeInterval(-15), now: base) == "刚刚刷新")
-        #expect(Format.refreshAgo(base.addingTimeInterval(-185), now: base) == "3 分钟前刷新")
+    }
+
+    @Test("ServerVerificationOutcome titles and error highlights match HANDOFF §6")
+    func serverVerificationMapping() {
+        let ok = ServerVerificationOutcome.testOK(latencyMs: 42)
+        #expect(ok.title == "连接成功，42 ms")
+        #expect(ok.subtitle == "同步接口已开启")
+        #expect(!ok.highlightsURL && !ok.highlightsToken)
+
+        let err401 = ServerVerificationOutcome.unauthorized401
+        #expect(err401.title == "401，Token 无效")
+        #expect(err401.highlightsToken && !err401.highlightsURL)
+        #expect(err401.canForceSave)
+
+        let badURL = ServerVerificationOutcome.badURL
+        #expect(badURL.title == "地址格式不对")
+        #expect(badURL.highlightsURL && !badURL.canForceSave)
+    }
+
+    @Test("MenuBarIconRenderer sets template vs non-template correctly per state")
+    @MainActor
+    func menuBarIconTemplates() {
+        #expect(MenuBarIconRenderer.image(for: .healthy).isTemplate)
+        #expect(MenuBarIconRenderer.image(for: .paused).isTemplate)
+        #expect(MenuBarIconRenderer.image(for: .setup(.diskAccess)).isTemplate)
+        #expect(MenuBarIconRenderer.image(for: .syncing(SyncProgress(kind: .manual, startedAt: Date()))).isTemplate)
+        #expect(!MenuBarIconRenderer.image(for: .offline(since: Date(), batches: 3)).isTemplate)
+        #expect(!MenuBarIconRenderer.image(for: .authError).isTemplate)
+        #expect(!MenuBarIconRenderer.image(for: .serviceUnavailable).isTemplate)
     }
 }
 
@@ -376,10 +432,23 @@ struct HeadlessViewRenderingTests {
             m.selectedSection = section
             if section == .history {
                 m.isSyncing = true
-                m.activeSyncStartedAt = Date().addingTimeInterval(-5)
+                m.activeSyncProgress = SyncProgress(
+                    kind: .manual,
+                    startedAt: Date().addingTimeInterval(-6),
+                    step: .extract,
+                    fraction: 0.48,
+                    completedRecords: 1_204,
+                    totalRecords: 1_426,
+                    completedMedia: 0,
+                    totalMedia: 31
+                )
+                m.history = [
+                    SyncHistoryEntry(timestamp: Date(), trigger: .scheduled, durationSeconds: 1.2, recordsExtracted: 38, blobsStaged: 4, batchesDelivered: 2, success: true, summary: "38 条记录，4 个媒体", isNoChange: false),
+                    SyncHistoryEntry(timestamp: Date().addingTimeInterval(-1200), trigger: .scheduled, durationSeconds: 30.0, recordsExtracted: 0, blobsStaged: 0, batchesDelivered: 0, success: false, summary: "网络超时", isNoChange: false, failureDetail: "30 秒内没有收到响应。1 批数据已写入硬盘。"),
+                ]
             } else if section == .queue {
                 m.remoteError = "连接超时"
-                m.offlineSince = Date().addingTimeInterval(-120)
+                m.offlineSince = Date().addingTimeInterval(-372)
                 m.queue.outboxBatches = [
                     OutboxBatchFile(id: "b1", name: "spool-0001.ndjson.zst", bytes: 4_200_000, modified: Date()),
                 ]
@@ -406,6 +475,53 @@ struct HeadlessViewRenderingTests {
         }
     }
 
+    @Test("MenuBarPanelView renders offscreen across all states in Light and Dark")
+    func menuBarPanelAllStates() {
+        let states: [(String, (SyncManager) -> Void)] = [
+            ("healthy", { _ in }),
+            ("syncing", { m in
+                m.isSyncing = true
+                m.activeSyncProgress = SyncProgress(kind: .manual, startedAt: Date().addingTimeInterval(-6), step: .extract, fraction: 0.48, completedRecords: 1204, totalRecords: 1426, completedMedia: 12, totalMedia: 31)
+            }),
+            ("offline", { m in
+                m.remoteError = "连接超时"
+                m.offlineSince = Date().addingTimeInterval(-372)
+                m.queue.outboxBatches = [OutboxBatchFile(id: "b1", name: "b1.zst", bytes: 600_000, modified: Date())]
+            }),
+            ("auth", { m in
+                m.remoteHTTPStatus = 401
+                m.remoteError = "401 Unauthorized"
+            }),
+            ("paused", { m in
+                m.config.realtimeEnabled = false
+            }),
+            ("setup", { m in
+                m.hasFullDiskAccess = false
+            }),
+        ]
+
+        for (_, mutate) in states {
+            let m = makeConfiguredManager()
+            mutate(m)
+            for dark in [false, true] {
+                let rep = renderHeadless(
+                    MenuBarPanelView(
+                        manager: m,
+                        openMainWindow: {},
+                        openSettings: {},
+                        openSettingsServer: {},
+                        openOnboarding: {},
+                        quitApp: {}
+                    ),
+                    size: NSSize(width: 340, height: 340),
+                    dark: dark
+                )
+                #expect(rep != nil)
+                #expect((rep?.pixelsWide ?? 0) >= 340)
+            }
+        }
+    }
+
     @Test("SettingsWindowView renders offscreen across all 3 tabs")
     func settingsAllTabs() {
         for tab in SettingsTab.allCases {
@@ -426,175 +542,16 @@ struct HeadlessViewRenderingTests {
         let m = makeConfiguredManager()
         m.hasFullDiskAccess = false
         let rep = renderHeadless(
-            OnboardingWindowView(manager: m, onDismiss: {}),
-            size: NSSize(width: 760, height: 566),
+            OnboardingWindowView(manager: m, onDismiss: {}, onFinishAndShowPanel: {}),
+            size: NSSize(width: 640, height: 430),
             dark: false
         )
         #expect(rep != nil)
-        #expect((rep?.pixelsWide ?? 0) >= 760)
+        #expect((rep?.pixelsWide ?? 0) >= 640)
     }
 }
 
-// MARK: - 4. Settings Draft Dirty-State & Diff Summary Tests
-
-@Suite("Settings Draft Dirty State")
-struct SettingsDirtyStateTests {
-    private func sampleConfig() -> AppConfig {
-        AppConfig(
-            apiBaseURL: "https://archive.example.com",
-            wechatDir: "/Users/demo/wxid_test1234_abcd",
-            wxid: "wxid_test1234",
-            account: "personal",
-            spoolDir: "/tmp/wx-db-spool",
-            syncIntervalSeconds: 600,
-            autoSyncEnabled: true,
-            realtimeEnabled: true,
-            maxMemorySpoolMiB: 64,
-            spillAfterSeconds: 60,
-            flushIntervalSeconds: 2
-        )
-    }
-
-    @Test("Clean, uninitialized, and post-save states are never dirty")
-    func cleanAndSavedStates() {
-        let cfg = sampleConfig()
-
-        let clean = SettingsDraftDiff(
-            savedConfig: cfg,
-            savedToken: "tok_1",
-            savedLoginItem: true,
-            draftConfig: cfg,
-            draftToken: "tok_1",
-            draftLoginItem: true,
-            initialized: true,
-            savedBanner: false
-        )
-        #expect(!clean.isDirty)
-        #expect(clean.pendingChanges.isEmpty)
-        #expect(clean.footerStatusText == "当前配置已生效")
-
-        let justSaved = SettingsDraftDiff(
-            savedConfig: cfg,
-            savedToken: "tok_1",
-            savedLoginItem: true,
-            draftConfig: cfg,
-            draftToken: "tok_1",
-            draftLoginItem: true,
-            initialized: true,
-            savedBanner: true
-        )
-        #expect(!justSaved.isDirty)
-        #expect(justSaved.footerStatusText == "已保存并应用 · 连接与监听状态已刷新")
-
-        // Before onAppear initializes draft, mismatched values must not flash dirty.
-        var different = cfg
-        different.flushIntervalSeconds = 10
-        let uninitialized = SettingsDraftDiff(
-            savedConfig: cfg,
-            savedToken: "tok_1",
-            savedLoginItem: true,
-            draftConfig: different,
-            draftToken: "",
-            draftLoginItem: false,
-            initialized: false,
-            savedBanner: false
-        )
-        #expect(!uninitialized.isDirty)
-        #expect(uninitialized.footerStatusText == "当前配置已生效")
-    }
-
-    @Test("Single-field edits produce exact Chinese diff summaries across all 3 tabs")
-    func singleFieldSummaries() {
-        let base = sampleConfig()
-
-        // Sync tab: flush interval 2s -> 5s (matches handoff screenshot 13)
-        var d1 = base
-        d1.flushIntervalSeconds = 5
-        let diffFlush = SettingsDraftDiff(
-            savedConfig: base, savedToken: "tok", savedLoginItem: true,
-            draftConfig: d1, draftToken: "tok", draftLoginItem: true,
-            initialized: true, savedBanner: false
-        )
-        #expect(diffFlush.isDirty)
-        #expect(diffFlush.footerStatusText == "1 项更改未保存：正常攒批推送间隔 2 秒 → 5 秒")
-
-        // Server tab: Sync Token (matches handoff screenshot 14)
-        let diffToken = SettingsDraftDiff(
-            savedConfig: base, savedToken: "tok_old", savedLoginItem: true,
-            draftConfig: base, draftToken: "tok_new", draftLoginItem: true,
-            initialized: true, savedBanner: true
-        )
-        #expect(diffToken.isDirty)
-        #expect(diffToken.footerStatusText == "1 项更改未保存：Sync Token")
-
-        // Sync tab: login item toggle
-        let diffLogin = SettingsDraftDiff(
-            savedConfig: base, savedToken: "tok", savedLoginItem: true,
-            draftConfig: base, draftToken: "tok", draftLoginItem: false,
-            initialized: true, savedBanner: false
-        )
-        #expect(diffLogin.footerStatusText == "1 项更改未保存：开机自启 开 → 关")
-
-        // Sync tab: memory cap & spill threshold
-        var dMem = base
-        dMem.maxMemorySpoolMiB = 128
-        let diffMem = SettingsDraftDiff(
-            savedConfig: base, savedToken: "tok", savedLoginItem: true,
-            draftConfig: dMem, draftToken: "tok", draftLoginItem: true,
-            initialized: true, savedBanner: false
-        )
-        #expect(diffMem.footerStatusText == "1 项更改未保存：内存缓冲上限 64 MiB → 128 MiB")
-
-        var dSpill = base
-        dSpill.spillAfterSeconds = 300
-        let diffSpill = SettingsDraftDiff(
-            savedConfig: base, savedToken: "tok", savedLoginItem: true,
-            draftConfig: dSpill, draftToken: "tok", draftLoginItem: true,
-            initialized: true, savedBanner: false
-        )
-        #expect(diffSpill.footerStatusText == "1 项更改未保存：断网溢写落盘阈值 1 分钟 → 5 分钟")
-
-        // Data source tab: keychain account
-        var dAcct = base
-        dAcct.account = "work"
-        let diffAcct = SettingsDraftDiff(
-            savedConfig: base, savedToken: "tok", savedLoginItem: true,
-            draftConfig: dAcct, draftToken: "tok", draftLoginItem: true,
-            initialized: true, savedBanner: false
-        )
-        #expect(diffAcct.footerStatusText == "1 项更改未保存：解密钥匙串账户名")
-    }
-
-    @Test("Multi-field edits report exact count and preview first two changes")
-    func multiFieldSummaryAndRevert() {
-        let base = sampleConfig()
-        var edited = base
-        edited.apiBaseURL = "https://new.example.com"
-        edited.syncIntervalSeconds = 1800
-        edited.wechatDir = "/Users/demo/wxid_other"
-
-        let multi = SettingsDraftDiff(
-            savedConfig: base, savedToken: "tok_old", savedLoginItem: true,
-            draftConfig: edited, draftToken: "tok_new", draftLoginItem: true,
-            initialized: true, savedBanner: false
-        )
-        #expect(multi.isDirty)
-        #expect(multi.pendingChanges.count == 4)
-        #expect(multi.footerStatusText == "4 项更改未保存：服务器地址、Sync Token")
-
-        // Reverting draft back to saved clears dirty state cleanly.
-        let reverted = SettingsDraftDiff(
-            savedConfig: base, savedToken: "tok_old", savedLoginItem: true,
-            draftConfig: base, draftToken: "tok_old", draftLoginItem: true,
-            initialized: true, savedBanner: false
-        )
-        #expect(!reverted.isDirty)
-        #expect(reverted.pendingChanges.isEmpty)
-        #expect(reverted.footerStatusText == "当前配置已生效")
-    }
-}
-
-// MARK: - 5. In-Process CollectorBackend & QueueStateReader Tests
+// MARK: - 4. In-Process CollectorBackend & QueueStateReader Tests
 
 private final class MockWatcherHandle: CollectorWatcherHandle, @unchecked Sendable {
     private let lock = NSLock()
@@ -824,9 +781,9 @@ struct CollectorBridgeAndQueueTests {
         #expect(mock.oneShotSyncCount == 0)
         #expect(m.history.first?.recordsExtracted == 12)
         #expect(m.history.first?.batchesDelivered == 1)
+        #expect(m.syncDoneFlash)
 
-        // Watcher's immediate "catchup" status echo for that manual syncNow() must not add a
-        // duplicate "进程内定期补同步完成" log, whereas a later background catchup must log normally.
+        // Watcher's immediate "catchup" status echo for that manual syncNow() must not add a duplicate log.
         let emptySpool = MemorySpoolStatus(
             mem_bytes: 0,
             max_mem_bytes: 67_108_864,
@@ -926,7 +883,6 @@ struct CollectorBridgeAndQueueTests {
         #expect(snap.pendingUpgrades.count == 1)
         #expect(snap.pendingUpgrades.first?.media_md5 == "0123456789abcdef")
 
-        // Second read hits mtime/size cache cleanly with identical result.
         let cachedSnap = await reader.readSnapshot(spoolPath: tmp.path)
         #expect(cachedSnap == snap)
     }
@@ -960,7 +916,6 @@ struct CollectorBridgeAndQueueTests {
         )
         m.hasSavedConfigFile = true
 
-        // 1. Start watcher #1.
         m.startRealtimeWatcher()
         for _ in 0 ..< 40 where !m.realtimeRunning {
             try await Task.sleep(for: .milliseconds(15))
@@ -968,18 +923,15 @@ struct CollectorBridgeAndQueueTests {
         let handle1 = try #require(mock.lastHandle)
         #expect(handle1.id == 1)
 
-        // 2. Restart watcher twice rapidly while watcher #1 is still exiting on a background thread.
         m.restartRealtimeWatcher()
         m.restartRealtimeWatcher()
         for _ in 0 ..< 40 where !mock.snapshotEvents().contains("stop-begin:1:wait=true") {
             try await Task.sleep(for: .milliseconds(15))
         }
-        // Main thread stayed unblocked and watcher #2 MUST NOT have started yet.
         #expect(handle1.stopCalls == [true])
         #expect(handle1.stopExecutedOnMainThread == [false])
         #expect(mock.startWatcherCount == 1)
 
-        // 3. Release watcher #1 exit gate -> exactly ONE new watcher (#2) starts after stop-end:1.
         let secondGate = DispatchSemaphore(value: 0)
         mock.nextStopGate = secondGate
         firstGate.signal()
@@ -995,8 +947,6 @@ struct CollectorBridgeAndQueueTests {
             "start:2",
         ])
 
-        // 4. Trigger restart on watcher #2, then immediately stop before #2 exits -> superseded
-        //    watchGeneration must prevent watcher #3 from starting once #2 finishes exiting.
         m.restartRealtimeWatcher()
         for _ in 0 ..< 40 where !mock.snapshotEvents().contains("stop-begin:2:wait=true") {
             try await Task.sleep(for: .milliseconds(15))
@@ -1050,7 +1000,6 @@ struct CollectorBridgeAndQueueTests {
         )
         m.hasSavedConfigFile = true
 
-        // Watcher receives trimmed keyHex and 30s default idlePollMs.
         m.startRealtimeWatcher()
         for _ in 0 ..< 40 where !m.realtimeRunning {
             try await Task.sleep(for: .milliseconds(15))
@@ -1058,7 +1007,6 @@ struct CollectorBridgeAndQueueTests {
         #expect(mock.lastWatchConfig?.keyHex == expectedHex)
         #expect(mock.lastWatchConfig?.idlePollMs == 30_000)
 
-        // Stop watcher and verify one-shot doctor & sync also forward keyHex.
         m.stopRealtimeWatcher(waitForExit: true)
         m.runDoctor()
         for _ in 0 ..< 40 where m.isRunningDoctor {
@@ -1069,12 +1017,24 @@ struct CollectorBridgeAndQueueTests {
         await m.performSync(trigger: .manual)
         #expect(mock.lastSyncKeyHex == expectedHex)
 
-        // Missing key falls back to nil so Rust CLI/env fallback still works.
         m.config.account = "missing-acct"
         m.runDoctor()
         for _ in 0 ..< 40 where m.isRunningDoctor {
             try await Task.sleep(for: .milliseconds(15))
         }
         #expect(mock.lastDoctorKeyHex == nil)
+    }
+
+    @Test("Watcher unexpected exit keeps global status healthy and escalates consecutive exits to ERROR")
+    func watcherUnexpectedExitPolicy() {
+        let m = makeConfiguredManager()
+        m.watchGeneration = 7
+        m.handleWatcherExited(generation: 7, errorMessage: "broken pipe")
+        #expect(m.appStatus == .healthy)
+        #expect(m.logEntries.first?.level == .warn)
+
+        m.handleWatcherExited(generation: 7, errorMessage: "broken pipe again")
+        #expect(m.appStatus == .healthy)
+        #expect(m.logEntries.first?.level == .error)
     }
 }

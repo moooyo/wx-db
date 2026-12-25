@@ -39,40 +39,48 @@ cp "$APP_SRC/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 echo "3. Compiling macOS 26 Light/Dark AppIcon (.icon) and Assets.car..."
 ICON_BUNDLE="$STAGE_DIR/AppIcon.icon"
 mkdir -p "$ICON_BUNDLE/Assets"
-cp "$APP_SRC/Assets.xcassets/AppLogo.imageset/AppIcon-Light-1024.png" "$ICON_BUNDLE/Assets/light.png"
-cp "$APP_SRC/Assets.xcassets/AppLogo.imageset/AppIcon-Dark-1024.png" "$ICON_BUNDLE/Assets/dark.png"
+cp "$APP_SRC/AppIconLayers/glyph-white.png" "$ICON_BUNDLE/Assets/glyph-white.png"
+cp "$APP_SRC/AppIconLayers/glyph-green.png" "$ICON_BUNDLE/Assets/glyph-green.png"
 cat > "$ICON_BUNDLE/icon.json" << 'JSON'
 {
-  "fill": "automatic",
+  "fill-specializations": [
+    {
+      "value": {
+        "linear-gradient": [
+          "srgb:0.31765,0.90588,0.52157,1.00000",
+          "srgb:0.02745,0.70588,0.40392,1.00000"
+        ]
+      }
+    },
+    {
+      "appearance": "dark",
+      "value": {
+        "linear-gradient": [
+          "srgb:0.17255,0.20000,0.18431,1.00000",
+          "srgb:0.05882,0.08627,0.07451,1.00000"
+        ]
+      }
+    }
+  ],
   "groups": [
     {
       "layers": [
         {
-          "image-name": "light.png",
-          "name": "light",
-          "opacity": 1,
-          "opacity-specializations": [
+          "image-name-specializations": [
+            {
+              "value": "glyph-white.png"
+            },
             {
               "appearance": "dark",
-              "value": 0
+              "value": "glyph-green.png"
             }
-          ]
-        },
-        {
-          "image-name": "dark.png",
-          "name": "dark",
-          "opacity": 0,
-          "opacity-specializations": [
-            {
-              "appearance": "dark",
-              "value": 1
-            }
-          ]
+          ],
+          "name": "glyph"
         }
       ],
       "shadow": {
-        "kind": "none",
-        "opacity": 0
+        "kind": "neutral",
+        "opacity": 0.25
       },
       "translucency": {
         "enabled": false,
