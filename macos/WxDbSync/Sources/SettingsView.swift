@@ -85,8 +85,9 @@ struct SettingsWindowView: View {
         }
         .background(DS.window.ignoresSafeArea())
         .background(
-            SettingsWindowChromeConfigurator(
+            TopPinnedWindowChromeConfigurator(
                 title: manager.selectedSettingsTab.rawValue,
+                width: DS.settingsWidth,
                 contentHeight: measuredContentHeight,
                 reduceMotion: reduceMotion
             )
@@ -98,6 +99,9 @@ struct SettingsWindowView: View {
             syncServerDraftFromManager()
             draftKeychainAccount = manager.config.account
             manager.refreshPermissions()
+        }
+        .onDisappear {
+            commitKeychainAccount()
         }
         .onChange(of: manager.config.apiBaseURL) { _, newValue in
             if !isServerDirty {
@@ -265,6 +269,7 @@ struct SettingsWindowView: View {
                                         .font(.system(size: 13, weight: .semibold))
                                         .foregroundStyle(outcome.isFailure ? DS.redText : Color.primary)
                                         .monospacedDigit()
+                                        .lineLimit(1)
                                     Text(outcome.subtitle)
                                         .font(.system(size: 12))
                                         .foregroundStyle(DS.secondaryLabel)
@@ -627,15 +632,13 @@ struct SettingsWindowView: View {
                             WxTextField(
                                 placeholder: "personal",
                                 text: $draftKeychainAccount,
-                                onSubmit: { commitKeychainAccount() }
-                            )
-                            .onChange(of: draftKeychainAccount) { _, newValue in
-                                let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                                if trimmed != manager.config.account && !trimmed.isEmpty {
-                                    manager.updateKeychainAccount(trimmed)
-                                    flashSaved(.src)
+                                onSubmit: { commitKeychainAccount() },
+                                onFocusChange: { focused in
+                                    if !focused {
+                                        commitKeychainAccount()
+                                    }
                                 }
-                            }
+                            )
                         }
                         .frame(minHeight: 52)
 
@@ -795,6 +798,8 @@ struct SettingsWindowView: View {
                 .transition(.opacity)
             }
         }
+        .frame(height: 18)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: showSaved)
         .padding(.horizontal, 4)
         .padding(.bottom, 8)
     }
@@ -883,103 +888,5 @@ private struct PopupCapsuleLabel: View {
         }
         .contentShape(Capsule())
         .onHover { isHovered = $0 }
-    }
-}
-
-/// Configures the Settings `NSWindow` chrome once and performs top-edge-pinned smooth AppKit
-/// height resizing whenever the active tab's measured content height changes.
-private struct SettingsWindowChromeConfigurator: NSViewRepresentable {
-    let title: String
-    let contentHeight: CGFloat
-    let reduceMotion: Bool
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView()
-        apply(to: view, coordinator: context.coordinator)
-        return view
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {
-        apply(to: nsView, coordinator: context.coordinator)
-    }
-
-    private func apply(to view: NSView, coordinator: Coordinator) {
-        let nextTitle = title
-        let nextContentHeight = contentHeight
-        let shouldReduceMotion = reduceMotion
-
-        DispatchQueue.main.async {
-            guard let window = view.window else { return }
-            let windowID = ObjectIdentifier(window)
-            if coordinator.configuredWindowID != windowID {
-                coordinator.configuredWindowID = windowID
-                coordinator.hasAppliedInitialFrame = false
-                coordinator.lastAppliedWindowHeight = nil
-                window.titleVisibility = .hidden
-                window.titlebarAppearsTransparent = true
-                window.titlebarSeparatorStyle = .none
-                window.toolbar = nil
-                window.styleMask.insert(.fullSizeContentView)
-                window.backgroundColor = NSColor(named: NSColor.Name("WxWindow")) ?? NSColor(DS.window)
-                window.isMovableByWindowBackground = true
-                window.standardWindowButton(.miniaturizeButton)?.isEnabled = false
-                window.standardWindowButton(.zoomButton)?.isEnabled = false
-                window.contentMinSize = NSSize(width: DS.settingsWidth, height: 200)
-                window.contentMaxSize = NSSize(width: DS.settingsWidth, height: 900)
-                window.initialFirstResponder = nil
-                DispatchQueue.main.async {
-                    window.makeFirstResponder(nil)
-                }
-            }
-
-            if window.title != nextTitle {
-                window.title = nextTitle
-            }
-
-            guard nextContentHeight > 0 else { return }
-            let currentFrame = window.frame
-            let titlebarInset = max(0, currentFrame.height - window.contentLayoutRect.height)
-            let targetHeight = ceil(nextContentHeight + titlebarInset)
-
-            if let last = coordinator.lastAppliedWindowHeight,
-               abs(last - targetHeight) < 1,
-               abs(currentFrame.height - targetHeight) < 1
-            {
-                return
-            }
-
-            let isInitial = !coordinator.hasAppliedInitialFrame || !window.isVisible
-            coordinator.hasAppliedInitialFrame = true
-            coordinator.lastAppliedWindowHeight = targetHeight
-
-            var targetOriginY = currentFrame.maxY - targetHeight
-            if let visibleFrame = window.screen?.visibleFrame {
-                targetOriginY = max(visibleFrame.minY, targetOriginY)
-            }
-            let targetFrame = NSRect(
-                x: currentFrame.origin.x,
-                y: targetOriginY,
-                width: DS.settingsWidth,
-                height: targetHeight
-            )
-
-            if isInitial || shouldReduceMotion {
-                window.setFrame(targetFrame, display: true, animate: false)
-            } else {
-                NSAnimationContext.runAnimationGroup { ctx in
-                    ctx.duration = 0.20
-                    ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                    window.animator().setFrame(targetFrame, display: true)
-                }
-            }
-        }
-    }
-
-    final class Coordinator {
-        var configuredWindowID: ObjectIdentifier?
-        var hasAppliedInitialFrame = false
-        var lastAppliedWindowHeight: CGFloat?
     }
 }

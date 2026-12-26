@@ -584,13 +584,7 @@ struct WxSegmentedPicker<Selection: Hashable>: View {
                 let isSelected = option.value == selection
                 Button {
                     guard isEnabled, selection != option.value else { return }
-                    if reduceMotion {
-                        selection = option.value
-                    } else {
-                        withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) {
-                            selection = option.value
-                        }
-                    }
+                    selection = option.value
                 } label: {
                     Text(option.label)
                         .font(.system(size: 12, weight: .medium))
@@ -631,6 +625,10 @@ struct WxSegmentedPicker<Selection: Hashable>: View {
             }
         }
         .padding(2)
+        .animation(
+            reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.84),
+            value: selection
+        )
         .background(DS.sunken, in: Capsule())
         .overlay {
             if contrast == .increased {
@@ -653,13 +651,7 @@ struct WxSegmentedPicker<Selection: Hashable>: View {
             return .ignored
         }
         let next = (idx + delta + options.count) % options.count
-        if reduceMotion {
-            selection = options[next].value
-        } else {
-            withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) {
-                selection = options[next].value
-            }
-        }
+        selection = options[next].value
         return .handled
     }
 }
@@ -760,24 +752,50 @@ struct WxTextField: View {
     var isError: Bool = false
     var monospaced: Bool = false
     var onSubmit: (() -> Void)?
+    var onFocusChange: ((Bool) -> Void)?
+
+    @FocusState private var isFocused: Bool
+
+    private var borderColor: Color {
+        if isError { return DS.red }
+        if isFocused { return DS.accent }
+        return DS.fieldBorder
+    }
 
     var body: some View {
-        TextField("", text: $text, prompt: Text(placeholder))
-            .labelsHidden()
-            .textFieldStyle(.plain)
-            .font(monospaced ? .system(size: 12, design: .monospaced) : .system(size: 13))
-            .padding(.horizontal, 12)
-            .frame(height: 32)
-            .background(
-                DS.fieldBackground,
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(isError ? DS.red : DS.fieldBorder, lineWidth: isError ? 1.5 : 1)
-                    .allowsHitTesting(false)
-            )
-            .onSubmit { onSubmit?() }
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        HStack(spacing: 0) {
+            TextField("", text: $text, prompt: Text(placeholder))
+                .labelsHidden()
+                .textFieldStyle(.plain)
+                .font(monospaced ? .system(size: 12, design: .monospaced) : .system(size: 13))
+                .focused($isFocused)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onSubmit { onSubmit?() }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 32)
+        .background(DS.fieldBackground, in: shape)
+        .overlay(
+            shape
+                .strokeBorder(borderColor, lineWidth: (isError || isFocused) ? 1.5 : 1)
+                .allowsHitTesting(false)
+        )
+        .shadow(
+            color: isFocused ? (isError ? DS.red : DS.accent).opacity(0.20) : .clear,
+            radius: 2,
+            x: 0,
+            y: 0
+        )
+        .contentShape(shape)
+        .onTapGesture {
+            if !isFocused {
+                isFocused = true
+            }
+        }
+        .onChange(of: isFocused) { _, focused in
+            onFocusChange?(focused)
+        }
     }
 }
 
@@ -788,20 +806,37 @@ struct WxTokenField: View {
     var placeholder: String = "粘贴 Sync Token"
     var onSubmit: (() -> Void)?
 
+    @FocusState private var isFocused: Bool
+
+    private var borderColor: Color {
+        if isError { return DS.red }
+        if isFocused { return DS.accent }
+        return DS.fieldBorder
+    }
+
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         HStack(spacing: 4) {
-            Group {
+            ZStack(alignment: .leading) {
                 if reveal {
                     TextField("", text: $token, prompt: Text(placeholder))
-                        .font(.system(size: 12, design: .monospaced))
+                        .font(.system(size: 13, design: .monospaced))
+                        .focused($isFocused)
                 } else {
                     SecureField("", text: $token, prompt: Text(placeholder))
                         .font(.system(size: 13))
+                        .focused($isFocused)
                 }
             }
             .labelsHidden()
             .textFieldStyle(.plain)
-            .frame(maxWidth: .infinity)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if !isFocused {
+                    isFocused = true
+                }
+            }
             .onSubmit { onSubmit?() }
 
             HStack(spacing: 2) {
@@ -810,6 +845,7 @@ struct WxTokenField: View {
                     helpText: "从剪贴板粘贴",
                     accessibilityLabelText: "从剪贴板粘贴"
                 ) {
+                    isFocused = true
                     if let str = NSPasteboard.general.string(forType: .string)?
                         .trimmingCharacters(in: .whitespacesAndNewlines),
                        !str.isEmpty
@@ -823,21 +859,30 @@ struct WxTokenField: View {
                     helpText: "显示或隐藏",
                     accessibilityLabelText: "显示或隐藏 Token"
                 ) {
+                    let wasFocused = isFocused
                     reveal.toggle()
+                    if wasFocused {
+                        DispatchQueue.main.async {
+                            isFocused = true
+                        }
+                    }
                 }
             }
         }
         .padding(.leading, 12)
         .padding(.trailing, 5)
         .frame(height: 32)
-        .background(
-            DS.fieldBackground,
-            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-        )
+        .background(DS.fieldBackground, in: shape)
         .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(isError ? DS.red : DS.fieldBorder, lineWidth: isError ? 1.5 : 1)
+            shape
+                .strokeBorder(borderColor, lineWidth: (isError || isFocused) ? 1.5 : 1)
                 .allowsHitTesting(false)
+        )
+        .shadow(
+            color: isFocused ? (isError ? DS.red : DS.accent).opacity(0.20) : .clear,
+            radius: 2,
+            x: 0,
+            y: 0
         )
     }
 }
@@ -907,6 +952,106 @@ struct WindowDragHandle: NSViewRepresentable {
         override func mouseDown(with event: NSEvent) {
             window?.performDrag(with: event)
         }
+    }
+}
+
+/// Configures a fixed-width seamless hidden-titlebar `NSWindow` once and smoothly animates height
+/// changes with the window's top edge (`frame.maxY`) locked in place so headers and tab bars never jump.
+struct TopPinnedWindowChromeConfigurator: NSViewRepresentable {
+    let title: String
+    let width: CGFloat
+    let contentHeight: CGFloat
+    let reduceMotion: Bool
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        apply(to: view, coordinator: context.coordinator)
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        apply(to: nsView, coordinator: context.coordinator)
+    }
+
+    private func apply(to view: NSView, coordinator: Coordinator) {
+        let nextTitle = title
+        let fixedWidth = width
+        let nextContentHeight = contentHeight
+        let shouldReduceMotion = reduceMotion
+
+        DispatchQueue.main.async {
+            guard let window = view.window else { return }
+            let windowID = ObjectIdentifier(window)
+            if coordinator.configuredWindowID != windowID {
+                coordinator.configuredWindowID = windowID
+                coordinator.hasAppliedInitialFrame = false
+                coordinator.lastAppliedWindowHeight = nil
+                window.titleVisibility = .hidden
+                window.titlebarAppearsTransparent = true
+                window.titlebarSeparatorStyle = .none
+                window.toolbar = nil
+                window.styleMask.insert(.fullSizeContentView)
+                window.backgroundColor = NSColor(named: NSColor.Name("WxWindow")) ?? NSColor(DS.window)
+                window.isMovableByWindowBackground = true
+                window.standardWindowButton(.miniaturizeButton)?.isEnabled = false
+                window.standardWindowButton(.zoomButton)?.isEnabled = false
+                window.contentMinSize = NSSize(width: fixedWidth, height: 200)
+                window.contentMaxSize = NSSize(width: fixedWidth, height: 900)
+                window.initialFirstResponder = nil
+                DispatchQueue.main.async {
+                    window.makeFirstResponder(nil)
+                }
+            }
+
+            if window.title != nextTitle {
+                window.title = nextTitle
+            }
+
+            guard nextContentHeight > 0 else { return }
+            let currentFrame = window.frame
+            let titlebarInset = max(0, currentFrame.height - window.contentLayoutRect.height)
+            let targetHeight = ceil(nextContentHeight + titlebarInset)
+
+            if let last = coordinator.lastAppliedWindowHeight,
+               abs(last - targetHeight) < 1,
+               abs(currentFrame.height - targetHeight) < 1
+            {
+                return
+            }
+
+            let isInitial = !coordinator.hasAppliedInitialFrame || !window.isVisible
+            coordinator.hasAppliedInitialFrame = true
+            coordinator.lastAppliedWindowHeight = targetHeight
+
+            var targetOriginY = currentFrame.maxY - targetHeight
+            if let visibleFrame = window.screen?.visibleFrame {
+                targetOriginY = max(visibleFrame.minY, targetOriginY)
+            }
+            let targetFrame = NSRect(
+                x: currentFrame.origin.x,
+                y: targetOriginY,
+                width: fixedWidth,
+                height: targetHeight
+            )
+
+            if isInitial || shouldReduceMotion {
+                window.setFrame(targetFrame, display: true, animate: false)
+            } else {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.20
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    window.animator().setFrame(targetFrame, display: true)
+                }
+            }
+        }
+    }
+
+    final class Coordinator {
+        var configuredWindowID: ObjectIdentifier?
+        var hasAppliedInitialFrame = false
+        var lastAppliedWindowHeight: CGFloat?
     }
 }
 

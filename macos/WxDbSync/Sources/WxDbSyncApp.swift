@@ -138,7 +138,7 @@ struct WxDbSyncApp: App {
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
 
-        // 4. First-Run Onboarding Window (HANDOFF §2 & §7)
+        // 4. First-Run Onboarding Window (HANDOFF §2 & §7) — top-pinned smooth AppKit height resize
         Window("欢迎使用 WxDbSync", id: "onboarding") {
             OnboardingWindowView(
                 manager: manager,
@@ -149,17 +149,10 @@ struct WxDbSyncApp: App {
                     }
                 }
             )
-            .background(WindowLifecycleAccessor(id: "onboarding", delegate: appDelegate, clearInitialFocus: true) { window in
-                window.titleVisibility = .hidden
-                window.titlebarAppearsTransparent = true
-                window.titlebarSeparatorStyle = .none
-                window.styleMask.insert(.fullSizeContentView)
-                window.backgroundColor = NSColor(named: NSColor.Name("WxWindow")) ?? NSColor(DS.window)
-                window.isMovableByWindowBackground = true
-            })
+            .background(WindowLifecycleAccessor(id: "onboarding", delegate: appDelegate, clearInitialFocus: true) { _ in })
         }
         .windowStyle(.hiddenTitleBar)
-        .windowResizability(.contentSize)
+        .defaultSize(width: DS.onboardingWidth, height: 434)
         .defaultPosition(.center)
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)

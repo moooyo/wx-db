@@ -21,6 +21,9 @@ struct OnboardingWindowView: View {
     @State private var enableRealtime: Bool = true
     @State private var enableLoginItem: Bool = true
     @State private var isFinishing: Bool = false
+    @State private var measuredContentHeight: CGFloat = 0
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let stepTitles = [
         "欢迎使用 WxDbSync",
@@ -56,7 +59,7 @@ struct OnboardingWindowView: View {
                     .font(.system(size: 13))
                     .foregroundStyle(DS.secondaryLabel)
                     .multilineTextAlignment(.center)
-                    .frame(maxWidth: 440)
+                    .frame(maxWidth: 440, minHeight: 34, alignment: .top)
                     .padding(.top, 4)
             }
             .padding(.top, 2)
@@ -64,7 +67,7 @@ struct OnboardingWindowView: View {
 
             // 3-Step Horizontal Stepper
             stepperBar
-                .padding(.top, 20)
+                .padding(.top, 16)
 
             // Step Body
             VStack(alignment: .leading, spacing: 0) {
@@ -80,7 +83,8 @@ struct OnboardingWindowView: View {
             .padding(.top, 22)
             .padding(.horizontal, 36)
             .padding(.bottom, 24)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: 184, alignment: .topLeading)
+            .transaction { $0.animation = nil }
 
             // Footer Bar
             WxDivider()
@@ -106,8 +110,31 @@ struct OnboardingWindowView: View {
             .padding(.vertical, 14)
             .padding(.horizontal, 20)
         }
-        .frame(width: DS.onboardingWidth)
+        .fixedSize(horizontal: false, vertical: true)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            ceil(proxy.size.height)
+        } action: { newHeight in
+            if newHeight > 0 && abs(newHeight - measuredContentHeight) >= 1 {
+                measuredContentHeight = newHeight
+            }
+        }
+        .frame(
+            minWidth: DS.onboardingWidth,
+            maxWidth: DS.onboardingWidth,
+            minHeight: 0,
+            maxHeight: .infinity,
+            alignment: .top
+        )
+        .clipped()
         .background(DS.window.ignoresSafeArea())
+        .background(
+            TopPinnedWindowChromeConfigurator(
+                title: stepTitles[step - 1],
+                width: DS.onboardingWidth,
+                contentHeight: measuredContentHeight,
+                reduceMotion: reduceMotion
+            )
+        )
         .windowMinimizeBehavior(.disabled)
         .windowResizeBehavior(.disabled)
         .windowFullScreenBehavior(.disabled)
@@ -291,8 +318,9 @@ struct OnboardingWindowView: View {
                             placeholder: "https://archive.example.com",
                             text: Binding(
                                 get: { serverURL },
-                                set: {
-                                    serverURL = $0
+                                set: { newValue in
+                                    guard newValue != serverURL else { return }
+                                    serverURL = newValue
                                     step2Outcome = nil
                                 }
                             ),
@@ -313,8 +341,9 @@ struct OnboardingWindowView: View {
                         WxTokenField(
                             token: Binding(
                                 get: { token },
-                                set: {
-                                    token = $0
+                                set: { newValue in
+                                    guard newValue != token else { return }
+                                    token = newValue
                                     step2Outcome = nil
                                 }
                             ),

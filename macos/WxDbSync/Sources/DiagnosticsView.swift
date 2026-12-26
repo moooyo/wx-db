@@ -37,6 +37,7 @@ struct DiagnosticsPage: View {
                 doctorSection
                 serverSection
             }
+            .fixedSize(horizontal: false, vertical: true)
 
             logsSection
                 .padding(.top, 26)
@@ -78,9 +79,11 @@ struct DiagnosticsPage: View {
                         checkRowView(row)
                     }
                 }
+                .frame(maxHeight: .infinity, alignment: .top)
             }
+            .frame(maxHeight: .infinity, alignment: .top)
         }
-        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     private var doctorRows: [CheckRowModel] {
@@ -170,9 +173,11 @@ struct DiagnosticsPage: View {
                         checkRowView(row)
                     }
                 }
+                .frame(maxHeight: .infinity, alignment: .top)
             }
+            .frame(maxHeight: .infinity, alignment: .top)
         }
-        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     private var connectionRows: [CheckRowModel] {
@@ -314,7 +319,11 @@ struct DiagnosticsPage: View {
                         HStack(spacing: 6) {
                             Image(systemName: copiedFeedback ? "checkmark" : "doc.on.doc")
                                 .font(.system(size: 11, weight: .medium))
-                            Text(copiedFeedback ? "已拷贝" : "拷贝")
+                                .frame(width: 12)
+                            ZStack {
+                                Text("已拷贝").opacity(0)
+                                Text(copiedFeedback ? "已拷贝" : "拷贝")
+                            }
                         }
                     }
                     .buttonStyle(WxCapsuleButtonStyle(prominent: false, small: true))

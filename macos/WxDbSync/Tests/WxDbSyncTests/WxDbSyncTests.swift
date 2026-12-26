@@ -632,6 +632,7 @@ private final class MockCollectorBackend: CollectorBackend, @unchecked Sendable 
     var onEachSyncProgressDispatched: (@MainActor @Sendable () -> Void)?
     var nextSyncReport: SyncReport?
     var nextSyncError: Error?
+    var nextDoctorReport: DoctorReport?
 
     func recordEvent(_ event: String) {
         lock.withLock { events.append(event) }
@@ -647,9 +648,15 @@ private final class MockCollectorBackend: CollectorBackend, @unchecked Sendable 
         account: String,
         keyHex: String?
     ) async throws -> DoctorReport {
-        lock.withLock {
+        let custom: DoctorReport? = lock.withLock {
             oneShotDoctorCount += 1
             lastDoctorKeyHex = keyHex
+            let rep = nextDoctorReport
+            nextDoctorReport = nil
+            return rep
+        }
+        if let custom {
+            return custom
         }
         return DoctorReport(
             wechat_dir: wechatDir,
@@ -1520,5 +1527,29 @@ struct CollectorBridgeAndQueueTests {
         #expect(failPingManager.offlineSince != nil)
         #expect(failPingManager.appStatus.isOffline)
         #expect(failPingManager.logEntries.first(where: { $0.level == .error })?.module == "push")
+    }
+
+    @Test("runDoctor logs missing V2 AES key as ERROR instead of reporting pass")
+    func doctorLogsMissingV2KeyAsError() async throws {
+        let mock = MockCollectorBackend()
+        mock.nextDoctorReport = DoctorReport(
+            wechat_dir: "/tmp/wx",
+            shards_found: 2,
+            shards_decrypted: 2,
+            v2_key_detected: false,
+            xor_tail_key: 0x2A,
+            errors: []
+        )
+        let m = SyncManager(skipAutoStart: true, backend: mock, permissionProbe: { _ in true })
+        m.config.wechatDir = "/tmp/wx"
+        m.config.wxid = "wxid_demo"
+
+        m.runDoctor()
+        for _ in 0 ..< 40 where m.isRunningDoctor {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(m.doctorFailureCount == 1)
+        #expect(m.logEntries.contains(where: { $0.level == .error && $0.message.contains("V2 AES") }))
+        #expect(!m.logEntries.contains(where: { $0.message.contains("自检通过") }))
     }
 }

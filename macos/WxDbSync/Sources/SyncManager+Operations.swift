@@ -99,14 +99,17 @@ extension SyncManager {
             refreshPermissions()
             if let rep = decodedReport {
                 doctorReport = rep
-                if rep.errors.isEmpty && rep.shards_decrypted == rep.shards_found {
+                if rep.errors.isEmpty && rep.shards_decrypted == rep.shards_found && rep.v2_key_detected {
                     appendLog("自检通过：\(rep.shards_decrypted) 个数据库，图片密钥与尾字节正常", level: .info, module: "doctor")
                 } else {
                     for err in rep.errors {
                         appendLog(err, level: .error, module: "doctor")
                     }
-                    if rep.errors.isEmpty {
+                    if rep.shards_decrypted < rep.shards_found && rep.errors.isEmpty {
                         appendLog("SQLCipher 解密 \(rep.shards_decrypted)/\(rep.shards_found) 通过", level: .error, module: "doctor")
+                    }
+                    if !rep.v2_key_detected {
+                        appendLog("未找到图片 V2 AES 密钥", level: .error, module: "doctor")
                     }
                 }
             } else {
