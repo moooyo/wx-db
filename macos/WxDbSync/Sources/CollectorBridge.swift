@@ -172,7 +172,12 @@ private func makeFFIError(_ error: Error) -> CollectorBridgeError {
         return bridgeErr
     }
     if let ffiErr = error as? CollectorFfiError {
-        return .collectorFailed(ffiErr.localizedDescription)
+        switch ffiErr {
+        case .InvalidConfig(let message),
+             .KeyError(let message),
+             .RuntimeError(let message):
+            return .collectorFailed(message)
+        }
     }
     return .collectorFailed(error.localizedDescription)
 }
