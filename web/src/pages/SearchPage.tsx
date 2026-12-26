@@ -858,13 +858,24 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
                           type="button"
                           class="fopt"
                           onClick={() => {
+                            const toDateStr = (unixSec: number) => {
+                              const d = new Date(unixSec * 1000);
+                              return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+                            };
                             setQInput(s.q || '');
                             setDebouncedQ(s.q || '');
                             setRoom(s.filters?.room || null);
                             setSender(s.filters?.sender || null);
                             setKind(s.filters?.kind || null);
                             setTag(s.filters?.tag || null);
+                            setMonth(null);
+                            setFromDate(s.filters?.after ? toDateStr(s.filters.after) : '');
+                            setToDate(
+                              s.filters?.before ? toDateStr(s.filters.before - 86400) : ''
+                            );
                             setHasImage(Boolean(s.filters?.has_image));
+                            setSelected(null);
+                            setPreviewClosed(false);
                             void apiJson(`/api/saved-searches/${s.id}`, {
                               method: 'PATCH',
                               body: { last_seen_ts: Math.floor(Date.now() / 1000) },

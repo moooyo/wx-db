@@ -171,8 +171,9 @@
   outline: none;
   cursor: default;
   touch-action: none;
+  container-type: size;
   --mw: min(100cqw - 208px, 1120px);
-  --mh: calc(100% - 172px);
+  --mh: calc(100cqh - 172px);
 }
 .lb-bg {
   position: absolute;
