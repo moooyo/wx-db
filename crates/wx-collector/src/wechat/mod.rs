@@ -360,6 +360,8 @@ pub fn collect_standalone(
 pub struct SyncReport {
     pub collected: CollectReport,
     pub batches_delivered: usize,
+    pub backfill_records_delivered: usize,
+    pub backfill_blobs_uploaded: usize,
 }
 
 /// Mac -> Linux incremental sync over HTTPS/2 with zero-disk-write online delivery:
@@ -438,7 +440,7 @@ pub fn sync_to_remote_with_transport(
 
     // Drain any previously spilled disk batches first to preserve chronological ordering.
     // (`deliver_disk_spool` uses a dedicated non-blocking `deliver.lock`, never `collect.lock`.)
-    let delivered = transport.deliver_disk_spool(spool_dir)?;
+    let disk = transport.deliver_disk_spool(spool_dir)?;
 
     let state_path = spool_dir.join("state.json");
     let (state_existed, prev_state, state, extracted) = {
@@ -472,7 +474,9 @@ pub fn sync_to_remote_with_transport(
                     shards_skipped: extracted.shards_skipped,
                     batch_file: None,
                 },
-                batches_delivered: delivered,
+                batches_delivered: disk.batches_delivered,
+                backfill_records_delivered: disk.records_delivered,
+                backfill_blobs_uploaded: disk.blobs_uploaded,
             });
         }
         (state_existed, prev_state, state, extracted)
@@ -511,7 +515,9 @@ pub fn sync_to_remote_with_transport(
                     shards_skipped: extracted.shards_skipped,
                     batch_file: None,
                 },
-                batches_delivered: delivered + 1,
+                batches_delivered: disk.batches_delivered + 1,
+                backfill_records_delivered: disk.records_delivered,
+                backfill_blobs_uploaded: disk.blobs_uploaded,
             })
         }
         Err(http_err) => {

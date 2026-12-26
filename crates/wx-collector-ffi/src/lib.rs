@@ -730,10 +730,17 @@ mod tests {
                     req_buf.extend_from_slice(&tmp[..n]);
                 }
 
-                let body = if first_line.contains("/api/sync/batch") {
-                    r#"{"ok":true}"#
+                let req_body = &req_buf[hend..req_buf.len().min(hend + content_len)];
+                let body = if first_line.contains("/api/sync/blobs/missing") {
+                    let parsed: serde_json::Value =
+                        serde_json::from_slice(req_body).unwrap_or_default();
+                    serde_json::json!({ "missing": parsed["sha256"] }).to_string()
+                } else if first_line.contains("/api/sync/blobs/")
+                    || first_line.contains("/api/sync/batch")
+                {
+                    r#"{"ok":true}"#.to_string()
                 } else {
-                    ingest_ok.as_str()
+                    ingest_ok.clone()
                 };
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -819,14 +826,20 @@ mod tests {
             "expected watcher background backfill progress: {p3_auto:?}"
         );
 
-        // 3b. Manual `sync_now_json` drains newly appeared outbox batch via `catchup_inflight`
-        //     and emits Backfill progress too.
+        // 3b. Manual `sync_now_json` drains newly appeared outbox batch + staged blob via
+        //     `catchup_inflight` and reports exact backfill record & media counts.
         ev3.progress.lock().unwrap().clear();
+        let staged_sha = "a".repeat(64);
+        let staged_shard = spool_dir.join("staged/aa");
+        std::fs::create_dir_all(&staged_shard).unwrap();
+        std::fs::write(staged_shard.join(&staged_sha), b"staged-media-bytes").unwrap();
         let batch2 = outbox.join("batch-0002.jsonl");
-        std::fs::write(&batch2, b"{}\n").unwrap();
+        std::fs::write(&batch2, b"{}\n{}\n").unwrap();
         let watch_sync_json = watcher.sync_now_json().unwrap();
         let watch_sync: serde_json::Value = serde_json::from_str(&watch_sync_json).unwrap();
         assert_eq!(watch_sync["batches_delivered"], 1);
+        assert_eq!(watch_sync["backfill_records_delivered"], 2);
+        assert_eq!(watch_sync["backfill_blobs_uploaded"], 1);
         assert!(!batch2.exists());
         watcher.stop(3_000);
 

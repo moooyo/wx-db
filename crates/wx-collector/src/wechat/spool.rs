@@ -100,6 +100,14 @@ pub struct FlushOutcome {
     pub error: Option<String>,
 }
 
+/// Counts of batches, JSONL records, and uploaded media blobs drained from the disk spool.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct DiskSpoolDeliveryStats {
+    pub batches_delivered: usize,
+    pub records_delivered: usize,
+    pub blobs_uploaded: usize,
+}
+
 /// Delivery transport used by [`MemorySpool`].
 pub trait SpoolTransport {
     /// Atomically deliver an in-memory batch of `(blobs, pre-serialized JSON records)` without
@@ -111,8 +119,7 @@ pub trait SpoolTransport {
     ) -> Result<()>;
 
     /// Drain any previously spilled `outbox/*.jsonl` + `staged/` files in chronological order.
-    /// Returns the number of outbox batches delivered.
-    fn deliver_disk_spool(&mut self, spool_dir: &Path) -> Result<usize>;
+    fn deliver_disk_spool(&mut self, spool_dir: &Path) -> Result<DiskSpoolDeliveryStats>;
 }
 
 /// Detached delivery unit executed asynchronously so slow HTTPS/2 pushes never pause real-time
@@ -152,7 +159,7 @@ pub async fn execute_delivery_async(
     if delivery.drain_disk {
         let disk_tx = transport.clone().with_progress(disk_progress);
         match disk_tx.deliver_disk_spool_async(&delivery.spool_dir).await {
-            Ok(n) => res.disk_batches_delivered = n,
+            Ok(stats) => res.disk_batches_delivered = stats.batches_delivered,
             Err(e) => {
                 res.disk_error = Some(e.to_string());
                 return res;
@@ -427,7 +434,7 @@ impl MemorySpool {
         };
         if delivery.drain_disk {
             match transport.deliver_disk_spool(&delivery.spool_dir) {
-                Ok(n) => res.disk_batches_delivered = n,
+                Ok(stats) => res.disk_batches_delivered = stats.batches_delivered,
                 Err(e) => {
                     res.disk_error = Some(e.to_string());
                     return self.complete_delivery(delivery, res, now_ms);
@@ -1091,9 +1098,10 @@ impl HttpSyncTransport {
             .context("invalid JSON from POST /api/sync/ingest-stream")
     }
 
-    async fn post_jsonl_batch_file_async(&self, batch_path: &Path) -> Result<()> {
+    async fn post_jsonl_batch_file_async(&self, batch_path: &Path) -> Result<usize> {
         let raw = fs::read(batch_path)
             .with_context(|| format!("failed to read outbox batch {}", batch_path.display()))?;
+        let record_count = count_non_empty_jsonl_lines(&raw);
         let (payload, is_zstd) = maybe_compress_zstd(raw, 3);
         let mut url = format!("{}/api/sync/batch", self.base_url);
         if self.no_index {
@@ -1111,7 +1119,7 @@ impl HttpSyncTransport {
         })
         .await?;
         Self::check_status(resp, "POST /api/sync/batch").await?;
-        Ok(())
+        Ok(record_count)
     }
 
     async fn upload_staged_dir_tracked_async(
@@ -1194,7 +1202,8 @@ impl HttpSyncTransport {
 
     /// Deliver one JSONL batch file to `POST /api/sync/batch`.
     pub fn deliver_jsonl_batch_file(&self, batch_path: &Path) -> Result<()> {
-        self.run_async(self.post_jsonl_batch_file_async(batch_path))
+        self.run_async(self.post_jsonl_batch_file_async(batch_path))?;
+        Ok(())
     }
 
     /// Native async delivery of an in-memory `(blobs, records_json)` batch.
@@ -1264,11 +1273,11 @@ impl HttpSyncTransport {
     /// Serializes concurrent drainers via a dedicated non-blocking `deliver.lock` (never holding
     /// `collect.lock`) and only removes staged files already confirmed on the server so concurrent
     /// lock-free `spill_to_disk` calls can never lose newly spilled batches or blobs.
-    pub async fn deliver_disk_spool_async(&self, spool_dir: &Path) -> Result<usize> {
+    pub async fn deliver_disk_spool_async(&self, spool_dir: &Path) -> Result<DiskSpoolDeliveryStats> {
         let outbox_dir = spool_dir.join("outbox");
         let staged_dir = spool_dir.join("staged");
         if !disk_outbox_has_batches(spool_dir) {
-            return Ok(0);
+            return Ok(DiskSpoolDeliveryStats::default());
         }
         let _deliver_lock = try_lock_deliver(spool_dir)?;
         let mut batches: Vec<PathBuf> = fs::read_dir(&outbox_dir)?
@@ -1277,28 +1286,30 @@ impl HttpSyncTransport {
             .collect();
         batches.sort();
         if batches.is_empty() {
-            return Ok(0);
+            return Ok(DiskSpoolDeliveryStats::default());
         }
 
         if let Some(ref rep) = self.progress {
             rep.begin_backfill(batches.len());
         }
 
-        let (_, synced_blobs) = self.upload_staged_dir_tracked_async(&staged_dir).await?;
+        let (blobs_uploaded, synced_blobs) = self.upload_staged_dir_tracked_async(&staged_dir).await?;
 
         if let Some(ref rep) = self.progress {
             rep.begin_batches(batches.len());
         }
 
         let mut delivered = 0usize;
+        let mut records_delivered = 0usize;
         for batch in &batches {
-            self.post_jsonl_batch_file_async(batch).await?;
+            let batch_records = self.post_jsonl_batch_file_async(batch).await?;
             match fs::remove_file(batch) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
             delivered += 1;
+            records_delivered = records_delivered.saturating_add(batch_records);
             if let Some(ref rep) = self.progress {
                 rep.advance_batch();
             }
@@ -1314,7 +1325,11 @@ impl HttpSyncTransport {
             let _ = fs::remove_file(path);
         }
 
-        Ok(delivered)
+        Ok(DiskSpoolDeliveryStats {
+            batches_delivered: delivered,
+            records_delivered,
+            blobs_uploaded,
+        })
     }
 }
 
@@ -1327,9 +1342,15 @@ impl SpoolTransport for HttpSyncTransport {
         self.run_async(self.deliver_memory_batch_raw_async(blobs, records_json))
     }
 
-    fn deliver_disk_spool(&mut self, spool_dir: &Path) -> Result<usize> {
+    fn deliver_disk_spool(&mut self, spool_dir: &Path) -> Result<DiskSpoolDeliveryStats> {
         self.run_async(self.deliver_disk_spool_async(spool_dir))
     }
+}
+
+fn count_non_empty_jsonl_lines(raw: &[u8]) -> usize {
+    raw.split(|&b| b == b'\n')
+        .filter(|line| line.iter().any(|&b| !b.is_ascii_whitespace()))
+        .count()
 }
 
 /// Compress `raw` with zstd at `level` when it meets the minimum size threshold and actually
@@ -1472,12 +1493,13 @@ mod tests {
             Ok(())
         }
 
-        fn deliver_disk_spool(&mut self, spool_dir: &Path) -> Result<usize> {
+        fn deliver_disk_spool(&mut self, spool_dir: &Path) -> Result<DiskSpoolDeliveryStats> {
             if self.offline {
                 bail!("simulated network outage");
             }
             let outbox = spool_dir.join("outbox");
             let staged = spool_dir.join("staged");
+            let mut blobs_uploaded = 0usize;
             if staged.is_dir() {
                 for ent in fs::read_dir(&staged)?.flatten() {
                     if ent.path().is_dir() {
@@ -1485,6 +1507,7 @@ mod tests {
                             if f.path().is_file() {
                                 let bytes = fs::read(f.path())?;
                                 let _ = objects::put_bytes(self.db.paths(), &bytes)?;
+                                blobs_uploaded += 1;
                             }
                         }
                     }
@@ -1496,6 +1519,7 @@ mod tests {
                 .collect();
             batches.sort();
             let mut delivered = 0usize;
+            let mut records_delivered = 0usize;
             for b in batches {
                 let raw = fs::read_to_string(&b)?;
                 let recs: Vec<IngestRecord> = raw
@@ -1506,12 +1530,17 @@ mod tests {
                 self.db.ingest_batch(&recs)?;
                 fs::remove_file(&b)?;
                 delivered += 1;
+                records_delivered += recs.len();
                 self.log.push(format!("disk:{}", recs.len()));
             }
             if staged.is_dir() {
                 let _ = fs::remove_dir_all(&staged);
             }
-            Ok(delivered)
+            Ok(DiskSpoolDeliveryStats {
+                batches_delivered: delivered,
+                records_delivered,
+                blobs_uploaded,
+            })
         }
     }
 
@@ -1643,7 +1672,9 @@ mod tests {
         // Next startup drains disk spool cleanly and delivers all records + blob.
         transport.offline = false;
         let drained = transport.deliver_disk_spool(&spool_dir)?;
-        assert_eq!(drained, 1);
+        assert_eq!(drained.batches_delivered, 1);
+        assert_eq!(drained.records_delivered, 3);
+        assert_eq!(drained.blobs_uploaded, 1);
         let count: i64 = transport
             .db
             .conn()
@@ -1931,7 +1962,7 @@ mod tests {
         let big_blob = vec![0xABu8; 2500];
         let big_sha = sha256_bytes(&big_blob);
         stage_blob_atomic(&staged_dir, &big_sha, &big_blob)?;
-        fs::write(outbox_dir.join("batch-0001.jsonl"), b"{}\n")?;
+        fs::write(outbox_dir.join("batch-0001.jsonl"), b"{}\n{}\n\n")?;
         fs::write(outbox_dir.join("batch-0002.jsonl"), b"{}\n")?;
 
         let events: Arc<Mutex<Vec<SyncProgress>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1944,7 +1975,9 @@ mod tests {
             .with_progress(Some(reporter));
 
         let delivered = tx.deliver_disk_spool_async(&spool_dir).await?;
-        assert_eq!(delivered, 2);
+        assert_eq!(delivered.batches_delivered, 2);
+        assert_eq!(delivered.records_delivered, 3);
+        assert_eq!(delivered.blobs_uploaded, 1);
 
         let recorded = events.lock().unwrap().clone();
         assert!(recorded.iter().all(|e| e.mode == SyncProgressMode::Backfill));

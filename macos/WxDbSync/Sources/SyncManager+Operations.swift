@@ -206,8 +206,8 @@ extension SyncManager {
         refreshQueue()
 
         if let parsed = parsedReport {
-            let recCount = parsed.collected.records_extracted
-            let blobCount = parsed.collected.blobs_staged
+            let recCount = parsed.collected.records_extracted + parsed.backfill_records_delivered
+            let blobCount = parsed.collected.blobs_staged + parsed.backfill_blobs_uploaded
             let batches = parsed.batches_delivered
             let isNoChange = batches == 0 && recCount == 0 && blobCount == 0
             let summary: String

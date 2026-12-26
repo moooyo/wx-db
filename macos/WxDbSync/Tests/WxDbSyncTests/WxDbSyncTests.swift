@@ -629,6 +629,7 @@ private final class MockCollectorBackend: CollectorBackend, @unchecked Sendable 
     var nextStopGate: DispatchSemaphore?
     var syncProgressScript: [CollectorProgressUpdate] = []
     var onEachSyncProgressDispatched: (@MainActor @Sendable () -> Void)?
+    var nextSyncReport: SyncReport?
 
     func recordEvent(_ event: String) {
         lock.withLock { events.append(event) }
@@ -663,10 +664,12 @@ private final class MockCollectorBackend: CollectorBackend, @unchecked Sendable 
         onLog: (@Sendable (LogLevel, String, String) -> Void)?,
         onProgress: (@Sendable (CollectorProgressUpdate) -> Void)?
     ) async throws -> SyncReport {
-        let (script, observer): ([CollectorProgressUpdate], (@MainActor @Sendable () -> Void)?) = lock.withLock {
+        let (script, observer, customReport): ([CollectorProgressUpdate], (@MainActor @Sendable () -> Void)?, SyncReport?) = lock.withLock {
             oneShotSyncCount += 1
             lastSyncKeyHex = config.keyHex
-            return (syncProgressScript, onEachSyncProgressDispatched)
+            let rep = nextSyncReport
+            nextSyncReport = nil
+            return (syncProgressScript, onEachSyncProgressDispatched, rep)
         }
         for update in script {
             onProgress?(update)
@@ -675,6 +678,9 @@ private final class MockCollectorBackend: CollectorBackend, @unchecked Sendable 
             await MainActor.run {
                 observer?()
             }
+        }
+        if let customReport {
+            return customReport
         }
         return SyncReport(
             collected: CollectReport(
@@ -1321,5 +1327,73 @@ struct CollectorBridgeAndQueueTests {
         #expect(observedStages == [.cursor, .extract, .ack])
         #expect(m.activeSyncProgress == nil)
         #expect(!m.isSyncing)
+    }
+
+    @Test("Sync history includes backfilled records and media alongside incremental totals")
+    func historyCountsIncludeBackfillRecordsAndMedia() async throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("wx-db-backfill-hist-\(UUID().uuidString)")
+        let wxDir = tmp.appendingPathComponent("wx")
+        let dbStorage = wxDir.appendingPathComponent("db_storage")
+        let spoolDir = tmp.appendingPathComponent("spool")
+        try fm.createDirectory(at: dbStorage, withIntermediateDirectories: true)
+        try fm.createDirectory(at: spoolDir, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: dbStorage.appendingPathComponent("marker"))
+        defer { try? fm.removeItem(at: tmp) }
+
+        let mock = MockCollectorBackend()
+        let m = SyncManager(skipAutoStart: true, backend: mock, permissionProbe: { _ in true })
+        m.config = AppConfig(
+            apiBaseURL: "http://127.0.0.1:9",
+            wechatDir: wxDir.path,
+            wxid: "wxid_mock",
+            account: "demo",
+            spoolDir: spoolDir.path,
+            syncIntervalSeconds: 600,
+            autoSyncEnabled: true,
+            realtimeEnabled: false
+        )
+        m.hasSavedConfigFile = true
+
+        // 1. Pure offline backfill (0 new incremental records, 42 backfilled records & 6 blobs across 3 batches).
+        mock.nextSyncReport = SyncReport(
+            collected: CollectReport(
+                records_extracted: 0,
+                blobs_staged: 0,
+                shards_scanned: 0,
+                shards_skipped: 4,
+                batch_file: nil
+            ),
+            batches_delivered: 3,
+            backfill_records_delivered: 42,
+            backfill_blobs_uploaded: 6
+        )
+        await m.performSync(trigger: .backfill)
+        let backfillEntry = try #require(m.history.first)
+        #expect(backfillEntry.recordsExtracted == 42)
+        #expect(backfillEntry.blobsStaged == 6)
+        #expect(backfillEntry.batchesDelivered == 3)
+        #expect(!backfillEntry.isNoChange)
+        #expect(backfillEntry.summary == "42 条记录，6 个媒体")
+
+        // 2. Combined backfill + incremental sync sums both phases accurately.
+        mock.nextSyncReport = SyncReport(
+            collected: CollectReport(
+                records_extracted: 5,
+                blobs_staged: 1,
+                shards_scanned: 1,
+                shards_skipped: 3,
+                batch_file: nil
+            ),
+            batches_delivered: 5,
+            backfill_records_delivered: 10,
+            backfill_blobs_uploaded: 2
+        )
+        await m.performSync(trigger: .manual)
+        let combinedEntry = try #require(m.history.first)
+        #expect(combinedEntry.recordsExtracted == 15)
+        #expect(combinedEntry.blobsStaged == 3)
+        #expect(combinedEntry.batchesDelivered == 5)
+        #expect(combinedEntry.summary == "15 条记录，3 个媒体")
     }
 }

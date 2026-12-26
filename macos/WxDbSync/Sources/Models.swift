@@ -337,6 +337,20 @@ struct CollectReport: Decodable, Sendable {
 struct SyncReport: Decodable, Sendable {
     let collected: CollectReport
     let batches_delivered: Int
+    let backfill_records_delivered: Int
+    let backfill_blobs_uploaded: Int
+
+    init(
+        collected: CollectReport,
+        batches_delivered: Int,
+        backfill_records_delivered: Int = 0,
+        backfill_blobs_uploaded: Int = 0
+    ) {
+        self.collected = collected
+        self.batches_delivered = batches_delivered
+        self.backfill_records_delivered = backfill_records_delivered
+        self.backfill_blobs_uploaded = backfill_blobs_uploaded
+    }
 }
 
 struct MemorySpoolStatus: Decodable, Equatable, Sendable {
