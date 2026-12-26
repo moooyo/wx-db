@@ -530,11 +530,15 @@ fn collect_chat_windows(
     batch: &mut PendingChunkBatch,
 ) -> Result<()> {
     // Fast O(rooms) lookup from trigger-maintained `room_stats` — skips untouched rooms immediately.
+    // Prioritize personal / normal rooms (< 100k messages) before mega-chatrooms so recent direct
+    // and regular group conversations become semantically searchable first during initial backfill.
     let mut room_stmt = db.conn().prepare(
         "SELECT room_id, COALESCE(last_ts, 0)
          FROM room_stats
          WHERE msg_count > 0
-         ORDER BY COALESCE(last_ts, 0) DESC, room_id ASC",
+         ORDER BY CASE WHEN msg_count >= 100000 THEN 1 ELSE 0 END ASC,
+                  COALESCE(last_ts, 0) DESC,
+                  room_id ASC",
     )?;
     let rooms: Vec<(String, i64)> = room_stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?

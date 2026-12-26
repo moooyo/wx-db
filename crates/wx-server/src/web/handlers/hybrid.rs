@@ -11,7 +11,7 @@ use crate::{
     vector::{kind_name_to_bit, EntityKind, VectorFilter, DEFAULT_MIN_COSINE},
 };
 
-const HYBRID_LEX_WEIGHT: f32 = 1.25;
+const HYBRID_LEX_WEIGHT: f32 = 1.05;
 const HYBRID_VEC_WEIGHT: f32 = 1.0;
 
 fn parse_hybrid_offset(cursor: Option<&str>) -> Option<usize> {
