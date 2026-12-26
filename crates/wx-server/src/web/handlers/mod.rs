@@ -17,12 +17,14 @@ pub(super) use messages::{
 };
 #[cfg(all(test, feature = "ts"))]
 pub(super) use messages::{WebMessageRow, WebMessageTransferInfo};
-pub(super) use moments::{api_moment_notifications, api_moments, api_moments_search};
+pub(super) use moments::{
+    api_moment_notifications, api_moments, api_moments_search, api_moments_stats,
+};
 pub(super) use mutations::{api_annotate, api_blob, api_purge_blob, api_purge_record};
 pub(super) use rooms::{
     api_contact_profile, api_contacts, api_directory, api_emoticon_packages, api_emoticons,
-    api_friend_requests, api_room_media, api_room_media_senders, api_room_members, api_room_pin,
-    api_rooms, api_solitaires, api_status, api_tags,
+    api_friend_requests, api_room_calendar, api_room_media, api_room_media_senders,
+    api_room_members, api_room_pin, api_rooms, api_solitaires, api_status, api_tags,
 };
 pub(super) use search::{
     api_saved_searches_create, api_saved_searches_delete, api_saved_searches_list,

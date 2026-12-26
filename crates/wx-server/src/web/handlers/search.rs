@@ -22,6 +22,7 @@ pub(in crate::web) struct SearchParams {
     after: Option<i64>,
     before: Option<i64>,
     kind: Option<String>,
+    tag: Option<String>,
     has_image: Option<bool>,
     same_image: Option<bool>,
     exclude: Option<String>,
@@ -76,6 +77,7 @@ pub(in crate::web) async fn api_search(
             after: p.after,
             before: p.before,
             kind: p.kind,
+            tag: p.tag,
             has_image: p.has_image.unwrap_or(false),
             same_image,
             exclude: p.exclude,
@@ -183,6 +185,12 @@ pub(in crate::web) async fn api_search_counts(
         );
         let contact_ms = WebState::contacts_latest_ms(db);
 
+        let tag_filter = p
+            .tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let base_q = MessageSearchQuery {
             text: text.clone(),
             room: p.room.clone(),
@@ -190,6 +198,7 @@ pub(in crate::web) async fn api_search_counts(
             after: p.after,
             before: p.before,
             kind: p.kind.clone(),
+            tag: tag_filter.clone(),
             has_image: p.has_image.unwrap_or(false),
             same_image,
             exclude: p.exclude.clone(),
@@ -205,7 +214,7 @@ pub(in crate::web) async fn api_search_counts(
         let (messages, images, files) = {
             let guard = st.search.read().expect("search read lock");
             if let Some(reader) = guard.as_ref() {
-                let msgs = reader.count_messages(&base_q).unwrap_or(0);
+                let msgs = reader.count_messages_with_db(db, &base_q).unwrap_or(0);
                 let mut img_q = base_q.clone();
                 if trimmed.is_empty() {
                     img_q.kind = None;
@@ -213,10 +222,10 @@ pub(in crate::web) async fn api_search_counts(
                 } else {
                     img_q.kind = Some("ocr".into());
                 }
-                let imgs = reader.count_messages(&img_q).unwrap_or(0);
+                let imgs = reader.count_messages_with_db(db, &img_q).unwrap_or(0);
                 let mut file_q = base_q.clone();
                 file_q.kind = Some("file".into());
-                let fls = reader.count_messages(&file_q).unwrap_or(0);
+                let fls = reader.count_messages_with_db(db, &file_q).unwrap_or(0);
                 (msgs, imgs, fls)
             } else if trimmed.is_empty() {
                 let msgs = db.filter_messages(&base_q).map(|r| r.total).unwrap_or(0);
@@ -237,8 +246,10 @@ pub(in crate::web) async fn api_search_counts(
             }
         };
 
-        // 2. Contacts count
-        let contacts = {
+        // 2. Contacts count (tags do not apply to contacts)
+        let contacts = if tag_filter.is_some() {
+            0
+        } else {
             let cidx = st.get_contacts(db, Some(contact_ms));
             let dir = cidx.search_directory(trimmed, None, p.room.as_deref(), 200);
             dir.people.len() + dir.rooms.len()
@@ -249,11 +260,12 @@ pub(in crate::web) async fn api_search_counts(
             let mom = db
                 .conn()
                 .query_row(
-                    "SELECT COUNT(*) FROM moments
-                     WHERE (?1 IS NULL OR author = ?1)
-                       AND (?2 IS NULL OR posted_ts >= ?2)
-                       AND (?3 IS NULL OR posted_ts < ?3)",
-                    rusqlite::params![p.sender.as_deref(), p.after, p.before],
+                    "SELECT COUNT(*) FROM moments m
+                     WHERE (?1 IS NULL OR m.author = ?1)
+                       AND (?2 IS NULL OR m.posted_ts >= ?2)
+                       AND (?3 IS NULL OR m.posted_ts < ?3)
+                       AND (?4 IS NULL OR EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'moment' AND et.entity_id = m.id AND et.tag = ?4))",
+                    rusqlite::params![p.sender.as_deref(), p.after, p.before, tag_filter.as_deref()],
                     |r| r.get::<_, i64>(0),
                 )
                 .unwrap_or(0)
@@ -261,10 +273,11 @@ pub(in crate::web) async fn api_search_counts(
             let art = db
                 .conn()
                 .query_row(
-                    "SELECT COUNT(*) FROM articles
-                     WHERE (?1 IS NULL OR COALESCE(published_ts, updated_ms / 1000) >= ?1)
-                       AND (?2 IS NULL OR COALESCE(published_ts, updated_ms / 1000) < ?2)",
-                    rusqlite::params![p.after, p.before],
+                    "SELECT COUNT(*) FROM articles a
+                     WHERE (?1 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) >= ?1)
+                       AND (?2 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) < ?2)
+                       AND (?3 IS NULL OR EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'article' AND et.entity_id = a.id AND et.tag = ?3))",
+                    rusqlite::params![p.after, p.before, tag_filter.as_deref()],
                     |r| r.get::<_, i64>(0),
                 )
                 .unwrap_or(0)
@@ -276,6 +289,7 @@ pub(in crate::web) async fn api_search_counts(
                 &MomentSearchQuery {
                     text: text.clone(),
                     author: p.sender.clone(),
+                    tag: tag_filter.clone(),
                     after: p.after,
                     before: p.before,
                     cursor: None,
@@ -291,6 +305,7 @@ pub(in crate::web) async fn api_search_counts(
                     text: text.clone(),
                     publisher: None,
                     state: None,
+                    tag: tag_filter.clone(),
                     after: p.after,
                     before: p.before,
                     cursor: None,
@@ -303,49 +318,54 @@ pub(in crate::web) async fn api_search_counts(
             (mom, art)
         };
 
-        // 4. Ledger count (transfers + cached ledger settlements matching q/time)
-        let cached_tr = st.cached_transfers_at(db, contact_ms).ok();
-        #[cfg_attr(not(feature = "ledger"), allow(unused_mut))]
-        let mut ledger_cnt = cached_tr
-            .as_deref()
-            .map(|entries| count_matching_transfers(entries, trimmed, p.after, p.before))
-            .unwrap_or(0);
-        #[cfg(feature = "ledger")]
-        if let Ok(rep) = st.cached_ledger_report(db) {
-            let q_low = trimmed.to_lowercase();
-            let entry_matches = rep
-                .confirmed_settlements
-                .iter()
-                .filter(|s| {
-                    if let Some(a) = p.after {
-                        if s.occurred_at.is_none_or(|ts| ts < a) {
-                            return false;
+        // 4. Ledger count (tags do not apply to ledger entries/transfers)
+        let ledger_cnt = if tag_filter.is_some() {
+            0
+        } else {
+            let cached_tr = st.cached_transfers_at(db, contact_ms).ok();
+            #[cfg_attr(not(feature = "ledger"), allow(unused_mut))]
+            let mut cnt = cached_tr
+                .as_deref()
+                .map(|entries| count_matching_transfers(entries, trimmed, p.after, p.before))
+                .unwrap_or(0);
+            #[cfg(feature = "ledger")]
+            if let Ok(rep) = st.cached_ledger_report(db) {
+                let q_low = trimmed.to_lowercase();
+                let entry_matches = rep
+                    .confirmed_settlements
+                    .iter()
+                    .filter(|s| {
+                        if let Some(a) = p.after {
+                            if s.occurred_at.is_none_or(|ts| ts < a) {
+                                return false;
+                            }
                         }
-                    }
-                    if let Some(b) = p.before {
-                        if s.occurred_at.is_none_or(|ts| ts >= b) {
-                            return false;
+                        if let Some(b) = p.before {
+                            if s.occurred_at.is_none_or(|ts| ts >= b) {
+                                return false;
+                            }
                         }
-                    }
-                    if q_low.is_empty() {
-                        return true;
-                    }
-                    let amt = wx_ledger::format_minor_amount(s.amount.minor, s.amount.scale);
-                    s.counterparty
-                        .as_deref()
-                        .unwrap_or("")
-                        .to_lowercase()
-                        .contains(&q_low)
-                        || s.category
+                        if q_low.is_empty() {
+                            return true;
+                        }
+                        let amt = wx_ledger::format_minor_amount(s.amount.minor, s.amount.scale);
+                        s.counterparty
                             .as_deref()
                             .unwrap_or("")
                             .to_lowercase()
                             .contains(&q_low)
-                        || amt.contains(&q_low)
-                })
-                .count();
-            ledger_cnt += entry_matches;
-        }
+                            || s.category
+                                .as_deref()
+                                .unwrap_or("")
+                                .to_lowercase()
+                                .contains(&q_low)
+                            || amt.contains(&q_low)
+                    })
+                    .count();
+                cnt += entry_matches;
+            }
+            cnt
+        };
 
         Json(serde_json::json!({
             "messages": messages,
@@ -402,6 +422,13 @@ pub(in crate::web) async fn api_search_overview(
         let contact_ms = WebState::contacts_latest_ms(db);
         let cmap = st.cached_contact_display_map_at(db, contact_ms);
 
+        let tag_filter = p
+            .tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
         let base_q = MessageSearchQuery {
             text: text.clone(),
             room: p.room.clone(),
@@ -409,6 +436,7 @@ pub(in crate::web) async fn api_search_overview(
             after: p.after,
             before: p.before,
             kind: p.kind.clone(),
+            tag: tag_filter.clone(),
             has_image: p.has_image.unwrap_or(false),
             same_image,
             exclude: p.exclude.clone(),
@@ -471,7 +499,9 @@ pub(in crate::web) async fn api_search_overview(
         };
 
         // 2. Contacts / Directory
-        let (contacts_cnt, dir_preview) = {
+        let (contacts_cnt, dir_preview) = if tag_filter.is_some() {
+            (0, serde_json::json!({ "people": [], "rooms": [] }))
+        } else {
             let cidx = st.get_contacts(db, Some(contact_ms));
             let full = cidx.search_directory(trimmed, None, p.room.as_deref(), 200);
             let cnt = full.people.len() + full.rooms.len();
@@ -480,20 +510,37 @@ pub(in crate::web) async fn api_search_overview(
             (cnt, serde_json::json!({ "people": people, "rooms": rooms }))
         };
 
-        // 3. Moments preview (limit 4) + total
-        let (mom_total, mom_hits, mom_cursor, mom_fallback) = if trimmed.is_empty() {
+        // 3. Moments preview (limit 4) + total + month_facets
+        let (mom_total, mom_hits, mom_months, mom_cursor, mom_fallback) = if trimmed.is_empty() {
             let total: usize = db
                 .conn()
                 .query_row(
-                    "SELECT COUNT(*) FROM moments
-                     WHERE (?1 IS NULL OR author = ?1)
-                       AND (?2 IS NULL OR posted_ts >= ?2)
-                       AND (?3 IS NULL OR posted_ts < ?3)",
-                    rusqlite::params![p.sender.as_deref(), p.after, p.before],
+                    "SELECT COUNT(*) FROM moments m
+                     WHERE (?1 IS NULL OR m.author = ?1)
+                       AND (?2 IS NULL OR m.posted_ts >= ?2)
+                       AND (?3 IS NULL OR m.posted_ts < ?3)
+                       AND (?4 IS NULL OR EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'moment' AND et.entity_id = m.id AND et.tag = ?4))",
+                    rusqlite::params![p.sender.as_deref(), p.after, p.before, tag_filter.as_deref()],
                     |r| r.get::<_, i64>(0),
                 )
                 .unwrap_or(0)
                 .max(0) as usize;
+            let mut mfacets: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+            if let Ok(mut ms) = db.conn().prepare(
+                "SELECT strftime('%Y-%m', m.posted_ts, 'unixepoch') AS ym, COUNT(*)
+                 FROM moments m
+                 WHERE (?1 IS NULL OR m.author = ?1)
+                   AND (?2 IS NULL OR EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'moment' AND et.entity_id = m.id AND et.tag = ?2))
+                 GROUP BY ym",
+            ) {
+                if let Ok(mut mr) = ms.query(rusqlite::params![p.sender.as_deref(), tag_filter.as_deref()]) {
+                    while let Ok(Some(r)) = mr.next() {
+                        if let (Ok(Some(ym)), Ok(c)) = (r.get::<_, Option<String>>(0), r.get::<_, i64>(1)) {
+                            mfacets.insert(ym, c.max(0) as usize);
+                        }
+                    }
+                }
+            }
             let mut hits = Vec::new();
             if let Ok(mut stmt) = db.conn().prepare(
                 "SELECT m.id, m.tid, m.author,
@@ -507,12 +554,16 @@ pub(in crate::web) async fn api_search_overview(
                  WHERE (?1 IS NULL OR m.author = ?1)
                    AND (?2 IS NULL OR m.posted_ts >= ?2)
                    AND (?3 IS NULL OR m.posted_ts < ?3)
+                   AND (?4 IS NULL OR EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'moment' AND et.entity_id = m.id AND et.tag = ?4))
                  ORDER BY m.posted_ts DESC, m.id DESC
                  LIMIT 4",
             ) {
-                if let Ok(mut rows) =
-                    stmt.query(rusqlite::params![p.sender.as_deref(), p.after, p.before])
-                {
+                if let Ok(mut rows) = stmt.query(rusqlite::params![
+                    p.sender.as_deref(),
+                    p.after,
+                    p.before,
+                    tag_filter.as_deref()
+                ]) {
                     while let Ok(Some(r)) = rows.next() {
                         if let (Ok(id), Ok(tid), Ok(author), Ok(author_name), Ok(posted_ts)) = (
                             r.get(0),
@@ -543,7 +594,7 @@ pub(in crate::web) async fn api_search_overview(
                     }
                 }
             }
-            (total, hits, None::<String>, false)
+            (total, hits, mfacets, None::<String>, false)
         } else {
             match super::hybrid::search_moments_hybrid(
                 st,
@@ -551,6 +602,7 @@ pub(in crate::web) async fn api_search_overview(
                 &MomentSearchQuery {
                     text: text.clone(),
                     author: p.sender.clone(),
+                    tag: tag_filter.clone(),
                     after: p.after,
                     before: p.before,
                     cursor: None,
@@ -571,38 +623,59 @@ pub(in crate::web) async fn api_search_overview(
                             row
                         })
                         .collect(),
+                    v.month_facets,
                     v.next_cursor,
                     v.fallback,
                 ),
-                Err(_) => (0, Vec::new(), None, false),
+                Err(_) => (0, Vec::new(), Default::default(), None, false),
             }
         };
 
-        // 4. Articles preview (limit 4) + total
-        let (art_total, art_hits, art_cursor, art_fallback) = if trimmed.is_empty() {
+        // 4. Articles preview (limit 4) + total + month_facets
+        let (art_total, art_hits, art_months, art_cursor, art_fallback) = if trimmed.is_empty() {
             let total: usize = db
                 .conn()
                 .query_row(
-                    "SELECT COUNT(*) FROM articles
-                     WHERE (?1 IS NULL OR COALESCE(published_ts, updated_ms / 1000) >= ?1)
-                       AND (?2 IS NULL OR COALESCE(published_ts, updated_ms / 1000) < ?2)",
-                    rusqlite::params![p.after, p.before],
+                    "SELECT COUNT(*) FROM articles a
+                     WHERE (?1 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) >= ?1)
+                       AND (?2 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) < ?2)
+                       AND (?3 IS NULL OR EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'article' AND et.entity_id = a.id AND et.tag = ?3))",
+                    rusqlite::params![p.after, p.before, tag_filter.as_deref()],
                     |r| r.get::<_, i64>(0),
                 )
                 .unwrap_or(0)
                 .max(0) as usize;
+            let mut afacets: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+            if let Ok(mut ms) = db.conn().prepare(
+                "SELECT strftime('%Y-%m', COALESCE(a.published_ts, a.updated_ms / 1000), 'unixepoch') AS ym, COUNT(*)
+                 FROM articles a
+                 WHERE (?1 IS NULL OR EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'article' AND et.entity_id = a.id AND et.tag = ?1))
+                 GROUP BY ym",
+            ) {
+                if let Ok(mut mr) = ms.query(rusqlite::params![tag_filter.as_deref()]) {
+                    while let Ok(Some(r)) = mr.next() {
+                        if let (Ok(Some(ym)), Ok(c)) = (r.get::<_, Option<String>>(0), r.get::<_, i64>(1)) {
+                            afacets.insert(ym, c.max(0) as usize);
+                        }
+                    }
+                }
+            }
             let mut hits = Vec::new();
             if let Ok(mut stmt) = db.conn().prepare(
                 "SELECT id, canonical_key, publisher_id, publisher_name, title, published_ts,
                         capture_state,
+                        (SELECT blob_sha256 FROM article_assets WHERE article_id = articles.id ORDER BY url ASC LIMIT 1),
                         (SELECT last_error FROM article_fetch_state WHERE article_id = articles.id)
                  FROM articles
                  WHERE (?1 IS NULL OR COALESCE(published_ts, updated_ms / 1000) >= ?1)
                    AND (?2 IS NULL OR COALESCE(published_ts, updated_ms / 1000) < ?2)
+                   AND (?3 IS NULL OR EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'article' AND et.entity_id = articles.id AND et.tag = ?3))
                  ORDER BY updated_ms DESC, id DESC
                  LIMIT 4",
             ) {
-                if let Ok(mut rows) = stmt.query(rusqlite::params![p.after, p.before]) {
+                if let Ok(mut rows) =
+                    stmt.query(rusqlite::params![p.after, p.before, tag_filter.as_deref()])
+                {
                     while let Ok(Some(r)) = rows.next() {
                         if let (Ok(id), Ok(canonical_key), Ok(publisher_id), Ok(capture_state)) =
                             (r.get(0), r.get(1), r.get::<_, String>(2), r.get(6))
@@ -622,7 +695,8 @@ pub(in crate::web) async fn api_search_overview(
                                 title: r.get(4).ok().flatten(),
                                 published_ts: r.get(5).ok().flatten(),
                                 capture_state,
-                                failure_reason: r.get(7).ok().flatten(),
+                                cover_sha256: r.get(7).ok().flatten(),
+                                failure_reason: r.get(8).ok().flatten(),
                                 snippets: vec![],
                                 semantic: false,
                             });
@@ -630,7 +704,7 @@ pub(in crate::web) async fn api_search_overview(
                     }
                 }
             }
-            (total, hits, None::<String>, false)
+            (total, hits, afacets, None::<String>, false)
         } else {
             match super::hybrid::search_articles_hybrid(
                 st,
@@ -639,6 +713,7 @@ pub(in crate::web) async fn api_search_overview(
                     text: text.clone(),
                     publisher: None,
                     state: None,
+                    tag: tag_filter.clone(),
                     after: p.after,
                     before: p.before,
                     cursor: None,
@@ -648,30 +723,37 @@ pub(in crate::web) async fn api_search_overview(
                 },
                 qv_slice,
             ) {
-                Ok(v) => (v.total, v.hits, v.next_cursor, v.fallback),
-                Err(_) => (0, Vec::new(), None, false),
+                Ok(v) => (v.total, v.hits, v.month_facets, v.next_cursor, v.fallback),
+                Err(_) => (0, Vec::new(), Default::default(), None, false),
             }
         };
 
-        // 5. Transfers (limit 20) + Ledger settlements (limit 20) + total
+        // 5. Transfers (limit 20) + Ledger settlements (limit 20) + total + month_facets
         let q_low = trimmed.to_lowercase();
         let mut transfer_items: Vec<WebTransferRow> = Vec::new();
         let mut transfer_total = 0usize;
-        if let Ok(entries) = st.cached_transfers_at(db, contact_ms) {
-            for e in entries.iter() {
-                if e.direction == "other" {
-                    continue;
-                }
-                let ts = e.row.begin_ts.unwrap_or(0);
-                if p.after.is_some_and(|a| ts < a) || p.before.is_some_and(|b| ts >= b) {
-                    continue;
-                }
-                if !q_low.is_empty() && !e.search_haystack.contains(&q_low) {
-                    continue;
-                }
-                transfer_total += 1;
-                if transfer_items.len() < 20 {
-                    transfer_items.push(e.to_web_row());
+        let mut ledger_months: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        if tag_filter.is_none() {
+            if let Ok(entries) = st.cached_transfers_at(db, contact_ms) {
+                for e in entries.iter() {
+                    if e.direction == "other" {
+                        continue;
+                    }
+                    if !q_low.is_empty() && !e.search_haystack.contains(&q_low) {
+                        continue;
+                    }
+                    let ts = e.row.begin_ts.unwrap_or(0);
+                    if let Some(m) = crate::lexical::unix_secs_to_month_string(ts) {
+                        *ledger_months.entry(m).or_default() += 1;
+                    }
+                    if p.after.is_some_and(|a| ts < a) || p.before.is_some_and(|b| ts >= b) {
+                        continue;
+                    }
+                    transfer_total += 1;
+                    if transfer_items.len() < 20 {
+                        transfer_items.push(e.to_web_row());
+                    }
                 }
             }
         }
@@ -681,58 +763,67 @@ pub(in crate::web) async fn api_search_overview(
         #[cfg_attr(not(feature = "ledger"), allow(unused_mut))]
         let mut ledger_entries_total = 0usize;
         #[cfg(feature = "ledger")]
-        if let Ok(rep) = st.cached_ledger_report(db) {
-            for s in &rep.confirmed_settlements {
-                if p.after.is_some_and(|a| s.occurred_at.is_none_or(|ts| ts < a))
-                    || p.before.is_some_and(|b| s.occurred_at.is_none_or(|ts| ts >= b))
-                {
-                    continue;
-                }
-                let amt = wx_ledger::format_minor_amount(s.amount.minor, s.amount.scale);
-                if !q_low.is_empty()
-                    && !s
-                        .counterparty
-                        .as_deref()
-                        .unwrap_or("")
-                        .to_lowercase()
-                        .contains(&q_low)
-                    && !s
-                        .category
-                        .as_deref()
-                        .unwrap_or("")
-                        .to_lowercase()
-                        .contains(&q_low)
-                    && !amt.contains(&q_low)
-                {
-                    continue;
-                }
-                ledger_entries_total += 1;
-                if ledger_entries.len() < 20 {
-                    let source = s
-                        .status_history
-                        .first()
-                        .map(|h| {
-                            if h.authoritative_source {
-                                "statement"
-                            } else {
-                                "wechat"
-                            }
-                        })
-                        .unwrap_or("statement");
-                    ledger_entries.push(serde_json::json!({
-                        "id": s.id,
-                        "occurred_at": s.occurred_at,
-                        "tx_kind": s.tx_kind,
-                        "direction": s.direction,
-                        "status": s.status,
-                        "amount": s.amount,
-                        "amount_formatted": amt,
-                        "counterparty": s.counterparty,
-                        "category": s.category,
-                        "tags": s.tags,
-                        "source": source,
-                        "raw_status": s.status_history.last().and_then(|h| h.raw_status.as_deref()),
-                    }));
+        if tag_filter.is_none() {
+            if let Ok(rep) = st.cached_ledger_report(db) {
+                for s in &rep.confirmed_settlements {
+                    let amt = wx_ledger::format_minor_amount(s.amount.minor, s.amount.scale);
+                    if !q_low.is_empty()
+                        && !s
+                            .counterparty
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_lowercase()
+                            .contains(&q_low)
+                        && !s
+                            .category
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_lowercase()
+                            .contains(&q_low)
+                        && !amt.contains(&q_low)
+                    {
+                        continue;
+                    }
+                    if let Some(ts) = s.occurred_at {
+                        if let Some(m) =
+                            wx_ledger::unix_secs_to_month_with_offset(ts, s.source_tz_offset)
+                        {
+                            *ledger_months.entry(m).or_default() += 1;
+                        }
+                    }
+                    if p.after.is_some_and(|a| s.occurred_at.is_none_or(|ts| ts < a))
+                        || p.before.is_some_and(|b| s.occurred_at.is_none_or(|ts| ts >= b))
+                    {
+                        continue;
+                    }
+                    ledger_entries_total += 1;
+                    if ledger_entries.len() < 20 {
+                        let source = s
+                            .status_history
+                            .first()
+                            .map(|h| {
+                                if h.authoritative_source {
+                                    "statement"
+                                } else {
+                                    "wechat"
+                                }
+                            })
+                            .unwrap_or("statement");
+                        ledger_entries.push(serde_json::json!({
+                            "id": s.id,
+                            "occurred_at": s.occurred_at,
+                            "tx_kind": s.tx_kind,
+                            "direction": s.direction,
+                            "status": s.status,
+                            "amount": s.amount,
+                            "amount_formatted": amt,
+                            "counterparty": s.counterparty,
+                            "category": s.category,
+                            "tags": s.tags,
+                            "source": source,
+                            "raw_status": s.status_history.last().and_then(|h| h.raw_status.as_deref()),
+                        }));
+                    }
                 }
             }
         }
@@ -778,18 +869,21 @@ pub(in crate::web) async fn api_search_overview(
             "moments": {
                 "total": mom_total,
                 "hits": mom_hits,
+                "month_facets": mom_months,
                 "next_cursor": mom_cursor,
                 "fallback": mom_fallback,
             },
             "articles": {
                 "total": art_total,
                 "hits": art_hits,
+                "month_facets": art_months,
                 "next_cursor": art_cursor,
                 "fallback": art_fallback,
             },
             "ledger": {
                 "transfers": transfer_items,
                 "entries": ledger_entries,
+                "month_facets": ledger_months,
             },
         }))
         .into_response()
@@ -832,6 +926,8 @@ fn count_matching_transfers(
 pub(in crate::web) struct SavedSearchFilters {
     #[serde(default)]
     kind: Option<String>,
+    #[serde(default)]
+    tag: Option<String>,
     #[serde(default)]
     room: Option<String>,
     #[serde(default)]
@@ -879,6 +975,7 @@ pub(in crate::web) async fn api_saved_searches_list(State(st): State<Arc<WebStat
                     after: after_bound,
                     before: filters.before,
                     kind: filters.kind.clone(),
+                    tag: filters.tag.clone(),
                     has_image: filters.has_image.unwrap_or(false),
                     same_image: false,
                     exclude: exclude_str,
@@ -889,7 +986,7 @@ pub(in crate::web) async fn api_saved_searches_list(State(st): State<Arc<WebStat
                     mode: search::SearchMode::Smart,
                 };
                 let new_count = if let Some(rd) = reader {
-                    rd.count_messages(&mq).unwrap_or(0)
+                    rd.count_messages_with_db(db, &mq).unwrap_or(0)
                 } else if row.q.trim().is_empty() {
                     db.filter_messages(&mq).map(|r| r.total).unwrap_or(0)
                 } else {

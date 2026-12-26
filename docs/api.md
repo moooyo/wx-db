@@ -55,6 +55,7 @@ Returns archive counts, integrity/backup/ingest timestamps, honest search index 
 {
   "archive_uid": "00000000-0000-4000-8000-000000000001",
   "account": "personal",
+  "self_wxid": "wxid_self",
   "messages": 12500,
   "contacts": 420,
   "blobs_present": 3200,
@@ -70,8 +71,10 @@ Returns archive counts, integrity/backup/ingest timestamps, honest search index 
   "last_verify_ms": 1700003600000,
   "last_backup_ms": null,
   "corrupt_blobs": 0,
+  "search_p50_ms": 2.4,
   "index": { "state": "ready", "dirty_count": 0 },
   "enrich": {
+    "configured": true,
     "ocr_done": 1400,
     "ocr_total": 2100,
     "voice_done": 320,
@@ -143,9 +146,17 @@ Response:
 }
 ```
 
+### `GET /api/rooms/{room_id}/calendar`
+
+Returns per-month and per-day message counts for a conversation grouped in the caller's timezone offset (`tz` in minutes, e.g. `480` for UTC+8; optional `year` selects which year's `days` map to return, defaulting to the latest year with messages):
+
+```json
+{ "years": [2025, 2026], "months": { "2026-12": 387 }, "days": { "2026-12-24": 12 } }
+```
+
 ### `GET /api/rooms/{room_id}/members`
 
-Returns the complete membership list for a group chat, sorted with the group owner first (`member_id`, `display_name`, `room_nickname`, `avatar_sha256`, `is_owner`).
+Returns the membership list for a group chat (sorted with the group owner first) or the two participants (peer and self) for a direct chat (`member_id`, `display_name`, `room_nickname`, `avatar_sha256`, `is_owner`).
 
 ### `GET /api/rooms/{room_id}/media`
 
@@ -211,6 +222,7 @@ Full-text search over chat bodies, image OCR, voice transcripts, forwarded recor
 | `after` | integer | no | Lower bound `sent_ts` (inclusive) |
 | `before` | integer | no | Upper bound `sent_ts` (exclusive) |
 | `kind` | string | no | One of `body`, `ocr`, `voice`, `forward`, `file` |
+| `tag` | string | no | Restrict to entities carrying the exact user tag in `entity_tags` |
 | `has_image` | boolean | no | Restrict to messages with an image attachment |
 | `same_image` | boolean | no | Require all query terms inside the same image's OCR |
 | `exclude` | string | no | Space-separated terms to exclude |
@@ -285,16 +297,17 @@ Uses the web API authentication policy, not the sync token. Returns the publishe
 
 ## 4. Moments (SNS)
 
-- `GET /api/moments?before_ts=&limit=40` — Reverse chronological Moments feed with resolved `like_names` and `comments_resolved`.
-- `GET /api/moments/search?q=&author=&after=&before=&cursor=&limit=30` — Full-text (SQLite FTS5) or filter-only Moments search returning `{ "total", "hits", "next_cursor" }`.
+- `GET /api/moments?author=&before_ts=&limit=40` — Reverse chronological Moments feed with resolved `like_names` and `comments_resolved`. `author` accepts a handle or `self`.
+- `GET /api/moments/stats?author=&tz=480` — Returns `{ "years", "months", "authors" }` for the Moments month bar chart and author list (`author=self` resolves to the archive owner).
+- `GET /api/moments/search?q=&author=&tag=&after=&before=&cursor=&limit=30` — Full-text (SQLite FTS5) or filter-only Moments search returning `{ "total", "hits", "month_facets", "next_cursor" }`.
 - `GET /api/moment-notifications?cursor=&limit=50` — Paginated like/comment notifications returning `{ "total", "items", "next_cursor" }`. Use `limit=0` to fetch only the total, without reading or sorting the notification list.
 
 ---
 
 ## 5. Official-Account Articles
 
-- `GET /api/articles/search?q=&publisher=&state=&after=&before=&cursor=&limit=&relevance=&count=` — Searches article text or browses from SQLite when `q` is empty. `state` accepts `all`, `complete`, `todo` (`pending|partial|blocked|failed`), or an exact `capture_state`. Returns `{ "total", "hits", "next_cursor", "state_counts" }`. For browsing, `count=false` skips both totals and returns `total: 0` and `state_counts: {}`; pagination is unchanged.
-- `GET /api/articles/{id}` — Returns sanitized offline `safe_html`, `missing_images` count, `asset_count`, `refs` (messages where the article was shared), `note`, and `tags_json`.
+- `GET /api/articles/search?q=&publisher=&state=&tag=&after=&before=&cursor=&limit=&relevance=&count=` — Searches article text or browses from SQLite when `q` is empty. `state` accepts `all`, `complete`, `todo` (`pending|partial|blocked|failed`), or an exact `capture_state`. Returns `{ "total", "hits", "next_cursor", "state_counts", "month_facets" }`, where each hit includes optional `cover_sha256`. For browsing, `count=false` skips both totals and returns `total: 0` and `state_counts: {}`; pagination is unchanged.
+- `GET /api/articles/{id}` — Returns sanitized offline `safe_html`, `missing_images` count, `asset_count`, `refs` (messages where the article was shared, including `room_avatar`), `note`, and `tags_json`.
 - `POST /api/articles/{id}/refetch` — Resets a non-deleted article's `capture_state` to `pending` so the scheduled/CLI `wx-db fetch-articles` runner retries it (`{ "queued": true }`).
 - `POST /api/articles/import-mhtml` — Imports raw Chromium/Edge `.mhtml` bytes directly in the request body.
 
@@ -305,12 +318,12 @@ Uses the web API authentication policy, not the sync token. Returns the publishe
 Web ledger endpoints are strictly **read-only** (billing CSV statements are imported via CLI `wx-db import-csv`) and backed by an in-memory `Report` cache invalidated automatically whenever the `statements` table changes.
 
 - `GET /api/ledger` — Full cached `wx_ledger::Report` plus `statements` metadata (`{ "enabled", "report", "statements" }`).
-- `GET /api/ledger/summary?month=YYYY-MM&currency=CNY` — Monthly/currency totals (`expense_minor`, `income_minor`, `refund_minor`, `net_expense_minor`), available `months`/`currencies`, `balance_verified`, and tab counts (`entries`, `transfers`, `red_packets`, `issues`).
-- `GET /api/ledger/entries?month=&currency=&q=&cursor=&limit=100` — Paginated confirmed settlements (`{ "total", "items", "next_cursor" }`).
-- `GET /api/ledger/issues` — Read-only reconciliation diagnostics (`issues`, `pending_refunds`, `match_candidates`, `parse_issues`).
+- `GET /api/ledger/summary?month=YYYY-MM&currency=CNY` — Monthly/currency totals (`expense_minor`, `income_minor`, `refund_minor`, `net_expense_minor`), `by_month` breakdown, available `months`/`currencies`, `balance_verified`, and tab counts (`entries`, `transfers`, `red_packets`, `issues`).
+- `GET /api/ledger/entries?month=&currency=&q=&cursor=&limit=100` — Paginated confirmed settlements (`{ "total", "items", "month_facets", "next_cursor" }`).
+- `GET /api/ledger/issues` — Read-only reconciliation diagnostics (`issues`, `pending_refunds`, `match_candidates`, `parse_issues`), enriched with optional `entry_ref` (`{ entry_id, occurred_at, month, counterparty, amount_formatted, currency }`) when linked to a confirmed settlement.
 - `GET /api/ledger/statements` — Imported statement files paired with per-file `statement_controls` verification status.
 - `GET /api/ledger/export?format=beancount|csv&from=&to=` — Downloads Beancount or CSV ledger export, optionally filtered by Unix seconds `[from, to)`.
-- `GET /api/transfers?kind=&direction=&after=&before=&q=&cursor=&limit=100` — Transfer and red-envelope records (`kind`: `transfer` or `red_envelope` / `red_packet`; `direction`: `in` or `out`) returning `{ "total", "items", "summary": { "in_count", "in_sum_cents", "out_count", "out_sum_cents" }, "next_cursor" }`. Each item includes `amount`, `amount_cents`, `currency`, `memo`, `direction`, `is_mine`, `counterpart_name`, `room_title`, `message_id`, and `status_text`.
+- `GET /api/transfers?kind=&direction=&after=&before=&tz=&q=&cursor=&limit=100` — Transfer and red-envelope records (`kind`: `transfer` or `red_envelope` / `red_packet`; `direction`: `in` or `out`) returning `{ "total", "items", "summary": { "in_count", "in_sum_cents", "out_count", "out_sum_cents", "settled_in_sum_cents", "settled_out_sum_cents", "unsettled_count", "expired_count", "by_currency", "by_month" }, "next_cursor" }`. Each item includes `amount`, `amount_cents`, `currency`, `memo`, `direction`, `is_mine`, `counterpart_name`, `room_title`, `message_id`, and `status_text`.
 - `GET /api/emoticons/packages` & `GET /api/emoticons?package_id=&limit=200` — Archived store emoticon packages and items.
 - `GET /api/solitaires?room=&limit=100` — Group solitaire records, optionally filtered by `room`.
 - `GET /api/friend-requests?limit=500&direction=&q=` — Friend verification history (`limit` default `500`, max `2000`; `direction`: `in` or `out`; `q` filters by display name, `remark`, username, or greeting text). `display_name` prioritizes contact remark/nickname, then `friend_requests.remark` (captured `fromnickname` for stranger IDs), then `username`.

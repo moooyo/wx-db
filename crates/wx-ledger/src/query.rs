@@ -173,6 +173,15 @@ fn recompute_totals_by_currency(
     (totals, all_entries_balanced && all_currencies_balanced)
 }
 
+/// Per-month confirmed totals for a single currency.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct MonthlyTotals {
+    pub expense_minor: i64,
+    pub income_minor: i64,
+    pub refund_minor: i64,
+    pub count: usize,
+}
+
 /// Aggregated per-currency, optional-month summary over confirmed settlements in a [`Report`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PeriodSummary {
@@ -189,6 +198,7 @@ pub struct PeriodSummary {
     pub total_confirmed: usize,
     pub issue_count: usize,
     pub balance_verified: bool,
+    pub by_month: BTreeMap<String, MonthlyTotals>,
 }
 
 impl Report {
@@ -245,6 +255,7 @@ impl Report {
         let mut refund_minor = 0i64;
         let mut scale = currency_scale(&target_currency).unwrap_or(2);
         let mut matched_count = 0usize;
+        let mut by_month: BTreeMap<String, MonthlyTotals> = BTreeMap::new();
 
         for s in &self.confirmed_settlements {
             if s.amount.currency != target_currency {
@@ -253,12 +264,23 @@ impl Report {
             if !in_time_range(s.occurred_at, after, before) {
                 continue;
             }
+            scale = s.amount.scale;
+            let sm = settlement_month(s);
+            if let Some(ref mkey) = sm {
+                let mb = by_month.entry(mkey.clone()).or_default();
+                mb.count += 1;
+                match s.tx_kind {
+                    TxKind::Expense => mb.expense_minor += s.amount.minor,
+                    TxKind::Income => mb.income_minor += s.amount.minor,
+                    TxKind::Refund => mb.refund_minor += s.amount.minor,
+                    _ => {}
+                }
+            }
             if let Some(ref tm) = target_month {
-                if settlement_month(s).as_deref() != Some(tm.as_str()) {
+                if sm.as_deref() != Some(tm.as_str()) {
                     continue;
                 }
             }
-            scale = s.amount.scale;
             matched_count += 1;
             match s.tx_kind {
                 TxKind::Expense => expense_minor += s.amount.minor,
@@ -282,6 +304,7 @@ impl Report {
             total_confirmed: self.confirmed_settlements.len(),
             issue_count: self.total_issue_count(),
             balance_verified: self.balance_verified,
+            by_month,
         }
     }
 

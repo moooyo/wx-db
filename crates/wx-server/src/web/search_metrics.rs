@@ -29,6 +29,11 @@ impl SearchMetrics {
         window.push_back(elapsed.as_micros() as u64);
     }
 
+    pub(super) fn p50_ms(&self) -> Option<f64> {
+        let [without_facets, with_facets] = self.summary();
+        with_facets.p50_ms.or(without_facets.p50_ms)
+    }
+
     fn summary(&self) -> [LatencySummary; 2] {
         let windows = self.timings.lock().expect("search metrics lock").clone();
         windows.map(|window| {

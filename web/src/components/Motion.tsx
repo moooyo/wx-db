@@ -9,6 +9,8 @@ export interface SegmentedItem<T extends string = string> {
   value: T;
   label: string;
   count?: number | string | null;
+  dim?: boolean;
+  disabled?: boolean;
   Icon?: IconComponent;
 }
 
@@ -16,7 +18,6 @@ export interface SegmentedControlProps<T extends string = string> {
   items: SegmentedItem<T>[];
   value: T;
   onChange: (value: T) => void;
-  vertical?: boolean;
   pill?: boolean;
   role?: 'tablist' | 'radiogroup';
   ariaLabel?: string;
@@ -24,15 +25,14 @@ export interface SegmentedControlProps<T extends string = string> {
 }
 
 /**
- * 01 · Spring-Physics Segmented Capsule
- * - Underdamped spring gel physics (~620ms) + pointer press swell + live drag-to-scrub
- * - Hardware-accelerated CSS backdrop glass without WebGL2 / SVG displacement overhead
+ * Spring-physics Segmented Control (k=195, c=15.2) with pointer drag-to-scrub.
+ * Inside `.gl` / `.dock`, the active lens uses `--g-lens` and turns into a
+ * translucent glass droplet (`data-drag="1"`) while dragging.
  */
 export function SegmentedControl<T extends string = string>({
   items,
   value,
   onChange,
-  vertical = false,
   pill = true,
   role = 'tablist',
   ariaLabel = '筛选',
@@ -42,328 +42,204 @@ export function SegmentedControl<T extends string = string>({
   const lensRef = useRef<HTMLSpanElement>(null);
   const btnRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const animRef = useRef<number | null>(null);
-  const specRafRef = useRef<number | null>(null);
-  const cachedTrackRectRef = useRef<DOMRect | null>(null);
-  const pointerRef = useRef({ mx: 0, my: 0, clientX: 0, clientY: 0 });
-  const dragRef = useRef<{
-    active: boolean;
-    pointerId: number | null;
-    startX: number;
-    startY: number;
-    moved: boolean;
-  }>({ active: false, pointerId: null, startX: 0, startY: 0, moved: false });
+  const runningRef = useRef(false);
+  const dragRef = useRef({ active: false, startX: 0, moved: false });
   const physRef = useRef({
     pos: 0,
     vel: 0,
-    targetPos: 0,
     size: 0,
-    targetSize: 0,
-    crossStart: 4,
-    crossSize: 34,
-    swell: 1,
-    targetSwell: 1,
-    initialized: false,
+    tp: 0,
+    ts: 0,
+    sw: 1,
+    tsw: 1,
+    init: false,
   });
 
-  const activeIdx = Math.max(
-    0,
-    items.findIndex((it) => it.value === value)
-  );
+  const activeIdx = items.findIndex((it) => it.value === value);
+  const prevValRef = useRef(value);
 
-  useEffect(() => {
-    return () => {
-      if (specRafRef.current) cancelAnimationFrame(specRafRef.current);
-    };
-  }, []);
-
-  const startPhysics = () => {
+  const paint = (sx: number, sy: number) => {
     const lens = lensRef.current;
     if (!lens) return;
-    if (animRef.current) return;
+    const s = physRef.current;
+    lens.style.width = `${s.size.toFixed(1)}px`;
+    lens.style.transform = `translate3d(${s.pos.toFixed(2)}px,0,0) scale(${sx.toFixed(3)},${sy.toFixed(3)})`;
+  };
 
-    const st = physRef.current;
+  const startPhysics = () => {
+    if (runningRef.current) return;
+    const lens = lensRef.current;
+    if (!lens) return;
+    const s = physRef.current;
     if (prefersReducedMotion()) {
-      st.pos = st.targetPos;
-      st.size = st.targetSize;
-      st.swell = 1;
-      st.vel = 0;
-      if (vertical) {
-        lens.style.height = `${st.size}px`;
-        lens.style.transform = `translate3d(0, ${st.pos}px, 0)`;
-      } else {
-        lens.style.width = `${st.size}px`;
-        lens.style.transform = `translate3d(${st.pos}px, 0, 0)`;
-      }
+      s.pos = s.tp;
+      s.size = s.ts;
+      s.vel = 0;
+      s.sw = 1;
+      paint(1, 1);
       return;
     }
-
-    const stiffness = 195;
-    const damping = 15.2;
-    let lastTime = performance.now();
-
+    runningRef.current = true;
+    let last = performance.now();
     const step = (now: number) => {
-      const dt = Math.min(0.032, Math.max(0.001, (now - lastTime) / 1000));
-      lastTime = now;
-
-      const force = (st.targetPos - st.pos) * stiffness;
-      const accel = force - st.vel * damping;
-      st.vel += accel * dt;
-      st.pos += st.vel * dt;
-      st.size += (st.targetSize - st.size) * Math.min(1, dt * 16);
-      st.swell += (st.targetSwell - st.swell) * Math.min(1, dt * 18);
-
-      const speed = Math.min(1, Math.abs(st.vel) / 920);
-      const stretch = (1 + speed * 0.19) * st.swell;
-      const squash = (1 - speed * 0.12) * st.swell;
-
-      if (vertical) {
-        lens.style.height = `${st.size.toFixed(2)}px`;
-        lens.style.transform = `translate3d(0, ${st.pos.toFixed(2)}px, 0) scale(${squash.toFixed(
-          4
-        )}, ${stretch.toFixed(4)})`;
-      } else {
-        lens.style.width = `${st.size.toFixed(2)}px`;
-        lens.style.transform = `translate3d(${st.pos.toFixed(2)}px, 0, 0) scale(${stretch.toFixed(
-          4
-        )}, ${squash.toFixed(4)})`;
+      const dt = Math.min(0.032, Math.max(0.001, (now - last) / 1000));
+      last = now;
+      s.vel += ((s.tp - s.pos) * 195 - s.vel * 15.2) * dt;
+      s.pos += s.vel * dt;
+      s.size += (s.ts - s.size) * Math.min(1, dt * 16);
+      s.sw += (s.tsw - s.sw) * Math.min(1, dt * 18);
+      const sp = Math.min(1, Math.abs(s.vel) / 920);
+      if (!lensRef.current) {
+        runningRef.current = false;
+        return;
       }
-
-      const settled =
-        Math.abs(st.targetPos - st.pos) < 0.15 &&
-        Math.abs(st.vel) < 1.2 &&
-        Math.abs(st.targetSize - st.size) < 0.2 &&
-        Math.abs(st.targetSwell - st.swell) < 0.003 &&
-        !dragRef.current.active;
-
-      if (settled) {
-        st.pos = st.targetPos;
-        st.size = st.targetSize;
-        st.swell = st.targetSwell;
-        st.vel = 0;
-        if (vertical) {
-          lens.style.height = `${st.size}px`;
-          lens.style.transform = `translate3d(0, ${st.pos}px, 0)`;
-        } else {
-          lens.style.width = `${st.size}px`;
-          lens.style.transform = `translate3d(${st.pos}px, 0, 0)`;
-        }
+      paint((1 + sp * 0.19) * s.sw, (1 - sp * 0.12) * s.sw);
+      if (
+        Math.abs(s.tp - s.pos) < 0.15 &&
+        Math.abs(s.vel) < 1.2 &&
+        Math.abs(s.ts - s.size) < 0.25 &&
+        Math.abs(s.tsw - s.sw) < 0.003 &&
+        !dragRef.current.active
+      ) {
+        s.pos = s.tp;
+        s.size = s.ts;
+        s.vel = 0;
+        s.sw = s.tsw;
+        paint(1, 1);
+        runningRef.current = false;
         animRef.current = null;
         return;
       }
       animRef.current = requestAnimationFrame(step);
     };
-
     animRef.current = requestAnimationFrame(step);
   };
 
-  const itemsSig = items.map((it) => `${it.value}:${it.label}:${it.count ?? ''}`).join('|');
-  const prevActiveIdxRef = useRef(activeIdx);
-
   const syncLens = (animate: boolean) => {
-    const track = trackRef.current;
     const lens = lensRef.current;
-    const btn = btnRefs.current[activeIdx];
-    if (!track || !lens || !btn) return;
-    cachedTrackRectRef.current = null;
-
-    const targetPos = vertical ? btn.offsetTop : btn.offsetLeft;
-    const targetSize = vertical ? btn.offsetHeight : btn.offsetWidth;
-    const crossStart = vertical ? btn.offsetLeft : btn.offsetTop;
-    const crossSize = vertical ? btn.offsetWidth : btn.offsetHeight;
-
-    const st = physRef.current;
-    st.crossStart = crossStart;
-    st.crossSize = crossSize;
-
-    if (vertical) {
-      lens.style.left = `${crossStart}px`;
-      lens.style.width = `${crossSize}px`;
-      lens.style.top = '0px';
-    } else {
-      lens.style.top = `${crossStart}px`;
-      lens.style.height = `${crossSize}px`;
-      lens.style.left = '0px';
-    }
-
-    st.targetPos = targetPos;
-    st.targetSize = targetSize;
-
-    if (!st.initialized || !animate || prefersReducedMotion()) {
-      st.pos = targetPos;
-      st.size = targetSize;
-      st.vel = 0;
-      st.initialized = true;
-      if (animRef.current) {
-        cancelAnimationFrame(animRef.current);
-        animRef.current = null;
-      }
-      if (vertical) {
-        lens.style.height = `${targetSize}px`;
-        lens.style.transform = `translate3d(0, ${targetPos}px, 0)`;
-      } else {
-        lens.style.width = `${targetSize}px`;
-        lens.style.transform = `translate3d(${targetPos}px, 0, 0)`;
-      }
+    const btn = activeIdx >= 0 ? btnRefs.current[activeIdx] : null;
+    if (!lens || !btn || !btn.offsetWidth) {
+      if (lens && activeIdx < 0) lens.style.opacity = '0';
       return;
     }
-
+    lens.style.opacity = '';
+    lens.style.top = `${btn.offsetTop}px`;
+    lens.style.height = `${btn.offsetHeight}px`;
+    lens.style.left = '0';
+    const s = physRef.current;
+    s.tp = btn.offsetLeft;
+    s.ts = btn.offsetWidth;
+    if (!s.init || !animate || prefersReducedMotion()) {
+      if (animRef.current && !animate && s.init && runningRef.current) return;
+      s.pos = s.tp;
+      s.size = s.ts;
+      s.vel = 0;
+      s.init = true;
+      paint(1, 1);
+      return;
+    }
     startPhysics();
   };
 
-  const syncLensRef = useRef(syncLens);
-  syncLensRef.current = syncLens;
+  const syncRef = useRef(syncLens);
+  syncRef.current = syncLens;
+
+  const itemsSig = items.map((it) => `${it.value}:${it.label}:${it.count ?? ''}`).join('|');
 
   useLayoutEffect(() => {
-    const activeChanged = prevActiveIdxRef.current !== activeIdx;
-    prevActiveIdxRef.current = activeIdx;
-    syncLens(activeChanged);
-  }, [activeIdx, vertical, itemsSig]);
+    const changed = prevValRef.current !== value;
+    prevValRef.current = value;
+    syncLens(changed);
+  }, [value, itemsSig]);
 
   useEffect(() => {
     const track = trackRef.current;
     if (!track || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(() => {
-      if (!dragRef.current.active) syncLensRef.current(false);
+      if (!dragRef.current.active) syncRef.current(false);
     });
     ro.observe(track);
-    return () => ro.disconnect();
-  }, []);
-
-  useEffect(() => {
     return () => {
+      ro.disconnect();
       if (animRef.current) cancelAnimationFrame(animRef.current);
+      runningRef.current = false;
     };
   }, []);
 
-  const flushSpecular = () => {
-    specRafRef.current = null;
-    const lens = lensRef.current;
+  const handleDown = (e: JSX.TargetedPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || !lensRef.current) return;
+    dragRef.current = { active: true, startX: e.clientX, moved: false };
+    lensRef.current.dataset.drag = '1';
+    physRef.current.tsw = 1.07;
+    if (!prefersReducedMotion()) startPhysics();
+  };
+
+  const handleMove = (e: JSX.TargetedPointerEvent<HTMLDivElement>) => {
     const track = trackRef.current;
-    if (!track || !lens) return;
-    const tr = cachedTrackRectRef.current || track.getBoundingClientRect();
-    cachedTrackRectRef.current = tr;
-    const { clientX, clientY } = pointerRef.current;
-    pointerRef.current.mx = clientX - tr.left;
-    pointerRef.current.my = clientY - tr.top;
-
-    const st = physRef.current;
-    const lx = vertical ? st.crossStart : st.pos;
-    const ly = vertical ? st.pos : st.crossStart;
-    const lw = vertical ? st.crossSize : st.size;
-    const lh = vertical ? st.size : st.crossSize;
-    if (lw > 0 && lh > 0) {
-      const px = ((pointerRef.current.mx - lx) / lw) * 100;
-      const py = ((pointerRef.current.my - ly) / lh) * 100;
-      lens.style.setProperty('--lens-px', `${Math.max(0, Math.min(100, px)).toFixed(1)}%`);
-      lens.style.setProperty('--lens-py', `${Math.max(0, Math.min(100, py)).toFixed(1)}%`);
+    const lens = lensRef.current;
+    const d = dragRef.current;
+    if (!track || !lens || !d.active) return;
+    const r = track.getBoundingClientRect();
+    const s = physRef.current;
+    if (Math.abs(e.clientX - d.startX) > 6) {
+      d.moved = true;
+      s.tp = Math.max(4, Math.min(r.width - s.size - 4, e.clientX - r.left - s.size / 2));
+      if (!prefersReducedMotion()) startPhysics();
     }
   };
 
-  const updateSpecular = (clientX: number, clientY: number) => {
-    pointerRef.current.clientX = clientX;
-    pointerRef.current.clientY = clientY;
-    if (!specRafRef.current) {
-      specRafRef.current = requestAnimationFrame(flushSpecular);
-    }
-  };
-
-  const findNearestIndex = (clientX: number, clientY: number): number => {
-    let bestIdx = activeIdx;
-    let bestDist = Infinity;
-    btnRefs.current.forEach((b, i) => {
-      if (!b || i >= items.length) return;
-      const r = b.getBoundingClientRect();
-      const center = vertical ? r.top + r.height / 2 : r.left + r.width / 2;
-      const coord = vertical ? clientY : clientX;
-      const d = Math.abs(coord - center);
-      if (d < bestDist) {
-        bestDist = d;
-        bestIdx = i;
-      }
-    });
-    return bestIdx;
-  };
-
-  const handlePointerDown = (e: JSX.TargetedPointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return;
-    dragRef.current = {
-      active: true,
-      pointerId: e.pointerId,
-      startX: e.clientX,
-      startY: e.clientY,
-      moved: false,
-    };
-    physRef.current.targetSwell = 1.055;
-    lensRef.current?.classList.add('is-active-drag');
-    updateSpecular(e.clientX, e.clientY);
-    startPhysics();
-  };
-
-  const handlePointerMove = (e: JSX.TargetedPointerEvent<HTMLDivElement>) => {
-    updateSpecular(e.clientX, e.clientY);
-    const dg = dragRef.current;
-    if (!dg.active) return;
-
-    const dist = Math.hypot(e.clientX - dg.startX, e.clientY - dg.startY);
-    if (dist > 6) {
-      dg.moved = true;
-      const track = trackRef.current;
-      const st = physRef.current;
-      if (track) {
-        const tr = track.getBoundingClientRect();
-        const pad = 4;
-        const maxPos = (vertical ? tr.height : tr.width) - st.size - pad;
-        const raw = (vertical ? e.clientY - tr.top : e.clientX - tr.left) - st.size / 2;
-        st.targetPos = Math.max(pad, Math.min(maxPos, raw));
-        startPhysics();
-      }
-    }
-  };
-
-  const finishDrag = (e: JSX.TargetedPointerEvent<HTMLDivElement>) => {
-    cachedTrackRectRef.current = null;
-    const dg = dragRef.current;
-    if (!dg.active) return;
-    dg.active = false;
-    physRef.current.targetSwell = 1;
-    lensRef.current?.classList.remove('is-active-drag');
-
-    if (dg.moved) {
-      const idx = findNearestIndex(e.clientX, e.clientY);
-      const targetItem = items[idx];
-      if (targetItem && targetItem.value !== value) {
-        onChange(targetItem.value);
+  const handleUp = (e: JSX.TargetedPointerEvent<HTMLDivElement>) => {
+    const d = dragRef.current;
+    if (!d.active) return;
+    d.active = false;
+    if (lensRef.current) delete lensRef.current.dataset.drag;
+    physRef.current.tsw = 1;
+    if (d.moved) {
+      let bestIdx = activeIdx;
+      let bestDist = Infinity;
+      btnRefs.current.forEach((b, i) => {
+        if (!b || b.disabled || i >= items.length) return;
+        const r = b.getBoundingClientRect();
+        const dist = Math.abs(e.clientX - (r.left + r.width / 2));
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = i;
+        }
+      });
+      const target = bestIdx >= 0 ? items[bestIdx] : null;
+      if (target && !target.disabled && target.value !== value) {
+        onChange(target.value);
       } else {
-        const btn = btnRefs.current[activeIdx];
-        if (btn) physRef.current.targetPos = vertical ? btn.offsetTop : btn.offsetLeft;
+        syncLens(true);
       }
+      setTimeout(() => {
+        d.moved = false;
+      }, 0);
     }
-    startPhysics();
+    if (!prefersReducedMotion()) startPhysics();
   };
 
   const itemRole = role === 'radiogroup' ? 'radio' : 'tab';
-  const isCapsule = pill && !vertical;
 
   return (
     <div
       ref={trackRef}
       role={role}
       aria-label={ariaLabel}
-      onPointerDown={handlePointerDown}
-      onPointerMove={handlePointerMove}
-      onPointerUp={finishDrag}
-      onPointerCancel={finishDrag}
-      onPointerLeave={finishDrag}
-      class={`seg-track ${vertical ? 'vertical' : ''} ${isCapsule ? 'capsule' : ''} ${className}`}
+      onPointerDown={handleDown}
+      onPointerMove={handleMove}
+      onPointerUp={handleUp}
+      onPointerCancel={handleUp}
+      onPointerLeave={handleUp}
+      class={`seg-track ${pill ? 'capsule' : ''} ${className}`}
     >
       <span ref={lensRef} class="lens" aria-hidden="true" />
       {items.map((it, i) => {
         const selected = it.value === value;
         const ItemIcon = it.Icon;
         const ariaProp =
-          itemRole === 'radio'
-            ? { 'aria-checked': selected }
-            : { 'aria-selected': selected };
+          itemRole === 'radio' ? { 'aria-checked': selected } : { 'aria-selected': selected };
+        const isDim = Boolean(it.dim || it.disabled);
         return (
           <button
             key={it.value}
@@ -372,17 +248,24 @@ export function SegmentedControl<T extends string = string>({
             }}
             type="button"
             role={itemRole}
+            disabled={it.disabled}
             {...ariaProp}
-            class="seg-btn"
+            class={`seg-btn ${isDim ? 'dim' : ''}`}
             onClick={() => {
-              if (!dragRef.current.moved) onChange(it.value);
+              if (!dragRef.current.moved && !it.disabled && it.value !== value) {
+                onChange(it.value);
+              }
             }}
           >
-            {ItemIcon && <ItemIcon size={14} strokeWidth={2} aria-hidden="true" />}
+            {ItemIcon && <ItemIcon size={14} strokeWidth={1.8} aria-hidden="true" />}
             <span>{it.label}</span>
             {it.count !== undefined && it.count !== null && (
               <span class="seg-count">
-                {typeof it.count === 'number' ? it.count.toLocaleString('en-US') : it.count}
+                {typeof it.count === 'number'
+                  ? it.count > 9999
+                    ? '9999+'
+                    : it.count.toLocaleString('en-US')
+                  : it.count}
               </span>
             )}
           </button>
@@ -392,31 +275,13 @@ export function SegmentedControl<T extends string = string>({
   );
 }
 
-export interface SheenCardProps {
-  as?: 'button' | 'div' | 'a';
-  className?: string;
-  onClick?: (e: JSX.TargetedMouseEvent<HTMLElement>) => void;
-  onMouseEnter?: (e: JSX.TargetedMouseEvent<HTMLElement>) => void;
-  onMouseLeave?: (e: JSX.TargetedMouseEvent<HTMLElement>) => void;
-  children?: ComponentChildren;
-  style?: JSX.CSSProperties;
-  title?: string;
-  ariaLabel?: string;
-  href?: string;
-  target?: string;
-  rel?: string;
-}
-
 /**
- * 03 · Optical Specular Light-Beam Sheen Card
- * Pointer-tracked prismatic surface reflection + dual-band optical sweep + subtle 3D specular tilt.
+ * Flat interactive card wrapper (retained for rich message cards without heavy sheen/tilt).
  */
 export function SheenCard({
   as = 'button',
   className = '',
   onClick,
-  onMouseEnter,
-  onMouseLeave,
   children,
   style,
   title,
@@ -424,66 +289,25 @@ export function SheenCard({
   href,
   target,
   rel,
-}: SheenCardProps) {
-  const rectRef = useRef<DOMRect | null>(null);
-  const rafRef = useRef<number | null>(null);
-  const ptRef = useRef<{ el: HTMLElement | null; x: number; y: number }>({ el: null, x: 0, y: 0 });
-
-  useEffect(() => {
-    return () => {
-      if (rafRef.current) cancelAnimationFrame(rafRef.current);
-    };
-  }, []);
-
-  const handleEnter = (e: JSX.TargetedPointerEvent<HTMLElement>) => {
-    rectRef.current = e.currentTarget.getBoundingClientRect();
-  };
-
-  const handleMove = (e: JSX.TargetedPointerEvent<HTMLElement>) => {
-    ptRef.current.el = e.currentTarget;
-    ptRef.current.x = e.clientX;
-    ptRef.current.y = e.clientY;
-    if (rafRef.current) return;
-    rafRef.current = requestAnimationFrame(() => {
-      rafRef.current = null;
-      const { el, x: cx, y: cy } = ptRef.current;
-      if (!el) return;
-      const rect = rectRef.current || el.getBoundingClientRect();
-      rectRef.current = rect;
-      const x = cx - rect.left;
-      const y = cy - rect.top;
-      el.style.setProperty('--sheen-x', `${x.toFixed(1)}px`);
-      el.style.setProperty('--sheen-y', `${y.toFixed(1)}px`);
-      if (!prefersReducedMotion() && rect.width > 0 && rect.height > 0) {
-        const rx = ((0.5 - y / rect.height) * 3.8).toFixed(2);
-        const ry = ((x / rect.width - 0.5) * 3.8).toFixed(2);
-        el.style.transform = `perspective(700px) translateY(-2px) rotateX(${rx}deg) rotateY(${ry}deg)`;
-      }
-    });
-  };
-
-  const handleLeave = (e: JSX.TargetedPointerEvent<HTMLElement>) => {
-    rectRef.current = null;
-    if (rafRef.current) {
-      cancelAnimationFrame(rafRef.current);
-      rafRef.current = null;
-    }
-    e.currentTarget.style.transform = '';
-  };
-
+}: {
+  as?: 'button' | 'div' | 'a';
+  className?: string;
+  onClick?: (e: JSX.TargetedMouseEvent<HTMLElement>) => void;
+  children?: ComponentChildren;
+  style?: JSX.CSSProperties;
+  title?: string;
+  ariaLabel?: string;
+  href?: string;
+  target?: string;
+  rel?: string;
+}) {
   const common = {
-    class: `sheen ${className}`,
+    class: className,
     style,
     title,
     'aria-label': ariaLabel,
-    onPointerEnter: handleEnter,
-    onPointerMove: handleMove,
-    onPointerLeave: handleLeave,
-    onMouseEnter,
-    onMouseLeave,
     onClick,
   };
-
   if (as === 'a') {
     return (
       <a href={href} target={target} rel={rel} {...common}>
@@ -502,7 +326,6 @@ export function SheenCard({
 }
 
 /**
- * 05 · Ink Highlight Text
  * Renders UTF-8 byte-offset spans (from Tantivy) or literal substring query highlights.
  */
 export function HighlightText({
@@ -535,11 +358,7 @@ export function HighlightText({
   let cursor = 0;
   spans.forEach(([s, e], i) => {
     if (s > cursor) parts.push(str.slice(cursor, s));
-    parts.push(
-      <mark key={`${s}-${e}-${i}`} class="wx-mark" style={{ animationDelay: `${i * 55}ms` }}>
-        {str.slice(s, e)}
-      </mark>
-    );
+    parts.push(<mark key={`${s}-${e}-${i}`}>{str.slice(s, e)}</mark>);
     cursor = e;
   });
   if (cursor < str.length) parts.push(str.slice(cursor));
@@ -547,67 +366,20 @@ export function HighlightText({
 }
 
 /**
- * 06 · Masked Per-Digit Odometer Reel (high digit settles first, low digit last)
- */
-export function Odometer({ value }: { value: number | null | undefined }) {
-  const [armed, setArmed] = useState(prefersReducedMotion);
-  const formatted = Number(value || 0).toLocaleString('en-US');
-
-  useEffect(() => {
-    if (prefersReducedMotion()) {
-      setArmed(true);
-      return;
-    }
-    const id = requestAnimationFrame(() => requestAnimationFrame(() => setArmed(true)));
-    return () => cancelAnimationFrame(id);
-  }, [value]);
-
-  let digitIdx = 0;
-  return (
-    <span class="odo" aria-label={formatted}>
-      {formatted.split('').map((ch, idx) => {
-        if (ch >= '0' && ch <= '9') {
-          const d = Number(ch);
-          const delay = digitIdx++ * 65;
-          return (
-            <span key={idx} class="odo-digit" aria-hidden="true">
-              <span
-                class="odo-strip"
-                style={{
-                  transform: armed ? `translateY(${-d * 1.2}em)` : 'translateY(0)',
-                  transitionDelay: `${delay}ms`,
-                }}
-              >
-                {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => (
-                  <span key={n}>{n}</span>
-                ))}
-              </span>
-            </span>
-          );
-        }
-        return (
-          <span key={idx} class="odo-sep" aria-hidden="true">
-            {ch}
-          </span>
-        );
-      })}
-    </span>
-  );
-}
-
-/**
- * Squircle Avatar (12px radius, /blob/{sha}?thumb=240 or 1-char initial with tone 0..4)
+ * Rounded Avatar (~22% corner radius, or circular when `round` is set).
  */
 export function Avatar({
   id,
   name,
   sha256,
-  size = 40,
+  size = 44,
+  round = false,
 }: {
   id?: string | number | null;
   name?: string | null;
   sha256?: string | null;
   size?: number;
+  round?: boolean;
 }) {
   const [failed, setFailed] = useState(false);
   useEffect(() => {
@@ -615,7 +387,7 @@ export function Avatar({
   }, [sha256]);
   const tone = avatarTone(id || name);
   const ch = (String(name || id || '?').trim()[0] || '?').toUpperCase();
-  const radius = size <= 30 ? 9 : 12;
+  const radius = round ? Math.ceil(size / 2) : Math.max(6, Math.round(size * 0.22));
 
   if (sha256 && !failed) {
     return (
@@ -639,7 +411,7 @@ export function Avatar({
         width: `${size}px`,
         height: `${size}px`,
         borderRadius: `${radius}px`,
-        fontSize: `${Math.max(12, Math.round(size * 0.4))}px`,
+        fontSize: `${Math.max(11, Math.round(size * 0.38))}px`,
       }}
       aria-hidden="true"
     >
@@ -649,12 +421,11 @@ export function Avatar({
 }
 
 export const ARTICLE_STATE_CHIP: Record<string, { label: string; cls: string }> = {
-  complete: { label: '已离线', cls: 'jade' },
-  pending: { label: '待抓取', cls: 'warn' },
-  partial: { label: '部分保存', cls: 'warn' },
-  blocked: { label: '被拦截', cls: 'danger' },
-  failed: { label: '抓取失败', cls: 'danger' },
-  deleted: { label: '已删除', cls: 'kind-recalled' },
+  pending: { label: '待抓取', cls: 'chip' },
+  partial: { label: '缺图', cls: 'chip warn' },
+  blocked: { label: '被拦截', cls: 'chip warn' },
+  failed: { label: '失败', cls: 'chip danger' },
+  deleted: { label: '已删除', cls: 'chip' },
 };
 
 const KIND_LABELS: Record<string, string> = {
@@ -683,9 +454,9 @@ export function EmptyState({
   action?: ComponentChildren;
 }) {
   return (
-    <div class="state-box">
-      <Icon size={26} strokeWidth={1.6} aria-hidden="true" />
-      <div style={{ fontSize: 'var(--fs-ui)', color: 'var(--muted)' }}>{text}</div>
+    <div class="empty">
+      <Icon size={24} strokeWidth={1.6} aria-hidden="true" />
+      <div>{text}</div>
       {action}
     </div>
   );
@@ -694,8 +465,8 @@ export function EmptyState({
 export function LoadingState({ text = '正在载入' }: { text?: string }) {
   return (
     <div class="state-box">
-      <Loader2 size={22} class="spin" aria-hidden="true" />
-      <div style={{ fontSize: 'var(--fs-meta)' }}>{text}</div>
+      <Loader2 size={20} class="spin" aria-hidden="true" />
+      <div class="meta">{text}</div>
     </div>
   );
 }
@@ -722,10 +493,6 @@ export interface InfiniteScrollFooterProps {
   compact?: boolean;
 }
 
-/**
- * Reusable infinite-scroll sentinel + status footer.
- * Automatically binds to the nearest scrollable ancestor and auto-chains pages if needed.
- */
 export function InfiniteScrollFooter({
   hasMore = false,
   loading = false,
@@ -765,9 +532,7 @@ export function InfiniteScrollFooter({
     if (typeof IntersectionObserver !== 'undefined') {
       io = new IntersectionObserver(
         (entries) => {
-          if (entries.some((e) => e.isIntersecting)) {
-            cbRef.current?.();
-          }
+          if (entries.some((e) => e.isIntersecting)) cbRef.current?.();
         },
         { root, rootMargin: `0px 0px ${margin}px 0px`, threshold: 0 }
       );
@@ -781,7 +546,7 @@ export function InfiniteScrollFooter({
     return () => {
       cancelAnimationFrame(raf);
       scrollTarget.removeEventListener('scroll', checkNearBottom);
-      if (io) io.disconnect();
+      io?.disconnect();
     };
   }, [active, cursor, margin]);
 
@@ -798,7 +563,7 @@ export function InfiniteScrollFooter({
         <div class={`infinite-scroll-status ${compact ? 'is-compact' : ''}`}>
           <button
             type="button"
-            class="btn btn-secondary btn-sm press"
+            class="btn btn-secondary btn-sm"
             onClick={() => cbRef.current?.()}
           >
             加载失败，点击重试

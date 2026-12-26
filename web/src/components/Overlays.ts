@@ -1,7 +1,14 @@
-export { Rail } from './overlays/Rail';
-export { Popover, Drawer } from './overlays/Primitives';
+export { Rail, RAIL_ITEMS } from './overlays/Rail';
+export { Popover, ContextMenu } from './overlays/Primitives';
 export { Lightbox } from './overlays/Lightbox';
 export { ProfilePopover } from './overlays/ProfilePopover';
 export { MessageDetailPopover } from './overlays/MessageDetailPopover';
 export { ForwardPopover } from './overlays/ForwardPopover';
 export { VoicePlayer } from './overlays/VoicePlayer';
+export type { RailProps, RailNavItem } from './overlays/Rail';
+export type { PopoverProps, ContextMenuProps, ContextMenuItem } from './overlays/Primitives';
+export type { LightboxProps } from './overlays/Lightbox';
+export type { ProfilePopoverProps } from './overlays/ProfilePopover';
+export type { MessageDetailPopoverProps } from './overlays/MessageDetailPopover';
+export type { ForwardPopoverProps } from './overlays/ForwardPopover';
+export type { VoicePlayerProps } from './overlays/VoicePlayer';

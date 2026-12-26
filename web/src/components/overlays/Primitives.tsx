@@ -1,52 +1,110 @@
 import type { ComponentChildren } from 'preact';
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
-import { X } from 'lucide-preact';
 import type { AnchorRect } from '../../lib/ui-types';
 
 export interface PopoverProps {
   anchorRect: AnchorRect | null;
   onClose: () => void;
-  title?: string;
+  ariaLabel?: string;
+  /** Optional placement bias: 'side' (default: right then left) or 'below' (under trigger) or 'center' (modal). */
+  placement?: 'side' | 'below' | 'center';
+  /** Darken backdrop (only for Article `.mhtml` import modal per spec). */
+  dimBackdrop?: boolean;
+  className?: string;
   children?: ComponentChildren;
   width?: number;
 }
 
-export function Popover({ anchorRect, onClose, title, children, width = 340 }: PopoverProps) {
+/**
+ * Floating Liquid Glass Popover — no title bar, no close button, opens beside trigger
+ * with 14px viewport margin, dismisses on outside click or Escape, and restores focus.
+ */
+export function Popover({
+  anchorRect,
+  onClose,
+  ariaLabel = '浮层',
+  placement = 'side',
+  dimBackdrop = false,
+  className = '',
+  children,
+  width = 320,
+}: PopoverProps) {
   const ref = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState({ left: 16, top: 16, maxHeight: 560 });
+  const [pos, setPos] = useState({ left: 14, top: 14, maxHeight: 560, origin: 'top left' });
 
   useLayoutEffect(() => {
     const el = ref.current;
-    if (!el || !anchorRect) return;
+    if (!el) return;
 
     const reposition = () => {
       const vw = window.innerWidth;
       const vh = window.innerHeight;
-      const margin = 16;
+      const margin = 14;
       const pw = Math.min(width, vw - margin * 2);
-      const availMax = Math.max(240, vh - margin * 2);
+      const availMax = Math.max(200, vh - margin * 2);
+      const bodyScrollH = bodyRef.current ? bodyRef.current.scrollHeight : 280;
+      const naturalH = Math.min(availMax, bodyScrollH + 2);
 
-      const first = el.firstElementChild as HTMLElement | null;
-      const headH = first?.classList?.contains('popover-head') ? first.offsetHeight : 0;
-      const bodyScrollH = bodyRef.current ? bodyRef.current.scrollHeight : 320;
-      const naturalH = Math.min(availMax, headH + bodyScrollH + 2);
-
-      let left = anchorRect.right + 10;
-      if (left + pw > vw - margin) left = anchorRect.left - pw - 10;
-      if (left < margin) left = Math.max(margin, Math.min(vw - pw - margin, anchorRect.left));
-
-      let top = anchorRect.top;
-      if (top + naturalH > vh - margin) {
-        top = Math.max(margin, vh - naturalH - margin);
+      if (placement === 'center' || !anchorRect) {
+        const left = Math.max(margin, Math.round((vw - pw) / 2));
+        const top = Math.max(margin, Math.round((vh - naturalH) / 2));
+        setPos({ left, top, maxHeight: availMax, origin: 'center center' });
+        return;
       }
-      if (top < margin) top = margin;
 
-      const maxHeight = Math.max(200, vh - top - margin);
+      let left: number;
+      let top: number;
+      let origin = 'top left';
+
+      if (placement === 'below') {
+        left = anchorRect.left;
+        if (left + pw > vw - margin) {
+          left = anchorRect.right - pw;
+          origin = 'top right';
+        }
+        left = Math.max(margin, Math.min(vw - pw - margin, left));
+        top = anchorRect.bottom + 8;
+        if (top + naturalH > vh - margin) {
+          top = Math.max(margin, anchorRect.top - naturalH - 8);
+          origin = origin.replace('top', 'bottom');
+        }
+      } else {
+        // Side placement: keep inside <main> bounds when anchor is in main column, and clear top floating header
+        const mainEl = document.querySelector<HTMLElement>('.main');
+        const mainRect = mainEl ? mainEl.getBoundingClientRect() : null;
+        const inMain =
+          mainRect &&
+          anchorRect.left >= mainRect.left - 8 &&
+          anchorRect.right <= mainRect.right + 8;
+        const boundLeft = inMain ? Math.max(margin, mainRect.left + 12) : margin;
+        const boundRight = inMain ? Math.min(vw - margin, mainRect.right - 12) : vw - margin;
+        const topSafe = inMain ? 72 : margin;
+
+        left = anchorRect.right + 10;
+        origin = 'left top';
+        if (left + pw > boundRight) {
+          left = anchorRect.left - pw - 10;
+          origin = 'right top';
+        }
+        if (left < boundLeft) {
+          left = Math.max(boundLeft, Math.min(boundRight - pw, anchorRect.left));
+          origin = 'center top';
+        }
+        top = Math.max(topSafe, anchorRect.top);
+        if (top + naturalH > vh - margin) {
+          top = Math.max(topSafe, vh - naturalH - margin);
+        }
+      }
+
+      const maxHeight = Math.max(180, vh - top - margin);
       setPos((prev) =>
-        prev.left === left && prev.top === top && prev.maxHeight === maxHeight
+        prev.left === left &&
+        prev.top === top &&
+        prev.maxHeight === maxHeight &&
+        prev.origin === origin
           ? prev
-          : { left, top, maxHeight }
+          : { left, top, maxHeight, origin }
       );
     };
 
@@ -64,46 +122,42 @@ export function Popover({ anchorRect, onClose, title, children, width = 340 }: P
       window.removeEventListener('resize', reposition);
       ro?.disconnect();
     };
-  }, [anchorRect, width, title]);
+  }, [anchorRect, width, placement]);
 
   useEffect(() => {
     const prevFocus = document.activeElement as HTMLElement | null;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onClose();
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => {
       window.removeEventListener('keydown', onKey);
-      if (prevFocus && typeof prevFocus.focus === 'function') prevFocus.focus();
+      if (prevFocus && prevFocus.isConnected && typeof prevFocus.focus === 'function') {
+        prevFocus.focus({ preventScroll: true });
+      }
     };
   }, [onClose]);
 
   return (
     <>
-      <div class="popover-backdrop" onClick={onClose} />
+      <div class={`veil ${dimBackdrop ? 'dim' : ''}`} onClick={onClose} />
       <div
         ref={ref}
         role="dialog"
-        aria-label={title || '详情'}
-        class="popover pop-in"
+        aria-label={ariaLabel}
+        class={`popover sheet-pop pop-in ${className}`}
         style={{
           left: `${pos.left}px`,
           top: `${pos.top}px`,
-          width: `${width}px`,
+          width: `${Math.min(width, typeof window !== 'undefined' ? window.innerWidth - 28 : width)}px`,
           maxHeight: `${pos.maxHeight}px`,
+          transformOrigin: pos.origin,
         }}
       >
-        {title && (
-          <div class="popover-head">
-            <strong class="truncate" style={{ fontSize: 'var(--fs-h2)', color: 'var(--ink)' }}>
-              {title}
-            </strong>
-            <button type="button" class="icon-btn" aria-label="关闭" onClick={onClose}>
-              <X size={16} aria-hidden="true" />
-            </button>
-          </div>
-        )}
-        <div ref={bodyRef} class={`popover-body ${title ? 'has-head' : ''}`}>
+        <div ref={bodyRef} class="popover-body">
           <div>{children}</div>
         </div>
       </div>
@@ -111,58 +165,105 @@ export function Popover({ anchorRect, onClose, title, children, width = 340 }: P
   );
 }
 
-export interface DrawerProps {
-  title: string;
-  subtitle?: string;
+export interface ContextMenuItem {
+  label: string;
+  onSelect: () => void;
+  danger?: boolean;
+}
+
+export interface ContextMenuProps {
+  anchorRect: AnchorRect;
+  items: ContextMenuItem[];
   onClose: () => void;
-  footer?: ComponentChildren;
-  children?: ComponentChildren;
   width?: number;
 }
 
-export function Drawer({ title, subtitle, onClose, footer, children, width }: DrawerProps) {
+/** Compact floating glass action menu (right-click on rooms, message `...` menu, ledger export). */
+export function ContextMenu({ anchorRect, items, onClose, width = 180 }: ContextMenuProps) {
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState({ left: 14, top: 14, origin: 'top left' });
+
+  useLayoutEffect(() => {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const margin = 14;
+    const mh = items.length * 36 + 14;
+    const mw = Math.min(width, vw - margin * 2);
+
+    let left = anchorRect.left;
+    let origin = 'top left';
+    if (left + mw > vw - margin) {
+      left = Math.max(margin, anchorRect.right - mw);
+      origin = 'top right';
+    }
+    let top = anchorRect.bottom + 6;
+    if (top + mh > vh - margin) {
+      top = Math.max(margin, anchorRect.top - mh - 6);
+      origin = origin.replace('top', 'bottom');
+    }
+    if (top < margin) top = margin;
+    setPos({ left, top, origin });
+  }, [anchorRect, items.length, width]);
+
   useEffect(() => {
     const prevFocus = document.activeElement as HTMLElement | null;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+        return;
+      }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        const btns = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('.mi') || []);
+        if (!btns.length) return;
+        e.preventDefault();
+        const cur = btns.indexOf(document.activeElement as HTMLButtonElement);
+        const next =
+          e.key === 'ArrowDown'
+            ? (cur + 1) % btns.length
+            : (cur <= 0 ? btns.length - 1 : cur - 1);
+        btns[next]?.focus();
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => {
       window.removeEventListener('keydown', onKey);
-      if (prevFocus && typeof prevFocus.focus === 'function') prevFocus.focus();
+      if (prevFocus && prevFocus.isConnected && typeof prevFocus.focus === 'function') {
+        prevFocus.focus({ preventScroll: true });
+      }
     };
   }, [onClose]);
 
   return (
-    <div
-      class="scrim scrim-in"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
+    <>
+      <div class="veil" onClick={onClose} onContextMenu={(e) => { e.preventDefault(); onClose(); }} />
       <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={title}
-        class="drawer drawer-in"
-        style={width ? { width: `min(${width}px, 100vw)` } : undefined}
+        ref={menuRef}
+        role="menu"
+        class="popover sheet-pop pop-in menu"
+        style={{
+          left: `${pos.left}px`,
+          top: `${pos.top}px`,
+          width: `${width}px`,
+          transformOrigin: pos.origin,
+        }}
       >
-        <div class="drawer-head">
-          <div style={{ minWidth: 0 }}>
-            <h2 class="truncate">{title}</h2>
-            {subtitle && (
-              <div class="subtle" style={{ fontSize: 'var(--fs-meta)', marginTop: '2px' }}>
-                {subtitle}
-              </div>
-            )}
-          </div>
-          <button type="button" class="icon-btn" aria-label="关闭抽屉" onClick={onClose}>
-            <X size={18} aria-hidden="true" />
+        {items.map((it) => (
+          <button
+            key={it.label}
+            type="button"
+            role="menuitem"
+            class="mi"
+            style={it.danger ? { color: 'var(--danger-ink)' } : undefined}
+            onClick={() => {
+              onClose();
+              it.onSelect();
+            }}
+          >
+            {it.label}
           </button>
-        </div>
-        <div class="drawer-body">{children}</div>
-        {footer && <div class="drawer-foot">{footer}</div>}
+        ))}
       </div>
-    </div>
+    </>
   );
 }

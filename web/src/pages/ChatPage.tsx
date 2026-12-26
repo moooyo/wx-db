@@ -1,605 +1,749 @@
-import type { JSX } from 'preact';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { MessageSquare } from 'lucide-preact';
-import { apiJson, apiPost, isGroupRoomId, navigate } from '../lib/api';
-import { queryClient, useQuery } from '../lib/query';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
+import {
+  apiJson,
+  dayToLocalUnixStart,
+  fmtDateKey,
+  fmtFullDate,
+  fmtMonthKey,
+  isPlayableVideo,
+  navigate,
+  prefersReducedMotion,
+  qs,
+} from '../lib/api';
+import { getPageState, savePageState } from '../lib/pageMemory';
 import type {
   AnchorRect,
   AttachmentRow,
-  DirectoryPerson,
-  DirectoryResponse,
   ForwardItem,
   ForwardPopoverState,
   LightboxMedia,
   MessageDetailPopoverState,
   ProfilePopoverState,
-  RoomPinResponse,
+  RoomMediaPage,
   RoomSummary,
-  RoomsPageResponse,
   SenderFilterState,
   ShowToastFn,
   WebMessageRow,
 } from '../lib/ui-types';
 import { EmptyState } from '../components/Motion';
 import {
+  ContextMenu,
   ForwardPopover,
   MessageDetailPopover,
   ProfilePopover,
 } from '../components/Overlays';
-import { RoomListSidebar, type RoomFilterValue } from './chat/RoomListSidebar';
-import { ChatHeader } from './chat/ChatHeader';
-import { ChatTimeline, type ChatTimelineHandle } from './chat/ChatTimeline';
-import { INFO_TABSETS, RoomMediaDrawer, type InfoTabValue } from './chat/RoomMediaDrawer';
+import { ChatHeader, ChatToolbar } from './chat/ChatHeader';
+import { ChatTimeline } from './chat/ChatTimeline';
+import { RoomCalendarPopover } from './chat/RoomCalendarPopover';
+import { RoomListSidebar } from './chat/RoomListSidebar';
+import { RoomMediaDrawer } from './chat/RoomMediaDrawer';
+import { RoomProfilePopover } from './chat/RoomProfilePopover';
 
-const ROOM_PAGE_SIZE = 60;
-const MSG_PAGE_SIZE = 50;
-const MSG_CONTEXT_HALF = Math.max(1, Math.floor(MSG_PAGE_SIZE / 2));
-
-function isAbortError(err: unknown): boolean {
-  return Boolean(err && typeof err === 'object' && (err as { name?: string }).name === 'AbortError');
-}
-
-function sortRoomsByPinnedAndLatest(list: RoomSummary[]): RoomSummary[] {
-  return [...list].sort((a, b) => {
-    const pa = a.pinned_ts && a.pinned_ts > 0 ? 1 : 0;
-    const pb = b.pinned_ts && b.pinned_ts > 0 ? 1 : 0;
-    if (pb !== pa) return pb - pa;
-    const td = (b.last_ts || 0) - (a.last_ts || 0);
-    if (td !== 0) return td;
-    return String(a.room_id || '').localeCompare(String(b.room_id || ''));
-  });
-}
-
-export function ChatPage({
-  roomId,
-  aroundId,
-  onOpenLightbox,
-  showToast,
-}: {
+export interface ChatPageProps {
   roomId: string | null;
   aroundId: string | null;
   onOpenLightbox: (media: LightboxMedia) => void;
   showToast: ShowToastFn;
-}) {
-  const [roomFilter, setRoomFilter] = useState<RoomFilterValue>('all');
-  const [findQ, setFindQ] = useState('');
-  const [debouncedFindQ, setDebouncedFindQ] = useState('');
-  const [searchOpen, setSearchOpen] = useState(false);
+}
 
-  const [rooms, setRooms] = useState<RoomSummary[]>([]);
-  const [roomTotal, setRoomTotal] = useState<number | null>(null);
-  const [roomNextCursor, setRoomNextCursor] = useState<string | null>(null);
-  const [loadingMoreRooms, setLoadingMoreRooms] = useState(false);
-  const [roomsMoreError, setRoomsMoreError] = useState(false);
-  const [dirPeople, setDirPeople] = useState<DirectoryPerson[]>([]);
-  const [activeRoomSnap, setActiveRoomSnap] = useState<RoomSummary | null>(null);
+const PAGE_LIMIT = 60;
+const FAR_MAX_INT = 9_000_000_000_000;
 
+export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPageProps) {
+  const rootRef = useRef<HTMLDivElement>(null);
+  const timelineRef = useRef<HTMLDivElement>(null);
+
+  const [roomsCache, setRoomsCache] = useState<RoomSummary[]>([]);
+  const [activeRoom, setActiveRoom] = useState<RoomSummary | null>(null);
   const [messages, setMessages] = useState<WebMessageRow[]>([]);
-  const [loadingMsgs, setLoadingMsgs] = useState(false);
+  const [loading, setLoading] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const [loadingNewer, setLoadingNewer] = useState(false);
   const [hasOlder, setHasOlder] = useState(true);
   const [hasNewer, setHasNewer] = useState(false);
-  const [senderFilter, setSenderFilter] = useState<SenderFilterState | null>(null);
-  const [flashId, setFlashId] = useState<number | null>(null);
+  const [awayFromBottom, setAwayFromBottom] = useState(false);
+
+  const [senderFilter, setSenderFilter] = useState<
+    (SenderFilterState & { avatar?: string | null }) | null
+  >(null);
+  const [infoOpen, setInfoOpen] = useState<boolean>(() => {
+    const saved = getPageState<boolean>('chat:infoOpen');
+    if (saved !== undefined) return saved;
+    return typeof window !== 'undefined' ? window.innerWidth > 1180 : true;
+  });
+  const [movedSide, setMovedSide] = useState(false);
+  const [calendarOpen, setCalendarOpen] = useState(false);
+  const [visibleDay, setVisibleDay] = useState<string | null>(null);
+  const [visibleYm, setVisibleYm] = useState<string>(() => fmtMonthKey(Date.now() / 1000));
+  const [visibleDateLabel, setVisibleDateLabel] = useState<string>('');
+  const [jumpKey, setJumpKey] = useState(0);
+  const [jumpDirY, setJumpDirY] = useState('22px');
+
+  const [flashMsgId, setFlashMsgId] = useState<number | null>(null);
   const [ocrOpen, setOcrOpen] = useState<Record<string, boolean>>({});
-
-  const [infoOpen, setInfoOpen] = useState(true);
-  const [infoDrawerOpen, setInfoDrawerOpen] = useState(false);
-  const [infoTab, setInfoTab] = useState<InfoTabValue>('members');
-
-  const [profilePop, setProfilePop] = useState<ProfilePopoverState | null>(null);
+  const [msgMenu, setMsgMenu] = useState<{ message: WebMessageRow; rect: AnchorRect } | null>(null);
   const [detailPop, setDetailPop] = useState<MessageDetailPopoverState | null>(null);
+  const [profilePop, setProfilePop] = useState<ProfilePopoverState | null>(null);
+  const [roomProfileRect, setRoomProfileRect] = useState<AnchorRect | null>(null);
   const [forwardPop, setForwardPop] = useState<ForwardPopoverState | null>(null);
 
-  const listScrollRef = useRef<HTMLDivElement>(null);
-  const timelineHandleRef = useRef<ChatTimelineHandle | null>(null);
-  const roomsReqSeqRef = useRef(0);
-  const loadingMoreRoomsRef = useRef(false);
-  const loadingOlderRef = useRef(false);
-  const loadingNewerRef = useRef(false);
-  const timelineGenRef = useRef(0);
-  const olderAbortRef = useRef<AbortController | null>(null);
-  const newerAbortRef = useRef<AbortController | null>(null);
+  const reqSeqRef = useRef(0);
+  const flashTimerRef = useRef<number | null>(null);
+  const narrowRef = useRef<boolean | undefined>(undefined);
+  const pendingScrollRef = useRef<
+    | { kind: 'bottom' }
+    | { kind: 'msg'; id: number; ratio: number }
+    | { kind: 'day'; id: number }
+    | { kind: 'keep'; anchorId: number; anchorOffset: number; prevHeight: number; prevTop: number }
+    | null
+  >(null);
 
+  // Sync responsive info drawer state on width crossing 1180px
   useEffect(() => {
-    const t = setTimeout(() => setDebouncedFindQ(findQ.trim()), findQ ? 140 : 0);
-    return () => clearTimeout(t);
-  }, [findQ]);
+    const el = rootRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      const narrow = el.offsetWidth <= 1180;
+      const first = narrowRef.current === undefined;
+      if (narrow === narrowRef.current) return;
+      narrowRef.current = narrow;
+      if (narrow || !first) {
+        setInfoOpen(!narrow);
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
-  const roomsUrl = useMemo(() => {
-    const p = new URLSearchParams({ limit: String(ROOM_PAGE_SIZE) });
-    if (roomFilter === 'pinned') p.set('pinned', '1');
-    else if (roomFilter === 'group') p.set('kind', 'group');
-    else if (roomFilter === 'biz') p.set('kind', 'biz');
-    if (debouncedFindQ) p.set('q', debouncedFindQ);
-    return `/api/rooms?${p.toString()}`;
-  }, [roomFilter, debouncedFindQ]);
-
-  const roomsQuery = useQuery<RoomsPageResponse>(
-    roomsUrl,
-    (signal) => apiJson<RoomsPageResponse>(roomsUrl, { signal }),
-    { staleTimeMs: 30_000, keepPreviousData: true }
+  // Auto-select first room on desktop when landing at /chat
+  const handleRoomsLoaded = useCallback(
+    (list: RoomSummary[]) => {
+      setRoomsCache(list);
+      if (!roomId && list.length > 0 && typeof window !== 'undefined' && window.innerWidth > 760) {
+        const last = getPageState<string>('chat:lastRoomId');
+        const target = list.find((r) => r.room_id === last) || list[0];
+        if (target) {
+          setActiveRoom(target);
+          navigate(`/chat/${encodeURIComponent(target.room_id)}`, { replace: true });
+        }
+      }
+    },
+    [roomId]
   );
 
-  const dirUrl = debouncedFindQ
-    ? `/api/directory?q=${encodeURIComponent(debouncedFindQ)}&limit=12`
-    : null;
-  const dirQuery = useQuery<DirectoryResponse>(
-    dirUrl,
-    (signal) =>
-      apiJson<DirectoryResponse>(dirUrl!, { signal }).catch(() => ({ people: [], rooms: [] })),
-    { staleTimeMs: 30_000, enabled: Boolean(dirUrl) }
-  );
-
+  // Keep activeRoom synced with roomId + roomsCache
   useEffect(() => {
-    const res = roomsQuery.data;
-    if (!res) return;
-    roomsReqSeqRef.current += 1;
-    loadingMoreRoomsRef.current = false;
-    setLoadingMoreRooms(false);
-    setRoomsMoreError(false);
-    const list = res.items || [];
-    setRooms(list);
-    setRoomTotal(typeof res.total === 'number' ? res.total : list.length);
-    setRoomNextCursor(res.next_cursor || null);
-    if (listScrollRef.current) listScrollRef.current.scrollTop = 0;
-  }, [roomsQuery.data, roomsUrl]);
-
-  useEffect(() => {
-    if (!debouncedFindQ) {
-      setDirPeople([]);
+    if (!roomId) {
+      setActiveRoom(null);
       return;
     }
-    const roomIds = new Set(rooms.map((r) => r.room_id));
-    setDirPeople(
-      (dirQuery.data?.people || []).filter((pe) => !pe.dm_room_id || !roomIds.has(pe.dm_room_id))
-    );
-  }, [debouncedFindQ, dirQuery.data, rooms]);
+    savePageState('chat:lastRoomId', roomId);
+    const found = roomsCache.find((r) => r.room_id === roomId);
+    if (found) {
+      setActiveRoom(found);
+      return;
+    }
+    let alive = true;
+    apiJson<{ items: RoomSummary[] }>(`/api/rooms${qs({ q: roomId, limit: 10 })}`)
+      .then((res) => {
+        if (!alive) return;
+        const exact = (res.items || []).find((r) => r.room_id === roomId);
+        if (exact) setActiveRoom(exact);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [roomId, roomsCache]);
 
-  const matchedRoom = rooms.find((r) => r.room_id === roomId) || null;
-  const activeRoom =
-    matchedRoom || (activeRoomSnap && activeRoomSnap.room_id === roomId ? activeRoomSnap : null);
-  const activeKind = activeRoom?.kind || 'person';
-  const activePinned = Boolean(activeRoom?.pinned_ts && activeRoom.pinned_ts > 0);
-  const infoTabs = INFO_TABSETS[activeKind] || INFO_TABSETS.person;
+  const triggerFlash = useCallback((id: number) => {
+    if (flashTimerRef.current) window.clearTimeout(flashTimerRef.current);
+    setFlashMsgId(id);
+    flashTimerRef.current = window.setTimeout(() => setFlashMsgId(null), 2200);
+  }, []);
 
+  const updateDateFromMessages = useCallback((rows: WebMessageRow[], atBottom: boolean) => {
+    const pick = atBottom ? rows[rows.length - 1] : rows[0];
+    if (!pick) return;
+    setVisibleDay(fmtDateKey(pick.sent_ts));
+    setVisibleYm(fmtMonthKey(pick.sent_ts));
+    setVisibleDateLabel(fmtFullDate(pick.sent_ts));
+  }, []);
+
+  // Load initial messages (either latest or around anchor)
+  const loadRoomWindow = useCallback(
+    async (
+      targetRoomId: string,
+      opts: {
+        around?: number | null;
+        sender?: string | null;
+        jump?: boolean;
+        jumpDir?: 'up' | 'down';
+      } = {}
+    ) => {
+      const seq = ++reqSeqRef.current;
+      setLoading(true);
+      setLoadingOlder(false);
+      setLoadingNewer(false);
+      try {
+        const rows = await apiJson<WebMessageRow[]>(
+          `/api/rooms/${encodeURIComponent(targetRoomId)}/messages${qs({
+            around: opts.around ?? undefined,
+            sender: opts.sender ?? undefined,
+            limit: PAGE_LIMIT,
+          })}`
+        );
+        if (seq !== reqSeqRef.current) return;
+        const list = Array.isArray(rows) ? rows : [];
+        if (opts.around) {
+          pendingScrollRef.current = { kind: 'msg', id: opts.around, ratio: 0.34 };
+          setHasNewer(true);
+          setAwayFromBottom(true);
+          triggerFlash(opts.around);
+        } else {
+          pendingScrollRef.current = { kind: 'bottom' };
+          setHasNewer(false);
+          setAwayFromBottom(false);
+        }
+        setHasOlder(list.length >= Math.floor(PAGE_LIMIT * 0.5));
+        if (opts.jump) {
+          setJumpDirY(opts.jumpDir === 'up' ? '-22px' : '22px');
+          setJumpKey((k) => k + 1);
+        }
+        setMessages(list);
+        updateDateFromMessages(list, !opts.around);
+      } catch {
+        if (seq === reqSeqRef.current) setMessages([]);
+      } finally {
+        if (seq === reqSeqRef.current) setLoading(false);
+      }
+    },
+    [triggerFlash, updateDateFromMessages]
+  );
+
+  // Reload whenever roomId, aroundId, or senderFilter changes
   useEffect(() => {
-    if (matchedRoom) setActiveRoomSnap(matchedRoom);
-  }, [matchedRoom]);
-
-  useEffect(() => {
-    const valid = infoTabs.some((t) => t.value === infoTab);
-    if (!valid && infoTabs[0]) setInfoTab(infoTabs[0].value);
-  }, [activeKind, infoTab, infoTabs]);
-
-  // Load room messages whenever roomId, aroundId, or senderFilter changes (with AbortController).
-  useEffect(() => {
-    const gen = ++timelineGenRef.current;
-    olderAbortRef.current?.abort();
-    olderAbortRef.current = null;
-    newerAbortRef.current?.abort();
-    newerAbortRef.current = null;
-    loadingOlderRef.current = false;
-    loadingNewerRef.current = false;
-    setLoadingOlder(false);
-
+    setCalendarOpen(false);
+    setMsgMenu(null);
+    setDetailPop(null);
+    setProfilePop(null);
+    setRoomProfileRect(null);
+    setForwardPop(null);
     if (!roomId) {
       setMessages([]);
-      setLoadingMsgs(false);
-      setHasOlder(false);
-      setHasNewer(false);
       return;
     }
+    const anchor = aroundId && /^\d+$/.test(aroundId) ? Number(aroundId) : null;
+    void loadRoomWindow(roomId, {
+      around: anchor,
+      sender: senderFilter?.handle ?? null,
+      jump: Boolean(anchor),
+    });
+  }, [roomId, aroundId, senderFilter?.handle, loadRoomWindow]);
 
-    const ctrl = new AbortController();
-    setLoadingMsgs(true);
-    setMessages([]);
-    setHasOlder(false);
-    setHasNewer(false);
+  // Reset sender filter when changing rooms
+  useEffect(() => {
+    setSenderFilter(null);
+  }, [roomId]);
 
-    const p = new URLSearchParams({ limit: String(MSG_PAGE_SIZE) });
-    if (senderFilter?.handle) p.set('sender', senderFilter.handle);
-    if (aroundId) p.set('around', String(aroundId));
+  // Settle scroll position synchronously after messages render (zero visible jump!)
+  useLayoutEffect(() => {
+    const sc = timelineRef.current;
+    const pend = pendingScrollRef.current;
+    if (!sc || !pend) return;
+    pendingScrollRef.current = null;
 
-    apiJson<WebMessageRow[]>(
-      `/api/rooms/${encodeURIComponent(roomId)}/messages?${p.toString()}`,
-      { signal: ctrl.signal }
-    )
-      .then((rows) => {
-        if (ctrl.signal.aborted || gen !== timelineGenRef.current) return;
-        const list = rows || [];
-        const anchorId = aroundId ? Number(aroundId) : null;
-        if (anchorId) setFlashId(anchorId);
-        setMessages(list);
-        if (anchorId) {
-          if (senderFilter?.handle) {
-            setHasOlder(list.length > 0);
-            setHasNewer(list.length > 0);
-          } else {
-            const anchorIdx = list.findIndex((m) => m.id === anchorId);
-            if (anchorIdx >= 0) {
-              setHasOlder(anchorIdx >= MSG_CONTEXT_HALF);
-              setHasNewer(list.length - 1 - anchorIdx >= MSG_CONTEXT_HALF);
-            } else {
-              setHasOlder(list.length >= MSG_CONTEXT_HALF);
-              setHasNewer(list.length >= MSG_CONTEXT_HALF);
-            }
-          }
-        } else {
-          setHasOlder(list.length >= MSG_PAGE_SIZE);
-          setHasNewer(false);
-        }
-        setLoadingMsgs(false);
-      })
-      .catch((err) => {
-        if (ctrl.signal.aborted || isAbortError(err) || gen !== timelineGenRef.current) return;
-        setMessages([]);
-        setLoadingMsgs(false);
-        showToast('加载消息失败', 'error');
-      });
-    return () => {
-      ctrl.abort();
-      olderAbortRef.current?.abort();
-      olderAbortRef.current = null;
-      newerAbortRef.current?.abort();
-      newerAbortRef.current = null;
-    };
-  }, [roomId, aroundId, senderFilter?.handle]);
-
-  const loadMoreRooms = async () => {
-    if (!roomNextCursor || roomsQuery.loading || loadingMoreRoomsRef.current) return;
-    const reqSeq = roomsReqSeqRef.current;
-    loadingMoreRoomsRef.current = true;
-    setLoadingMoreRooms(true);
-    setRoomsMoreError(false);
-    try {
-      const p = new URLSearchParams({
-        limit: String(ROOM_PAGE_SIZE),
-        cursor: String(roomNextCursor),
-      });
-      if (roomFilter === 'pinned') p.set('pinned', '1');
-      else if (roomFilter === 'group') p.set('kind', 'group');
-      else if (roomFilter === 'biz') p.set('kind', 'biz');
-      if (debouncedFindQ) p.set('q', debouncedFindQ);
-
-      const res = await apiJson<RoomsPageResponse>(`/api/rooms?${p.toString()}`);
-      if (reqSeq !== roomsReqSeqRef.current) return;
-      const freshItems = res.items || [];
-      setRooms((prev) => {
-        const seen = new Set(prev.map((r) => r.room_id));
-        const next = freshItems.filter((r) => !seen.has(r.room_id));
-        return [...prev, ...next];
-      });
-      if (typeof res.total === 'number') setRoomTotal(res.total);
-      setRoomNextCursor(res.next_cursor || null);
-    } catch {
-      if (reqSeq === roomsReqSeqRef.current) setRoomsMoreError(true);
-    } finally {
-      if (reqSeq === roomsReqSeqRef.current) {
-        loadingMoreRoomsRef.current = false;
-        setLoadingMoreRooms(false);
+    if (pend.kind === 'bottom') {
+      sc.scrollTop = sc.scrollHeight;
+      return;
+    }
+    if (pend.kind === 'msg') {
+      const el = sc.querySelector<HTMLElement>(`[data-mid="${pend.id}"]`);
+      if (el) {
+        sc.scrollTop +=
+          el.getBoundingClientRect().top - sc.getBoundingClientRect().top - sc.clientHeight * pend.ratio;
+      }
+      return;
+    }
+    if (pend.kind === 'day') {
+      const el = sc.querySelector<HTMLElement>(`[data-mid="${pend.id}"]`);
+      if (el) {
+        sc.scrollTop += el.getBoundingClientRect().top - sc.getBoundingClientRect().top - 72;
+      }
+      return;
+    }
+    if (pend.kind === 'keep') {
+      const el = sc.querySelector<HTMLElement>(`[data-mid="${pend.anchorId}"]`);
+      if (el) {
+        sc.scrollTop +=
+          el.getBoundingClientRect().top - sc.getBoundingClientRect().top - pend.anchorOffset;
+      } else {
+        sc.scrollTop = pend.prevTop + (sc.scrollHeight - pend.prevHeight);
       }
     }
-  };
+  }, [messages]);
 
-  const loadOlder = async () => {
-    if (loadingOlderRef.current || loadingOlder || !hasOlder || !roomId || messages.length === 0) {
-      return;
-    }
-    const gen = timelineGenRef.current;
-    const reqRoom = roomId;
+  // Jump to a specific calendar day (`YYYY-MM-DD`) using after_ts + older backfill
+  const handlePickCalendarDay = useCallback(
+    async (ymd: string) => {
+      if (!roomId) return;
+      const dayStart = dayToLocalUnixStart(ymd);
+      if (dayStart == null) return;
+      const seq = ++reqSeqRef.current;
+      const dir = ymd > (visibleDay || '') ? 'down' : 'up';
+      setLoading(true);
+      setSenderFilter(null);
+      try {
+        const afterRows = await apiJson<WebMessageRow[]>(
+          `/api/rooms/${encodeURIComponent(roomId)}/messages${qs({
+            after_ts: dayStart - 1,
+            after_seq: FAR_MAX_INT,
+            after_id: FAR_MAX_INT,
+            limit: PAGE_LIMIT,
+          })}`
+        );
+        if (seq !== reqSeqRef.current) return;
+        const firstTarget = afterRows[0];
+        if (!firstTarget) {
+          showToast('当天没有找到消息');
+          setLoading(false);
+          return;
+        }
+        // Backfill one small page above so the user can scroll up immediately
+        const prevRows = await apiJson<WebMessageRow[]>(
+          `/api/rooms/${encodeURIComponent(roomId)}/messages${qs({
+            before_ts: firstTarget.sent_ts,
+            before_seq: firstTarget.sort_seq,
+            before_id: firstTarget.id,
+            limit: 16,
+          })}`
+        ).catch(() => [] as WebMessageRow[]);
+        if (seq !== reqSeqRef.current) return;
+
+        const merged = [...prevRows, ...afterRows];
+        pendingScrollRef.current = { kind: 'day', id: firstTarget.id };
+        setHasOlder(prevRows.length >= 16);
+        setHasNewer(afterRows.length >= PAGE_LIMIT);
+        setAwayFromBottom(afterRows.length >= PAGE_LIMIT);
+        setJumpDirY(dir === 'up' ? '-22px' : '22px');
+        setJumpKey((k) => k + 1);
+        setVisibleDay(ymd);
+        setVisibleYm(ymd.slice(0, 7));
+        setVisibleDateLabel(fmtFullDate(firstTarget.sent_ts));
+        setMessages(merged);
+      } finally {
+        if (seq === reqSeqRef.current) setLoading(false);
+      }
+    },
+    [roomId, visibleDay, showToast]
+  );
+
+  // Prepend older messages preserving exact viewport anchor
+  const loadOlder = useCallback(async () => {
+    if (!roomId || loadingOlder || !hasOlder || messages.length === 0) return;
+    const sc = timelineRef.current;
     const first = messages[0];
-    olderAbortRef.current?.abort();
-    const ctrl = new AbortController();
-    olderAbortRef.current = ctrl;
-    loadingOlderRef.current = true;
     setLoadingOlder(true);
-    const p = new URLSearchParams({
-      limit: String(MSG_PAGE_SIZE),
-      before_ts: String(first.sent_ts),
-      before_seq: String(first.sort_seq),
-      before_id: String(first.id),
-    });
-    if (senderFilter?.handle) p.set('sender', senderFilter.handle);
+    const seq = reqSeqRef.current;
     try {
       const older = await apiJson<WebMessageRow[]>(
-        `/api/rooms/${encodeURIComponent(reqRoom)}/messages?${p.toString()}`,
-        { signal: ctrl.signal }
+        `/api/rooms/${encodeURIComponent(roomId)}/messages${qs({
+          sender: senderFilter?.handle ?? undefined,
+          before_ts: first.sent_ts,
+          before_seq: first.sort_seq,
+          before_id: first.id,
+          limit: PAGE_LIMIT,
+        })}`
       );
-      if (ctrl.signal.aborted || gen !== timelineGenRef.current) return;
-      if (!older || older.length === 0) {
+      if (seq !== reqSeqRef.current) return;
+      if (!older.length) {
         setHasOlder(false);
-      } else {
-        timelineHandleRef.current?.preparePrependAnchor();
-        setMessages((prev) => {
-          const seen = new Set(prev.map((m) => m.id));
-          const uniqueOlder = older.filter((m) => !seen.has(m.id));
-          return uniqueOlder.length ? [...uniqueOlder, ...prev] : prev;
-        });
-        if (older.length < MSG_PAGE_SIZE) setHasOlder(false);
-      }
-    } catch (err) {
-      if (ctrl.signal.aborted || isAbortError(err) || gen !== timelineGenRef.current) return;
-      showToast('加载更早消息失败', 'error');
-    } finally {
-      if (olderAbortRef.current === ctrl) olderAbortRef.current = null;
-      if (gen === timelineGenRef.current) {
-        loadingOlderRef.current = false;
-        setLoadingOlder(false);
-      }
-    }
-  };
-
-  const loadNewer = async () => {
-    if (loadingNewerRef.current || !hasNewer || !roomId || messages.length === 0) return;
-    const gen = timelineGenRef.current;
-    const reqRoom = roomId;
-    const last = messages[messages.length - 1];
-    newerAbortRef.current?.abort();
-    const ctrl = new AbortController();
-    newerAbortRef.current = ctrl;
-    loadingNewerRef.current = true;
-    const p = new URLSearchParams({
-      limit: String(MSG_PAGE_SIZE),
-      after_ts: String(last.sent_ts),
-      after_seq: String(last.sort_seq),
-      after_id: String(last.id),
-    });
-    if (senderFilter?.handle) p.set('sender', senderFilter.handle);
-    try {
-      const newer = await apiJson<WebMessageRow[]>(
-        `/api/rooms/${encodeURIComponent(reqRoom)}/messages?${p.toString()}`,
-        { signal: ctrl.signal }
-      );
-      if (ctrl.signal.aborted || gen !== timelineGenRef.current) return;
-      if (!newer || newer.length === 0) {
-        setHasNewer(false);
-      } else {
-        setMessages((prev) => {
-          const seen = new Set(prev.map((m) => m.id));
-          const uniqueNewer = newer.filter((m) => !seen.has(m.id));
-          return uniqueNewer.length ? [...prev, ...uniqueNewer] : prev;
-        });
-        if (newer.length < MSG_PAGE_SIZE) setHasNewer(false);
-      }
-    } catch (err) {
-      if (ctrl.signal.aborted || isAbortError(err) || gen !== timelineGenRef.current) return;
-      showToast('加载更新消息失败', 'error');
-    } finally {
-      if (newerAbortRef.current === ctrl) newerAbortRef.current = null;
-      if (gen === timelineGenRef.current) {
-        loadingNewerRef.current = false;
-      }
-    }
-  };
-
-  const openRoom = useCallback(
-    (rid: string, around: number | null = null) => {
-      setSenderFilter(null);
-      if (
-        around != null &&
-        rid === roomId &&
-        aroundId != null &&
-        String(around) === aroundId &&
-        timelineHandleRef.current?.scrollToMessage(around)
-      ) {
-        setFlashId(null);
-        requestAnimationFrame(() => setFlashId(around));
         return;
       }
-      navigate(`/chat/${encodeURIComponent(rid)}${around ? `?around=${around}` : ''}`);
-    },
-    [roomId, aroundId]
-  );
-
-  const toggleRoomPin = async (
-    targetRoom: Pick<RoomSummary, 'room_id' | 'pinned_ts'> & Partial<RoomSummary>,
-    e?: JSX.TargetedMouseEvent<HTMLButtonElement>
-  ) => {
-    if (e) {
-      e.preventDefault();
-      e.stopPropagation();
-    }
-    if (!targetRoom?.room_id) return;
-    const rid = targetRoom.room_id;
-    const nextPinned = !(targetRoom.pinned_ts && targetRoom.pinned_ts > 0);
-    const optimisticTs = nextPinned ? Math.floor(Date.now() / 1000) : null;
-
-    setRooms((prev) => {
-      if (!nextPinned && roomFilter === 'pinned') {
-        return prev.filter((r) => r.room_id !== rid);
+      if (sc) {
+        const scTop = sc.getBoundingClientRect().top;
+        const anchors = Array.from(sc.querySelectorAll<HTMLElement>('[data-mid]'));
+        const visibleAnchor =
+          anchors.find((a) => a.getBoundingClientRect().top >= scTop + 40) || anchors[0];
+        pendingScrollRef.current = {
+          kind: 'keep',
+          anchorId: visibleAnchor ? Number(visibleAnchor.dataset.mid) : first.id,
+          anchorOffset: visibleAnchor ? visibleAnchor.getBoundingClientRect().top - scTop : 0,
+          prevHeight: sc.scrollHeight,
+          prevTop: sc.scrollTop,
+        };
       }
-      return sortRoomsByPinnedAndLatest(
-        prev.map((r) => (r.room_id === rid ? { ...r, pinned_ts: optimisticTs } : r))
-      );
-    });
-    if (!nextPinned && roomFilter === 'pinned') {
-      setRoomTotal((t) => (typeof t === 'number' ? Math.max(0, t - 1) : t));
+      setHasOlder(older.length >= PAGE_LIMIT);
+      setMessages((prev) => {
+        const seen = new Set(prev.map((m) => m.id));
+        const fresh = older.filter((m) => !seen.has(m.id));
+        return [...fresh, ...prev];
+      });
+    } finally {
+      setLoadingOlder(false);
     }
-    if (activeRoomSnap?.room_id === rid) {
-      setActiveRoomSnap((prev) => (prev ? { ...prev, pinned_ts: optimisticTs } : prev));
-    }
+  }, [roomId, loadingOlder, hasOlder, messages, senderFilter?.handle]);
 
+  // Append newer messages when browsing history
+  const loadNewer = useCallback(async () => {
+    if (!roomId || loadingNewer || !hasNewer || messages.length === 0) return;
+    const last = messages[messages.length - 1];
+    setLoadingNewer(true);
+    const seq = reqSeqRef.current;
     try {
-      const res = await apiPost<RoomPinResponse>(`/api/rooms/${encodeURIComponent(rid)}/pin`, {
-        pinned: nextPinned,
-      });
-      const confirmedTs = res?.pinned_ts ?? null;
-      setRooms((prev) =>
-        sortRoomsByPinnedAndLatest(
-          prev.map((r) => (r.room_id === rid ? { ...r, pinned_ts: confirmedTs } : r))
-        )
+      const newer = await apiJson<WebMessageRow[]>(
+        `/api/rooms/${encodeURIComponent(roomId)}/messages${qs({
+          sender: senderFilter?.handle ?? undefined,
+          after_ts: last.sent_ts,
+          after_seq: last.sort_seq,
+          after_id: last.id,
+          limit: PAGE_LIMIT,
+        })}`
       );
-      if (activeRoomSnap?.room_id === rid) {
-        setActiveRoomSnap((prev) => (prev ? { ...prev, pinned_ts: confirmedTs } : prev));
+      if (seq !== reqSeqRef.current) return;
+      if (newer.length < PAGE_LIMIT) setHasNewer(false);
+      if (newer.length > 0) {
+        setMessages((prev) => {
+          const seen = new Set(prev.map((m) => m.id));
+          return [...prev, ...newer.filter((m) => !seen.has(m.id))];
+        });
       }
-      // Evict stale `/api/rooms` cache pages silently so switching tabs fetches fresh ordering
-      // without clobbering the optimistic list or resetting sidebar scroll position.
-      queryClient.evict('/api/rooms');
-      showToast(nextPinned ? '已置顶会话' : '已取消置顶', 'success');
-    } catch {
-      setRooms((prev) => {
-        const exists = prev.some((r) => r.room_id === rid);
-        if (!exists && !nextPinned && roomFilter === 'pinned' && 'title' in targetRoom) {
-          return sortRoomsByPinnedAndLatest([targetRoom as RoomSummary, ...prev]);
-        }
-        return sortRoomsByPinnedAndLatest(
-          prev.map((r) => (r.room_id === rid ? { ...r, pinned_ts: targetRoom.pinned_ts } : r))
-        );
-      });
-      if (!nextPinned && roomFilter === 'pinned') {
-        setRoomTotal((t) => (typeof t === 'number' ? t + 1 : t));
-      }
-      if (activeRoomSnap?.room_id === rid) {
-        setActiveRoomSnap((prev) =>
-          prev ? { ...prev, pinned_ts: targetRoom.pinned_ts } : prev
-        );
-      }
-      showToast('置顶状态更新失败', 'error');
+    } finally {
+      setLoadingNewer(false);
     }
-  };
+  }, [roomId, loadingNewer, hasNewer, messages, senderFilter?.handle]);
 
-  const jumpToMessage = useCallback(
+  // Track visible message date & edge infinite pagination on scroll
+  const handleTimelineScroll = useCallback(() => {
+    const sc = timelineRef.current;
+    if (!sc || pendingScrollRef.current) return;
+    const top = sc.getBoundingClientRect().top;
+    const anchors = sc.querySelectorAll<HTMLElement>('[data-day]');
+    let foundDay: string | null = null;
+    let foundYm: string | null = null;
+    let foundTs = 0;
+    for (let i = 0; i < anchors.length; i++) {
+      const a = anchors[i];
+      if (a.getBoundingClientRect().top - top <= 140) {
+        foundDay = a.dataset.day || null;
+        foundYm = a.dataset.ym || null;
+        foundTs = Number(a.dataset.ts || 0);
+      } else {
+        break;
+      }
+    }
+    if (foundDay && foundDay !== visibleDay) {
+      setVisibleDay(foundDay);
+      if (foundYm) setVisibleYm(foundYm);
+      if (foundTs) setVisibleDateLabel(fmtFullDate(foundTs));
+    }
+
+    const distBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
+    setAwayFromBottom(hasNewer || distBottom > 180);
+
+    if (sc.scrollTop < 160 && hasOlder && !loadingOlder) {
+      void loadOlder();
+    } else if (distBottom < 260 && hasNewer && !loadingNewer) {
+      void loadNewer();
+    }
+  }, [visibleDay, hasOlder, hasNewer, loadingOlder, loadingNewer, loadOlder, loadNewer]);
+
+  // Jump to quote / drawer message: smooth scroll if loaded, else load around anchor with fade-in
+  const handleJumpToMessage = useCallback(
     (targetId: number) => {
-      if (!targetId) return;
-      if (timelineHandleRef.current?.scrollToMessage(targetId)) {
-        setFlashId(null);
-        requestAnimationFrame(() => setFlashId(targetId));
-      } else if (roomId) {
-        openRoom(roomId, targetId);
+      const sc = timelineRef.current;
+      const existing = sc?.querySelector<HTMLElement>(`[data-mid="${targetId}"]`);
+      if (sc && existing) {
+        const delta =
+          existing.getBoundingClientRect().top -
+          sc.getBoundingClientRect().top -
+          sc.clientHeight * 0.34;
+        sc.scrollBy({
+          top: delta,
+          behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+        });
+        triggerFlash(targetId);
+        return;
+      }
+      if (roomId) {
+        void loadRoomWindow(roomId, {
+          around: targetId,
+          sender: null,
+          jump: true,
+        });
       }
     },
-    [roomId, openRoom]
+    [roomId, loadRoomWindow, triggerFlash]
   );
 
-  const handleToggleOcr = useCallback((key: string) => {
-    setOcrOpen((prev) => ({ ...prev, [key]: !prev[key] }));
-  }, []);
+  // Room-wide Lightbox opener (fetches room image+video list so Prev/Next spans the whole conversation!)
+  const handleOpenRoomLightbox = useCallback(
+    async (clicked: LightboxMedia) => {
+      const getThumbRect = (item: LightboxMedia): AnchorRect | null => {
+        const root = rootRef.current;
+        if (!root) return null;
+        const el =
+          root.querySelector<HTMLElement>(`[data-thumb-sha="${CSS.escape(item.sha256)}"]`) ||
+          (item.thumbSha256
+            ? root.querySelector<HTMLElement>(`[data-thumb-sha="${CSS.escape(item.thumbSha256)}"]`)
+            : null);
+        return el ? el.getBoundingClientRect() : null;
+      };
 
-  const handleOpenProfile = useCallback((handle: string, rect: AnchorRect) => {
-    setProfilePop({ handle, rect });
-  }, []);
+      // Open immediately with clicked item, then enrich gallery across room if available
+      if (!roomId) {
+        onOpenLightbox({ ...clicked, getThumbRect });
+        return;
+      }
 
-  const handleOpenDetail = useCallback((message: WebMessageRow, rect: AnchorRect) => {
-    setDetailPop({ message, rect });
-  }, []);
+      try {
+        const [imgs, vids] = await Promise.all([
+          apiJson<RoomMediaPage>(
+            `/api/rooms/${encodeURIComponent(roomId)}/media?kind=image&limit=120&count=0`
+          ).catch(() => ({ items: [] as RoomMediaPage['items'], total: null, next_cursor: null })),
+          apiJson<RoomMediaPage>(
+            `/api/rooms/${encodeURIComponent(roomId)}/media?kind=video&limit=60&count=0`
+          ).catch(() => ({ items: [] as RoomMediaPage['items'], total: null, next_cursor: null })),
+        ]);
 
-  const handleOpenForward = useCallback(
-    (
-      title: string,
-      items: ForwardItem[],
-      rect: AnchorRect,
-      attachments: AttachmentRow[],
-      messageId: number
-    ) => {
-      setForwardPop({ title, items, rect, attachments, messageId });
+        const gallery: LightboxMedia[] = [];
+        const combined = [
+          ...imgs.items.map((it) => ({ it, kind: 'image' as const })),
+          ...vids.items.map((it) => ({ it, kind: 'video' as const })),
+        ].sort((a, b) => a.it.sent_ts - b.it.sent_ts || a.it.message_id - b.it.message_id);
+
+        for (const { it, kind } of combined) {
+          const playable = kind === 'video' ? isPlayableVideo(it) : false;
+          const sha =
+            kind === 'video'
+              ? playable
+                ? it.blob_sha256
+                : it.thumb_sha256 || it.blob_sha256
+              : it.blob_sha256 || it.thumb_sha256;
+          if (!sha) continue;
+          gallery.push({
+            sha256: sha,
+            thumbSha256: it.thumb_sha256,
+            kind,
+            coverOnly: kind === 'video' && !playable,
+            notice: kind === 'video' && !playable ? '视频没有存下来，只有封面' : undefined,
+            durationMs: it.duration_ms,
+            roomId,
+            messageId: it.message_id,
+            senderName: it.sender_name,
+            sentTs: it.sent_ts,
+            width: it.width,
+            height: it.height,
+          });
+        }
+
+        let foundIdx = gallery.findIndex(
+          (g) => g.sha256 === clicked.sha256 && (!clicked.messageId || g.messageId === clicked.messageId)
+        );
+        if (foundIdx < 0) {
+          foundIdx = gallery.findIndex((g) => g.sha256 === clicked.sha256);
+        }
+        if (foundIdx >= 0) {
+          // Preserve liveVideoSha256 / senderAvatar from clicked item
+          gallery[foundIdx] = { ...gallery[foundIdx], ...clicked };
+          onOpenLightbox({
+            ...gallery[foundIdx],
+            items: gallery,
+            index: foundIdx,
+            originRect: clicked.originRect,
+            getThumbRect,
+          });
+          return;
+        }
+      } catch {
+        // fall through to single-item open
+      }
+
+      onOpenLightbox({ ...clicked, getThumbRect });
     },
-    []
+    [roomId, onOpenLightbox]
   );
+
+  const handleCopyMessage = useCallback(
+    (m: WebMessageRow) => {
+      const txt = m.text || m.attachments?.[0]?.ocr_text || m.attachments?.[0]?.transcript_text || '';
+      if (!txt) {
+        showToast('这条消息没有文字');
+        return;
+      }
+      navigator.clipboard
+        ?.writeText(txt)
+        .then(() => showToast('已复制'))
+        .catch(() => showToast('复制失败', 'error'));
+    },
+    [showToast]
+  );
+
+  const msgMenuItems = useMemo(() => {
+    if (!msgMenu) return [];
+    const m = msgMenu.message;
+    const rect = msgMenu.rect;
+    const items = [
+      { label: '复制', onSelect: () => handleCopyMessage(m) },
+      { label: '备注与标签', onSelect: () => setDetailPop({ message: m, rect }) },
+    ];
+    if (activeRoom?.kind === 'group' && !m.outgoing && !senderFilter) {
+      const name = m.sender_name || m.sender;
+      items.push({
+        label: `只看${name}`,
+        onSelect: () =>
+          setSenderFilter({ handle: m.sender, name, avatar: m.sender_avatar }),
+      });
+    }
+    return items;
+  }, [msgMenu, activeRoom?.kind, senderFilter, handleCopyMessage]);
+
+  const fallbackRoom: RoomSummary | null = useMemo(() => {
+    if (activeRoom) return activeRoom;
+    if (!roomId) return null;
+    return {
+      room_id: roomId,
+      title: roomId,
+      kind: roomId.endsWith('@chatroom') || roomId.endsWith('@im.chatroom') ? 'group' : 'person',
+      avatar_sha256: null,
+      announcement: null,
+      announcement_editor: null,
+      announcement_ts: null,
+      owner: null,
+      signature: null,
+      region: null,
+      labels_json: null,
+      pinned_ts: null,
+      is_hidden: false,
+      draft: null,
+      member_count: 0,
+      message_count: 0,
+      first_ts: null,
+      last_ts: 0,
+      last_preview: null,
+      last_message: null,
+      match: null,
+    };
+  }, [activeRoom, roomId]);
+
+  const dateBtnText =
+    visibleDateLabel || (fallbackRoom?.last_ts ? fmtFullDate(fallbackRoom.last_ts) : '跳转日期');
 
   return (
-    <div class={`chat-layout ${roomId ? 'has-room' : ''}`}>
-      <RoomListSidebar
-        roomId={roomId}
-        roomFilter={roomFilter}
-        onChangeFilter={setRoomFilter}
-        findQ={findQ}
-        onChangeFindQ={setFindQ}
-        searchOpen={searchOpen}
-        onChangeSearchOpen={setSearchOpen}
-        rooms={rooms}
-        roomTotal={roomTotal}
-        roomNextCursor={roomNextCursor}
-        loadingRooms={roomsQuery.isFetching}
-        loadingMoreRooms={loadingMoreRooms}
-        roomsMoreError={roomsMoreError}
-        dirPeople={dirPeople}
-        listScrollRef={listScrollRef}
-        onOpenRoom={(rid) => openRoom(rid)}
-        onTogglePin={(r, e) => void toggleRoomPin(r, e)}
-        onLoadMoreRooms={() => void loadMoreRooms()}
-        onOpenProfile={(handle, rect) => setProfilePop({ handle, rect })}
-      />
+    <div ref={rootRef} class={`wx ${roomId ? 'in' : ''}`}>
+      <div class={`stage ${movedSide ? 'mv' : ''}`}>
+        <RoomListSidebar
+          activeRoomId={roomId}
+          onSelectRoom={(r) => {
+            setActiveRoom(r);
+            navigate(`/chat/${encodeURIComponent(r.room_id)}`);
+          }}
+          onRoomsLoaded={handleRoomsLoaded}
+          showToast={showToast}
+        />
 
-      <main class="chat-main-pane">
-        {!roomId ? (
-          <EmptyState icon={MessageSquare} text="选择一个会话" />
-        ) : (
+        <main
+          class={`main hasp tb ${infoOpen ? '' : 'off'}`}
+          aria-label={fallbackRoom?.title || '聊天'}
+        >
+          {fallbackRoom ? (
+            <>
+              <ChatTimeline
+                timelineRef={timelineRef}
+                roomId={fallbackRoom.room_id}
+                roomKind={fallbackRoom.kind}
+                firstTs={fallbackRoom.first_ts}
+                messages={messages}
+                loading={loading}
+                loadingOlder={loadingOlder}
+                loadingNewer={loadingNewer}
+                hasOlder={hasOlder}
+                hasNewer={hasNewer}
+                awayFromBottom={awayFromBottom}
+                jumpKey={jumpKey}
+                jumpDirY={jumpDirY}
+                flashMsgId={flashMsgId}
+                ocrOpen={ocrOpen}
+                onScroll={handleTimelineScroll}
+                onBackToLatest={() => {
+                  if (!roomId) return;
+                  if (aroundId) {
+                    navigate(`/chat/${encodeURIComponent(roomId)}`, { replace: true });
+                  }
+                  void loadRoomWindow(roomId, {
+                    sender: senderFilter?.handle ?? null,
+                    jump: hasNewer,
+                    jumpDir: 'down',
+                  });
+                }}
+                onToggleOcr={(k) => setOcrOpen((prev) => ({ ...prev, [k]: !prev[k] }))}
+                onOpenLightbox={(m) => void handleOpenRoomLightbox(m)}
+                onOpenProfile={(handle, rect) => setProfilePop({ handle, rect })}
+                onOpenMenu={(m, rect) => setMsgMenu({ message: m, rect })}
+                onOpenDetail={(m, rect) => setDetailPop({ message: m, rect })}
+                onOpenForward={(title, items, rect, attachments, messageId) =>
+                  setForwardPop({ title, items, rect, attachments, messageId })
+                }
+                onJumpToMessage={handleJumpToMessage}
+              />
+
+              <ChatHeader
+                room={fallbackRoom}
+                senderFilter={senderFilter}
+                onClearSenderFilter={() => setSenderFilter(null)}
+                onOpenRoomProfile={(rect) => setRoomProfileRect(rect)}
+                onBackMobile={() => navigate('/chat')}
+              />
+            </>
+          ) : (
+            <EmptyState text="选择一个会话开始浏览" />
+          )}
+        </main>
+
+        {fallbackRoom && (
           <>
-            <ChatHeader
-              roomId={roomId}
-              activeRoom={activeRoom}
-              messageCount={messages.length}
-              activePinned={activePinned}
-              infoOpen={infoOpen}
-              infoTab={infoTab}
-              senderFilter={senderFilter}
+            <RoomMediaDrawer
+              room={fallbackRoom}
+              open={infoOpen}
+              onOpenLightbox={(m) => void handleOpenRoomLightbox(m)}
               onOpenProfile={(handle, rect) => setProfilePop({ handle, rect })}
-              onTogglePin={() =>
-                void toggleRoomPin(activeRoom || { room_id: roomId, pinned_ts: null })
-              }
-              onOpenMembers={() => {
-                setInfoTab('members');
-                if (window.innerWidth <= 1180) setInfoDrawerOpen(true);
-                else setInfoOpen(true);
-              }}
-              onToggleInfo={() => {
-                if (window.innerWidth <= 1180) setInfoDrawerOpen((v) => !v);
-                else setInfoOpen((v) => !v);
-              }}
-              onClearSenderFilter={() => setSenderFilter(null)}
+              onJumpToMessage={handleJumpToMessage}
             />
 
-            <ChatTimeline
-              roomId={roomId}
-              isGroup={activeKind === 'group' || isGroupRoomId(roomId)}
-              aroundId={aroundId}
-              senderFilterHandle={senderFilter?.handle ?? null}
-              messages={messages}
-              loadingMsgs={loadingMsgs}
-              loadingOlder={loadingOlder}
-              hasNewer={hasNewer}
-              flashId={flashId}
-              ocrOpen={ocrOpen}
-              handleRef={timelineHandleRef}
-              onLoadOlder={() => void loadOlder()}
-              onLoadNewer={() => void loadNewer()}
-              onToggleOcr={handleToggleOcr}
-              onOpenLightbox={onOpenLightbox}
-              onOpenProfile={handleOpenProfile}
-              onOpenDetail={handleOpenDetail}
-              onOpenForward={handleOpenForward}
-              onJumpToMessage={jumpToMessage}
+            <ChatToolbar
+              roomId={fallbackRoom.room_id}
+              dateLabel={dateBtnText}
+              calendarOpen={calendarOpen}
+              infoOpen={infoOpen}
+              onToggleCalendar={() => setCalendarOpen((v) => !v)}
+              onToggleInfo={() => {
+                setMovedSide(true);
+                setInfoOpen((v) => {
+                  const next = !v;
+                  savePageState('chat:infoOpen', next);
+                  return next;
+                });
+              }}
             />
+
+            {calendarOpen && (
+              <RoomCalendarPopover
+                roomId={fallbackRoom.room_id}
+                activeYm={visibleYm}
+                activeDay={visibleDay}
+                onPickDay={(ymd) => void handlePickCalendarDay(ymd)}
+                onClose={() => setCalendarOpen(false)}
+              />
+            )}
           </>
         )}
-      </main>
+      </div>
 
-      {roomId && (
-        <RoomMediaDrawer
-          roomId={roomId}
-          activeRoom={activeRoom}
-          activeKind={activeKind}
-          loadingRooms={roomsQuery.loading}
-          infoOpen={infoOpen}
-          infoDrawerOpen={infoDrawerOpen}
-          infoTab={infoTab}
-          onChangeTab={setInfoTab}
-          onCloseDrawer={() => setInfoDrawerOpen(false)}
-          onOpenRoomAt={(rid, mid) => openRoom(rid, mid)}
-          onOpenProfile={(handle, rect) => setProfilePop({ handle, rect })}
-          onOpenLightbox={onOpenLightbox}
-        />
-      )}
-
-      {profilePop && (
-        <ProfilePopover
-          handle={profilePop.handle}
-          roomContext={roomId}
-          anchorRect={profilePop.rect}
-          onClose={() => setProfilePop(null)}
-          onFilterSender={(h, name) => setSenderFilter({ handle: h, name })}
-          onOpenChat={(rid) => openRoom(rid)}
+      {msgMenu && (
+        <ContextMenu
+          anchorRect={msgMenu.rect}
+          items={msgMenuItems}
+          onClose={() => setMsgMenu(null)}
         />
       )}
 
@@ -608,23 +752,54 @@ export function ChatPage({
           message={detailPop.message}
           anchorRect={detailPop.rect}
           onClose={() => setDetailPop(null)}
-          showToast={showToast}
-          onUpdated={(updated) =>
-            setMessages((prev) => prev.map((m) => (m.id === updated.id ? updated : m)))
+          onSaved={({ note, tags }) => {
+            const id = detailPop.message.id;
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === id
+                  ? { ...m, note, tags_json: tags.length ? JSON.stringify(tags) : null }
+                  : m
+              )
+            );
+          }}
+        />
+      )}
+
+      {profilePop && (
+        <ProfilePopover
+          handle={profilePop.handle}
+          anchorRect={profilePop.rect}
+          onClose={() => setProfilePop(null)}
+          onOnlySender={
+            activeRoom?.kind === 'group'
+              ? (handle, name) => setSenderFilter({ handle, name })
+              : undefined
           }
         />
       )}
 
-      {forwardPop && roomId && (
+      {roomProfileRect && fallbackRoom && (
+        <RoomProfilePopover
+          room={fallbackRoom}
+          anchorRect={roomProfileRect}
+          onClose={() => setRoomProfileRect(null)}
+          onPinnedChange={(pinned_ts) =>
+            setActiveRoom((prev) => (prev ? { ...prev, pinned_ts } : prev))
+          }
+          showToast={showToast}
+        />
+      )}
+
+      {forwardPop && (
         <ForwardPopover
           title={forwardPop.title}
           items={forwardPop.items}
           attachments={forwardPop.attachments}
-          roomId={roomId}
           messageId={forwardPop.messageId}
+          roomId={roomId}
           anchorRect={forwardPop.rect}
           onClose={() => setForwardPop(null)}
-          onOpenLightbox={onOpenLightbox}
+          onOpenLightbox={(m) => void handleOpenRoomLightbox(m)}
         />
       )}
     </div>

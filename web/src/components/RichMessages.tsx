@@ -45,6 +45,16 @@ export {
   VoipCallPill,
 };
 
+const MEDIA_PLACEHOLDERS = new Set([
+  '[图片]',
+  '[视频]',
+  '[语音]',
+  '[文件]',
+  '[动画表情]',
+  '[表情]',
+  '[实况照片]',
+]);
+
 export interface RichMessageBodyProps {
   message: WebMessageRow;
   roomId: string;
@@ -58,6 +68,7 @@ export interface RichMessageBodyProps {
     attachments: AttachmentRow[],
     messageId: number
   ) => void;
+  onOpenProfile?: (handle: string, rect: AnchorRect) => void;
   onJumpToMessage?: (msgId: number) => void;
 }
 
@@ -68,6 +79,7 @@ export function RichMessageBody({
   onToggleOcr,
   onOpenLightbox,
   onOpenForward,
+  onOpenProfile,
   onJumpToMessage,
 }: RichMessageBodyProps) {
   const rich = m.rich || null;
@@ -79,32 +91,26 @@ export function RichMessageBody({
     return Array.isArray(fwd) ? fwd : fwd?.items || [];
   }, [m.forwarded_json]);
 
+  const hasRenderableAttachment =
+    (m.attachments || []).some((a) => a.role !== 'live_video' && a.slot !== 'main_live_video');
+
   const renderPrimary = () => {
-    // 1. Sticker / Emoticon (47, _) | (49, 8)
     if (m.sticker_sha256) {
       const stickerAlt = (rich?.kind === 'sticker' && rich.caption) || m.text || '表情';
       return <StickerCard sha256={m.sticker_sha256} alt={stickerAlt} />;
     }
-
-    // 2. Merged Forward -> 3-Card Liquid Glass Stack (49, 19)
     if (fwdItems.length > 0) {
       return <ForwardedRecordCard message={m} items={fwdItems} onOpenForward={onOpenForward} />;
     }
-
-    // 3. Transfer -> Apple Cash / Wire Transfer Flow Card (49, 2000)
     if (rich?.kind === 'transfer' || (m.msg_type === 49 && m.sub_type === 2000)) {
       return <TransferCard message={m} />;
     }
-
-    // 4. Red Packet & Group Split Bill (49, 2001/2003)
     if (
       rich?.kind === 'red_packet' ||
       (m.msg_type === 49 && (m.sub_type === 2001 || m.sub_type === 2003))
     ) {
       return <RedPacketCard message={m} />;
     }
-
-    // 5. Location (48, 0) & Live Location Share (49, 17)
     if (
       rich?.kind === 'location' ||
       m.msg_type === 48 ||
@@ -112,54 +118,38 @@ export function RichMessageBody({
     ) {
       return <LocationCard message={m} />;
     }
-
-    // 6. Personal Contact Card (42, 0) & WeCom / Kefu Contact Card (66|67, 0)
     if (
       rich?.kind === 'contact_card' ||
       m.msg_type === 42 ||
       m.msg_type === 66 ||
       m.msg_type === 67
     ) {
-      return <ContactCard message={m} />;
+      return <ContactCard message={m} onOpenProfile={onOpenProfile} />;
     }
-
-    // 7. VoIP Call (50, 0)
     if (rich?.kind === 'voip_call' || m.msg_type === 50) {
       return <VoipCallPill message={m} />;
     }
-
-    // 8. Channels Video (49, 51) & Channels Live (49, 63)
     if (
       rich?.kind === 'channels' ||
       (m.msg_type === 49 && (m.sub_type === 51 || m.sub_type === 63))
     ) {
       return <ChannelsCard message={m} />;
     }
-
-    // 9. Mini-Program (49, 33 | 36)
     if (
       rich?.kind === 'mini_program' ||
       (m.msg_type === 49 && (m.sub_type === 33 || m.sub_type === 36))
     ) {
       return <MiniProgramCard message={m} />;
     }
-
-    // 10. Music Card (49, 3)
     if (rich?.kind === 'music' || (m.msg_type === 49 && m.sub_type === 3)) {
       return <MusicCard message={m} />;
     }
-
-    // 11. Group Announcement Card (49, 87)
     if (rich?.kind === 'announcement' || (m.msg_type === 49 && m.sub_type === 87)) {
       return <GroupNoticeCard message={m} />;
     }
-
-    // 12. WeChat Gift (49, 124)
     if (rich?.kind === 'gift' || (m.msg_type === 49 && m.sub_type === 124)) {
       return <GiftCard message={m} />;
     }
-
-    // 13. Article / Subscription Feed Push
     if (
       (m.articles && m.articles.length > 0) ||
       rich?.kind === 'link_card' ||
@@ -168,17 +158,16 @@ export function RichMessageBody({
       return <ArticleLinkCard message={m} />;
     }
 
-    // 14. Plain text (with frosted veil when recalled)
-    if (m.text) {
-      return (
-        <div class={`msg-text msg-bubble ${m.recalled ? 'rm-recalled-veil' : ''}`}>{m.text}</div>
-      );
+    const trimmed = (m.text || '').trim();
+    if (trimmed && !(hasRenderableAttachment && MEDIA_PLACEHOLDERS.has(trimmed))) {
+      return <div class="msg-bubble">{m.text}</div>;
     }
     return null;
   };
 
   return (
     <>
+      {m.recalled && <span class="chip kind-recalled">已撤回</span>}
       {m.reply_preview && (
         <QuoteReplyCard reply={m.reply_preview} onJumpToMessage={onJumpToMessage} />
       )}

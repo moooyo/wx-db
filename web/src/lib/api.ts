@@ -238,64 +238,103 @@ export function removeRecentSearch(idx: number): RecentSearchEntry[] {
 
 const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const;
 
+export function getLocalTzOffsetMins(): number {
+  return -new Date().getTimezoneOffset();
+}
+
 export function fmtTime(ts: number | null | undefined): string {
   if (!ts) return '';
   const d = new Date(ts * 1000);
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
+/** Always includes year: `2026年12月24日` */
 export function fmtFullDate(ts: number | null | undefined): string {
   if (!ts) return '';
   const d = new Date(ts * 1000);
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}.${m}.${day}`;
+  return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
 }
 
+/** Same year -> `12月24日`; other years -> `2025年7月19日` */
+export function fmtDate(ts: number | null | undefined): string {
+  if (!ts) return '';
+  const d = new Date(ts * 1000);
+  const now = new Date();
+  if (d.getFullYear() === now.getFullYear()) {
+    return `${d.getMonth() + 1}月${d.getDate()}日`;
+  }
+  return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
+}
+
+/** Today -> `12:15`; this year -> `12月24日`; prior years -> `2025年7月19日` */
 export function fmtShortDate(ts: number | null | undefined): string {
   if (!ts) return '';
   const d = new Date(ts * 1000);
   const now = new Date();
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
   if (
-    y === now.getFullYear() &&
+    d.getFullYear() === now.getFullYear() &&
     d.getMonth() === now.getMonth() &&
     d.getDate() === now.getDate()
   ) {
     return fmtTime(ts);
   }
-  if (y === now.getFullYear()) return `${m}.${day}`;
-  return `${y}.${m}.${day}`;
+  return fmtDate(ts);
 }
 
-export function fmtFullDateTime(ts: number | null | undefined): string {
+/** `2026年12月24日 12:15` (or `12月24日 12:15` when `compactThisYear` is true) */
+export function fmtFullDateTime(
+  ts: number | null | undefined,
+  { compactThisYear = false }: { compactThisYear?: boolean } = {}
+): string {
   if (!ts) return '—';
-  const d = new Date(ts * 1000);
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}.${m}.${day} ${fmtTime(ts)}:${String(d.getSeconds()).padStart(2, '0')}`;
+  const datePart = compactThisYear ? fmtDate(ts) : fmtFullDate(ts);
+  return `${datePart} ${fmtTime(ts)}`;
 }
 
+/** Relative sync/maintenance timestamp from Unix milliseconds: `今天 12:31`, `昨天 04:10`, `12月24日 04:10`, or `2025年7月19日` */
+export function fmtSyncTime(ms: number | null | undefined): string {
+  if (!ms) return '—';
+  const ts = Math.floor(ms / 1000);
+  const d = new Date(ms);
+  const now = new Date();
+  const sameDay = (a: Date, b: Date) =>
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate();
+  if (sameDay(d, now)) return `今天 ${fmtTime(ts)}`;
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (sameDay(d, yesterday)) return `昨天 ${fmtTime(ts)}`;
+  if (d.getFullYear() === now.getFullYear()) return `${fmtDate(ts)} ${fmtTime(ts)}`;
+  return fmtFullDate(ts);
+}
+
+/** Chat timeline divider: `12月25日 周五` (this year) or `2025年7月19日 周六` (prior year) */
 export function fmtDateDivider(ts: number): string {
   const d = new Date(ts * 1000);
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}.${m}.${day} · ${WEEKDAYS[d.getDay()]}`;
+  return `${fmtDate(ts)} ${WEEKDAYS[d.getDay()]}`;
 }
 
 export function fmtDateKey(ts: number): string {
   const d = new Date(ts * 1000);
-  return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
 export function fmtMonthKey(ts: number): string {
   const d = new Date(ts * 1000);
-  return `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, '0')}`;
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+export function fmtMonthLabel(ym: string | null | undefined): string {
+  const m = /^(\d{4})-(\d{2})$/.exec(ym || '');
+  if (!m) return ym || '';
+  return `${m[1]}年${Number(m[2])}月`;
+}
+
+export function dayToLocalUnixStart(ymd: string): number | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd || '');
+  if (!m) return null;
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 0, 0, 0, 0);
+  return Math.floor(d.getTime() / 1000);
 }
 
 export function isGroupRoomId(roomId: string | null | undefined): boolean {
@@ -413,7 +452,11 @@ export function blobUrl(
 ): string {
   if (!sha) return '';
   const p = new URLSearchParams();
-  if (thumb) p.set('thumb', String(thumb));
+  if (thumb && thumb > 0) {
+    // Backend allowlists longest-edge thumbnail buckets: 240, 480, 800
+    const bucket = thumb <= 240 ? 240 : thumb <= 480 ? 480 : 800;
+    p.set('thumb', String(bucket));
+  }
   if (raw) p.set('raw', '1');
   const q = p.toString();
   return `/blob/${sha}${q ? `?${q}` : ''}`;

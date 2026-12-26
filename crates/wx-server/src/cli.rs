@@ -649,6 +649,7 @@ pub async fn dispatch(root: &Path, cmd: ServerCmd) -> Result<()> {
                 after,
                 before,
                 kind,
+                tag: None,
                 has_image,
                 same_image,
                 exclude,

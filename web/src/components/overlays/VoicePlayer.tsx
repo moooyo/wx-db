@@ -1,315 +1,246 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { ChevronDown, ChevronUp } from 'lucide-preact';
-import { blobUrl, fmtDuration, fmtOffset, parseJsonSafe } from '../../lib/api';
-import type { AttachmentRow, VoiceTranscriptSegment } from '../../lib/ui-types';
+import type { JSX } from 'preact';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { Pause, Play } from 'lucide-preact';
+import { blobUrl, fmtDuration, parseJsonSafe } from '../../lib/api';
+import type { VoiceTranscriptSegment } from '../../lib/ui-types';
 
-const WAVE_42 = [
-  24, 38, 52, 40, 74, 62, 88, 56, 36, 68, 92, 76, 48, 34, 64, 96, 80, 58, 42, 72, 86,
-  60, 44, 78, 90, 66, 38, 54, 84, 70, 46, 62, 88, 74, 52, 36, 66, 58, 42, 48, 34, 26,
-] as const;
+export interface VoicePlayerProps {
+  sha256: string | null | undefined;
+  durationMs: number | null | undefined;
+  transcriptText?: string | null;
+  segmentsJson?: string | null;
+  autoPlayFromMs?: number | null;
+}
 
-export function VoicePlayer({ attachment }: { attachment: AttachmentRow }) {
+const BAR_COUNT = 34;
+
+function buildBars(seed: string): number[] {
+  let h = 2166136261;
+  for (let i = 0; i < seed.length; i++) {
+    h ^= seed.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const bars: number[] = [];
+  for (let i = 0; i < BAR_COUNT; i++) {
+    h ^= h << 13;
+    h ^= h >>> 17;
+    h ^= h << 5;
+    const norm = ((h >>> 0) % 1000) / 1000;
+    const env = Math.sin(((i + 0.5) / BAR_COUNT) * Math.PI);
+    bars.push(Math.round(24 + (0.28 + 0.72 * env) * norm * 72));
+  }
+  return bars;
+}
+
+/**
+ * Compact Voice Player (.vo) with waveform scrubbing and inline clickable transcript sentences.
+ */
+export function VoicePlayer({
+  sha256,
+  durationMs,
+  transcriptText,
+  segmentsJson,
+  autoPlayFromMs = null,
+}: VoicePlayerProps) {
   const audioRef = useRef<HTMLAudioElement>(null);
-  const trackRef = useRef<HTMLDivElement>(null);
-  const windowRef = useRef<HTMLDivElement>(null);
-  const playedBarsRef = useRef<HTMLDivElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const playedMaskRef = useRef<HTMLDivElement>(null);
   const handleRef = useRef<HTMLDivElement>(null);
-  const timeTextRef = useRef<HTMLSpanElement>(null);
-  const rafRef = useRef<number | null>(null);
-  const progressRef = useRef(0);
-  const lastSecRef = useRef(0);
-  const pendingSeekSecRef = useRef<number | null>(null);
-  const dragRef = useRef({ active: false, startX: 0, moved: false });
-  const [srcArmed, setSrcArmed] = useState(false);
   const [playing, setPlaying] = useState(false);
-  const [scrubbing, setScrubbing] = useState(false);
-  const [durMs, setDurMs] = useState(attachment.duration_ms || 0);
-  const [activeSegIdx, setActiveSegIdx] = useState(-1);
-  const [expanded, setExpanded] = useState(false);
+  const [curSec, setCurSec] = useState(0);
+  const [durSec, setDurSec] = useState((durationMs || 0) / 1000);
+  const [dragging, setDragging] = useState(false);
 
   const segments = useMemo(
-    () => parseJsonSafe<VoiceTranscriptSegment[]>(attachment.transcript_segments_json, []),
-    [attachment.transcript_segments_json]
+    () => parseJsonSafe<VoiceTranscriptSegment[]>(segmentsJson, []),
+    [segmentsJson]
   );
-  const hasTranscript = Boolean(attachment.transcript_text || segments.length > 0);
+  const bars = useMemo(() => buildBars(sha256 || 'voice'), [sha256]);
+  const src = sha256 ? blobUrl(sha256) : '';
 
-  useEffect(() => {
-    setSrcArmed(false);
-    setPlaying(false);
-    setDurMs(attachment.duration_ms || 0);
-    setActiveSegIdx(-1);
-    pendingSeekSecRef.current = null;
-    progressRef.current = 0;
-    lastSecRef.current = -1;
-  }, [attachment.blob_sha256, attachment.duration_ms]);
-
-  const paintProgress = (ratio: number, ms: number) => {
-    const p = Math.max(0, Math.min(1, ratio));
-    progressRef.current = p;
-    if (windowRef.current) {
-      windowRef.current.style.transform = `scaleX(${p.toFixed(5)})`;
+  const paintRatio = (r: number) => {
+    const clamped = Math.max(0, Math.min(1, r));
+    if (playedMaskRef.current) {
+      playedMaskRef.current.style.clipPath = `inset(0 ${((1 - clamped) * 100).toFixed(2)}% 0 0)`;
     }
-    if (playedBarsRef.current) {
-      playedBarsRef.current.style.clipPath = `inset(0 ${((1 - p) * 100).toFixed(3)}% 0 0)`;
-    }
-    if (handleRef.current && trackRef.current) {
-      const w = trackRef.current.clientWidth;
-      handleRef.current.style.transform = `translate3d(${(p * w).toFixed(2)}px, 0, 0) translateX(-50%)`;
-    }
-    const sec = Math.floor(ms / 1000);
-    if (timeTextRef.current && sec !== lastSecRef.current) {
-      lastSecRef.current = sec;
-      timeTextRef.current.textContent = fmtDuration(ms);
-    }
-    if (expanded && segments.length > 0) {
-      const idx = segments.findIndex((seg) => {
-        const s = seg.start_ms ?? 0;
-        const e = seg.end_ms ?? s + 4000;
-        return ms >= s && ms <= e;
-      });
-      setActiveSegIdx((prev) => (prev === idx ? prev : idx));
+    if (handleRef.current && stageRef.current) {
+      const px = clamped * stageRef.current.clientWidth;
+      handleRef.current.style.transform = `translate3d(${px.toFixed(1)}px,0,0) translateX(-50%)`;
     }
   };
-
-  useLayoutEffect(() => {
-    paintProgress(progressRef.current, progressRef.current * durMs);
-  }, [durMs]);
 
   useEffect(() => {
     if (!playing) {
-      if (rafRef.current) {
-        cancelAnimationFrame(rafRef.current);
-        rafRef.current = null;
-      }
+      paintRatio(durSec > 0 ? curSec / durSec : 0);
       return;
     }
-
-    let lastAudioT = audioRef.current?.currentTime ?? 0;
-    let lastPerf = performance.now();
-
-    const tick = (now: number) => {
+    let raf = 0;
+    const tick = () => {
       const a = audioRef.current;
-      if (!a || a.paused || a.ended) {
-        rafRef.current = null;
-        return;
+      if (a) {
+        const d = a.duration && isFinite(a.duration) ? a.duration : durSec;
+        if (d > 0) paintRatio(a.currentTime / d);
       }
-      if (!dragRef.current.active) {
-        const rawT = a.currentTime;
-        const dur = isFinite(a.duration) && a.duration > 0 ? a.duration : durMs / 1000;
-        if (Math.abs(rawT - lastAudioT) > 0.0005) {
-          lastAudioT = rawT;
-          lastPerf = now;
-        }
-        const elapsed = Math.min(0.08, Math.max(0, (now - lastPerf) / 1000));
-        const smoothT = Math.min(dur || rawT, lastAudioT + elapsed);
-        const ms = Math.round(smoothT * 1000);
-        const ratio = dur > 0 ? smoothT / dur : 0;
-        paintProgress(ratio, ms);
-      }
-      rafRef.current = requestAnimationFrame(tick);
+      raf = requestAnimationFrame(tick);
     };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [playing, curSec, durSec]);
 
-    rafRef.current = requestAnimationFrame(tick);
-    return () => {
-      if (rafRef.current) {
-        cancelAnimationFrame(rafRef.current);
-        rafRef.current = null;
-      }
-    };
-  }, [playing, durMs, expanded]);
-
-  // Attach `/blob/{sha}` lazily on play/seek so scrolling chat never triggers SILK transcoding.
-  const ensureAudioSrc = (a: HTMLAudioElement): boolean => {
-    if (!attachment.blob_sha256) return false;
-    if (!a.getAttribute('src')) {
-      a.src = blobUrl(attachment.blob_sha256);
-      setSrcArmed(true);
+  useEffect(() => {
+    if (autoPlayFromMs != null && audioRef.current && src) {
+      audioRef.current.currentTime = autoPlayFromMs / 1000;
+      void audioRef.current.play().catch(() => {});
     }
-    return true;
-  };
+  }, [autoPlayFromMs, src]);
 
   const togglePlay = () => {
     const a = audioRef.current;
-    if (!a || !ensureAudioSrc(a)) return;
-    if (playing) a.pause();
-    else a.play().catch(() => {});
-  };
-
-  const seekToMs = (ms: number, autoPlay = false) => {
-    const a = audioRef.current;
-    const total =
-      (a && isFinite(a.duration) && a.duration > 0 ? Math.round(a.duration * 1000) : durMs) || 0;
-    const clamped = Math.max(0, total ? Math.min(total, ms) : ms);
-    const ratio = total > 0 ? clamped / total : 0;
-    lastSecRef.current = -1;
-    paintProgress(ratio, clamped);
-    if (a && ensureAudioSrc(a)) {
-      const targetSec = clamped / 1000;
-      if (a.readyState >= 1) {
-        pendingSeekSecRef.current = null;
-        a.currentTime = targetSec;
-      } else {
-        pendingSeekSecRef.current = targetSec;
-        if (!autoPlay) a.load();
-      }
-      if (autoPlay && !playing) a.play().catch(() => {});
+    if (!a || !src) return;
+    if (a.paused) {
+      void a.play().catch(() => {});
+    } else {
+      a.pause();
     }
   };
 
-  const seekFromClientX = (clientX: number) => {
-    const tr = trackRef.current;
+  const seekClientX = (clientX: number) => {
+    const stage = stageRef.current;
     const a = audioRef.current;
-    const total =
-      (a && isFinite(a.duration) && a.duration > 0 ? Math.round(a.duration * 1000) : durMs) || 0;
-    if (!tr || !total) return;
-    const rect = tr.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    seekToMs(Math.round(ratio * total), false);
+    if (!stage) return;
+    const r = stage.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width)));
+    const d = a && a.duration && isFinite(a.duration) ? a.duration : durSec;
+    paintRatio(ratio);
+    if (d > 0) {
+      const sec = ratio * d;
+      setCurSec(sec);
+      if (a) a.currentTime = sec;
+    }
   };
 
+  const playFromMs = (ms: number) => {
+    const a = audioRef.current;
+    if (!a || !src) return;
+    a.currentTime = Math.max(0, ms / 1000);
+    setCurSec(a.currentTime);
+    void a.play().catch(() => {});
+  };
+
+  const handleStageDown = (e: JSX.TargetedPointerEvent<HTMLDivElement>) => {
+    setDragging(true);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    seekClientX(e.clientX);
+  };
+
+  const handleStageMove = (e: JSX.TargetedPointerEvent<HTMLDivElement>) => {
+    if (dragging) seekClientX(e.clientX);
+  };
+
+  const handleStageUp = () => {
+    setDragging(false);
+  };
+
+  const curMs = curSec * 1000;
+
   return (
-    <div class={`vg-card ${playing ? 'playing' : ''}`}>
-      {attachment.blob_sha256 && (
+    <div class="vo">
+      {src && (
         <audio
           ref={audioRef}
-          src={srcArmed ? blobUrl(attachment.blob_sha256) : undefined}
-          preload="none"
+          src={src}
+          preload="metadata"
           onPlay={() => setPlaying(true)}
           onPause={() => setPlaying(false)}
           onEnded={() => {
             setPlaying(false);
-            setActiveSegIdx(-1);
-            lastSecRef.current = -1;
-            paintProgress(0, 0);
+            setCurSec(0);
+            paintRatio(0);
+          }}
+          onTimeUpdate={(e) => {
+            if (!dragging) setCurSec(e.currentTarget.currentTime);
           }}
           onLoadedMetadata={(e) => {
-            const a = e.currentTarget;
-            if (isFinite(a.duration)) {
-              setDurMs(Math.round(a.duration * 1000));
-            }
-            if (pendingSeekSecRef.current != null) {
-              a.currentTime = pendingSeekSecRef.current;
-              pendingSeekSecRef.current = null;
-            }
+            const d = e.currentTarget.duration;
+            if (d && isFinite(d)) setDurSec(d);
           }}
         />
       )}
 
-      <div class="vg-top-row">
-        <span class="vg-spacer" aria-hidden="true" />
-        <div class="vg-range-pill mono">
-          {playing && <span class="vg-live-dot" aria-hidden="true" />}
-          <span ref={timeTextRef} class="vg-time-cur">
-            0:00
-          </span>
-          <span class="subtle">/</span>
-          <span class="subtle">{fmtDuration(durMs)}</span>
-        </div>
-        {hasTranscript ? (
-          <button
-            type="button"
-            class="vg-tr-btn press"
-            aria-label={expanded ? '收起转写' : '展开转写'}
-            onClick={() => setExpanded((v) => !v)}
-          >
-            <span>转写</span>
-            {expanded ? (
-              <ChevronUp size={13} aria-hidden="true" />
-            ) : (
-              <ChevronDown size={13} aria-hidden="true" />
-            )}
-          </button>
-        ) : (
-          <span class="vg-spacer" aria-hidden="true" />
-        )}
-      </div>
-
-      <div
-        ref={trackRef}
-        class="vg-stage"
-        role="button"
-        tabIndex={0}
-        aria-label={playing ? '点击暂停语音，拖动调整进度' : '点击播放语音，拖动调整进度'}
-        title="点击播放 / 暂停，拖动滑块调整进度"
-        onKeyDown={(e) => {
-          if (e.key === ' ' || e.key === 'Enter') {
-            e.preventDefault();
-            togglePlay();
-          }
-        }}
-        onPointerDown={(e) => {
-          if (e.button !== 0 || !attachment.blob_sha256) return;
-          e.currentTarget.setPointerCapture(e.pointerId);
-          dragRef.current = { active: true, startX: e.clientX, moved: false };
-          setScrubbing(true);
-        }}
-        onPointerMove={(e) => {
-          const dg = dragRef.current;
-          if (!dg.active) return;
-          if (!dg.moved && Math.abs(e.clientX - dg.startX) > 5) {
-            dg.moved = true;
-          }
-          if (dg.moved) seekFromClientX(e.clientX);
-        }}
-        onPointerUp={(e) => {
-          const dg = dragRef.current;
-          if (!dg.active) return;
-          dg.active = false;
-          setScrubbing(false);
-          e.currentTarget.releasePointerCapture?.(e.pointerId);
-          if (!dg.moved) {
-            togglePlay();
-          }
-        }}
-        onPointerCancel={() => {
-          dragRef.current.active = false;
-          setScrubbing(false);
-        }}
-      >
-        <div ref={windowRef} class="vg-window" aria-hidden="true" />
-        <div class="vg-bars vg-bars-base" aria-hidden="true">
-          {WAVE_42.map((h, idx) => (
-            <span key={idx} class="vg-bar" style={{ height: `${h}%` }} />
-          ))}
-        </div>
-        <div ref={playedBarsRef} class="vg-bars vg-bars-played" aria-hidden="true">
-          {WAVE_42.map((h, idx) => (
-            <span key={idx} class="vg-bar played" style={{ height: `${h}%` }} />
-          ))}
-        </div>
-        <div ref={handleRef} class={`vg-handle ${scrubbing ? 'dragging' : ''}`} aria-hidden="true">
-          <span class="vg-needle" />
-          <span class="vg-crystal" />
-        </div>
-      </div>
-
-      {expanded && hasTranscript && (
-        <div class="voice-segs">
-          {segments.length > 0 ? (
-            segments.map((seg, idx) => {
-              const start = seg.start_ms ?? 0;
-              const active = playing && activeSegIdx === idx;
-              return (
-                <button
-                  key={idx}
-                  type="button"
-                  class={`voice-seg ${active ? 'active' : ''}`}
-                  onClick={() => seekToMs(start, true)}
-                >
-                  <span class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
-                    {fmtOffset(start)}
-                  </span>
-                  <span>{seg.text}</span>
-                </button>
-              );
-            })
+      <div class="row" style={{ gap: '10px' }}>
+        <button
+          type="button"
+          class="vo-b"
+          aria-label={playing ? '暂停语音' : '播放语音'}
+          disabled={!src}
+          onClick={togglePlay}
+        >
+          {playing ? (
+            <Pause size={14} fill="currentColor" strokeWidth={1.5} />
           ) : (
-            <div style={{ fontSize: 'var(--fs-meta)', color: 'var(--muted)' }}>
-              {attachment.transcript_text}
-            </div>
+            <Play size={14} fill="currentColor" strokeWidth={1.5} style={{ marginLeft: '1px' }} />
           )}
+        </button>
+
+        <div
+          ref={stageRef}
+          class="vg-stage"
+          role="slider"
+          aria-label="语音进度"
+          aria-valuemin={0}
+          aria-valuemax={Math.round(durSec)}
+          aria-valuenow={Math.round(curSec)}
+          onPointerDown={handleStageDown}
+          onPointerMove={handleStageMove}
+          onPointerUp={handleStageUp}
+          onPointerCancel={handleStageUp}
+        >
+          <div class="vg-bars vg-bars-base">
+            {bars.map((h, i) => (
+              <span key={i} class="vg-bar" style={{ height: `${h}%` }} />
+            ))}
+          </div>
+          <div ref={playedMaskRef} class="vg-bars vg-bars-played">
+            {bars.map((h, i) => (
+              <span key={i} class="vg-bar played" style={{ height: `${h}%` }} />
+            ))}
+          </div>
+          <div ref={handleRef} class="vg-handle">
+            <span class="vg-needle" />
+          </div>
         </div>
-      )}
+
+        <span class="micro mono" style={{ flexShrink: 0 }}>
+          {fmtDuration(playing || curSec > 0 ? curSec * 1000 : (durationMs ?? durSec * 1000))}
+        </span>
+      </div>
+
+      {segments.length > 0 ? (
+        <p class="vo-tr">
+          {segments.map((seg, i) => {
+            const start = seg.start_ms ?? 0;
+            const end = seg.end_ms ?? (segments[i + 1]?.start_ms ?? (durSec * 1000 || Infinity));
+            const isActive = playing && curMs >= start && curMs < end;
+            return (
+              <button
+                key={i}
+                type="button"
+                class={isActive ? 'p' : ''}
+                onClick={() => playFromMs(start)}
+              >
+                {seg.text}
+                {i < segments.length - 1 ? ' ' : ''}
+              </button>
+            );
+          })}
+        </p>
+      ) : transcriptText ? (
+        <p class="vo-tr">{transcriptText}</p>
+      ) : null}
     </div>
   );
 }

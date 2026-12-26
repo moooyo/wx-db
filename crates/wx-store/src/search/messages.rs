@@ -17,11 +17,142 @@ use crate::{
 };
 
 const SAME_IMAGE_CANDIDATE_CAP: usize = 2_048;
+const TAGGED_SEARCH_CANDIDATE_CAP: usize = 10_000;
 
 /// One-shot read-only message search (used by CLI).
 pub fn search_messages(db: &ArchiveDb, q: &MessageSearchQuery) -> Result<MessageSearchResponse> {
     let reader = SearchReader::open(db.paths(), &db.meta().archive_uid)?;
     reader.search_messages(db, q)
+}
+
+fn execute_tagged_message_search(
+    db: &ArchiveDb,
+    reader: &LexicalReadOnly,
+    q: &MessageSearchQuery,
+    tag: &str,
+) -> Result<MessageSearchResponse> {
+    let limit = if q.limit == 0 { 30 } else { q.limit };
+    let offset: usize = q
+        .cursor
+        .as_deref()
+        .and_then(|c| c.strip_prefix("t:").or(Some(c)))
+        .and_then(|c| c.parse::<usize>().ok())
+        .unwrap_or(0);
+
+    let mut tagged_ids = std::collections::HashSet::new();
+    {
+        let mut stmt = db
+            .conn()
+            .prepare("SELECT entity_id FROM entity_tags WHERE entity_kind = 'message' AND tag = ?1")?;
+        let mut rows = stmt.query([tag])?;
+        while let Some(r) = rows.next()? {
+            tagged_ids.insert(r.get::<_, i64>(0)?);
+        }
+    }
+    if tagged_ids.is_empty() {
+        return Ok(MessageSearchResponse {
+            total: 0,
+            facets: StructuredFacets::default(),
+            hits: Vec::new(),
+            next_cursor: None,
+            fallback: false,
+        });
+    }
+
+    let mut lex_q = Query {
+        text: q.text.clone(),
+        room: q.room.as_deref().map(stable_ord),
+        sender: q.sender.as_deref().map(stable_ord),
+        after: q.after,
+        before: q.before,
+        kind: q.kind.clone(),
+        has_image: q.has_image || q.same_image,
+        exclude: q.exclude.clone(),
+        limit: TAGGED_SEARCH_CANDIDATE_CAP,
+        relevance: q.relevance,
+        mode: q.mode,
+        fallback: false,
+    };
+    let mut used_fallback = false;
+    let res = {
+        let primary = reader.search_with_facets(&lex_q, FACET_NONE)?;
+        let primary_any = primary
+            .hits
+            .iter()
+            .any(|h| tagged_ids.contains(&(h.key as i64)));
+        if !primary_any && can_try_smart_fallback(lex_q.mode, &q.text) {
+            lex_q.fallback = true;
+            let fb = reader.search_with_facets(&lex_q, FACET_NONE)?;
+            if fb.hits.iter().any(|h| tagged_ids.contains(&(h.key as i64))) {
+                used_fallback = true;
+                fb
+            } else {
+                lex_q.fallback = false;
+                primary
+            }
+        } else {
+            primary
+        }
+    };
+
+    let matched_ids: Vec<i64> = res
+        .hits
+        .iter()
+        .map(|h| h.key as i64)
+        .filter(|id| tagged_ids.contains(id))
+        .collect();
+    let total = matched_ids.len();
+
+    let mut facets = StructuredFacets::default();
+    if !q.skip_facets && offset == 0 && !matched_ids.is_empty() {
+        for chunk in matched_ids.chunks(SQL_IN_CHUNK_SIZE) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT room_id, sender, sent_ts FROM messages WHERE id IN ({placeholders})"
+            );
+            let mut stmt = db.conn().prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+            while let Some(r) = rows.next()? {
+                let rid: String = r.get(0)?;
+                let snd: String = r.get(1)?;
+                let ts: i64 = r.get(2)?;
+                *facets.room.entry(rid).or_default() += 1;
+                *facets.sender.entry(snd).or_default() += 1;
+                if let Some(m) = lexical::unix_secs_to_month_string(ts) {
+                    *facets.month.entry(m).or_default() += 1;
+                }
+            }
+        }
+    }
+
+    if offset >= total {
+        return Ok(MessageSearchResponse {
+            total,
+            facets,
+            hits: Vec::new(),
+            next_cursor: None,
+            fallback: used_fallback,
+        });
+    }
+    let end = (offset + limit).min(total);
+    let page_ids = &matched_ids[offset..end];
+    let mut hits = hydrate_message_hits_by_ids(
+        db,
+        page_ids,
+        &q.text,
+        q.kind.as_deref(),
+        q.has_image,
+        q.mode,
+    )?;
+    populate_hit_blob_ref_counts(db, &mut hits);
+    let next_cursor = (end < total && !hits.is_empty()).then(|| format!("t:{end}"));
+    Ok(MessageSearchResponse {
+        total,
+        facets,
+        hits,
+        next_cursor,
+        fallback: used_fallback,
+    })
 }
 
 pub(super) fn execute_message_search(
@@ -41,6 +172,13 @@ pub(super) fn execute_message_search(
             q.kind.is_none() || q.kind.as_deref() == Some("ocr"),
             "--same-image applies only to OCR queries"
         );
+    }
+
+    if let Some(tag) = q.tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if q.text.trim().is_empty() {
+            return db.filter_messages(q);
+        }
+        return execute_tagged_message_search(db, reader, q, tag);
     }
 
     let has_filter = q.room.is_some()

@@ -8,6 +8,7 @@ pub(super) struct TransferParams {
     pub(super) direction: Option<String>,
     pub(super) after: Option<i64>,
     pub(super) before: Option<i64>,
+    pub(super) tz: Option<i32>,
     pub(super) q: Option<String>,
     pub(super) cursor: Option<usize>,
     pub(super) limit: Option<usize>,
@@ -136,13 +137,34 @@ pub(super) async fn api_transfers(
                 in_sum_cents: i64,
                 out_count: usize,
                 out_sum_cents: i64,
+                settled_in_sum_cents: i64,
+                settled_out_sum_cents: i64,
             }
+
+            #[derive(Default, Serialize)]
+            struct TransferMonthSummary {
+                in_count: usize,
+                out_count: usize,
+                total_count: usize,
+                in_sum_cents: i64,
+                out_sum_cents: i64,
+                settled_sum_cents: i64,
+            }
+
+            let tz_secs = (p.tz.unwrap_or(0).clamp(-840, 840) as i64) * 60;
+            let ts_to_month = |ts: i64| -> Option<String> {
+                crate::lexical::unix_secs_to_month_string(ts.saturating_add(tz_secs))
+            };
 
             let entries = st.cached_transfers(db)?;
             let mut total = 0usize;
             let mut in_count = 0usize;
             let mut out_count = 0usize;
+            let mut unsettled_count = 0usize;
+            let mut expired_count = 0usize;
             let mut by_currency: std::collections::BTreeMap<String, CurrencySummary> =
+                std::collections::BTreeMap::new();
+            let mut by_month: std::collections::BTreeMap<String, TransferMonthSummary> =
                 std::collections::BTreeMap::new();
             let mut items: Vec<WebTransferRow> = Vec::with_capacity(limit);
 
@@ -155,7 +177,37 @@ pub(super) async fn api_transfers(
                         continue;
                     }
                 }
+                if let Some(df) = dir_filter {
+                    if e.direction != df {
+                        continue;
+                    }
+                }
+                if !q_low.is_empty() && !e.search_haystack.contains(&q_low) {
+                    continue;
+                }
                 let ts = e.row.begin_ts.unwrap_or(0);
+                let is_settled = if e.row.kind == "red_envelope" {
+                    matches!(e.row.status_code, Some(2) | Some(3))
+                } else {
+                    matches!(e.row.status_code, Some(3) | None | Some(0))
+                };
+                if ts > 0 {
+                    if let Some(ym) = ts_to_month(ts) {
+                        let mb = by_month.entry(ym).or_default();
+                        mb.total_count += 1;
+                        let cents = e.amount_cents.unwrap_or(0);
+                        if e.direction == "in" {
+                            mb.in_count += 1;
+                            mb.in_sum_cents += cents;
+                        } else if e.direction == "out" {
+                            mb.out_count += 1;
+                            mb.out_sum_cents += cents;
+                        }
+                        if is_settled {
+                            mb.settled_sum_cents += cents;
+                        }
+                    }
+                }
                 if let Some(a) = p.after {
                     if ts < a {
                         continue;
@@ -166,25 +218,35 @@ pub(super) async fn api_transfers(
                         continue;
                     }
                 }
-                if let Some(df) = dir_filter {
-                    if e.direction != df {
-                        continue;
+
+                if e.row.kind == "red_envelope" {
+                    if e.row.status_code == Some(4) {
+                        expired_count += 1;
                     }
-                }
-                if !q_low.is_empty() && !e.search_haystack.contains(&q_low) {
-                    continue;
+                } else if e.row.status_code == Some(1) {
+                    unsettled_count += 1;
+                } else if e.row.status_code == Some(5) {
+                    expired_count += 1;
                 }
 
                 if e.direction == "in" {
                     in_count += 1;
                     let bucket = by_currency.entry(e.currency.clone()).or_default();
                     bucket.in_count += 1;
-                    bucket.in_sum_cents += e.amount_cents.unwrap_or(0);
+                    let c = e.amount_cents.unwrap_or(0);
+                    bucket.in_sum_cents += c;
+                    if is_settled {
+                        bucket.settled_in_sum_cents += c;
+                    }
                 } else if e.direction == "out" {
                     out_count += 1;
                     let bucket = by_currency.entry(e.currency.clone()).or_default();
                     bucket.out_count += 1;
-                    bucket.out_sum_cents += e.amount_cents.unwrap_or(0);
+                    let c = e.amount_cents.unwrap_or(0);
+                    bucket.out_sum_cents += c;
+                    if is_settled {
+                        bucket.settled_out_sum_cents += c;
+                    }
                 }
 
                 if total >= offset && items.len() < limit {
@@ -196,6 +258,8 @@ pub(super) async fn api_transfers(
             let cny = by_currency.get("CNY");
             let in_sum_cents = cny.map_or(0, |b| b.in_sum_cents);
             let out_sum_cents = cny.map_or(0, |b| b.out_sum_cents);
+            let settled_in_sum_cents = cny.map_or(0, |b| b.settled_in_sum_cents);
+            let settled_out_sum_cents = cny.map_or(0, |b| b.settled_out_sum_cents);
 
             let next_cursor = if offset + items.len() < total {
                 Some((offset + items.len()).to_string())
@@ -210,7 +274,12 @@ pub(super) async fn api_transfers(
                     "in_sum_cents": in_sum_cents,
                     "out_count": out_count,
                     "out_sum_cents": out_sum_cents,
+                    "settled_in_sum_cents": settled_in_sum_cents,
+                    "settled_out_sum_cents": settled_out_sum_cents,
+                    "unsettled_count": unsettled_count,
+                    "expired_count": expired_count,
                     "by_currency": by_currency,
+                    "by_month": by_month,
                 },
                 "next_cursor": next_cursor,
             }))
@@ -308,6 +377,7 @@ pub(super) async fn api_ledger_summary(
                     "refund_minor": summary.refund_minor,
                     "net_expense_minor": summary.net_expense_minor,
                     "matched_count": summary.matched_count,
+                    "by_month": summary.by_month,
                     "counts": {
                         "entries": summary.total_confirmed,
                         "transfers": transfers_count,
@@ -388,9 +458,33 @@ pub(super) async fn api_ledger_entries(
                 } else {
                     None
                 };
+                let month_facets = if offset == 0 {
+                    let mut mf: std::collections::BTreeMap<String, usize> =
+                        std::collections::BTreeMap::new();
+                    let all_for_q = report.filter_settlements_in_range(
+                        None,
+                        p.currency.as_deref(),
+                        p.q.as_deref(),
+                        None,
+                        None,
+                    );
+                    for s in all_for_q {
+                        if let Some(ts) = s.occurred_at {
+                            if let Some(m) =
+                                wx_ledger::unix_secs_to_month_with_offset(ts, s.source_tz_offset)
+                            {
+                                *mf.entry(m).or_default() += 1;
+                            }
+                        }
+                    }
+                    mf
+                } else {
+                    Default::default()
+                };
                 Ok(serde_json::json!({
                     "total": total,
                     "items": items,
+                    "month_facets": month_facets,
                     "next_cursor": next_cursor,
                 }))
             })();
@@ -404,7 +498,7 @@ pub(super) async fn api_ledger_entries(
     #[cfg(not(feature = "ledger"))]
     {
         let _ = (&st, &p);
-        Json(serde_json::json!({ "total": 0, "items": [], "next_cursor": null })).into_response()
+        Json(serde_json::json!({ "total": 0, "items": [], "month_facets": {}, "next_cursor": null })).into_response()
     }
 }
 
@@ -412,13 +506,80 @@ pub(super) async fn api_ledger_issues(State(st): State<Arc<WebState>>) -> Respon
     #[cfg(feature = "ledger")]
     {
         run_read(st, move |st, db| match st.cached_ledger_report(db) {
-            Ok(report) => Json(serde_json::json!({
-                "issues": report.issues,
-                "pending_refunds": report.pending_refund_allocations,
-                "match_candidates": report.match_candidates,
-                "parse_issues": report.parse_issues,
-            }))
-            .into_response(),
+            Ok(report) => {
+                let by_id: HashMap<&str, &wx_ledger::Settlement> = report
+                    .confirmed_settlements
+                    .iter()
+                    .map(|s| (s.id.as_str(), s))
+                    .collect();
+                let entry_ref_json = |s: &wx_ledger::Settlement| {
+                    let month = s.occurred_at.and_then(|ts| {
+                        wx_ledger::unix_secs_to_month_with_offset(ts, s.source_tz_offset)
+                    });
+                    serde_json::json!({
+                        "entry_id": s.id,
+                        "occurred_at": s.occurred_at,
+                        "month": month,
+                        "counterparty": s.counterparty,
+                        "amount_formatted": wx_ledger::format_minor_amount(s.amount.minor, s.amount.scale),
+                        "currency": s.amount.currency,
+                    })
+                };
+                let issues: Vec<serde_json::Value> = report
+                    .issues
+                    .iter()
+                    .map(|iss| {
+                        let mut v = serde_json::to_value(iss).unwrap_or_default();
+                        if let Some(s) = iss
+                            .settlement_ids
+                            .iter()
+                            .find_map(|id| by_id.get(id.as_str()).copied())
+                        {
+                            if let Some(obj) = v.as_object_mut() {
+                                obj.insert("entry_ref".to_string(), entry_ref_json(s));
+                            }
+                        }
+                        v
+                    })
+                    .collect();
+                let pending_refunds: Vec<serde_json::Value> = report
+                    .pending_refund_allocations
+                    .iter()
+                    .map(|pr| {
+                        let mut v = serde_json::to_value(pr).unwrap_or_default();
+                        if let Some(s) = by_id.get(pr.refund_settlement_id.as_str()).copied() {
+                            if let Some(obj) = v.as_object_mut() {
+                                obj.insert("entry_ref".to_string(), entry_ref_json(s));
+                            }
+                        }
+                        v
+                    })
+                    .collect();
+                let match_candidates: Vec<serde_json::Value> = report
+                    .match_candidates
+                    .iter()
+                    .map(|mc| {
+                        let mut v = serde_json::to_value(mc).unwrap_or_default();
+                        if let Some(s) = by_id
+                            .get(mc.right_settlement_id.as_str())
+                            .or_else(|| by_id.get(mc.left_settlement_id.as_str()))
+                            .copied()
+                        {
+                            if let Some(obj) = v.as_object_mut() {
+                                obj.insert("entry_ref".to_string(), entry_ref_json(s));
+                            }
+                        }
+                        v
+                    })
+                    .collect();
+                Json(serde_json::json!({
+                    "issues": issues,
+                    "pending_refunds": pending_refunds,
+                    "match_candidates": match_candidates,
+                    "parse_issues": report.parse_issues,
+                }))
+                .into_response()
+            }
             Err(e) => err_resp(e),
         })
         .await

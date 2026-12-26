@@ -1,31 +1,21 @@
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import {
-  ArrowUpRight,
-  BookOpen,
-  FileText,
-  MessageSquare,
-  Play,
-  Search,
-  X,
-} from 'lucide-preact';
+import { useEffect, useMemo, useState } from 'preact/hooks';
 import {
   apiJson,
   blobUrl,
-  extractUrlHost,
   fmtBytes,
+  fmtDate,
+  fmtDuration,
   fmtMonthKey,
-  fmtShortDate,
+  fmtMonthLabel,
   isPlayableVideo,
   navigate,
-  safeHttpUrl,
-  stripLinkCardPrefix,
+  qs,
 } from '../../lib/api';
 import { useQuery } from '../../lib/query';
 import { useInfiniteQuery } from '../../lib/useInfiniteQuery';
 import type {
   AnchorRect,
   LightboxMedia,
-  MediaSenderFilterValue,
   RoomMediaItem,
   RoomMediaPage,
   RoomMediaSendersPage,
@@ -34,631 +24,417 @@ import type {
 } from '../../lib/ui-types';
 import {
   Avatar,
-  EmptyState,
-  HighlightText,
   InfiniteScrollFooter,
   LoadingState,
   SegmentedControl,
-  SheenCard,
   type SegmentedItem,
 } from '../../components/Motion';
-import { Drawer } from '../../components/Overlays';
-import { MediaSenderFilter } from './MediaSenderFilter';
 
-export type InfoTabValue = 'members' | 'image' | 'video' | 'file' | 'link';
-
-export const INFO_TABSETS: Record<string, SegmentedItem<InfoTabValue>[]> = {
-  group: [
-    { value: 'members', label: '成员' },
-    { value: 'image', label: '图片' },
-    { value: 'video', label: '视频' },
-    { value: 'file', label: '文件' },
-  ],
-  person: [
-    { value: 'image', label: '图片' },
-    { value: 'video', label: '视频' },
-    { value: 'file', label: '文件' },
-    { value: 'link', label: '链接' },
-  ],
-  biz: [
-    { value: 'link', label: '文章' },
-    { value: 'image', label: '图片' },
-  ],
-  service: [
-    { value: 'file', label: '文件' },
-    { value: 'image', label: '图片' },
-    { value: 'video', label: '视频' },
-  ],
-};
-
-const MEDIA_PAGE_SIZE = 36;
+export type DrawerTab = 'members' | 'image' | 'video' | 'file' | 'link';
 
 export interface RoomMediaDrawerProps {
-  roomId: string;
-  activeRoom: RoomSummary | null;
-  activeKind: string;
-  loadingRooms: boolean;
-  infoOpen: boolean;
-  infoDrawerOpen: boolean;
-  infoTab: InfoTabValue;
-  onChangeTab: (tab: InfoTabValue) => void;
-  onCloseDrawer: () => void;
-  onOpenRoomAt: (roomId: string, msgId: number) => void;
-  onOpenProfile: (handle: string, rect: AnchorRect) => void;
+  room: RoomSummary;
+  open: boolean;
   onOpenLightbox: (media: LightboxMedia) => void;
+  onOpenProfile: (handle: string, rect: AnchorRect) => void;
+  onJumpToMessage: (msgId: number) => void;
 }
 
+const EMPTY_LABELS: Record<DrawerTab, string> = {
+  members: '暂无成员',
+  image: '暂无图片',
+  video: '暂无视频',
+  file: '暂无文件',
+  link: '暂无链接',
+};
+
 export function RoomMediaDrawer({
-  roomId,
-  activeRoom,
-  activeKind,
-  loadingRooms,
-  infoOpen,
-  infoDrawerOpen,
-  infoTab,
-  onChangeTab,
-  onCloseDrawer,
-  onOpenRoomAt,
-  onOpenProfile,
+  room,
+  open,
   onOpenLightbox,
+  onOpenProfile,
+  onJumpToMessage,
 }: RoomMediaDrawerProps) {
-  const [isCompactViewport, setIsCompactViewport] = useState(() =>
-    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-      ? window.matchMedia('(max-width: 1180px)').matches
-      : false
-  );
+  const isSolo = room.kind === 'biz' || room.kind === 'service';
+  const [tab, setTab] = useState<DrawerTab>(isSolo ? (room.kind === 'biz' ? 'link' : 'file') : 'members');
+  const [senderHandle, setSenderHandle] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
-    const mq = window.matchMedia('(max-width: 1180px)');
-    const onChange = (e: MediaQueryListEvent) => setIsCompactViewport(e.matches);
-    setIsCompactViewport(mq.matches);
-    mq.addEventListener('change', onChange);
-    return () => mq.removeEventListener('change', onChange);
-  }, []);
-
-  const infoTabs = INFO_TABSETS[activeKind] || INFO_TABSETS.person;
-  const showMobileDrawer = infoDrawerOpen;
-  const showDesktopPane = !isCompactViewport && infoOpen && !infoDrawerOpen;
-  const visible = showDesktopPane || showMobileDrawer;
-  const roomMetaReady = !(loadingRooms && !activeRoom);
-  const tabValid = infoTabs.some((t) => t.value === infoTab);
-
-  const [memberQ, setMemberQ] = useState('');
-  const [requestedSendersKey, setRequestedSendersKey] = useState<string | null>(null);
-  const [mediaSender, setMediaSender] = useState<MediaSenderFilterValue>({
-    mode: 'all',
-    handle: null,
-    name: null,
-    avatar: null,
-  });
-
-  const infoBodyRef = useRef<HTMLDivElement>(null);
-
-  // Reset per-room state when switching rooms.
-  useEffect(() => {
-    setMemberQ('');
-    setMediaSender({ mode: 'all', handle: null, name: null, avatar: null });
-  }, [roomId]);
-
-  const mediaSenderParam =
-    mediaSender.mode === 'self'
-      ? 'self'
-      : mediaSender.mode === 'other'
-        ? 'other'
-        : mediaSender.mode === 'handle' && mediaSender.handle
-          ? mediaSender.handle
-          : null;
-
-  const membersKey =
-    visible && roomMetaReady && tabValid && infoTab === 'members'
-      ? `/api/rooms/${encodeURIComponent(roomId)}/members`
-      : null;
-  const membersQuery = useQuery<RoomMemberRow[]>(
-    membersKey,
-    (signal) => apiJson<RoomMemberRow[]>(membersKey!, { signal }).catch(() => []),
-    { staleTimeMs: 60_000, enabled: Boolean(membersKey) }
-  );
-  const members = membersQuery.data ?? [];
-
-  const sendersKey =
-    visible && roomMetaReady && tabValid && infoTab !== 'members'
-      ? `/api/rooms/${encodeURIComponent(roomId)}/media/senders?kind=${infoTab}`
-      : null;
-  const loadSenders = sendersKey !== null && sendersKey === requestedSendersKey;
-  useEffect(() => {
-    setRequestedSendersKey(null);
-  }, [sendersKey]);
-
-  const sendersQuery = useQuery<RoomMediaSendersPage>(
-    loadSenders ? sendersKey : null,
-    (signal) => apiJson<RoomMediaSendersPage>(sendersKey!, { signal }),
+  // Fetch sender aggregates for all 4 media tabs (cached in WebState!) to dim empty tabs without shifting
+  const { data: imgSenders } = useQuery<RoomMediaSendersPage>(
+    `/api/rooms/${encodeURIComponent(room.room_id)}/media/senders?kind=image`,
+    (signal) =>
+      apiJson<RoomMediaSendersPage>(
+        `/api/rooms/${encodeURIComponent(room.room_id)}/media/senders?kind=image`,
+        { signal }
+      ),
     { staleTimeMs: 60_000 }
   );
-  const mediaSenders = loadSenders ? (sendersQuery.data?.senders ?? []) : [];
-
-  const firstMediaKey = useMemo(() => {
-    if (!visible || !roomMetaReady || !tabValid || infoTab === 'members') return null;
-    const p = new URLSearchParams({
-      kind: infoTab,
-      limit: String(MEDIA_PAGE_SIZE),
-      count: '0',
-    });
-    if (mediaSenderParam) p.set('sender', mediaSenderParam);
-    return `/api/rooms/${encodeURIComponent(roomId)}/media?${p.toString()}`;
-  }, [visible, roomMetaReady, tabValid, infoTab, roomId, mediaSenderParam]);
-
-  const mediaQuery = useInfiniteQuery<RoomMediaPage, RoomMediaItem>({
-    key: firstMediaKey,
-    enabled: Boolean(firstMediaKey),
-    fetchPage: (cursor, signal) => {
-      if (cursor == null) {
-        return apiJson<RoomMediaPage>(firstMediaKey!, { signal });
-      }
-      const p = new URLSearchParams({
-        kind: infoTab,
-        cursor,
-        limit: String(MEDIA_PAGE_SIZE),
-        count: '0',
-      });
-      if (mediaSenderParam) p.set('sender', mediaSenderParam);
-      return apiJson<RoomMediaPage>(
-        `/api/rooms/${encodeURIComponent(roomId)}/media?${p.toString()}`,
+  const { data: vidSenders } = useQuery<RoomMediaSendersPage>(
+    `/api/rooms/${encodeURIComponent(room.room_id)}/media/senders?kind=video`,
+    (signal) =>
+      apiJson<RoomMediaSendersPage>(
+        `/api/rooms/${encodeURIComponent(room.room_id)}/media/senders?kind=video`,
         { signal }
-      );
-    },
-    getItems: (page) => page?.items || [],
-    getNextCursor: (page) => page?.next_cursor || null,
-    getItemKey: (x) =>
-      `${x.message_id}:${x.blob_sha256 || x.thumb_sha256 || x.filename || x.link_title || ''}`,
-    staleTimeMs: 30_000,
+      ),
+    { staleTimeMs: 60_000 }
+  );
+  const { data: fileSenders } = useQuery<RoomMediaSendersPage>(
+    `/api/rooms/${encodeURIComponent(room.room_id)}/media/senders?kind=file`,
+    (signal) =>
+      apiJson<RoomMediaSendersPage>(
+        `/api/rooms/${encodeURIComponent(room.room_id)}/media/senders?kind=file`,
+        { signal }
+      ),
+    { staleTimeMs: 60_000 }
+  );
+  const { data: linkSenders } = useQuery<RoomMediaSendersPage>(
+    `/api/rooms/${encodeURIComponent(room.room_id)}/media/senders?kind=link`,
+    (signal) =>
+      apiJson<RoomMediaSendersPage>(
+        `/api/rooms/${encodeURIComponent(room.room_id)}/media/senders?kind=link`,
+        { signal }
+      ),
+    { staleTimeMs: 60_000 }
+  );
+
+  // Reset tab & sender filter when switching rooms
+  useEffect(() => {
+    setSenderHandle(null);
+    if (isSolo) {
+      if (room.kind === 'biz') setTab('link');
+      else setTab('file');
+    } else {
+      setTab('members');
+    }
+  }, [room.room_id, room.kind, isSolo]);
+
+  // For service rooms (e.g. File Transfer), automatically pick the first non-empty tab once counts arrive
+  useEffect(() => {
+    if (!isSolo || room.kind === 'biz') return;
+    if (tab !== 'members') return;
+    const order: Array<[DrawerTab, number]> = [
+      ['image', imgSenders?.total ?? 0],
+      ['video', vidSenders?.total ?? 0],
+      ['file', fileSenders?.total ?? 0],
+      ['link', linkSenders?.total ?? 0],
+    ];
+    const first = order.find(([, c]) => c > 0);
+    setTab(first ? first[0] : 'file');
+  }, [isSolo, room.kind, tab, imgSenders?.total, vidSenders?.total, fileSenders?.total, linkSenders?.total]);
+
+  const effectiveTab: DrawerTab = isSolo && tab === 'members' ? 'link' : tab;
+
+  const { data: members, loading: membersLoading } = useQuery<RoomMemberRow[]>(
+    effectiveTab === 'members' && !isSolo
+      ? `/api/rooms/${encodeURIComponent(room.room_id)}/members`
+      : null,
+    (signal) =>
+      apiJson<RoomMemberRow[]>(`/api/rooms/${encodeURIComponent(room.room_id)}/members`, {
+        signal,
+      }),
+    { staleTimeMs: 60_000, keepPreviousData: true }
+  );
+
+  const mediaQueryKey =
+    effectiveTab !== 'members'
+      ? `/api/rooms/${encodeURIComponent(room.room_id)}/media${qs({
+          kind: effectiveTab,
+          sender: senderHandle ?? undefined,
+          limit: 60,
+          count: 0,
+        })}`
+      : null;
+
+  const {
+    items: mediaItems,
+    loading: mediaLoading,
+    loadingMore: mediaLoadingMore,
+    hasMore: mediaHasMore,
+    nextCursor: mediaCursor,
+    moreError: mediaMoreError,
+    loadMore: loadMoreMedia,
+  } = useInfiniteQuery<RoomMediaPage, RoomMediaItem, string>({
+    key: mediaQueryKey,
+    enabled: Boolean(mediaQueryKey),
+    keepPreviousData: true,
+    fetchPage: (cursor, signal) =>
+      apiJson<RoomMediaPage>(
+        `/api/rooms/${encodeURIComponent(room.room_id)}/media${qs({
+          kind: effectiveTab,
+          sender: senderHandle ?? undefined,
+          cursor: cursor ?? undefined,
+          limit: 60,
+          count: 0,
+        })}`,
+        { signal }
+      ),
+    getItems: (p) => p.items || [],
+    getNextCursor: (p) => p.next_cursor,
+    getItemKey: (it) => `${it.message_id}:${it.blob_sha256 || it.thumb_sha256 || it.link_url || it.filename || ''}`,
   });
 
-  useEffect(() => {
-    if (firstMediaKey && infoBodyRef.current) infoBodyRef.current.scrollTop = 0;
-  }, [firstMediaKey]);
+  const activeSendersPage =
+    effectiveTab === 'image'
+      ? imgSenders
+      : effectiveTab === 'video'
+        ? vidSenders
+        : effectiveTab === 'file'
+          ? fileSenders
+          : effectiveTab === 'link'
+            ? linkSenders
+            : undefined;
 
-  const mediaItems = mediaQuery.items;
-  const mediaTotal =
-    typeof mediaQuery.lastPage?.total === 'number'
-      ? mediaQuery.lastPage.total
-      : typeof mediaQuery.firstPage?.total === 'number'
-        ? mediaQuery.firstPage.total
-        : null;
+  const senderStrip =
+    effectiveTab !== 'members' &&
+    room.kind !== 'biz' &&
+    activeSendersPage &&
+    activeSendersPage.senders.length > 1
+      ? activeSendersPage.senders
+      : null;
 
-  const filteredMembers = useMemo(() => {
-    const q = memberQ.trim().toLowerCase();
-    if (!q) return members;
-    return members.filter(
-      (m) =>
-        String(m.display_name || '').toLowerCase().includes(q) ||
-        String(m.room_nickname || '').toLowerCase().includes(q) ||
-        String(m.member_id || '').toLowerCase().includes(q)
-    );
-  }, [members, memberQ]);
-
-  const renderMemberSearchBar = () => (
-    <div class="media-filter-bar">
-      <div class="member-search-field">
-        <Search size={13} class="subtle" style={{ flexShrink: 0 }} aria-hidden="true" />
-        <input
-          type="text"
-          value={memberQ}
-          placeholder="搜索群成员、群昵称…"
-          aria-label="搜索群成员或群昵称"
-          onInput={(e) => setMemberQ(e.currentTarget.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape' && memberQ) {
-              e.stopPropagation();
-              setMemberQ('');
-            }
-          }}
-        />
-        {memberQ ? (
-          <button
-            type="button"
-            class="pc-clear"
-            aria-label="清空成员搜索"
-            onClick={() => setMemberQ('')}
-          >
-            <X size={12} aria-hidden="true" />
-          </button>
-        ) : (
-          members.length > 0 && (
-            <span class="member-search-cnt mono">{members.length.toLocaleString('en-US')}</span>
-          )
-        )}
-      </div>
-    </div>
+  const tabItems: SegmentedItem<DrawerTab>[] = useMemo(
+    () => [
+      { value: 'members', label: '成员', disabled: isSolo },
+      { value: 'image', label: '图片', dim: imgSenders != null && imgSenders.total === 0 },
+      { value: 'video', label: '视频', dim: vidSenders != null && vidSenders.total === 0 },
+      { value: 'file', label: '文件', dim: fileSenders != null && fileSenders.total === 0 },
+      { value: 'link', label: '链接', dim: linkSenders != null && linkSenders.total === 0 },
+    ],
+    [isSolo, imgSenders, vidSenders, fileSenders, linkSenders]
   );
 
-  const renderInfoBody = () => {
-    if (infoTab === 'members') {
-      if (membersQuery.loading && members.length === 0) return <LoadingState />;
-      if (members.length === 0) return <EmptyState text="暂无成员信息" />;
-      if (filteredMembers.length === 0) {
-        return (
-          <div class="media-empty-filtered">
-            <EmptyState text="无匹配成员" />
-            <button
-              type="button"
-              class="btn btn-secondary btn-sm press"
-              onClick={() => setMemberQ('')}
-            >
-              清空搜索
-            </button>
-          </div>
-        );
-      }
-      const qTrim = memberQ.trim();
-      return (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-          {qTrim && (
-            <div class="media-month-title" style={{ marginTop: '2px' }}>
-              <span>匹配结果</span>
-              <span class="media-total-count">
-                {filteredMembers.length.toLocaleString('en-US')} /{' '}
-                {members.length.toLocaleString('en-US')} 位
-              </span>
-            </div>
-          )}
-          {filteredMembers.map((m) => (
-            <button
-              key={m.member_id}
-              type="button"
-              class="room-item"
-              style={{ padding: '7px 8px' }}
-              onClick={(e) => onOpenProfile(m.member_id, e.currentTarget.getBoundingClientRect())}
-            >
-              <Avatar id={m.member_id} name={m.display_name} sha256={m.avatar_sha256} size={32} />
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <div class="truncate" style={{ fontWeight: 500, fontSize: 'var(--fs-small)' }}>
-                  <HighlightText text={m.display_name} query={qTrim} />
-                </div>
-                {m.room_nickname && m.room_nickname !== m.display_name && (
-                  <div class="subtle truncate" style={{ fontSize: 'var(--fs-micro)' }}>
-                    群昵称：
-                    <HighlightText text={m.room_nickname} query={qTrim} />
-                  </div>
-                )}
-              </div>
-              {m.is_owner && <span class="chip jade">群主</span>}
-            </button>
-          ))}
-        </div>
-      );
+  // Group images / videos by YYYY-MM
+  const monthlyGroups = useMemo(() => {
+    if (effectiveTab !== 'image' && effectiveTab !== 'video') return [];
+    const map = new Map<string, RoomMediaItem[]>();
+    for (const it of mediaItems) {
+      const ym = fmtMonthKey(it.sent_ts);
+      const list = map.get(ym);
+      if (list) list.push(it);
+      else map.set(ym, [it]);
     }
+    return Array.from(map.entries()).map(([ym, list]) => ({
+      ym,
+      label: fmtMonthLabel(ym),
+      items: list,
+    }));
+  }, [effectiveTab, mediaItems]);
 
-    if (mediaQuery.loading && mediaItems.length === 0) {
-      return <LoadingState />;
-    }
-
-    if (!mediaItems.length) {
-      if (mediaSender.mode !== 'all') {
-        const who =
-          mediaSender.mode === 'self'
-            ? '我'
-            : mediaSender.mode === 'other'
-              ? activeRoom?.title || '对方'
-              : mediaSender.name || mediaSender.handle || '该成员';
-        const tabLabel = infoTabs.find((t) => t.value === infoTab)?.label || '内容';
-        return (
-          <div class="media-empty-filtered">
-            <EmptyState text={`${who} 暂无${tabLabel}`} />
-            <button
-              type="button"
-              class="btn btn-secondary btn-sm press"
-              onClick={() =>
-                setMediaSender({ mode: 'all', handle: null, name: null, avatar: null })
-              }
-            >
-              显示全部
-            </button>
-          </div>
-        );
-      }
-      if (mediaQuery.error) {
-        return (
-          <div class="media-empty-filtered">
-            <EmptyState text="加载失败" />
-            <button
-              type="button"
-              class="btn btn-secondary btn-sm press"
-              onClick={() => void mediaQuery.refetch()}
-            >
-              重试
-            </button>
-          </div>
-        );
-      }
-      return <EmptyState text="暂无" />;
-    }
-
-    const allSenderTotal = mediaSenders.reduce((sum, s) => sum + (s.count || 0), 0);
-    const derivedSenderTotal =
-      mediaSenders.length > 0
-        ? mediaSender.mode === 'all'
-          ? allSenderTotal
-          : mediaSender.mode === 'self'
-            ? mediaSenders.filter((s) => s.is_self).reduce((sum, s) => sum + (s.count || 0), 0)
-            : mediaSender.mode === 'other'
-              ? mediaSenders.filter((s) => !s.is_self).reduce((sum, s) => sum + (s.count || 0), 0)
-              : mediaSenders
-                  .filter((s) => s.handle === mediaSender.handle)
-                  .reduce((sum, s) => sum + (s.count || 0), 0)
-        : null;
-    const effectiveTotal =
-      mediaTotal != null
-        ? mediaTotal
-        : derivedSenderTotal != null
-          ? derivedSenderTotal
-          : !mediaQuery.nextCursor
-            ? mediaItems.length
-            : null;
-    const countLabel =
-      effectiveTotal != null
-        ? mediaSender.mode !== 'all' && allSenderTotal > 0
-          ? `${effectiveTotal.toLocaleString('en-US')} / ${allSenderTotal.toLocaleString('en-US')} 项`
-          : `共 ${effectiveTotal.toLocaleString('en-US')} 项`
-        : '';
-
-    const groups: Array<{ month: string; list: RoomMediaItem[] }> = [];
-    let curM: string | null = null;
-    mediaItems.forEach((it) => {
-      const mk = fmtMonthKey(it.sent_ts);
-      if (mk !== curM) {
-        curM = mk;
-        groups.push({ month: mk, list: [] });
-      }
-      groups[groups.length - 1].list.push(it);
+  // Build Lightbox item list for current image/video view
+  const openMediaItem = (item: RoomMediaItem, rect: AnchorRect) => {
+    const isVid = effectiveTab === 'video';
+    const playable = isVid ? isPlayableVideo(item) : false;
+    const sha = isVid
+      ? playable
+        ? item.blob_sha256
+        : item.thumb_sha256 || item.blob_sha256
+      : item.blob_sha256 || item.thumb_sha256;
+    if (!sha) return;
+    onOpenLightbox({
+      sha256: sha,
+      thumbSha256: item.thumb_sha256,
+      kind: isVid ? 'video' : 'image',
+      coverOnly: isVid && !playable,
+      notice: isVid && !playable ? '视频没有存下来，只有封面' : undefined,
+      durationMs: item.duration_ms,
+      roomId: room.room_id,
+      messageId: item.message_id,
+      senderName: item.sender_name,
+      sentTs: item.sent_ts,
+      width: item.width,
+      height: item.height,
+      originRect: rect,
     });
-
-    return (
-      <div>
-        {groups.map((g, gIdx) => (
-          <div key={g.month}>
-            <div class="media-month-title">
-              <span>{g.month}</span>
-              {gIdx === 0 && countLabel && <span class="media-total-count">{countLabel}</span>}
-            </div>
-            {infoTab === 'image' || infoTab === 'video' ? (
-              <div class="media-grid">
-                {g.list.map((it, idx) => {
-                  const sha = it.thumb_sha256 || it.blob_sha256;
-                  const isVideoTab = infoTab === 'video';
-                  const playable = isVideoTab && isPlayableVideo(it);
-                  const openSha = isVideoTab
-                    ? playable
-                      ? it.blob_sha256
-                      : sha
-                    : it.blob_sha256 || sha;
-                  const senderLabel = it.outgoing ? '我' : it.sender_name;
-                  const titleText =
-                    isVideoTab && !playable
-                      ? `${senderLabel} · ${fmtShortDate(it.sent_ts)} · 仅封面（原视频未下载）`
-                      : `${senderLabel} · ${fmtShortDate(it.sent_ts)}`;
-                  return (
-                    <SheenCard
-                      key={`${it.message_id}-${sha || idx}`}
-                      className="media-thumb"
-                      title={titleText}
-                      onClick={() =>
-                        openSha &&
-                        onOpenLightbox(
-                          playable
-                            ? {
-                                sha256: openSha,
-                                kind: 'video',
-                                roomId,
-                                messageId: it.message_id,
-                              }
-                            : {
-                                sha256: openSha,
-                                kind: 'image',
-                                alt: isVideoTab ? '视频封面（原视频未下载）' : undefined,
-                                notice: isVideoTab ? '仅封面 · 原视频未下载' : undefined,
-                                roomId,
-                                messageId: it.message_id,
-                              }
-                        )
-                      }
-                    >
-                      {sha ? (
-                        <img src={blobUrl(sha, { thumb: 240 })} alt="" loading="lazy" />
-                      ) : (
-                        <div class="subtle" style={{ fontSize: '11px', padding: '8px' }}>
-                          缺失
-                        </div>
-                      )}
-                      {isVideoTab &&
-                        (playable ? (
-                          <span
-                            style={{
-                              position: 'absolute',
-                              right: '6px',
-                              bottom: '6px',
-                              width: '22px',
-                              height: '22px',
-                              borderRadius: '50%',
-                              background: 'rgba(17,17,16,.7)',
-                              color: '#fff',
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                            }}
-                          >
-                            <Play size={11} aria-hidden="true" />
-                          </span>
-                        ) : (
-                          <span class="media-thumb-badge">仅封面</span>
-                        ))}
-                    </SheenCard>
-                  );
-                })}
-              </div>
-            ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                {g.list.map((it, idx) => {
-                  const key = `${it.message_id}-${it.filename || it.link_title || idx}`;
-                  const isArticleLink = infoTab === 'link' && Boolean(it.article_id);
-                  const safeLinkUrl =
-                    infoTab === 'link' && !it.article_id ? safeHttpUrl(it.link_url) : null;
-                  const isExternalLink = Boolean(safeLinkUrl);
-                  const rawTitle = it.filename || stripLinkCardPrefix(it.link_title) || '链接';
-                  const displayTitle =
-                    infoTab === 'link' && !it.filename && rawTitle.includes(' — ')
-                      ? rawTitle.slice(0, rawTitle.indexOf(' — ')).trim() || rawTitle
-                      : rawTitle;
-                  const linkHint = isExternalLink
-                    ? it.link_source || extractUrlHost(safeLinkUrl)
-                    : infoTab === 'link'
-                      ? it.link_source || ''
-                      : '';
-                  const inner = (
-                    <>
-                      {infoTab === 'link' ? (
-                        <BookOpen size={16} style={{ flex: '0 0 auto' }} aria-hidden="true" />
-                      ) : (
-                        <FileText size={16} style={{ flex: '0 0 auto' }} aria-hidden="true" />
-                      )}
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        <div
-                          class="truncate"
-                          style={{ fontSize: 'var(--fs-small)', fontWeight: 500, color: 'var(--ink)' }}
-                        >
-                          {displayTitle}
-                        </div>
-                        <div class="mono subtle truncate" style={{ fontSize: 'var(--fs-micro)' }}>
-                          {it.size_bytes != null ? `${fmtBytes(it.size_bytes)} · ` : ''}
-                          {linkHint ? `${linkHint} · ` : ''}
-                          {it.outgoing ? '我' : it.sender_name}
-                        </div>
-                      </div>
-                      {isExternalLink && (
-                        <ArrowUpRight
-                          size={14}
-                          class="subtle"
-                          style={{ flex: '0 0 auto' }}
-                          aria-hidden="true"
-                        />
-                      )}
-                    </>
-                  );
-                  if (isExternalLink || isArticleLink) {
-                    return (
-                      <div key={key} class="info-link-row">
-                        {safeLinkUrl ? (
-                          <a
-                            href={safeLinkUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            title={safeLinkUrl}
-                            class="info-link-main"
-                          >
-                            {inner}
-                          </a>
-                        ) : (
-                          <button
-                            type="button"
-                            class="info-link-main"
-                            onClick={() => navigate(`/articles/${it.article_id}`)}
-                          >
-                            {inner}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          class="info-link-locate"
-                          title="定位到原消息"
-                          aria-label="定位到原消息"
-                          onClick={() => onOpenRoomAt(roomId, it.message_id)}
-                        >
-                          <MessageSquare size={14} aria-hidden="true" />
-                        </button>
-                      </div>
-                    );
-                  }
-                  return (
-                    <button
-                      key={key}
-                      type="button"
-                      class="room-item"
-                      style={{
-                        padding: '8px 10px',
-                        background: 'var(--card)',
-                        boxShadow: 'var(--ring-soft)',
-                      }}
-                      onClick={() => onOpenRoomAt(roomId, it.message_id)}
-                    >
-                      {inner}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        ))}
-
-        <InfiniteScrollFooter
-          compact
-          hasMore={mediaQuery.hasMore}
-          loading={mediaQuery.loadingMore}
-          error={Boolean(mediaQuery.moreError)}
-          cursor={mediaQuery.nextCursor}
-          onLoadMore={() => void mediaQuery.loadMore()}
-          endText={
-            mediaItems.length > 0
-              ? `已加载全部 ${(effectiveTotal ?? mediaItems.length).toLocaleString('en-US')} 项`
-              : ''
-          }
-        />
-      </div>
-    );
   };
 
-  const topBar = (
-    <>
-      <SegmentedControl
-        ariaLabel="会话信息"
-        value={infoTab}
-        onChange={onChangeTab}
-        items={infoTabs}
-      />
-      {infoTab === 'members' ? (
-        renderMemberSearchBar()
-      ) : (
-        <MediaSenderFilter
-          key={sendersKey ?? `${roomId}:${infoTab}`}
-          roomKind={activeKind}
-          roomTitle={activeRoom?.title}
-          value={mediaSender}
-          onChange={setMediaSender}
-          onOpen={() => setRequestedSendersKey(sendersKey)}
-          senders={mediaSenders}
-          loading={!loadSenders || (!sendersQuery.data && !sendersQuery.error)}
-          onRetry={sendersQuery.error ? () => void sendersQuery.refetch() : undefined}
-        />
-      )}
-    </>
-  );
-
   return (
-    <>
-      {showDesktopPane && (
-        <aside class="info-pane desktop-pane">
-          <div class="info-pane-top">{topBar}</div>
-          <div ref={infoBodyRef} class="info-pane-body">
-            {renderInfoBody()}
-          </div>
-        </aside>
+    <aside class={`sheet side ${open ? '' : 'off'}`} aria-label="会话资料">
+      <div class="side-h row two">
+        <div class="segw">
+          <SegmentedControl
+            items={tabItems}
+            value={effectiveTab}
+            onChange={(v) => {
+              setTab(v);
+              setSenderHandle(null);
+            }}
+            ariaLabel="资料类型"
+          />
+        </div>
+      </div>
+
+      {senderStrip && (
+        <div class={`strip ${senderHandle ? 'sel' : ''}`} role="group" aria-label="按发送人筛选">
+          {senderStrip.map((s) => {
+            const keyVal = s.is_self ? 'self' : s.handle;
+            const isOn = senderHandle === keyVal;
+            const label = `${s.display_name} ${s.count}`;
+            return (
+              <button
+                key={keyVal}
+                type="button"
+                class={isOn ? 'on' : ''}
+                aria-pressed={isOn}
+                aria-label={label}
+                title={label}
+                onClick={() => setSenderHandle(isOn ? null : keyVal)}
+              >
+                <Avatar id={s.handle} name={s.display_name} sha256={s.avatar_sha256} size={32} />
+              </button>
+            );
+          })}
+        </div>
       )}
 
-      {showMobileDrawer && (
-        <Drawer title={activeRoom?.title || '会话信息'} width={340} onClose={onCloseDrawer}>
-          <div class="info-drawer-top">{topBar}</div>
-          {renderInfoBody()}
-        </Drawer>
-      )}
-    </>
+      <div class="scr">
+        {effectiveTab === 'members' ? (
+          membersLoading && !members?.length ? (
+            <LoadingState text="载入成员…" />
+          ) : !members?.length ? (
+            <p class="empty">{EMPTY_LABELS.members}</p>
+          ) : (
+            members.map((m) => (
+              <button
+                key={m.member_id}
+                type="button"
+                class="pr"
+                onClick={(e) => onOpenProfile(m.member_id, e.currentTarget.getBoundingClientRect())}
+              >
+                <Avatar
+                  id={m.member_id}
+                  name={m.display_name}
+                  sha256={m.avatar_sha256}
+                  size={36}
+                />
+                <span class="grow">
+                  <span class="truncate" style={{ display: 'block', color: 'var(--ink)', lineHeight: 1.35 }}>
+                    {m.display_name}
+                  </span>
+                  {m.room_nickname && m.room_nickname !== m.display_name && (
+                    <span class="micro truncate" style={{ display: 'block', lineHeight: 1.35 }}>
+                      {m.room_nickname}
+                    </span>
+                  )}
+                </span>
+                {m.is_owner && <span class="chip">群主</span>}
+              </button>
+            ))
+          )
+        ) : mediaLoading && mediaItems.length === 0 ? (
+          <LoadingState text="正在载入…" />
+        ) : mediaItems.length === 0 ? (
+          <p class="empty">{EMPTY_LABELS[effectiveTab]}</p>
+        ) : effectiveTab === 'image' || effectiveTab === 'video' ? (
+          <>
+            {monthlyGroups.map((g) => (
+              <div key={g.ym}>
+                <p class="mt">
+                  <span>{g.label}</span>
+                  <span>{g.items.length}</span>
+                </p>
+                <div class="media-grid">
+                  {g.items.map((it) => {
+                    const thumbSha = it.thumb_sha256 || it.blob_sha256;
+                    const isVid = effectiveTab === 'video';
+                    const playable = isVid && isPlayableVideo(it);
+                    const badge = isVid
+                      ? playable
+                        ? it.duration_ms
+                          ? fmtDuration(it.duration_ms)
+                          : null
+                        : '仅封面'
+                      : null;
+                    return (
+                      <button
+                        key={`${it.message_id}:${thumbSha}`}
+                        type="button"
+                        class="media-thumb"
+                        data-thumb-sha={it.blob_sha256 || thumbSha || ''}
+                        aria-label={fmtDate(it.sent_ts)}
+                        onClick={(e) =>
+                          openMediaItem(it, e.currentTarget.getBoundingClientRect())
+                        }
+                      >
+                        {thumbSha && (
+                          <img
+                            src={blobUrl(thumbSha, { thumb: 240 })}
+                            alt=""
+                            loading="lazy"
+                          />
+                        )}
+                        {badge && <span class="media-thumb-badge">{badge}</span>}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+            <InfiniteScrollFooter
+              hasMore={mediaHasMore}
+              loading={mediaLoadingMore}
+              error={Boolean(mediaMoreError)}
+              cursor={mediaCursor}
+              onLoadMore={() => void loadMoreMedia()}
+              compact
+            />
+          </>
+        ) : (
+          <>
+            {mediaItems.map((it) => {
+              const title = it.filename || it.link_title || it.link_url || '未命名';
+              const ext =
+                effectiveTab === 'file'
+                  ? title.includes('.')
+                    ? (title.split('.').pop() || 'FILE').slice(0, 4).toUpperCase()
+                    : 'FILE'
+                  : 'LINK';
+              const subParts = [
+                room.kind === 'biz' ? '' : it.sender_name,
+                fmtDate(it.sent_ts),
+                it.size_bytes != null ? fmtBytes(it.size_bytes) : '',
+              ].filter(Boolean);
+              return (
+                <button
+                  key={`${it.message_id}:${title}`}
+                  type="button"
+                  class="pr"
+                  style={{ minHeight: '62px' }}
+                  title={it.article_id ? '阅读文章' : '定位到原消息'}
+                  onClick={() => {
+                    if (it.article_id) navigate(`/articles/${it.article_id}`);
+                    else onJumpToMessage(it.message_id);
+                  }}
+                >
+                  <span class="rm-file-badge">{ext}</span>
+                  <span class="grow">
+                    <span
+                      class="t2"
+                      style={{
+                        color: 'var(--ink)',
+                        lineHeight: 1.4,
+                        overflowWrap: 'anywhere',
+                      }}
+                    >
+                      {title}
+                    </span>
+                    <span class="micro truncate" style={{ display: 'block' }}>
+                      {subParts.join(' · ')}
+                    </span>
+                  </span>
+                </button>
+              );
+            })}
+            <InfiniteScrollFooter
+              hasMore={mediaHasMore}
+              loading={mediaLoadingMore}
+              error={Boolean(mediaMoreError)}
+              cursor={mediaCursor}
+              onLoadMore={() => void loadMoreMedia()}
+              compact
+            />
+          </>
+        )}
+      </div>
+    </aside>
   );
 }

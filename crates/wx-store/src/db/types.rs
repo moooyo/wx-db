@@ -304,6 +304,33 @@ pub struct MomentNotificationPage {
 
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct RoomCalendarResponse {
+    pub years: Vec<i32>,
+    pub months: BTreeMap<String, usize>,
+    pub days: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct MomentAuthorStat {
+    pub handle: String,
+    pub display_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avatar_sha256: Option<String>,
+    pub count: usize,
+    pub is_self: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct MomentStatsResponse {
+    pub years: Vec<i32>,
+    pub months: BTreeMap<String, usize>,
+    pub authors: Vec<MomentAuthorStat>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct RoomMemberRow {
     pub member_id: String,
     pub display_name: String,

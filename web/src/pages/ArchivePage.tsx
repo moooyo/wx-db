@@ -1,720 +1,658 @@
-import { useState } from 'preact/hooks';
+import { Fragment } from 'preact';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { ChevronRight } from 'lucide-preact';
 import {
-  ShieldCheck,
-  Cpu,
-  Smile,
-  UserPlus,
-  ListOrdered,
-  Search,
-  X,
-  LogOut,
-  ChevronRight,
-} from 'lucide-preact';
-import { apiJson, blobUrl, fmtFullDateTime, fmtShortDate, fmtTime, navigate } from '../lib/api';
+  apiJson,
+  apiPost,
+  blobUrl,
+  fmtDate,
+  fmtSyncTime,
+  navigate,
+  qs,
+} from '../lib/api';
+import { getPageState, savePageState } from '../lib/pageMemory';
 import { useQuery } from '../lib/query';
 import { useInfiniteQuery } from '../lib/useInfiniteQuery';
 import type {
-  AnchorRect,
   ArchiveStatusResponse,
   EmoticonPackageRow,
   EmoticonRow,
   FriendRequestRow,
-  LightboxMedia,
+  MaintenanceStatusResponse,
+  ShowToastFn,
   SolitaireRow,
 } from '../lib/ui-types';
 import {
   Avatar,
-  EmptyState,
   InfiniteScrollFooter,
   LoadingState,
-  Odometer,
   SegmentedControl,
 } from '../components/Motion';
 
-const SCENE_LABELS: Record<number, string> = {
-  1: 'QQ 号',
-  3: '搜索微信号',
-  6: '手机通讯录',
-  8: '群聊',
-  13: '手机通讯录',
-  14: '群聊',
-  15: '搜索手机号',
-  17: '名片分享',
-  18: '附近的人',
-  25: '漂流瓶',
-  29: '摇一摇',
-  30: '扫一扫',
-  48: '雷达加朋友',
-  65: '企业微信',
-  1000003: '搜索微信号',
-  1000014: '群聊',
-  1000015: '搜索手机号',
-  1000017: '名片分享',
-  1000030: '扫一扫',
-  1000065: '企业微信',
-};
-
-function formatFriendScene(scene: number | null | undefined): string | null {
-  if (scene == null || scene === 0) return null;
-  return SCENE_LABELS[scene] || `来源 #${scene}`;
+export interface ArchivePageProps {
+  tabParam: string | null;
+  showToast: ShowToastFn;
 }
 
-const EMOTICON_PAGE_SIZE = 48;
+type ArchiveTab = 'status' | 'stickers' | 'requests' | 'solitaire';
 
-export function ArchivePage({
-  onOpenLightbox,
-  onRequestLogout,
-}: {
-  onOpenLightbox?: (media: LightboxMedia) => void;
-  onRequestLogout?: (rect: AnchorRect) => void;
-}) {
-  const [tab, setTab] = useState<'emoticons' | 'requests' | 'solitaires'>('emoticons');
-  const [activePkg, setActivePkg] = useState('');
-  const [reqDir, setReqDir] = useState<'all' | 'in' | 'out'>('all');
-  const [reqQ, setReqQ] = useState('');
+interface ArchiveMemState {
+  tab: ArchiveTab;
+  pack: string;
+  dir: 'all' | 'in' | 'out';
+}
 
-  const statusQuery = useQuery<ArchiveStatusResponse>(
-    '/api/status',
+const VALID_TABS: ArchiveTab[] = ['status', 'stickers', 'requests', 'solitaire'];
+
+function parseTab(raw: string | null): ArchiveTab | null {
+  if (!raw) return null;
+  if (raw === 'jobs') return 'status';
+  return VALID_TABS.includes(raw as ArchiveTab) ? (raw as ArchiveTab) : null;
+}
+
+function sceneLabel(scene: number | null): string {
+  switch (scene) {
+    case 1:
+      return '微信号搜索';
+    case 3:
+      return '手机号';
+    case 6:
+      return '名片分享';
+    case 14:
+      return '群聊';
+    case 15:
+      return '手机号';
+    case 17:
+      return '名片分享';
+    case 30:
+      return '扫一扫';
+    default:
+      return '';
+  }
+}
+
+function parseSolitaireLines(content: string): string[] {
+  return content
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((l) => l.replace(/^\d+[.、)\s]+/, '').trim())
+    .filter(Boolean);
+}
+
+export function ArchivePage({ tabParam, showToast }: ArchivePageProps) {
+  const scrRef = useRef<HTMLDivElement>(null);
+  const mem = !tabParam ? getPageState<ArchiveMemState>('archive:state') : undefined;
+
+  const [tab, setTab] = useState<ArchiveTab>(parseTab(tabParam) ?? mem?.tab ?? 'status');
+  const [pack, setPack] = useState<string>(mem?.pack ?? 'all');
+  const [dir, setDir] = useState<'all' | 'in' | 'out'>(mem?.dir ?? 'all');
+  const [justDone, setJustDone] = useState<Record<string, boolean>>({});
+  const [runningTick, setRunningTick] = useState<Record<string, number>>({});
+  const prevRunningRef = useRef<Record<string, boolean>>({});
+
+  useEffect(() => {
+    const parsed = parseTab(tabParam);
+    if (parsed) setTab(parsed);
+  }, [tabParam]);
+
+  useEffect(() => {
+    savePageState<ArchiveMemState>('archive:state', { tab, pack, dir });
+  }, [tab, pack, dir]);
+
+  // Status & maintenance jobs
+  const { data: status, refetch: refetchStatus } = useQuery<ArchiveStatusResponse>(
+    tab === 'status' ? '/api/status' : null,
     (signal) => apiJson<ArchiveStatusResponse>('/api/status', { signal }),
-    { staleTimeMs: 30_000 }
+    { staleTimeMs: 15_000 }
   );
 
-  const packagesQuery = useQuery<EmoticonPackageRow[]>(
-    '/api/emoticons/packages',
-    (signal) => apiJson<EmoticonPackageRow[]>('/api/emoticons/packages', { signal }).catch(() => []),
+  const { data: maint, refetch: refetchJobs } = useQuery<MaintenanceStatusResponse>(
+    tab === 'status' ? '/api/admin/maintenance/status' : null,
+    (signal) => apiJson<MaintenanceStatusResponse>('/api/admin/maintenance/status', { signal }),
+    { staleTimeMs: 4_000 }
+  );
+
+  const jobs = maint?.jobs || {};
+
+  const hasRunningJob = useMemo(
+    () => Object.values(jobs).some((j) => j.running),
+    [jobs]
+  );
+
+  useEffect(() => {
+    const prev = prevRunningRef.current;
+    const labels: Record<string, string> = {
+      verify: '校验完整性',
+      'flush-index': '更新检索索引',
+      rebuild: '重建检索索引',
+      'fetch-articles': '抓取文章',
+      'fetch-emoticons': '下载表情原图',
+      enrich: '识别图片与语音',
+    };
+    const next: Record<string, boolean> = {};
+    for (const [k, j] of Object.entries(jobs)) {
+      next[k] = j.running;
+      if (prev[k] && !j.running) {
+        if (j.last_error) {
+          showToast(`${labels[k] || k}失败`, 'error');
+        } else {
+          setJustDone((d) => ({ ...d, [k]: true }));
+          showToast(`${labels[k] || k}已完成`);
+          refetchStatus();
+        }
+      }
+    }
+    prevRunningRef.current = next;
+  }, [jobs, showToast, refetchStatus]);
+
+  useEffect(() => {
+    if (tab !== 'status' || !hasRunningJob) return;
+    const iv = window.setInterval(() => {
+      setRunningTick((prev) => {
+        const out: Record<string, number> = {};
+        for (const [k, j] of Object.entries(jobs)) {
+          if (j.running) out[k] = Math.min(92, (prev[k] || 18) + 9);
+        }
+        return out;
+      });
+      refetchJobs();
+    }, 2000);
+    return () => window.clearInterval(iv);
+  }, [tab, hasRunningJob, jobs, refetchJobs]);
+
+  const startJob = useCallback(
+    async (jobKey: string, label: string) => {
+      try {
+        await apiPost(`/api/admin/maintenance/${encodeURIComponent(jobKey)}?async=1`);
+        prevRunningRef.current[jobKey] = true;
+        setRunningTick((prev) => ({ ...prev, [jobKey]: 15 }));
+        refetchJobs();
+      } catch {
+        showToast(`${label}启动失败`, 'error');
+      }
+    },
+    [refetchJobs, showToast]
+  );
+
+  // Stickers tab: packages + paginated emoticons
+  const { data: packages } = useQuery<EmoticonPackageRow[]>(
+    tab === 'stickers' ? '/api/emoticons/packages' : null,
+    (signal) => apiJson<EmoticonPackageRow[]>('/api/emoticons/packages', { signal }),
     { staleTimeMs: 60_000 }
   );
 
-  const firstEmoticonsUrl = activePkg
-    ? `/api/emoticons?package_id=${encodeURIComponent(activePkg)}&limit=${EMOTICON_PAGE_SIZE}`
-    : `/api/emoticons?limit=${EMOTICON_PAGE_SIZE}`;
+  const stickersKey =
+    tab === 'stickers'
+      ? `/api/emoticons${qs({ package_id: pack === 'all' ? undefined : pack, limit: 120 })}`
+      : null;
 
-  const emoticonsQuery = useInfiniteQuery<EmoticonRow[], EmoticonRow, number>({
-    key: firstEmoticonsUrl,
-    fetchPage: (offset, signal) => {
-      if (offset == null) {
-        return apiJson<EmoticonRow[]>(firstEmoticonsUrl, { signal }).catch(() => []);
-      }
-      const p = new URLSearchParams({
-        limit: String(EMOTICON_PAGE_SIZE),
-        offset: String(offset),
-      });
-      if (activePkg) p.set('package_id', activePkg);
-      return apiJson<EmoticonRow[]>(`/api/emoticons?${p.toString()}`, { signal });
+  const stickersFeed = useInfiniteQuery<EmoticonRow[], EmoticonRow, number>({
+    key: stickersKey,
+    enabled: Boolean(stickersKey),
+    keepPreviousData: true,
+    fetchPage: (offset, signal) =>
+      apiJson<EmoticonRow[]>(
+        `/api/emoticons${qs({
+          package_id: pack === 'all' ? undefined : pack,
+          offset: offset ?? 0,
+          limit: 120,
+        })}`,
+        { signal }
+      ),
+    getItems: (p) => (Array.isArray(p) ? p : []),
+    getNextCursor: (p, allItems) => {
+      if (!Array.isArray(p) || p.length < 120) return null;
+      return allItems.length;
     },
-    getItems: (page) => page || [],
-    getNextCursor: (page, all) => (page && page.length >= EMOTICON_PAGE_SIZE ? all.length : null),
-    getItemKey: (x) => x.id ?? x.md5 ?? x.blob_sha256 ?? '',
-    staleTimeMs: 60_000,
+    getItemKey: (s) => s.md5,
   });
 
-  const activeEmoticons = emoticonsQuery.items;
-  const emoticonsPending = emoticonsQuery.loading;
-
-  const requestsQuery = useQuery<FriendRequestRow[]>(
-    tab === 'requests' ? '/api/friend-requests?limit=500' : null,
-    (signal) =>
-      apiJson<FriendRequestRow[]>('/api/friend-requests?limit=500', { signal }).catch(() => []),
-    { staleTimeMs: 60_000, enabled: tab === 'requests' }
+  // Friend requests tab
+  const reqsUrl =
+    tab === 'requests'
+      ? `/api/friend-requests${qs({
+          direction: dir === 'all' ? undefined : dir,
+          limit: 500,
+        })}`
+      : null;
+  const { data: reqs, loading: reqsLoading } = useQuery<FriendRequestRow[]>(
+    reqsUrl,
+    (signal) => apiJson<FriendRequestRow[]>(reqsUrl!, { signal }),
+    { staleTimeMs: 30_000, keepPreviousData: true }
   );
 
-  const solitairesQuery = useQuery<SolitaireRow[]>(
-    tab === 'solitaires' ? '/api/solitaires' : null,
-    (signal) => apiJson<SolitaireRow[]>('/api/solitaires', { signal }).catch(() => []),
-    { staleTimeMs: 60_000, enabled: tab === 'solitaires' }
+  // Solitaire tab
+  const { data: solitaires, loading: solLoading } = useQuery<SolitaireRow[]>(
+    tab === 'solitaire' ? '/api/solitaires?limit=100' : null,
+    (signal) => apiJson<SolitaireRow[]>('/api/solitaires?limit=100', { signal }),
+    { staleTimeMs: 30_000 }
   );
 
-  const status = statusQuery.data;
-  const packages = packagesQuery.data ?? [];
-  const requests = requestsQuery.data ?? null;
-  const solitaires = solitairesQuery.data ?? null;
+  const stickerPacks = useMemo(() => {
+    const items = [{ value: 'all', label: '全部' }];
+    (packages || []).slice(0, 4).forEach((p, idx) => {
+      items.push({
+        value: p.package_id,
+        label: p.name || (p.package_id === 'custom' ? '自己做的' : `表情组 ${idx + 1}`),
+      });
+    });
+    return items;
+  }, [packages]);
 
-  if (statusQuery.error && !status) {
-    return (
-      <div class="page-scroll">
-        <div class="page-inner">
-          <div class="card">
-            <EmptyState
-              text={`加载档案状态失败：${statusQuery.error.message || '请稍后重试'}`}
-              action={
-                <button
-                  type="button"
-                  class="btn btn-secondary btn-sm press"
-                  onClick={() => void statusQuery.refetch()}
-                >
-                  重试
-                </button>
-              }
-            />
-          </div>
-        </div>
-      </div>
+  const copySticker = async (s: EmoticonRow) => {
+    if (!s.blob_sha256) return;
+    const url = new URL(blobUrl(s.blob_sha256), window.location.origin).toString();
+    try {
+      await navigator.clipboard.writeText(url);
+      showToast('已复制');
+    } catch {
+      showToast('已选中表情');
+    }
+  };
+
+  const maintenanceJobs = useMemo(() => {
+    const artTodo = status?.articles_pending || 0;
+    const enrConfigured = status?.enrich?.configured ?? false;
+    const ocrRemain = Math.max(0, (status?.enrich?.ocr_total || 0) - (status?.enrich?.ocr_done || 0));
+    const voiceRemain = Math.max(
+      0,
+      (status?.enrich?.voice_total || 0) - (status?.enrich?.voice_done || 0)
     );
-  }
+    const enrRemain = ocrRemain + voiceRemain;
 
-  if (statusQuery.loading || !status) {
-    return (
-      <div class="page-scroll">
-        <div class="page-inner">
-          <LoadingState />
-        </div>
-      </div>
-    );
-  }
+    const defs: Array<{
+      key: string;
+      name: string;
+      idleText: string;
+      warn?: boolean;
+      disabled?: boolean;
+    }> = [
+      {
+        key: 'verify',
+        name: '校验完整性',
+        idleText: status?.last_verify_ms
+          ? `${fmtSyncTime(status.last_verify_ms)} 通过`
+          : jobs.verify?.last_run_ms
+            ? `${fmtSyncTime(jobs.verify.last_run_ms)} 通过`
+            : '未运行',
+      },
+      {
+        key: 'flush-index',
+        name: '更新检索索引',
+        idleText: status?.index_dirty
+          ? `${status.index_dirty} 条待更新`
+          : status?.last_ingest_ms
+            ? fmtSyncTime(status.last_ingest_ms)
+            : '就绪',
+        warn: Boolean(status?.index_dirty && status.index_dirty > 0),
+      },
+      {
+        key: 'rebuild',
+        name: '重建检索索引',
+        idleText: jobs.rebuild?.last_run_ms
+          ? fmtDate(Math.floor(jobs.rebuild.last_run_ms / 1000))
+          : '就绪',
+      },
+      {
+        key: 'fetch-articles',
+        name: '抓取文章',
+        idleText: artTodo > 0 ? `${artTodo} 篇待处理` : '全部完成',
+        warn: artTodo > 0,
+      },
+      {
+        key: 'fetch-emoticons',
+        name: '下载表情原图',
+        idleText: jobs['fetch-emoticons']?.last_run_ms
+          ? fmtDate(Math.floor(jobs['fetch-emoticons'].last_run_ms / 1000))
+          : '就绪',
+      },
+      {
+        key: 'enrich',
+        name: '识别图片与语音',
+        idleText: !enrConfigured
+          ? '未配置'
+          : enrRemain > 0
+            ? `余 ${enrRemain.toLocaleString('en-US')} 项`
+            : '全部完成',
+        warn: enrConfigured && enrRemain > 0,
+        disabled: !enrConfigured,
+      },
+    ];
 
-  const syncTime = status.last_ingest_ms
-    ? fmtTime(Math.floor(status.last_ingest_ms / 1000))
-    : status.last_message_ts
-      ? fmtTime(status.last_message_ts)
-      : '—';
-  const idx = status.index || { state: 'ready', dirty_count: status.index_dirty || 0 };
-  const enr = status.enrich || {};
-  const pct = (done: number, total: number) =>
-    total > 0 ? `${Math.round((done / total) * 100)}%` : '0%';
+    return defs.map((d) => {
+      const live = jobs[d.key];
+      const running = Boolean(live?.running);
+      const pct = running ? runningTick[d.key] || 24 : 0;
+      const st = justDone[d.key] ? '刚刚完成' : d.idleText;
+      return {
+        ...d,
+        running,
+        pct,
+        st,
+        warnStyle: d.warn && !justDone[d.key] ? { color: 'var(--warn-ink)' } : undefined,
+      };
+    });
+  }, [status, jobs, justDone, runningTick]);
+
+  const contentRows = useMemo(() => {
+    const fmt = (n: number | undefined) => (n != null ? n.toLocaleString('en-US') : '—');
+    return [
+      { label: '消息', value: fmt(status?.messages), route: '/chat' },
+      { label: '图片、视频与文件', value: fmt(status?.blobs_present), route: '/chat' },
+      { label: '联系人与群', value: fmt(status?.contacts), route: '/chat' },
+      { label: '朋友圈', value: fmt(status?.moments), route: '/moments' },
+      { label: '文章', value: fmt(status?.articles_total), route: '/articles' },
+    ];
+  }, [status]);
+
+  const ocrDone = status?.enrich?.ocr_done || 0;
+  const ocrTotal = status?.enrich?.ocr_total || 0;
+  const voiceDone = status?.enrich?.voice_done || 0;
+  const voiceTotal = status?.enrich?.voice_total || 0;
 
   return (
-    <div class="page-scroll">
-      <div class="page-inner">
-        <div class="page-head">
-          <div>
-            <h1 class="page-title">档案状态</h1>
-            <div class="mono subtle" style={{ fontSize: 'var(--fs-meta)', marginTop: '6px' }}>
-              账号 {status.account} · UID {status.archive_uid.slice(0, 8)}
-            </div>
-          </div>
-          <div
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '10px',
-              fontSize: 'var(--fs-meta)',
-              flexWrap: 'wrap',
-            }}
-          >
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
-              <span class="pulse" aria-hidden="true" />
-              <span class="mono subtle">已同步 {syncTime}</span>
-            </span>
-            {onRequestLogout && (
-              <button
-                type="button"
-                class="btn btn-secondary btn-sm press archive-mobile-logout"
-                onClick={(e) => onRequestLogout(e.currentTarget.getBoundingClientRect())}
-              >
-                <LogOut size={13} aria-hidden="true" />
-                退出登录
-              </button>
-            )}
-          </div>
-        </div>
-
-        <div class="stat-grid">
-          <div class="stat-card">
-            <div class="stat-k">消息</div>
-            <div class="stat-v">
-              <Odometer value={status.messages} />
-            </div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-k">联系人与群</div>
-            <div class="stat-v">
-              <Odometer value={status.contacts} />
-            </div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-k">媒体文件</div>
-            <div class="stat-v">
-              <Odometer value={status.blobs_present} />
-            </div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-k">朋友圈</div>
-            <div class="stat-v">
-              <Odometer value={status.moments} />
-            </div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-k">文章</div>
-            <div class="stat-v">
-              <Odometer value={status.articles_total} />
-            </div>
-          </div>
-        </div>
-
-        <div class="card-grid-2" style={{ marginBottom: '26px' }}>
-          <section class="card" style={{ padding: '20px 22px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '14px' }}>
-              <ShieldCheck size={17} aria-hidden="true" />
-              <strong style={{ fontSize: 'var(--fs-h2)', color: 'var(--ink)' }}>校验与备份</strong>
-            </div>
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: '110px 1fr',
-                gap: '10px',
-                fontSize: 'var(--fs-small)',
-              }}
-            >
-              <span class="subtle">完整性校验</span>
-              <span>
-                {status.last_verify_ms ? (
-                  <span class="mono">
-                    {fmtFullDateTime(Math.floor(status.last_verify_ms / 1000))}
-                  </span>
-                ) : (
-                  <span class="chip warn">尚未校验</span>
-                )}
-              </span>
-              <span class="subtle">最近备份</span>
-              <span>
-                {status.last_backup_ms ? (
-                  <span class="mono">
-                    {fmtFullDateTime(Math.floor(status.last_backup_ms / 1000))}
-                  </span>
-                ) : (
-                  <span class="chip warn">尚未备份</span>
-                )}
-              </span>
-              <span class="subtle">文件健康</span>
-              <span class="mono">
-                损坏 {(status.corrupt_blobs || 0).toLocaleString('en-US')} · 缺失{' '}
-                {(status.blobs_missing || 0).toLocaleString('en-US')} · 已清除{' '}
-                {(status.blobs_purged || 0).toLocaleString('en-US')}
-              </span>
-              <span class="subtle">检索索引</span>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
-                <span
-                  class={`chip ${
-                    idx.state === 'ready' ? 'jade' : idx.state === 'dirty' ? 'warn' : 'danger'
-                  }`}
-                >
-                  {idx.state === 'ready' ? '就绪' : idx.state === 'dirty' ? '待同步' : '未就绪'}
-                </span>
-                <span class="mono subtle">
-                  待同步 {(idx.dirty_count || 0).toLocaleString('en-US')}
-                </span>
-              </span>
-            </div>
-          </section>
-
-          <section class="card" style={{ padding: '20px 22px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '14px' }}>
-              <Cpu size={17} aria-hidden="true" />
-              <strong style={{ fontSize: 'var(--fs-h2)', color: 'var(--ink)' }}>
-                本地增强覆盖
-              </strong>
-            </div>
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: '110px 1fr',
-                gap: '10px',
-                fontSize: 'var(--fs-small)',
-              }}
-            >
-              <span class="subtle">图片文字 OCR</span>
-              <span class="mono">
-                {(enr.ocr_done ?? 0).toLocaleString('en-US')} /{' '}
-                {(enr.ocr_total ?? 0).toLocaleString('en-US')}{' '}
-                <span class="chip">{pct(enr.ocr_done || 0, enr.ocr_total || 0)}</span>
-              </span>
-              <span class="subtle">语音转写</span>
-              <span class="mono">
-                {(enr.voice_done ?? 0).toLocaleString('en-US')} /{' '}
-                {(enr.voice_total ?? 0).toLocaleString('en-US')}{' '}
-                <span class="chip">{pct(enr.voice_done || 0, enr.voice_total || 0)}</span>
-              </span>
-              <span class="subtle">离线转码</span>
-              <span style={{ display: 'inline-flex', gap: '6px', flexWrap: 'wrap' }}>
-                <span class={`chip ${enr.ffmpeg_available ? 'jade' : 'warn'}`}>
-                  ffmpeg {enr.ffmpeg_available ? '就绪' : '未安装'}
-                </span>
-                <span class={`chip ${enr.silk_decoder_available ? 'jade' : 'warn'}`}>
-                  SILK {enr.silk_decoder_available ? '就绪' : '未安装'}
-                </span>
-              </span>
-              <span class="subtle">文章待处理</span>
-              <span>
-                {(status.articles_pending || 0) > 0 ? (
-                  <button
-                    type="button"
-                    class="chip warn press"
-                    style={{ border: 0, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '3px' }}
-                    onClick={() => navigate('/articles?state=todo')}
-                  >
-                    <span class="mono">{(status.articles_pending || 0).toLocaleString('en-US')}</span> 篇
-                    <ChevronRight size={12} aria-hidden="true" />
-                  </button>
-                ) : (
-                  <span class="mono">0 篇</span>
-                )}
-              </span>
-            </div>
-          </section>
-        </div>
-
-        <div style={{ marginBottom: '16px', maxWidth: '420px' }}>
-          <SegmentedControl
-            ariaLabel="档案附属记录"
-            value={tab}
-            onChange={setTab}
-            items={[
-              {
-                value: 'emoticons',
-                label: '表情',
-                count: status.emoticons ?? activeEmoticons.length,
-              },
-              {
-                value: 'requests',
-                label: '好友验证',
-                count: status.friend_requests ?? requests?.length ?? 0,
-              },
-              {
-                value: 'solitaires',
-                label: '群接龙',
-                count: status.solitaires ?? solitaires?.length ?? 0,
-              },
-            ]}
-          />
-        </div>
-
-        {tab === 'emoticons' && (
-          <div class="card" style={{ padding: '18px 20px' }}>
-            {packages.length > 0 && (
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginBottom: '14px' }}>
-                <button
-                  type="button"
-                  class={`btn btn-sm ${activePkg === '' ? 'btn-primary' : 'btn-secondary'}`}
-                  onClick={() => setActivePkg('')}
-                >
-                  全部
-                </button>
-                {packages.map((p) => (
-                  <button
-                    key={p.package_id}
-                    type="button"
-                    class={`btn btn-sm ${activePkg === p.package_id ? 'btn-primary' : 'btn-secondary'}`}
-                    onClick={() => setActivePkg(p.package_id)}
-                  >
-                    {p.name || p.package_id}
-                    <span class="mono" style={{ opacity: 0.7 }}>
-                      {p.item_count}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            )}
-            {emoticonsPending && activeEmoticons.length === 0 ? (
-              <LoadingState />
-            ) : activeEmoticons.length === 0 ? (
-              <EmptyState icon={Smile} text="暂无已归档表情" />
-            ) : (
-              <>
-                <div
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fill, minmax(76px, 1fr))',
-                    gap: '10px',
-                  }}
-                >
-                  {activeEmoticons.map((e) => (
-                    <button
-                      key={e.md5}
-                      type="button"
-                      title={e.caption || '表情'}
-                      aria-label={e.caption || '表情'}
-                      onClick={() =>
-                        e.blob_sha256 &&
-                        onOpenLightbox?.({
-                          kind: 'image',
-                          sha256: e.blob_sha256,
-                          filename: e.caption || '表情',
-                        })
-                      }
-                      style={{
-                        padding: '8px',
-                        border: 0,
-                        borderRadius: '12px',
-                        background: 'var(--paper)',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        alignItems: 'center',
-                        gap: '4px',
-                        cursor: e.blob_sha256 ? 'pointer' : 'default',
-                      }}
-                    >
-                      {e.blob_sha256 ? (
-                        <img
-                          src={blobUrl(e.blob_sha256, { thumb: 240 })}
-                          alt={e.caption || ''}
-                          loading="lazy"
-                          decoding="async"
-                          style={{ width: '56px', height: '56px', objectFit: 'contain' }}
-                        />
-                      ) : (
-                        <div
-                          class="subtle"
-                          style={{
-                            width: '56px',
-                            height: '56px',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            fontSize: '11px',
-                          }}
-                        >
-                          未离线
-                        </div>
-                      )}
-                      {e.caption && (
-                        <span class="subtle truncate" style={{ maxWidth: '100%', fontSize: '11px' }}>
-                          {e.caption}
-                        </span>
-                      )}
-                    </button>
-                  ))}
-                </div>
-                <InfiniteScrollFooter
-                  hasMore={emoticonsQuery.hasMore}
-                  loading={emoticonsQuery.loadingMore}
-                  error={Boolean(emoticonsQuery.moreError)}
-                  cursor={`${activePkg}:${activeEmoticons.length}`}
-                  onLoadMore={() => void emoticonsQuery.loadMore()}
-                  endText={`已加载全部 ${activeEmoticons.length.toLocaleString('en-US')} 个表情`}
-                />
-              </>
-            )}
-          </div>
-        )}
-
-        {tab === 'requests' && (
-          <div class="card" style={{ padding: '16px 20px' }}>
-            <div
-              style={{
-                display: 'flex',
-                flexWrap: 'wrap',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: '10px',
-                marginBottom: '14px',
-              }}
-            >
-              <div style={{ width: '240px' }}>
-                <SegmentedControl
-                  ariaLabel="好友验证方向"
-                  value={reqDir}
-                  onChange={setReqDir}
-                  items={[
-                    { value: 'all', label: '全部' },
-                    { value: 'in', label: '收到' },
-                    { value: 'out', label: '我发出' },
-                  ]}
-                />
-              </div>
-              <div
-                class="find-field"
-                style={{ width: 'min(260px, 100%)', borderRadius: '9999px' }}
-              >
-                <Search size={14} class="subtle" aria-hidden="true" />
-                <input
-                  type="text"
-                  value={reqQ}
-                  onInput={(e) => setReqQ(e.currentTarget.value)}
-                  placeholder="搜索昵称、验证语…"
-                  aria-label="筛选好友验证记录"
-                />
-                {reqQ && (
-                  <button
-                    type="button"
-                    class="icon-btn"
-                    style={{ width: '22px', height: '22px' }}
-                    aria-label="清空"
-                    onClick={() => setReqQ('')}
-                  >
-                    <X size={13} aria-hidden="true" />
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {(() => {
-              if (requestsQuery.loading || requests === null) {
-                return <LoadingState />;
-              }
-              const qLow = reqQ.trim().toLowerCase();
-              const filteredReqs = requests.filter((r) => {
-                if (reqDir === 'in' && r.is_sender) return false;
-                if (reqDir === 'out' && !r.is_sender) return false;
-                if (!qLow) return true;
-                const name = (r.display_name || r.remark || r.username || '').toLowerCase();
-                const content = (r.content || '').toLowerCase();
-                const scene = (formatFriendScene(r.scene) || '').toLowerCase();
-                return name.includes(qLow) || content.includes(qLow) || scene.includes(qLow);
-              });
-
-              if (filteredReqs.length === 0) {
-                return <EmptyState icon={UserPlus} text="暂无匹配的好友验证记录" />;
-              }
-
-              return (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                  {filteredReqs.map((r) => {
-                    const isStranger = r.username?.endsWith('@stranger');
-                    const title =
-                      r.display_name && r.display_name !== r.username
-                        ? r.display_name
-                        : r.remark || (isStranger ? '陌生人' : r.username);
-                    const sceneLabel = formatFriendScene(r.scene);
-                    return (
-                      <div
-                        key={r.id}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'flex-start',
-                          gap: '12px',
-                          padding: '11px 14px',
-                          borderRadius: '14px',
-                          background: 'var(--sunken)',
-                        }}
-                      >
-                        <Avatar
-                          id={r.username}
-                          name={title}
-                          sha256={r.avatar_sha256}
-                          size={38}
-                        />
-                        <div style={{ flex: 1, minWidth: 0 }}>
-                          <div
-                            style={{
-                              display: 'flex',
-                              alignItems: 'center',
-                              flexWrap: 'wrap',
-                              gap: '6px',
-                            }}
-                          >
-                            <strong style={{ color: 'var(--ink)' }}>{title}</strong>
-                            <span class={`chip ${r.is_sender ? 'jade' : ''}`}>
-                              {r.is_sender ? '我发出' : '收到'}
-                            </span>
-                            {sceneLabel && <span class="chip">{sceneLabel}</span>}
-                            {isStranger && <span class="chip">陌生人</span>}
-                          </div>
-                          <div
-                            class="muted"
-                            style={{
-                              fontSize: 'var(--fs-meta)',
-                              marginTop: '4px',
-                              lineHeight: 1.5,
-                            }}
-                          >
-                            {r.content || '请求添加好友'}
-                          </div>
-                        </div>
-                        <span
-                          class="mono subtle"
-                          style={{
-                            fontSize: 'var(--fs-micro)',
-                            whiteSpace: 'nowrap',
-                            marginTop: '2px',
-                          }}
-                        >
-                          {fmtShortDate(r.ts)}
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              );
-            })()}
-          </div>
-        )}
-
-        {tab === 'solitaires' && (
-          <div class="card" style={{ padding: '16px 20px' }}>
-            {solitairesQuery.loading || solitaires === null ? (
-              <LoadingState />
-            ) : solitaires.length === 0 ? (
-              <EmptyState icon={ListOrdered} text="暂无群接龙记录" />
-            ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                {solitaires.map((s) => (
-                  <div
-                    key={s.sid}
-                    style={{
-                      padding: '14px 16px',
-                      borderRadius: '12px',
-                      background: 'var(--paper)',
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        gap: '8px',
-                        marginBottom: '6px',
-                      }}
-                    >
-                      <div
-                        style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}
-                      >
-                        <strong class="truncate">{s.title || '群接龙'}</strong>
-                        {s.room_title &&
-                          (s.room_id ? (
-                            <button
-                              type="button"
-                              class="chip truncate press"
-                              style={{ maxWidth: '220px', border: 0, cursor: 'pointer' }}
-                              title={`打开会话 ${s.room_title}`}
-                              onClick={() => navigate(`/chat/${encodeURIComponent(s.room_id!)}`)}
-                            >
-                              {s.room_title}
-                            </button>
-                          ) : (
-                            <span class="chip truncate" style={{ maxWidth: '220px' }}>
-                              {s.room_title}
-                            </span>
-                          ))}
-                      </div>
-                      <span
-                        class="mono subtle"
-                        style={{ fontSize: 'var(--fs-micro)', whiteSpace: 'nowrap' }}
-                      >
-                        {fmtShortDate(s.active_ts)}
+    <div
+      class="wx gray solo"
+      onKeyDown={(e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+          e.preventDefault();
+          navigate('/search');
+        }
+      }}
+    >
+      <div class="stage">
+        <main class="main" aria-label="档案">
+          <div ref={scrRef} class="scr flow" tabIndex={0} aria-label="档案内容">
+            <div class="set">
+              {tab === 'status' && (
+                <>
+                  <div class="grp">
+                    <div class="job">
+                      <span class="grow">同步</span>
+                      <span class="v">
+                        {status?.last_ingest_ms ? fmtSyncTime(status.last_ingest_ms) : '未同步'}
                       </span>
                     </div>
-                    {s.header && s.header !== s.title && (
-                      <div
-                        class="muted"
-                        style={{
-                          fontSize: 'var(--fs-small)',
-                          marginBottom: '6px',
-                          whiteSpace: 'pre-line',
+                    <div class="job">
+                      <span class="grow">备份</span>
+                      <span class="v">
+                        {status?.last_backup_ms ? fmtSyncTime(status.last_backup_ms) : '未配置'}
+                      </span>
+                    </div>
+                    <div class="job">
+                      <span class="grow">数据库快照</span>
+                      <button
+                        type="button"
+                        class="run"
+                        onClick={() => {
+                          const a = document.createElement('a');
+                          a.href = '/api/admin/maintenance/snapshot';
+                          a.download = 'wx-db-snapshot.sqlite';
+                          document.body.appendChild(a);
+                          a.click();
+                          a.remove();
+                          showToast('已开始下载快照');
                         }}
                       >
-                        {s.header}
-                      </div>
-                    )}
-                    <div
-                      class="msg-text"
-                      style={{ fontSize: 'var(--fs-small)', whiteSpace: 'pre-line' }}
-                    >
-                      {s.content}
+                        下载
+                      </button>
                     </div>
-                    {s.footer && (
-                      <div
-                        class="subtle"
-                        style={{ fontSize: 'var(--fs-meta)', marginTop: '6px' }}
-                      >
-                        {s.footer}
-                      </div>
-                    )}
                   </div>
+
+                  <h2>维护</h2>
+                  <div class="grp">
+                    {maintenanceJobs.map((j) => (
+                      <div key={j.key} class="job">
+                        <span class="grow">{j.name}</span>
+                        {j.running ? (
+                          <span class="meter" style={{ width: '110px' }}>
+                            <i style={{ width: `${j.pct}%` }} />
+                          </span>
+                        ) : (
+                          <span class="v" style={j.warnStyle}>
+                            {j.st}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          class="run"
+                          disabled={j.running || j.disabled}
+                          aria-label={`运行${j.name}`}
+                          onClick={() => void startJob(j.key, j.name)}
+                        >
+                          {j.running ? `${j.pct}%` : '运行'}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+
+                  <h2>内容</h2>
+                  <div class="grp">
+                    {contentRows.map((n) => (
+                      <button
+                        key={n.label}
+                        type="button"
+                        class="job"
+                        onClick={() => navigate(n.route)}
+                      >
+                        <span class="grow">{n.label}</span>
+                        <span class="v">{n.value}</span>
+                        <ChevronRight
+                          size={15}
+                          aria-hidden="true"
+                          style={{ color: 'var(--faint)' }}
+                        />
+                      </button>
+                    ))}
+                  </div>
+
+                  <h2>识别与文件</h2>
+                  <div class="grp">
+                    <div class="job">
+                      <span class="grow">图片文字</span>
+                      <span class="v">
+                        {ocrDone.toLocaleString('en-US')} / {ocrTotal.toLocaleString('en-US')}
+                      </span>
+                    </div>
+                    <div class="job">
+                      <span class="grow">语音转写</span>
+                      <span class="v">
+                        {voiceDone.toLocaleString('en-US')} / {voiceTotal.toLocaleString('en-US')}
+                      </span>
+                    </div>
+                    <div class="job">
+                      <span class="grow">缺失的文件</span>
+                      <span class="v">{status?.blobs_missing ?? 0}</span>
+                    </div>
+                    <div class="job">
+                      <span class="grow">解码器</span>
+                      <span class="v">
+                        {status?.enrich?.ffmpeg_available || status?.enrich?.silk_decoder_available
+                          ? '就绪'
+                          : '未就绪'}
+                      </span>
+                    </div>
+                    <div class="job">
+                      <span class="grow">检索耗时</span>
+                      <span class="v">
+                        {status?.search_p50_ms != null
+                          ? `${Math.max(1, Math.round(status.search_p50_ms))} 毫秒`
+                          : '暂无'}
+                      </span>
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {tab === 'stickers' && (
+                <>
+                  {stickerPacks.length > 1 && (
+                    <div class="dirs">
+                      <SegmentedControl
+                        items={stickerPacks}
+                        value={pack}
+                        onChange={setPack}
+                        ariaLabel="表情包"
+                      />
+                    </div>
+                  )}
+                  {stickersFeed.loading && stickersFeed.items.length === 0 ? (
+                    <LoadingState text="载入表情…" />
+                  ) : stickersFeed.items.length === 0 ? (
+                    <p class="empty">暂无表情</p>
+                  ) : (
+                    <>
+                      <div class="stk">
+                        {stickersFeed.items.map((s) => (
+                          <button
+                            key={s.md5}
+                            type="button"
+                            aria-label={`复制表情 ${s.caption || ''}`}
+                            onClick={() => void copySticker(s)}
+                          >
+                            {s.blob_sha256 ? (
+                              <img
+                                src={blobUrl(s.blob_sha256, { thumb: 240 })}
+                                alt=""
+                                loading="lazy"
+                              />
+                            ) : (
+                              <span class="micro">缺失</span>
+                            )}
+                          </button>
+                        ))}
+                      </div>
+                      <InfiniteScrollFooter
+                        hasMore={stickersFeed.hasMore}
+                        loading={stickersFeed.loadingMore}
+                        error={Boolean(stickersFeed.moreError)}
+                        cursor={stickersFeed.nextCursor != null ? String(stickersFeed.nextCursor) : null}
+                        onLoadMore={() => void stickersFeed.loadMore()}
+                        compact
+                      />
+                    </>
+                  )}
+                </>
+              )}
+
+              {tab === 'requests' && (
+                <>
+                  <div class="dirs">
+                    <SegmentedControl
+                      items={[
+                        { value: 'all', label: '全部' },
+                        { value: 'in', label: '收到' },
+                        { value: 'out', label: '我发出' },
+                      ]}
+                      value={dir}
+                      onChange={setDir}
+                      ariaLabel="方向"
+                    />
+                  </div>
+                  {reqsLoading && !reqs ? (
+                    <LoadingState text="载入好友验证…" />
+                  ) : !reqs || reqs.length === 0 ? (
+                    <p class="empty">暂无好友验证记录</p>
+                  ) : (
+                    <div class="grp">
+                      {reqs.map((r) => {
+                        const name = r.remark || r.display_name || r.username || '陌生人';
+                        const src = sceneLabel(r.scene);
+                        return (
+                          <div key={r.id} class="job" style={{ minHeight: '66px' }}>
+                            <Avatar
+                              id={r.username || String(r.id)}
+                              name={name}
+                              sha256={r.avatar_sha256}
+                              size={40}
+                            />
+                            <div class="grow" style={{ minWidth: 0 }}>
+                              <p style={{ fontWeight: 500 }}>{name}</p>
+                              <p class="meta truncate">{r.content || '请求添加好友'}</p>
+                            </div>
+                            <div style={{ textAlign: 'right', flex: 'none' }}>
+                              <p class="meta">{fmtDate(r.ts)}</p>
+                              {src && <p class="meta">{src}</p>}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
+              )}
+
+              {tab === 'solitaire' &&
+                (solLoading && !solitaires ? (
+                  <LoadingState text="载入群接龙…" />
+                ) : !solitaires || solitaires.length === 0 ? (
+                  <p class="empty">暂无群接龙</p>
+                ) : (
+                  solitaires.map((s) => {
+                    const lines = parseSolitaireLines(s.content);
+                    return (
+                      <Fragment key={s.sid}>
+                        <h2 class="row">
+                          <span class="grow">
+                            {s.room_title || s.room_id || '群聊'}，{fmtDate(s.active_ts)}
+                          </span>
+                          {s.room_id && (
+                            <button
+                              type="button"
+                              class="lnk"
+                              onClick={() =>
+                                navigate(`/chat/${encodeURIComponent(s.room_id!)}`)
+                              }
+                            >
+                              打开会话
+                            </button>
+                          )}
+                        </h2>
+                        <div class="grp">
+                          <div class="job">
+                            <b class="grow" style={{ fontWeight: 600 }}>
+                              {s.title || s.header || '群接龙'}
+                            </b>
+                            <span class="v">{lines.length} 人</span>
+                          </div>
+                          {lines.map((line, idx) => (
+                            <div key={idx} class="job" style={{ minHeight: '42px' }}>
+                              <span class="v" style={{ width: '16px' }}>
+                                {idx + 1}
+                              </span>
+                              <span>{line}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </Fragment>
+                    );
+                  })
                 ))}
-              </div>
-            )}
+            </div>
           </div>
-        )}
+
+          <div class="fh">
+            <div class="cap gl">
+              <SegmentedControl
+                items={[
+                  { value: 'status', label: '状态' },
+                  { value: 'stickers', label: '表情' },
+                  { value: 'requests', label: '好友验证' },
+                  { value: 'solitaire', label: '群接龙' },
+                ]}
+                value={tab}
+                onChange={(v) => {
+                  setTab(v);
+                  setDir('all');
+                  if (scrRef.current) scrRef.current.scrollTop = 0;
+                  navigate(v === 'status' ? '/archive' : `/archive?tab=${v}`, { replace: true });
+                }}
+                ariaLabel="档案分类"
+              />
+            </div>
+          </div>
+        </main>
       </div>
     </div>
   );

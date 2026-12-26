@@ -175,6 +175,13 @@ impl ArchiveDb {
                     }
                 }
             }
+            if let Some(tag) = q.tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                binds.push(rusqlite::types::Value::Text(tag.to_string()));
+                conds.push(format!(
+                    "EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'message' AND et.entity_id = m.id AND et.tag = ?{})",
+                    binds.len()
+                ));
+            }
             (conds, binds)
         };
 

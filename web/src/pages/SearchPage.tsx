@@ -1,11 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { AlertTriangle } from 'lucide-preact';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { Bookmark, ReceiptText, Search, SlidersHorizontal, X } from 'lucide-preact';
 import {
-  ApiError,
+  apiFetch,
   apiJson,
   apiPost,
-  cachedApiJson,
-  fmtShortDate,
+  blobUrl,
+  dayToLocalUnixStart,
+  fmtDate,
+  fmtMonthLabel,
   loadRecentSearches,
   monthToUnixRange,
   navigate,
@@ -14,952 +16,1714 @@ import {
   qs,
   removeRecentSearch,
 } from '../lib/api';
+import { getPageState, getSavedScroll, savePageState, saveScroll } from '../lib/pageMemory';
 import { queryClient, useQuery } from '../lib/query';
+import { useInfiniteQuery } from '../lib/useInfiniteQuery';
 import type {
+  ArticleHit,
   ArticleSearchResponse,
-  BlobRefItem,
-  ContextDrawerState,
   DirectoryResponse,
   LedgerEntriesResponse,
   LightboxMedia,
   MomentSearchResponse,
-  RoomsPageResponse,
-  SameImageDrawerState,
+  RecentSearchEntry,
   SearchCountsResponse,
-  SearchLedgerBundle,
-  SearchModeValue,
   SearchOverviewResponse,
   ShowToastFn,
+  TagCountRow,
   TransfersResponse,
-  WebMessageRow,
+  WebMomentRow,
   WebSavedSearchRow,
   WebSearchHit,
   WebSearchResponse,
 } from '../lib/ui-types';
-import { EmptyState, LoadingState } from '../components/Motion';
-import { Drawer } from '../components/Overlays';
 import {
-  SearchFilterBar,
-  SearchLanding,
-  type ActiveFilterToken,
-} from './search/SearchFilterBar';
-import { SEARCH_KINDS, SearchFacetsSidebar } from './search/SearchFacetsSidebar';
-import { SearchOverview } from './search/SearchOverview';
-import { SearchScopeResults, type PaginatedScope } from './search/SearchHitCards';
-import { SearchDrawers } from './search/SearchDrawers';
+  Avatar,
+  HighlightText,
+  InfiniteScrollFooter,
+  KindChip,
+  LoadingState,
+  SegmentedControl,
+  type SegmentedItem,
+} from '../components/Motion';
+import { MonthBars, buildRecent12Months } from '../components/MonthBars';
+import { SearchPreviewPane, type PreviewTarget } from './search/SearchPreviewPane';
 
-function mergeHits<T extends { id: number }, R extends { hits: T[]; total: number }>(
-  prev: R | null,
-  more: R
-): R {
-  const seen = new Set((prev?.hits || []).map((h) => h.id));
-  const fresh = (more.hits || []).filter((h) => !seen.has(h.id));
-  const prevWithFacets = prev as (R & { facets?: unknown; facet_titles?: unknown }) | null;
-  const moreWithFacets = more as R & { facets?: unknown; facet_titles?: unknown };
-  return {
-    ...(prev || {}),
-    ...more,
-    total: more.total || prev?.total || 0,
-    ...(prevWithFacets?.facets || moreWithFacets.facets
-      ? { facets: prevWithFacets?.facets || moreWithFacets.facets }
-      : {}),
-    ...(prevWithFacets?.facet_titles || moreWithFacets.facet_titles
-      ? { facet_titles: prevWithFacets?.facet_titles || moreWithFacets.facet_titles }
-      : {}),
-    hits: [...(prev?.hits || []), ...fresh],
-  } as R;
-}
-
-export function SearchPage({
-  params,
-  onOpenLightbox,
-  showToast,
-}: {
+export interface SearchPageProps {
   params: URLSearchParams;
   onOpenLightbox: (media: LightboxMedia) => void;
   showToast: ShowToastFn;
-}) {
-  const urlQ = params.get('q') || '';
-  const urlRoom = params.get('room') || '';
-  const urlSender = params.get('sender') || '';
-  const urlMonth = params.get('month') || '';
-  const urlAfter = params.get('after') ? Number(params.get('after')) : null;
-  const urlBefore = params.get('before') ? Number(params.get('before')) : null;
-  const urlKind = params.get('kind') || '';
-  const urlHasImage = params.get('has_image') === '1';
-  const urlScope = params.get('scope') || 'all';
-  const urlMode: SearchModeValue = params.get('mode') === 'exact' ? 'exact' : 'smart';
-  const urlRelParam = params.get('relevance');
+}
 
-  const [inputVal, setInputVal] = useState(urlQ);
-  const [isComposing, setIsComposing] = useState(false);
-  const [focused, setFocused] = useState(false);
-  const [counts, setCounts] = useState<SearchCountsResponse | null>(null);
-  const [msgRes, setMsgRes] = useState<WebSearchResponse | null>(null);
-  const [dirRes, setDirRes] = useState<DirectoryResponse>({ people: [], rooms: [] });
-  const [imgRes, setImgRes] = useState<WebSearchResponse | null>(null);
-  const [fileRes, setFileRes] = useState<WebSearchResponse | null>(null);
-  const [momRes, setMomRes] = useState<MomentSearchResponse | null>(null);
-  const [artRes, setArtRes] = useState<ArticleSearchResponse | null>(null);
-  const [ledRes, setLedRes] = useState<SearchLedgerBundle | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [loadedScope, setLoadedScope] = useState<string | null>(null);
-  const [loadingMoreScope, setLoadingMoreScope] = useState<PaginatedScope | null>(null);
-  const [moreErrorScope, setMoreErrorScope] = useState<PaginatedScope | null>(null);
-  const [indexUnavailable, setIndexUnavailable] = useState(false);
+type SearchScope =
+  | 'all'
+  | 'messages'
+  | 'contacts'
+  | 'images'
+  | 'files'
+  | 'moments'
+  | 'articles'
+  | 'ledger';
 
-  const [recent, setRecent] = useState(loadRecentSearches);
-  const [histYear, setHistYear] = useState(() => String(new Date().getFullYear()));
-  const [ctxDrawer, setCtxDrawer] = useState<ContextDrawerState | null>(null);
-  const [sameImgDrawer, setSameImgDrawer] = useState<SameImageDrawerState | null>(null);
-  const [mobileFacetsOpen, setMobileFacetsOpen] = useState(false);
+const KIND_LABELS: Record<string, string> = {
+  body: '正文',
+  ocr: '图片文字',
+  voice: '语音',
+  forward: '合并转发',
+  file: '文件',
+};
 
+interface SavedState {
+  q: string;
+  room: string | null;
+  sender: string | null;
+  kind: string | null;
+  tag: string | null;
+  month: string | null;
+  from: string;
+  to: string;
+  hasImage: boolean;
+  scope: SearchScope;
+  relevance: boolean;
+}
+
+export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProps) {
+  const rootRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
-  const searchReqSeqRef = useRef(0);
-  const loadingMoreRef = useRef(false);
-  const loadMoreAbortRef = useRef<AbortController | null>(null);
-  const ctxAbortRef = useRef<AbortController | null>(null);
-  const ctxReqSeqRef = useRef(0);
-  const sameImgAbortRef = useRef<AbortController | null>(null);
-  const sameImgReqSeqRef = useRef(0);
+  const scrollRef = useRef<HTMLDivElement>(null);
 
+  const hasUrlParams = Boolean(
+    params.get('q') ||
+      params.get('room') ||
+      params.get('sender') ||
+      params.get('kind') ||
+      params.get('tag') ||
+      params.get('month')
+  );
+  const mem = !hasUrlParams ? getPageState<SavedState>('search:state') : undefined;
+
+  const [qInput, setQInput] = useState(params.get('q') ?? mem?.q ?? '');
+  const [debouncedQ, setDebouncedQ] = useState(qInput);
+  const [room, setRoom] = useState<string | null>(params.get('room') ?? mem?.room ?? null);
+  const [sender, setSender] = useState<string | null>(params.get('sender') ?? mem?.sender ?? null);
+  const [kind, setKind] = useState<string | null>(params.get('kind') ?? mem?.kind ?? null);
+  const [tag, setTag] = useState<string | null>(params.get('tag') ?? mem?.tag ?? null);
+  const [month, setMonth] = useState<string | null>(params.get('month') ?? mem?.month ?? null);
+  const [fromDate, setFromDate] = useState<string>(mem?.from ?? '');
+  const [toDate, setToDate] = useState<string>(mem?.to ?? '');
+  const [hasImage, setHasImage] = useState<boolean>(mem?.hasImage ?? false);
+  const [scope, setScope] = useState<SearchScope>(
+    (params.get('scope') as SearchScope) || mem?.scope || 'all'
+  );
+  const [relevance, setRelevance] = useState<boolean>(mem?.relevance ?? false);
+  const [filterOpen, setFilterOpen] = useState(false);
+
+  const [selected, setSelected] = useState<PreviewTarget | null>(null);
+  const [previewClosed, setPreviewClosed] = useState(false);
+  const [isNarrow, setIsNarrow] = useState<boolean>(
+    typeof window !== 'undefined' ? window.innerWidth <= 1180 : false
+  );
+  const [recentList, setRecentList] = useState<RecentSearchEntry[]>(loadRecentSearches);
+
+  // Sync URL query params when navigated from Chat ("在此会话中检索" / "检索 TA 的消息")
   useEffect(() => {
-    return () => {
-      ctxAbortRef.current?.abort();
-      sameImgAbortRef.current?.abort();
-    };
+    const uq = params.get('q');
+    const ur = params.get('room');
+    const us = params.get('sender');
+    const uk = params.get('kind');
+    const ut = params.get('tag');
+    const um = params.get('month');
+    const usc = params.get('scope') as SearchScope | null;
+    if (uq !== null || ur !== null || us !== null || uk !== null || ut !== null || um !== null) {
+      setQInput(uq ?? '');
+      setDebouncedQ(uq ?? '');
+      setRoom(ur);
+      setSender(us);
+      setKind(uk);
+      setTag(ut);
+      setMonth(um);
+      if (usc) setScope(usc);
+      setSelected(null);
+      setPreviewClosed(false);
+    }
+  }, [params.toString()]);
+
+  // Debounce text input cleanly (160ms)
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedQ(qInput), 160);
+    return () => window.clearTimeout(t);
+  }, [qInput]);
+
+  // Persist search state in page memory
+  useEffect(() => {
+    savePageState<SavedState>('search:state', {
+      q: qInput,
+      room,
+      sender,
+      kind,
+      tag,
+      month,
+      from: fromDate,
+      to: toDate,
+      hasImage,
+      scope,
+      relevance,
+    });
+  }, [qInput, room, sender, kind, tag, month, fromDate, toDate, hasImage, scope, relevance]);
+
+  // Observe width <= 1180px for narrow overlay preview rule
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => setIsNarrow(el.offsetWidth <= 1180));
+    ro.observe(el);
+    return () => ro.disconnect();
   }, []);
 
-  useEffect(() => {
-    setInputVal(urlQ);
-  }, [urlQ]);
+  // Restore scroll offset once
+  const restoredScrollRef = useRef(false);
+  useLayoutEffect(() => {
+    if (restoredScrollRef.current || !scrollRef.current) return;
+    restoredScrollRef.current = true;
+    const y = getSavedScroll('search:res');
+    if (y > 0) scrollRef.current.scrollTop = y;
+  }, []);
 
-  const savedQuery = useQuery<WebSavedSearchRow[]>(
+  const parsed = useMemo(() => parseQueryInput(debouncedQ), [debouncedQ]);
+  const isActive = Boolean(
+    parsed.q ||
+      parsed.exclude.length > 0 ||
+      room ||
+      sender ||
+      kind ||
+      tag ||
+      month ||
+      fromDate ||
+      toDate ||
+      hasImage
+  );
+
+  // Record recent search when active text settles
+  useEffect(() => {
+    if (!parsed.q && !tag) return;
+    const t = window.setTimeout(() => {
+      pushRecentSearch({
+        q: debouncedQ.trim(),
+        filters: {
+          room: room || undefined,
+          sender: sender || undefined,
+          month: month || undefined,
+          kind: kind || undefined,
+          tag: tag || undefined,
+          has_image: hasImage || undefined,
+        },
+      });
+      setRecentList(loadRecentSearches());
+    }, 900);
+    return () => window.clearTimeout(t);
+  }, [debouncedQ, parsed.q, room, sender, month, kind, tag, hasImage]);
+
+  // Compute time range bounds from month or fromDate/toDate
+  const timeRange = useMemo(() => {
+    if (month) return monthToUnixRange(month);
+    const after = fromDate ? dayToLocalUnixStart(fromDate) : null;
+    const beforeRaw = toDate ? dayToLocalUnixStart(toDate) : null;
+    const before = beforeRaw != null ? beforeRaw + 86400 : null;
+    return { after, before };
+  }, [month, fromDate, toDate]);
+
+  const commonParams = useMemo(
+    () => ({
+      q: parsed.q || undefined,
+      exclude: parsed.exclude.length ? parsed.exclude.join(' ') : undefined,
+      room: room || undefined,
+      sender: sender || undefined,
+      kind: kind || undefined,
+      tag: tag || undefined,
+      after: timeRange.after ?? undefined,
+      before: timeRange.before ?? undefined,
+      has_image: hasImage ? true : undefined,
+      relevance: relevance ? true : undefined,
+    }),
+    [parsed, room, sender, kind, tag, timeRange, hasImage, relevance]
+  );
+
+  // Landing data: Saved searches & Tags
+  const { data: savedSearches } = useQuery<WebSavedSearchRow[]>(
     '/api/saved-searches',
-    (signal) => apiJson<WebSavedSearchRow[]>('/api/saved-searches', { signal }).catch(() => []),
+    (signal) => apiJson<WebSavedSearchRow[]>('/api/saved-searches', { signal }),
     { staleTimeMs: 30_000 }
   );
-  const saved = savedQuery.data ?? [];
-
-  // Lightweight room-title map so filter tokens and saved searches display Chinese room titles instead of raw IDs.
-  const roomsLookupQuery = useQuery<RoomsPageResponse>(
-    '/api/rooms?limit=300',
-    (signal) =>
-      apiJson<RoomsPageResponse>('/api/rooms?limit=300', { signal }).catch(() => ({
-        items: [],
-        next_cursor: null,
-      })),
-    { staleTimeMs: 60_000 }
+  const { data: allTags } = useQuery<TagCountRow[]>(
+    '/api/tags',
+    (signal) => apiJson<TagCountRow[]>('/api/tags', { signal }),
+    { staleTimeMs: 30_000 }
   );
 
-  // Global keyboard shortcuts: Cmd/Ctrl+K or / to focus, Esc to dismiss suggest panel
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        inputRef.current?.focus();
-      } else if (
-        e.key === '/' &&
-        document.activeElement?.tagName !== 'INPUT' &&
-        document.activeElement?.tagName !== 'TEXTAREA'
-      ) {
-        e.preventDefault();
-        inputRef.current?.focus();
-      } else if (e.key === 'Escape') {
-        setFocused(false);
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, []);
-
-  const updateUrl = (patch: Record<string, string | number>, { replace = false } = {}) => {
-    const next: Record<string, string | number> = {
-      q: urlQ,
-      room: urlRoom,
-      sender: urlSender,
-      month: urlMonth,
-      after: urlAfter || '',
-      before: urlBefore || '',
-      kind: urlKind,
-      has_image: urlHasImage ? '1' : '',
-      scope: urlScope,
-      mode: urlMode === 'exact' ? 'exact' : '',
-      relevance: urlRelParam || '',
-      ...patch,
-    };
-    navigate(`/search${qs(next)}`, { replace });
-  };
-
-  const hasUrlCriteria = Boolean(
-    urlQ.trim() ||
-      urlRoom ||
-      urlSender ||
-      urlMonth ||
-      urlAfter ||
-      urlBefore ||
-      urlKind ||
-      urlHasImage
+  // Always fetch overview when active (single round-trip for counts + top previews + month facets)
+  const overviewUrl = isActive ? `/api/search/overview${qs(commonParams)}` : null;
+  const { data: overview, loading: overviewLoading } = useQuery<SearchOverviewResponse>(
+    overviewUrl,
+    (signal) => apiJson<SearchOverviewResponse>(overviewUrl!, { signal }),
+    { staleTimeMs: 20_000, keepPreviousData: true }
   );
 
-  const hasCriteria = Boolean(
-    inputVal.trim() ||
-      urlRoom ||
-      urlSender ||
-      urlMonth ||
-      urlAfter ||
-      urlBefore ||
-      urlKind ||
-      urlHasImage
+  // Fetch faceted message search whenever active (powers filter panel counts + message month bars)
+  const msgFacetsUrl = isActive
+    ? `/api/search${qs({ ...commonParams, limit: scope === 'messages' ? 30 : 1, facets: true })}`
+    : null;
+  const { data: msgFacetsData } = useQuery<WebSearchResponse>(
+    msgFacetsUrl,
+    (signal) => apiJson<WebSearchResponse>(msgFacetsUrl!, { signal }),
+    { staleTimeMs: 20_000, keepPreviousData: true }
   );
 
-  // Sync typed input into URL with 220ms debounce, paused during IME composition
-  useEffect(() => {
-    if (isComposing || inputVal === urlQ) return;
-    const t = setTimeout(() => {
-      updateUrl({ q: inputVal }, { replace: true });
-    }, 220);
-    return () => clearTimeout(t);
-  }, [inputVal, isComposing, urlQ]);
-
-  const commonParams = useMemo(() => {
-    const { q: parsedQ, exclude } = parseQueryInput(urlQ);
-    const monthBounds = monthToUnixRange(urlMonth);
-    const after = urlAfter ?? monthBounds.after;
-    const before = urlBefore ?? monthBounds.before;
-    return {
-      q: parsedQ,
-      room: urlRoom,
-      sender: urlSender,
-      after,
-      before,
-      kind: urlKind,
-      has_image: urlHasImage ? 'true' : '',
-      exclude: exclude.join(' '),
-      mode: urlMode,
-    };
-  }, [urlQ, urlRoom, urlSender, urlMonth, urlAfter, urlBefore, urlKind, urlHasImage, urlMode]);
-
-  const hasUnquotedTerms = useMemo(() => {
-    const stripped = commonParams.q.replace(/"[^"]*"/g, '').trim();
-    return stripped.length > 0;
-  }, [commonParams.q]);
-
-  const urlRel =
-    urlRelParam === '1'
-      ? true
-      : urlRelParam === '0'
-        ? false
-        : urlMode === 'smart' && hasUnquotedTerms;
-
-  const relApiParam =
-    urlRelParam === '1' ? 'true' : urlRelParam === '0' ? 'false' : '';
-
-  // Fetch scope counts when viewing a non-'all' scope tab (via unified query layer)
-  const countsUrl =
-    hasUrlCriteria && urlScope !== 'all' ? `/api/search/counts${qs(commonParams)}` : null;
-  const countsQuery = useQuery<SearchCountsResponse>(
-    countsUrl,
-    (signal) => apiJson<SearchCountsResponse>(countsUrl!, { signal }),
-    { staleTimeMs: 30_000, enabled: Boolean(countsUrl) }
-  );
-
-  useEffect(() => {
-    if (!hasUrlCriteria) {
-      setCounts(null);
-      return;
-    }
-    if (urlScope !== 'all' && countsQuery.data) {
-      setCounts(countsQuery.data);
-    }
-  }, [hasUrlCriteria, urlScope, countsQuery.data]);
-
-  useEffect(() => {
-    if (countsQuery.error instanceof ApiError && countsQuery.error.status === 503) {
-      setIndexUnavailable(true);
-    }
-  }, [countsQuery.error]);
-
-  const buildImageSearchParams = () => {
-    const hasTextQ = Boolean(commonParams.q.trim());
-    return {
-      ...commonParams,
-      kind: hasTextQ ? 'ocr' : '',
-      has_image: hasTextQ ? '' : 'true',
-      limit: 30,
-    };
-  };
-
-  // Execute active-scope search queries whenever URL parameters change
-  useEffect(() => {
-    if (loadMoreAbortRef.current) {
-      loadMoreAbortRef.current.abort();
-      loadMoreAbortRef.current = null;
-    }
-    if (!hasUrlCriteria) {
-      setMsgRes(null);
-      setLoadedScope(null);
-      setIndexUnavailable(false);
-      return;
-    }
-
-    let alive = true;
-    const controller = new AbortController();
-    const { signal } = controller;
-    searchReqSeqRef.current += 1;
-    loadingMoreRef.current = false;
-    setLoadingMoreScope(null);
-    setMoreErrorScope(null);
-    setLoading(true);
-    setIndexUnavailable(false);
-
-    if (urlScope === 'all') {
-      cachedApiJson<SearchOverviewResponse>(
-        `/api/search/overview${qs({
+  // Scope-specific paginated queries
+  const msgPageKey =
+    isActive && (scope === 'messages' || scope === 'images' || scope === 'files')
+      ? `/api/search${qs({
           ...commonParams,
-          relevance: relApiParam,
+          kind:
+            scope === 'images'
+              ? parsed.q
+                ? 'ocr'
+                : undefined
+              : scope === 'files'
+                ? 'file'
+                : commonParams.kind,
+          has_image: scope === 'images' ? true : commonParams.has_image,
+          limit: scope === 'images' ? 40 : 30,
+          facets: scope === 'images' || scope === 'files' ? true : false,
+        })}`
+      : null;
+
+  const msgInfinite = useInfiniteQuery<WebSearchResponse, WebSearchHit, string>({
+    key: msgPageKey,
+    enabled: Boolean(msgPageKey),
+    keepPreviousData: true,
+    fetchPage: (cursor, signal) =>
+      apiJson<WebSearchResponse>(
+        `/api/search${qs({
+          ...commonParams,
+          kind:
+            scope === 'images'
+              ? parsed.q
+                ? 'ocr'
+                : undefined
+              : scope === 'files'
+                ? 'file'
+                : commonParams.kind,
+          has_image: scope === 'images' ? true : commonParams.has_image,
+          limit: scope === 'images' ? 40 : 30,
+          facets: cursor ? false : true,
+          cursor: cursor ?? undefined,
         })}`,
         { signal }
-      )
-        .then((ov) => {
-          if (!alive || !ov) return;
-          if (ov.counts) {
-            queryClient.set(`/api/search/counts${qs(commonParams)}`, ov.counts);
-          }
-          setCounts(ov.counts || null);
-          setMsgRes(ov.messages || null);
-          setDirRes(ov.directory || { people: [], rooms: [] });
-          setImgRes(ov.images || null);
-          setFileRes(ov.files || null);
-          setMomRes(ov.moments || null);
-          setArtRes(ov.articles || null);
-          setLedRes(ov.ledger || { transfers: [], entries: [] });
-        })
-        .catch((e) => {
-          if (alive && e instanceof ApiError && e.status === 503) setIndexUnavailable(true);
-        })
-        .finally(() => {
-          if (!alive) return;
-          setLoadedScope('all');
-          setLoading(false);
-        });
+      ),
+    getItems: (p) => p.hits || [],
+    getNextCursor: (p) => p.next_cursor,
+    getItemKey: (h) => h.id,
+  });
 
-      return () => {
-        alive = false;
-        controller.abort();
-      };
-    }
+  const contactsUrl =
+    isActive && scope === 'contacts' && !tag
+      ? `/api/directory${qs({ q: parsed.q || '', room: room || undefined, limit: 60 })}`
+      : null;
+  const { data: contactsFull } = useQuery<DirectoryResponse>(
+    contactsUrl,
+    (signal) => apiJson<DirectoryResponse>(contactsUrl!, { signal }),
+    { staleTimeMs: 30_000, keepPreviousData: true }
+  );
 
-    const jobs: Array<Promise<unknown>> = [];
-    if (urlScope === 'messages') {
-      jobs.push(
-        cachedApiJson<WebSearchResponse>(
-          `/api/search${qs({
-            ...commonParams,
-            limit: 30,
-            relevance: relApiParam,
-          })}`,
-          { signal }
-        )
-          .then((r) => {
-            if (!alive) return;
-            setMsgRes(r);
-            const years = Object.keys(r?.facets?.month || {})
-              .map((m) => m.slice(0, 4))
-              .sort();
-            if (years.length && !years.includes(histYear)) {
-              setHistYear(years[years.length - 1]);
-            }
-          })
-          .catch((e) => {
-            if (alive && e instanceof ApiError && e.status === 503) setIndexUnavailable(true);
-          })
-      );
-    }
-    if (urlScope === 'contacts') {
-      jobs.push(
-        cachedApiJson<DirectoryResponse>(
-          `/api/directory${qs({ q: commonParams.q, room: urlRoom, limit: 30 })}`,
-          { signal }
-        )
-          .then((d) => alive && setDirRes(d || { people: [], rooms: [] }))
-          .catch(() => {})
-      );
-    }
-    if (urlScope === 'images') {
-      jobs.push(
-        cachedApiJson<WebSearchResponse>(`/api/search${qs(buildImageSearchParams())}`, { signal })
-          .then((r) => alive && setImgRes(r))
-          .catch(() => {})
-      );
-    }
-    if (urlScope === 'files') {
-      jobs.push(
-        cachedApiJson<WebSearchResponse>(
-          `/api/search${qs({ ...commonParams, kind: 'file', limit: 30 })}`,
-          { signal }
-        )
-          .then((r) => alive && setFileRes(r))
-          .catch(() => {})
-      );
-    }
-    if (urlScope === 'moments') {
-      jobs.push(
-        cachedApiJson<MomentSearchResponse>(
-          `/api/moments/search${qs({
-            q: commonParams.q,
-            author: urlSender,
-            after: commonParams.after,
-            before: commonParams.before,
-            mode: urlMode,
-            relevance: relApiParam,
-            limit: 25,
-          })}`,
-          { signal }
-        )
-          .then((r) => alive && setMomRes(r))
-          .catch(() => {})
-      );
-    }
-    if (urlScope === 'articles') {
-      jobs.push(
-        cachedApiJson<ArticleSearchResponse>(
-          `/api/articles/search${qs({
-            q: commonParams.q,
-            after: commonParams.after,
-            before: commonParams.before,
-            mode: urlMode,
-            relevance: relApiParam,
-            limit: 25,
-          })}`,
-          { signal }
-        )
-          .then((r) => alive && setArtRes(r))
-          .catch(() => {})
-      );
-    }
-    if (urlScope === 'ledger') {
-      jobs.push(
-        Promise.all([
-          cachedApiJson<TransfersResponse>(
-            `/api/transfers${qs({
-              q: commonParams.q,
-              after: commonParams.after,
-              before: commonParams.before,
-              limit: 20,
-            })}`,
-            { signal }
-          ).catch(() => ({ items: [], next_cursor: null })),
-          cachedApiJson<LedgerEntriesResponse>(
-            `/api/ledger/entries${qs({
-              q: commonParams.q,
-              month: urlAfter || urlBefore ? '' : urlMonth,
-              after: commonParams.after,
-              before: commonParams.before,
-              limit: 20,
-            })}`,
-            { signal }
-          ).catch(() => ({ items: [], next_cursor: null })),
-        ]).then(([tr, le]) => {
-          if (alive) setLedRes({ transfers: tr.items || [], entries: le.items || [] });
-        })
-      );
-    }
+  const momentsPageKey =
+    isActive && scope === 'moments'
+      ? `/api/moments/search${qs({
+          q: parsed.q || undefined,
+          author: sender || undefined,
+          tag: tag || undefined,
+          after: timeRange.after ?? undefined,
+          before: timeRange.before ?? undefined,
+          limit: 30,
+        })}`
+      : null;
+  const momentsInfinite = useInfiniteQuery<MomentSearchResponse, WebMomentRow, string>({
+    key: momentsPageKey,
+    enabled: Boolean(momentsPageKey),
+    keepPreviousData: true,
+    fetchPage: (cursor, signal) =>
+      apiJson<MomentSearchResponse>(
+        `/api/moments/search${qs({
+          q: parsed.q || undefined,
+          author: sender || undefined,
+          tag: tag || undefined,
+          after: timeRange.after ?? undefined,
+          before: timeRange.before ?? undefined,
+          cursor: cursor ?? undefined,
+          limit: 30,
+        })}`,
+        { signal }
+      ),
+    getItems: (p) => p.hits || [],
+    getNextCursor: (p) => p.next_cursor,
+    getItemKey: (m) => m.id,
+  });
 
-    Promise.all(jobs).finally(() => {
-      if (!alive) return;
-      setLoadedScope(urlScope);
-      setLoading(false);
-    });
-    return () => {
-      alive = false;
-      controller.abort();
-    };
+  const articlesPageKey =
+    isActive && scope === 'articles'
+      ? `/api/articles/search${qs({
+          q: parsed.q || undefined,
+          tag: tag || undefined,
+          after: timeRange.after ?? undefined,
+          before: timeRange.before ?? undefined,
+          limit: 30,
+        })}`
+      : null;
+  const articlesInfinite = useInfiniteQuery<ArticleSearchResponse, ArticleHit, string>({
+    key: articlesPageKey,
+    enabled: Boolean(articlesPageKey),
+    keepPreviousData: true,
+    fetchPage: (cursor, signal) =>
+      apiJson<ArticleSearchResponse>(
+        `/api/articles/search${qs({
+          q: parsed.q || undefined,
+          tag: tag || undefined,
+          after: timeRange.after ?? undefined,
+          before: timeRange.before ?? undefined,
+          cursor: cursor ?? undefined,
+          limit: 30,
+        })}`,
+        { signal }
+      ),
+    getItems: (p) => p.hits || [],
+    getNextCursor: (p) => p.next_cursor,
+    getItemKey: (a) => a.id,
+  });
+
+  const ledgerEntriesUrl =
+    isActive && scope === 'ledger' && !tag
+      ? `/api/ledger/entries${qs({
+          q: parsed.q || undefined,
+          after: timeRange.after ?? undefined,
+          before: timeRange.before ?? undefined,
+          limit: 100,
+        })}`
+      : null;
+  const { data: ledgerEntriesFull } = useQuery<LedgerEntriesResponse>(
+    ledgerEntriesUrl,
+    (signal) => apiJson<LedgerEntriesResponse>(ledgerEntriesUrl!, { signal }),
+    { staleTimeMs: 30_000, keepPreviousData: true }
+  );
+
+  const transfersUrl =
+    isActive && scope === 'ledger' && !tag
+      ? `/api/transfers${qs({
+          q: parsed.q || undefined,
+          after: timeRange.after ?? undefined,
+          before: timeRange.before ?? undefined,
+          limit: 100,
+        })}`
+      : null;
+  const { data: transfersFull } = useQuery<TransfersResponse>(
+    transfersUrl,
+    (signal) => apiJson<TransfersResponse>(transfersUrl!, { signal }),
+    { staleTimeMs: 30_000, keepPreviousData: true }
+  );
+
+  const counts: SearchCountsResponse = overview?.counts || {};
+  const totalAll =
+    (counts.messages || 0) +
+    (counts.contacts || 0) +
+    (counts.images || 0) +
+    (counts.files || 0) +
+    (counts.moments || 0) +
+    (counts.articles || 0) +
+    (counts.ledger || 0);
+
+  const effectiveScope: SearchScope =
+    scope === 'all' || (counts[scope] || 0) > 0 ? scope : 'all';
+
+  const scopeItems: SegmentedItem<SearchScope>[] = useMemo(
+    () => [
+      { value: 'all', label: '全部', count: totalAll || null },
+      { value: 'messages', label: '消息', count: counts.messages || null, disabled: !counts.messages },
+      { value: 'contacts', label: '联系人', count: counts.contacts || null, disabled: !counts.contacts },
+      { value: 'images', label: '图片', count: counts.images || null, disabled: !counts.images },
+      { value: 'files', label: '文件', count: counts.files || null, disabled: !counts.files },
+      { value: 'moments', label: '朋友圈', count: counts.moments || null, disabled: !counts.moments },
+      { value: 'articles', label: '文章', count: counts.articles || null, disabled: !counts.articles },
+      { value: 'ledger', label: '账单', count: counts.ledger || null, disabled: !counts.ledger },
+    ],
+    [counts, totalAll]
+  );
+
+  // Build MonthBars dataset for active scope (contacts -> all 0 thin bars!)
+  const monthBarsData = useMemo(() => {
+    if (effectiveScope === 'contacts') {
+      return buildRecent12Months({});
+    }
+    let map: Record<string, number> = {};
+    if (effectiveScope === 'moments') {
+      map = momentsInfinite.firstPage?.month_facets || overview?.moments?.month_facets || {};
+    } else if (effectiveScope === 'articles') {
+      map = articlesInfinite.firstPage?.month_facets || overview?.articles?.month_facets || {};
+    } else if (effectiveScope === 'ledger') {
+      map = overview?.ledger?.month_facets || ledgerEntriesFull?.month_facets || {};
+    } else if (effectiveScope === 'images' || effectiveScope === 'files') {
+      map = msgInfinite.firstPage?.facets?.month || msgFacetsData?.facets?.month || {};
+    } else {
+      map = msgFacetsData?.facets?.month || {};
+    }
+    return buildRecent12Months(map);
   }, [
-    hasUrlCriteria,
-    commonParams,
-    urlMonth,
-    urlAfter,
-    urlBefore,
-    urlRoom,
-    urlSender,
-    urlScope,
-    urlMode,
-    relApiParam,
+    effectiveScope,
+    momentsInfinite.firstPage?.month_facets,
+    overview?.moments?.month_facets,
+    articlesInfinite.firstPage?.month_facets,
+    overview?.articles?.month_facets,
+    overview?.ledger?.month_facets,
+    ledgerEntriesFull?.month_facets,
+    msgInfinite.firstPage?.facets?.month,
+    msgFacetsData?.facets?.month,
   ]);
 
-  const commitRecent = () => {
-    pushRecentSearch({
-      q: inputVal.trim(),
-      filters: {
-        room: urlRoom,
-        sender: urlSender,
-        month: urlMonth,
-        kind: urlKind,
-        has_image: urlHasImage,
-      },
-    });
-    setRecent(loadRecentSearches());
-    setFocused(false);
+  // Assemble currently visible results per section in strict top-to-bottom order
+  const showSec = (k: SearchScope) => effectiveScope === 'all' || effectiveScope === k;
+  const peopleList = showSec('contacts')
+    ? (effectiveScope === 'contacts'
+        ? contactsFull?.people
+        : overview?.directory?.people?.slice(0, 3)) || []
+    : [];
+  const roomsList = showSec('contacts')
+    ? (effectiveScope === 'contacts'
+        ? contactsFull?.rooms
+        : overview?.directory?.rooms?.slice(0, 3)) || []
+    : [];
+  const msgHits = showSec('messages')
+    ? (effectiveScope === 'messages'
+        ? msgInfinite.items
+        : overview?.messages?.hits?.slice(0, 6)) || []
+    : [];
+  const imgHits = showSec('images')
+    ? (effectiveScope === 'images'
+        ? msgInfinite.items
+        : overview?.images?.hits?.slice(0, 4)) || []
+    : [];
+  const fileHits = showSec('files')
+    ? (effectiveScope === 'files'
+        ? msgInfinite.items
+        : overview?.files?.hits?.slice(0, 3)) || []
+    : [];
+  const artHits = showSec('articles')
+    ? (effectiveScope === 'articles'
+        ? articlesInfinite.items
+        : overview?.articles?.hits?.slice(0, 3)) || []
+    : [];
+  const momHits = showSec('moments')
+    ? (effectiveScope === 'moments'
+        ? momentsInfinite.items
+        : overview?.moments?.hits?.slice(0, 3)) || []
+    : [];
+  const ledgerEntryHits = showSec('ledger')
+    ? (effectiveScope === 'ledger'
+        ? ledgerEntriesFull?.items
+        : overview?.ledger?.entries?.slice(0, 3)) || []
+    : [];
+  const transferHits = showSec('ledger')
+    ? (effectiveScope === 'ledger'
+        ? transfersFull?.items
+        : overview?.ledger?.transfers?.slice(0, 3)) || []
+    : [];
+
+  // Flat navigable list for ArrowUp / ArrowDown & default preview selection
+  const navItems: PreviewTarget[] = useMemo(() => {
+    const out: PreviewTarget[] = [];
+    for (const p of peopleList) out.push({ kind: 'person', id: `p:${p.handle}`, person: p });
+    for (const r of roomsList) out.push({ kind: 'room', id: `r:${r.room_id}`, room: r });
+    for (const h of msgHits) out.push({ kind: 'msg', id: `m:${h.id}`, hit: h });
+    for (const h of imgHits) {
+      const sha = h.attachment?.blob_sha256 || h.attachment?.thumb_sha256 || '';
+      if (sha) out.push({ kind: 'img', id: `i:${h.id}:${sha}`, hit: h, sha });
+    }
+    for (const h of fileHits) out.push({ kind: 'msg', id: `f:${h.id}`, hit: h });
+    for (const a of artHits) out.push({ kind: 'art', id: `a:${a.id}`, art: a });
+    for (const m of momHits) out.push({ kind: 'mom', id: `o:${m.id}`, moment: m });
+    for (const e of ledgerEntryHits) out.push({ kind: 'entry', id: `e:${e.id}`, entry: e });
+    for (const t of transferHits) out.push({ kind: 'transfer', id: `t:${t.transfer_id}`, transfer: t });
+    return out;
+  }, [
+    peopleList,
+    roomsList,
+    msgHits,
+    imgHits,
+    fileHits,
+    artHits,
+    momHits,
+    ledgerEntryHits,
+    transferHits,
+  ]);
+
+  // Default preview follows active scope (auto-picks first message/non-person hit on desktop, never auto-opens on <=1180px!)
+  const defaultPreview = useMemo(() => {
+    if (!navItems.length) return null;
+    if (effectiveScope === 'all') {
+      return (
+        navItems.find((x) => x.kind === 'msg') ||
+        navItems.find((x) => x.kind !== 'person' && x.kind !== 'room') ||
+        navItems[0]
+      );
+    }
+    return navItems[0];
+  }, [navItems, effectiveScope]);
+
+  const effectivePreview: PreviewTarget | null = useMemo(() => {
+    if (!isActive || previewClosed) return null;
+    if (isNarrow && !selected) return null;
+    if (selected && navItems.some((n) => n.id === selected.id)) return selected;
+    return isNarrow ? null : defaultPreview;
+  }, [isActive, previewClosed, isNarrow, selected, navItems, defaultPreview]);
+
+  const openTargetPage = useCallback((t: PreviewTarget) => {
+    if (t.kind === 'msg' || t.kind === 'img') {
+      navigate(`/chat/${encodeURIComponent(t.hit.room_id)}?around=${t.hit.id}`);
+    } else if (t.kind === 'person') {
+      if (t.person.dm_room_id) navigate(`/chat/${encodeURIComponent(t.person.dm_room_id)}`);
+      else navigate(`/search${qs({ sender: t.person.handle })}`);
+    } else if (t.kind === 'room') {
+      navigate(`/chat/${encodeURIComponent(t.room.room_id)}`);
+    } else if (t.kind === 'art') {
+      navigate(`/articles/${t.art.id}`);
+    } else if (t.kind === 'mom') {
+      navigate(`/moments?around=${t.moment.id}`);
+    } else if (t.kind === 'entry') {
+      navigate(`/ledger${qs({ month: `${new Date(t.entry.occurred_at * 1000).getFullYear()}-${String(new Date(t.entry.occurred_at * 1000).getMonth() + 1).padStart(2, '0')}`, highlight: String(t.entry.id) })}`);
+    } else if (t.kind === 'transfer') {
+      if (t.transfer.room_id && t.transfer.message_id) {
+        navigate(`/chat/${encodeURIComponent(t.transfer.room_id)}?around=${t.transfer.message_id}`);
+      } else {
+        navigate(t.transfer.kind === 'red_envelope' ? '/ledger/red-packets' : '/ledger/transfers');
+      }
+    }
+  }, []);
+
+  const stepSelection = useCallback(
+    (delta: number) => {
+      if (!navItems.length) return;
+      const curIdx = effectivePreview ? navItems.findIndex((n) => n.id === effectivePreview.id) : -1;
+      const nextIdx =
+        curIdx < 0
+          ? delta > 0
+            ? 0
+            : navItems.length - 1
+          : Math.max(0, Math.min(navItems.length - 1, curIdx + delta));
+      const next = navItems[nextIdx];
+      if (!next) return;
+      setSelected(next);
+      setPreviewClosed(false);
+      requestAnimationFrame(() => {
+        const sc = scrollRef.current;
+        const el = sc?.querySelector<HTMLElement>(`[data-nav-id="${CSS.escape(next.id)}"]`);
+        if (!sc || !el) return;
+        const sb = sc.getBoundingClientRect();
+        const eb = el.getBoundingClientRect();
+        const topSafe = sb.top + 136;
+        const botSafe = sb.bottom - 16;
+        if (eb.top < topSafe) sc.scrollTop -= topSafe - eb.top;
+        else if (eb.bottom > botSafe) sc.scrollTop += eb.bottom - botSafe;
+      });
+    },
+    [navItems, effectivePreview]
+  );
+
+  // Removable filter tokens inside search input
+  const facetTitles = msgFacetsData?.facet_titles || {};
+  const tokens = useMemo(() => {
+    const list: Array<{ key: string; label: string; remove: () => void }> = [];
+    if (room) {
+      list.push({
+        key: 'room',
+        label: facetTitles[room] || room,
+        remove: () => setRoom(null),
+      });
+    }
+    if (sender) {
+      list.push({
+        key: 'sender',
+        label: `来自 ${facetTitles[sender] || sender}`,
+        remove: () => setSender(null),
+      });
+    }
+    if (tag) {
+      list.push({ key: 'tag', label: `#${tag}`, remove: () => setTag(null) });
+    }
+    if (kind) {
+      list.push({
+        key: 'kind',
+        label: KIND_LABELS[kind] || kind,
+        remove: () => setKind(null),
+      });
+    }
+    if (month) {
+      list.push({ key: 'month', label: fmtMonthLabel(month), remove: () => setMonth(null) });
+    }
+    if (hasImage) {
+      list.push({ key: 'img', label: '仅含图片', remove: () => setHasImage(false) });
+    }
+    if (fromDate) {
+      list.push({ key: 'from', label: `${fromDate}起`, remove: () => setFromDate('') });
+    }
+    if (toDate) {
+      list.push({ key: 'to', label: `至${toDate}`, remove: () => setToDate('') });
+    }
+    return list;
+  }, [room, sender, tag, kind, month, hasImage, fromDate, toDate, facetTitles]);
+
+  const clearAll = () => {
+    setQInput('');
+    setDebouncedQ('');
+    setRoom(null);
+    setSender(null);
+    setKind(null);
+    setTag(null);
+    setMonth(null);
+    setFromDate('');
+    setToDate('');
+    setHasImage(false);
+    setScope('all');
+    setSelected(null);
+    setFilterOpen(false);
+    inputRef.current?.focus();
   };
 
   const handleSaveSearch = async () => {
-    const defaultName = inputVal.trim() || urlMonth || urlKind || '收藏的搜索';
-    const name = window.prompt('保存搜索名称', defaultName);
-    if (!name || !name.trim()) return;
-    const { q: parsedQ, exclude } = parseQueryInput(inputVal);
-    const mb = monthToUnixRange(urlMonth);
-    const after = urlAfter ?? mb.after;
-    const before = urlBefore ?? mb.before;
+    const label =
+      qInput.trim() ||
+      (tag ? `#${tag}` : room ? facetTitles[room] || room : sender ? facetTitles[sender] || sender : '检索');
     try {
       await apiPost('/api/saved-searches', {
-        name: name.trim(),
-        q: parsedQ,
+        name: label,
+        q: qInput.trim(),
         filters: {
-          room: urlRoom || null,
-          sender: urlSender || null,
-          kind: urlKind || null,
-          after,
-          before,
-          has_image: urlHasImage || null,
-          exclude,
+          room: room || undefined,
+          sender: sender || undefined,
+          kind: kind || undefined,
+          tag: tag || undefined,
+          after: timeRange.after ?? undefined,
+          before: timeRange.before ?? undefined,
+          has_image: hasImage || undefined,
+          exclude: parsed.exclude,
         },
       });
-      showToast('已保存搜索');
       queryClient.invalidate('/api/saved-searches');
-    } catch (e) {
-      showToast(`保存失败：${e instanceof Error ? e.message : String(e)}`);
+      showToast('已保存');
+    } catch {
+      showToast('保存失败', 'error');
     }
   };
 
-  const openSavedSearch = async (s: WebSavedSearchRow) => {
-    await apiJson(`/api/saved-searches/${s.id}`, {
-      method: 'PATCH',
-      body: { last_seen_ts: Math.floor(Date.now() / 1000) },
-    }).catch(() => {});
-    queryClient.invalidate('/api/saved-searches');
-    const f = s.filters || {};
-    const qText = [s.q, ...(f.exclude || []).map((x) => `-${x}`)].filter(Boolean).join(' ');
-    updateUrl({
-      q: qText,
-      room: f.room || '',
-      sender: f.sender || '',
-      month: '',
-      after: f.after ?? '',
-      before: f.before ?? '',
-      kind: f.kind || '',
-      has_image: f.has_image ? '1' : '',
-      scope: 'messages',
-    });
-  };
-
-  const deleteSavedSearch = async (id: number) => {
+  const handleDeleteSaved = async (id: number) => {
     try {
-      await apiJson(`/api/saved-searches/${id}`, { method: 'DELETE' });
+      await apiFetch(`/api/saved-searches/${id}`, { method: 'DELETE' });
       queryClient.invalidate('/api/saved-searches');
-      showToast('已删除保存的搜索');
-    } catch (e) {
-      showToast(`删除失败：${e instanceof Error ? e.message : String(e)}`);
-    }
-  };
-
-  const closeContextDrawer = () => {
-    ctxReqSeqRef.current += 1;
-    ctxAbortRef.current?.abort();
-    ctxAbortRef.current = null;
-    setCtxDrawer(null);
-  };
-
-  const closeSameImageDrawer = () => {
-    sameImgReqSeqRef.current += 1;
-    sameImgAbortRef.current?.abort();
-    sameImgAbortRef.current = null;
-    setSameImgDrawer(null);
-  };
-
-  const openContextDrawer = async (hit: WebSearchHit) => {
-    const reqSeq = ++ctxReqSeqRef.current;
-    ctxAbortRef.current?.abort();
-    const controller = new AbortController();
-    ctxAbortRef.current = controller;
-    setCtxDrawer({ hit, rows: null });
-    try {
-      const rows = await apiJson<WebMessageRow[]>(
-        `/api/messages/${hit.id}/context?before=2&after=2`,
-        { signal: controller.signal }
-      );
-      if (reqSeq !== ctxReqSeqRef.current || controller.signal.aborted) return;
-      setCtxDrawer({ hit, rows });
     } catch {
-      if (reqSeq !== ctxReqSeqRef.current || controller.signal.aborted) return;
-      setCtxDrawer({ hit, rows: [] });
+      showToast('删除失败', 'error');
     }
   };
 
-  const openSameImageDrawer = async (sha256: string) => {
-    const reqSeq = ++sameImgReqSeqRef.current;
-    sameImgAbortRef.current?.abort();
-    const controller = new AbortController();
-    sameImgAbortRef.current = controller;
-    setSameImgDrawer({ sha256, refs: null });
-    try {
-      const refs = await apiJson<BlobRefItem[]>(`/api/blobs/${sha256}/refs`, {
-        signal: controller.signal,
-      });
-      if (reqSeq !== sameImgReqSeqRef.current || controller.signal.aborted) return;
-      setSameImgDrawer({ sha256, refs });
-    } catch {
-      if (reqSeq !== sameImgReqSeqRef.current || controller.signal.aborted) return;
-      setSameImgDrawer({ sha256, refs: [] });
-    }
-  };
+  // Build facet columns for the 4-col Filter Popover
+  const facets = msgFacetsData?.facets;
+  const kindFacetList = useMemo(() => {
+    const m = facets?.kind || {};
+    return ['body', 'ocr', 'voice', 'forward', 'file'].map((k) => ({
+      key: k,
+      label: KIND_LABELS[k],
+      count: m[k] || 0,
+    }));
+  }, [facets?.kind]);
 
-  const loadMoreScope = async (scope: PaginatedScope) => {
-    const currentRes =
-      scope === 'messages'
-        ? msgRes
-        : scope === 'images'
-          ? imgRes
-          : scope === 'files'
-            ? fileRes
-            : scope === 'moments'
-              ? momRes
-              : artRes;
-    if (!currentRes?.next_cursor || loading || loadingMoreRef.current) return;
+  const roomFacetList = useMemo(() => {
+    return Object.entries(facets?.room || {})
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([k, count]) => ({ key: k, label: facetTitles[k] || k, count }));
+  }, [facets?.room, facetTitles]);
 
-    const reqSeq = searchReqSeqRef.current;
-    loadingMoreRef.current = true;
-    setLoadingMoreScope(scope);
-    setMoreErrorScope(null);
+  const senderFacetList = useMemo(() => {
+    return Object.entries(facets?.sender || {})
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([k, count]) => ({ key: k, label: facetTitles[k] || k, count }));
+  }, [facets?.sender, facetTitles]);
 
-    if (loadMoreAbortRef.current) loadMoreAbortRef.current.abort();
-    const controller = new AbortController();
-    loadMoreAbortRef.current = controller;
-    const { signal } = controller;
-    const cursor = currentRes.next_cursor;
-
-    try {
-      if (scope === 'messages') {
-        const more = await apiJson<WebSearchResponse>(
-          `/api/search${qs({
-            ...commonParams,
-            limit: 30,
-            relevance: relApiParam,
-            facets: 'false',
-            cursor,
-          })}`,
-          { signal }
-        );
-        if (reqSeq !== searchReqSeqRef.current) return;
-        setMsgRes((prev) => mergeHits(prev, more));
-      } else if (scope === 'images') {
-        const more = await apiJson<WebSearchResponse>(
-          `/api/search${qs({
-            ...buildImageSearchParams(),
-            facets: 'false',
-            cursor,
-          })}`,
-          { signal }
-        );
-        if (reqSeq !== searchReqSeqRef.current) return;
-        setImgRes((prev) => mergeHits(prev, more));
-      } else if (scope === 'files') {
-        const more = await apiJson<WebSearchResponse>(
-          `/api/search${qs({
-            ...commonParams,
-            kind: 'file',
-            limit: 30,
-            facets: 'false',
-            cursor,
-          })}`,
-          { signal }
-        );
-        if (reqSeq !== searchReqSeqRef.current) return;
-        setFileRes((prev) => mergeHits(prev, more));
-      } else if (scope === 'moments') {
-        const more = await apiJson<MomentSearchResponse>(
-          `/api/moments/search${qs({
-            q: commonParams.q,
-            author: urlSender,
-            after: commonParams.after,
-            before: commonParams.before,
-            mode: urlMode,
-            relevance: relApiParam,
-            limit: 25,
-            cursor,
-          })}`,
-          { signal }
-        );
-        if (reqSeq !== searchReqSeqRef.current) return;
-        setMomRes((prev) => mergeHits(prev, more));
-      } else {
-        const more = await apiJson<ArticleSearchResponse>(
-          `/api/articles/search${qs({
-            q: commonParams.q,
-            after: commonParams.after,
-            before: commonParams.before,
-            mode: urlMode,
-            relevance: relApiParam,
-            limit: 25,
-            cursor,
-          })}`,
-          { signal }
-        );
-        if (reqSeq !== searchReqSeqRef.current) return;
-        setArtRes((prev) => mergeHits(prev, more));
-      }
-    } catch (e) {
-      if ((e as { name?: string })?.name !== 'AbortError' && reqSeq === searchReqSeqRef.current) {
-        setMoreErrorScope(scope);
-      }
-    } finally {
-      if (reqSeq === searchReqSeqRef.current) {
-        loadingMoreRef.current = false;
-        setLoadingMoreScope(null);
-      }
-    }
-  };
-
-  const facetTitles = useMemo<Record<string, string>>(() => {
-    const map: Record<string, string> = {};
-    for (const r of roomsLookupQuery.data?.items || []) {
-      if (r.room_id && r.title) map[r.room_id] = r.title;
-    }
-    for (const r of dirRes.rooms) {
-      if (r.room_id && r.title) map[r.room_id] = r.title;
-    }
-    for (const p of dirRes.people) {
-      if (p.handle && p.display_name) map[p.handle] = p.display_name;
-    }
-    for (const h of [...(msgRes?.hits || []), ...(imgRes?.hits || []), ...(fileRes?.hits || [])]) {
-      if (h.room_id && h.room_title) map[h.room_id] = h.room_title;
-      if (h.sender && h.sender_name) map[h.sender] = h.sender_name;
-    }
-    Object.assign(map, msgRes?.facet_titles || {});
-    return map;
-  }, [roomsLookupQuery.data, dirRes, msgRes, imgRes, fileRes]);
-
-  const mobileFilterCount =
-    (urlKind ? 1 : 0) + (urlRoom ? 1 : 0) + (urlSender ? 1 : 0) + (urlHasImage ? 1 : 0);
-
-  const tokens: ActiveFilterToken[] = [];
-  if (urlRoom) tokens.push({ key: 'room', label: '在', value: facetTitles[urlRoom] || urlRoom });
-  if (urlSender) {
-    tokens.push({ key: 'sender', label: '来自', value: facetTitles[urlSender] || urlSender });
-  }
-  if (urlMonth) tokens.push({ key: 'month', label: '时间', value: urlMonth });
-  if (urlAfter || urlBefore) {
-    const aStr = urlAfter ? fmtShortDate(urlAfter) : '…';
-    const bStr = urlBefore ? fmtShortDate(urlBefore - 1) : '…';
-    tokens.push({ key: 'range', label: '日期', value: `${aStr} — ${bStr}` });
-  }
-  if (urlKind) {
-    const kl = SEARCH_KINDS.find((k) => k.value === urlKind)?.label || urlKind;
-    tokens.push({ key: 'kind', label: '类型', value: kl });
-  }
-  if (urlHasImage) tokens.push({ key: 'has_image', label: '筛选', value: '仅含图片' });
-
-  const removeToken = (key: string) => {
-    if (key === 'range') updateUrl({ after: '', before: '' });
-    else updateUrl({ [key]: '' });
-  };
-
-  const monthFacets = msgRes?.facets?.month || {};
-  const availYears = Array.from(
-    new Set(Object.keys(monthFacets).map((k) => k.slice(0, 4)))
-  ).sort();
-  const monthsOfYear = Array.from({ length: 12 }, (_, i) => {
-    const m = `${histYear}-${String(i + 1).padStart(2, '0')}`;
-    return { ym: m, label: String(i + 1), count: monthFacets[m] || 0 };
-  });
-
-  const topRooms = Object.entries(msgRes?.facets?.room || {})
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 5);
-  const topSenders = Object.entries(msgRes?.facets?.sender || {})
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 5);
-
-  const isSaved = saved.some(
-    (s) => s.q === parseQueryInput(urlQ).q && (s.filters?.room || '') === urlRoom
-  );
-
-  const hasActiveScopeData =
-    urlScope === 'messages'
-      ? Boolean(msgRes)
-      : urlScope === 'contacts'
-        ? dirRes.people.length > 0 || dirRes.rooms.length > 0
-        : urlScope === 'images'
-          ? Boolean(imgRes)
-          : urlScope === 'files'
-            ? Boolean(fileRes)
-            : urlScope === 'moments'
-              ? Boolean(momRes)
-              : urlScope === 'articles'
-                ? Boolean(artRes)
-                : urlScope === 'ledger'
-                  ? Boolean(ledRes)
-                  : false;
-
-  const showScopeLoading =
-    loadedScope !== urlScope || (loading && (urlScope === 'all' || !hasActiveScopeData));
+  const isSelected = (id: string) => Boolean(effectivePreview && effectivePreview.id === id);
 
   return (
-    <div class="page-scroll">
-      <div class="page-inner">
-        <SearchFilterBar
-          inputRef={inputRef}
-          inputVal={inputVal}
-          isComposing={isComposing}
-          focused={focused}
-          hasCriteria={hasCriteria}
-          showScopeTabs={hasCriteria && !indexUnavailable}
-          isSaved={isSaved}
-          urlAfter={urlAfter}
-          urlBefore={urlBefore}
-          urlScope={urlScope}
-          urlMode={urlMode}
-          counts={counts}
-          tokens={tokens}
-          dirRes={dirRes}
-          topRooms={topRooms}
-          facetTitles={facetTitles}
-          recent={recent}
-          onChangeInput={setInputVal}
-          onChangeComposing={setIsComposing}
-          onChangeFocused={setFocused}
-          onChangeDateRange={({ after, before }) =>
-            updateUrl({ month: '', after: after || '', before: before || '' })
-          }
-          onRemoveToken={removeToken}
-          onClearAll={() => {
-            setInputVal('');
-            navigate('/search');
-          }}
-          onSaveSearch={() => void handleSaveSearch()}
-          onCommitRecent={commitRecent}
-          onUpdateUrl={(patch) => updateUrl(patch)}
-          showMobileFilterBtn={urlScope === 'messages'}
-          mobileFilterCount={mobileFilterCount}
-          onOpenMobileFilters={() => setMobileFacetsOpen(true)}
-        />
+    <div
+      ref={rootRef}
+      class="wx solo"
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') {
+          setFilterOpen(false);
+        } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+          e.preventDefault();
+          inputRef.current?.focus();
+        }
+      }}
+    >
+      <div class="stage">
+        <main class="main" aria-label="检索">
+          <div
+            ref={scrollRef}
+            class={`scr flow ${isActive ? 'tall' : ''}`}
+            tabIndex={0}
+            aria-label="结果"
+            onScroll={(e) => saveScroll('search:res', e.currentTarget.scrollTop)}
+          >
+            {!isActive ? (
+              <div class="land">
+                <section>
+                  <h2>最近</h2>
+                  {recentList.length === 0 ? (
+                    <p class="meta" style={{ padding: '8px 10px' }}>
+                      暂无最近检索
+                    </p>
+                  ) : (
+                    recentList.slice(0, 8).map((r, i) => (
+                      <div key={i} class="row svd" style={{ gap: 0 }}>
+                        <button
+                          type="button"
+                          class="fopt"
+                          onClick={() => {
+                            setQInput(r.q || '');
+                            setDebouncedQ(r.q || '');
+                            setRoom(r.filters?.room || null);
+                            setSender(r.filters?.sender || null);
+                            setKind(r.filters?.kind || null);
+                            setTag(r.filters?.tag || null);
+                            setMonth(r.filters?.month || null);
+                            setHasImage(Boolean(r.filters?.has_image));
+                          }}
+                        >
+                          <span class="truncate">
+                            {r.q || (r.filters?.tag ? `#${r.filters.tag}` : '筛选检索')}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          class="icon-btn"
+                          aria-label="移除最近检索"
+                          onClick={() => setRecentList(removeRecentSearch(i))}
+                        >
+                          <X size={14} aria-hidden="true" />
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </section>
 
-        {!hasCriteria ? (
-          <SearchLanding
-            recent={recent}
-            saved={saved}
-            roomTitleMap={facetTitles}
-            onSelectRecent={(r) =>
-              updateUrl({
-                q: r.q || '',
-                room: r.filters?.room || '',
-                sender: r.filters?.sender || '',
-                month: r.filters?.month || '',
-                kind: r.filters?.kind || '',
-              })
-            }
-            onRemoveRecent={(idx) => setRecent(removeRecentSearch(idx))}
-            onOpenSaved={(s) => void openSavedSearch(s)}
-            onDeleteSaved={(id) => void deleteSavedSearch(id)}
-          />
-        ) : indexUnavailable ? (
-          <div class="card">
-            <EmptyState
-              icon={AlertTriangle}
-              text="检索索引未就绪，请运行 wx-db rebuild 重建索引"
-            />
+                <section>
+                  <h2>已保存</h2>
+                  {!savedSearches || savedSearches.length === 0 ? (
+                    <p class="meta" style={{ padding: '8px 10px' }}>
+                      暂无已保存检索
+                    </p>
+                  ) : (
+                    savedSearches.map((s) => (
+                      <div key={s.id} class="row svd" style={{ gap: 0 }}>
+                        <button
+                          type="button"
+                          class="fopt"
+                          onClick={() => {
+                            setQInput(s.q || '');
+                            setDebouncedQ(s.q || '');
+                            setRoom(s.filters?.room || null);
+                            setSender(s.filters?.sender || null);
+                            setKind(s.filters?.kind || null);
+                            setTag(s.filters?.tag || null);
+                            setHasImage(Boolean(s.filters?.has_image));
+                            void apiJson(`/api/saved-searches/${s.id}`, {
+                              method: 'PATCH',
+                              body: { last_seen_ts: Math.floor(Date.now() / 1000) },
+                            })
+                              .then(() => queryClient.invalidate('/api/saved-searches'))
+                              .catch(() => {});
+                          }}
+                        >
+                          <span class="truncate">{s.name}</span>
+                          {s.new_count && s.new_count > 0 ? (
+                            <span class="chip">新增 {s.new_count}</span>
+                          ) : null}
+                        </button>
+                        <button
+                          type="button"
+                          class="icon-btn"
+                          aria-label={`删除 ${s.name}`}
+                          onClick={() => void handleDeleteSaved(s.id)}
+                        >
+                          <X size={14} aria-hidden="true" />
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </section>
+
+                <section>
+                  <h2>标签</h2>
+                  {!allTags || allTags.length === 0 ? (
+                    <p class="meta" style={{ padding: '8px 10px' }}>
+                      暂无标签
+                    </p>
+                  ) : (
+                    <div class="row" style={{ flexWrap: 'wrap', padding: '4px 8px' }}>
+                      {allTags.map((t) => (
+                        <button
+                          key={t.tag}
+                          type="button"
+                          class="tok"
+                          style={{ paddingRight: '13px' }}
+                          onClick={() => {
+                            setTag(t.tag);
+                            setSelected(null);
+                            setPreviewClosed(false);
+                          }}
+                        >
+                          <span style={{ opacity: 0.45, marginRight: '2px' }}>#</span>
+                          {t.tag}
+                          <span class="mono" style={{ opacity: 0.7, fontSize: '12px' }}>
+                            {t.count}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              </div>
+            ) : (
+              <div class="res">
+                <div class="mb">
+                  <MonthBars
+                    months={monthBarsData}
+                    active={month}
+                    onPick={(ym) => {
+                      setMonth((prev) => (prev === ym ? null : ym));
+                      setFromDate('');
+                      setToDate('');
+                      setSelected(null);
+                    }}
+                    unit="条"
+                  />
+                </div>
+
+                {overviewLoading && !overview ? (
+                  <LoadingState text="正在检索…" />
+                ) : totalAll === 0 ? (
+                  <div class="empty">
+                    <p>没有结果</p>
+                    <button type="button" class="btn btn-secondary" onClick={clearAll}>
+                      清空条件
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    {/* Contacts & Rooms */}
+                    {(peopleList.length > 0 || roomsList.length > 0) && (
+                      <>
+                        {effectiveScope === 'all' && <h2 class="sec">会话与联系人</h2>}
+                        {peopleList.map((p) => {
+                          const navId = `p:${p.handle}`;
+                          const t: PreviewTarget = { kind: 'person', id: navId, person: p };
+                          return (
+                            <div
+                              key={navId}
+                              data-nav-id={navId}
+                              class={`row prow ${isSelected(navId) ? 'on' : ''}`}
+                            >
+                              <button
+                                type="button"
+                                class="hit"
+                                style={{ alignItems: 'center' }}
+                                onClick={() => {
+                                  setSelected(t);
+                                  setPreviewClosed(false);
+                                }}
+                                onDblClick={() => openTargetPage(t)}
+                              >
+                                <Avatar
+                                  id={p.handle}
+                                  name={p.display_name}
+                                  sha256={p.avatar_sha256}
+                                  size={44}
+                                />
+                                <span style={{ minWidth: 0 }}>
+                                  <b
+                                    class="truncate"
+                                    style={{
+                                      display: 'block',
+                                      fontWeight: 600,
+                                      color: 'var(--ink)',
+                                      lineHeight: 1.4,
+                                    }}
+                                  >
+                                    {p.display_name}
+                                  </b>
+                                  <span class="meta">
+                                    {p.matched?.text && p.matched.text !== p.display_name
+                                      ? p.matched.text
+                                      : '联系人'}
+                                  </span>
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                class="txb"
+                                style={{ flex: 'none' }}
+                                onClick={() => {
+                                  setSender(p.handle);
+                                  setQInput('');
+                                  setDebouncedQ('');
+                                  setScope('all');
+                                  setSelected(null);
+                                }}
+                              >
+                                只搜 TA
+                              </button>
+                            </div>
+                          );
+                        })}
+                        {roomsList.map((r) => {
+                          const navId = `r:${r.room_id}`;
+                          const t: PreviewTarget = { kind: 'room', id: navId, room: r };
+                          return (
+                            <div
+                              key={navId}
+                              data-nav-id={navId}
+                              class={`row prow ${isSelected(navId) ? 'on' : ''}`}
+                            >
+                              <button
+                                type="button"
+                                class="hit"
+                                style={{ alignItems: 'center' }}
+                                onClick={() => {
+                                  setSelected(t);
+                                  setPreviewClosed(false);
+                                }}
+                                onDblClick={() => openTargetPage(t)}
+                              >
+                                <Avatar
+                                  id={r.room_id}
+                                  name={r.title}
+                                  sha256={r.avatar_sha256}
+                                  size={44}
+                                />
+                                <span style={{ minWidth: 0 }}>
+                                  <b
+                                    class="truncate"
+                                    style={{
+                                      display: 'block',
+                                      fontWeight: 600,
+                                      color: 'var(--ink)',
+                                      lineHeight: 1.4,
+                                    }}
+                                  >
+                                    {r.title}
+                                  </b>
+                                  <span class="meta">
+                                    {r.kind === 'group' ? '群聊' : r.kind === 'biz' ? '公众号' : '会话'}
+                                  </span>
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                class="txb"
+                                style={{ flex: 'none' }}
+                                onClick={() => {
+                                  setRoom(r.room_id);
+                                  setQInput('');
+                                  setDebouncedQ('');
+                                  setScope('all');
+                                  setSelected(null);
+                                }}
+                              >
+                                只搜这里
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </>
+                    )}
+
+                    {/* Messages */}
+                    {msgHits.length > 0 && (
+                      <>
+                        <h2 class="sec">
+                          <span>{effectiveScope === 'all' ? '消息' : ''}</span>
+                          <span>
+                            <button
+                              type="button"
+                              class={`txb ${relevance ? '' : 'on'}`}
+                              onClick={() => setRelevance(false)}
+                            >
+                              最新
+                            </button>
+                            <button
+                              type="button"
+                              class={`txb ${relevance ? 'on' : ''}`}
+                              onClick={() => setRelevance(true)}
+                            >
+                              最相关
+                            </button>
+                          </span>
+                        </h2>
+                        {msgHits.map((h) => {
+                          const navId = `m:${h.id}`;
+                          const t: PreviewTarget = { kind: 'msg', id: navId, hit: h };
+                          const snip = h.snippets?.[0];
+                          return (
+                            <button
+                              key={navId}
+                              type="button"
+                              data-nav-id={navId}
+                              class={`hit ${isSelected(navId) ? 'on' : ''}`}
+                              onClick={() => {
+                                setSelected(t);
+                                setPreviewClosed(false);
+                              }}
+                              onDblClick={() => openTargetPage(t)}
+                            >
+                              <Avatar
+                                id={h.sender}
+                                name={h.sender_name}
+                                sha256={h.sender_avatar}
+                                size={44}
+                              />
+                              <span style={{ minWidth: 0 }}>
+                                <span class="row">
+                                  <b
+                                    style={{
+                                      fontWeight: 600,
+                                      fontSize: '13.5px',
+                                      color: 'var(--ink)',
+                                      flex: 'none',
+                                    }}
+                                  >
+                                    {h.sender_name}
+                                  </b>
+                                  {h.room_title && h.room_title !== h.sender_name && (
+                                    <span class="meta truncate">{h.room_title}</span>
+                                  )}
+                                  {snip && <KindChip kind={snip.kind} />}
+                                  <span class="mono micro" style={{ marginLeft: 'auto', flex: 'none' }}>
+                                    {fmtDate(h.sent_ts)}
+                                  </span>
+                                </span>
+                                <span class="ln t2">
+                                  <HighlightText
+                                    text={snip?.text || h.forward_title || '[消息]'}
+                                    byteSpans={snip?.spans}
+                                    query={parsed.q}
+                                  />
+                                </span>
+                              </span>
+                            </button>
+                          );
+                        })}
+                        {effectiveScope === 'all' && (counts.messages || 0) > 6 && (
+                          <button
+                            type="button"
+                            class="txb go more"
+                            onClick={() => {
+                              setScope('messages');
+                              setSelected(null);
+                            }}
+                          >
+                            全部 {(counts.messages || 0).toLocaleString('en-US')} 条
+                          </button>
+                        )}
+                        {effectiveScope === 'messages' && (
+                          <InfiniteScrollFooter
+                            hasMore={msgInfinite.hasMore}
+                            loading={msgInfinite.loadingMore}
+                            error={Boolean(msgInfinite.moreError)}
+                            cursor={msgInfinite.nextCursor}
+                            onLoadMore={() => void msgInfinite.loadMore()}
+                            compact
+                          />
+                        )}
+                      </>
+                    )}
+
+                    {/* Images */}
+                    {imgHits.length > 0 && (
+                      <>
+                        {effectiveScope === 'all' && <h2 class="sec">图片</h2>}
+                        <div class="igrid">
+                          {imgHits.map((h) => {
+                            const sha = h.attachment?.blob_sha256 || h.attachment?.thumb_sha256;
+                            if (!sha) return null;
+                            const navId = `i:${h.id}:${sha}`;
+                            const t: PreviewTarget = { kind: 'img', id: navId, hit: h, sha };
+                            return (
+                              <button
+                                key={navId}
+                                type="button"
+                                data-nav-id={navId}
+                                class={`pic ${isSelected(navId) ? 'on' : ''}`}
+                                aria-label={`${h.room_title} ${fmtDate(h.sent_ts)}`}
+                                onClick={() => {
+                                  setSelected(t);
+                                  setPreviewClosed(false);
+                                }}
+                                onDblClick={() => openTargetPage(t)}
+                              >
+                                <img
+                                  src={blobUrl(h.attachment?.thumb_sha256 || sha, { thumb: 480 })}
+                                  alt=""
+                                  loading="lazy"
+                                />
+                              </button>
+                            );
+                          })}
+                        </div>
+                        {effectiveScope === 'images' && (
+                          <InfiniteScrollFooter
+                            hasMore={msgInfinite.hasMore}
+                            loading={msgInfinite.loadingMore}
+                            error={Boolean(msgInfinite.moreError)}
+                            cursor={msgInfinite.nextCursor}
+                            onLoadMore={() => void msgInfinite.loadMore()}
+                            compact
+                          />
+                        )}
+                      </>
+                    )}
+
+                    {/* Files */}
+                    {fileHits.length > 0 && (
+                      <>
+                        {effectiveScope === 'all' && <h2 class="sec">文件</h2>}
+                        {fileHits.map((h) => {
+                          const navId = `f:${h.id}`;
+                          const t: PreviewTarget = { kind: 'msg', id: navId, hit: h };
+                          const fname = h.attachment?.filename || h.snippets?.[0]?.text || '文件';
+                          const ext = fname.includes('.')
+                            ? (fname.split('.').pop() || 'FILE').slice(0, 4).toUpperCase()
+                            : 'FILE';
+                          return (
+                            <button
+                              key={navId}
+                              type="button"
+                              data-nav-id={navId}
+                              class={`hit ${isSelected(navId) ? 'on' : ''}`}
+                              onClick={() => {
+                                setSelected(t);
+                                setPreviewClosed(false);
+                              }}
+                              onDblClick={() => openTargetPage(t)}
+                            >
+                              <span class="rm-file-badge">{ext}</span>
+                              <span style={{ minWidth: 0 }}>
+                                <span class="row">
+                                  <b
+                                    class="truncate grow"
+                                    style={{ fontWeight: 600, fontSize: '14.5px', color: 'var(--ink)' }}
+                                  >
+                                    {fname}
+                                  </b>
+                                  <span class="mono micro" style={{ flex: 'none' }}>
+                                    {fmtDate(h.sent_ts)}
+                                  </span>
+                                </span>
+                                <span class="meta truncate" style={{ display: 'block', marginTop: '2px' }}>
+                                  {h.sender_name}，{h.room_title}
+                                </span>
+                              </span>
+                            </button>
+                          );
+                        })}
+                        {effectiveScope === 'files' && (
+                          <InfiniteScrollFooter
+                            hasMore={msgInfinite.hasMore}
+                            loading={msgInfinite.loadingMore}
+                            error={Boolean(msgInfinite.moreError)}
+                            cursor={msgInfinite.nextCursor}
+                            onLoadMore={() => void msgInfinite.loadMore()}
+                            compact
+                          />
+                        )}
+                      </>
+                    )}
+
+                    {/* Articles */}
+                    {artHits.length > 0 && (
+                      <>
+                        {effectiveScope === 'all' && <h2 class="sec">文章</h2>}
+                        {artHits.map((a) => {
+                          const navId = `a:${a.id}`;
+                          const t: PreviewTarget = { kind: 'art', id: navId, art: a };
+                          return (
+                            <button
+                              key={navId}
+                              type="button"
+                              data-nav-id={navId}
+                              class={`hit ${isSelected(navId) ? 'on' : ''}`}
+                              onClick={() => {
+                                setSelected(t);
+                                setPreviewClosed(false);
+                              }}
+                              onDblClick={() => openTargetPage(t)}
+                            >
+                              {a.cover_sha256 ? (
+                                <img
+                                  class="thumb"
+                                  src={blobUrl(a.cover_sha256, { thumb: 240 })}
+                                  alt=""
+                                  loading="lazy"
+                                />
+                              ) : (
+                                <Avatar
+                                  id={a.publisher_id}
+                                  name={a.publisher_name || a.title || '文'}
+                                  size={44}
+                                />
+                              )}
+                              <span style={{ minWidth: 0 }}>
+                                <span class="row">
+                                  <b
+                                    class="truncate grow"
+                                    style={{ fontWeight: 600, fontSize: '14.5px', color: 'var(--ink)' }}
+                                  >
+                                    {a.title || '未命名文章'}
+                                  </b>
+                                  {a.published_ts && (
+                                    <span class="mono micro" style={{ flex: 'none' }}>
+                                      {fmtDate(a.published_ts)}
+                                    </span>
+                                  )}
+                                </span>
+                                <span class="meta truncate" style={{ display: 'block', marginTop: '2px' }}>
+                                  {a.publisher_name || a.publisher_id}
+                                </span>
+                              </span>
+                            </button>
+                          );
+                        })}
+                        {effectiveScope === 'articles' && (
+                          <InfiniteScrollFooter
+                            hasMore={articlesInfinite.hasMore}
+                            loading={articlesInfinite.loadingMore}
+                            error={Boolean(articlesInfinite.moreError)}
+                            cursor={articlesInfinite.nextCursor}
+                            onLoadMore={() => void articlesInfinite.loadMore()}
+                            compact
+                          />
+                        )}
+                      </>
+                    )}
+
+                    {/* Moments */}
+                    {momHits.length > 0 && (
+                      <>
+                        {effectiveScope === 'all' && <h2 class="sec">朋友圈</h2>}
+                        {momHits.map((m) => {
+                          const navId = `o:${m.id}`;
+                          const t: PreviewTarget = { kind: 'mom', id: navId, moment: m };
+                          return (
+                            <button
+                              key={navId}
+                              type="button"
+                              data-nav-id={navId}
+                              class={`hit ${isSelected(navId) ? 'on' : ''}`}
+                              onClick={() => {
+                                setSelected(t);
+                                setPreviewClosed(false);
+                              }}
+                              onDblClick={() => openTargetPage(t)}
+                            >
+                              <Avatar
+                                id={m.author}
+                                name={m.author_name}
+                                sha256={m.author_avatar}
+                                size={44}
+                              />
+                              <span style={{ minWidth: 0 }}>
+                                <span class="row">
+                                  <b
+                                    class="truncate grow"
+                                    style={{ fontWeight: 600, fontSize: '14.5px', color: 'var(--ink)' }}
+                                  >
+                                    {m.text || m.link_title || '[图片动态]'}
+                                  </b>
+                                  <span class="mono micro" style={{ flex: 'none' }}>
+                                    {fmtDate(m.posted_ts)}
+                                  </span>
+                                </span>
+                                <span class="meta truncate" style={{ display: 'block', marginTop: '2px' }}>
+                                  {m.author_name}
+                                </span>
+                              </span>
+                            </button>
+                          );
+                        })}
+                        {effectiveScope === 'moments' && (
+                          <InfiniteScrollFooter
+                            hasMore={momentsInfinite.hasMore}
+                            loading={momentsInfinite.loadingMore}
+                            error={Boolean(momentsInfinite.moreError)}
+                            cursor={momentsInfinite.nextCursor}
+                            onLoadMore={() => void momentsInfinite.loadMore()}
+                            compact
+                          />
+                        )}
+                      </>
+                    )}
+
+                    {/* Ledger (entries + transfers) */}
+                    {(ledgerEntryHits.length > 0 || transferHits.length > 0) && (
+                      <>
+                        {effectiveScope === 'all' && <h2 class="sec">账单</h2>}
+                        {ledgerEntryHits.map((e) => {
+                          const navId = `e:${e.id}`;
+                          const t: PreviewTarget = { kind: 'entry', id: navId, entry: e };
+                          const sign = e.tx_kind === 'expense' ? '−' : '+';
+                          return (
+                            <button
+                              key={navId}
+                              type="button"
+                              data-nav-id={navId}
+                              class={`hit ${isSelected(navId) ? 'on' : ''}`}
+                              onClick={() => {
+                                setSelected(t);
+                                setPreviewClosed(false);
+                              }}
+                              onDblClick={() => openTargetPage(t)}
+                            >
+                              <span class="avatar s40">
+                                <ReceiptText size={18} aria-hidden="true" />
+                              </span>
+                              <span style={{ minWidth: 0 }}>
+                                <span class="row">
+                                  <b
+                                    class="truncate grow"
+                                    style={{ fontWeight: 600, fontSize: '14.5px', color: 'var(--ink)' }}
+                                  >
+                                    {e.counterparty || '账单记录'}
+                                  </b>
+                                  <span class="mono micro" style={{ flex: 'none' }}>
+                                    {sign}
+                                    {e.amount_formatted}
+                                  </span>
+                                </span>
+                                <span class="meta truncate" style={{ display: 'block', marginTop: '2px' }}>
+                                  {fmtDate(e.occurred_at)} {e.category || ''}
+                                </span>
+                              </span>
+                            </button>
+                          );
+                        })}
+                        {transferHits.map((tr) => {
+                          const navId = `t:${tr.transfer_id}`;
+                          const t: PreviewTarget = { kind: 'transfer', id: navId, transfer: tr };
+                          return (
+                            <button
+                              key={navId}
+                              type="button"
+                              data-nav-id={navId}
+                              class={`hit ${isSelected(navId) ? 'on' : ''}`}
+                              onClick={() => {
+                                setSelected(t);
+                                setPreviewClosed(false);
+                              }}
+                              onDblClick={() => openTargetPage(t)}
+                            >
+                              <span class="avatar s40">
+                                <ReceiptText size={18} aria-hidden="true" />
+                              </span>
+                              <span style={{ minWidth: 0 }}>
+                                <span class="row">
+                                  <b
+                                    class="truncate grow"
+                                    style={{ fontWeight: 600, fontSize: '14.5px', color: 'var(--ink)' }}
+                                  >
+                                    {tr.counterpart_name || tr.memo || '转账'}
+                                  </b>
+                                  <span class="mono micro" style={{ flex: 'none' }}>
+                                    {tr.amount || tr.status_text || ''}
+                                  </span>
+                                </span>
+                                <span class="meta truncate" style={{ display: 'block', marginTop: '2px' }}>
+                                  {fmtDate(tr.begin_ts)} {tr.room_title || ''}
+                                </span>
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
           </div>
-        ) : showScopeLoading ? (
-          <LoadingState />
-        ) : urlScope === 'all' ? (
-          <SearchOverview
-            loading={loading}
-            urlQ={urlQ}
-            dirRes={dirRes}
-            msgRes={msgRes}
-            imgRes={imgRes}
-            fileRes={fileRes}
-            artRes={artRes}
-            momRes={momRes}
-            ledRes={ledRes}
-            ledgerTotal={counts?.ledger}
-            onUpdateUrl={(patch) => updateUrl(patch)}
-            onOpenContext={(hit) => void openContextDrawer(hit)}
-          />
-        ) : (
-          <SearchScopeResults
-            scope={urlScope}
-            urlQ={urlQ}
-            urlRoom={urlRoom}
-            urlSender={urlSender}
-            urlMonth={urlMonth}
-            urlKind={urlKind}
-            urlHasImage={urlHasImage}
-            urlRel={urlRel}
-            msgRes={msgRes}
-            dirRes={dirRes}
-            imgRes={imgRes}
-            fileRes={fileRes}
-            momRes={momRes}
-            artRes={artRes}
-            ledRes={ledRes}
-            availYears={availYears}
-            histYear={histYear}
-            monthsOfYear={monthsOfYear}
-            topRooms={topRooms}
-            topSenders={topSenders}
-            facetTitles={facetTitles}
-            loadingMoreScope={loadingMoreScope}
-            moreErrorScope={moreErrorScope}
-            onSelectYear={setHistYear}
-            onUpdateUrl={(patch) => updateUrl(patch)}
-            onLoadMore={(sc) => void loadMoreScope(sc)}
-            onOpenContext={(hit) => void openContextDrawer(hit)}
-            onOpenSameImage={(sha) => void openSameImageDrawer(sha)}
-            onOpenLightbox={onOpenLightbox}
-          />
-        )}
+
+          {/* Floating Search Input + Scope Tabs + Filter Popover */}
+          <div class="fh wrap2">
+            <div class="cap gl sf">
+              <Search size={20} strokeWidth={1.7} aria-hidden="true" style={{ flex: 'none' }} />
+              {tokens.map((tok) => (
+                <button
+                  key={tok.key}
+                  type="button"
+                  class="tok pop-in"
+                  aria-label={`移除 ${tok.label}`}
+                  onClick={() => {
+                    tok.remove();
+                    setSelected(null);
+                  }}
+                >
+                  <span>{tok.label}</span>
+                  <X size={12} aria-hidden="true" />
+                </button>
+              ))}
+              <input
+                ref={inputRef}
+                type="text"
+                value={qInput}
+                placeholder={
+                  tokens.length > 0 ? '输入关键词' : '消息、图片文字、语音、文件、文章、账单'
+                }
+                aria-label="检索"
+                onInput={(e) => {
+                  setQInput(e.currentTarget.value);
+                  setSelected(null);
+                  setPreviewClosed(false);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    stepSelection(1);
+                  } else if (e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    stepSelection(-1);
+                  } else if (e.key === 'Enter' && effectivePreview) {
+                    e.preventDefault();
+                    openTargetPage(effectivePreview);
+                  } else if (e.key === 'Backspace' && !qInput && tokens.length > 0) {
+                    tokens[tokens.length - 1].remove();
+                    setSelected(null);
+                  }
+                }}
+              />
+
+              {isActive && (
+                <>
+                  <button
+                    type="button"
+                    class="icon-btn"
+                    aria-label="清空"
+                    title="清空"
+                    onClick={clearAll}
+                  >
+                    <X size={16} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    class="icon-btn hm"
+                    aria-label="保存检索"
+                    title="保存检索"
+                    onClick={() => void handleSaveSearch()}
+                  >
+                    <Bookmark size={17} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    class={`btn ${filterOpen ? 'btn-jade' : 'btn-ghost'}`}
+                    aria-expanded={filterOpen}
+                    onClick={() => setFilterOpen((v) => !v)}
+                  >
+                    <SlidersHorizontal size={15} aria-hidden="true" />
+                    <span>筛选</span>
+                  </button>
+                </>
+              )}
+            </div>
+
+            {isActive && (
+              <div class="cap gl scp">
+                <div class="segscroll">
+                  <SegmentedControl
+                    items={scopeItems}
+                    value={effectiveScope}
+                    onChange={(v) => {
+                      setScope(v);
+                      setSelected(null);
+                      setPreviewClosed(false);
+                      if (scrollRef.current) scrollRef.current.scrollTop = 0;
+                    }}
+                    ariaLabel="检索范围"
+                  />
+                </div>
+              </div>
+            )}
+
+            {filterOpen && isActive && (
+              <>
+                <div
+                  class="veil"
+                  style={{ zIndex: 40 }}
+                  onClick={() => setFilterOpen(false)}
+                />
+                <div
+                  class="popover pop-in fpanel"
+                  role="dialog"
+                  aria-label="筛选"
+                  style={{ transformOrigin: 'right top' }}
+                >
+                  <div class="fcols">
+                    <section>
+                      <h3>类型</h3>
+                      {kindFacetList
+                        .filter((it) => it.count > 0 || kind === it.key)
+                        .map((it) => {
+                          const on = kind === it.key;
+                          return (
+                            <button
+                              key={it.key}
+                              type="button"
+                              class={`fopt ${on ? 'on' : ''}`}
+                              aria-pressed={on}
+                              onClick={() => {
+                                setKind(on ? null : it.key);
+                                setSelected(null);
+                              }}
+                            >
+                              <span class="truncate">{it.label}</span>
+                              <em>{it.count}</em>
+                            </button>
+                          );
+                        })}
+                    </section>
+
+                    <section>
+                      <h3>会话</h3>
+                      {roomFacetList.length === 0 ? (
+                        <p class="micro" style={{ padding: '6px 10px' }}>
+                          暂无会话
+                        </p>
+                      ) : (
+                        roomFacetList.map((it) => {
+                          const on = room === it.key;
+                          return (
+                            <button
+                              key={it.key}
+                              type="button"
+                              class={`fopt ${on ? 'on' : ''}`}
+                              aria-pressed={on}
+                              onClick={() => {
+                                setRoom(on ? null : it.key);
+                                setSelected(null);
+                              }}
+                            >
+                              <span class="truncate">{it.label}</span>
+                              <em>{it.count}</em>
+                            </button>
+                          );
+                        })
+                      )}
+                    </section>
+
+                    <section>
+                      <h3>发送人</h3>
+                      {senderFacetList.length === 0 ? (
+                        <p class="micro" style={{ padding: '6px 10px' }}>
+                          暂无发送人
+                        </p>
+                      ) : (
+                        senderFacetList.map((it) => {
+                          const on = sender === it.key;
+                          return (
+                            <button
+                              key={it.key}
+                              type="button"
+                              class={`fopt ${on ? 'on' : ''}`}
+                              aria-pressed={on}
+                              onClick={() => {
+                                setSender(on ? null : it.key);
+                                setSelected(null);
+                              }}
+                            >
+                              <span class="truncate">{it.label}</span>
+                              <em>{it.count}</em>
+                            </button>
+                          );
+                        })
+                      )}
+                    </section>
+
+                    <section>
+                      <h3>日期</h3>
+                      <label style={{ display: 'block', padding: '2px 10px' }}>
+                        <span class="micro">从</span>
+                        <input
+                          class="fld"
+                          type="date"
+                          value={fromDate}
+                          style={{ padding: '7px 10px' }}
+                          onInput={(e) => {
+                            setFromDate(e.currentTarget.value);
+                            setMonth(null);
+                            setSelected(null);
+                          }}
+                        />
+                      </label>
+                      <label style={{ display: 'block', padding: '8px 10px 2px' }}>
+                        <span class="micro">到</span>
+                        <input
+                          class="fld"
+                          type="date"
+                          value={toDate}
+                          style={{ padding: '7px 10px' }}
+                          onInput={(e) => {
+                            setToDate(e.currentTarget.value);
+                            setMonth(null);
+                            setSelected(null);
+                          }}
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        class="row bare"
+                        role="switch"
+                        aria-checked={hasImage}
+                        style={{
+                          width: '100%',
+                          justifyContent: 'space-between',
+                          marginTop: '10px',
+                          padding: '8px 10px',
+                        }}
+                        onClick={() => {
+                          setHasImage((v) => !v);
+                          setSelected(null);
+                        }}
+                      >
+                        <span style={{ fontSize: '13.5px', color: 'var(--ink)' }}>仅含图片</span>
+                        <span class="switch-pill" aria-checked={hasImage} />
+                      </button>
+                    </section>
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+        </main>
+
+        <SearchPreviewPane
+          target={effectivePreview}
+          onClose={() => {
+            setPreviewClosed(true);
+            setSelected(null);
+          }}
+          onOpenLightbox={onOpenLightbox}
+        />
       </div>
-
-      {mobileFacetsOpen && urlScope === 'messages' && (
-        <Drawer
-          title="筛选条件"
-          subtitle={mobileFilterCount > 0 ? `已启用 ${mobileFilterCount} 项` : undefined}
-          onClose={() => setMobileFacetsOpen(false)}
-          footer={
-            <button
-              type="button"
-              class="btn btn-primary press"
-              onClick={() => setMobileFacetsOpen(false)}
-            >
-              完成
-            </button>
-          }
-        >
-          <SearchFacetsSidebar
-            msgRes={msgRes}
-            urlKind={urlKind}
-            urlRoom={urlRoom}
-            urlSender={urlSender}
-            urlHasImage={urlHasImage}
-            topRooms={topRooms}
-            topSenders={topSenders}
-            facetTitles={facetTitles}
-            onSelectKind={(k) => updateUrl({ kind: k })}
-            onToggleRoom={(rid) => updateUrl({ room: rid })}
-            onToggleSender={(sid) => updateUrl({ sender: sid })}
-            onToggleHasImage={() => updateUrl({ has_image: urlHasImage ? '' : '1' })}
-          />
-        </Drawer>
-      )}
-
-      <SearchDrawers
-        urlQ={urlQ}
-        ctxDrawer={ctxDrawer}
-        sameImgDrawer={sameImgDrawer}
-        onCloseCtx={closeContextDrawer}
-        onCloseSameImg={closeSameImageDrawer}
-      />
     </div>
   );
 }

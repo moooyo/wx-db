@@ -1,0 +1,177 @@
+/*
+ * wx-db Web · Responsive Container Query Overrides (MUST be imported LAST in index.css)
+ */
+
+/* ---- Breakpoint <= 1180px: Right pane becomes floating glass drawer ---- */
+@container wx (max-width: 1180px) {
+  .fcols { grid-template-columns: repeat(2, 1fr); }
+  .list { width: 348px; }
+  .list.w { width: 372px; }
+  .side, .side.wide {
+    position: absolute;
+    z-index: 40;
+    top: 10px;
+    right: 10px;
+    bottom: 10px;
+    height: auto;
+    border-radius: 22px;
+    background: var(--g-pop);
+    -webkit-backdrop-filter: blur(28px) saturate(185%);
+    backdrop-filter: blur(28px) saturate(185%);
+    box-shadow: 0 0 0 .5px rgba(0, 0, 0, .12), 0 18px 50px rgba(0, 0, 0, .18), var(--g-edge);
+  }
+  .side:not(.keep) {
+    top: 6px;
+    right: 6px;
+    bottom: 6px;
+    width: 304px;
+    border-radius: 30px;
+  }
+  .side.off, .side.none {
+    margin-right: 0;
+    transform: translateX(calc(100% + 24px));
+    visibility: hidden;
+  }
+  .side-h.two { padding: 66px 10px 8px; }
+  .side-h.one { padding: 6px 66px 8px 10px; }
+  .hasp, .hasp.off { --r: 56px; }
+  .hasp.tb, .hasp.tb.off { --r: 300px; }
+  .xbtn { display: inline-flex; }
+}
+
+/* ---- Breakpoint <= 1000px: Chat toolbar date collapses to icon ---- */
+@container wx (max-width: 1000px) {
+  .tbar.gl { width: auto; }
+  .tbar .datebtn { flex: none; width: 36px; padding: 0; }
+  .tbar .dlab { display: none; }
+  .hasp.tb, .hasp.tb.off { --r: 140px; }
+}
+
+/* ---- Breakpoint <= 760px: Single-column phone layout & bottom rail ---- */
+@container wx (max-width: 760px) {
+  .sm { display: inline-flex; }
+  .hm { display: none !important; }
+  .scr { scrollbar-width: none; scrollbar-gutter: auto; }
+  .svd .icon-btn { opacity: 1; }
+
+  .stage { --l: 0px; }
+  .solo, .gray { --l: 0px; }
+  .railw { left: 0; right: 0; top: auto; bottom: 0; padding: 0 14px 14px; }
+  .rail { width: 100%; height: 58px; flex-direction: row; padding: 4px; border-radius: 29px; }
+  .rail-nav { flex: 1; flex-direction: row; justify-content: space-between; gap: 0; }
+  .rail-item { width: auto; flex: 1; height: 50px; border-radius: 25px; }
+  .rail-lens { border-radius: 25px; }
+  .in > .railw, .host:has(.wx.in) > .railw { display: none; }
+  .rail::before { background: rgba(255, 255, 255, .76); }
+  @media (prefers-color-scheme: dark) {
+    .rail::before { background: rgba(46, 46, 50, .74); }
+  }
+
+  .lbv { --mw: 100cqw; --mh: calc(100vh - 148px); }
+  .lb-info { top: 10px; left: 10px; padding-right: 16px; max-width: calc(100cqw - 214px); }
+  .lb-acts { top: 10px; right: 10px; }
+  .lb-ar { display: none; }
+  .lb-x { width: 46px; }
+
+  .ptog.gl { top: 10px; right: 10px; width: 46px; height: 46px; }
+  .tbar.gl { top: 10px; right: 10px; }
+  .wx:not(.in):not(.solo) > .stage > .tbar { display: none; }
+  .hasp, .hasp.off { --r: 53px; }
+  .hasp.tb, .hasp.tb.off { --r: 133px; }
+  .stage .calp.popover { top: 64px !important; bottom: auto !important; }
+
+  .list, .list.w { width: 100%; padding-left: 0; --side: var(--bg); box-shadow: none; }
+  .dock { left: 12px; right: 12px; top: 10px; }
+  .dock .seg-track, .dock .round { height: 46px; }
+  .dock .seg-btn { min-height: 34px; }
+  .dock .round { width: 46px; }
+  .list .lscr { padding: 66px 8px 92px; }
+  .list .room-row.active, .list .room-row.pinned.active, .aitem.on, .hit.on { background: none; }
+
+  .main { display: none; }
+  .solo .main, .in .main, .gray .main { display: block; }
+  .in .list { display: none; }
+
+  .fh { top: 10px; left: 10px; right: calc(10px + var(--r, 0px)); gap: 7px; }
+  .cap { height: 46px; }
+  .cap-t { padding: 0 16px; }
+  .flow { padding: 72px 14px 40px; }
+  .solo .flow, .gray .flow { padding-bottom: 92px; }
+  .flow.tall { padding-top: 128px; }
+
+  .side.wide { inset: 10px; width: auto; }
+  .side:not(.keep) { inset: 4px; width: auto; border-radius: 29px; }
+  .solo .side, .solo .side.wide { bottom: 80px; }
+  .side-h.two { padding: 60px 8px 8px; }
+  .side-h.one { padding: 6px 60px 8px 6px; }
+
+  .mi { height: 46px; font-size: 16px; }
+  .msg-tools { display: none; }
+  .msg-bubble, .rm-quote { max-width: 100%; }
+  .msg-row.incoming .msg-body { padding-right: 10px; }
+  .msg-row.outgoing .msg-body { padding-left: 10px; }
+  .alb { grid-template-columns: repeat(3, 84px); }
+  .alb .pic { height: 84px; }
+  .alb.n2 { grid-template-columns: repeat(2, 124px); }
+  .alb.n2 .pic { height: 124px; }
+
+  .popover.sheet-pop {
+    left: 10px !important;
+    right: 10px !important;
+    width: auto !important;
+    max-width: none !important;
+    top: auto !important;
+    bottom: 82px !important;
+  }
+  .in .popover.sheet-pop { bottom: 10px !important; }
+  .fh .popover.fpanel {
+    left: 0 !important;
+    right: calc(0px - var(--r, 0px)) !important;
+    top: 54px !important;
+    bottom: auto !important;
+    max-width: none;
+  }
+
+  .sf { height: 48px; padding: 0 5px 0 14px; }
+  .sf input { font-size: 16px; }
+  .sf .btn { width: 36px; padding: 0; font-size: 0; gap: 0; }
+  .fpanel.popover { padding: 14px 10px; max-height: 72cqh; overflow-y: auto; }
+  .fcols { gap: 14px 6px; }
+  .land { grid-template-columns: 1fr; gap: 26px; padding: 4px 0; }
+  .sec { margin-left: 8px; margin-right: 8px; }
+  .hit { padding: 10px 8px; }
+  .igrid { padding: 4px 8px; grid-template-columns: repeat(3, 1fr); }
+  .scp .segscroll {
+    -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 18px), transparent 100%);
+    mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 18px), transparent 100%);
+  }
+
+  .yr { margin-left: 52px; font-size: 24px; }
+  .mo { grid-template-columns: 40px minmax(0, 1fr); }
+  .ph.n3 { grid-template-columns: repeat(3, 92px); }
+  .ph.n2, .ph.n4 { grid-template-columns: repeat(2, 108px); }
+
+  .paper .scr { padding: 78px 20px 60px; }
+  .read h1 { font-size: 23px; }
+
+  .lh { grid-template-columns: 1fr; padding: 4px 4px 10px; gap: 12px; }
+  .tb .hd { display: none; }
+  .tb th.wt { width: 21% !important; }
+  .tb td { text-overflow: clip; }
+  .tb td:not(:first-child) { text-overflow: ellipsis; }
+  .tb th.wa { width: 26% !important; }
+  .tb th.wc { width: 20% !important; }
+  .tb th.ws { width: 16% !important; }
+  .tb th.wp { width: 37% !important; }
+  .tb th.wq { width: 33% !important; }
+  .tb .dt { min-width: 0; }
+  .lsum { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  .lsum b { display: block; margin: 2px 0 0; }
+  .tb th, .tb td { padding: 0 4px; }
+  .tb th { height: 36px; }
+
+  .stk { grid-template-columns: repeat(3, 1fr); gap: 12px; }
+  .cap .seg-btn { padding: 0 12px; }
+  .scp .segscroll .seg-btn { flex-basis: 76px; padding: 0; }
+  .txb.more { margin-left: 55px; }
+}

@@ -14,7 +14,7 @@ import type {
 
 // ---- Routing & Global UI State ----
 
-export type LedgerSubroute = 'entries' | 'transfers' | 'red-packets';
+export type LedgerSubroute = 'entries' | 'transfers' | 'red-packets' | 'check';
 
 export type AppRoute =
   | { page: 'login' }
@@ -46,13 +46,23 @@ export interface AnchorRect {
 
 export interface LightboxMedia {
   sha256: string;
+  thumbSha256?: string | null;
   liveVideoSha256?: string | null;
   kind: 'image' | 'video';
   roomId?: string | null;
   messageId?: number | null;
+  senderName?: string | null;
+  senderAvatar?: string | null;
+  sentTs?: number | null;
+  width?: number | null;
+  height?: number | null;
+  durationMs?: number | null;
+  coverOnly?: boolean;
   alt?: string;
   notice?: string;
   filename?: string;
+  originRect?: AnchorRect | null;
+  getThumbRect?: (item: LightboxMedia) => AnchorRect | null;
   items?: LightboxMedia[];
   index?: number;
 }
@@ -173,6 +183,7 @@ export interface RecentSearchFilters {
   sender?: string;
   month?: string;
   kind?: string;
+  tag?: string;
   has_image?: boolean;
 }
 
@@ -186,6 +197,7 @@ export interface SavedSearchFilters {
   room?: string | null;
   sender?: string | null;
   kind?: string | null;
+  tag?: string | null;
   after?: number | null;
   before?: number | null;
   has_image?: boolean | null;
@@ -218,6 +230,7 @@ export interface WebMomentRow extends MomentRow {
 export interface MomentSearchResponse {
   total: number;
   hits: WebMomentRow[];
+  month_facets?: Record<string, number>;
   next_cursor: string | null;
   mode?: SearchModeValue;
   fallback?: boolean;
@@ -226,6 +239,7 @@ export interface MomentSearchResponse {
 export interface ArticleRefItem {
   room_id: string;
   room_title: string;
+  room_avatar?: string | null;
   message_id: number;
   sender_name: string;
   sent_ts: number;
@@ -277,8 +291,17 @@ export interface LedgerEntry {
 }
 
 export interface LedgerEntriesResponse {
+  total?: number;
   items: LedgerEntry[];
+  month_facets?: Record<string, number>;
   next_cursor: string | null;
+}
+
+export interface LedgerMonthTotals {
+  expense_minor: number;
+  income_minor: number;
+  refund_minor: number;
+  count: number;
 }
 
 export interface LedgerSummaryCounts {
@@ -289,6 +312,8 @@ export interface LedgerSummaryCounts {
 }
 
 export interface LedgerSummaryResponse {
+  currency?: string;
+  month?: string | null;
   months?: string[];
   currencies?: string[];
   scale?: number;
@@ -296,27 +321,46 @@ export interface LedgerSummaryResponse {
   income_minor?: number;
   refund_minor?: number;
   net_expense_minor?: number;
+  matched_count?: number;
+  by_month?: Record<string, LedgerMonthTotals>;
   counts?: LedgerSummaryCounts;
+  balance_verified?: boolean;
+}
+
+export interface LedgerIssueEntryRef {
+  entry_id: string;
+  occurred_at?: number | null;
+  month?: string | null;
+  counterparty?: string | null;
+  amount_formatted?: string;
+  currency?: string;
 }
 
 export interface LedgerIssueItem {
+  id?: string;
   kind?: string;
   message?: string;
+  entry_ref?: LedgerIssueEntryRef;
 }
 
 export interface LedgerPendingRefund {
   refund_settlement_id?: string;
+  reason?: string;
+  entry_ref?: LedgerIssueEntryRef;
 }
 
 export interface LedgerMatchCandidate {
+  id?: string;
   kind?: string;
+  reason?: string;
+  entry_ref?: LedgerIssueEntryRef;
 }
 
 export interface LedgerIssuesResponse {
   issues?: LedgerIssueItem[];
   pending_refunds?: LedgerPendingRefund[];
   match_candidates?: LedgerMatchCandidate[];
-  parse_issues?: unknown[];
+  parse_issues?: Array<{ raw_time?: string | null; raw_amount?: string | null; issue?: unknown }>;
 }
 
 export interface StatementControlReport {
@@ -341,8 +385,21 @@ export interface LedgerStatementRow {
 }
 
 export interface TransferCurrencySummary {
+  in_count?: number;
+  out_count?: number;
   in_sum_cents: number;
   out_sum_cents: number;
+  settled_in_sum_cents?: number;
+  settled_out_sum_cents?: number;
+}
+
+export interface TransferMonthSummary {
+  in_count: number;
+  out_count: number;
+  total_count: number;
+  in_sum_cents: number;
+  out_sum_cents: number;
+  settled_sum_cents: number;
 }
 
 export interface TransferSummary {
@@ -350,7 +407,12 @@ export interface TransferSummary {
   out_count: number;
   in_sum_cents: number;
   out_sum_cents: number;
+  settled_in_sum_cents?: number;
+  settled_out_sum_cents?: number;
+  unsettled_count?: number;
+  expired_count?: number;
   by_currency?: Record<string, TransferCurrencySummary>;
+  by_month?: Record<string, TransferMonthSummary>;
 }
 
 export interface WebTransferRow {
@@ -361,6 +423,7 @@ export interface WebTransferRow {
   room_title: string | null;
   message_id: number | null;
   begin_ts: number;
+  status_code?: number | null;
   payer_name: string | null;
   receiver_name: string | null;
   payer_is_self: boolean;
@@ -369,6 +432,8 @@ export interface WebTransferRow {
   memo: string | null;
   status_text: string | null;
   amount: string | null;
+  amount_cents?: number | null;
+  currency?: string;
   is_group_split?: boolean;
   is_mine?: boolean;
 }
@@ -383,6 +448,7 @@ export interface TransfersResponse {
 export interface SearchLedgerBundle {
   transfers: WebTransferRow[];
   entries: LedgerEntry[];
+  month_facets?: Record<string, number>;
 }
 
 export interface SearchOverviewResponse {
@@ -413,6 +479,7 @@ export interface ArchiveIndexStatus {
 }
 
 export interface ArchiveEnrichStatus {
+  configured?: boolean;
   ocr_done?: number;
   ocr_total?: number;
   voice_done?: number;
@@ -423,6 +490,7 @@ export interface ArchiveEnrichStatus {
 
 export interface ArchiveStatusResponse {
   account: string;
+  self_wxid?: string | null;
   archive_uid: string;
   messages: number;
   contacts: number;
@@ -436,6 +504,7 @@ export interface ArchiveStatusResponse {
   emoticons?: number;
   friend_requests?: number;
   solitaires?: number;
+  search_p50_ms?: number | null;
   last_ingest_ms?: number | null;
   last_message_ts?: number | null;
   last_verify_ms?: number | null;
