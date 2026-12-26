@@ -20,6 +20,7 @@ struct SettingsWindowView: View {
 
     @State private var savedBadgeGroup: SavedGroup?
     @State private var savedBadgeTask: Task<Void, Never>?
+    @State private var measuredContentHeight: CGFloat = 0
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -39,7 +40,7 @@ struct SettingsWindowView: View {
                 .padding(.top, 10)
                 .padding(.bottom, 14)
 
-            // Active tab content
+            // Active tab content pinned to top-leading without cross-tab height/transition fighting
             Group {
                 switch manager.selectedSettingsTab {
                 case .server:
@@ -51,9 +52,24 @@ struct SettingsWindowView: View {
                 }
             }
             .frame(width: DS.settingsWidth, alignment: .topLeading)
+            .transaction { $0.animation = nil }
         }
-        .frame(width: DS.settingsWidth)
         .fixedSize(horizontal: false, vertical: true)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            ceil(proxy.size.height)
+        } action: { newHeight in
+            if newHeight > 0 && abs(newHeight - measuredContentHeight) >= 1 {
+                measuredContentHeight = newHeight
+            }
+        }
+        .frame(
+            minWidth: DS.settingsWidth,
+            maxWidth: DS.settingsWidth,
+            minHeight: 0,
+            maxHeight: .infinity,
+            alignment: .top
+        )
+        .clipped()
         .overlay(alignment: .top) {
             ZStack {
                 WindowDragHandle()
@@ -68,11 +84,16 @@ struct SettingsWindowView: View {
             .ignoresSafeArea(.container, edges: .top)
         }
         .background(DS.window.ignoresSafeArea())
-        .background(SettingsWindowChromeConfigurator(title: manager.selectedSettingsTab.rawValue))
+        .background(
+            SettingsWindowChromeConfigurator(
+                title: manager.selectedSettingsTab.rawValue,
+                contentHeight: measuredContentHeight,
+                reduceMotion: reduceMotion
+            )
+        )
         .windowMinimizeBehavior(.disabled)
         .windowResizeBehavior(.disabled)
         .windowFullScreenBehavior(.disabled)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: manager.selectedSettingsTab)
         .onAppear {
             syncServerDraftFromManager()
             draftKeychainAccount = manager.config.account
@@ -103,13 +124,7 @@ struct SettingsWindowView: View {
                 let isSelected = manager.selectedSettingsTab == tab
                 Button {
                     guard manager.selectedSettingsTab != tab else { return }
-                    if reduceMotion {
-                        manager.selectedSettingsTab = tab
-                    } else {
-                        withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) {
-                            manager.selectedSettingsTab = tab
-                        }
-                    }
+                    manager.selectedSettingsTab = tab
                 } label: {
                     VStack(spacing: 2) {
                         Image(systemName: tab.icon)
@@ -136,6 +151,10 @@ struct SettingsWindowView: View {
         }
         .padding(4)
         .frame(width: 264, height: 56)
+        .animation(
+            reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.84),
+            value: manager.selectedSettingsTab
+        )
         .background {
             if reduceTransparency {
                 Capsule()
@@ -166,13 +185,7 @@ struct SettingsWindowView: View {
         let all = SettingsTab.allCases
         guard let idx = all.firstIndex(of: manager.selectedSettingsTab) else { return .ignored }
         let next = all[(idx + delta + all.count) % all.count]
-        if reduceMotion {
-            manager.selectedSettingsTab = next
-        } else {
-            withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) {
-                manager.selectedSettingsTab = next
-            }
-        }
+        manager.selectedSettingsTab = next
         return .handled
     }
 
@@ -873,10 +886,12 @@ private struct PopupCapsuleLabel: View {
     }
 }
 
-/// Configures the native `Settings` `NSWindow` for a seamless titlebar (eliminating classic
-/// toolbar separation seams) and clears unexpected initial auto-focus on first appear.
+/// Configures the Settings `NSWindow` chrome once and performs top-edge-pinned smooth AppKit
+/// height resizing whenever the active tab's measured content height changes.
 private struct SettingsWindowChromeConfigurator: NSViewRepresentable {
     let title: String
+    let contentHeight: CGFloat
+    let reduceMotion: Bool
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -891,29 +906,80 @@ private struct SettingsWindowChromeConfigurator: NSViewRepresentable {
     }
 
     private func apply(to view: NSView, coordinator: Coordinator) {
+        let nextTitle = title
+        let nextContentHeight = contentHeight
+        let shouldReduceMotion = reduceMotion
+
         DispatchQueue.main.async {
             guard let window = view.window else { return }
-            window.title = title
-            window.titleVisibility = .hidden
-            window.titlebarAppearsTransparent = true
-            window.titlebarSeparatorStyle = .none
-            window.toolbar = nil
-            window.styleMask.insert(.fullSizeContentView)
-            window.backgroundColor = NSColor(named: NSColor.Name("WxWindow")) ?? NSColor(DS.window)
-            window.isMovableByWindowBackground = true
-            window.standardWindowButton(.miniaturizeButton)?.isEnabled = false
-            window.standardWindowButton(.zoomButton)?.isEnabled = false
-            if !coordinator.clearedInitialFocus {
-                coordinator.clearedInitialFocus = true
+            let windowID = ObjectIdentifier(window)
+            if coordinator.configuredWindowID != windowID {
+                coordinator.configuredWindowID = windowID
+                coordinator.hasAppliedInitialFrame = false
+                coordinator.lastAppliedWindowHeight = nil
+                window.titleVisibility = .hidden
+                window.titlebarAppearsTransparent = true
+                window.titlebarSeparatorStyle = .none
+                window.toolbar = nil
+                window.styleMask.insert(.fullSizeContentView)
+                window.backgroundColor = NSColor(named: NSColor.Name("WxWindow")) ?? NSColor(DS.window)
+                window.isMovableByWindowBackground = true
+                window.standardWindowButton(.miniaturizeButton)?.isEnabled = false
+                window.standardWindowButton(.zoomButton)?.isEnabled = false
+                window.contentMinSize = NSSize(width: DS.settingsWidth, height: 200)
+                window.contentMaxSize = NSSize(width: DS.settingsWidth, height: 900)
                 window.initialFirstResponder = nil
                 DispatchQueue.main.async {
                     window.makeFirstResponder(nil)
+                }
+            }
+
+            if window.title != nextTitle {
+                window.title = nextTitle
+            }
+
+            guard nextContentHeight > 0 else { return }
+            let currentFrame = window.frame
+            let titlebarInset = max(0, currentFrame.height - window.contentLayoutRect.height)
+            let targetHeight = ceil(nextContentHeight + titlebarInset)
+
+            if let last = coordinator.lastAppliedWindowHeight,
+               abs(last - targetHeight) < 1,
+               abs(currentFrame.height - targetHeight) < 1
+            {
+                return
+            }
+
+            let isInitial = !coordinator.hasAppliedInitialFrame || !window.isVisible
+            coordinator.hasAppliedInitialFrame = true
+            coordinator.lastAppliedWindowHeight = targetHeight
+
+            var targetOriginY = currentFrame.maxY - targetHeight
+            if let visibleFrame = window.screen?.visibleFrame {
+                targetOriginY = max(visibleFrame.minY, targetOriginY)
+            }
+            let targetFrame = NSRect(
+                x: currentFrame.origin.x,
+                y: targetOriginY,
+                width: DS.settingsWidth,
+                height: targetHeight
+            )
+
+            if isInitial || shouldReduceMotion {
+                window.setFrame(targetFrame, display: true, animate: false)
+            } else {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.20
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    window.animator().setFrame(targetFrame, display: true)
                 }
             }
         }
     }
 
     final class Coordinator {
-        var clearedInitialFocus = false
+        var configuredWindowID: ObjectIdentifier?
+        var hasAppliedInitialFrame = false
+        var lastAppliedWindowHeight: CGFloat?
     }
 }

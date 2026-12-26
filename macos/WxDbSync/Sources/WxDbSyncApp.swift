@@ -127,13 +127,13 @@ struct WxDbSyncApp: App {
             }
         }
 
-        // 3. Settings Window (HANDOFF §2 & §6) — hiddenTitleBar ensures seamless Dark/Light background
+        // 3. Settings Window (HANDOFF §2 & §6) — hiddenTitleBar + top-pinned AppKit height resize
         Window("设置", id: "settings") {
             SettingsWindowView(manager: manager)
                 .background(WindowLifecycleAccessor(id: "settings", delegate: appDelegate, clearInitialFocus: true) { _ in })
         }
         .windowStyle(.hiddenTitleBar)
-        .windowResizability(.contentSize)
+        .defaultSize(width: DS.settingsWidth, height: 568)
         .defaultPosition(.center)
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
