@@ -35,6 +35,9 @@ pub(super) fn search_messages_hybrid(
     let Some(qv) = query_vec else {
         return reader.search_messages_with_maps(db, q, ord_maps, on_full_fallback);
     };
+    if q.tag.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+        return reader.search_messages_with_maps(db, q, ord_maps, on_full_fallback);
+    }
 
     // If the caller supplied a non-hybrid lexical continuation cursor, stay on the lexical path.
     let hybrid_offset = match q.cursor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -261,6 +264,9 @@ pub(super) fn search_articles_hybrid(
     let Some(qv) = query_vec else {
         return search::search_articles(db, q);
     };
+    if q.tag.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+        return search::search_articles(db, q);
+    }
 
     // Only `complete` articles are embedded; skip vector recall when filtering exclusively for
     // non-complete capture states (`pending`, `partial`, `blocked`, `failed`, `deleted`, `todo`).
@@ -328,6 +334,7 @@ pub(super) fn search_articles_hybrid(
             hits: Vec::new(),
             next_cursor: None,
             state_counts: lex_res.state_counts,
+            month_facets: lex_res.month_facets,
             fallback: false,
         });
     }
@@ -351,6 +358,7 @@ pub(super) fn search_articles_hybrid(
         hits,
         next_cursor,
         state_counts: lex_res.state_counts,
+        month_facets: lex_res.month_facets,
         fallback: lex_res.fallback && extra_sem == 0,
     })
 }
@@ -365,6 +373,9 @@ pub(super) fn search_moments_hybrid(
     let Some(qv) = query_vec else {
         return Ok((search::search_moments_query(db, q)?, HashSet::new()));
     };
+    if q.tag.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+        return Ok((search::search_moments_query(db, q)?, HashSet::new()));
+    }
 
     let offset: usize = q
         .cursor
@@ -419,6 +430,7 @@ pub(super) fn search_moments_hybrid(
                 total,
                 hits: Vec::new(),
                 next_cursor: None,
+                month_facets: lex_res.month_facets,
                 fallback: false,
             },
             HashSet::new(),
@@ -441,6 +453,7 @@ pub(super) fn search_moments_hybrid(
             total,
             hits,
             next_cursor,
+            month_facets: lex_res.month_facets,
             fallback: lex_res.fallback && extra_sem == 0,
         },
         sem_ids,

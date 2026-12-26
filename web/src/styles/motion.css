@@ -1,88 +1,108 @@
 /*
- * wx-db Web · High-craft Liquid Glass & Optical Motion System
- * Clean-room implementation inspired by Apple Liquid Glass & optical micro-interactions:
- *   01 Liquid Glass Lens (SVG Snell refraction + chromatic edge caustics + spring gel drag)
- *   02 Dynamic Island Morph (spring width/height/radius + staggered optical defocus reveal)
- *   03 Specular Light-Beam Sheen (pointer-lit prismatic border + dual-band optical sweep)
- *   04 Staggered Optical Rise (defocus blur -> crisp settle, first 10 items)
- *   05 Ink Wash Highlight (left-to-right liquid ink spread)
- *   06 Masked Per-Digit Odometer Reel (weighted digit roll)
+ * wx-db Web · Liquid Glass Material, Segmented Control, Expand & Motion Primitives
  */
 
-/* 01 · WebGL2 Liquid Glass Segmented Capsule (ref: motion-segmented-capsule) */
-.seg-track {
+/* Two-layer Liquid Glass: soft interior blur + crisp 3px refractive bevel edge */
+.gl, .dock .seg-track {
   position: relative;
-  display: flex;
-  padding: 4px;
-  border-radius: var(--r-ctl);
-  background: var(--seg-track-bg);
-  box-shadow:
-    inset 0 1px 1.5px rgba(0, 0, 0, .05),
-    inset 0 0 0 0.5px var(--line-soft);
-  user-select: none;
-  touch-action: none;
+  z-index: 0;
+  background: none;
+  box-shadow: var(--g-shadow);
 }
-.seg-track.capsule {
-  border-radius: 9999px;
-}
-.seg-track.capsule .lens,
-.seg-track.capsule .seg-btn {
-  border-radius: 9999px;
-}
-.seg-track.vertical {
-  flex-direction: column;
-  gap: 2px;
-}
-.lens {
-  position: absolute;
-  border-radius: var(--r-tok);
-  /* Clean Apple Liquid Glass droplet */
-  background: var(--lens-bg);
-  box-shadow: var(--glass-pill-shadow);
-  pointer-events: none;
-  transform-origin: center center;
-  overflow: hidden;
-  z-index: 2;
-}
-/* Pointer-tracked specular lens dome highlight */
-.lens::before {
+.gl::before, .dock .seg-track::before,
+.gl::after, .dock .seg-track::after {
   content: "";
   position: absolute;
   inset: 0;
   border-radius: inherit;
-  background: radial-gradient(
-    110px circle at var(--lens-px, 50%) var(--lens-py, 16%),
-    var(--lens-dome) 0%,
-    rgba(var(--accent-rgb), .06) 38%,
-    transparent 72%
-  );
-  opacity: .75;
   pointer-events: none;
 }
-/* Subtle glass specular hairline along top bezel */
-.lens::after {
-  content: "";
+.gl::before, .dock .seg-track::before {
+  z-index: -1;
+  background: var(--g-fill);
+  -webkit-backdrop-filter: blur(13px) saturate(190%);
+  backdrop-filter: blur(13px) saturate(190%);
+}
+.gl::after, .dock .seg-track::after {
+  z-index: -1;
+  padding: 3px;
+  -webkit-backdrop-filter: blur(1.5px) saturate(210%) brightness(1.08);
+  backdrop-filter: blur(1.5px) saturate(210%) brightness(1.08);
+  box-shadow: var(--g-edge);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+}
+
+/* Floating capsule container */
+.cap {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 48px;
+  max-width: 100%;
+  padding: 0 6px;
+  border-radius: 24px;
+}
+.cap .icon-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 18px;
+  color: var(--ink);
+  white-space: nowrap;
+}
+.cap .icon-btn:hover { background: var(--fill-2); }
+.cap .icon-btn.active { background: var(--g-lens); color: var(--ink); }
+.cap .datebtn { width: auto; font-size: 14px; font-weight: 500; }
+.cap .btn { height: 36px; border-radius: 18px; color: var(--ink); }
+.cap .micro { white-space: nowrap; }
+.cap-t { padding: 0 20px; font-size: 17px; font-weight: 600; color: var(--ink); }
+
+/* Segmented Control (content track vs floating glass capsule) */
+.segw { flex: 1; min-width: 0; }
+.segscroll { min-width: 0; overflow-x: auto; scrollbar-width: none; border-radius: 18px; }
+.segscroll::-webkit-scrollbar { display: none; }
+
+.seg-track {
+  position: relative;
+  display: flex;
+  padding: 2px;
+  border-radius: 18px;
+  background: var(--fill);
+  user-select: none;
+  touch-action: none;
+}
+.seg-track.capsule { border-radius: 9999px; }
+.seg-track.capsule .lens, .seg-track.capsule .seg-btn { border-radius: 9999px; }
+.cap .seg-track { background: none; padding: 0; border-radius: 18px; }
+.cap .seg-btn { min-height: 36px; padding: 0 14px; }
+
+.lens {
   position: absolute;
-  left: 14%;
-  right: 14%;
-  top: 1px;
-  height: 30%;
-  border-radius: 9999px;
-  background: linear-gradient(
-    180deg,
-    var(--lens-caustic) 0%,
-    transparent 100%
-  );
+  border-radius: 16px;
+  background: #FFFFFF;
+  box-shadow: 0 0 0 .5px rgba(0, 0, 0, .05), 0 1px 3px rgba(0, 0, 0, .12);
   pointer-events: none;
+  transform-origin: center center;
+  z-index: 2;
 }
-.lens.is-active-drag {
-  box-shadow:
-    inset 0 1.5px 0 rgba(255, 255, 255, 1),
-    inset 1px 0 0 rgba(200, 232, 255, .45),
-    inset -1px 0 0 rgba(255, 224, 200, .4),
-    0 0 0 0.5px rgba(15, 23, 42, .07),
-    0 10px 26px -8px rgba(15, 23, 42, .16);
+@media (prefers-color-scheme: dark) {
+  .lens {
+    background: #6A6A70;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, .4);
+  }
 }
+.gl .lens, .dock .lens {
+  background: var(--g-lens);
+  box-shadow: none;
+  transition: background-color .2s, box-shadow .2s;
+}
+/* Active pointer drag turns glass lens into a translucent droplet */
+.gl .lens[data-drag], .dock .lens[data-drag] {
+  background: rgba(255, 255, 255, .22);
+  box-shadow: var(--g-edge), 0 0 0 .5px rgba(0, 0, 0, .08), 0 6px 16px rgba(0, 0, 0, .14);
+}
+
 .seg-btn {
   position: relative;
   z-index: 3;
@@ -90,320 +110,132 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  min-height: 34px;
-  padding: 0 11px;
+  gap: 5px;
+  min-height: 32px;
+  padding: 0 10px;
   border: 0;
+  border-radius: 16px;
   background: transparent;
-  border-radius: var(--r-tok);
-  color: var(--muted);
-  font-size: var(--fs-small);
+  color: var(--ink);
+  font-size: 13.5px;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
-  transition: color 240ms var(--ease-glide), transform 260ms var(--ease-press);
+  transition: color 180ms ease;
 }
-.seg-btn:active {
-  transform: scale(.96);
-}
-.seg-track.vertical .seg-btn {
-  justify-content: space-between;
-  padding: 0 12px;
-  min-height: 36px;
-}
-.seg-btn[aria-selected="true"],
-.seg-btn[aria-checked="true"] {
-  color: var(--ink);
-  font-weight: 600;
-}
-.seg-btn:hover:not([aria-selected="true"]):not([aria-checked="true"]) {
-  color: var(--ink-2);
-}
+.seg-btn[aria-selected="true"] { font-weight: 600; }
+.seg-btn.dim { color: var(--faint); }
+.seg-btn:disabled { cursor: default; }
 .seg-count {
-  font-family: var(--font-mono);
-  font-size: var(--fs-micro);
+  font-size: 12px;
+  font-weight: 400;
   color: var(--subtle);
+  font-variant-numeric: tabular-nums;
 }
-.seg-btn[aria-selected="true"] .seg-count,
-.seg-btn[aria-checked="true"] .seg-count {
-  color: var(--ink-3);
-}
+.seg-btn.dim .seg-count { color: var(--faint); }
 
-/* Vertical Liquid Glass Lens for Primary Nav Rail */
-.rail-nav {
-  position: relative;
-}
+/* Vertical / horizontal Rail Lens */
+.rail-nav { position: relative; }
 .rail-lens {
   position: absolute;
   left: 0;
+  top: 0;
   width: 52px;
   height: 54px;
-  border-radius: 18px;
-  background: var(--rail-lens-bg);
-  box-shadow: var(--glass-pill-shadow);
+  border-radius: 26px;
+  background: var(--g-lens);
   pointer-events: none;
   z-index: 0;
 }
-.rail-item {
-  position: relative;
-  z-index: 1;
-}
-.rail-item.active {
-  background: transparent;
-  box-shadow: none;
-}
 
-/* 02 · Dynamic Island Morph (spring geometry + optical blur-to-sharp reveal) */
-.island-panel {
-  transform-origin: 50% 0;
-  animation: islandOpen var(--dur-island) var(--ease-island) both;
-  backdrop-filter: blur(18px) saturate(1.3);
-  -webkit-backdrop-filter: blur(18px) saturate(1.3);
-  background: var(--popover-bg) !important;
+/* Smooth in-place expand (grid-row height transition, pushes content below smoothly) */
+.exp {
+  display: grid;
+  grid-template-rows: 0fr;
+  margin-top: -4px;
+  transition: grid-template-rows .28s var(--ease-sheet), margin-top .28s;
 }
-.island-panel > .island-in {
-  animation: opticalReveal 480ms 120ms var(--ease-glide) both;
-}
-@keyframes islandOpen {
-  from {
-    opacity: 0;
-    transform: translateY(-6px) scale(.92, .52);
-    border-radius: 34px;
-  }
-  to {
-    opacity: 1;
-    transform: none;
-    border-radius: var(--r-float);
-  }
-}
-@keyframes opticalReveal {
-  from {
-    opacity: 0;
-    transform: translateY(-6px);
-    filter: blur(6px);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-    filter: none;
-  }
-}
-.island-morph {
-  transition:
-    width var(--dur-island) var(--ease-island),
-    height var(--dur-island) var(--ease-island),
-    border-radius 520ms var(--ease-glide),
-    box-shadow 320ms var(--ease-glide),
-    transform 420ms var(--ease-spring);
-}
-
-/* 03 · Optical Specular Light-Beam Sheen (prismatic cursor rim + dual-band sweep) */
-.sheen {
-  position: relative;
+.exp.on { grid-template-rows: 1fr; margin-top: 0; }
+.exp > div {
+  min-height: 0;
   overflow: hidden;
-  transition:
-    transform 300ms var(--ease-spring),
-    box-shadow 260ms var(--ease-glide);
-}
-/* Cursor-tracked optical surface & rim reflection */
-.sheen::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  pointer-events: none;
   opacity: 0;
-  background: radial-gradient(
-    240px circle at var(--sheen-x, 50%) var(--sheen-y, 50%),
-    rgba(255, 255, 255, .56) 0%,
-    rgba(var(--accent-rgb), .12) 34%,
-    transparent 68%
-  );
-  transition: opacity 240ms var(--ease-glide);
-  z-index: 2;
+  visibility: hidden;
+  transition: opacity .2s, visibility 0s .28s;
 }
-/* Dual-band narrow optical beam sweep */
-.sheen::after {
-  content: "";
-  position: absolute;
-  inset: -2px;
-  pointer-events: none;
-  background: linear-gradient(
-    108deg,
-    transparent 24%,
-    rgba(205, 232, 255, .28) 40%,
-    rgba(255, 255, 255, .92) 50%,
-    rgba(255, 236, 214, .26) 59%,
-    transparent 74%
-  );
-  transform: translateX(-140%);
-  transition: transform var(--dur-sheen) var(--ease-glide);
-  z-index: 3;
-}
-.sheen:hover {
-  will-change: transform;
-  transform: translateY(-2px);
-  box-shadow:
-    inset 0 0 0 1px rgba(60, 60, 67, .14),
-    inset 0 1px 0 rgba(255, 255, 255, .95),
-    0 16px 32px -18px rgba(0, 0, 0, .18);
-}
-.sheen:hover::before {
+.exp.on > div {
   opacity: 1;
+  visibility: visible;
+  transition: opacity .28s, visibility 0s;
 }
-.sheen:hover::after {
-  transform: translateX(140%);
-}
+.outgoing .exp { justify-items: end; }
 
-/* 04 · Staggered Optical Rise (defocus blur -> crisp settle, first 10 items) */
-.rise {
-  animation: riseIn var(--dur-rise) var(--ease-glide) both;
+.msg-tech-details::details-content {
+  height: 0;
+  overflow: clip;
+  transition: height .28s var(--ease-sheet), content-visibility .28s allow-discrete;
 }
-@keyframes riseIn {
-  from {
-    opacity: 0;
-    transform: translateY(14px);
-    filter: blur(6px);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-    filter: none;
-  }
-}
-
-/* 05 · Ink Wash Highlight */
-mark.wx-mark {
-  color: inherit;
-  padding: 0 3px;
-  margin: 0 -1px;
-  border-radius: 5px;
-  background: linear-gradient(var(--mark), var(--mark)) no-repeat 0 0 / 100% 100%;
-  animation: inkWash var(--dur-ink) var(--ease-glide) both;
-}
-@keyframes inkWash {
-  from { background-size: 0% 100%; }
-  to { background-size: 100% 100%; }
-}
-
-/* 06 · Masked Per-Digit Odometer Reel */
-.odo {
-  display: inline-flex;
-  align-items: baseline;
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  line-height: 1.2em;
-}
-.odo-digit {
-  display: inline-block;
-  height: 1.2em;
-  overflow: hidden;
-  vertical-align: top;
-  mask-image: linear-gradient(180deg, transparent 0%, #000 14%, #000 86%, transparent 100%);
-  -webkit-mask-image: linear-gradient(180deg, transparent 0%, #000 14%, #000 86%, transparent 100%);
-}
-.odo-strip {
-  display: flex;
-  flex-direction: column;
-  transform: translateY(0);
-  transition: transform var(--dur-count) var(--ease-glide);
-}
-.odo-strip span {
-  height: 1.2em;
-  line-height: 1.2em;
-}
-.odo-sep {
+.msg-tech-details[open]::details-content { height: auto; }
+.msg-tech-details summary {
+  list-style: none;
+  cursor: pointer;
+  font-size: 13px;
   color: var(--subtle);
 }
+.msg-tech-details summary::-webkit-details-marker { display: none; }
+.msg-tech-details summary::after {
+  content: "";
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  margin-left: 7px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-1px) rotate(-45deg);
+  transition: transform .2s;
+}
+.msg-tech-details[open] summary::after { transform: translateY(-2px) rotate(45deg); }
 
-/* Elastic Micro-Interactions */
-.press {
-  transition:
-    transform var(--dur-press) var(--ease-press),
-    background-color 200ms ease,
-    color 200ms ease,
-    box-shadow 260ms ease;
-}
-.press:active {
-  transform: scale(.92);
-}
-.pop-in {
-  animation: popIn 480ms cubic-bezier(.34, 1.32, .5, 1) both;
-}
+/* Micro animations */
+.pop-in { animation: popIn 420ms cubic-bezier(.34, 1.32, .5, 1) both; }
 @keyframes popIn {
-  from { opacity: 0; transform: scale(.9); filter: blur(4px); }
-  to { opacity: 1; transform: none; filter: none; }
+  from { opacity: 0; transform: scale(.92); }
+  to { opacity: 1; transform: none; }
 }
-.drawer-in {
-  animation: drawerIn 560ms var(--ease-island) both;
-}
-@keyframes drawerIn {
-  from { opacity: 0; transform: translateX(32px) scale(.98); filter: blur(3px); }
-  to { opacity: 1; transform: none; filter: none; }
-}
-.scrim-in {
-  animation: fadeIn 320ms ease both;
-}
-@keyframes fadeIn {
-  from { opacity: 0; }
-  to { opacity: 1; }
-}
-.tok-in {
-  animation: tokIn 460ms var(--ease-press) both;
-}
-@keyframes tokIn {
-  from { opacity: 0; transform: scale(.8); filter: blur(3px); }
-  to { opacity: 1; transform: none; filter: none; }
-}
-.flash {
-  animation: flashHit 1.6s var(--ease-glide);
-}
-@keyframes flashHit {
-  0% { box-shadow: inset 0 0 0 1.5px var(--jade), 0 0 0 0 rgba(var(--accent-rgb), .36); }
-  40% { box-shadow: inset 0 0 0 1.5px var(--jade), 0 0 0 14px rgba(var(--accent-rgb), 0); }
-  100% { box-shadow: inset 0 0 0 1.5px var(--jade), 0 0 0 6px rgba(var(--accent-rgb), .10); }
-}
-.shake {
-  animation: shakeX 500ms cubic-bezier(.36, .07, .19, .97);
-}
+
+.jumpa { animation: jumpFadeA .4s var(--ease-glide); }
+.jumpb { animation: jumpFadeB .4s var(--ease-glide); }
+@keyframes jumpFadeA { from { opacity: 0; transform: translateY(var(--jy, 22px)); } }
+@keyframes jumpFadeB { from { opacity: 0; transform: translateY(var(--jy, 22px)); } }
+
+.shake { animation: shakeX 500ms cubic-bezier(.36, .07, .19, .97); }
 @keyframes shakeX {
   10%, 90% { transform: translateX(-2px); }
   20%, 80% { transform: translateX(4px); }
   30%, 50%, 70% { transform: translateX(-7px); }
   40%, 60% { transform: translateX(7px); }
 }
-.pulse {
-  position: relative;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--jade);
-  flex: 0 0 8px;
-}
-.pulse::after {
-  content: "";
-  position: absolute;
-  inset: -4px;
-  border-radius: 50%;
-  border: 1px solid var(--jade);
-  animation: pingPulse 2.4s var(--ease-glide) infinite;
-}
-@keyframes pingPulse {
-  0% { opacity: .7; transform: scale(.6); }
-  100% { opacity: 0; transform: scale(1.65); }
-}
-.spin {
-  animation: spin360 1.1s linear infinite;
-  transform-origin: center;
-}
-@keyframes spin360 {
-  to { transform: rotate(360deg); }
+
+.spin { animation: spin360 1.1s linear infinite; transform-origin: center; }
+@keyframes spin360 { to { transform: rotate(360deg); } }
+
+@keyframes meterSlide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
 }
 
+/* Reduced motion & reduced transparency accessibility */
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
-    animation-duration: 0.01ms !important;
+  .wx *, .wx *::before, .wx *::after {
+    animation-duration: .01ms !important;
     animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+    transition-duration: .01ms !important;
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .gl::before, .popover, .dock .seg-track::before {
+    background: var(--card) !important;
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
   }
 }

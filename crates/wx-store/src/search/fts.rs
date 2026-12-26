@@ -24,6 +24,7 @@ fn query_article_count_expr(
     db: &ArchiveDb,
     match_expr: &str,
     pub_filter: Option<&str>,
+    tag_filter: Option<&str>,
     after: Option<i64>,
     before: Option<i64>,
 ) -> Result<usize> {
@@ -34,8 +35,9 @@ fn query_article_count_expr(
          WHERE articles_fts MATCH ?1
            AND (?2 IS NULL OR a.publisher_id = ?2)
            AND (?3 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) >= ?3)
-           AND (?4 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) < ?4)",
-        params![match_expr, pub_filter, after, before],
+           AND (?4 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) < ?4)
+           AND (?5 IS NULL OR EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'article' AND et.entity_id = a.id AND et.tag = ?5))",
+        params![match_expr, pub_filter, after, before, tag_filter],
         |r| r.get(0),
     )?;
     Ok(cnt.max(0) as usize)
@@ -59,7 +61,8 @@ pub fn count_articles_fts(db: &ArchiveDb, q: &ArticleSearchQuery) -> Result<usiz
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let cnt = query_article_count_expr(db, &match_expr, pub_filter, q.after, q.before)?;
+    let tag_filter = q.tag.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let cnt = query_article_count_expr(db, &match_expr, pub_filter, tag_filter, q.after, q.before)?;
     if cnt == 0 && can_try_smart_fallback(q.mode, &q.text) {
         if let Some(fb_expr) = lexical::fts5_compile_match_expr_with_mode(
             &q.text,
@@ -69,7 +72,9 @@ pub fn count_articles_fts(db: &ArchiveDb, q: &ArticleSearchQuery) -> Result<usiz
             q.mode,
             true,
         )? {
-            return query_article_count_expr(db, &fb_expr, pub_filter, q.after, q.before);
+            return query_article_count_expr(
+                db, &fb_expr, pub_filter, tag_filter, q.after, q.before,
+            );
         }
     }
     Ok(cnt)
@@ -79,6 +84,7 @@ fn query_moment_count_expr(
     db: &ArchiveDb,
     match_expr: &str,
     author_filter: Option<&str>,
+    tag_filter: Option<&str>,
     after: Option<i64>,
     before: Option<i64>,
 ) -> Result<usize> {
@@ -89,8 +95,9 @@ fn query_moment_count_expr(
          WHERE moments_fts MATCH ?1
            AND (?2 IS NULL OR m.author = ?2)
            AND (?3 IS NULL OR m.posted_ts >= ?3)
-           AND (?4 IS NULL OR m.posted_ts < ?4)",
-        params![match_expr, author_filter, after, before],
+           AND (?4 IS NULL OR m.posted_ts < ?4)
+           AND (?5 IS NULL OR EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'moment' AND et.entity_id = m.id AND et.tag = ?5))",
+        params![match_expr, author_filter, after, before, tag_filter],
         |r| r.get(0),
     )?;
     Ok(cnt.max(0) as usize)
@@ -114,7 +121,9 @@ pub fn count_moments_fts(db: &ArchiveDb, q: &MomentSearchQuery) -> Result<usize>
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let cnt = query_moment_count_expr(db, &match_expr, author_filter, q.after, q.before)?;
+    let tag_filter = q.tag.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let cnt =
+        query_moment_count_expr(db, &match_expr, author_filter, tag_filter, q.after, q.before)?;
     if cnt == 0 && can_try_smart_fallback(q.mode, &q.text) {
         if let Some(fb_expr) = lexical::fts5_compile_match_expr_with_mode(
             &q.text,
@@ -124,7 +133,14 @@ pub fn count_moments_fts(db: &ArchiveDb, q: &MomentSearchQuery) -> Result<usize>
             q.mode,
             true,
         )? {
-            return query_moment_count_expr(db, &fb_expr, author_filter, q.after, q.before);
+            return query_moment_count_expr(
+                db,
+                &fb_expr,
+                author_filter,
+                tag_filter,
+                q.after,
+                q.before,
+            );
         }
     }
     Ok(cnt)
@@ -134,6 +150,7 @@ fn query_article_state_counts(
     db: &ArchiveDb,
     match_expr: &str,
     pub_filter: Option<&str>,
+    tag_filter: Option<&str>,
     after: Option<i64>,
     before: Option<i64>,
 ) -> Result<(BTreeMap<String, usize>, usize)> {
@@ -147,9 +164,10 @@ fn query_article_state_counts(
            AND (?2 IS NULL OR a.publisher_id = ?2)
            AND (?3 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) >= ?3)
            AND (?4 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) < ?4)
+           AND (?5 IS NULL OR EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'article' AND et.entity_id = a.id AND et.tag = ?5))
          GROUP BY a.capture_state",
     )?;
-    let mut rows = st.query(params![match_expr, pub_filter, after, before])?;
+    let mut rows = st.query(params![match_expr, pub_filter, after, before, tag_filter])?;
     while let Some(r) = rows.next()? {
         let cs: String = r.get(0)?;
         let c = r.get::<_, i64>(1)?.max(0) as usize;
@@ -157,6 +175,64 @@ fn query_article_state_counts(
         state_counts.insert(cs, c);
     }
     Ok((state_counts, unfiltered_total))
+}
+
+fn query_article_month_facets(
+    db: &ArchiveDb,
+    match_expr: &str,
+    pub_filter: Option<&str>,
+    tag_filter: Option<&str>,
+    state_filter: Option<&str>,
+) -> Result<BTreeMap<String, usize>> {
+    let state_clause = match state_filter {
+        None => "",
+        Some("todo") => " AND a.capture_state IN ('pending', 'partial', 'blocked', 'failed')",
+        Some(_) => " AND a.capture_state = ?4",
+    };
+    let sql = format!(
+        "SELECT strftime('%Y-%m', COALESCE(a.published_ts, a.updated_ms / 1000), 'unixepoch') AS ym, COUNT(*)
+         FROM articles_fts f
+         JOIN articles a ON a.id = f.rowid
+         WHERE articles_fts MATCH ?1
+           AND (?2 IS NULL OR a.publisher_id = ?2)
+           AND (?3 IS NULL OR EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'article' AND et.entity_id = a.id AND et.tag = ?3))
+           {state_clause}
+         GROUP BY ym"
+    );
+    let mut st = db.conn().prepare(&sql)?;
+    let mut rows = st.query(params![match_expr, pub_filter, tag_filter, state_filter])?;
+    let mut out = BTreeMap::new();
+    while let Some(r) = rows.next()? {
+        if let Some(ym) = r.get::<_, Option<String>>(0)? {
+            out.insert(ym, r.get::<_, i64>(1)?.max(0) as usize);
+        }
+    }
+    Ok(out)
+}
+
+fn query_moment_month_facets(
+    db: &ArchiveDb,
+    match_expr: &str,
+    author_filter: Option<&str>,
+    tag_filter: Option<&str>,
+) -> Result<BTreeMap<String, usize>> {
+    let mut st = db.conn().prepare(
+        "SELECT strftime('%Y-%m', m.posted_ts, 'unixepoch') AS ym, COUNT(*)
+         FROM moments_fts f
+         JOIN moments m ON m.id = f.rowid
+         WHERE moments_fts MATCH ?1
+           AND (?2 IS NULL OR m.author = ?2)
+           AND (?3 IS NULL OR EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'moment' AND et.entity_id = m.id AND et.tag = ?3))
+         GROUP BY ym",
+    )?;
+    let mut rows = st.query(params![match_expr, author_filter, tag_filter])?;
+    let mut out = BTreeMap::new();
+    while let Some(r) = rows.next()? {
+        if let Some(ym) = r.get::<_, Option<String>>(0)? {
+            out.insert(ym, r.get::<_, i64>(1)?.max(0) as usize);
+        }
+    }
+    Ok(out)
 }
 
 pub(super) fn execute_article_search_fts(
@@ -179,6 +255,7 @@ pub(super) fn execute_article_search_fts(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "all");
+    let tag_filter = q.tag.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
     let Some(mut match_expr) = lexical::fts5_compile_match_expr_with_mode(
         &q.text,
@@ -194,13 +271,20 @@ pub(super) fn execute_article_search_fts(
             hits: Vec::new(),
             next_cursor: None,
             state_counts: BTreeMap::new(),
+            month_facets: BTreeMap::new(),
             fallback: false,
         });
     };
 
     // 1. Exact state counts across ALL matching articles (no 2,000-row cap!).
-    let (mut state_counts, mut unfiltered_total) =
-        query_article_state_counts(db, &match_expr, pub_filter, q.after, q.before)?;
+    let (mut state_counts, mut unfiltered_total) = query_article_state_counts(
+        db,
+        &match_expr,
+        pub_filter,
+        tag_filter,
+        q.after,
+        q.before,
+    )?;
     let mut used_fallback = false;
     if unfiltered_total == 0 && can_try_smart_fallback(q.mode, &q.text) {
         if let Some(fb_expr) = lexical::fts5_compile_match_expr_with_mode(
@@ -211,8 +295,9 @@ pub(super) fn execute_article_search_fts(
             q.mode,
             true,
         )? {
-            let (fb_counts, fb_total) =
-                query_article_state_counts(db, &fb_expr, pub_filter, q.after, q.before)?;
+            let (fb_counts, fb_total) = query_article_state_counts(
+                db, &fb_expr, pub_filter, tag_filter, q.after, q.before,
+            )?;
             if fb_total > 0 {
                 match_expr = fb_expr;
                 state_counts = fb_counts;
@@ -221,6 +306,13 @@ pub(super) fn execute_article_search_fts(
             }
         }
     }
+
+    let month_facets = if offset == 0 {
+        query_article_month_facets(db, &match_expr, pub_filter, tag_filter, state_filter)
+            .unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
 
     let total = match state_filter {
         None => unfiltered_total,
@@ -236,6 +328,7 @@ pub(super) fn execute_article_search_fts(
             hits: Vec::new(),
             next_cursor: None,
             state_counts,
+            month_facets,
             fallback: used_fallback,
         });
     }
@@ -259,6 +352,7 @@ pub(super) fn execute_article_search_fts(
            AND (?2 IS NULL OR a.publisher_id = ?2)
            AND (?3 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) >= ?3)
            AND (?4 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) < ?4)
+           AND (?8 IS NULL OR EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'article' AND et.entity_id = a.id AND et.tag = ?8))
            {state_clause}
          {order_clause}
          LIMIT ?6 OFFSET ?7"
@@ -273,7 +367,8 @@ pub(super) fn execute_article_search_fts(
                 q.before,
                 state_filter,
                 limit as i64,
-                offset as i64
+                offset as i64,
+                tag_filter
             ],
             |r| r.get(0),
         )?
@@ -288,6 +383,7 @@ pub(super) fn execute_article_search_fts(
         hits,
         next_cursor,
         state_counts,
+        month_facets,
         fallback: used_fallback,
     })
 }
@@ -299,6 +395,7 @@ struct ArtHydrateRow {
     title: Option<String>,
     published_ts: Option<i64>,
     capture_state: String,
+    cover_sha256: Option<String>,
     failure_reason: Option<String>,
     body: String,
 }
@@ -328,6 +425,7 @@ fn hydrate_article_hits_batch(
         let sql = format!(
             "SELECT id, canonical_key, publisher_id, publisher_name, title, published_ts,
                     capture_state,
+                    (SELECT blob_sha256 FROM article_assets WHERE article_id = articles.id ORDER BY url ASC LIMIT 1),
                     (SELECT last_error FROM article_fetch_state WHERE article_id = articles.id),
                     body_text
              FROM articles WHERE id IN ({placeholders})"
@@ -345,8 +443,9 @@ fn hydrate_article_hits_batch(
                     title: r.get(4)?,
                     published_ts: r.get(5)?,
                     capture_state: r.get(6)?,
-                    failure_reason: r.get(7)?,
-                    body: r.get(8)?,
+                    cover_sha256: r.get(7)?,
+                    failure_reason: r.get(8)?,
+                    body: r.get(9)?,
                 },
             );
         }
@@ -361,6 +460,7 @@ fn hydrate_article_hits_batch(
             title,
             published_ts,
             capture_state,
+            cover_sha256,
             failure_reason,
             body,
         }) = rows_by_id.remove(&id)
@@ -419,6 +519,7 @@ fn hydrate_article_hits_batch(
             title,
             published_ts,
             capture_state,
+            cover_sha256,
             failure_reason,
             snippets,
             semantic: false,
@@ -496,6 +597,7 @@ pub(super) fn execute_moment_search_fts(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let tag_filter = q.tag.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
     let Some(mut match_expr) = lexical::fts5_compile_match_expr_with_mode(
         &q.text,
@@ -510,11 +612,13 @@ pub(super) fn execute_moment_search_fts(
             total: 0,
             hits: Vec::new(),
             next_cursor: None,
+            month_facets: BTreeMap::new(),
             fallback: false,
         });
     };
 
-    let mut total = query_moment_count_expr(db, &match_expr, author_filter, q.after, q.before)?;
+    let mut total =
+        query_moment_count_expr(db, &match_expr, author_filter, tag_filter, q.after, q.before)?;
     let mut used_fallback = false;
     if total == 0 && can_try_smart_fallback(q.mode, &q.text) {
         if let Some(fb_expr) = lexical::fts5_compile_match_expr_with_mode(
@@ -525,7 +629,14 @@ pub(super) fn execute_moment_search_fts(
             q.mode,
             true,
         )? {
-            let fb_total = query_moment_count_expr(db, &fb_expr, author_filter, q.after, q.before)?;
+            let fb_total = query_moment_count_expr(
+                db,
+                &fb_expr,
+                author_filter,
+                tag_filter,
+                q.after,
+                q.before,
+            )?;
             if fb_total > 0 {
                 match_expr = fb_expr;
                 total = fb_total;
@@ -534,11 +645,18 @@ pub(super) fn execute_moment_search_fts(
         }
     }
 
+    let month_facets = if offset == 0 {
+        query_moment_month_facets(db, &match_expr, author_filter, tag_filter).unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
+
     if total == 0 || offset >= total {
         return Ok(MomentSearchResponse {
             total,
             hits: Vec::new(),
             next_cursor: None,
+            month_facets,
             fallback: used_fallback,
         });
     }
@@ -562,6 +680,7 @@ pub(super) fn execute_moment_search_fts(
            AND (?2 IS NULL OR m.author = ?2)
            AND (?3 IS NULL OR m.posted_ts >= ?3)
            AND (?4 IS NULL OR m.posted_ts < ?4)
+           AND (?7 IS NULL OR EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'moment' AND et.entity_id = m.id AND et.tag = ?7))
          {order_clause}
          LIMIT ?5 OFFSET ?6"
     );
@@ -574,7 +693,8 @@ pub(super) fn execute_moment_search_fts(
                 q.after,
                 q.before,
                 limit as i64,
-                offset as i64
+                offset as i64,
+                tag_filter
             ],
             |r| {
                 Ok(crate::db::MomentRow {
@@ -605,6 +725,7 @@ pub(super) fn execute_moment_search_fts(
         total,
         hits,
         next_cursor,
+        month_facets,
         fallback: used_fallback,
     })
 }

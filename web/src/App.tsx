@@ -1,14 +1,7 @@
 import { lazy, Suspense } from 'preact/compat';
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
-import {
-  apiFetch,
-  navigate,
-  setUnauthorizedHandler,
-  useLocation,
-} from './lib/api';
-import { queryClient } from './lib/query';
+import { navigate, setUnauthorizedHandler, useLocation } from './lib/api';
 import type {
-  AnchorRect,
   AppRoute,
   AuthStatusResponse,
   LightboxMedia,
@@ -16,22 +9,25 @@ import type {
   ToastTone,
 } from './lib/ui-types';
 import { LoadingState } from './components/Motion';
-import { Lightbox, Popover, Rail } from './components/Overlays';
+import { Lightbox, Rail } from './components/Overlays';
 import { ToastDeck } from './components/ToastDeck';
 
-const LoginPage = lazy(() => import('./pages/LoginPage').then((m) => ({ default: m.LoginPage })));
-const ChatPage = lazy(() => import('./pages/ChatPage').then((m) => ({ default: m.ChatPage })));
-const SearchPage = lazy(() => import('./pages/SearchPage').then((m) => ({ default: m.SearchPage })));
-const MomentsPage = lazy(() =>
-  import('./pages/MomentsPage').then((m) => ({ default: m.MomentsPage }))
-);
-const ArticlesPage = lazy(() =>
-  import('./pages/ArticlesPage').then((m) => ({ default: m.ArticlesPage }))
-);
-const LedgerPage = lazy(() => import('./pages/LedgerPage').then((m) => ({ default: m.LedgerPage })));
-const ArchivePage = lazy(() =>
-  import('./pages/ArchivePage').then((m) => ({ default: m.ArchivePage }))
-);
+const loadLogin = () => import('./pages/LoginPage').then((m) => ({ default: m.LoginPage }));
+const loadChat = () => import('./pages/ChatPage').then((m) => ({ default: m.ChatPage }));
+const loadSearch = () => import('./pages/SearchPage').then((m) => ({ default: m.SearchPage }));
+const loadMoments = () => import('./pages/MomentsPage').then((m) => ({ default: m.MomentsPage }));
+const loadArticles = () =>
+  import('./pages/ArticlesPage').then((m) => ({ default: m.ArticlesPage }));
+const loadLedger = () => import('./pages/LedgerPage').then((m) => ({ default: m.LedgerPage }));
+const loadArchive = () => import('./pages/ArchivePage').then((m) => ({ default: m.ArchivePage }));
+
+const LoginPage = lazy(loadLogin);
+const ChatPage = lazy(loadChat);
+const SearchPage = lazy(loadSearch);
+const MomentsPage = lazy(loadMoments);
+const ArticlesPage = lazy(loadArticles);
+const LedgerPage = lazy(loadLedger);
+const ArchivePage = lazy(loadArchive);
 
 function safeDecodeURIComponent(segment: string): string {
   try {
@@ -57,6 +53,7 @@ function parseRoute(pathname: string): AppRoute {
   if (p === '/ledger') return { page: 'ledger', subroute: 'entries' };
   if (p === '/ledger/transfers') return { page: 'ledger', subroute: 'transfers' };
   if (p === '/ledger/red-packets') return { page: 'ledger', subroute: 'red-packets' };
+  if (p === '/ledger/check') return { page: 'ledger', subroute: 'check' };
   if (p === '/archive') return { page: 'archive' };
   return { page: 'chat', roomId: null };
 }
@@ -67,7 +64,6 @@ export function App() {
   const returnToRef = useRef('/chat');
   const [authReady, setAuthReady] = useState(route.page === 'login');
   const [lightbox, setLightbox] = useState<LightboxMedia | null>(null);
-  const [logoutRect, setLogoutRect] = useState<AnchorRect | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastSeqRef = useRef(1);
   const toastPausedRef = useRef(false);
@@ -82,11 +78,11 @@ export function App() {
       tone ||
       (/失败|错误|无法/.test(text)
         ? 'error'
-        : /已保存|已导入|已加入|已复制|已导出|已开始/.test(text)
+        : /已保存|已导入|已加入|已复制|已导出|已开始|已置顶|已取消/.test(text)
           ? 'success'
           : 'default');
     const id = toastSeqRef.current++;
-    setToasts((prev) => [...prev.slice(-3), { id, message: text, tone: inferred }]);
+    setToasts([{ id, message: text, tone: inferred }]);
     const scheduleRemove = () => {
       setTimeout(() => {
         if (toastPausedRef.current) {
@@ -94,7 +90,7 @@ export function App() {
           return;
         }
         setToasts((prev) => prev.filter((t) => t.id !== id));
-      }, 2800);
+      }, 2100);
     };
     scheduleRemove();
   }, []);
@@ -136,6 +132,31 @@ export function App() {
     };
   }, [route.page, authReady]);
 
+  // Preload all lazy page chunks on idle after first paint so tab transitions never flash
+  useEffect(() => {
+    if (!authReady || route.page === 'login') return;
+    const warm = () => {
+      void Promise.all([
+        loadChat(),
+        loadSearch(),
+        loadMoments(),
+        loadArticles(),
+        loadLedger(),
+        loadArchive(),
+      ]).catch(() => {});
+    };
+    const w = window as unknown as {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof w.requestIdleCallback === 'function') {
+      const id = w.requestIdleCallback(warm, { timeout: 1500 });
+      return () => w.cancelIdleCallback?.(id);
+    }
+    const timer = window.setTimeout(warm, 600);
+    return () => window.clearTimeout(timer);
+  }, [authReady, route.page]);
+
   // Global Cmd/Ctrl+K shortcut to jump to Search from any page
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -149,13 +170,6 @@ export function App() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
-
-  const handleLogout = async () => {
-    await apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
-    queryClient.clear();
-    returnToRef.current = '/chat';
-    navigate('/login', { replace: true });
-  };
 
   if (route.page === 'login') {
     return (
@@ -173,84 +187,62 @@ export function App() {
   }
 
   if (!authReady) {
-    return <div class="shell" />;
+    return <div class="wx host" />;
   }
 
   return (
-    <div class="shell">
-      <Rail
-        active={route.page}
-        logoutOpen={Boolean(logoutRect)}
-        onRequestLogout={(rect) => setLogoutRect(rect)}
-      />
-      <div class="main-stage">
-        <Suspense fallback={<LoadingState />}>
-          {route.page === 'chat' && (
-            <ChatPage
-              roomId={route.roomId}
-              aroundId={loc.params.get('around')}
-              onOpenLightbox={setLightbox}
-              showToast={showToast}
-            />
-          )}
-          {route.page === 'search' && (
-            <SearchPage params={loc.params} onOpenLightbox={setLightbox} showToast={showToast} />
-          )}
-          {route.page === 'moments' && (
-            <MomentsPage aroundId={loc.params.get('around')} onOpenLightbox={setLightbox} />
-          )}
-          {route.page === 'articles' && (
-            <ArticlesPage articleId={route.articleId} showToast={showToast} />
-          )}
-          {route.page === 'ledger' && (
-            <LedgerPage subroute={route.subroute} showToast={showToast} />
-          )}
-          {route.page === 'archive' && (
-            <ArchivePage
-              onOpenLightbox={setLightbox}
-              onRequestLogout={(rect) => setLogoutRect(rect)}
-            />
-          )}
-        </Suspense>
-      </div>
+    <div class="wx host">
+      <Rail active={route.page} />
+      <Suspense fallback={null}>
+        {route.page === 'chat' && (
+          <ChatPage
+            roomId={route.roomId}
+            aroundId={loc.params.get('around')}
+            onOpenLightbox={setLightbox}
+            showToast={showToast}
+          />
+        )}
+        {route.page === 'search' && (
+          <SearchPage params={loc.params} onOpenLightbox={setLightbox} showToast={showToast} />
+        )}
+        {route.page === 'moments' && (
+          <MomentsPage
+            aroundId={loc.params.get('around')}
+            authorParam={loc.params.get('author')}
+            onOpenLightbox={setLightbox}
+          />
+        )}
+        {route.page === 'articles' && (
+          <ArticlesPage
+            articleId={
+              route.articleId && Number.isFinite(Number(route.articleId))
+                ? Number(route.articleId)
+                : null
+            }
+            stateParam={loc.params.get('state')}
+            showToast={showToast}
+          />
+        )}
+        {route.page === 'ledger' && (
+          <LedgerPage
+            subroute={route.subroute}
+            params={loc.params}
+            showToast={showToast}
+          />
+        )}
+        {route.page === 'archive' && (
+          <ArchivePage
+            tabParam={loc.params.get('tab')}
+            showToast={showToast}
+          />
+        )}
+      </Suspense>
 
       <Lightbox
         media={lightbox}
         onClose={() => setLightbox(null)}
         onLocate={(rid, mid) => navigate(`/chat/${encodeURIComponent(rid)}?around=${mid}`)}
       />
-
-      {logoutRect && (
-        <Popover
-          anchorRect={logoutRect}
-          onClose={() => setLogoutRect(null)}
-          title="退出登录"
-          width={248}
-        >
-          <p class="muted" style={{ margin: '0 0 14px', fontSize: 'var(--fs-small)' }}>
-            退出后需要重新输入访问口令。
-          </p>
-          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
-            <button
-              type="button"
-              class="btn btn-secondary btn-sm press"
-              onClick={() => setLogoutRect(null)}
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              class="btn btn-danger btn-sm press"
-              onClick={() => {
-                setLogoutRect(null);
-                void handleLogout();
-              }}
-            >
-              确认退出
-            </button>
-          </div>
-        </Popover>
-      )}
 
       <ToastDeck
         toasts={toasts}

@@ -997,6 +997,69 @@ impl ArchiveDb {
         Ok(RoomMediaSendersPage { total, senders })
     }
 
+    /// Per-month and per-day message counts for a room, grouped in the caller's local timezone
+    /// offset (`tz_offset_mins`, e.g. `480` for UTC+8).
+    pub fn room_calendar(
+        &self,
+        room_id: &str,
+        year: Option<i32>,
+        tz_offset_mins: i32,
+    ) -> Result<RoomCalendarResponse> {
+        let tz_secs = (tz_offset_mins.clamp(-840, 840) as i64) * 60;
+        let mut months: BTreeMap<String, usize> = BTreeMap::new();
+        let mut years_set: std::collections::BTreeSet<i32> = std::collections::BTreeSet::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT strftime('%Y-%m', sent_ts + ?2, 'unixepoch') AS ym, COUNT(*)
+                 FROM messages
+                 WHERE room_id = ?1
+                 GROUP BY ym
+                 ORDER BY ym ASC",
+            )?;
+            let mut rows = stmt.query(params![room_id, tz_secs])?;
+            while let Some(r) = rows.next()? {
+                if let Some(ym) = r.get::<_, Option<String>>(0)? {
+                    let cnt = r.get::<_, i64>(1)?.max(0) as usize;
+                    if let Some(y) = ym.get(..4).and_then(|s| s.parse::<i32>().ok()) {
+                        years_set.insert(y);
+                    }
+                    months.insert(ym, cnt);
+                }
+            }
+        }
+        let years: Vec<i32> = years_set.into_iter().collect();
+        let target_year = year.or_else(|| years.last().copied());
+        let mut days: BTreeMap<String, usize> = BTreeMap::new();
+        if let Some(y) = target_year {
+            let start_local_str = format!("{y:04}-01-01 00:00:00");
+            let end_local_str = format!("{:04}-01-01 00:00:00", y + 1);
+            let (start_utc, end_utc): (i64, i64) = self.conn.query_row(
+                "SELECT CAST(strftime('%s', ?1) AS INTEGER) - ?3,
+                        CAST(strftime('%s', ?2) AS INTEGER) - ?3",
+                params![start_local_str, end_local_str, tz_secs],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let mut stmt = self.conn.prepare(
+                "SELECT strftime('%Y-%m-%d', sent_ts + ?4, 'unixepoch') AS d, COUNT(*)
+                 FROM messages
+                 WHERE room_id = ?1 AND sent_ts >= ?2 AND sent_ts < ?3
+                 GROUP BY d
+                 ORDER BY d ASC",
+            )?;
+            let mut rows = stmt.query(params![room_id, start_utc, end_utc, tz_secs])?;
+            while let Some(r) = rows.next()? {
+                if let Some(d) = r.get::<_, Option<String>>(0)? {
+                    days.insert(d, r.get::<_, i64>(1)?.max(0) as usize);
+                }
+            }
+        }
+        Ok(RoomCalendarResponse {
+            years,
+            months,
+            days,
+        })
+    }
+
     fn synthesize_group_titles_batch(&self, room_ids: &[&str]) -> HashMap<String, String> {
         let mut titles = HashMap::with_capacity(room_ids.len());
         if room_ids.is_empty() {

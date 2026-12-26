@@ -53,9 +53,19 @@ pub(in crate::web) async fn api_status(State(st): State<Arc<WebState>>) -> Respo
             } else {
                 "ready"
             };
+            let self_wxid = st
+                .self_wxid_cache
+                .read()
+                .expect("self_wxid_cache read")
+                .clone();
+            let enrich_configured = std::env::var("WX_DB_ENRICH_ENDPOINT")
+                .ok()
+                .is_some_and(|s| !s.trim().is_empty());
+            let search_p50_ms = st.search_metrics.p50_ms();
             Json(serde_json::json!({
                 "archive_uid": v.archive_uid,
                 "account": v.account,
+                "self_wxid": self_wxid,
                 "messages": v.messages,
                 "contacts": v.contacts,
                 "blobs_present": v.blobs_present,
@@ -74,11 +84,13 @@ pub(in crate::web) async fn api_status(State(st): State<Arc<WebState>>) -> Respo
                 "last_verify_ms": v.last_verify_ms,
                 "last_backup_ms": v.last_backup_ms,
                 "corrupt_blobs": v.corrupt_blobs,
+                "search_p50_ms": search_p50_ms,
                 "index": {
                     "state": index_state,
                     "dirty_count": v.index_dirty,
                 },
                 "enrich": {
+                    "configured": enrich_configured,
                     "ocr_done": v.ocr_done,
                     "ocr_total": v.ocr_total,
                     "voice_done": v.voice_done,
@@ -349,13 +361,75 @@ pub(in crate::web) async fn api_room_media_senders(
     .await
 }
 
+#[derive(Deserialize)]
+pub(in crate::web) struct RoomCalendarParams {
+    year: Option<i32>,
+    tz: Option<i32>,
+}
+
+pub(in crate::web) async fn api_room_calendar(
+    State(st): State<Arc<WebState>>,
+    AxumPath(room_id): AxumPath<String>,
+    AxumQuery(p): AxumQuery<RoomCalendarParams>,
+) -> Response {
+    run_read(st, move |_st, db| {
+        match db.room_calendar(&room_id, p.year, p.tz.unwrap_or(0)) {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => err_resp(e),
+        }
+    })
+    .await
+}
+
 pub(in crate::web) async fn api_room_members(
     State(st): State<Arc<WebState>>,
     AxumPath(room_id): AxumPath<String>,
 ) -> Response {
-    run_read(st, move |_st, db| match db.list_room_members(&room_id) {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => err_resp(e),
+    run_read(st, move |st, db| {
+        let res = (|| -> Result<Vec<crate::db::RoomMemberRow>> {
+            let mut members = db.list_room_members(&room_id)?;
+            if members.is_empty()
+                && !room_id.ends_with("@chatroom")
+                && !room_id.ends_with("@im.chatroom")
+            {
+                if let Some(peer) = db.contact_profile(&room_id)? {
+                    if peer.kind == "person" {
+                        let peer_name = peer
+                            .remark
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .or(peer.nickname.as_deref().filter(|s| !s.trim().is_empty()))
+                            .unwrap_or(&peer.handle)
+                            .to_string();
+                        members.push(crate::db::RoomMemberRow {
+                            member_id: peer.handle,
+                            display_name: peer_name,
+                            room_nickname: None,
+                            avatar_sha256: peer.avatar_sha256,
+                            is_owner: false,
+                        });
+                        if let Some(self_id) = st.cached_self_wxid(db) {
+                            if self_id != room_id {
+                                let cmap = st.cached_contact_display_map(db);
+                                let (self_name, self_avatar) = resolve_contact(&cmap, &self_id);
+                                members.push(crate::db::RoomMemberRow {
+                                    member_id: self_id,
+                                    display_name: self_name,
+                                    room_nickname: None,
+                                    avatar_sha256: self_avatar,
+                                    is_owner: false,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(members)
+        })();
+        match res {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => err_resp(e),
+        }
     })
     .await
 }

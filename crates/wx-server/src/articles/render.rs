@@ -85,6 +85,8 @@ pub struct ArticleRefInfo {
     pub message_id: i64,
     pub room_id: String,
     pub room_title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_avatar: Option<String>,
     pub sender_name: String,
     pub sent_ts: i64,
 }
@@ -262,6 +264,7 @@ fn load_article_refs(db: &ArchiveDb, article_id: i64) -> Result<Vec<ArticleRefIn
         "SELECT m.id,
                 m.room_id,
                 COALESCE(NULLIF(rc.remark,''), NULLIF(rc.nickname,''), m.room_id) AS room_title,
+                rc.avatar_sha256,
                 COALESCE(NULLIF(sc.remark,''), NULLIF(sc.nickname,''), m.sender) AS sender_name,
                 m.sent_ts
          FROM article_refs ar
@@ -278,8 +281,9 @@ fn load_article_refs(db: &ArchiveDb, article_id: i64) -> Result<Vec<ArticleRefIn
                 message_id: r.get(0)?,
                 room_id: r.get(1)?,
                 room_title: r.get(2)?,
-                sender_name: r.get(3)?,
-                sent_ts: r.get(4)?,
+                room_avatar: r.get(3)?,
+                sender_name: r.get(4)?,
+                sent_ts: r.get(5)?,
             })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;

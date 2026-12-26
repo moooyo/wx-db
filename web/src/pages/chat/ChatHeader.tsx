@@ -1,123 +1,159 @@
-import { ArrowLeft, PanelRight, Pin, Search, Users } from 'lucide-preact';
-import { navigate } from '../../lib/api';
+import { Calendar, ChevronLeft, ChevronRight, PanelRight, Search, X } from 'lucide-preact';
+import { navigate, qs } from '../../lib/api';
 import type { AnchorRect, RoomSummary, SenderFilterState } from '../../lib/ui-types';
 import { Avatar } from '../../components/Motion';
 
 export interface ChatHeaderProps {
-  roomId: string;
-  activeRoom: RoomSummary | null;
-  messageCount: number;
-  activePinned: boolean;
-  infoOpen: boolean;
-  infoTab: string;
-  senderFilter: SenderFilterState | null;
-  onOpenProfile: (handle: string, rect: AnchorRect) => void;
-  onTogglePin: () => void;
-  onOpenMembers: () => void;
-  onToggleInfo: () => void;
+  room: RoomSummary;
+  senderFilter: (SenderFilterState & { avatar?: string | null }) | null;
   onClearSenderFilter: () => void;
+  onOpenRoomProfile: (rect: AnchorRect) => void;
+  onBackMobile: () => void;
 }
 
+/**
+ * Floating top-left chat title capsule (`.fh` inside `<main>`) + optional "只看某人" capsule.
+ */
 export function ChatHeader({
-  roomId,
-  activeRoom,
-  messageCount,
-  activePinned,
-  infoOpen,
-  infoTab,
+  room,
   senderFilter,
-  onOpenProfile,
-  onTogglePin,
-  onOpenMembers,
-  onToggleInfo,
   onClearSenderFilter,
+  onOpenRoomProfile,
+  onBackMobile,
 }: ChatHeaderProps) {
-  return (
-    <>
-      <header class="chat-header">
-        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
-          <button
-            type="button"
-            class="icon-btn chat-header-back"
-            aria-label="返回会话列表"
-            onClick={() => navigate('/chat')}
-          >
-            <ArrowLeft size={17} aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            class="chat-header-id"
-            onClick={(e) => onOpenProfile(roomId, e.currentTarget.getBoundingClientRect())}
-          >
-            <Avatar
-              id={roomId}
-              name={activeRoom?.title || roomId}
-              sha256={activeRoom?.avatar_sha256}
-              size={38}
-            />
-            <div style={{ minWidth: 0 }}>
-              <div class="chat-header-title truncate">{activeRoom?.title || roomId}</div>
-              <div class="chat-header-sub mono">
-                {activeRoom?.kind === 'group' && activeRoom.member_count > 0
-                  ? `${activeRoom.member_count} 位成员 · `
-                  : ''}
-                {(activeRoom?.message_count || messageCount).toLocaleString('en-US')} 条消息
-              </div>
-            </div>
-          </button>
-        </div>
+  const memberSub =
+    room.kind === 'group' && room.member_count > 0 ? `${room.member_count} 人` : null;
 
-        <div class="chat-header-actions">
-          <button
-            type="button"
-            class={`icon-btn press ${activePinned ? 'pin-active' : ''}`}
-            aria-label={activePinned ? '取消置顶此会话' : '置顶此会话'}
-            aria-pressed={activePinned}
-            title={activePinned ? '取消置顶' : '置顶此会话'}
-            onClick={onTogglePin}
+  return (
+    <div class="fh">
+      <button
+        type="button"
+        class="cap gl icon-btn sm"
+        aria-label="返回会话列表"
+        style={{ width: '48px', justifyContent: 'center', border: 0 }}
+        onClick={onBackMobile}
+      >
+        <ChevronLeft size={20} aria-hidden="true" />
+      </button>
+
+      <button
+        type="button"
+        class="cap gl who-cap"
+        onClick={(e) => onOpenRoomProfile(e.currentTarget.getBoundingClientRect())}
+      >
+        <span style={{ minWidth: 0 }}>
+          <b
+            class="truncate"
+            style={{
+              display: 'block',
+              fontSize: '15.5px',
+              fontWeight: 600,
+              color: 'var(--ink)',
+              lineHeight: 1.25,
+            }}
           >
-            <Pin size={16} fill={activePinned ? 'currentColor' : 'none'} aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            class="icon-btn press"
-            aria-label="在此会话中检索"
-            title="在此会话中检索"
-            onClick={() => navigate(`/search?room=${encodeURIComponent(roomId)}`)}
-          >
-            <Search size={17} aria-hidden="true" />
-          </button>
-          {activeRoom?.kind === 'group' && (
-            <button
-              type="button"
-              class={`icon-btn press ${infoTab === 'members' && infoOpen ? 'active' : ''}`}
-              aria-label="群成员"
-              title="群成员"
-              onClick={onOpenMembers}
-            >
-              <Users size={17} aria-hidden="true" />
-            </button>
+            {room.title}
+            <ChevronRight
+              size={13}
+              aria-hidden="true"
+              style={{
+                display: 'inline-block',
+                verticalAlign: '-1.5px',
+                marginLeft: '4px',
+                color: 'var(--faint)',
+              }}
+            />
+          </b>
+          {memberSub && (
+            <span class="micro truncate" style={{ display: 'block', lineHeight: 1.3 }}>
+              {memberSub}
+            </span>
           )}
-          <button
-            type="button"
-            class={`icon-btn press ${infoOpen ? 'active' : ''}`}
-            aria-label="切换右侧信息栏"
-            title="信息栏"
-            onClick={onToggleInfo}
-          >
-            <PanelRight size={17} aria-hidden="true" />
-          </button>
-        </div>
-      </header>
+        </span>
+      </button>
+
+      <span class="grow" />
 
       {senderFilter && (
-        <div class="sender-filter-bar">
-          <span>只看 {senderFilter.name} 的发言</span>
-          <button type="button" class="btn btn-ghost btn-sm" onClick={onClearSenderFilter}>
-            取消筛选
+        <div class="cap gl onlyc">
+          <Avatar
+            id={senderFilter.handle}
+            name={senderFilter.name}
+            sha256={senderFilter.avatar}
+            size={28}
+          />
+          <span>只看{senderFilter.name}</span>
+          <button
+            type="button"
+            class="icon-btn"
+            aria-label="显示全部"
+            style={{ width: '28px', height: '28px', borderRadius: '14px' }}
+            onClick={onClearSenderFilter}
+          >
+            <X size={15} aria-hidden="true" />
           </button>
         </div>
       )}
-    </>
+    </div>
+  );
+}
+
+export interface ChatToolbarProps {
+  roomId: string;
+  dateLabel: string;
+  calendarOpen: boolean;
+  infoOpen: boolean;
+  onToggleCalendar: () => void;
+  onToggleInfo: () => void;
+}
+
+/**
+ * Fixed top-right 284px Liquid Glass toolbar (sibling of `<main>` & `<aside class="side">`,
+ * so it NEVER shifts position when the right pane slides open or closed).
+ */
+export function ChatToolbar({
+  roomId,
+  dateLabel,
+  calendarOpen,
+  infoOpen,
+  onToggleCalendar,
+  onToggleInfo,
+}: ChatToolbarProps) {
+  return (
+    <div class="cap gl tbar" role="toolbar" aria-label="会话工具">
+      <button
+        type="button"
+        class={`icon-btn datebtn ${calendarOpen ? 'active' : ''}`}
+        aria-expanded={calendarOpen}
+        aria-label="跳转到日期"
+        onClick={onToggleCalendar}
+      >
+        <Calendar size={16} aria-hidden="true" />
+        <span class="mono dlab">
+          <span>{dateLabel}</span>
+        </span>
+      </button>
+
+      <button
+        type="button"
+        class="icon-btn"
+        aria-label="在此会话中检索"
+        title="在此会话中检索"
+        onClick={() => navigate(`/search${qs({ room: roomId })}`)}
+      >
+        <Search size={17} aria-hidden="true" />
+      </button>
+
+      <button
+        type="button"
+        class={`icon-btn ptg ${infoOpen ? 'active' : ''}`}
+        aria-pressed={infoOpen}
+        aria-label="会话资料"
+        title="会话资料"
+        onClick={onToggleInfo}
+      >
+        <PanelRight size={17} aria-hidden="true" />
+      </button>
+    </div>
   );
 }

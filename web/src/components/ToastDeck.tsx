@@ -1,77 +1,32 @@
-import { useState } from 'preact/hooks';
-import { AlertCircle, CheckCircle2, Sparkles, X } from 'lucide-preact';
+import { AlertCircle, Check } from 'lucide-preact';
 import type { ToastItem } from '../lib/ui-types';
 
-export function ToastDeck({
-  toasts = [],
-  onDismiss,
-  onHoverChange,
-}: {
-  toasts?: ToastItem[];
-  onDismiss: (id: number) => void;
-  onHoverChange?: (paused: boolean) => void;
-}) {
-  const [expanded, setExpanded] = useState(false);
+export interface ToastDeckProps {
+  toasts: ToastItem[];
+  onDismiss?: (id: number) => void;
+  onHoverChange?: (hovered: boolean) => void;
+}
 
+/**
+ * Centered bottom glass capsule toast (~2s auto-dismiss).
+ */
+export function ToastDeck({ toasts, onHoverChange }: ToastDeckProps) {
   if (!toasts.length) return null;
-
-  const ordered = [...toasts].reverse().slice(0, 4);
-
+  const latest = toasts[toasts.length - 1];
   return (
     <div
-      class={`tdeck ${expanded ? 'expanded' : ''}`}
-      role="region"
-      aria-label="通知"
+      class="tdeck"
+      role="status"
       aria-live="polite"
-      onMouseEnter={() => {
-        setExpanded(true);
-        onHoverChange?.(true);
-      }}
-      onMouseLeave={() => {
-        setExpanded(false);
-        onHoverChange?.(false);
-      }}
+      onMouseEnter={() => onHoverChange?.(true)}
+      onMouseLeave={() => onHoverChange?.(false)}
     >
-      {ordered.map((t, idx) => {
-        const tone = t.tone || 'default';
-        const offsetY = expanded ? -(idx * 54) : -(idx * 10);
-        const scale = expanded ? 1 : Math.max(0.86, 1 - idx * 0.055);
-        const opacity = expanded ? 1 : Math.max(0.45, 1 - idx * 0.18);
-        return (
-          <div
-            key={t.id}
-            role="status"
-            class={`tdeck-item tone-${tone}`}
-            style={{
-              zIndex: 20 - idx,
-              opacity,
-              transform: `translate3d(0, ${offsetY}px, 0) scale(${scale})`,
-            }}
-          >
-            <span class="tdeck-ico" aria-hidden="true">
-              {tone === 'error' ? (
-                <AlertCircle size={15} />
-              ) : tone === 'success' ? (
-                <CheckCircle2 size={15} />
-              ) : (
-                <Sparkles size={14} />
-              )}
-            </span>
-            <span class="tdeck-msg">{t.message}</span>
-            {ordered.length > 1 && idx === 0 && !expanded && (
-              <span class="tdeck-badge mono">{ordered.length}</span>
-            )}
-            <button
-              type="button"
-              class="tdeck-close"
-              aria-label="关闭通知"
-              onClick={() => onDismiss(t.id)}
-            >
-              <X size={13} aria-hidden="true" />
-            </button>
-          </div>
-        );
-      })}
+      <div key={latest.id} class={`tdeck-item tone-${latest.tone || 'default'}`}>
+        <span class="tdeck-ico" aria-hidden="true">
+          {latest.tone === 'error' ? <AlertCircle size={15} /> : <Check size={15} />}
+        </span>
+        <span class="tdeck-msg">{latest.message}</span>
+      </div>
     </div>
   );
 }

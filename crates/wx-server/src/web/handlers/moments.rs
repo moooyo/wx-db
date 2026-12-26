@@ -108,8 +108,24 @@ pub(super) fn enrich_moment(
     }
 }
 
+fn resolve_moment_author(
+    st: &WebState,
+    db: &ArchiveDb,
+    raw: Option<&str>,
+) -> Option<String> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    if trimmed == "self" || trimmed == "me" {
+        return Some(
+            st.cached_self_wxid(db)
+                .unwrap_or_else(|| db.meta().account.clone()),
+        );
+    }
+    Some(trimmed.to_string())
+}
+
 #[derive(Deserialize)]
 pub(in crate::web) struct MomentParams {
+    author: Option<String>,
     before_ts: Option<i64>,
     before_id: Option<i64>,
     after_ts: Option<i64>,
@@ -124,14 +140,15 @@ pub(in crate::web) async fn api_moments(
 ) -> Response {
     run_read(st, move |st, db| {
         let lim = p.limit.unwrap_or(40).clamp(1, 200);
+        let author = resolve_moment_author(st, db, p.author.as_deref());
         let res = (|| -> Result<Vec<WebMomentRow>> {
             let rows = if let Some(around_id) = p.around {
                 let half = (lim / 2).max(1);
-                db.moment_context(around_id, half, half)?
+                db.moment_context_filtered(author.as_deref(), around_id, half, half)?
             } else if let (Some(ts), Some(id)) = (p.after_ts, p.after_id) {
-                db.list_moments_after((ts, id), lim)?
+                db.list_moments_after_filtered(author.as_deref(), (ts, id), lim)?
             } else {
-                db.list_moments_before(p.before_ts, p.before_id, lim)?
+                db.list_moments_before_filtered(author.as_deref(), p.before_ts, p.before_id, lim)?
             };
             let cmap = st.cached_contact_display_map(db);
             Ok(rows
@@ -148,9 +165,31 @@ pub(in crate::web) async fn api_moments(
 }
 
 #[derive(Deserialize)]
+pub(in crate::web) struct MomentStatsParams {
+    author: Option<String>,
+    tz: Option<i32>,
+}
+
+pub(in crate::web) async fn api_moments_stats(
+    State(st): State<Arc<WebState>>,
+    AxumQuery(p): AxumQuery<MomentStatsParams>,
+) -> Response {
+    run_read(st, move |st, db| {
+        let self_wxid = st.cached_self_wxid(db);
+        let author = resolve_moment_author(st, db, p.author.as_deref());
+        match db.moments_stats(author.as_deref(), self_wxid.as_deref(), p.tz.unwrap_or(0)) {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => err_resp(e),
+        }
+    })
+    .await
+}
+
+#[derive(Deserialize)]
 pub(in crate::web) struct MomentSearchParams {
     q: Option<String>,
     author: Option<String>,
+    tag: Option<String>,
     after: Option<i64>,
     before: Option<i64>,
     cursor: Option<String>,
@@ -174,13 +213,15 @@ pub(in crate::web) async fn api_moments_search(
             false,
         )
     };
-    let query_vec = if text.trim().is_empty() {
+    let query_vec = if text.trim().is_empty() || p.tag.as_deref().is_some_and(|t| !t.trim().is_empty()) {
         None
     } else {
         st.embed_query_if_ready(&text, mode, relevance, false).await
     };
 
     run_read(st, move |st, db| {
+        let author = resolve_moment_author(st, db, p.author.as_deref());
+        let tag_filter = p.tag.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         if text.trim().is_empty() {
             // Filter-only moments browse when q is empty.
             let lim = p.limit.unwrap_or(30).clamp(1, 200) as i64;
@@ -188,14 +229,31 @@ pub(in crate::web) async fn api_moments_search(
                 let total: usize = db
                     .conn()
                     .query_row(
-                        "SELECT COUNT(*) FROM moments
-                         WHERE (?1 IS NULL OR author = ?1)
-                           AND (?2 IS NULL OR posted_ts >= ?2)
-                           AND (?3 IS NULL OR posted_ts < ?3)",
-                        rusqlite::params![p.author.as_deref(), p.after, p.before],
+                        "SELECT COUNT(*) FROM moments m
+                         WHERE (?1 IS NULL OR m.author = ?1)
+                           AND (?2 IS NULL OR m.posted_ts >= ?2)
+                           AND (?3 IS NULL OR m.posted_ts < ?3)
+                           AND (?4 IS NULL OR EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'moment' AND et.entity_id = m.id AND et.tag = ?4))",
+                        rusqlite::params![author.as_deref(), p.after, p.before, tag_filter.as_deref()],
                         |r| r.get::<_, i64>(0),
                     )?
                     .max(0) as usize;
+                let mut month_facets: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+                if p.cursor.is_none() {
+                    let mut mstmt = db.conn().prepare(
+                        "SELECT strftime('%Y-%m', m.posted_ts, 'unixepoch') AS ym, COUNT(*)
+                         FROM moments m
+                         WHERE (?1 IS NULL OR m.author = ?1)
+                           AND (?2 IS NULL OR EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'moment' AND et.entity_id = m.id AND et.tag = ?2))
+                         GROUP BY ym",
+                    )?;
+                    let mut mrows = mstmt.query(rusqlite::params![author.as_deref(), tag_filter.as_deref()])?;
+                    while let Some(r) = mrows.next()? {
+                        if let Some(ym) = r.get::<_, Option<String>>(0)? {
+                            month_facets.insert(ym, r.get::<_, i64>(1)?.max(0) as usize);
+                        }
+                    }
+                }
                 let (cur_ts, cur_id) = match p.cursor.as_deref() {
                     Some(c) => {
                         if let Some((ts_s, id_s)) = c.split_once(':') {
@@ -222,16 +280,18 @@ pub(in crate::web) async fn api_moments_search(
                        AND (?2 IS NULL OR m.posted_ts >= ?2)
                        AND (?3 IS NULL OR m.posted_ts < ?3)
                        AND (?4 IS NULL OR m.posted_ts < ?4 OR (?5 IS NOT NULL AND m.posted_ts = ?4 AND m.id < ?5))
+                       AND (?7 IS NULL OR EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'moment' AND et.entity_id = m.id AND et.tag = ?7))
                      ORDER BY m.posted_ts DESC, m.id DESC
                      LIMIT ?6",
                 )?;
                 let mut rows = stmt.query(rusqlite::params![
-                    p.author.as_deref(),
+                    author.as_deref(),
                     p.after,
                     p.before,
                     cur_ts,
                     cur_id,
-                    lim + 1
+                    lim + 1,
+                    tag_filter.as_deref()
                 ])?;
                 let cmap = st.cached_contact_display_map(db);
                 let mut hits = Vec::new();
@@ -269,6 +329,7 @@ pub(in crate::web) async fn api_moments_search(
                 Ok(serde_json::json!({
                     "total": total,
                     "hits": hits,
+                    "month_facets": month_facets,
                     "next_cursor": next_cursor,
                 }))
             })();
@@ -280,7 +341,8 @@ pub(in crate::web) async fn api_moments_search(
 
         let mq = MomentSearchQuery {
             text,
-            author: p.author,
+            author,
+            tag: tag_filter,
             after: p.after,
             before: p.before,
             cursor: p.cursor,
@@ -309,6 +371,7 @@ pub(in crate::web) async fn api_moments_search(
                 Json(serde_json::json!({
                     "total": v.total,
                     "hits": hits,
+                    "month_facets": v.month_facets,
                     "next_cursor": v.next_cursor,
                     "mode": mode.as_str(),
                     "fallback": v.fallback,

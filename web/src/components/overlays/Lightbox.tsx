@@ -1,1232 +1,685 @@
-import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import type { JSX } from 'preact';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import {
-  X,
-  MapPin,
-  ZoomIn,
-  ZoomOut,
-  RotateCcw,
-  RotateCw,
-  Scan,
-  CircleDot,
-  ExternalLink,
   ChevronLeft,
   ChevronRight,
+  ExternalLink,
+  MessageSquare,
+  Pause,
+  Play,
+  RotateCw,
+  Volume2,
+  VolumeX,
+  X,
 } from 'lucide-preact';
-import { blobUrl } from '../../lib/api';
-import type { LightboxMedia } from '../../lib/ui-types';
+import { blobUrl, fmtFullDateTime, prefersReducedMotion } from '../../lib/api';
+import type { AnchorRect, LightboxMedia } from '../../lib/ui-types';
+import { Avatar } from '../Motion';
 
-const MIN_ZOOM = 0.25;
-const FIT_ZOOM = 1;
-const DEFAULT_MAX_ZOOM = 8;
-const ABSOLUTE_MAX_ZOOM = 24;
-const BUTTON_ZOOM_FACTOR = 1.25;
-const WHEEL_SENSITIVITY = 0.0011;
-const PINCH_WHEEL_SENSITIVITY = 0.0065;
-const SLIDER_FIT_SNAP_RADIUS = 0.03;
-const DOUBLE_TAP_MS = 300;
-const DOUBLE_TAP_DIST_PX = 28;
-const INERTIA_FRICTION_PER_FRAME = 0.925;
-const INERTIA_MIN_START_SPEED = 0.08; // px/ms
-const INERTIA_STOP_SPEED = 0.02; // px/ms
-const INERTIA_STALE_MS = 65;
-const WHEEL_NAV_THRESHOLD = 48;
-const WHEEL_NAV_COOLDOWN_MS = 420;
-const WHEEL_NAV_IDLE_RESET_MS = 140;
-const TOUCH_SWIPE_MIN_PX = 55;
-
-interface ViewState {
-  zoom: number;
-  x: number;
-  y: number;
-  rotation: number;
-}
-
-interface StageMetrics {
-  stageW: number;
-  stageH: number;
-  centerX: number;
-  centerY: number;
-  baseW: number;
-  baseH: number;
-}
-
-interface SafariGestureEvent extends UIEvent {
-  scale: number;
-  clientX: number;
-  clientY: number;
-}
-
-function clampZoom(zoom: number, maxZoom: number): number {
-  if (!Number.isFinite(zoom)) return FIT_ZOOM;
-  return Math.max(MIN_ZOOM, Math.min(maxZoom, zoom));
-}
-
-function zoomToSlider(zoom: number, maxZoom: number): number {
-  if (maxZoom <= MIN_ZOOM) return 0;
-  const clamped = clampZoom(zoom, maxZoom);
-  return Math.log(clamped / MIN_ZOOM) / Math.log(maxZoom / MIN_ZOOM);
-}
-
-function sliderToZoom(value: number, maxZoom: number): number {
-  const t = Math.max(0, Math.min(1, value));
-  return MIN_ZOOM * Math.pow(maxZoom / MIN_ZOOM, t);
-}
-
-function getEffectiveBaseSize(metrics: StageMetrics, rotation: number): { w: number; h: number } {
-  const quarterTurn = Math.abs(Math.round(rotation / 90)) % 2 === 1;
-  return quarterTurn
-    ? { w: metrics.baseH, h: metrics.baseW }
-    : { w: metrics.baseW, h: metrics.baseH };
-}
-
-function getFitZoomForRotation(rotation: number, metrics: StageMetrics | null): number {
-  const quarterTurn = Math.abs(Math.round(rotation / 90)) % 2 === 1;
-  if (!metrics || !quarterTurn) return FIT_ZOOM;
-  const { w, h } = getEffectiveBaseSize(metrics, rotation);
-  if (w <= 0 || h <= 0) return FIT_ZOOM;
-  const fit = Math.min(FIT_ZOOM, (metrics.stageW * 0.94) / w, (metrics.stageH * 0.94) / h);
-  return clampZoom(fit, FIT_ZOOM);
-}
-
-function nearestUprightRotation(deg: number): number {
-  const mod = ((deg % 360) + 360) % 360;
-  if (mod === 0) return deg;
-  if (mod === 90) return deg - 90;
-  if (mod === 270) return deg + 90;
-  return deg - 180;
-}
-
-function clampPan(
-  x: number,
-  y: number,
-  zoom: number,
-  rotation: number,
-  metrics: StageMetrics | null
-): { x: number; y: number } {
-  if (!metrics) return { x: 0, y: 0 };
-  const { w, h } = getEffectiveBaseSize(metrics, rotation);
-  const maxX = Math.max(0, (w * zoom - metrics.stageW) / 2);
-  const maxY = Math.max(0, (h * zoom - metrics.stageH) / 2);
-  return {
-    x: maxX > 0 ? Math.max(-maxX, Math.min(maxX, x)) : 0,
-    y: maxY > 0 ? Math.max(-maxY, Math.min(maxY, y)) : 0,
-  };
-}
-
-function formatTransform(v: ViewState): string {
-  return `translate3d(${v.x.toFixed(2)}px, ${v.y.toFixed(2)}px, 0) scale(${v.zoom.toFixed(4)}) rotate(${v.rotation}deg)`;
-}
-
-function prefersReducedMotion(): boolean {
-  return typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-}
-
-export function Lightbox({
-  media,
-  onClose,
-  onLocate,
-}: {
+export interface LightboxProps {
   media: LightboxMedia | null;
   onClose: () => void;
   onLocate?: (roomId: string, messageId: number) => void;
-}) {
-  const gallery = media?.items && media.items.length > 1 ? media.items : null;
-  const initialIndex = gallery
-    ? Math.max(0, Math.min(gallery.length - 1, media?.index ?? 0))
-    : 0;
-  const [activeIdx, setActiveIdx] = useState(initialIndex);
-  const [uiView, setUiView] = useState<ViewState>({ zoom: 1, x: 0, y: 0, rotation: 0 });
-  const [maxZoom, setMaxZoom] = useState(DEFAULT_MAX_ZOOM);
-  const [nativeZoom, setNativeZoom] = useState(1);
-  const [pannable, setPannable] = useState(false);
-  const [dragging, setDragging] = useState(false);
-  const [animating, setAnimating] = useState(false);
-  const [liveMode, setLiveMode] = useState(false);
+}
+
+const EASE = 'cubic-bezier(.32,.72,0,1)';
+
+function fmtClock(sec: number): string {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const m = Math.floor(s / 60);
+  return `${m}:${String(s % 60).padStart(2, '0')}`;
+}
+
+export function Lightbox({ media, onClose, onLocate }: LightboxProps) {
+  const items: LightboxMedia[] =
+    media?.items && media.items.length > 0 ? media.items : media ? [media] : [];
+  const initIdx = media ? Math.max(0, Math.min(items.length - 1, media.index ?? 0)) : 0;
+
+  const [idx, setIdx] = useState(initIdx);
+  const [zoomed, setZoomed] = useState(false);
+  const [liveOn, setLiveOn] = useState(false);
+  const [closing, setClosing] = useState(false);
+  const [playing, setPlaying] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const [vidTime, setVidTime] = useState(0);
+  const [vidDur, setVidDur] = useState(0);
+  const [aspectMap, setAspectMap] = useState<Record<string, number>>({});
 
   const rootRef = useRef<HTMLDivElement>(null);
-  const stageRef = useRef<HTMLDivElement>(null);
-  const imgRef = useRef<HTMLImageElement>(null);
-  const viewRef = useRef<ViewState>({ zoom: 1, x: 0, y: 0, rotation: 0 });
-  const maxZoomRef = useRef(DEFAULT_MAX_ZOOM);
-  const nativeZoomRef = useRef(1);
-  const rafRef = useRef(0);
-  const inertiaRafRef = useRef(0);
-  const suppressClickUntilRef = useRef(0);
-  const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
-  const dragRef = useRef({
-    active: false,
-    pointerId: -1,
-    startX: 0,
-    startY: 0,
-    baseX: 0,
-    baseY: 0,
-    lastX: 0,
-    lastY: 0,
-    lastTime: 0,
-    vx: 0,
-    vy: 0,
-    moved: false,
-  });
-  const swipeRef = useRef({
-    active: false,
-    pointerId: -1,
-    startX: 0,
-    startY: 0,
-    dx: 0,
-    dy: 0,
-  });
-  const pinchRef = useRef({
-    active: false,
-    prevDist: 0,
-    prevMidX: 0,
-    prevMidY: 0,
-  });
-  const wheelNavRef = useRef({
-    accum: 0,
-    lockUntil: 0,
-    lastTs: 0,
-    lastMag: 0,
-    lockedMomentum: false,
-  });
-  const lastTapRef = useRef({ time: 0, x: 0, y: 0 });
-  const safariGestureRef = useRef({ active: false, lastScale: 1 });
+  const bgRef = useRef<HTMLDivElement>(null);
+  const mediaRef = useRef<HTMLDivElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const prevFocusRef = useRef<HTMLElement | null>(null);
+  const heldAtRef = useRef(0);
+  const closingRef = useRef(false);
+  const tfRef = useRef({ z: 1, x: 0, y: 0, r: 0 });
+  const dragRef = useRef<{
+    x: number;
+    y: number;
+    ox: number;
+    oy: number;
+    mv: boolean;
+    dx: number;
+    dy: number;
+    ax: '' | 'x' | 'y';
+  } | null>(null);
 
+  const cur = items[idx] || null;
+  const isVideo = cur?.kind === 'video';
+  const isCoverOnly = Boolean(cur && (cur.coverOnly || (isVideo && cur.notice)));
+  const isPlayableVideo = Boolean(cur && isVideo && !isCoverOnly);
+  const hasLive = Boolean(cur && !isVideo && cur.liveVideoSha256);
+
+  const ratio = cur
+    ? aspectMap[cur.sha256] ||
+      (cur.width && cur.height && cur.width > 0 && cur.height > 0 ? cur.width / cur.height : 1.4)
+    : 1.4;
+
+  // Reset state when a new media opens
   useEffect(() => {
-    setActiveIdx(initialIndex);
-  }, [media, initialIndex]);
+    if (!media) return;
+    closingRef.current = false;
+    setClosing(false);
+    setIdx(initIdx);
+    setZoomed(false);
+    setLiveOn(false);
+    setVidTime(0);
+    const first = items[initIdx];
+    setVidDur(first?.durationMs ? first.durationMs / 1000 : 0);
+    setPlaying(Boolean(first && first.kind === 'video' && !first.coverOnly && !first.notice));
+    tfRef.current = { z: 1, x: 0, y: 0, r: 0 };
+  }, [media]);
 
-  const currentMedia = gallery ? gallery[activeIdx] || media : media;
-  const hasLive = Boolean(currentMedia?.liveVideoSha256);
-  const isVideo = Boolean(
-    currentMedia && (currentMedia.kind === 'video' || (hasLive && liveMode))
-  );
-
-  const stopInertia = useCallback(() => {
-    if (inertiaRafRef.current) {
-      cancelAnimationFrame(inertiaRafRef.current);
-      inertiaRafRef.current = 0;
+  const computeThumbKeyframe = useCallback((r: AnchorRect) => {
+    const m = mediaRef.current;
+    const root = rootRef.current;
+    if (!m || !root || !m.offsetWidth || !m.offsetHeight) {
+      return { transform: 'scale(.94)', opacity: 0 };
     }
-  }, []);
-
-  const readMetrics = useCallback((): StageMetrics | null => {
-    const stage = stageRef.current;
-    const img = imgRef.current;
-    if (!stage || !img) return null;
-    const rect = stage.getBoundingClientRect();
-    const baseW = img.offsetWidth;
-    const baseH = img.offsetHeight;
-    if (rect.width <= 0 || rect.height <= 0 || baseW <= 0 || baseH <= 0) return null;
+    const w = m.offsetWidth;
+    const h = m.offsetHeight;
+    const R = root.getBoundingClientRect();
+    const k = R.width / (root.offsetWidth || 1) || 1;
+    const tw = r.width / k;
+    const th = r.height / k;
+    const s = Math.max(tw / w, th / h);
+    const cx = (r.left + r.width / 2 - R.left) / k - root.offsetWidth / 2;
+    const cy = (r.top + r.height / 2 - R.top) / k - root.offsetHeight / 2;
+    const a = Math.max(0, (h * s - th) / 2 / s);
+    const b = Math.max(0, (w * s - tw) / 2 / s);
     return {
-      stageW: rect.width,
-      stageH: rect.height,
-      centerX: rect.left + rect.width / 2,
-      centerY: rect.top + rect.height / 2,
-      baseW,
-      baseH,
+      transform: `translate(${cx}px,${cy}px) scale(${s})`,
+      clipPath: `inset(${a}px ${b}px round ${8 / Math.max(0.05, s)}px)`,
     };
   }, []);
 
-  const isMetricsPannable = (
-    zoom: number,
-    rotation: number,
-    metrics: StageMetrics | null
-  ): boolean => {
-    if (!metrics) return false;
-    const { w, h } = getEffectiveBaseSize(metrics, rotation);
-    return w * zoom > metrics.stageW + 1 || h * zoom > metrics.stageH + 1;
+  // Opening animation from thumbnail rect
+  useLayoutEffect(() => {
+    if (!media) return;
+    prevFocusRef.current = document.activeElement as HTMLElement | null;
+    const root = rootRef.current;
+    const bg = bgRef.current;
+    const m = mediaRef.current;
+    if (!root || !bg || !m) return;
+    root.focus({ preventScroll: true });
+
+    const calm = prefersReducedMotion();
+    bg.animate([{ opacity: 0 }, { opacity: 1 }], { duration: calm ? 1 : 260, easing: 'ease-out' });
+    root.querySelectorAll('.lb-ui').forEach((el) =>
+      el.animate([{ opacity: 0 }, { opacity: 1 }], {
+        duration: calm ? 1 : 220,
+        delay: calm ? 0 : 120,
+        fill: 'backwards',
+        easing: 'ease-out',
+      })
+    );
+    if (!calm) {
+      const from = media.originRect;
+      m.animate(
+        from
+          ? [computeThumbKeyframe(from), { transform: 'none', clipPath: 'inset(0px round 10px)' }]
+          : [
+              { transform: 'scale(.95)', opacity: 0 },
+              { transform: 'none', opacity: 1 },
+            ],
+        { duration: 360, easing: EASE }
+      );
+    }
+  }, [media, computeThumbKeyframe]);
+
+  const fitScale = () => {
+    const m = mediaRef.current;
+    const q = rootRef.current;
+    if (!m || !q || Math.round(tfRef.current.r / 90) % 2 === 0) return 1;
+    return Math.min(
+      (q.offsetWidth - 40) / Math.max(1, m.offsetHeight),
+      (q.offsetHeight - 152) / Math.max(1, m.offsetWidth),
+      1.6
+    );
   };
 
-  const commitView = useCallback(
-    (next: ViewState, animate = false, metricsOverride?: StageMetrics | null) => {
-      viewRef.current = next;
-      const img = imgRef.current;
-      if (img) {
-        if (animate) img.classList.add('animating');
-        else img.classList.remove('animating');
-        img.style.transform = formatTransform(next);
+  const tfString = () => {
+    const T = tfRef.current;
+    if (T.z === 1 && !T.x && !T.y && !T.r) return 'none';
+    return `translate(${T.x}px,${T.y}px) rotate(${T.r}deg) scale(${T.z * fitScale()})`;
+  };
+
+  const paint = (ms: number) => {
+    const m = mediaRef.current;
+    if (!m) return;
+    m.style.transition = ms && !prefersReducedMotion() ? `transform ${ms}ms ${EASE}` : 'none';
+    m.style.transform = tfString();
+  };
+
+  const clampPan = () => {
+    const T = tfRef.current;
+    const m = mediaRef.current;
+    const q = rootRef.current;
+    if (!m || !q) return;
+    const X = Math.max(0, (m.offsetWidth * T.z - q.offsetWidth) / 2 + 40);
+    const Y = Math.max(0, (m.offsetHeight * T.z - q.offsetHeight) / 2 + 84);
+    T.x = Math.max(-X, Math.min(X, T.x));
+    T.y = Math.max(-Y, Math.min(Y, T.y));
+  };
+
+  const zoomTo = (nextZ: number, e: { clientX: number; clientY: number } | null, ms: number) => {
+    const T = tfRef.current;
+    const q = rootRef.current;
+    if (!q) return;
+    const R = q.getBoundingClientRect();
+    const k = R.width / (q.offsetWidth || 1) || 1;
+    const px = e ? (e.clientX - R.left) / k - q.offsetWidth / 2 : 0;
+    const py = e ? (e.clientY - R.top) / k - q.offsetHeight / 2 : 0;
+    const z = Math.max(1, Math.min(4, nextZ));
+    const f = z / T.z;
+    T.x = px - (px - T.x) * f;
+    T.y = py - (py - T.y) * f;
+    T.z = z;
+    if (z === 1) {
+      T.x = 0;
+      T.y = 0;
+    } else {
+      clampPan();
+    }
+    paint(ms);
+    setZoomed(z > 1);
+  };
+
+  const closeAnimated = useCallback(() => {
+    if (closingRef.current || !media) return;
+    closingRef.current = true;
+    setClosing(true);
+
+    const m = mediaRef.current;
+    const bg = bgRef.current;
+    const calm = prefersReducedMotion();
+    const dur = calm ? 1 : 300;
+    const activeItem = items[idx] || media;
+    const targetRect = media.getThumbRect ? media.getThumbRect(activeItem) : null;
+    const isVisibleRect =
+      targetRect &&
+      targetRect.width > 0 &&
+      targetRect.height > 0 &&
+      targetRect.bottom > 0 &&
+      targetRect.top < window.innerHeight &&
+      targetRect.right > 0 &&
+      targetRect.left < window.innerWidth;
+
+    if (m && !calm) {
+      const now = getComputedStyle(m).transform;
+      m.style.transition = 'none';
+      m.animate(
+        isVisibleRect && targetRect
+          ? [{ transform: now, clipPath: 'inset(0px round 10px)' }, computeThumbKeyframe(targetRect)]
+          : [
+              { transform: now, opacity: 1 },
+              { transform: `${now === 'none' ? '' : now} scale(.94)`, opacity: 0 },
+            ],
+        { duration: dur, easing: EASE, fill: 'forwards' }
+      );
+    }
+    if (bg) {
+      bg.animate([{ opacity: getComputedStyle(bg).opacity }, { opacity: 0 }], {
+        duration: dur,
+        easing: 'ease-in',
+        fill: 'forwards',
+      });
+    }
+
+    const restoreEl = prevFocusRef.current;
+    setTimeout(() => {
+      onClose();
+      if (restoreEl && restoreEl.isConnected && typeof restoreEl.focus === 'function') {
+        restoreEl.focus({ preventScroll: true });
       }
-      const metrics = metricsOverride !== undefined ? metricsOverride : readMetrics();
-      const nextPannable = isMetricsPannable(next.zoom, next.rotation, metrics);
-      setAnimating(animate);
-      if (animate) {
-        if (rafRef.current) {
-          cancelAnimationFrame(rafRef.current);
-          rafRef.current = 0;
-        }
-        setPannable(nextPannable);
-        setUiView(next);
-      } else if (!rafRef.current) {
-        rafRef.current = requestAnimationFrame(() => {
-          rafRef.current = 0;
-          const cur = viewRef.current;
-          setPannable(isMetricsPannable(cur.zoom, cur.rotation, readMetrics()));
-          setUiView({ ...cur });
+    }, dur);
+  }, [media, items, idx, computeThumbKeyframe, onClose]);
+
+  const stepItem = useCallback(
+    (delta: number) => {
+      if (items.length < 2 || closingRef.current) return;
+      const next = (idx + delta + items.length) % items.length;
+      tfRef.current = { z: 1, x: 0, y: 0, r: 0 };
+      paint(0);
+      if (bgRef.current) bgRef.current.style.opacity = '';
+      setIdx(next);
+      setZoomed(false);
+      setLiveOn(false);
+      setVidTime(0);
+      const item = items[next];
+      setVidDur(item?.durationMs ? item.durationMs / 1000 : 0);
+      setPlaying(Boolean(item && item.kind === 'video' && !item.coverOnly && !item.notice));
+      if (!prefersReducedMotion()) {
+        requestAnimationFrame(() => {
+          mediaRef.current?.animate(
+            [
+              { transform: `translateX(${delta * 48}px)`, opacity: 0 },
+              { transform: 'none', opacity: 1 },
+            ],
+            { duration: 260, easing: EASE }
+          );
         });
       }
     },
-    [readMetrics]
+    [items, idx]
   );
 
-  const startInertia = useCallback(
-    (initialVx: number, initialVy: number) => {
-      stopInertia();
-      if (prefersReducedMotion()) return;
-      if (Math.hypot(initialVx, initialVy) < INERTIA_MIN_START_SPEED) return;
-
-      let vx = initialVx;
-      let vy = initialVy;
-      let prevTs = performance.now();
-
-      const step = (now: number) => {
-        const dt = Math.min(32, Math.max(1, now - prevTs));
-        prevTs = now;
-        const metrics = readMetrics();
-        const cur = viewRef.current;
-        if (!metrics || !isMetricsPannable(cur.zoom, cur.rotation, metrics)) {
-          inertiaRafRef.current = 0;
-          return;
-        }
-
-        const rawX = cur.x + vx * dt;
-        const rawY = cur.y + vy * dt;
-        const clamped = clampPan(rawX, rawY, cur.zoom, cur.rotation, metrics);
-        if (Math.abs(clamped.x - rawX) > 0.01) vx = 0;
-        if (Math.abs(clamped.y - rawY) > 0.01) vy = 0;
-
-        commitView(
-          { zoom: cur.zoom, x: clamped.x, y: clamped.y, rotation: cur.rotation },
-          false,
-          metrics
-        );
-
-        const decay = Math.pow(INERTIA_FRICTION_PER_FRAME, dt / 16.67);
-        vx *= decay;
-        vy *= decay;
-
-        if (Math.hypot(vx, vy) < INERTIA_STOP_SPEED) {
-          inertiaRafRef.current = 0;
-          return;
-        }
-        inertiaRafRef.current = requestAnimationFrame(step);
-      };
-
-      inertiaRafRef.current = requestAnimationFrame(step);
-    },
-    [commitView, readMetrics, stopInertia]
-  );
-
-  const resetViewImmediate = useCallback(() => {
-    stopInertia();
-    pointersRef.current.clear();
-    dragRef.current.active = false;
-    swipeRef.current.active = false;
-    pinchRef.current.active = false;
-    safariGestureRef.current.active = false;
-    setDragging(false);
-    if (rafRef.current) {
-      cancelAnimationFrame(rafRef.current);
-      rafRef.current = 0;
+  const togglePlay = useCallback(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    if (v.paused) {
+      if (v.ended) v.currentTime = 0;
+      void v.play().catch(() => {});
+    } else {
+      v.pause();
     }
-    const zero: ViewState = { zoom: FIT_ZOOM, x: 0, y: 0, rotation: 0 };
-    viewRef.current = zero;
-    const img = imgRef.current;
-    if (img) {
-      img.classList.remove('animating');
-      img.style.transform = formatTransform(zero);
-    }
-    setAnimating(false);
-    setPannable(false);
-    setUiView(zero);
-  }, [stopInertia]);
-
-  const resetViewSmooth = useCallback(() => {
-    stopInertia();
-    const cur = viewRef.current;
-    const targetRotation = nearestUprightRotation(cur.rotation);
-    commitView({ zoom: FIT_ZOOM, x: 0, y: 0, rotation: targetRotation }, true);
-  }, [commitView, stopInertia]);
-
-  const recomputeImageMetrics = useCallback(() => {
-    const img = imgRef.current;
-    if (!img || !img.naturalWidth || !img.naturalHeight) {
-      maxZoomRef.current = DEFAULT_MAX_ZOOM;
-      nativeZoomRef.current = 1;
-      setMaxZoom(DEFAULT_MAX_ZOOM);
-      setNativeZoom(1);
-      return;
-    }
-    const baseW = img.offsetWidth;
-    const baseH = img.offsetHeight;
-    if (baseW <= 0 || baseH <= 0) return;
-    const nativeRatio = Math.max(1, img.naturalWidth / baseW, img.naturalHeight / baseH);
-    const nextMax = Math.min(
-      ABSOLUTE_MAX_ZOOM,
-      Math.max(DEFAULT_MAX_ZOOM, Math.ceil(nativeRatio * 2))
-    );
-    const clampedNative = Math.min(nextMax, nativeRatio);
-    maxZoomRef.current = nextMax;
-    nativeZoomRef.current = clampedNative;
-    setMaxZoom(nextMax);
-    setNativeZoom(clampedNative);
   }, []);
 
-  const zoomAtPoint = useCallback(
-    (nextZoomRaw: number, clientX: number, clientY: number, animate = false) => {
-      stopInertia();
-      const metrics = readMetrics();
-      const nextZoom = clampZoom(nextZoomRaw, maxZoomRef.current);
-      const cur = viewRef.current;
-      if (!metrics) {
-        commitView({ zoom: nextZoom, x: 0, y: 0, rotation: cur.rotation }, animate, null);
-        return;
-      }
-      const ox = clientX - metrics.centerX;
-      const oy = clientY - metrics.centerY;
-      const ratio = nextZoom / cur.zoom;
-      const rawX = ox - (ox - cur.x) * ratio;
-      const rawY = oy - (oy - cur.y) * ratio;
-      const clamped = clampPan(rawX, rawY, nextZoom, cur.rotation, metrics);
-      commitView(
-        { zoom: nextZoom, x: clamped.x, y: clamped.y, rotation: cur.rotation },
-        animate,
-        metrics
-      );
-    },
-    [commitView, readMetrics, stopInertia]
-  );
+  if (!media || !cur) return null;
 
-  const zoomCentered = useCallback(
-    (nextZoomRaw: number, animate = false) => {
-      stopInertia();
-      const metrics = readMetrics();
-      if (!metrics) {
-        const z = clampZoom(nextZoomRaw, maxZoomRef.current);
-        commitView({ zoom: z, x: 0, y: 0, rotation: viewRef.current.rotation }, animate, null);
-        return;
-      }
-      zoomAtPoint(nextZoomRaw, metrics.centerX, metrics.centerY, animate);
-    },
-    [commitView, readMetrics, stopInertia, zoomAtPoint]
-  );
+  const imgSrc =
+    isCoverOnly && cur.thumbSha256 ? blobUrl(cur.thumbSha256) : blobUrl(cur.sha256);
+  const rawUrl = blobUrl(cur.sha256, { raw: false });
 
-  const rotateBy = useCallback(
-    (deltaDeg: number) => {
-      stopInertia();
-      const metrics = readMetrics();
-      const cur = viewRef.current;
-      const nextRotation = cur.rotation + deltaDeg;
-      const prevFit = getFitZoomForRotation(cur.rotation, metrics);
-      const nextFit = getFitZoomForRotation(nextRotation, metrics);
-      // Keep fitted views cleanly fitted in the new orientation; preserve custom zooms.
-      const wasAtFit = Math.abs(cur.zoom - prevFit) < 0.03;
-      const nextZoom = wasAtFit ? nextFit : cur.zoom;
-      const clamped = clampPan(cur.x, cur.y, nextZoom, nextRotation, metrics);
-      commitView(
-        { zoom: nextZoom, x: clamped.x, y: clamped.y, rotation: nextRotation },
-        true,
-        metrics
-      );
-    },
-    [commitView, readMetrics, stopInertia]
-  );
+  const handlePointerDown = (e: JSX.TargetedPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button,input,.lb-play')) return;
+    dragRef.current = {
+      x: e.clientX,
+      y: e.clientY,
+      ox: tfRef.current.x,
+      oy: tfRef.current.y,
+      mv: false,
+      dx: 0,
+      dy: 0,
+      ax: '',
+    };
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore synthetic events
+    }
+  };
 
-  const toggleNativeZoom = useCallback(() => {
-    stopInertia();
-    const metrics = readMetrics();
-    const cur = viewRef.current;
-    const target = nativeZoomRef.current;
-    const isAtNative = Math.abs(cur.zoom - target) / target < 0.03;
+  const handlePointerMove = (e: JSX.TargetedPointerEvent<HTMLDivElement>) => {
+    const g = dragRef.current;
+    const root = rootRef.current;
+    const m = mediaRef.current;
+    if (!g || !root || !m) return;
+    const k = root.getBoundingClientRect().width / (root.offsetWidth || 1) || 1;
+    const dx = (e.clientX - g.x) / k;
+    const dy = (e.clientY - g.y) / k;
+    if (!g.mv && Math.hypot(dx, dy) < 6) return;
+    g.mv = true;
+    g.dx = dx;
+    g.dy = dy;
 
-    if (target > 1.05) {
-      if (isAtNative) {
-        const fitZoom = getFitZoomForRotation(cur.rotation, metrics);
-        commitView({ zoom: fitZoom, x: 0, y: 0, rotation: cur.rotation }, true, metrics);
-      } else {
-        zoomCentered(target, true);
-      }
+    if (tfRef.current.z > 1) {
+      tfRef.current.x = g.ox + dx;
+      tfRef.current.y = g.oy + dy;
+      clampPan();
+      paint(0);
       return;
     }
 
-    // For images whose 1:1 native size equals 100%, clicking 1:1 restores scale from any zoom.
-    if (!isAtNative || Math.abs(cur.x) > 0.5 || Math.abs(cur.y) > 0.5) {
-      commitView({ zoom: FIT_ZOOM, x: 0, y: 0, rotation: cur.rotation }, true, metrics);
+    if (!g.ax) g.ax = Math.abs(dx) > Math.abs(dy) ? 'x' : 'y';
+    m.style.transition = 'none';
+    if (g.ax === 'x') {
+      m.style.transform = `translateX(${items.length > 1 ? dx : dx * 0.25}px)`;
+    } else {
+      const d = Math.max(0, dy);
+      m.style.transform = `translate(${dx * 0.6}px,${dy < 0 ? dy * 0.25 : dy}px) scale(${1 - Math.min(0.3, d / 1400)})`;
+      if (bgRef.current) bgRef.current.style.opacity = String(1 - Math.min(0.7, d / 500));
     }
-  }, [commitView, readMetrics, stopInertia, zoomCentered]);
+  };
 
-  const toggleSmartZoomAt = useCallback(
-    (clientX: number, clientY: number) => {
-      stopInertia();
-      const metrics = readMetrics();
-      const cur = viewRef.current;
-      const fitZoom = getFitZoomForRotation(cur.rotation, metrics);
-      if (Math.abs(cur.zoom - fitZoom) > 0.05) {
-        commitView({ zoom: fitZoom, x: 0, y: 0, rotation: cur.rotation }, true, metrics);
-        return;
-      }
-      let target = 2.5;
-      if (metrics && imgRef.current && imgRef.current.naturalWidth > metrics.baseW) {
-        const { w } = getEffectiveBaseSize(metrics, cur.rotation);
-        const fitWidth = (metrics.stageW * 0.78) / w;
-        if (w < metrics.stageW * 0.55 && fitWidth > target) {
-          target = Math.min(5, fitWidth);
-        }
-      }
-      zoomAtPoint(Math.min(maxZoomRef.current, target), clientX, clientY, true);
-    },
-    [commitView, readMetrics, stopInertia, zoomAtPoint]
-  );
+  const handlePointerUp = (e: JSX.TargetedPointerEvent<HTMLDivElement>) => {
+    const g = dragRef.current;
+    dragRef.current = null;
+    if (!g) return;
+    heldAtRef.current = performance.now();
 
-  const stepGallery = useCallback(
-    (delta: number) => {
-      if (!gallery) return;
-      stopInertia();
-      setActiveIdx((i) => (i + delta + gallery.length) % gallery.length);
-    },
-    [gallery, stopInertia]
-  );
-
-  useEffect(() => {
-    resetViewImmediate();
-    maxZoomRef.current = DEFAULT_MAX_ZOOM;
-    nativeZoomRef.current = 1;
-    setMaxZoom(DEFAULT_MAX_ZOOM);
-    setNativeZoom(1);
-    setLiveMode(false);
-    // Measure immediately if image is already cached in memory.
-    const raf = requestAnimationFrame(() => {
-      if (imgRef.current?.complete && imgRef.current.naturalWidth > 0) {
-        recomputeImageMetrics();
-      }
-    });
-    return () => cancelAnimationFrame(raf);
-  }, [currentMedia?.sha256, currentMedia?.liveVideoSha256, resetViewImmediate, recomputeImageMetrics]);
-
-  useEffect(() => {
-    return () => {
-      if (rafRef.current) cancelAnimationFrame(rafRef.current);
-      stopInertia();
-    };
-  }, [stopInertia]);
-
-  // Re-clamp pan and refresh zoom bounds on viewport resize.
-  useEffect(() => {
-    if (!currentMedia || isVideo) return;
-    const onResize = () => {
-      stopInertia();
-      recomputeImageMetrics();
-      const metrics = readMetrics();
-      const cur = viewRef.current;
-      const z = clampZoom(cur.zoom, maxZoomRef.current);
-      const clamped = clampPan(cur.x, cur.y, z, cur.rotation, metrics);
-      commitView({ zoom: z, x: clamped.x, y: clamped.y, rotation: cur.rotation }, false, metrics);
-    };
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, [currentMedia, isVideo, recomputeImageMetrics, readMetrics, commitView, stopInertia]);
-
-  // Stepless wheel zoom, trackpad pinch, and momentum-safe wheel gallery navigation.
-  useEffect(() => {
-    if (!currentMedia || isVideo) return;
-    const root = rootRef.current;
-    const stage = stageRef.current;
-    if (!root || !stage) return;
-
-    const handleWheelNav = (delta: number) => {
-      if (!gallery) return;
-      const nav = wheelNavRef.current;
-      const now = performance.now();
-      const mag = Math.abs(delta);
-      const gap = now - nav.lastTs;
-
-      if (gap > WHEEL_NAV_IDLE_RESET_MS) {
-        nav.accum = 0;
-        nav.lockedMomentum = false;
-      } else if (nav.lockedMomentum && now > nav.lockUntil && mag > nav.lastMag * 1.45 + 6) {
-        nav.lockedMomentum = false;
-        nav.accum = 0;
-      }
-
-      nav.lastTs = now;
-      nav.lastMag = mag;
-
-      if (nav.lockedMomentum || now < nav.lockUntil) return;
-
-      nav.accum += delta;
-      if (Math.abs(nav.accum) >= WHEEL_NAV_THRESHOLD) {
-        const dir = nav.accum > 0 ? 1 : -1;
-        nav.accum = 0;
-        nav.lockUntil = now + WHEEL_NAV_COOLDOWN_MS;
-        nav.lockedMomentum = true;
-        stepGallery(dir);
-      }
-    };
-
-    const onWheel = (e: WheelEvent) => {
-      e.preventDefault();
-      if (safariGestureRef.current.active && e.ctrlKey) return;
-
-      const scaleUnit = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? 300 : 1;
-      const dx = e.deltaX * scaleUnit;
-      const dy = e.deltaY * scaleUnit;
-
-      // Shift+wheel switches gallery photos from any mouse; horizontal swipe switches when not zoomed in.
-      if (!e.ctrlKey && gallery) {
-        if (e.shiftKey) {
-          const navDelta = Math.abs(dx) >= Math.abs(dy) ? dx : dy;
-          if (navDelta !== 0) handleWheelNav(navDelta);
-          return;
-        }
-        if (viewRef.current.zoom <= 1.01 && Math.abs(dx) > Math.abs(dy) * 1.25 && Math.abs(dx) > 4) {
-          handleWheelNav(dx);
-          return;
-        }
-      }
-
-      if (dy === 0) return;
-
-      const sensitivity = e.ctrlKey ? PINCH_WHEEL_SENSITIVITY : WHEEL_SENSITIVITY;
-      const clampLimit = e.ctrlKey ? 60 : 120;
-      const clampedDy = Math.max(-clampLimit, Math.min(clampLimit, dy));
-      const factor = Math.exp(-clampedDy * sensitivity);
-      const onToolbar = Boolean((e.target as HTMLElement | null)?.closest('.lb-pill'));
-      if (onToolbar) {
-        zoomCentered(viewRef.current.zoom * factor, false);
+    if (!g.mv) {
+      if (e.type === 'pointercancel') return;
+      if (isVideo) {
+        if (isPlayableVideo) togglePlay();
       } else {
-        zoomAtPoint(viewRef.current.zoom * factor, e.clientX, e.clientY, false);
+        zoomTo(tfRef.current.z > 1 ? 1 : 2.2, e, 320);
       }
-    };
+      return;
+    }
+    if (tfRef.current.z > 1) return;
+    if (g.ax === 'x' && Math.abs(g.dx) > 70 && items.length > 1) {
+      stepItem(g.dx < 0 ? 1 : -1);
+      return;
+    }
+    if (g.ax === 'y' && g.dy > 90) {
+      closeAnimated();
+      return;
+    }
+    if (bgRef.current) bgRef.current.style.opacity = '';
+    paint(280);
+  };
 
-    const onGestureStart = (ev: Event) => {
-      const e = ev as SafariGestureEvent;
+  const handleBgClick = (e: JSX.TargetedMouseEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('.lb-m,button,input') || performance.now() - heldAtRef.current < 60) {
+      return;
+    }
+    closeAnimated();
+  };
+
+  const handleWheel = (e: JSX.TargetedWheelEvent<HTMLDivElement>) => {
+    if (isVideo || closingRef.current) return;
+    e.preventDefault();
+    zoomTo(tfRef.current.z * Math.exp(-e.deltaY * 0.0022), e, 90);
+  };
+
+  const handleKeyDown = (e: JSX.TargetedKeyboardEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    const k = e.key;
+    if (k === 'Escape') {
       e.preventDefault();
-      stopInertia();
-      safariGestureRef.current = { active: true, lastScale: 1 };
-    };
-
-    const onGestureChange = (ev: Event) => {
-      const e = ev as SafariGestureEvent;
+      closeAnimated();
+      return;
+    }
+    if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
+    if (k === 'ArrowLeft') stepItem(-1);
+    else if (k === 'ArrowRight') stepItem(1);
+    else if (k === ' ' && e.target === rootRef.current) {
       e.preventDefault();
-      const g = safariGestureRef.current;
-      if (!g.active || !Number.isFinite(e.scale) || e.scale <= 0) return;
-      const factor = e.scale / g.lastScale;
-      g.lastScale = e.scale;
-      zoomAtPoint(viewRef.current.zoom * factor, e.clientX, e.clientY, false);
-    };
-
-    const onGestureEnd = () => {
-      safariGestureRef.current.active = false;
-    };
-
-    root.addEventListener('wheel', onWheel, { passive: false });
-    stage.addEventListener('gesturestart', onGestureStart, { passive: false });
-    stage.addEventListener('gesturechange', onGestureChange, { passive: false });
-    stage.addEventListener('gestureend', onGestureEnd);
-    return () => {
-      root.removeEventListener('wheel', onWheel);
-      stage.removeEventListener('gesturestart', onGestureStart);
-      stage.removeEventListener('gesturechange', onGestureChange);
-      stage.removeEventListener('gestureend', onGestureEnd);
-    };
-  }, [currentMedia, gallery, isVideo, stepGallery, stopInertia, zoomAtPoint, zoomCentered]);
-
-  // Global pointer tracking for inertial 1-finger pan, touch swipe, and 2-finger pinch+pan.
-  useEffect(() => {
-    if (!currentMedia || isVideo) return;
-
-    const getTwoPointers = () => {
-      const iter = pointersRef.current.values();
-      const a = iter.next().value;
-      const b = iter.next().value;
-      if (!a || !b) return null;
-      return {
-        dist: Math.hypot(b.x - a.x, b.y - a.y),
-        midX: (a.x + b.x) / 2,
-        midY: (a.y + b.y) / 2,
-      };
-    };
-
-    const onPointerMove = (e: PointerEvent) => {
-      if (!pointersRef.current.has(e.pointerId)) return;
-      pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
-
-      if (pointersRef.current.size >= 2) {
-        const pair = getTwoPointers();
-        if (!pair) return;
-        swipeRef.current.active = false;
-        const pinch = pinchRef.current;
-        if (!pinch.active || pinch.prevDist <= 0) {
-          pinchRef.current = {
-            active: true,
-            prevDist: pair.dist,
-            prevMidX: pair.midX,
-            prevMidY: pair.midY,
-          };
-          dragRef.current.active = false;
-          setDragging(false);
-          return;
-        }
-        const metrics = readMetrics();
-        const cur = viewRef.current;
-        const scaleRatio = pair.dist > 1 ? pair.dist / pinch.prevDist : 1;
-        const nextZoom = clampZoom(cur.zoom * scaleRatio, maxZoomRef.current);
-        if (metrics) {
-          const ox1 = pinch.prevMidX - metrics.centerX;
-          const oy1 = pinch.prevMidY - metrics.centerY;
-          const ox2 = pair.midX - metrics.centerX;
-          const oy2 = pair.midY - metrics.centerY;
-          const appliedRatio = nextZoom / cur.zoom;
-          const rawX = ox2 - (ox1 - cur.x) * appliedRatio;
-          const rawY = oy2 - (oy1 - cur.y) * appliedRatio;
-          const clamped = clampPan(rawX, rawY, nextZoom, cur.rotation, metrics);
-          commitView(
-            { zoom: nextZoom, x: clamped.x, y: clamped.y, rotation: cur.rotation },
-            false,
-            metrics
-          );
-        }
-        pinchRef.current = {
-          active: true,
-          prevDist: pair.dist,
-          prevMidX: pair.midX,
-          prevMidY: pair.midY,
-        };
-        suppressClickUntilRef.current = performance.now() + 300;
-        return;
-      }
-
-      const sw = swipeRef.current;
-      if (sw.active && sw.pointerId === e.pointerId) {
-        sw.dx = e.clientX - sw.startX;
-        sw.dy = e.clientY - sw.startY;
-      }
-
-      const dg = dragRef.current;
-      if (!dg.active || dg.pointerId !== e.pointerId) return;
-      const dx = e.clientX - dg.startX;
-      const dy = e.clientY - dg.startY;
-      if (!dg.moved && (Math.abs(dx) > 3 || Math.abs(dy) > 3)) {
-        dg.moved = true;
-        setDragging(true);
-      }
-      if (!dg.moved) return;
-
-      const metrics = readMetrics();
-      const cur = viewRef.current;
-      const clamped = clampPan(dg.baseX + dx, dg.baseY + dy, cur.zoom, cur.rotation, metrics);
-      const now = performance.now();
-      const dt = now - dg.lastTime;
-      if (dt > 0 && dt < 100) {
-        const ivx = (clamped.x - dg.lastX) / dt;
-        const ivy = (clamped.y - dg.lastY) / dt;
-        dg.vx = dg.vx * 0.35 + ivx * 0.65;
-        dg.vy = dg.vy * 0.35 + ivy * 0.65;
-      }
-      dg.lastX = clamped.x;
-      dg.lastY = clamped.y;
-      dg.lastTime = now;
-      commitView(
-        { zoom: cur.zoom, x: clamped.x, y: clamped.y, rotation: cur.rotation },
-        false,
-        metrics
-      );
-    };
-
-    const onPointerEnd = (e: PointerEvent) => {
-      if (!pointersRef.current.has(e.pointerId)) return;
-      pointersRef.current.delete(e.pointerId);
-
-      if (pinchRef.current.active) {
-        suppressClickUntilRef.current = performance.now() + 300;
-        if (pointersRef.current.size < 2) {
-          pinchRef.current.active = false;
-          if (pointersRef.current.size === 1) {
-            const entry = pointersRef.current.entries().next().value;
-            const cur = viewRef.current;
-            if (entry && isMetricsPannable(cur.zoom, cur.rotation, readMetrics())) {
-              const [remId, remPt] = entry;
-              const now = performance.now();
-              dragRef.current = {
-                active: true,
-                pointerId: remId,
-                startX: remPt.x,
-                startY: remPt.y,
-                baseX: cur.x,
-                baseY: cur.y,
-                lastX: cur.x,
-                lastY: cur.y,
-                lastTime: now,
-                vx: 0,
-                vy: 0,
-                moved: true,
-              };
-              setDragging(true);
-            }
-          }
-        }
-        return;
-      }
-
-      const sw = swipeRef.current;
-      if (sw.active && sw.pointerId === e.pointerId) {
-        sw.active = false;
-        if (
-          e.type === 'pointerup' &&
-          gallery &&
-          viewRef.current.zoom <= 1.01 &&
-          Math.abs(sw.dx) >= TOUCH_SWIPE_MIN_PX &&
-          Math.abs(sw.dx) > Math.abs(sw.dy) * 1.4
-        ) {
-          suppressClickUntilRef.current = performance.now() + 300;
-          stepGallery(sw.dx < 0 ? 1 : -1);
-          return;
-        }
-      }
-
-      const dg = dragRef.current;
-      if (dg.active && dg.pointerId === e.pointerId) {
-        const wasMoved = dg.moved;
-        const stale = performance.now() - dg.lastTime > INERTIA_STALE_MS;
-        const releaseVx = stale ? 0 : dg.vx;
-        const releaseVy = stale ? 0 : dg.vy;
-        dg.active = false;
-        setDragging(false);
-        if (wasMoved) {
-          suppressClickUntilRef.current = performance.now() + 300;
-          if (e.type === 'pointerup') {
-            startInertia(releaseVx, releaseVy);
-          }
-          return;
-        }
-      }
-
-      // Touch double-tap zoom (since touch-action: none suppresses native dblclick on mobile).
-      if (e.pointerType === 'touch' && pointersRef.current.size === 0 && e.type === 'pointerup') {
-        const img = imgRef.current;
-        if (img && e.target === img) {
-          const now = performance.now();
-          const last = lastTapRef.current;
-          const dist = Math.hypot(e.clientX - last.x, e.clientY - last.y);
-          if (now - last.time < DOUBLE_TAP_MS && dist < DOUBLE_TAP_DIST_PX) {
-            lastTapRef.current = { time: 0, x: 0, y: 0 };
-            toggleSmartZoomAt(e.clientX, e.clientY);
-          } else {
-            lastTapRef.current = { time: now, x: e.clientX, y: e.clientY };
-          }
-        }
-      }
-    };
-
-    window.addEventListener('pointermove', onPointerMove);
-    window.addEventListener('pointerup', onPointerEnd);
-    window.addEventListener('pointercancel', onPointerEnd);
-    return () => {
-      window.removeEventListener('pointermove', onPointerMove);
-      window.removeEventListener('pointerup', onPointerEnd);
-      window.removeEventListener('pointercancel', onPointerEnd);
-    };
-  }, [currentMedia, gallery, isVideo, readMetrics, commitView, startInertia, stepGallery, toggleSmartZoomAt]);
-
-  useEffect(() => {
-    if (!currentMedia) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        onClose();
-        return;
-      }
-      const inSlider = (e.target as HTMLElement | null)?.classList?.contains('lb-zoom-slider');
-      if (gallery && !inSlider && e.key === 'ArrowLeft') {
-        e.preventDefault();
-        stepGallery(-1);
-      } else if (gallery && !inSlider && e.key === 'ArrowRight') {
-        e.preventDefault();
-        stepGallery(1);
-      } else if (!isVideo && (e.key === '+' || e.key === '=')) {
-        e.preventDefault();
-        zoomCentered(viewRef.current.zoom * BUTTON_ZOOM_FACTOR, true);
-      } else if (!isVideo && (e.key === '-' || e.key === '_')) {
-        e.preventDefault();
-        zoomCentered(viewRef.current.zoom / BUTTON_ZOOM_FACTOR, true);
-      } else if (!isVideo && !e.metaKey && !e.ctrlKey && !e.altKey && e.key === '[') {
-        e.preventDefault();
-        rotateBy(-90);
-      } else if (!isVideo && !e.metaKey && !e.ctrlKey && !e.altKey && e.key === ']') {
-        e.preventDefault();
-        rotateBy(90);
-      } else if (!isVideo && !e.metaKey && !e.ctrlKey && !e.altKey && e.key === '1') {
-        e.preventDefault();
-        toggleNativeZoom();
-      } else if (
-        !isVideo &&
-        (e.key === '0' || (!e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'r'))
+      if (isPlayableVideo) togglePlay();
+      else closeAnimated();
+    } else if (!isVideo && (k === '+' || k === '=')) {
+      zoomTo(tfRef.current.z * 1.3, null, 200);
+    } else if (!isVideo && k === '-') {
+      zoomTo(tfRef.current.z / 1.3, null, 200);
+    } else if (!isVideo && k === '0') {
+      zoomTo(1, null, 260);
+    } else if (k === 'Tab' && rootRef.current) {
+      const focusables = Array.from(
+        rootRef.current.querySelectorAll<HTMLElement>('button,input')
+      ).filter((el) => el.offsetWidth > 0);
+      const curIdx = focusables.indexOf(document.activeElement as HTMLElement);
+      if (
+        focusables.length &&
+        ((e.shiftKey && curIdx <= 0) || (!e.shiftKey && curIdx === focusables.length - 1))
       ) {
         e.preventDefault();
-        resetViewSmooth();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [
-    currentMedia,
-    gallery,
-    isVideo,
-    stepGallery,
-    onClose,
-    zoomCentered,
-    rotateBy,
-    toggleNativeZoom,
-    resetViewSmooth,
-  ]);
-
-  if (!currentMedia) return null;
-  const src = blobUrl(currentMedia.sha256);
-  const videoSrc = currentMedia.kind === 'video' ? src : blobUrl(currentMedia.liveVideoSha256);
-  const sliderVal = zoomToSlider(uiView.zoom, maxZoom);
-  const fitSliderRatio = zoomToSlider(FIT_ZOOM, maxZoom);
-  const zoomPct = Math.round(uiView.zoom * 100);
-  const isZoomedIn = uiView.zoom > 1.005;
-  const isScaleModified = Math.abs(uiView.zoom - FIT_ZOOM) > 0.005;
-  const isRotated = ((uiView.rotation % 360) + 360) % 360 !== 0;
-  const isDefaultView =
-    !isScaleModified &&
-    !isRotated &&
-    Math.abs(uiView.x) <= 0.5 &&
-    Math.abs(uiView.y) <= 0.5;
-  const hasHighResNative = nativeZoom > 1.05;
-  const isAtNative = Math.abs(uiView.zoom - nativeZoom) / nativeZoom < 0.03;
-  const nativeBtnDisabled =
-    !hasHighResNative && isAtNative && Math.abs(uiView.x) <= 0.5 && Math.abs(uiView.y) <= 0.5;
-
-  const handleStagePointerDown = (e: PointerEvent) => {
-    if (isVideo) return;
-    if (e.pointerType === 'mouse' && e.button !== 0) return;
-
-    stopInertia();
-    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
-
-    if (pointersRef.current.size === 2) {
-      const iter = pointersRef.current.values();
-      const a = iter.next().value!;
-      const b = iter.next().value!;
-      pinchRef.current = {
-        active: true,
-        prevDist: Math.hypot(b.x - a.x, b.y - a.y),
-        prevMidX: (a.x + b.x) / 2,
-        prevMidY: (a.y + b.y) / 2,
-      };
-      dragRef.current.active = false;
-      swipeRef.current.active = false;
-      setDragging(false);
-      suppressClickUntilRef.current = performance.now() + 300;
-      return;
-    }
-
-    if (pointersRef.current.size === 1) {
-      const cur = viewRef.current;
-      if (isMetricsPannable(cur.zoom, cur.rotation, readMetrics())) {
-        const now = performance.now();
-        dragRef.current = {
-          active: true,
-          pointerId: e.pointerId,
-          startX: e.clientX,
-          startY: e.clientY,
-          baseX: cur.x,
-          baseY: cur.y,
-          lastX: cur.x,
-          lastY: cur.y,
-          lastTime: now,
-          vx: 0,
-          vy: 0,
-          moved: false,
-        };
-      } else if (e.pointerType === 'touch' && gallery && cur.zoom <= 1.01) {
-        swipeRef.current = {
-          active: true,
-          pointerId: e.pointerId,
-          startX: e.clientX,
-          startY: e.clientY,
-          dx: 0,
-          dy: 0,
-        };
+        focusables[e.shiftKey ? focusables.length - 1 : 0]?.focus();
       }
     }
   };
+
+  const sliderPct = vidDur > 0 ? `${Math.min(100, (vidTime / vidDur) * 100).toFixed(2)}%` : '0%';
+  const showInfo = Boolean(cur.senderName || cur.sentTs);
 
   return (
     <div
       ref={rootRef}
-      class="lightbox scrim-in"
+      class={`lbv ${closing ? 'out' : ''}`}
       role="dialog"
       aria-modal="true"
-      aria-label="媒体预览"
-      onClick={(e) => {
-        if (performance.now() < suppressClickUntilRef.current) return;
-        if (e.target === e.currentTarget) onClose();
-      }}
+      aria-label={isVideo ? '视频预览' : '图片预览'}
+      tabIndex={-1}
+      onClick={handleBgClick}
+      onKeyDown={handleKeyDown}
+      onWheel={handleWheel}
     >
-      <button
-        type="button"
-        class="lb-close press"
-        aria-label="关闭预览"
-        title="关闭 (Esc)"
-        onClick={onClose}
-      >
-        <X size={18} strokeWidth={2} aria-hidden="true" />
-      </button>
-
-      {gallery && (
-        <>
-          <button
-            type="button"
-            class="lb-nav lb-prev press"
-            aria-label="上一张"
-            title="上一张 (← / Shift+滚轮)"
-            onClick={(e) => {
-              e.stopPropagation();
-              stepGallery(-1);
-            }}
-          >
-            <ChevronLeft size={20} strokeWidth={2} aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            class="lb-nav lb-next press"
-            aria-label="下一张"
-            title="下一张 (→ / Shift+滚轮)"
-            onClick={(e) => {
-              e.stopPropagation();
-              stepGallery(1);
-            }}
-          >
-            <ChevronRight size={20} strokeWidth={2} aria-hidden="true" />
-          </button>
-        </>
-      )}
+      <div ref={bgRef} class="lb-bg" />
 
       <div
-        ref={stageRef}
-        class="lb-stage"
-        onPointerDown={handleStagePointerDown}
-        onClick={(e) => {
-          if (performance.now() < suppressClickUntilRef.current) return;
-          if (e.target === e.currentTarget) onClose();
-        }}
+        ref={mediaRef}
+        class={`lb-m ${isVideo ? (isCoverOnly ? 'c' : 'v') : zoomed ? 'zin' : ''}`}
+        style={{ '--q': String(ratio), aspectRatio: String(ratio) } as JSX.CSSProperties}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
       >
-        {isVideo ? (
+        {isPlayableVideo ? (
           <video
-            key={videoSrc}
-            src={videoSrc}
-            controls
+            key={cur.sha256}
+            ref={videoRef}
+            src={blobUrl(cur.sha256)}
+            poster={cur.thumbSha256 ? blobUrl(cur.thumbSha256) : undefined}
             autoPlay
-            loop={hasLive && liveMode}
+            playsInline
+            muted={muted}
+            onPlay={() => setPlaying(true)}
+            onPause={() => setPlaying(false)}
+            onEnded={() => setPlaying(false)}
+            onTimeUpdate={(e) => setVidTime(e.currentTarget.currentTime)}
+            onLoadedMetadata={(e) => {
+              const v = e.currentTarget;
+              if (v.duration && isFinite(v.duration)) setVidDur(v.duration);
+              if (v.videoWidth > 0 && v.videoHeight > 0) {
+                setAspectMap((prev) => ({
+                  ...prev,
+                  [cur.sha256]: v.videoWidth / v.videoHeight,
+                }));
+              }
+            }}
+          />
+        ) : liveOn && cur.liveVideoSha256 ? (
+          <video
+            key={`live-${cur.liveVideoSha256}`}
+            src={blobUrl(cur.liveVideoSha256)}
+            poster={imgSrc}
+            autoPlay
+            loop
             playsInline
           />
         ) : (
           <img
-            ref={imgRef}
-            src={src}
-            alt={currentMedia.alt || '原图预览'}
+            key={cur.sha256}
+            src={imgSrc}
+            alt={cur.alt || (isVideo ? '视频封面' : '图片')}
             draggable={false}
-            class={`lb-img ${isZoomedIn ? 'zoomed' : ''} ${pannable ? 'pannable' : ''} ${dragging ? 'dragging' : ''} ${animating ? 'animating' : ''}`}
-            style={{
-              transform: formatTransform(viewRef.current),
-            }}
-            onLoad={recomputeImageMetrics}
-            onTransitionEnd={(e) => {
-              if (e.propertyName !== 'transform') return;
-              // Silently normalize 360° multiples to 0° once the upright animation settles.
-              const cur = viewRef.current;
-              if (cur.rotation !== 0 && cur.rotation % 360 === 0) {
-                const normalized = { ...cur, rotation: 0 };
-                viewRef.current = normalized;
-                if (imgRef.current) {
-                  imgRef.current.classList.remove('animating');
-                  imgRef.current.style.transform = formatTransform(normalized);
-                }
-                setUiView(normalized);
+            onLoad={(e) => {
+              const img = e.currentTarget;
+              if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                const r = img.naturalWidth / img.naturalHeight;
+                setAspectMap((prev) =>
+                  prev[cur.sha256] === r ? prev : { ...prev, [cur.sha256]: r }
+                );
               }
-              setAnimating(false);
-            }}
-            onDblClick={(e) => {
-              e.stopPropagation();
-              toggleSmartZoomAt(e.clientX, e.clientY);
             }}
           />
         )}
-      </div>
 
-      <div class="lb-pill pop-in" role="toolbar" aria-label="媒体工具条">
-        {gallery && (
-          <>
-            <span class="lb-counter mono">
-              {activeIdx + 1} / {gallery.length}
-            </span>
-            <span class="lb-sep" aria-hidden="true" />
-          </>
-        )}
-        {currentMedia.notice && (
-          <>
-            <span class="lb-notice">{currentMedia.notice}</span>
-            <span class="lb-sep" aria-hidden="true" />
-          </>
-        )}
         {hasLive && (
-          <>
-            <button
-              type="button"
-              class={`lb-btn press ${liveMode ? 'live-on' : ''}`}
-              aria-pressed={liveMode}
-              onClick={() => {
-                setLiveMode((v) => !v);
-                resetViewImmediate();
-              }}
-            >
-              <CircleDot size={14} aria-hidden="true" />
-              <span>{liveMode ? '静态图' : '实况'}</span>
-            </button>
-            <span class="lb-sep" aria-hidden="true" />
-          </>
+          <button
+            type="button"
+            class={`lb-live ${liveOn ? 'on' : ''}`}
+            aria-pressed={liveOn}
+            onClick={(e) => {
+              e.stopPropagation();
+              setLiveOn((v) => !v);
+            }}
+          >
+            实况
+          </button>
         )}
-        {!isVideo && (
+
+        {isCoverOnly && (
+          <p class="lb-note">{cur.notice || '视频没有存下来，只有封面'}</p>
+        )}
+
+        {isPlayableVideo && (
           <>
-            <button
-              type="button"
-              class="lb-btn icon-only press"
-              aria-label="缩小"
-              title="缩小 (-)"
-              disabled={uiView.zoom <= MIN_ZOOM + 0.001}
-              onClick={() => zoomCentered(viewRef.current.zoom / BUTTON_ZOOM_FACTOR, true)}
-            >
-              <ZoomOut size={15} aria-hidden="true" />
-            </button>
-            <div
-              class="lb-slider-wrap"
-              style={{ '--fit-ratio': fitSliderRatio.toFixed(4) } as Record<string, string>}
-            >
+            <span class={`lb-big gl ${playing ? 'hide' : ''}`} aria-hidden="true">
+              <Play size={28} fill="currentColor" strokeWidth={1.5} />
+            </span>
+            <div class="lb-play" onClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                class="icon-btn"
+                aria-label={playing ? '暂停' : '播放'}
+                onClick={togglePlay}
+              >
+                {playing ? (
+                  <Pause size={18} fill="currentColor" strokeWidth={1.5} />
+                ) : (
+                  <Play size={18} fill="currentColor" strokeWidth={1.5} />
+                )}
+              </button>
+              <span class="lb-t">{fmtClock(vidTime)}</span>
               <input
                 type="range"
                 class="lb-zoom-slider"
-                min="0"
-                max="1"
-                step="0.001"
-                value={sliderVal}
-                aria-label="无级缩放"
-                aria-valuetext={`${zoomPct}%`}
-                title="拖动无级缩放（25% 起，滚轮或双指捏合也可缩放）"
-                style={{ '--slider-pct': `${(sliderVal * 100).toFixed(2)}%` } as Record<string, string>}
+                min={0}
+                max={Math.max(0.1, vidDur)}
+                step={0.1}
+                value={vidTime}
+                aria-label="播放进度"
+                style={{ '--slider-pct': sliderPct } as JSX.CSSProperties}
                 onInput={(e) => {
-                  const raw = parseFloat((e.currentTarget as HTMLInputElement).value);
-                  let target = sliderToZoom(raw, maxZoomRef.current);
-                  if (Math.abs(target - FIT_ZOOM) < SLIDER_FIT_SNAP_RADIUS) {
-                    target = FIT_ZOOM;
-                  }
-                  zoomCentered(target, false);
-                }}
-                onPointerUp={(e) => {
-                  e.currentTarget.blur();
+                  const val = Number(e.currentTarget.value);
+                  setVidTime(val);
+                  if (videoRef.current) videoRef.current.currentTime = val;
                 }}
               />
+              <span class="lb-t">{fmtClock(vidDur)}</span>
+              <button
+                type="button"
+                class="icon-btn"
+                aria-label={muted ? '取消静音' : '静音'}
+                aria-pressed={muted}
+                onClick={() => {
+                  setMuted((m) => {
+                    if (videoRef.current) videoRef.current.muted = !m;
+                    return !m;
+                  });
+                }}
+              >
+                {muted ? <VolumeX size={18} /> : <Volume2 size={18} />}
+              </button>
             </div>
-            <button
-              type="button"
-              class="lb-btn icon-only press"
-              aria-label="放大"
-              title="放大 (+)"
-              disabled={uiView.zoom >= maxZoom - 0.001}
-              onClick={() => zoomCentered(viewRef.current.zoom * BUTTON_ZOOM_FACTOR, true)}
-            >
-              <ZoomIn size={15} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              class={`lb-btn lb-pct mono press ${isScaleModified ? 'zoomed' : ''}`}
-              aria-label="还原 100% 缩放"
-              title="点击还原 100% 缩放 (0)"
-              onClick={() => {
-                stopInertia();
-                const metrics = readMetrics();
-                const cur = viewRef.current;
-                const fitZoom = getFitZoomForRotation(cur.rotation, metrics);
-                commitView({ zoom: fitZoom, x: 0, y: 0, rotation: cur.rotation }, true, metrics);
-              }}
-            >
-              {zoomPct}%
-            </button>
-            <button
-              type="button"
-              class={`lb-btn lb-native mono press ${hasHighResNative && isAtNative ? 'active' : ''}`}
-              aria-label="1:1 原始像素"
-              aria-pressed={hasHighResNative && isAtNative}
-              disabled={nativeBtnDisabled}
-              title={
-                hasHighResNative
-                  ? isAtNative
-                    ? '恢复适应屏幕 (1)'
-                    : `1:1 原始像素 · ${Math.round(nativeZoom * 100)}% (1)`
-                  : nativeBtnDisabled
-                    ? '当前已是 1:1 原始大小'
-                    : '还原 1:1 原始大小 (1)'
-              }
-              onClick={toggleNativeZoom}
-            >
-              1:1
-            </button>
-            <button
-              type="button"
-              class="lb-btn icon-only press"
-              aria-label="还原缩放与旋转"
-              title="还原适应屏幕与旋转 (0)"
-              disabled={isDefaultView}
-              onClick={resetViewSmooth}
-            >
-              <Scan size={15} aria-hidden="true" />
-            </button>
-            <span class="lb-sep" aria-hidden="true" />
-            <button
-              type="button"
-              class="lb-btn icon-only press"
-              aria-label="逆时针旋转 90°"
-              title="逆时针旋转 90° ([)"
-              onClick={() => rotateBy(-90)}
-            >
-              <RotateCcw size={15} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              class="lb-btn icon-only press"
-              aria-label="顺时针旋转 90°"
-              title="顺时针旋转 90° (])"
-              onClick={() => rotateBy(90)}
-            >
-              <RotateCw size={15} aria-hidden="true" />
-            </button>
-            <span class="lb-sep" aria-hidden="true" />
           </>
         )}
-        {currentMedia.roomId && currentMedia.messageId != null && onLocate && (
+      </div>
+
+      {showInfo && (
+        <div class="lb-info cap gl lb-ui">
+          <Avatar
+            id={cur.senderName || cur.sha256}
+            name={cur.senderName || '?'}
+            sha256={cur.senderAvatar}
+            size={34}
+            round
+          />
+          <span style={{ minWidth: 0 }}>
+            <b class="truncate">{cur.senderName || '未知'}</b>
+            {cur.sentTs ? (
+              <span class="truncate">{fmtFullDateTime(cur.sentTs, { compactThisYear: true })}</span>
+            ) : null}
+          </span>
+        </div>
+      )}
+
+      <div class="lb-acts lb-ui">
+        <div class="cap gl">
+          {!isVideo && (
+            <button
+              type="button"
+              class="icon-btn"
+              aria-label="旋转"
+              title="旋转"
+              onClick={() => {
+                tfRef.current.r += 90;
+                tfRef.current.z = 1;
+                tfRef.current.x = 0;
+                tfRef.current.y = 0;
+                setZoomed(false);
+                paint(320);
+              }}
+            >
+              <RotateCw size={17} />
+            </button>
+          )}
+          {onLocate && cur.roomId && cur.messageId ? (
+            <button
+              type="button"
+              class="icon-btn"
+              aria-label="在聊天中定位"
+              title="在聊天中定位"
+              onClick={() => {
+                const rid = cur.roomId!;
+                const mid = cur.messageId!;
+                onClose();
+                onLocate(rid, mid);
+              }}
+            >
+              <MessageSquare size={17} />
+            </button>
+          ) : null}
+          <a
+            class="icon-btn"
+            href={rawUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="打开原文件"
+            title="打开原文件"
+          >
+            <ExternalLink size={17} />
+          </a>
+        </div>
+        <button
+          type="button"
+          class="cap gl lb-x"
+          aria-label="关闭"
+          title="关闭"
+          onClick={closeAnimated}
+        >
+          <X size={18} />
+        </button>
+      </div>
+
+      {items.length > 1 && (
+        <>
           <button
             type="button"
-            class="lb-btn press"
-            onClick={() => {
-              if (currentMedia.roomId && currentMedia.messageId != null) {
-                onLocate(currentMedia.roomId, currentMedia.messageId);
-              }
-              onClose();
-            }}
+            class="lb-ar p gl lb-ui"
+            aria-label="上一个"
+            onClick={() => stepItem(-1)}
           >
-            <MapPin size={14} aria-hidden="true" />
-            定位消息
+            <ChevronLeft size={20} />
           </button>
-        )}
-        <a
-          href={blobUrl(currentMedia.sha256, { raw: true })}
-          target="_blank"
-          rel="noopener noreferrer"
-          class="lb-btn"
-        >
-          <ExternalLink size={14} aria-hidden="true" />
-          原文件
-        </a>
-      </div>
+          <button
+            type="button"
+            class="lb-ar n gl lb-ui"
+            aria-label="下一个"
+            onClick={() => stepItem(1)}
+          >
+            <ChevronRight size={20} />
+          </button>
+          <div class="lb-cnt gl lb-ui">
+            {idx + 1} / {items.length}
+          </div>
+        </>
+      )}
     </div>
   );
 }

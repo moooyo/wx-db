@@ -547,7 +547,7 @@ impl ArchiveDb {
     }
 
     pub fn list_moments(&self, before_ts: Option<i64>, limit: usize) -> Result<Vec<MomentRow>> {
-        self.list_moments_before(before_ts, None, limit)
+        self.list_moments_before_filtered(None, before_ts, None, limit)
     }
 
     /// List moments in newest-first `(posted_ts DESC, id DESC)` order before an optional keyset cursor.
@@ -557,20 +557,50 @@ impl ArchiveDb {
         before_id: Option<i64>,
         limit: usize,
     ) -> Result<Vec<MomentRow>> {
-        match (before_ts, before_id) {
-            (Some(ts), Some(id)) => self.query_moments_sql(
+        self.list_moments_before_filtered(None, before_ts, before_id, limit)
+    }
+
+    /// List moments optionally restricted to `author`, newest-first before an optional keyset cursor.
+    pub fn list_moments_before_filtered(
+        &self,
+        author: Option<&str>,
+        before_ts: Option<i64>,
+        before_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<MomentRow>> {
+        let author = author.map(str::trim).filter(|s| !s.is_empty());
+        match (author, before_ts, before_id) {
+            (Some(a), Some(ts), Some(id)) => self.query_moments_sql(
+                "WHERE m.author = ?1 AND (m.posted_ts, m.id) < (?2, ?3)
+                 ORDER BY m.posted_ts DESC, m.id DESC
+                 LIMIT ?4",
+                params![a, ts, id, limit as i64],
+            ),
+            (Some(a), Some(ts), None) => self.query_moments_sql(
+                "WHERE m.author = ?1 AND m.posted_ts < ?2
+                 ORDER BY m.posted_ts DESC, m.id DESC
+                 LIMIT ?3",
+                params![a, ts, limit as i64],
+            ),
+            (Some(a), None, _) => self.query_moments_sql(
+                "WHERE m.author = ?1
+                 ORDER BY m.posted_ts DESC, m.id DESC
+                 LIMIT ?2",
+                params![a, limit as i64],
+            ),
+            (None, Some(ts), Some(id)) => self.query_moments_sql(
                 "WHERE (m.posted_ts, m.id) < (?1, ?2)
                  ORDER BY m.posted_ts DESC, m.id DESC
                  LIMIT ?3",
                 params![ts, id, limit as i64],
             ),
-            (Some(ts), None) => self.query_moments_sql(
+            (None, Some(ts), None) => self.query_moments_sql(
                 "WHERE m.posted_ts < ?1
                  ORDER BY m.posted_ts DESC, m.id DESC
                  LIMIT ?2",
                 params![ts, limit as i64],
             ),
-            (None, _) => self.query_moments_sql(
+            (None, None, _) => self.query_moments_sql(
                 "ORDER BY m.posted_ts DESC, m.id DESC
                  LIMIT ?1",
                 params![limit as i64],
@@ -584,13 +614,31 @@ impl ArchiveDb {
         after_ts_id: (i64, i64),
         limit: usize,
     ) -> Result<Vec<MomentRow>> {
+        self.list_moments_after_filtered(None, after_ts_id, limit)
+    }
+
+    pub fn list_moments_after_filtered(
+        &self,
+        author: Option<&str>,
+        after_ts_id: (i64, i64),
+        limit: usize,
+    ) -> Result<Vec<MomentRow>> {
+        let author = author.map(str::trim).filter(|s| !s.is_empty());
         let (ts, id) = after_ts_id;
-        let mut rows = self.query_moments_sql(
-            "WHERE (m.posted_ts, m.id) > (?1, ?2)
-             ORDER BY m.posted_ts ASC, m.id ASC
-             LIMIT ?3",
-            params![ts, id, limit as i64],
-        )?;
+        let mut rows = match author {
+            Some(a) => self.query_moments_sql(
+                "WHERE m.author = ?1 AND (m.posted_ts, m.id) > (?2, ?3)
+                 ORDER BY m.posted_ts ASC, m.id ASC
+                 LIMIT ?4",
+                params![a, ts, id, limit as i64],
+            )?,
+            None => self.query_moments_sql(
+                "WHERE (m.posted_ts, m.id) > (?1, ?2)
+                 ORDER BY m.posted_ts ASC, m.id ASC
+                 LIMIT ?3",
+                params![ts, id, limit as i64],
+            )?,
+        };
         rows.reverse();
         Ok(rows)
     }
@@ -598,6 +646,16 @@ impl ArchiveDb {
     /// Fetch moments context around `moment_id` (up to `newer` newer and `older` older), returned newest-first.
     pub fn moment_context(
         &self,
+        moment_id: i64,
+        newer: usize,
+        older: usize,
+    ) -> Result<Vec<MomentRow>> {
+        self.moment_context_filtered(None, moment_id, newer, older)
+    }
+
+    pub fn moment_context_filtered(
+        &self,
+        author: Option<&str>,
         moment_id: i64,
         newer: usize,
         older: usize,
@@ -614,14 +672,77 @@ impl ArchiveDb {
             bail!("moment {moment_id} not found");
         };
 
-        let mut newer_rows = self.list_moments_after((posted_ts, moment_id), newer)?;
+        let mut newer_rows =
+            self.list_moments_after_filtered(author, (posted_ts, moment_id), newer)?;
         let center = self.query_moments_sql("WHERE m.id = ?1", [moment_id])?;
         let older_rows =
-            self.list_moments_before(Some(posted_ts), Some(moment_id), older)?;
+            self.list_moments_before_filtered(author, Some(posted_ts), Some(moment_id), older)?;
 
         newer_rows.extend(center);
         newer_rows.extend(older_rows);
         Ok(newer_rows)
+    }
+
+    /// Monthly counts (honoring optional `author` filter) and per-author post counts for Moments.
+    pub fn moments_stats(
+        &self,
+        author: Option<&str>,
+        self_wxid: Option<&str>,
+        tz_offset_mins: i32,
+    ) -> Result<MomentStatsResponse> {
+        let tz_secs = (tz_offset_mins.clamp(-840, 840) as i64) * 60;
+        let author_filter = author.map(str::trim).filter(|s| !s.is_empty());
+        let mut months: BTreeMap<String, usize> = BTreeMap::new();
+        let mut years_set: std::collections::BTreeSet<i32> = std::collections::BTreeSet::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT strftime('%Y-%m', posted_ts + ?2, 'unixepoch') AS ym, COUNT(*)
+                 FROM moments
+                 WHERE (?1 IS NULL OR author = ?1)
+                 GROUP BY ym
+                 ORDER BY ym ASC",
+            )?;
+            let mut rows = stmt.query(params![author_filter, tz_secs])?;
+            while let Some(r) = rows.next()? {
+                if let Some(ym) = r.get::<_, Option<String>>(0)? {
+                    let cnt = r.get::<_, i64>(1)?.max(0) as usize;
+                    if let Some(y) = ym.get(..4).and_then(|s| s.parse::<i32>().ok()) {
+                        years_set.insert(y);
+                    }
+                    months.insert(ym, cnt);
+                }
+            }
+        }
+        let mut authors = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT m.author,
+                        COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author) AS display_name,
+                        c.avatar_sha256,
+                        COUNT(*) AS cnt
+                 FROM moments m
+                 LEFT JOIN contacts c ON c.handle = m.author
+                 GROUP BY m.author
+                 ORDER BY cnt DESC, display_name ASC",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let handle: String = r.get(0)?;
+                let is_self = self_wxid.is_some_and(|s| s == handle);
+                authors.push(MomentAuthorStat {
+                    handle,
+                    display_name: r.get(1)?,
+                    avatar_sha256: r.get(2)?,
+                    count: r.get::<_, i64>(3)?.max(0) as usize,
+                    is_self,
+                });
+            }
+        }
+        Ok(MomentStatsResponse {
+            years: years_set.into_iter().collect(),
+            months,
+            authors,
+        })
     }
 
     pub fn transfers_fingerprint(&self) -> Result<(i64, i64)> {

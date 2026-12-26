@@ -6,6 +6,7 @@ pub(in crate::web) struct ArticleSearchParams {
     q: Option<String>,
     publisher: Option<String>,
     state: Option<String>,
+    tag: Option<String>,
     after: Option<i64>,
     before: Option<i64>,
     cursor: Option<String>,
@@ -30,13 +31,14 @@ pub(in crate::web) async fn api_article_search(
             false,
         )
     };
-    let query_vec = if text.trim().is_empty() {
+    let query_vec = if text.trim().is_empty() || p.tag.as_deref().is_some_and(|t| !t.trim().is_empty()) {
         None
     } else {
         st.embed_query_if_ready(&text, mode, relevance, false).await
     };
 
     run_read(st, move |st, db| {
+        let tag_filter = p.tag.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         if text.trim().is_empty() {
             let lim = p.limit.unwrap_or(200).clamp(1, 500) as i64;
             let state_filter = p
@@ -47,19 +49,37 @@ pub(in crate::web) async fn api_article_search(
             let res = (|| -> Result<search::ArticleSearchResponse> {
                 let mut conds: Vec<String> = Vec::new();
                 let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+                let mut facet_conds: Vec<String> = Vec::new();
+                let mut facet_binds: Vec<rusqlite::types::Value> = Vec::new();
                 if let Some(pub_id) = p.publisher.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     binds.push(pub_id.to_string().into());
                     conds.push(format!("publisher_id = ?{}", binds.len()));
+                    facet_binds.push(pub_id.to_string().into());
+                    facet_conds.push(format!("publisher_id = ?{}", facet_binds.len()));
                 }
                 if let Some(st_f) = state_filter {
                     if st_f == "todo" {
-                        conds.push(
-                            "capture_state IN ('pending', 'partial', 'blocked', 'failed')".to_string(),
-                        );
+                        let expr = "capture_state IN ('pending', 'partial', 'blocked', 'failed')".to_string();
+                        conds.push(expr.clone());
+                        facet_conds.push(expr);
                     } else {
                         binds.push(st_f.to_string().into());
                         conds.push(format!("capture_state = ?{}", binds.len()));
+                        facet_binds.push(st_f.to_string().into());
+                        facet_conds.push(format!("capture_state = ?{}", facet_binds.len()));
                     }
+                }
+                if let Some(ref tf) = tag_filter {
+                    binds.push(tf.clone().into());
+                    conds.push(format!(
+                        "EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'article' AND et.entity_id = articles.id AND et.tag = ?{})",
+                        binds.len()
+                    ));
+                    facet_binds.push(tf.clone().into());
+                    facet_conds.push(format!(
+                        "EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'article' AND et.entity_id = articles.id AND et.tag = ?{})",
+                        facet_binds.len()
+                    ));
                 }
                 if let Some(after) = p.after {
                     binds.push(after.into());
@@ -75,8 +95,8 @@ pub(in crate::web) async fn api_article_search(
                         binds.len()
                     ));
                 }
-                let (total, state_counts) = if p.count == Some(false) {
-                    (0, Default::default())
+                let (total, state_counts, month_facets) = if p.count == Some(false) {
+                    (0, Default::default(), Default::default())
                 } else {
                     let where_count = if conds.is_empty() {
                         "1=1".to_string()
@@ -91,7 +111,25 @@ pub(in crate::web) async fn api_article_search(
                             |r| r.get::<_, i64>(0),
                         )?
                         .max(0) as usize;
-                    (total, db.article_state_counts()?)
+                    let mut mfacets = std::collections::BTreeMap::new();
+                    if p.cursor.is_none() {
+                        let fw = if facet_conds.is_empty() {
+                            "1=1".to_string()
+                        } else {
+                            facet_conds.join(" AND ")
+                        };
+                        let mut mstmt = db.conn().prepare(&format!(
+                            "SELECT strftime('%Y-%m', COALESCE(published_ts, updated_ms / 1000), 'unixepoch') AS ym, COUNT(*)
+                             FROM articles WHERE {fw} GROUP BY ym"
+                        ))?;
+                        let mut mrows = mstmt.query(rusqlite::params_from_iter(facet_binds.iter()))?;
+                        while let Some(r) = mrows.next()? {
+                            if let Some(ym) = r.get::<_, Option<String>>(0)? {
+                                mfacets.insert(ym, r.get::<_, i64>(1)?.max(0) as usize);
+                            }
+                        }
+                    }
+                    (total, db.article_state_counts()?, mfacets)
                 };
 
                 if let Some((cur_sort, cur_id)) = p.cursor.as_deref().and_then(|c| {
@@ -115,6 +153,7 @@ pub(in crate::web) async fn api_article_search(
                 let sql = format!(
                     "SELECT id, canonical_key, publisher_id, publisher_name, title, published_ts,
                             capture_state, COALESCE(published_ts, updated_ms / 1000) AS sort_ts, canonical_url,
+                            (SELECT blob_sha256 FROM article_assets WHERE article_id = articles.id ORDER BY url ASC LIMIT 1),
                             (SELECT last_error FROM article_fetch_state WHERE article_id = articles.id)
                      FROM articles WHERE {where_sql} ORDER BY sort_ts DESC, id DESC LIMIT ?{}",
                     binds.len()
@@ -142,10 +181,11 @@ pub(in crate::web) async fn api_article_search(
                     let capture_state: String = r.get(6)?;
                     let upd: i64 = r.get(7)?;
                     let canonical_url: String = r.get(8)?;
+                    let cover_sha256: Option<String> = r.get(9)?;
                     let failure_reason = article_render::effective_failure_reason(
                         &capture_state,
                         &canonical_url,
-                        r.get(9)?,
+                        r.get(10)?,
                     );
                     last_pair = Some((upd, id));
                     hits.push(search::ArticleHit {
@@ -156,6 +196,7 @@ pub(in crate::web) async fn api_article_search(
                         title: r.get(4)?,
                         published_ts: r.get(5)?,
                         capture_state,
+                        cover_sha256,
                         failure_reason,
                         snippets: vec![],
                         semantic: false,
@@ -171,6 +212,7 @@ pub(in crate::web) async fn api_article_search(
                     hits,
                     next_cursor,
                     state_counts,
+                    month_facets,
                     fallback: false,
                 })
             })();
@@ -184,6 +226,7 @@ pub(in crate::web) async fn api_article_search(
             text,
             publisher: p.publisher,
             state: p.state,
+            tag: tag_filter,
             after: p.after,
             before: p.before,
             cursor: p.cursor,

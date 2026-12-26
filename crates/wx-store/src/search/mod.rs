@@ -56,6 +56,8 @@ pub struct MessageSearchQuery {
     pub after: Option<i64>,
     pub before: Option<i64>,
     pub kind: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
     pub has_image: bool,
     pub same_image: bool,
     pub exclude: Option<String>,
@@ -145,6 +147,8 @@ pub struct ArticleSearchQuery {
     pub text: String,
     pub publisher: Option<String>,
     pub state: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
     pub after: Option<i64>,
     pub before: Option<i64>,
     pub cursor: Option<String>,
@@ -165,6 +169,8 @@ pub struct ArticleHit {
     pub published_ts: Option<i64>,
     pub capture_state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
     pub snippets: Vec<Snippet>,
     #[serde(default)]
@@ -180,6 +186,8 @@ pub struct ArticleSearchResponse {
     pub next_cursor: Option<String>,
     #[serde(default)]
     pub state_counts: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub month_facets: BTreeMap<String, usize>,
     #[serde(default)]
     pub fallback: bool,
 }
@@ -188,6 +196,8 @@ pub struct ArticleSearchResponse {
 pub struct MomentSearchQuery {
     pub text: String,
     pub author: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
     pub after: Option<i64>,
     pub before: Option<i64>,
     pub cursor: Option<String>,
@@ -204,6 +214,8 @@ pub struct MomentSearchResponse {
     pub hits: Vec<crate::db::MomentRow>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub month_facets: BTreeMap<String, usize>,
     #[serde(default)]
     pub fallback: bool,
 }
@@ -310,6 +322,7 @@ impl SearchReader {
             || q.after.is_some()
             || q.before.is_some()
             || q.kind.is_some()
+            || q.tag.as_deref().is_some_and(|t| !t.trim().is_empty())
             || q.has_image
             || q.same_image;
         if q.text.trim().is_empty() && !has_filter {
@@ -340,6 +353,18 @@ impl SearchReader {
             return self.messages.count(&lex_q);
         }
         Ok(cnt)
+    }
+
+    /// Tag-aware count query (delegates to `count_messages` when `q.tag` is unset).
+    pub fn count_messages_with_db(&self, db: &ArchiveDb, q: &MessageSearchQuery) -> Result<usize> {
+        if q.tag.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+            let mut cq = q.clone();
+            cq.limit = 1;
+            cq.skip_facets = true;
+            cq.cursor = None;
+            return Ok(execute_message_search(db, &self.messages, &cq, None, None)?.total);
+        }
+        self.count_messages(q)
     }
 }
 

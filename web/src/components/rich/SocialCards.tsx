@@ -1,17 +1,4 @@
-import {
-  AppWindow,
-  ArrowUpRight,
-  Building2,
-  CornerUpLeft,
-  Layers,
-  MapPin,
-  Megaphone,
-  Package,
-  Phone,
-  Play,
-  Radio,
-  UserSquare2,
-} from 'lucide-preact';
+import { Gift, MapPin, Megaphone, Phone, Radio } from 'lucide-preact';
 import type {
   AnchorRect,
   AttachmentRow,
@@ -19,7 +6,7 @@ import type {
   ReplyPreview,
   WebMessageRow,
 } from '../../lib/ui-types';
-import { Avatar, SheenCard } from '../Motion';
+import { Avatar } from '../Motion';
 
 export function QuoteReplyCard({
   reply,
@@ -32,21 +19,20 @@ export function QuoteReplyCard({
     return (
       <button
         type="button"
-        class="rm-quote rm-quote-link press"
+        class="rm-quote rm-quote-link"
         title="跳转到原消息"
         onClick={() => {
           if (reply.msg_id) onJumpToMessage(reply.msg_id);
         }}
       >
-        <span class="rm-quote-who">{reply.sender_name}</span>
+        <b class="rm-quote-who">{reply.sender_name}</b>
         <span class="truncate">{reply.text}</span>
-        <CornerUpLeft size={12} class="rm-quote-arrow" aria-hidden="true" />
       </button>
     );
   }
   return (
     <div class="rm-quote">
-      <span class="rm-quote-who">{reply.sender_name}</span>
+      <b class="rm-quote-who">{reply.sender_name}</b>
       <span class="truncate">{reply.text}</span>
     </div>
   );
@@ -78,10 +64,9 @@ export function ForwardedRecordCard({
   };
   return (
     <div class="rm-stack-wrap">
-      <span class="rm-stack-back2" aria-hidden="true" />
-      <span class="rm-stack-back1" aria-hidden="true" />
-      <SheenCard
-        className="rm-stack-front"
+      <button
+        type="button"
+        class="rm-stack-front"
         onClick={(e) =>
           onOpenForward(
             title,
@@ -92,35 +77,19 @@ export function ForwardedRecordCard({
           )
         }
       >
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '8px',
-          }}
-        >
-          <span
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '6px',
-              fontWeight: 600,
-              color: 'var(--ink)',
-            }}
-          >
-            <Layers size={15} aria-hidden="true" />
+        <span class="row">
+          <b class="grow truncate" style={{ fontWeight: 600, color: 'var(--ink)' }}>
             {title}
-          </span>
+          </b>
           <span class="chip mono">{items.length} 条</span>
-        </div>
-        {items.slice(0, 2).map((fi, i) => (
-          <div key={i} class="subtle truncate" style={{ fontSize: 'var(--fs-meta)' }}>
+        </span>
+        {items.slice(0, 3).map((fi, i) => (
+          <span key={i} class="meta truncate" style={{ display: 'block' }}>
             {fi.sender ? `${fi.sender}：` : ''}
             {fmtPreview(fi)}
-          </div>
+          </span>
         ))}
-      </SheenCard>
+      </button>
     </div>
   );
 }
@@ -136,65 +105,55 @@ export function LocationCard({ message: m }: { message: WebMessageRow }) {
     <div class="rm-map">
       <div class="rm-map-canvas">
         <span class={`rm-map-pin ${isLive ? 'live' : ''}`}>
-          {isLive ? (
-            <Radio size={15} aria-hidden="true" />
-          ) : (
-            <MapPin size={15} aria-hidden="true" />
-          )}
+          {isLive ? <Radio size={15} aria-hidden="true" /> : <MapPin size={15} aria-hidden="true" />}
         </span>
       </div>
       <div class="rm-map-info">
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '8px',
-          }}
-        >
-          <strong style={{ color: 'var(--ink)', fontSize: 'var(--fs-ui)' }}>{poi}</strong>
-          <span class={`chip ${isLive ? 'jade' : ''}`}>{isLive ? '实时位置' : '位置'}</span>
-        </div>
-        {addr && (
-          <div class="subtle truncate" style={{ fontSize: 'var(--fs-meta)' }}>
-            {addr}
-          </div>
-        )}
+        <b class="truncate" style={{ fontWeight: 600, color: 'var(--ink)' }}>
+          {poi}
+        </b>
+        {addr && <span class="meta truncate">{addr}</span>}
       </div>
     </div>
   );
 }
 
-export function ContactCard({ message: m }: { message: WebMessageRow }) {
+export function ContactCard({
+  message: m,
+  onOpenProfile,
+}: {
+  message: WebMessageRow;
+  onOpenProfile?: (handle: string, rect: AnchorRect) => void;
+}) {
   const rich = m.rich || null;
   const isWecom = m.msg_type === 66 || m.msg_type === 67;
   const cleanName = (rich?.kind === 'contact_card' && rich.nickname) || m.text || '联系人';
-  return (
-    <SheenCard as="div" className="rm-contact">
-      <div class="rm-contact-top">
-        <Avatar id={cleanName} name={cleanName} size={40} />
-        <div style={{ minWidth: 0, flex: 1 }}>
-          <div class="truncate" style={{ fontWeight: 600, color: 'var(--ink)' }}>
-            {cleanName}
-          </div>
-          <div class="subtle" style={{ fontSize: 'var(--fs-meta)' }}>
-            {isWecom ? '企业微信联系人' : '微信联系人'}
-          </div>
-        </div>
-      </div>
-      <div class="rm-contact-foot">
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-          {isWecom ? (
-            <Building2 size={12} aria-hidden="true" />
-          ) : (
-            <UserSquare2 size={12} aria-hidden="true" />
-          )}
-          {isWecom ? '企业微信名片' : '个人名片'}
-        </span>
-        <span class="mono">CARD</span>
-      </div>
-    </SheenCard>
+  const username = rich?.kind === 'contact_card' ? rich.username : null;
+
+  const inner = (
+    <>
+      <span class="rm-contact-top">
+        <Avatar id={username || cleanName} name={cleanName} size={40} />
+        <b class="truncate" style={{ fontWeight: 600, color: 'var(--ink)', flex: 1 }}>
+          {cleanName}
+        </b>
+      </span>
+      <span class="rm-contact-foot">{isWecom ? '企业微信名片' : '个人名片'}</span>
+    </>
   );
+
+  if (username && onOpenProfile) {
+    return (
+      <button
+        type="button"
+        class="rm-contact"
+        onClick={(e) => onOpenProfile(username, e.currentTarget.getBoundingClientRect())}
+      >
+        {inner}
+      </button>
+    );
+  }
+  return <div class="rm-contact" style={{ cursor: 'default' }}>{inner}</div>;
 }
 
 export function VoipCallPill({ message: m }: { message: WebMessageRow }) {
@@ -203,7 +162,7 @@ export function VoipCallPill({ message: m }: { message: WebMessageRow }) {
   return (
     <div class="rm-call-pill">
       <span class="rm-call-icon">
-        <Phone size={13} aria-hidden="true" />
+        <Phone size={15} aria-hidden="true" />
       </span>
       <span>{label}</span>
     </div>
@@ -214,31 +173,16 @@ export function ChannelsCard({ message: m }: { message: WebMessageRow }) {
   const rich = m.rich || null;
   const chRich = rich?.kind === 'channels' ? rich : null;
   const isLive = chRich ? chRich.is_live : m.sub_type === 63;
-  const clean =
-    chRich && chRich.author && chRich.title
-      ? `${chRich.author} · ${chRich.title}`
-      : chRich?.title || chRich?.author || m.text || '视频号内容';
+  const author = chRich?.author || '';
+  const title = chRich?.title || m.text || '视频号内容';
   return (
-    <SheenCard as="div" className="rm-finder">
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-        <span
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: '6px',
-            fontSize: 'var(--fs-micro)',
-            padding: '3px 8px',
-            borderRadius: '999px',
-            background: 'rgba(255, 255, 255, .10)',
-          }}
-        >
-          {isLive ? <span class="rm-live-dot" /> : <Play size={11} aria-hidden="true" />}
-          {isLive ? '视频号直播' : '视频号'}
-        </span>
-        <ArrowUpRight size={14} style={{ opacity: 0.55 }} aria-hidden="true" />
-      </div>
-      <div style={{ fontSize: 'var(--fs-ui)', fontWeight: 550, lineHeight: 1.45 }}>{clean}</div>
-    </SheenCard>
+    <div class="rm-miniapp" style={{ cursor: 'default' }}>
+      {author && <span class="micro">{author}</span>}
+      <b class="t2" style={{ fontWeight: 600, color: 'var(--ink)', lineHeight: 1.45 }}>
+        {title}
+      </b>
+      <span class="micro">{isLive ? '视频号直播' : '视频号'}</span>
+    </div>
   );
 }
 
@@ -247,26 +191,13 @@ export function MiniProgramCard({ message: m }: { message: WebMessageRow }) {
   const appName = (rich?.kind === 'mini_program' && rich.app_name) || '小程序';
   const desc = (rich?.kind === 'mini_program' && rich.title) || '';
   return (
-    <SheenCard as="div" className="rm-miniapp">
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          gap: '7px',
-          fontSize: 'var(--fs-meta)',
-          color: 'var(--subtle)',
-        }}
-      >
-        <AppWindow size={14} style={{ color: 'var(--jade)' }} aria-hidden="true" />
-        <span>{appName}</span>
-        <span class="chip" style={{ marginLeft: 'auto' }}>
-          小程序
-        </span>
-      </div>
-      <div style={{ fontSize: 'var(--fs-ui)', fontWeight: 550, color: 'var(--ink)' }}>
+    <div class="rm-miniapp" style={{ cursor: 'default' }}>
+      <span class="micro">{appName}</span>
+      <b class="t2" style={{ fontWeight: 600, color: 'var(--ink)', lineHeight: 1.45 }}>
         {desc || appName}
-      </div>
-    </SheenCard>
+      </b>
+      <span class="micro">小程序</span>
+    </div>
   );
 }
 
@@ -275,49 +206,37 @@ export function GroupNoticeCard({ message: m }: { message: WebMessageRow }) {
   const clean = (rich?.kind === 'announcement' ? rich.text : m.text) || '';
   return (
     <div class="rm-announce">
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          gap: '6px',
-          fontSize: 'var(--fs-micro)',
-          fontWeight: 600,
-          color: 'var(--jade-ink)',
-        }}
-      >
-        <Megaphone size={13} aria-hidden="true" />
-        <span>群公告</span>
-      </div>
-      <div class="msg-text" style={{ fontSize: 'var(--fs-small)' }}>
+      <span class="row" style={{ gap: '6px', fontSize: '12.5px', color: 'var(--subtle)' }}>
+        <Megaphone size={14} aria-hidden="true" />
+        群公告
+      </span>
+      <p style={{ fontSize: '15px', lineHeight: 1.65, color: 'var(--ink)', whiteSpace: 'pre-wrap' }}>
         {clean}
-      </div>
+      </p>
     </div>
   );
 }
 
 export function GiftCard({ message: m }: { message: WebMessageRow }) {
   const rich = m.rich || null;
-  const clean = (rich?.kind === 'gift' && rich.title) || m.text || '收到一份微信礼物';
+  const clean = (rich?.kind === 'gift' && rich.title) || m.text || '微信礼物';
   return (
-    <SheenCard as="div" className="rm-gift">
-      <span class="rm-gift-icon">
-        <Package size={18} aria-hidden="true" />
+    <div class="rm-transfer rm-transfer-other">
+      <span class="rm-transfer-top">
+        <span class="rm-transfer-orb">
+          <Gift size={17} aria-hidden="true" />
+        </span>
+        <span class="grow">
+          <b class="mny g">{clean}</b>
+          <span class="meta truncate" style={{ display: 'block' }}>
+            微信礼物
+          </span>
+        </span>
       </span>
-      <div style={{ flex: 1, minWidth: 0 }}>
-        <div style={{ fontSize: 'var(--fs-micro)', color: 'var(--warn-ink)', fontWeight: 600 }}>
-          微信礼物
-        </div>
-        <div
-          style={{
-            fontSize: 'var(--fs-ui)',
-            fontWeight: 550,
-            color: 'var(--ink)',
-            marginTop: '2px',
-          }}
-        >
-          {clean}
-        </div>
-      </div>
-    </SheenCard>
+      <span class="rm-transfer-flow">
+        <span>{m.outgoing ? '送出' : '收到'}</span>
+        <span class="chip">已收下</span>
+      </span>
+    </div>
   );
 }

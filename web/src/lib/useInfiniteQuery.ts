@@ -20,6 +20,8 @@ export interface UseInfiniteQueryOptions<TPage, TItem, TCursor = string> {
   getItemKey: (item: TItem) => string | number;
   /** Whether fetching is enabled (default `true`). */
   enabled?: boolean;
+  /** Keep showing the previous key's items while a new key loads (prevents blank flash & layout jump). */
+  keepPreviousData?: boolean;
   /** SWR stale time for the first page in ms (default `30_000`). */
   staleTimeMs?: number;
 }
@@ -82,6 +84,7 @@ export function useInfiniteQuery<TPage, TItem, TCursor = string>(
     getNextCursor,
     getItemKey,
     enabled = true,
+    keepPreviousData = false,
     staleTimeMs = DEFAULT_STALE_TIME_MS,
   } = options;
 
@@ -162,6 +165,14 @@ export function useInfiniteQuery<TPage, TItem, TCursor = string>(
 
       if (cached) {
         setState(buildPageOneState(activeKey, cached.data));
+      } else if (keepPreviousData && stateRef.current.items.length > 0) {
+        setState((prev) => ({
+          ...prev,
+          loading: true,
+          loadingMore: false,
+          error: null,
+          moreError: null,
+        }));
       } else {
         setState({
           key: activeKey,
@@ -210,7 +221,7 @@ export function useInfiniteQuery<TPage, TItem, TCursor = string>(
         if (firstAbortRef.current === ctrl) firstAbortRef.current = null;
       }
     },
-    [activeKey, staleTimeMs, buildPageOneState]
+    [activeKey, staleTimeMs, keepPreviousData, buildPageOneState]
   );
 
   useEffect(() => {
@@ -313,8 +324,23 @@ export function useInfiniteQuery<TPage, TItem, TCursor = string>(
 
   const refetch = useCallback(() => executeFirstPage(true), [executeFirstPage]);
 
-  // Never leak items from a previous key during the render before the reset effect runs.
+  // Never leak items from a previous key unless `keepPreviousData` is enabled.
   if (state.key !== activeKey) {
+    if (keepPreviousData && activeKey && state.items.length > 0) {
+      return {
+        items: state.items,
+        firstPage: state.firstPage,
+        lastPage: state.lastPage,
+        nextCursor: null,
+        hasMore: false,
+        loading: true,
+        loadingMore: false,
+        error: null,
+        moreError: null,
+        loadMore,
+        refetch,
+      };
+    }
     return {
       items: [],
       firstPage: undefined,

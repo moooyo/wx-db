@@ -1,7 +1,6 @@
 import { Gift } from 'lucide-preact';
 import { navigate } from '../../lib/api';
 import type { WebMessageRow } from '../../lib/ui-types';
-import { SheenCard } from '../Motion';
 
 export function TransferCard({ message: m }: { message: WebMessageRow }) {
   const rich = m.rich || null;
@@ -9,69 +8,38 @@ export function TransferCard({ message: m }: { message: WebMessageRow }) {
   const memo = (rich?.kind === 'transfer' && rich.memo) || '';
   const info = m.transfer_info;
   const dir = info?.direction || (m.outgoing ? 'out' : 'in');
-  const statusText = info?.status_text || m.transfer_status;
-  const payerLabel = info ? (info.payer_is_self ? '我' : info.payer_name) : null;
-  const receiverLabel = info ? (info.receiver_is_self ? '我' : info.receiver_name) : null;
-  const isReceipt = info?.pay_subtype === '3';
-  const isRefund = info?.pay_subtype === '4';
+  const statusText = info?.status_text || m.transfer_status || '';
   const isOther = dir === 'other';
+  const kindLabel = dir === 'in' ? '收到转账' : dir === 'out' ? '转出' : '群内转账';
+  const statusCls = statusText === '待收款' ? 'chip warn' : 'chip';
 
-  let targetLine = '';
-  if (isReceipt) {
-    if (isOther && receiverLabel) targetLine = `${receiverLabel} 已收款`;
-    else if (payerLabel) targetLine = `来自 ${payerLabel}`;
-  } else if (isRefund) {
-    if (payerLabel) targetLine = `已退还给 ${payerLabel}`;
-  } else if (receiverLabel) {
-    targetLine = `转给 ${receiverLabel}`;
-  }
-  const subline =
-    targetLine && memo ? `${targetLine} · ${memo}` : targetLine || memo || '微信转账';
-
-  const roleText = dir === 'out' ? '转出' : dir === 'in' ? '收到' : '群内转账';
-  const statusCls = statusText === '已收款' ? 'jade' : statusText === '待收款' ? 'warn' : '';
-  const hasFlowPair = Boolean(payerLabel && receiverLabel);
-
-  return (
-    <SheenCard
-      as={isOther ? 'div' : 'button'}
-      className={`rm-transfer ${isOther ? 'rm-transfer-other' : ''}`}
-      onClick={isOther ? undefined : () => navigate('/ledger/transfers')}
-    >
-      <div class="rm-transfer-top">
+  const body = (
+    <>
+      <span class="rm-transfer-top">
         <span class="rm-transfer-orb">¥</span>
-        <div style={{ flex: 1, minWidth: 0 }}>
-          <div
-            class="mono"
-            style={{
-              fontSize: '20px',
-              fontWeight: 600,
-              color: isOther ? 'var(--subtle)' : 'var(--ink)',
-            }}
-          >
+        <span class="grow">
+          <b class="mny" style={isOther ? { color: 'var(--subtle)' } : undefined}>
             {amount}
-          </div>
-          <div class="subtle truncate" style={{ fontSize: 'var(--fs-meta)' }}>
-            {subline}
-          </div>
-        </div>
-        {statusText && <span class={`chip ${statusCls}`}>{statusText}</span>}
-      </div>
-      <div class="rm-transfer-flow">
-        <span>微信转账 · {roleText}</span>
-        {hasFlowPair ? (
-          <span class="rm-transfer-parties truncate">
-            {payerLabel} → {receiverLabel}
+          </b>
+          <span class="meta truncate" style={{ display: 'block' }}>
+            {memo || '微信转账'}
           </span>
-        ) : (
-          <span class="rm-flow-dots" aria-hidden="true">
-            <i />
-            <i />
-            <i />
-          </span>
-        )}
-      </div>
-    </SheenCard>
+        </span>
+      </span>
+      <span class="rm-transfer-flow">
+        <span>{kindLabel}</span>
+        {statusText && <span class={statusCls}>{statusText}</span>}
+      </span>
+    </>
+  );
+
+  if (isOther) {
+    return <div class="rm-transfer rm-transfer-other">{body}</div>;
+  }
+  return (
+    <button type="button" class="rm-transfer" onClick={() => navigate('/ledger/transfers')}>
+      {body}
+    </button>
   );
 }
 
@@ -83,22 +51,19 @@ export function RedPacketCard({ message: m }: { message: WebMessageRow }) {
     (isGroupSplit ? '群收款' : '恭喜发财，大吉大利');
   const cardLabel = isGroupSplit ? '群收款' : '微信红包';
   return (
-    <SheenCard className="rm-redpacket" onClick={() => navigate('/ledger/red-packets')}>
-      <div class="rm-redpacket-body">
+    <button type="button" class="rm-redpacket" onClick={() => navigate('/ledger/red-packets')}>
+      <span class="rm-redpacket-body">
         <span class="rm-redpacket-seal">
-          <Gift size={19} aria-hidden="true" />
+          <Gift size={18} aria-hidden="true" />
         </span>
-        <div style={{ flex: 1, minWidth: 0 }}>
-          <div style={{ fontSize: 'var(--fs-h2)', fontWeight: 600 }}>{wish}</div>
-          <div style={{ fontSize: 'var(--fs-meta)', opacity: 0.82, marginTop: '2px' }}>
-            {m.transfer_status || cardLabel}
-          </div>
-        </div>
-      </div>
-      <div class="rm-redpacket-foot">
+        <b class="truncate" style={{ fontWeight: 600, fontSize: '15px', flex: 1 }}>
+          {wish}
+        </b>
+      </span>
+      <span class="rm-redpacket-foot">
         <span>{cardLabel}</span>
-        <span>{m.outgoing ? '我发出' : '查看详情 ↗'}</span>
-      </div>
-    </SheenCard>
+        <span>{m.transfer_status || (m.outgoing ? '已发出' : '查看')}</span>
+      </span>
+    </button>
   );
 }

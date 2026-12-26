@@ -145,7 +145,7 @@ pub struct Results {
     pub next_cursor: Option<String>,
 }
 
-pub(crate) fn unix_secs_to_month_string(ts: i64) -> Option<String> {
+pub fn unix_secs_to_month_string(ts: i64) -> Option<String> {
     collector::unix_secs_to_month_key(ts).map(|ym| {
         let year = ym.div_euclid(12);
         let month = ym.rem_euclid(12) + 1;

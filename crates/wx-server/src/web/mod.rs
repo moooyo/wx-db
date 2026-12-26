@@ -364,6 +364,7 @@ fn build_router_and_state(root: PathBuf, config: WebConfig) -> Result<ServerRunt
         .route("/api/status", get(api_status))
         .route("/api/rooms", get(api_rooms))
         .route("/api/rooms/{room_id}/pin", post(api_room_pin))
+        .route("/api/rooms/{room_id}/calendar", get(api_room_calendar))
         .route("/api/rooms/{room_id}/members", get(api_room_members))
         .route("/api/rooms/{room_id}/messages", get(api_room_messages))
         .route("/api/rooms/{room_id}/media", get(api_room_media))
@@ -399,6 +400,7 @@ fn build_router_and_state(root: PathBuf, config: WebConfig) -> Result<ServerRunt
                 .layer(DefaultBodyLimit::max(crate::articles::mhtml::MAX_INPUT_BYTES)),
         )
         .route("/api/moments", get(api_moments))
+        .route("/api/moments/stats", get(api_moments_stats))
         .route("/api/moments/search", get(api_moments_search))
         .route("/api/moment-notifications", get(api_moment_notifications))
         .route("/api/transfers", get(api_transfers))
@@ -524,6 +526,9 @@ mod ts_bindings_tests {
             crate::db::RoomMediaSender::decl(&cfg),
             crate::db::RoomMediaSendersPage::decl(&cfg),
             crate::db::RoomMediaPage::decl(&cfg),
+            crate::db::RoomCalendarResponse::decl(&cfg),
+            crate::db::MomentAuthorStat::decl(&cfg),
+            crate::db::MomentStatsResponse::decl(&cfg),
             crate::db::RoomMemberRow::decl(&cfg),
             crate::db::ContactProfile::decl(&cfg),
             crate::db::BlobRefItem::decl(&cfg),
