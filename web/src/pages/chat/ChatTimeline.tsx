@@ -40,6 +40,7 @@ export interface ChatTimelineProps {
   onToggleOcr: (key: string) => void;
   onOpenLightbox: (media: LightboxMedia) => void;
   onOpenProfile: (handle: string, rect: AnchorRect) => void;
+  onOpenRoomProfile?: (rect: AnchorRect) => void;
   onOpenMenu: (msg: WebMessageRow, rect: AnchorRect) => void;
   onOpenDetail: (msg: WebMessageRow, rect: AnchorRect) => void;
   onOpenForward: (
@@ -84,6 +85,7 @@ export function ChatTimeline({
   onToggleOcr,
   onOpenLightbox,
   onOpenProfile,
+  onOpenRoomProfile,
   onOpenMenu,
   onOpenDetail,
   onOpenForward,
@@ -187,8 +189,9 @@ export function ChatTimeline({
                 prevOutgoing = first.outgoing;
                 prevWasSystem = false;
 
-                const showAvatar = !first.outgoing && isFirstInGroup;
-                const showGap = !first.outgoing && !isFirstInGroup;
+                const showFaces = isGroupRoom || roomKind === 'biz';
+                const showAvatar = showFaces && !first.outgoing && isFirstInGroup;
+                const showGap = showFaces && !first.outgoing && !isFirstInGroup;
                 const showSenderName = isGroupRoom && !first.outgoing && isFirstInGroup;
                 const isFlashing = entry.items.some((x) => x.msg.id === flashMsgId);
                 const n = entry.items.length;
@@ -210,15 +213,28 @@ export function ChatTimeline({
                     {isTimeGap && <div class="time-divider">{fmtTime(first.sent_ts)}</div>}
                     <div
                       class={`msg-row ${first.outgoing ? 'outgoing' : 'incoming'} ${isFirstInGroup ? 'f' : ''} ${isFlashing ? 'flash' : ''}`}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        onOpenMenu(first, {
+                          top: e.clientY,
+                          bottom: e.clientY,
+                          left: e.clientX,
+                          right: e.clientX,
+                          width: 0,
+                          height: 0,
+                        });
+                      }}
                     >
                       {showAvatar && (
                         <button
                           type="button"
                           class="msg-avatar-btn"
                           aria-label={`查看 ${first.sender_name || first.sender} 的资料`}
-                          onClick={(e) =>
-                            onOpenProfile(first.sender, e.currentTarget.getBoundingClientRect())
-                          }
+                          onClick={(e) => {
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            if (roomKind === 'biz' && onOpenRoomProfile) onOpenRoomProfile(rect);
+                            else onOpenProfile(first.sender, rect);
+                          }}
                         >
                           <Avatar
                             id={first.sender}
@@ -244,6 +260,7 @@ export function ChatTimeline({
                                 key={msg.id}
                                 type="button"
                                 class="pic"
+                                data-thumb-mid={msg.id}
                                 data-thumb-sha={att.blob_sha256 || sha}
                                 aria-label={`查看${msg.sender_name || ''}发的图片`}
                                 onClick={(e) =>
@@ -331,6 +348,7 @@ export function ChatTimeline({
                     onToggleOcr={onToggleOcr}
                     onOpenLightbox={onOpenLightbox}
                     onOpenProfile={onOpenProfile}
+                    onOpenRoomProfile={onOpenRoomProfile}
                     onOpenMenu={onOpenMenu}
                     onOpenDetail={onOpenDetail}
                     onOpenForward={onOpenForward}

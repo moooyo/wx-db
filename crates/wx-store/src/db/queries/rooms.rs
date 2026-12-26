@@ -623,7 +623,8 @@ impl ArchiveDb {
                           WHEN m.outgoing != 0 THEN COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), NULLIF(rm.display_name,''), '我')
                           ELSE COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), NULLIF(rm.display_name,''), m.sender)
                         END,
-                        m.text
+                        m.text,
+                        c.avatar_sha256
                  FROM cand
                  JOIN messages m ON m.id = cand.id
                  LEFT JOIN contacts c ON c.handle = m.sender
@@ -654,8 +655,10 @@ impl ArchiveDb {
                     sender: sender_handle,
                     outgoing,
                     sender_name: r.get(5)?,
+                    sender_avatar: r.get(7)?,
                     blob_sha256: None,
                     thumb_sha256: None,
+                    live_video_sha256: None,
                     filename: None,
                     size_bytes: None,
                     duration_ms: None,
@@ -773,7 +776,14 @@ impl ArchiveDb {
             Some((ts, seq, id, slot))
         });
 
-        let mut sql = String::from(
+        let live_video_col = if role == "image" {
+            "(SELECT lv.blob_sha256 FROM message_attachments lv
+              WHERE lv.message_id = rm.message_id AND lv.role = 'live_video' AND lv.blob_sha256 != ''
+              ORDER BY lv.slot LIMIT 1)"
+        } else {
+            "NULL"
+        };
+        let mut sql = format!(
             "SELECT rm.message_id, rm.sent_ts, rm.sort_seq, rm.slot, rm.sender, rm.outgoing,
                     CASE
                       WHEN rm.outgoing != 0 THEN COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), NULLIF(gm.display_name,''), '我')
@@ -781,13 +791,14 @@ impl ArchiveDb {
                     END,
                     ma.blob_sha256, ma.thumb_sha256, ma.filename, b.bytes,
                     ma.duration_ms, ma.width, ma.height,
-                    ma.quality, b.mime, b.status
+                    ma.quality, b.mime, b.status,
+                    c.avatar_sha256, {live_video_col}
              FROM room_media rm
              JOIN message_attachments ma ON ma.message_id = rm.message_id AND ma.slot = rm.slot
              LEFT JOIN blobs b ON b.sha256 = ma.blob_sha256
              LEFT JOIN contacts c ON c.handle = rm.sender
              LEFT JOIN room_members gm ON gm.room_id = rm.room_id AND gm.member_id = rm.sender
-             WHERE rm.room_id = ?1 AND rm.role = ?2",
+             WHERE rm.room_id = ?1 AND rm.role = ?2"
         );
         let mut binds: Vec<rusqlite::types::Value> =
             vec![room_id.to_string().into(), role.to_string().into()];
@@ -840,8 +851,10 @@ impl ArchiveDb {
                 sender: r.get(4)?,
                 outgoing: r.get::<_, i64>(5)? != 0,
                 sender_name: r.get(6)?,
+                sender_avatar: r.get(17)?,
                 blob_sha256: r.get(7)?,
                 thumb_sha256: r.get(8)?,
+                live_video_sha256: r.get(18)?,
                 filename: r.get(9)?,
                 size_bytes: r.get(10)?,
                 duration_ms: r.get(11)?,

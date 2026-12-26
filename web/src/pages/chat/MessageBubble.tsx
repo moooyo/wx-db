@@ -22,6 +22,7 @@ export interface MessageBubbleProps {
   onToggleOcr: (key: string) => void;
   onOpenLightbox: (media: LightboxMedia) => void;
   onOpenProfile: (handle: string, rect: AnchorRect) => void;
+  onOpenRoomProfile?: (rect: AnchorRect) => void;
   onOpenMenu: (msg: WebMessageRow, rect: AnchorRect) => void;
   onOpenDetail: (msg: WebMessageRow, rect: AnchorRect) => void;
   onOpenForward: (
@@ -44,6 +45,7 @@ export function MessageBubble({
   onToggleOcr,
   onOpenLightbox,
   onOpenProfile,
+  onOpenRoomProfile,
   onOpenMenu,
   onOpenDetail,
   onOpenForward,
@@ -102,7 +104,11 @@ export function MessageBubble({
           type="button"
           class="msg-avatar-btn"
           aria-label={`查看 ${m.sender_name || m.sender} 的资料`}
-          onClick={(e) => onOpenProfile(m.sender, e.currentTarget.getBoundingClientRect())}
+          onClick={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            if (isBiz && onOpenRoomProfile) onOpenRoomProfile(rect);
+            else onOpenProfile(m.sender, rect);
+          }}
         >
           <Avatar
             id={m.sender}

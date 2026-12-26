@@ -387,7 +387,7 @@ export function Avatar({
   }, [sha256]);
   const tone = avatarTone(id || name);
   const ch = (String(name || id || '?').trim()[0] || '?').toUpperCase();
-  const radius = round ? Math.ceil(size / 2) : Math.max(6, Math.round(size * 0.22));
+  const radius = round ? Math.ceil(size / 2) : size <= 28 ? 7 : Math.max(6, Math.round(size * 0.22));
 
   if (sha256 && !failed) {
     return (
@@ -431,9 +431,9 @@ export const ARTICLE_STATE_CHIP: Record<string, { label: string; cls: string }> 
 const KIND_LABELS: Record<string, string> = {
   body: '正文',
   ocr: '图片文字',
-  voice: '语音转写',
+  voice: '语音',
   forward: '合并转发',
-  file: '文件名',
+  file: '文件',
   recalled: '已撤回',
   note: '备注',
 };

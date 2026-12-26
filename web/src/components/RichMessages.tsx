@@ -13,7 +13,7 @@ import type {
 } from '../lib/ui-types';
 import { ArticleLinkCard, MusicCard } from './rich/ArticleLinkCards';
 import { RedPacketCard, TransferCard } from './rich/FinanceCards';
-import { LivePhotoCard, MessageAttachments, StickerCard } from './rich/MediaAttachments';
+import { MessageAttachments, StickerCard } from './rich/MediaAttachments';
 import {
   ChannelsCard,
   ContactCard,
@@ -23,7 +23,10 @@ import {
   LocationCard,
   MiniProgramCard,
   QuoteReplyCard,
+  SolitaireCard,
   VoipCallPill,
+  findCardCoverAttachment,
+  parseSolitaireText,
 } from './rich/SocialCards';
 
 export {
@@ -33,13 +36,13 @@ export {
   ForwardedRecordCard,
   GiftCard,
   GroupNoticeCard,
-  LivePhotoCard,
   LocationCard,
   MessageAttachments,
   MiniProgramCard,
   MusicCard,
   QuoteReplyCard,
   RedPacketCard,
+  SolitaireCard,
   StickerCard,
   TransferCard,
   VoipCallPill,
@@ -94,6 +97,23 @@ export function RichMessageBody({
   const hasRenderableAttachment =
     (m.attachments || []).some((a) => a.role !== 'live_video' && a.slot !== 'main_live_video');
 
+  const isChannels =
+    !m.sticker_sha256 &&
+    fwdItems.length === 0 &&
+    (rich?.kind === 'channels' || (m.msg_type === 49 && (m.sub_type === 51 || m.sub_type === 63)));
+  const isMiniProgram =
+    !m.sticker_sha256 &&
+    fwdItems.length === 0 &&
+    !isChannels &&
+    (rich?.kind === 'mini_program' ||
+      (m.msg_type === 49 && (m.sub_type === 33 || m.sub_type === 36)));
+
+  const consumedCoverAtt =
+    isChannels || isMiniProgram ? findCardCoverAttachment(m.attachments) : null;
+  const consumedCoverSha = consumedCoverAtt
+    ? consumedCoverAtt.thumb_sha256 || consumedCoverAtt.blob_sha256 || null
+    : null;
+
   const renderPrimary = () => {
     if (m.sticker_sha256) {
       const stickerAlt = (rich?.kind === 'sticker' && rich.caption) || m.text || '表情';
@@ -129,17 +149,11 @@ export function RichMessageBody({
     if (rich?.kind === 'voip_call' || m.msg_type === 50) {
       return <VoipCallPill message={m} />;
     }
-    if (
-      rich?.kind === 'channels' ||
-      (m.msg_type === 49 && (m.sub_type === 51 || m.sub_type === 63))
-    ) {
-      return <ChannelsCard message={m} />;
+    if (isChannels) {
+      return <ChannelsCard message={m} coverSha={consumedCoverSha} />;
     }
-    if (
-      rich?.kind === 'mini_program' ||
-      (m.msg_type === 49 && (m.sub_type === 33 || m.sub_type === 36))
-    ) {
-      return <MiniProgramCard message={m} />;
+    if (isMiniProgram) {
+      return <MiniProgramCard message={m} coverSha={consumedCoverSha} />;
     }
     if (rich?.kind === 'music' || (m.msg_type === 49 && m.sub_type === 3)) {
       return <MusicCard message={m} />;
@@ -160,6 +174,10 @@ export function RichMessageBody({
 
     const trimmed = (m.text || '').trim();
     if (trimmed && !(hasRenderableAttachment && MEDIA_PLACEHOLDERS.has(trimmed))) {
+      const solitaire = parseSolitaireText(trimmed);
+      if (solitaire) {
+        return <SolitaireCard title={solitaire.title} rows={solitaire.rows} />;
+      }
       return <div class="msg-bubble">{m.text}</div>;
     }
     return null;
@@ -176,6 +194,7 @@ export function RichMessageBody({
         message={m}
         roomId={roomId}
         hasForwardItems={fwdItems.length > 0}
+        consumedSlot={consumedCoverAtt?.slot ?? null}
         isOcrOpen={isOcrOpen}
         onToggleOcr={onToggleOcr}
         onOpenLightbox={onOpenLightbox}

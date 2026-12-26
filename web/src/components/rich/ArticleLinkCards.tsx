@@ -158,7 +158,11 @@ export function ArticleLinkCard({ message: m }: { message: WebMessageRow }) {
       </span>
       <span class="row micro" style={{ justifyContent: 'space-between' }}>
         <span class="truncate">{cardSource}</span>
-        {st ? <span class={st.cls}>{st.label}</span> : null}
+        {st ? (
+          <span class={st.cls}>{st.label}</span>
+        ) : single && single.capture_state === 'complete' ? (
+          <span class="chip">已离线</span>
+        ) : null}
       </span>
     </>
   );

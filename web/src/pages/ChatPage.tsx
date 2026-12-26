@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
   apiJson,
+  apiPost,
   dayToLocalUnixStart,
   fmtDateKey,
   fmtFullDate,
@@ -11,15 +12,15 @@ import {
   qs,
 } from '../lib/api';
 import { getPageState, savePageState } from '../lib/pageMemory';
+import { queryClient } from '../lib/query';
 import type {
   AnchorRect,
-  AttachmentRow,
-  ForwardItem,
   ForwardPopoverState,
   LightboxMedia,
   MessageDetailPopoverState,
   ProfilePopoverState,
   RoomMediaPage,
+  RoomPinResponse,
   RoomSummary,
   SenderFilterState,
   ShowToastFn,
@@ -52,8 +53,13 @@ const FAR_MAX_INT = 9_000_000_000_000;
 export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPageProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   const timelineRef = useRef<HTMLDivElement>(null);
+  const drawerScrRef = useRef<HTMLDivElement>(null);
+  const flipPrepRef = useRef<(() => void) | null>(null);
+  const confirmedPinsRef = useRef<Set<string>>(new Set());
+  const lightboxSeqRef = useRef(0);
 
   const [roomsCache, setRoomsCache] = useState<RoomSummary[]>([]);
+  const [pinOverrides, setPinOverrides] = useState<Record<string, number | null>>({});
   const [activeRoom, setActiveRoom] = useState<RoomSummary | null>(null);
   const [messages, setMessages] = useState<WebMessageRow[]>([]);
   const [loading, setLoading] = useState(false);
@@ -81,10 +87,14 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
 
   const [flashMsgId, setFlashMsgId] = useState<number | null>(null);
   const [ocrOpen, setOcrOpen] = useState<Record<string, boolean>>({});
+  const [roomMenu, setRoomMenu] = useState<{ room: RoomSummary; rect: AnchorRect } | null>(null);
   const [msgMenu, setMsgMenu] = useState<{ message: WebMessageRow; rect: AnchorRect } | null>(null);
   const [detailPop, setDetailPop] = useState<MessageDetailPopoverState | null>(null);
   const [profilePop, setProfilePop] = useState<ProfilePopoverState | null>(null);
-  const [roomProfileRect, setRoomProfileRect] = useState<AnchorRect | null>(null);
+  const [roomProfilePop, setRoomProfilePop] = useState<{
+    rect: AnchorRect;
+    placement: 'below' | 'side';
+  } | null>(null);
   const [forwardPop, setForwardPop] = useState<ForwardPopoverState | null>(null);
 
   const reqSeqRef = useRef(0);
@@ -116,10 +126,74 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
     return () => ro.disconnect();
   }, []);
 
-  // Auto-select first room on desktop when landing at /chat
+  const handleRegisterFlipPrep = useCallback((fn: () => void) => {
+    flipPrepRef.current = fn;
+  }, []);
+
+  // Unified pin/unpin handler shared by room right-click menu & RoomProfilePopover
+  const handleTogglePin = useCallback(
+    async (room: RoomSummary) => {
+      const rid = room.room_id;
+      const prevTs = rid in pinOverrides ? pinOverrides[rid] : room.pinned_ts;
+      const nextPinned = !((prevTs || 0) > 0);
+      const optimisticTs = nextPinned ? Math.floor(Date.now() / 1000) : null;
+
+      confirmedPinsRef.current.delete(rid);
+      flipPrepRef.current?.();
+      setPinOverrides((prev) => ({ ...prev, [rid]: optimisticTs }));
+      setActiveRoom((prev) => (prev && prev.room_id === rid ? { ...prev, pinned_ts: optimisticTs } : prev));
+
+      try {
+        const res = await apiPost<RoomPinResponse>(
+          `/api/rooms/${encodeURIComponent(rid)}/pin`,
+          { pinned: nextPinned }
+        );
+        confirmedPinsRef.current.add(rid);
+        setPinOverrides((prev) => ({ ...prev, [rid]: res.pinned_ts }));
+        setActiveRoom((prev) =>
+          prev && prev.room_id === rid ? { ...prev, pinned_ts: res.pinned_ts } : prev
+        );
+        queryClient.invalidate('/api/rooms');
+        showToast(nextPinned ? '已置顶' : '已取消置顶');
+      } catch {
+        flipPrepRef.current?.();
+        setPinOverrides((prev) => {
+          const copy = { ...prev };
+          delete copy[rid];
+          return copy;
+        });
+        setActiveRoom((prev) =>
+          prev && prev.room_id === rid ? { ...prev, pinned_ts: prevTs ?? null } : prev
+        );
+        showToast('置顶操作失败', 'error');
+      }
+    },
+    [pinOverrides, showToast]
+  );
+
+  // Auto-select first room on desktop when landing at /chat & clean confirmed pinOverrides after reload
   const handleRoomsLoaded = useCallback(
-    (list: RoomSummary[]) => {
+    (list: RoomSummary[], rawItems: RoomSummary[]) => {
       setRoomsCache(list);
+      if (confirmedPinsRef.current.size > 0 && rawItems.length > 0) {
+        const byId = new Map(rawItems.map((r) => [r.room_id, r.pinned_ts || null]));
+        setPinOverrides((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const rid of Object.keys(prev)) {
+            if (
+              confirmedPinsRef.current.has(rid) &&
+              byId.has(rid) &&
+              byId.get(rid) === (prev[rid] || null)
+            ) {
+              delete next[rid];
+              confirmedPinsRef.current.delete(rid);
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      }
       if (!roomId && list.length > 0 && typeof window !== 'undefined' && window.innerWidth > 760) {
         const last = getPageState<string>('chat:lastRoomId');
         const target = list.find((r) => r.room_id === last) || list[0];
@@ -225,10 +299,11 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
   // Reload whenever roomId, aroundId, or senderFilter changes
   useEffect(() => {
     setCalendarOpen(false);
+    setRoomMenu(null);
     setMsgMenu(null);
     setDetailPop(null);
     setProfilePop(null);
-    setRoomProfileRect(null);
+    setRoomProfilePop(null);
     setForwardPop(null);
     if (!roomId) {
       setMessages([]);
@@ -438,42 +513,64 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
   const handleTimelineScroll = useCallback(() => {
     const sc = timelineRef.current;
     if (!sc || pendingScrollRef.current) return;
-    const top = sc.getBoundingClientRect().top;
-    const anchors = sc.querySelectorAll<HTMLElement>('[data-day]');
-    let foundDay: string | null = null;
-    let foundYm: string | null = null;
-    let foundTs = 0;
-    for (let i = 0; i < anchors.length; i++) {
-      const a = anchors[i];
-      if (a.getBoundingClientRect().top - top <= 140) {
-        foundDay = a.dataset.day || null;
-        foundYm = a.dataset.ym || null;
-        foundTs = Number(a.dataset.ts || 0);
-      } else {
-        break;
-      }
-    }
-    if (foundDay && foundDay !== visibleDay) {
-      setVisibleDay(foundDay);
-      if (foundYm) setVisibleYm(foundYm);
-      if (foundTs) setVisibleDateLabel(fmtFullDate(foundTs));
-    }
 
     const distBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
-    pinnedToBottomRef.current = !hasNewer && distBottom <= 48;
+    const atBottom = !hasNewer && distBottom <= 48;
+    pinnedToBottomRef.current = atBottom;
     setAwayFromBottom(hasNewer || distBottom > 180);
+
+    if (atBottom && messages.length > 0) {
+      const latest = messages[messages.length - 1];
+      const latestDay = fmtDateKey(latest.sent_ts);
+      if (latestDay !== visibleDay || !visibleDateLabel) {
+        setVisibleDay(latestDay);
+        setVisibleYm(fmtMonthKey(latest.sent_ts));
+        setVisibleDateLabel(fmtFullDate(latest.sent_ts));
+      }
+    } else {
+      const top = sc.getBoundingClientRect().top;
+      const anchors = sc.querySelectorAll<HTMLElement>('[data-day]');
+      let foundDay: string | null = null;
+      let foundYm: string | null = null;
+      let foundTs = 0;
+      for (let i = 0; i < anchors.length; i++) {
+        const a = anchors[i];
+        if (a.getBoundingClientRect().top - top <= 140) {
+          foundDay = a.dataset.day || null;
+          foundYm = a.dataset.ym || null;
+          foundTs = Number(a.dataset.ts || 0);
+        } else {
+          break;
+        }
+      }
+      if (foundDay && foundDay !== visibleDay) {
+        setVisibleDay(foundDay);
+        if (foundYm) setVisibleYm(foundYm);
+        if (foundTs) setVisibleDateLabel(fmtFullDate(foundTs));
+      }
+    }
 
     if (sc.scrollTop < 160 && hasOlder && !loadingOlder) {
       void loadOlder();
     } else if (distBottom < 260 && hasNewer && !loadingNewer) {
       void loadNewer();
     }
-  }, [visibleDay, hasOlder, hasNewer, loadingOlder, loadingNewer, loadOlder, loadNewer]);
+  }, [
+    visibleDay,
+    visibleDateLabel,
+    messages,
+    hasOlder,
+    hasNewer,
+    loadingOlder,
+    loadingNewer,
+    loadOlder,
+    loadNewer,
+  ]);
 
   // Jump to quote / drawer message: smooth scroll if loaded, else load around anchor with fade-in
   const handleJumpToMessage = useCallback(
     (targetId: number) => {
-      if (rootRef.current && rootRef.current.offsetWidth < 1180) {
+      if (rootRef.current && rootRef.current.offsetWidth <= 1180) {
         setInfoOpen(false);
       }
       const sc = timelineRef.current;
@@ -501,25 +598,76 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
     [roomId, loadRoomWindow, triggerFlash]
   );
 
-  // Room-wide Lightbox opener (fetches room image+video list so Prev/Next spans the whole conversation!)
+  // Room-wide Lightbox opener: opens IMMEDIATELY on click, then enriches full room gallery in background
   const handleOpenRoomLightbox = useCallback(
-    async (clicked: LightboxMedia) => {
-      const getThumbRect = (item: LightboxMedia): AnchorRect | null => {
-        const root = rootRef.current;
-        if (!root) return null;
-        const el =
-          root.querySelector<HTMLElement>(`[data-thumb-sha="${CSS.escape(item.sha256)}"]`) ||
-          (item.thumbSha256
-            ? root.querySelector<HTMLElement>(`[data-thumb-sha="${CSS.escape(item.thumbSha256)}"]`)
-            : null);
-        return el ? el.getBoundingClientRect() : null;
+    async (clicked: LightboxMedia, triggerContainer: HTMLElement | null) => {
+      const seq = ++lightboxSeqRef.current;
+
+      const isVisibleThumb = (el: HTMLElement, box: HTMLElement | null): AnchorRect | null => {
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return null;
+        if (box) {
+          const br = box.getBoundingClientRect();
+          if (r.bottom <= br.top || r.top >= br.bottom || r.right <= br.left || r.left >= br.right) {
+            return null;
+          }
+        }
+        if (
+          r.bottom <= 0 ||
+          r.top >= window.innerHeight ||
+          r.right <= 0 ||
+          r.left >= window.innerWidth
+        ) {
+          return null;
+        }
+        return r;
       };
 
-      // Open immediately with clicked item, then enrich gallery across room if available
-      if (!roomId) {
-        onOpenLightbox({ ...clicked, getThumbRect });
-        return;
-      }
+      const findThumbInScope = (
+        scope: ParentNode,
+        clipBox: HTMLElement | null,
+        item: LightboxMedia
+      ): AnchorRect | null => {
+        const shas = [item.sha256, item.thumbSha256].filter((s): s is string => Boolean(s));
+        const mid = item.messageId;
+        if (mid != null) {
+          for (const sha of shas) {
+            const els = scope.querySelectorAll<HTMLElement>(
+              `[data-thumb-mid="${mid}"][data-thumb-sha="${CSS.escape(sha)}"]`
+            );
+            for (let i = 0; i < els.length; i++) {
+              const r = isVisibleThumb(els[i], clipBox);
+              if (r) return r;
+            }
+          }
+        }
+        for (const sha of shas) {
+          const els = scope.querySelectorAll<HTMLElement>(`[data-thumb-sha="${CSS.escape(sha)}"]`);
+          for (let i = 0; i < els.length; i++) {
+            const r = isVisibleThumb(els[i], clipBox);
+            if (r) return r;
+          }
+        }
+        return null;
+      };
+
+      const getThumbRect = (item: LightboxMedia): AnchorRect | null => {
+        if (triggerContainer && triggerContainer.isConnected) {
+          const inside = findThumbInScope(triggerContainer, triggerContainer, item);
+          if (inside) return inside;
+        }
+        const root = rootRef.current;
+        if (root) {
+          const inRoot = findThumbInScope(root, null, item);
+          if (inRoot) return inRoot;
+        }
+        return findThumbInScope(document, null, item);
+      };
+
+      // Open immediately with clicked item so thumbnail expand has zero network latency
+      onOpenLightbox({ ...clicked, getThumbRect });
+
+      if (!roomId) return;
 
       try {
         const [imgs, vids] = await Promise.all([
@@ -531,13 +679,17 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
           ).catch(() => ({ items: [] as RoomMediaPage['items'], total: null, next_cursor: null })),
         ]);
 
+        // Skip stale enrichment if another lightbox opened or user already dismissed it
+        if (seq !== lightboxSeqRef.current || !document.querySelector('.lbv:not(.out)')) {
+          return;
+        }
+
         const gallery: LightboxMedia[] = [];
         const combined = [
           ...imgs.items.map((it) => ({ it, kind: 'image' as const })),
           ...vids.items.map((it) => ({ it, kind: 'video' as const })),
         ].sort((a, b) => a.it.sent_ts - b.it.sent_ts || a.it.message_id - b.it.message_id);
 
-        // Cross-enrich gallery items with liveVideoSha256 & senderAvatar from loaded messages
         const loadedById = new Map<number, WebMessageRow>();
         for (const msg of messages) loadedById.set(msg.id, msg);
 
@@ -552,10 +704,12 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
           if (!sha) continue;
           const loadedMsg = loadedById.get(it.message_id);
           const pairedLiveSha =
-            kind === 'image' && loadedMsg
-              ? loadedMsg.attachments?.find(
+            kind === 'image'
+              ? it.live_video_sha256 ||
+                loadedMsg?.attachments?.find(
                   (a) => (a.role === 'live_video' || a.slot === 'main_live_video') && a.blob_sha256
-                )?.blob_sha256 || null
+                )?.blob_sha256 ||
+                null
               : null;
           gallery.push({
             sha256: sha,
@@ -568,7 +722,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
             roomId,
             messageId: it.message_id,
             senderName: it.sender_name,
-            senderAvatar: loadedMsg?.sender_avatar ?? null,
+            senderAvatar: it.sender_avatar ?? loadedMsg?.sender_avatar ?? null,
             sentTs: it.sent_ts,
             width: it.width,
             height: it.height,
@@ -582,8 +736,13 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
           foundIdx = gallery.findIndex((g) => g.sha256 === clicked.sha256);
         }
         if (foundIdx >= 0) {
-          // Preserve liveVideoSha256 / senderAvatar from clicked item
-          gallery[foundIdx] = { ...gallery[foundIdx], ...clicked };
+          const base = gallery[foundIdx];
+          gallery[foundIdx] = {
+            ...base,
+            ...clicked,
+            senderAvatar: clicked.senderAvatar ?? base.senderAvatar,
+            liveVideoSha256: clicked.liveVideoSha256 ?? base.liveVideoSha256,
+          };
           onOpenLightbox({
             ...gallery[foundIdx],
             items: gallery,
@@ -591,13 +750,10 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
             originRect: clicked.originRect,
             getThumbRect,
           });
-          return;
         }
       } catch {
-        // fall through to single-item open
+        // Keep the already-opened single-item Lightbox intact
       }
-
-      onOpenLightbox({ ...clicked, getThumbRect });
     },
     [roomId, messages, onOpenLightbox]
   );
@@ -637,12 +793,24 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
   }, [msgMenu, activeRoom?.kind, senderFilter, handleCopyMessage]);
 
   const fallbackRoom: RoomSummary | null = useMemo(() => {
-    if (activeRoom) return activeRoom;
+    if (activeRoom) {
+      return activeRoom.room_id in pinOverrides
+        ? { ...activeRoom, pinned_ts: pinOverrides[activeRoom.room_id] }
+        : activeRoom;
+    }
     if (!roomId) return null;
+    const inferredKind =
+      roomId.endsWith('@chatroom') || roomId.endsWith('@im.chatroom')
+        ? 'group'
+        : roomId === 'filehelper'
+          ? 'service'
+          : roomId.startsWith('gh_')
+            ? 'biz'
+            : 'person';
     return {
       room_id: roomId,
       title: roomId,
-      kind: roomId.endsWith('@chatroom') || roomId.endsWith('@im.chatroom') ? 'group' : 'person',
+      kind: inferredKind,
       avatar_sha256: null,
       announcement: null,
       announcement_editor: null,
@@ -651,7 +819,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
       signature: null,
       region: null,
       labels_json: null,
-      pinned_ts: null,
+      pinned_ts: roomId in pinOverrides ? pinOverrides[roomId] : null,
       is_hidden: false,
       draft: null,
       member_count: 0,
@@ -662,22 +830,30 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
       last_message: null,
       match: null,
     };
-  }, [activeRoom, roomId]);
+  }, [activeRoom, roomId, pinOverrides]);
 
   const dateBtnText =
     visibleDateLabel || (fallbackRoom?.last_ts ? fmtFullDate(fallbackRoom.last_ts) : '跳转日期');
+
+  const roomMenuPinned = roomMenu
+    ? ((roomMenu.room.room_id in pinOverrides
+        ? pinOverrides[roomMenu.room.room_id]
+        : roomMenu.room.pinned_ts) || 0) > 0
+    : false;
 
   return (
     <div ref={rootRef} class={`wx ${roomId ? 'in' : ''}`}>
       <div class={`stage ${movedSide ? 'mv' : ''}`}>
         <RoomListSidebar
           activeRoomId={roomId}
+          pinOverrides={pinOverrides}
+          onRegisterFlipPrep={handleRegisterFlipPrep}
           onSelectRoom={(r) => {
             setActiveRoom(r);
             navigate(`/chat/${encodeURIComponent(r.room_id)}`);
           }}
+          onRoomContextMenu={(room, rect) => setRoomMenu({ room, rect })}
           onRoomsLoaded={handleRoomsLoaded}
-          showToast={showToast}
         />
 
         <main
@@ -715,8 +891,9 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
                   });
                 }}
                 onToggleOcr={(k) => setOcrOpen((prev) => ({ ...prev, [k]: !prev[k] }))}
-                onOpenLightbox={(m) => void handleOpenRoomLightbox(m)}
+                onOpenLightbox={(m) => void handleOpenRoomLightbox(m, timelineRef.current)}
                 onOpenProfile={(handle, rect) => setProfilePop({ handle, rect })}
+                onOpenRoomProfile={(rect) => setRoomProfilePop({ rect, placement: 'side' })}
                 onOpenMenu={(m, rect) => setMsgMenu({ message: m, rect })}
                 onOpenDetail={(m, rect) => setDetailPop({ message: m, rect })}
                 onOpenForward={(title, items, rect, attachments, messageId) =>
@@ -729,7 +906,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
                 room={fallbackRoom}
                 senderFilter={senderFilter}
                 onClearSenderFilter={() => setSenderFilter(null)}
-                onOpenRoomProfile={(rect) => setRoomProfileRect(rect)}
+                onOpenRoomProfile={(rect) => setRoomProfilePop({ rect, placement: 'below' })}
                 onBackMobile={() => navigate('/chat')}
               />
             </>
@@ -743,7 +920,8 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
             <RoomMediaDrawer
               room={fallbackRoom}
               open={infoOpen}
-              onOpenLightbox={(m) => void handleOpenRoomLightbox(m)}
+              scrollRef={drawerScrRef}
+              onOpenLightbox={(m) => void handleOpenRoomLightbox(m, drawerScrRef.current)}
               onOpenProfile={(handle, rect) => setProfilePop({ handle, rect })}
               onJumpToMessage={handleJumpToMessage}
             />
@@ -777,6 +955,23 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
         )}
       </div>
 
+      {roomMenu && (
+        <ContextMenu
+          anchorRect={roomMenu.rect}
+          onClose={() => setRoomMenu(null)}
+          items={[
+            {
+              label: roomMenuPinned ? '取消置顶' : '置顶',
+              onSelect: () => void handleTogglePin(roomMenu.room),
+            },
+            {
+              label: '在此会话中检索',
+              onSelect: () => navigate(`/search${qs({ room: roomMenu.room.room_id })}`),
+            },
+          ]}
+        />
+      )}
+
       {msgMenu && (
         <ContextMenu
           anchorRect={msgMenu.rect}
@@ -807,24 +1002,24 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
         <ProfilePopover
           handle={profilePop.handle}
           anchorRect={profilePop.rect}
+          currentRoomId={roomId}
           onClose={() => setProfilePop(null)}
           onOnlySender={
-            activeRoom?.kind === 'group'
-              ? (handle, name) => setSenderFilter({ handle, name })
+            fallbackRoom?.kind === 'group'
+              ? (handle, name, avatar) => setSenderFilter({ handle, name, avatar })
               : undefined
           }
         />
       )}
 
-      {roomProfileRect && fallbackRoom && (
+      {roomProfilePop && fallbackRoom && (
         <RoomProfilePopover
           room={fallbackRoom}
-          anchorRect={roomProfileRect}
-          onClose={() => setRoomProfileRect(null)}
-          onPinnedChange={(pinned_ts) =>
-            setActiveRoom((prev) => (prev ? { ...prev, pinned_ts } : prev))
-          }
-          showToast={showToast}
+          anchorRect={roomProfilePop.rect}
+          placement={roomProfilePop.placement}
+          showPin={roomProfilePop.placement === 'below'}
+          onClose={() => setRoomProfilePop(null)}
+          onTogglePin={() => void handleTogglePin(fallbackRoom)}
         />
       )}
 
@@ -837,7 +1032,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
           roomId={roomId}
           anchorRect={forwardPop.rect}
           onClose={() => setForwardPop(null)}
-          onOpenLightbox={(m) => void handleOpenRoomLightbox(m)}
+          onOpenLightbox={(m) => void handleOpenRoomLightbox(m, null)}
         />
       )}
     </div>

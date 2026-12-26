@@ -209,33 +209,57 @@ pub(in crate::web) async fn api_search_counts(
             mode,
         };
 
+        let explicit_kind = p
+            .kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let allow_img = explicit_kind.is_none() || explicit_kind == Some("ocr");
+        let allow_file = explicit_kind.is_none() || explicit_kind == Some("file");
+
         // 1. Messages, Images, Files counts (prefer Tantivy for both text and filter-only queries)
         st.refresh_search();
         let (messages, images, files) = {
             let guard = st.search.read().expect("search read lock");
             if let Some(reader) = guard.as_ref() {
                 let msgs = reader.count_messages_with_db(db, &base_q).unwrap_or(0);
-                let mut img_q = base_q.clone();
-                if trimmed.is_empty() {
-                    img_q.kind = None;
-                    img_q.has_image = true;
+                let imgs = if allow_img {
+                    let mut img_q = base_q.clone();
+                    if trimmed.is_empty() {
+                        img_q.kind = None;
+                        img_q.has_image = true;
+                    } else {
+                        img_q.kind = Some("ocr".into());
+                    }
+                    reader.count_messages_with_db(db, &img_q).unwrap_or(0)
                 } else {
-                    img_q.kind = Some("ocr".into());
-                }
-                let imgs = reader.count_messages_with_db(db, &img_q).unwrap_or(0);
-                let mut file_q = base_q.clone();
-                file_q.kind = Some("file".into());
-                let fls = reader.count_messages_with_db(db, &file_q).unwrap_or(0);
+                    0
+                };
+                let fls = if allow_file {
+                    let mut file_q = base_q.clone();
+                    file_q.kind = Some("file".into());
+                    reader.count_messages_with_db(db, &file_q).unwrap_or(0)
+                } else {
+                    0
+                };
                 (msgs, imgs, fls)
             } else if trimmed.is_empty() {
                 let msgs = db.filter_messages(&base_q).map(|r| r.total).unwrap_or(0);
-                let mut img_q = base_q.clone();
-                img_q.kind = None;
-                img_q.has_image = true;
-                let imgs = db.filter_messages(&img_q).map(|r| r.total).unwrap_or(0);
-                let mut file_q = base_q.clone();
-                file_q.kind = Some("file".into());
-                let fls = db.filter_messages(&file_q).map(|r| r.total).unwrap_or(0);
+                let imgs = if allow_img {
+                    let mut img_q = base_q.clone();
+                    img_q.kind = None;
+                    img_q.has_image = true;
+                    db.filter_messages(&img_q).map(|r| r.total).unwrap_or(0)
+                } else {
+                    0
+                };
+                let fls = if allow_file {
+                    let mut file_q = base_q.clone();
+                    file_q.kind = Some("file".into());
+                    db.filter_messages(&file_q).map(|r| r.total).unwrap_or(0)
+                } else {
+                    0
+                };
                 (msgs, imgs, fls)
             } else {
                 return (
@@ -246,8 +270,14 @@ pub(in crate::web) async fn api_search_counts(
             }
         };
 
-        // 2. Contacts count (tags do not apply to contacts)
-        let contacts = if tag_filter.is_some() {
+        let chat_only = p.room.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || p.kind.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || p.has_image.unwrap_or(false)
+            || same_image;
+        let has_sender = p.sender.as_deref().is_some_and(|s| !s.trim().is_empty());
+
+        // 2. Contacts count (chat-only filters, sender, and tags do not apply to contacts)
+        let contacts = if chat_only || has_sender || tag_filter.is_some() {
             0
         } else {
             let cidx = st.get_contacts(db, Some(contact_ms));
@@ -256,7 +286,9 @@ pub(in crate::web) async fn api_search_counts(
         };
 
         // 3. Moments & Articles counts
-        let (moments, articles) = if trimmed.is_empty() {
+        let (moments, articles) = if chat_only {
+            (0, 0)
+        } else if trimmed.is_empty() {
             let mom = db
                 .conn()
                 .query_row(
@@ -270,18 +302,21 @@ pub(in crate::web) async fn api_search_counts(
                 )
                 .unwrap_or(0)
                 .max(0) as usize;
-            let art = db
-                .conn()
-                .query_row(
-                    "SELECT COUNT(*) FROM articles a
-                     WHERE (?1 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) >= ?1)
-                       AND (?2 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) < ?2)
-                       AND (?3 IS NULL OR EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'article' AND et.entity_id = a.id AND et.tag = ?3))",
-                    rusqlite::params![p.after, p.before, tag_filter.as_deref()],
-                    |r| r.get::<_, i64>(0),
-                )
-                .unwrap_or(0)
-                .max(0) as usize;
+            let art = if has_sender {
+                0
+            } else {
+                db.conn()
+                    .query_row(
+                        "SELECT COUNT(*) FROM articles a
+                         WHERE (?1 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) >= ?1)
+                           AND (?2 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) < ?2)
+                           AND (?3 IS NULL OR EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'article' AND et.entity_id = a.id AND et.tag = ?3))",
+                        rusqlite::params![p.after, p.before, tag_filter.as_deref()],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                    .max(0) as usize
+            };
             (mom, art)
         } else {
             let mom = search::count_moments_fts(
@@ -299,27 +334,31 @@ pub(in crate::web) async fn api_search_counts(
                 },
             )
             .unwrap_or(0);
-            let art = search::count_articles_fts(
-                db,
-                &ArticleSearchQuery {
-                    text: text.clone(),
-                    publisher: None,
-                    state: None,
-                    tag: tag_filter.clone(),
-                    after: p.after,
-                    before: p.before,
-                    cursor: None,
-                    limit: 0,
-                    relevance: false,
-                    mode,
-                },
-            )
-            .unwrap_or(0);
+            let art = if has_sender {
+                0
+            } else {
+                search::count_articles_fts(
+                    db,
+                    &ArticleSearchQuery {
+                        text: text.clone(),
+                        publisher: None,
+                        state: None,
+                        tag: tag_filter.clone(),
+                        after: p.after,
+                        before: p.before,
+                        cursor: None,
+                        limit: 0,
+                        relevance: false,
+                        mode,
+                    },
+                )
+                .unwrap_or(0)
+            };
             (mom, art)
         };
 
-        // 4. Ledger count (tags do not apply to ledger entries/transfers)
-        let ledger_cnt = if tag_filter.is_some() {
+        // 4. Ledger count (chat-only filters, sender, and tags do not apply to ledger entries/transfers)
+        let ledger_cnt = if chat_only || has_sender || tag_filter.is_some() {
             0
         } else {
             let cached_tr = st.cached_transfers_at(db, contact_ms).ok();
@@ -429,6 +468,12 @@ pub(in crate::web) async fn api_search_overview(
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
+        let chat_only = p.room.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || p.kind.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || p.has_image.unwrap_or(false)
+            || same_image;
+        let has_sender = p.sender.as_deref().is_some_and(|s| !s.trim().is_empty());
+
         let base_q = MessageSearchQuery {
             text: text.clone(),
             room: p.room.clone(),
@@ -440,12 +485,20 @@ pub(in crate::web) async fn api_search_overview(
             has_image: p.has_image.unwrap_or(false),
             same_image,
             exclude: p.exclude.clone(),
-            limit: 5,
+            limit: 6,
             relevance,
             cursor: None,
             skip_facets: true,
             mode,
         };
+
+        let explicit_kind = p
+            .kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let allow_img = explicit_kind.is_none() || explicit_kind == Some("ocr");
+        let allow_file = explicit_kind.is_none() || explicit_kind == Some("file");
 
         let mut img_q = base_q.clone();
         img_q.limit = 4;
@@ -476,18 +529,34 @@ pub(in crate::web) async fn api_search_overview(
                     st, db, reader, &base_q, qv_slice, None, None,
                 )
                 .unwrap_or_else(|_| empty_res());
-                let i = super::hybrid::search_messages_hybrid(
-                    st, db, reader, &img_q, qv_slice, None, None,
-                )
-                .unwrap_or_else(|_| empty_res());
-                let f = reader
-                    .search_messages_with_maps(db, &file_q, None, None)
-                    .unwrap_or_else(|_| empty_res());
+                let i = if allow_img {
+                    super::hybrid::search_messages_hybrid(
+                        st, db, reader, &img_q, qv_slice, None, None,
+                    )
+                    .unwrap_or_else(|_| empty_res())
+                } else {
+                    empty_res()
+                };
+                let f = if allow_file {
+                    reader
+                        .search_messages_with_maps(db, &file_q, None, None)
+                        .unwrap_or_else(|_| empty_res())
+                } else {
+                    empty_res()
+                };
                 (m, i, f)
             } else if trimmed.is_empty() {
                 let m = db.filter_messages(&base_q).unwrap_or_else(|_| empty_res());
-                let i = db.filter_messages(&img_q).unwrap_or_else(|_| empty_res());
-                let f = db.filter_messages(&file_q).unwrap_or_else(|_| empty_res());
+                let i = if allow_img {
+                    db.filter_messages(&img_q).unwrap_or_else(|_| empty_res())
+                } else {
+                    empty_res()
+                };
+                let f = if allow_file {
+                    db.filter_messages(&file_q).unwrap_or_else(|_| empty_res())
+                } else {
+                    empty_res()
+                };
                 (m, i, f)
             } else {
                 return (
@@ -499,7 +568,7 @@ pub(in crate::web) async fn api_search_overview(
         };
 
         // 2. Contacts / Directory
-        let (contacts_cnt, dir_preview) = if tag_filter.is_some() {
+        let (contacts_cnt, dir_preview) = if chat_only || has_sender || tag_filter.is_some() {
             (0, serde_json::json!({ "people": [], "rooms": [] }))
         } else {
             let cidx = st.get_contacts(db, Some(contact_ms));
@@ -511,7 +580,9 @@ pub(in crate::web) async fn api_search_overview(
         };
 
         // 3. Moments preview (limit 4) + total + month_facets
-        let (mom_total, mom_hits, mom_months, mom_cursor, mom_fallback) = if trimmed.is_empty() {
+        let (mom_total, mom_hits, mom_months, mom_cursor, mom_fallback) = if chat_only {
+            (0, Vec::new(), Default::default(), None::<String>, false)
+        } else if trimmed.is_empty() {
             let total: usize = db
                 .conn()
                 .query_row(
@@ -632,7 +703,9 @@ pub(in crate::web) async fn api_search_overview(
         };
 
         // 4. Articles preview (limit 4) + total + month_facets
-        let (art_total, art_hits, art_months, art_cursor, art_fallback) = if trimmed.is_empty() {
+        let (art_total, art_hits, art_months, art_cursor, art_fallback) = if chat_only || has_sender {
+            (0, Vec::new(), Default::default(), None::<String>, false)
+        } else if trimmed.is_empty() {
             let total: usize = db
                 .conn()
                 .query_row(
@@ -670,7 +743,7 @@ pub(in crate::web) async fn api_search_overview(
                  WHERE (?1 IS NULL OR COALESCE(published_ts, updated_ms / 1000) >= ?1)
                    AND (?2 IS NULL OR COALESCE(published_ts, updated_ms / 1000) < ?2)
                    AND (?3 IS NULL OR EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'article' AND et.entity_id = articles.id AND et.tag = ?3))
-                 ORDER BY updated_ms DESC, id DESC
+                 ORDER BY COALESCE(published_ts, updated_ms / 1000) DESC, id DESC
                  LIMIT 4",
             ) {
                 if let Ok(mut rows) =
@@ -734,7 +807,7 @@ pub(in crate::web) async fn api_search_overview(
         let mut transfer_total = 0usize;
         let mut ledger_months: std::collections::BTreeMap<String, usize> =
             std::collections::BTreeMap::new();
-        if tag_filter.is_none() {
+        if !chat_only && !has_sender && tag_filter.is_none() {
             if let Ok(entries) = st.cached_transfers_at(db, contact_ms) {
                 for e in entries.iter() {
                     if e.direction == "other" {
@@ -763,7 +836,7 @@ pub(in crate::web) async fn api_search_overview(
         #[cfg_attr(not(feature = "ledger"), allow(unused_mut))]
         let mut ledger_entries_total = 0usize;
         #[cfg(feature = "ledger")]
-        if tag_filter.is_none() {
+        if !chat_only && !has_sender && tag_filter.is_none() {
             if let Ok(rep) = st.cached_ledger_report(db) {
                 for s in &rep.confirmed_settlements {
                     let amt = wx_ledger::format_minor_amount(s.amount.minor, s.amount.scale);

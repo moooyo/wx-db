@@ -1,5 +1,5 @@
 import type { JSX } from 'preact';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { useCallback, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import {
   ChevronLeft,
   ChevronRight,
@@ -30,12 +30,21 @@ function fmtClock(sec: number): string {
   return `${m}:${String(s % 60).padStart(2, '0')}`;
 }
 
+function mediaSrcKey(item: LightboxMedia | null | undefined): string {
+  if (!item) return '';
+  const cover = Boolean(item.coverOnly || (item.kind === 'video' && item.notice));
+  return cover && item.thumbSha256 ? item.thumbSha256 : item.sha256;
+}
+
 export function Lightbox({ media, onClose, onLocate }: LightboxProps) {
   const items: LightboxMedia[] =
     media?.items && media.items.length > 0 ? media.items : media ? [media] : [];
   const initIdx = media ? Math.max(0, Math.min(items.length - 1, media.index ?? 0)) : 0;
 
-  const [idx, setIdx] = useState(initIdx);
+  const [idxState, setIdxState] = useState<{ media: LightboxMedia | null; idx: number }>({
+    media: null,
+    idx: 0,
+  });
   const [zoomed, setZoomed] = useState(false);
   const [liveOn, setLiveOn] = useState(false);
   const [closing, setClosing] = useState(false);
@@ -50,6 +59,8 @@ export function Lightbox({ media, onClose, onLocate }: LightboxProps) {
   const mediaRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const prevFocusRef = useRef<HTMLElement | null>(null);
+  const isOpenRef = useRef(false);
+  const activeKeyRef = useRef<{ src: string; messageId?: number | null } | null>(null);
   const heldAtRef = useRef(0);
   const closingRef = useRef(false);
   const tfRef = useRef({ z: 1, x: 0, y: 0, r: 0 });
@@ -64,6 +75,27 @@ export function Lightbox({ media, onClose, onLocate }: LightboxProps) {
     ax: '' | 'x' | 'y';
   } | null>(null);
 
+  // Resolve index synchronously on prop updates so dynamic gallery enrichment never flashes items[0]
+  let idx = initIdx;
+  if (media && idxState.media === media) {
+    idx = Math.max(0, Math.min(items.length - 1, idxState.idx));
+  } else if (media && isOpenRef.current && activeKeyRef.current) {
+    const prev = activeKeyRef.current;
+    const target = items[initIdx];
+    const matchesPrev = (it: LightboxMedia | undefined) =>
+      Boolean(
+        it &&
+          mediaSrcKey(it) === prev.src &&
+          (!prev.messageId || !it.messageId || it.messageId === prev.messageId)
+      );
+    if (matchesPrev(target)) {
+      idx = initIdx;
+    } else {
+      const found = items.findIndex((it) => matchesPrev(it));
+      if (found >= 0) idx = found;
+    }
+  }
+
   const cur = items[idx] || null;
   const isVideo = cur?.kind === 'video';
   const isCoverOnly = Boolean(cur && (cur.coverOnly || (isVideo && cur.notice)));
@@ -74,21 +106,6 @@ export function Lightbox({ media, onClose, onLocate }: LightboxProps) {
     ? aspectMap[cur.sha256] ||
       (cur.width && cur.height && cur.width > 0 && cur.height > 0 ? cur.width / cur.height : 1.4)
     : 1.4;
-
-  // Reset state when a new media opens
-  useEffect(() => {
-    if (!media) return;
-    closingRef.current = false;
-    setClosing(false);
-    setIdx(initIdx);
-    setZoomed(false);
-    setLiveOn(false);
-    setVidTime(0);
-    const first = items[initIdx];
-    setVidDur(first?.durationMs ? first.durationMs / 1000 : 0);
-    setPlaying(Boolean(first && first.kind === 'video' && !first.coverOnly && !first.notice));
-    tfRef.current = { z: 1, x: 0, y: 0, r: 0 };
-  }, [media]);
 
   const computeThumbKeyframe = useCallback((r: AnchorRect) => {
     const m = mediaRef.current;
@@ -113,14 +130,50 @@ export function Lightbox({ media, onClose, onLocate }: LightboxProps) {
     };
   }, []);
 
-  // Opening animation from thumbnail rect
+  // Open / dynamic gallery enrichment lifecycle & thumbnail expand animation
   useLayoutEffect(() => {
-    if (!media) return;
+    if (!media) {
+      isOpenRef.current = false;
+      activeKeyRef.current = null;
+      closingRef.current = false;
+      return;
+    }
+
+    const active = items[idx] || media;
+    const nextSrc = mediaSrcKey(active);
+    const prev = activeKeyRef.current;
+    const isSameActive = Boolean(
+      isOpenRef.current &&
+        prev &&
+        prev.src === nextSrc &&
+        (!prev.messageId || !active.messageId || prev.messageId === active.messageId)
+    );
+
+    setIdxState({ media, idx });
+    activeKeyRef.current = { src: nextSrc, messageId: active.messageId };
+
+    // Dynamic gallery enrichment for the already-open active media: keep zoom/pan/rotation and skip open animation
+    if (isSameActive) {
+      return;
+    }
+
+    isOpenRef.current = true;
+    closingRef.current = false;
+    setClosing(false);
+    setZoomed(false);
+    setLiveOn(false);
+    setVidTime(0);
+    setVidDur(active?.durationMs ? active.durationMs / 1000 : 0);
+    setPlaying(Boolean(active && active.kind === 'video' && !active.coverOnly && !active.notice));
+    tfRef.current = { z: 1, x: 0, y: 0, r: 0 };
+
     prevFocusRef.current = document.activeElement as HTMLElement | null;
     const root = rootRef.current;
     const bg = bgRef.current;
     const m = mediaRef.current;
     if (!root || !bg || !m) return;
+    m.style.transition = 'none';
+    m.style.transform = 'none';
     root.focus({ preventScroll: true });
 
     const calm = prefersReducedMotion();
@@ -143,6 +196,13 @@ export function Lightbox({ media, onClose, onLocate }: LightboxProps) {
               { transform: 'none', opacity: 1 },
             ],
         { duration: 360, easing: EASE }
+      );
+      m.animate(
+        [
+          { boxShadow: '0 0 0 rgba(0,0,0,0)' },
+          { boxShadow: '0 24px 70px -18px rgba(0,0,0,.34)' },
+        ],
+        { duration: 260, delay: 340, fill: 'backwards' }
       );
     }
   }, [media, computeThumbKeyframe]);
@@ -257,16 +317,17 @@ export function Lightbox({ media, onClose, onLocate }: LightboxProps) {
 
   const stepItem = useCallback(
     (delta: number) => {
-      if (items.length < 2 || closingRef.current) return;
+      if (!media || items.length < 2 || closingRef.current) return;
       const next = (idx + delta + items.length) % items.length;
       tfRef.current = { z: 1, x: 0, y: 0, r: 0 };
       paint(0);
       if (bgRef.current) bgRef.current.style.opacity = '';
-      setIdx(next);
+      const item = items[next];
+      activeKeyRef.current = { src: mediaSrcKey(item), messageId: item?.messageId };
+      setIdxState({ media, idx: next });
       setZoomed(false);
       setLiveOn(false);
       setVidTime(0);
-      const item = items[next];
       setVidDur(item?.durationMs ? item.durationMs / 1000 : 0);
       setPlaying(Boolean(item && item.kind === 'video' && !item.coverOnly && !item.notice));
       if (!prefersReducedMotion()) {
@@ -281,7 +342,7 @@ export function Lightbox({ media, onClose, onLocate }: LightboxProps) {
         });
       }
     },
-    [items, idx]
+    [media, items, idx]
   );
 
   const togglePlay = useCallback(() => {
@@ -384,7 +445,7 @@ export function Lightbox({ media, onClose, onLocate }: LightboxProps) {
 
   const handleBgClick = (e: JSX.TargetedMouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement | null;
-    if (target?.closest('.lb-m,button,input') || performance.now() - heldAtRef.current < 60) {
+    if (target?.closest('.lb-m,button,a,input') || performance.now() - heldAtRef.current < 60) {
       return;
     }
     closeAnimated();
@@ -419,7 +480,7 @@ export function Lightbox({ media, onClose, onLocate }: LightboxProps) {
       zoomTo(1, null, 260);
     } else if (k === 'Tab' && rootRef.current) {
       const focusables = Array.from(
-        rootRef.current.querySelectorAll<HTMLElement>('button,input')
+        rootRef.current.querySelectorAll<HTMLElement>('button,a[href],input')
       ).filter((el) => el.offsetWidth > 0);
       const curIdx = focusables.indexOf(document.activeElement as HTMLElement);
       if (
@@ -530,7 +591,7 @@ export function Lightbox({ media, onClose, onLocate }: LightboxProps) {
         {isPlayableVideo && (
           <>
             <span class={`lb-big gl ${playing ? 'hide' : ''}`} aria-hidden="true">
-              <Play size={28} fill="currentColor" strokeWidth={1.5} />
+              <Play size={28} fill="currentColor" strokeWidth={1.5} style={{ marginLeft: '3px' }} />
             </span>
             <div class="lb-play" onClick={(e) => e.stopPropagation()}>
               <button
@@ -587,7 +648,7 @@ export function Lightbox({ media, onClose, onLocate }: LightboxProps) {
             id={cur.senderName || cur.sha256}
             name={cur.senderName || '?'}
             sha256={cur.senderAvatar}
-            size={36}
+            size={34}
             round
           />
           <span style={{ minWidth: 0 }}>

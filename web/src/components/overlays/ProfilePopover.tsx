@@ -1,4 +1,4 @@
-import { apiJson, fmtDate, navigate, parseJsonSafe } from '../../lib/api';
+import { apiJson, navigate, parseJsonSafe } from '../../lib/api';
 import { useQuery } from '../../lib/query';
 import type { AnchorRect, ContactProfile } from '../../lib/ui-types';
 import { Avatar, LoadingState } from '../Motion';
@@ -8,14 +8,17 @@ export interface ProfilePopoverProps {
   handle: string;
   anchorRect: AnchorRect | null;
   onClose: () => void;
+  /** Current chat room ID, used to suppress a redundant "聊天记录" button when already in that DM. */
+  currentRoomId?: string | null;
   /** Optional "只看 TA" handler (used inside group chats and Moments). */
-  onOnlySender?: (handle: string, name: string) => void;
+  onOnlySender?: (handle: string, name: string, avatar?: string | null) => void;
 }
 
 export function ProfilePopover({
   handle,
   anchorRect,
   onClose,
+  currentRoomId,
   onOnlySender,
 }: ProfilePopoverProps) {
   const { data: profile, loading } = useQuery<ContactProfile>(
@@ -26,36 +29,45 @@ export function ProfilePopover({
 
   const labels = parseJsonSafe<string[]>(profile?.labels_json, []);
   const displayName = profile?.remark || profile?.nickname || handle;
+  const distinctNickname =
+    profile?.remark && profile?.nickname && profile.remark !== profile.nickname
+      ? profile.nickname
+      : null;
+  const wxId = profile?.alias_id || profile?.handle || '';
+  const showDmBtn = Boolean(profile?.dm_room_id && profile.dm_room_id !== currentRoomId);
 
   return (
-    <Popover anchorRect={anchorRect} onClose={onClose} ariaLabel="联系人资料" width={316}>
+    <Popover anchorRect={anchorRect} onClose={onClose} ariaLabel="联系人资料" width={326}>
       {loading ? (
         <LoadingState text="载入资料…" />
       ) : !profile ? (
         <div class="meta">暂无联系人资料</div>
       ) : (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+        <div>
           <div class="row" style={{ gap: '14px' }}>
             <Avatar id={profile.handle} name={displayName} sha256={profile.avatar_sha256} size={60} />
             <div style={{ minWidth: 0, flex: 1 }}>
               <div
                 class="truncate"
-                style={{ fontSize: '17px', fontWeight: 600, color: 'var(--ink)' }}
+                style={{ fontSize: '18px', fontWeight: 600, color: 'var(--ink)' }}
               >
                 {displayName}
               </div>
-              {profile.remark && profile.nickname && profile.remark !== profile.nickname && (
+              {distinctNickname && (
                 <div class="meta truncate" style={{ marginTop: '2px' }}>
-                  昵称：{profile.nickname}
+                  {distinctNickname}
                 </div>
               )}
-              <div class="micro truncate" style={{ marginTop: '2px' }}>
-                {profile.alias_id || profile.handle}
-              </div>
             </div>
           </div>
 
-          <dl class="kv">
+          <dl class="kv" style={{ margin: '16px 0 14px' }}>
+            {wxId && (
+              <>
+                <dt>微信号</dt>
+                <dd>{wxId}</dd>
+              </>
+            )}
             {profile.region && (
               <>
                 <dt>地区</dt>
@@ -74,53 +86,48 @@ export function ProfilePopover({
                 <dd>{labels.join('、')}</dd>
               </>
             )}
-            {profile.first_ts && (
-              <>
-                <dt>最早一条</dt>
-                <dd>{fmtDate(profile.first_ts)}</dd>
-              </>
-            )}
-            {profile.shared_rooms && profile.shared_rooms.length > 0 && (
-              <>
-                <dt>共同群聊</dt>
-                <dd>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
-                    {profile.shared_rooms.slice(0, 6).map(([rid, title]) => (
-                      <button
-                        key={rid}
-                        type="button"
-                        class="lnk"
-                        onClick={() => {
-                          onClose();
-                          navigate(`/chat/${encodeURIComponent(rid)}`);
-                        }}
-                      >
-                        {title || rid}
-                      </button>
-                    ))}
-                  </div>
-                </dd>
-              </>
-            )}
           </dl>
 
-          <div class="row" style={{ gap: '8px', paddingTop: '4px' }}>
+          {profile.shared_rooms && profile.shared_rooms.length > 0 && (
+            <div style={{ marginBottom: '14px' }}>
+              <p class="micro" style={{ marginBottom: '7px' }}>
+                共同群聊
+              </p>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                {profile.shared_rooms.slice(0, 6).map(([rid, title]) => (
+                  <button
+                    key={rid}
+                    type="button"
+                    class="chip"
+                    onClick={() => {
+                      onClose();
+                      navigate(`/chat/${encodeURIComponent(rid)}`);
+                    }}
+                  >
+                    {title || rid}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', paddingTop: '2px' }}>
             {onOnlySender && (
               <button
                 type="button"
-                class="btn btn-secondary grow"
+                class="btn btn-primary"
                 onClick={() => {
-                  onOnlySender(profile.handle, displayName);
+                  onOnlySender(profile.handle, displayName, profile.avatar_sha256);
                   onClose();
                 }}
               >
-                只看 TA
+                只看 TA 的发言
               </button>
             )}
-            {profile.dm_room_id && (
+            {showDmBtn && (
               <button
                 type="button"
-                class="btn btn-jade grow"
+                class="btn btn-secondary"
                 onClick={() => {
                   onClose();
                   navigate(`/chat/${encodeURIComponent(profile.dm_room_id!)}`);
@@ -129,6 +136,16 @@ export function ProfilePopover({
                 聊天记录
               </button>
             )}
+            <button
+              type="button"
+              class="btn btn-secondary"
+              onClick={() => {
+                onClose();
+                navigate(`/search?sender=${encodeURIComponent(profile.handle)}`);
+              }}
+            >
+              检索 TA 的消息
+            </button>
           </div>
         </div>
       )}

@@ -99,17 +99,16 @@
   content: "";
   position: absolute;
   z-index: -1;
-  inset: -12px calc(-16px - var(--r, 0px)) -32px calc(-16px - var(--l, 0px));
+  inset: -12px calc(-16px - var(--r, 0px)) -24px calc(-16px - var(--l, 0px));
   pointer-events: none;
   background: linear-gradient(
-    color-mix(in srgb, var(--edge, var(--bg)) 88%, transparent) 0%,
-    color-mix(in srgb, var(--edge, var(--bg)) 68%, transparent) 52%,
-    transparent 100%
+    color-mix(in srgb, var(--edge, var(--bg)) 62%, transparent) 46%,
+    transparent
   );
-  -webkit-backdrop-filter: blur(8px);
-  backdrop-filter: blur(8px);
-  -webkit-mask-image: linear-gradient(#000 38%, rgba(0, 0, 0, .76) 64%, rgba(0, 0, 0, .26) 86%, transparent);
-  mask-image: linear-gradient(#000 38%, rgba(0, 0, 0, .76) 64%, rgba(0, 0, 0, .26) 86%, transparent);
+  -webkit-backdrop-filter: blur(7px);
+  backdrop-filter: blur(7px);
+  -webkit-mask-image: linear-gradient(#000 34%, rgba(0, 0, 0, .72) 62%, rgba(0, 0, 0, .24) 84%, transparent);
+  mask-image: linear-gradient(#000 34%, rgba(0, 0, 0, .72) 62%, rgba(0, 0, 0, .24) 84%, transparent);
 }
 .fh > * { pointer-events: auto; }
 .fh > .grow { pointer-events: none; }
@@ -262,10 +261,10 @@
   justify-content: center;
   gap: 6px;
   padding: 16px 8px 10px;
-  font-size: 12px;
+  font-size: 12.5px;
   color: var(--subtle);
 }
-.infinite-scroll-status.is-end { color: var(--faint); }
+.infinite-scroll-status.is-end { color: var(--subtle); }
 
 /* Mobile-only helper (breakpoints live in responsive.css imported last) */
 .sm { display: none; }

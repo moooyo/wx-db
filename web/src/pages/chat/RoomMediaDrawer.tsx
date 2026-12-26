@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import type { RefObject } from 'preact';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
   apiJson,
   blobUrl,
@@ -10,6 +11,7 @@ import {
   isPlayableVideo,
   navigate,
   qs,
+  stripLinkCardPrefix,
 } from '../../lib/api';
 import { useQuery } from '../../lib/query';
 import { useInfiniteQuery } from '../../lib/useInfiniteQuery';
@@ -32,9 +34,15 @@ import {
 
 export type DrawerTab = 'members' | 'image' | 'video' | 'file' | 'link';
 
+interface ScopedSendersPage {
+  roomId: string;
+  page: RoomMediaSendersPage;
+}
+
 export interface RoomMediaDrawerProps {
   room: RoomSummary;
   open: boolean;
+  scrollRef?: RefObject<HTMLDivElement>;
   onOpenLightbox: (media: LightboxMedia) => void;
   onOpenProfile: (handle: string, rect: AnchorRect) => void;
   onJumpToMessage: (msgId: number) => void;
@@ -51,76 +59,127 @@ const EMPTY_LABELS: Record<DrawerTab, string> = {
 export function RoomMediaDrawer({
   room,
   open,
+  scrollRef,
   onOpenLightbox,
   onOpenProfile,
   onJumpToMessage,
 }: RoomMediaDrawerProps) {
   const isSolo = room.kind === 'biz' || room.kind === 'service';
-  const [tab, setTab] = useState<DrawerTab>(isSolo ? (room.kind === 'biz' ? 'link' : 'file') : 'members');
+  const [tab, setTab] = useState<DrawerTab>(
+    isSolo ? (room.kind === 'biz' ? 'link' : 'file') : 'members'
+  );
   const [senderHandle, setSenderHandle] = useState<string | null>(null);
+  const userPickedRoomRef = useRef<string | null>(null);
 
-  // Fetch sender aggregates for all 4 media tabs (cached in WebState!) to dim empty tabs without shifting
-  const { data: imgSenders } = useQuery<RoomMediaSendersPage>(
+  // Fetch sender aggregates for all 4 media tabs scoped by room_id to prevent stale cross-room data
+  const imgQ = useQuery<ScopedSendersPage>(
     `/api/rooms/${encodeURIComponent(room.room_id)}/media/senders?kind=image`,
-    (signal) =>
-      apiJson<RoomMediaSendersPage>(
+    async (signal) => ({
+      roomId: room.room_id,
+      page: await apiJson<RoomMediaSendersPage>(
         `/api/rooms/${encodeURIComponent(room.room_id)}/media/senders?kind=image`,
         { signal }
       ),
+    }),
     { staleTimeMs: 60_000 }
   );
-  const { data: vidSenders } = useQuery<RoomMediaSendersPage>(
+  const vidQ = useQuery<ScopedSendersPage>(
     `/api/rooms/${encodeURIComponent(room.room_id)}/media/senders?kind=video`,
-    (signal) =>
-      apiJson<RoomMediaSendersPage>(
+    async (signal) => ({
+      roomId: room.room_id,
+      page: await apiJson<RoomMediaSendersPage>(
         `/api/rooms/${encodeURIComponent(room.room_id)}/media/senders?kind=video`,
         { signal }
       ),
+    }),
     { staleTimeMs: 60_000 }
   );
-  const { data: fileSenders } = useQuery<RoomMediaSendersPage>(
+  const fileQ = useQuery<ScopedSendersPage>(
     `/api/rooms/${encodeURIComponent(room.room_id)}/media/senders?kind=file`,
-    (signal) =>
-      apiJson<RoomMediaSendersPage>(
+    async (signal) => ({
+      roomId: room.room_id,
+      page: await apiJson<RoomMediaSendersPage>(
         `/api/rooms/${encodeURIComponent(room.room_id)}/media/senders?kind=file`,
         { signal }
       ),
+    }),
     { staleTimeMs: 60_000 }
   );
-  const { data: linkSenders } = useQuery<RoomMediaSendersPage>(
+  const linkQ = useQuery<ScopedSendersPage>(
     `/api/rooms/${encodeURIComponent(room.room_id)}/media/senders?kind=link`,
-    (signal) =>
-      apiJson<RoomMediaSendersPage>(
+    async (signal) => ({
+      roomId: room.room_id,
+      page: await apiJson<RoomMediaSendersPage>(
         `/api/rooms/${encodeURIComponent(room.room_id)}/media/senders?kind=link`,
         { signal }
       ),
+    }),
     { staleTimeMs: 60_000 }
   );
 
-  // Reset tab & sender filter when switching rooms
+  const imgSenders = imgQ.data?.roomId === room.room_id ? imgQ.data.page : undefined;
+  const vidSenders = vidQ.data?.roomId === room.room_id ? vidQ.data.page : undefined;
+  const fileSenders = fileQ.data?.roomId === room.room_id ? fileQ.data.page : undefined;
+  const linkSenders = linkQ.data?.roomId === room.room_id ? linkQ.data.page : undefined;
+
+  const hasAnyCurrent =
+    imgSenders !== undefined ||
+    vidSenders !== undefined ||
+    fileSenders !== undefined ||
+    linkSenders !== undefined;
+  const sendersSettled =
+    hasAnyCurrent &&
+    (imgSenders !== undefined || (!imgQ.isFetching && Boolean(imgQ.error))) &&
+    (vidSenders !== undefined || (!vidQ.isFetching && Boolean(vidQ.error))) &&
+    (fileSenders !== undefined || (!fileQ.isFetching && Boolean(fileQ.error))) &&
+    (linkSenders !== undefined || (!linkQ.isFetching && Boolean(linkQ.error)));
+
+  // Reset tab & sender filter when switching rooms (clears manual pick for previous room)
   useEffect(() => {
     setSenderHandle(null);
-    if (isSolo) {
-      if (room.kind === 'biz') setTab('link');
-      else setTab('file');
-    } else {
-      setTab('members');
+    if (userPickedRoomRef.current !== room.room_id) {
+      userPickedRoomRef.current = null;
+      if (isSolo) {
+        setTab(room.kind === 'biz' ? 'link' : 'file');
+      } else {
+        setTab('members');
+      }
     }
   }, [room.room_id, room.kind, isSolo]);
 
-  // For service rooms (e.g. File Transfer), automatically pick the first non-empty tab once counts arrive
+  // Auto-select the best non-empty default tab for biz & service rooms once current-room counts arrive
   useEffect(() => {
-    if (!isSolo || room.kind === 'biz') return;
-    if (tab !== 'members') return;
+    if (!isSolo) return;
+    if (userPickedRoomRef.current === room.room_id) return;
+    if (!sendersSettled) return;
+
     const order: Array<[DrawerTab, number]> = [
       ['image', imgSenders?.total ?? 0],
       ['video', vidSenders?.total ?? 0],
       ['file', fileSenders?.total ?? 0],
       ['link', linkSenders?.total ?? 0],
     ];
-    const first = order.find(([, c]) => c > 0);
-    setTab(first ? first[0] : 'file');
-  }, [isSolo, room.kind, tab, imgSenders?.total, vidSenders?.total, fileSenders?.total, linkSenders?.total]);
+    if (room.kind === 'biz') {
+      if ((linkSenders?.total ?? 0) > 0) {
+        setTab('link');
+      } else {
+        const first = order.find(([, c]) => c > 0);
+        setTab(first ? first[0] : 'link');
+      }
+    } else {
+      const first = order.find(([, c]) => c > 0);
+      setTab(first ? first[0] : 'file');
+    }
+  }, [
+    isSolo,
+    room.room_id,
+    room.kind,
+    sendersSettled,
+    imgSenders?.total,
+    vidSenders?.total,
+    fileSenders?.total,
+    linkSenders?.total,
+  ]);
 
   const effectiveTab: DrawerTab = isSolo && tab === 'members' ? 'link' : tab;
 
@@ -233,6 +292,7 @@ export function RoomMediaDrawer({
     onOpenLightbox({
       sha256: sha,
       thumbSha256: item.thumb_sha256,
+      liveVideoSha256: isVid ? null : item.live_video_sha256,
       kind: isVid ? 'video' : 'image',
       coverOnly: isVid && !playable,
       notice: isVid && !playable ? '视频没有存下来，只有封面' : undefined,
@@ -240,6 +300,7 @@ export function RoomMediaDrawer({
       roomId: room.room_id,
       messageId: item.message_id,
       senderName: item.sender_name,
+      senderAvatar: item.sender_avatar,
       sentTs: item.sent_ts,
       width: item.width,
       height: item.height,
@@ -255,6 +316,7 @@ export function RoomMediaDrawer({
             items={tabItems}
             value={effectiveTab}
             onChange={(v) => {
+              userPickedRoomRef.current = room.room_id;
               setTab(v);
               setSenderHandle(null);
             }}
@@ -274,6 +336,7 @@ export function RoomMediaDrawer({
                 key={keyVal}
                 type="button"
                 class={isOn ? 'on' : ''}
+                style={{ overflow: 'hidden', borderRadius: '9px' }}
                 aria-pressed={isOn}
                 aria-label={label}
                 title={label}
@@ -286,7 +349,7 @@ export function RoomMediaDrawer({
         </div>
       )}
 
-      <div class="scr">
+      <div ref={scrollRef} class="scr">
         {effectiveTab === 'members' ? (
           membersLoading && !members?.length ? (
             <LoadingState text="载入成员…" />
@@ -337,19 +400,27 @@ export function RoomMediaDrawer({
                     const thumbSha = it.thumb_sha256 || it.blob_sha256;
                     const isVid = effectiveTab === 'video';
                     const playable = isVid && isPlayableVideo(it);
+                    const openSha = isVid
+                      ? playable
+                        ? it.blob_sha256
+                        : it.thumb_sha256 || it.blob_sha256
+                      : it.blob_sha256 || it.thumb_sha256;
                     const badge = isVid
                       ? playable
                         ? it.duration_ms
                           ? fmtDuration(it.duration_ms)
                           : null
                         : '仅封面'
-                      : null;
+                      : it.live_video_sha256
+                        ? '实况'
+                        : null;
                     return (
                       <button
                         key={`${it.message_id}:${thumbSha}`}
                         type="button"
                         class="media-thumb"
-                        data-thumb-sha={it.blob_sha256 || thumbSha || ''}
+                        data-thumb-mid={it.message_id}
+                        data-thumb-sha={openSha || ''}
                         aria-label={fmtDate(it.sent_ts)}
                         onClick={(e) =>
                           openMediaItem(it, e.currentTarget.getBoundingClientRect())
@@ -381,7 +452,10 @@ export function RoomMediaDrawer({
         ) : (
           <>
             {mediaItems.map((it) => {
-              const title = it.filename || it.link_title || it.link_url || '未命名';
+              const title =
+                (effectiveTab === 'link'
+                  ? stripLinkCardPrefix(it.link_title) || it.link_url || it.filename
+                  : it.filename || stripLinkCardPrefix(it.link_title) || it.link_url) || '未命名';
               const ext =
                 effectiveTab === 'file'
                   ? title.includes('.')
@@ -411,16 +485,25 @@ export function RoomMediaDrawer({
                       alt=""
                       loading="lazy"
                       style={{
-                        width: '36px',
-                        height: '36px',
-                        borderRadius: '7px',
+                        width: '44px',
+                        height: '44px',
+                        borderRadius: '6px',
                         objectFit: 'cover',
                         flex: 'none',
                         background: 'var(--fill)',
                       }}
                     />
                   ) : (
-                    <span class="rm-file-badge">{ext}</span>
+                    <span
+                      class="rm-file-badge"
+                      style={
+                        effectiveTab === 'link'
+                          ? { width: '44px', height: '44px', flexBasis: '44px', borderRadius: '6px' }
+                          : undefined
+                      }
+                    >
+                      {ext}
+                    </span>
                   )}
                   <span class="grow">
                     <span
@@ -434,7 +517,7 @@ export function RoomMediaDrawer({
                       {title}
                     </span>
                     <span class="micro truncate" style={{ display: 'block' }}>
-                      {subParts.join(' · ')}
+                      {subParts.join(' ')}
                     </span>
                   </span>
                 </button>

@@ -23,7 +23,11 @@ export function ToastDeck({ toasts, onHoverChange }: ToastDeckProps) {
     >
       <div key={latest.id} class={`tdeck-item tone-${latest.tone || 'default'}`}>
         <span class="tdeck-ico" aria-hidden="true">
-          {latest.tone === 'error' ? <AlertCircle size={15} /> : <Check size={15} />}
+          {latest.tone === 'error' ? (
+            <AlertCircle size={18} strokeWidth={1.6} />
+          ) : (
+            <Check size={18} strokeWidth={1.6} />
+          )}
         </span>
         <span class="tdeck-msg">{latest.message}</span>
       </div>

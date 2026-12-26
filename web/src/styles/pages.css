@@ -46,7 +46,7 @@
   gap: 10px;
   width: 100%;
   margin-top: 10px;
-  padding: 7px 10px;
+  padding: 7px;
   border: 0;
   border-radius: 4px;
   background: var(--fill-2);
@@ -119,6 +119,9 @@
 .read .an em { flex: none; font-style: normal; color: var(--jade-ink); }
 .read .an.nil { color: var(--faint); border-left-color: var(--hair); }
 .read .an:hover { color: var(--ink); }
+@media (prefers-color-scheme: dark) {
+  .read .an:not(.nil) { border-left-color: #5C5C61; }
+}
 .mins { display: inline-block; width: 62px; font-variant-numeric: tabular-nums; }
 .notice {
   display: flex;
@@ -230,6 +233,18 @@
 .tb .hm2 { color: var(--subtle); font-variant-numeric: tabular-nums; }
 .tb .r { text-align: right; }
 .tb td b { font-weight: 500; color: var(--ink); }
+.tb td > button.bare {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tb td > button.bare.hb-btn {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+}
 .tb .amt { font-size: 15px; font-weight: 500; color: var(--ink); font-variant-numeric: tabular-nums; }
 .tb .amt.in { color: var(--sys-green); }
 .tb .amt.off { color: var(--subtle); text-decoration: line-through; }
@@ -310,7 +325,7 @@ button.job:hover { background: var(--fill-2); }
   background: none;
   padding: 6px 0 6px 8px;
   font-size: 15px;
-  color: var(--jade);
+  color: var(--jade-ink);
   cursor: pointer;
   min-width: 56px;
   text-align: right;
@@ -328,7 +343,7 @@ button.job:hover { background: var(--fill-2); }
 }
 .meter.indet i {
   width: 36%;
-  animation: meterSlide 1.3s ease-in-out infinite;
+  animation: meterSlide 1.15s ease-in-out infinite alternate;
 }
 
 .stk {

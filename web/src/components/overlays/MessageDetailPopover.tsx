@@ -4,6 +4,8 @@ import { queryClient, useQuery } from '../../lib/query';
 import type { AnchorRect, TagCountRow, WebMessageRow } from '../../lib/ui-types';
 import { Popover } from './Primitives';
 
+const DEFAULT_TAGS = ['旅行', '凭证', '待办', '菜谱', '城市'];
+
 export interface MessageDetailPopoverProps {
   /** Message entity (when annotating a chat message). */
   message?: WebMessageRow | null;
@@ -17,8 +19,8 @@ export interface MessageDetailPopoverProps {
 
 /**
  * Auto-saving "备注与标签" popover (no title bar, no Save/Cancel buttons).
- * - Note auto-saves 400ms after the user pauses typing.
- * - Fixed-order tag chips toggle immediately without changing order.
+ * - Note auto-saves 400ms after the user pauses typing, and flushes on unmount.
+ * - Tag chips stay in a frozen, stable order while open (unchecking never drops or reorders a chip).
  * - Pressing Enter in the tag input creates/selects a new tag immediately.
  * - Message technical metadata is collapsed inside `<details class="msg-tech-details">`.
  */
@@ -42,6 +44,9 @@ export function MessageDetailPopover({
   const [tags, setTags] = useState<string[]>(initialTags);
   const [tagDraft, setTagDraft] = useState('');
   const [customTags, setCustomTags] = useState<string[]>([]);
+  // Freeze the base tag list captured when this popover opens so invalidating `/api/tags`
+  // after unchecking a unique tag never removes or shuffles chips in place.
+  const [frozenBase, setFrozenBase] = useState<string[] | null>(null);
   const timerRef = useRef<number | null>(null);
   const noteRef = useRef(note);
   noteRef.current = note;
@@ -55,24 +60,50 @@ export function MessageDetailPopover({
     { staleTimeMs: 30_000 }
   );
 
-  // Fixed display order for chips: global tags sorted by count/alpha + any local tags added
-  const orderedCatalog = useMemo(() => {
+  useEffect(() => {
+    setNote(initialNote);
+    setTags(initialTags);
+    setCustomTags([]);
+    setFrozenBase(null);
+  }, [entityKind, entityId]);
+
+  useEffect(() => {
+    if (frozenBase !== null || !allTags) return;
     const out: string[] = [];
     const seen = new Set<string>();
-    for (const row of allTags || []) {
+    for (const t of DEFAULT_TAGS) {
+      if (!seen.has(t)) {
+        seen.add(t);
+        out.push(t);
+      }
+    }
+    for (const row of allTags) {
       if (!seen.has(row.tag)) {
         seen.add(row.tag);
         out.push(row.tag);
       }
     }
-    for (const t of [...initialTags, ...customTags]) {
+    for (const t of initialTags) {
+      if (!seen.has(t)) {
+        seen.add(t);
+        out.push(t);
+      }
+    }
+    setFrozenBase(out);
+  }, [allTags, frozenBase, initialTags]);
+
+  const orderedCatalog = useMemo(() => {
+    const base = frozenBase ?? [...DEFAULT_TAGS, ...initialTags];
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const t of [...base, ...customTags]) {
       if (!seen.has(t)) {
         seen.add(t);
         out.push(t);
       }
     }
     return out;
-  }, [allTags, initialTags, customTags]);
+  }, [frozenBase, initialTags, customTags]);
 
   const commit = useCallback(
     async (nextNote: string, nextTags: string[]) => {
@@ -107,6 +138,14 @@ export function MessageDetailPopover({
     };
   }, [commit]);
 
+  const cancelPendingNoteTimer = () => {
+    if (timerRef.current) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+      dirtyNoteRef.current = false;
+    }
+  };
+
   const handleNoteChange = (val: string) => {
     setNote(val);
     dirtyNoteRef.current = true;
@@ -121,11 +160,7 @@ export function MessageDetailPopover({
   const toggleTag = (t: string) => {
     const next = tags.includes(t) ? tags.filter((x) => x !== t) : [...tags, t];
     setTags(next);
-    if (timerRef.current) {
-      window.clearTimeout(timerRef.current);
-      timerRef.current = null;
-      dirtyNoteRef.current = false;
-    }
+    cancelPendingNoteTimer();
     void commit(noteRef.current, next);
   };
 
@@ -139,6 +174,7 @@ export function MessageDetailPopover({
     if (!tags.includes(clean)) {
       const next = [...tags, clean];
       setTags(next);
+      cancelPendingNoteTimer();
       void commit(noteRef.current, next);
     }
   };
@@ -148,8 +184,9 @@ export function MessageDetailPopover({
       anchorRect={anchorRect}
       onClose={onClose}
       placement={placement}
+      reserveHeight={message ? 480 : undefined}
       ariaLabel="备注与标签"
-      width={308}
+      width={320}
     >
       <div style={{ display: 'flex', flexDirection: 'column', gap: '11px' }}>
         <label style={{ display: 'block' }}>
@@ -158,7 +195,7 @@ export function MessageDetailPopover({
           </span>
           <textarea
             class="fld"
-            rows={3}
+            rows={2}
             value={note}
             aria-label="备注"
             onInput={(e) => handleNoteChange(e.currentTarget.value)}
@@ -203,18 +240,13 @@ export function MessageDetailPopover({
         </div>
 
         {message && (
-          <details
-            class="msg-tech-details"
-            style={{ marginTop: '2px', paddingTop: '10px', borderTop: '1px solid var(--hair)' }}
-          >
+          <details class="msg-tech-details" style={{ marginTop: '3px' }}>
             <summary>消息详情</summary>
             <dl class="kv" style={{ marginTop: '10px' }}>
-              <dt>时间</dt>
-              <dd class="mono">{fmtFullDateTime(message.sent_ts)}</dd>
               <dt>发送人</dt>
               <dd>{message.sender_name || message.sender}</dd>
-              <dt>消息编号</dt>
-              <dd class="mono">{message.id}</dd>
+              <dt>时间</dt>
+              <dd class="mono">{fmtFullDateTime(message.sent_ts, { compactThisYear: true })}</dd>
               <dt>类型</dt>
               <dd>
                 {({
@@ -231,6 +263,8 @@ export function MessageDetailPopover({
                   10002: '系统提示',
                 } as Record<number, string>)[message.msg_type] || '消息'}
               </dd>
+              <dt>消息 ID</dt>
+              <dd class="mono">{message.id}</dd>
               <dt>协议类型</dt>
               <dd class="mono">
                 {message.msg_type}

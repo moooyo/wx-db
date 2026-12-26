@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { Bookmark, ReceiptText, Search, SlidersHorizontal, X } from 'lucide-preact';
+import { Bookmark, ListFilter, ReceiptText, Search, X } from 'lucide-preact';
 import {
   apiFetch,
   apiJson,
   apiPost,
   blobUrl,
+  currencySymbol,
   dayToLocalUnixStart,
+  fmtBytes,
   fmtDate,
+  fmtMinorMoney,
   fmtMonthLabel,
   loadRecentSearches,
   monthToUnixRange,
@@ -14,7 +17,6 @@ import {
   parseQueryInput,
   pushRecentSearch,
   qs,
-  removeRecentSearch,
 } from '../lib/api';
 import { getPageState, getSavedScroll, savePageState, saveScroll } from '../lib/pageMemory';
 import { queryClient, useQuery } from '../lib/query';
@@ -23,13 +25,16 @@ import type {
   ArticleHit,
   ArticleSearchResponse,
   DirectoryResponse,
+  DirectoryRoom,
   LedgerEntriesResponse,
+  LedgerEntry,
   LightboxMedia,
   MomentSearchResponse,
   RecentSearchEntry,
   SearchCountsResponse,
   SearchOverviewResponse,
   ShowToastFn,
+  StructuredFacets,
   TagCountRow,
   TransfersResponse,
   WebMomentRow,
@@ -46,7 +51,7 @@ import {
   SegmentedControl,
   type SegmentedItem,
 } from '../components/Motion';
-import { MonthBars, buildRecent12Months } from '../components/MonthBars';
+import { MonthBars, buildMonthRange } from '../components/MonthBars';
 import { SearchPreviewPane, type PreviewTarget } from './search/SearchPreviewPane';
 
 export interface SearchPageProps {
@@ -65,13 +70,33 @@ type SearchScope =
   | 'articles'
   | 'ledger';
 
+const ALL_KIND_KEYS = ['body', 'ocr', 'voice', 'forward', 'file'] as const;
+
 const KIND_LABELS: Record<string, string> = {
   body: '正文',
   ocr: '图片文字',
   voice: '语音',
   forward: '合并转发',
   file: '文件',
+  note: '备注',
 };
+
+function getRoomMemberCount(room: DirectoryRoom): number {
+  return (room as DirectoryRoom & { member_count?: number }).member_count ?? 0;
+}
+
+function fmtLedgerAmount(entry: LedgerEntry): string {
+  if (entry.amount?.minor != null) {
+    return fmtMinorMoney(
+      Math.abs(entry.amount.minor),
+      entry.amount.scale ?? 2,
+      entry.amount.currency || 'CNY'
+    );
+  }
+  const raw = entry.amount_formatted || '';
+  if (/^[¥$€£]|^HK\$/.test(raw)) return raw;
+  return `${currencySymbol(entry.amount?.currency || 'CNY')}${raw}`;
+}
 
 interface SavedState {
   q: string;
@@ -90,6 +115,7 @@ interface SavedState {
 export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const filterBtnRef = useRef<HTMLButtonElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
 
   const hasUrlParams = Boolean(
@@ -124,6 +150,13 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
     typeof window !== 'undefined' ? window.innerWidth <= 1180 : false
   );
   const [recentList, setRecentList] = useState<RecentSearchEntry[]>(loadRecentSearches);
+
+  const closeFilter = useCallback((restoreFocus = true) => {
+    setFilterOpen(false);
+    if (restoreFocus) {
+      filterBtnRef.current?.focus({ preventScroll: true });
+    }
+  }, []);
 
   // Sync URL query params when navigated from Chat ("在此会话中检索" / "检索 TA 的消息")
   useEffect(() => {
@@ -203,6 +236,23 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
       hasImage
   );
 
+  // Auto-focus search input on mount when landing in idle state
+  useEffect(() => {
+    if (!isActive) {
+      inputRef.current?.focus({ preventScroll: true });
+    }
+    // Intentionally run once on mount
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Domain visibility rules matching chat-only and sender filter scoping
+  const hasChatOnlyFilter = Boolean(room || kind || hasImage);
+  const hasSenderFilter = Boolean(sender);
+  const hideContacts = hasChatOnlyFilter || hasSenderFilter || Boolean(tag);
+  const hideMoments = hasChatOnlyFilter;
+  const hideArticles = hasChatOnlyFilter || hasSenderFilter;
+  const hideLedger = hasChatOnlyFilter || hasSenderFilter || Boolean(tag);
+
   // Record recent search when active text settles
   useEffect(() => {
     if (!parsed.q && !tag) return;
@@ -243,7 +293,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
       after: timeRange.after ?? undefined,
       before: timeRange.before ?? undefined,
       has_image: hasImage ? true : undefined,
-      relevance: relevance ? true : undefined,
+      relevance: relevance ? 'true' : 'false',
     }),
     [parsed, room, sender, kind, tag, timeRange, hasImage, relevance]
   );
@@ -270,13 +320,39 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
 
   // Fetch faceted message search whenever active (powers filter panel counts + message month bars)
   const msgFacetsUrl = isActive
-    ? `/api/search${qs({ ...commonParams, limit: scope === 'messages' ? 30 : 1, facets: true })}`
+    ? `/api/search${qs({ ...commonParams, limit: 1, facets: true })}`
     : null;
-  const { data: msgFacetsData } = useQuery<WebSearchResponse>(
+  const { data: msgFacetsData, isFetching: msgFacetsFetching } = useQuery<WebSearchResponse>(
     msgFacetsUrl,
     (signal) => apiJson<WebSearchResponse>(msgFacetsUrl!, { signal }),
     { staleTimeMs: 20_000, keepPreviousData: true }
   );
+
+  // Unfiltered base facets for current (q, exclude, tag) so filter rows stay frozen without jumping height
+  const hasBaseTextOrTag = Boolean(parsed.q || parsed.exclude.length > 0 || tag);
+  const baseFacetsUrl =
+    isActive && hasBaseTextOrTag
+      ? `/api/search${qs({
+          q: parsed.q || undefined,
+          exclude: parsed.exclude.length ? parsed.exclude.join(' ') : undefined,
+          tag: tag || undefined,
+          limit: 1,
+          facets: true,
+        })}`
+      : null;
+  const { data: baseFacetsData } = useQuery<WebSearchResponse>(
+    baseFacetsUrl,
+    (signal) => apiJson<WebSearchResponse>(baseFacetsUrl!, { signal }),
+    { staleTimeMs: 20_000, keepPreviousData: true }
+  );
+
+  // For filter-only sessions (empty q and no tag, e.g. "只搜这里"), freeze the first settled facets
+  const frozenFilterOnlyFacetsRef = useRef<StructuredFacets | null>(null);
+  if (!isActive || hasBaseTextOrTag) {
+    frozenFilterOnlyFacetsRef.current = null;
+  } else if (!frozenFilterOnlyFacetsRef.current && !msgFacetsFetching && msgFacetsData?.facets) {
+    frozenFilterOnlyFacetsRef.current = msgFacetsData.facets;
+  }
 
   // Scope-specific paginated queries
   const msgPageKey =
@@ -326,8 +402,8 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
   });
 
   const contactsUrl =
-    isActive && scope === 'contacts' && !tag
-      ? `/api/directory${qs({ q: parsed.q || '', room: room || undefined, limit: 60 })}`
+    isActive && scope === 'contacts' && !hideContacts
+      ? `/api/directory${qs({ q: parsed.q || '', limit: 60 })}`
       : null;
   const { data: contactsFull } = useQuery<DirectoryResponse>(
     contactsUrl,
@@ -336,7 +412,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
   );
 
   const momentsPageKey =
-    isActive && scope === 'moments'
+    isActive && scope === 'moments' && !hideMoments
       ? `/api/moments/search${qs({
           q: parsed.q || undefined,
           author: sender || undefined,
@@ -369,7 +445,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
   });
 
   const articlesPageKey =
-    isActive && scope === 'articles'
+    isActive && scope === 'articles' && !hideArticles
       ? `/api/articles/search${qs({
           q: parsed.q || undefined,
           tag: tag || undefined,
@@ -400,7 +476,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
   });
 
   const ledgerEntriesUrl =
-    isActive && scope === 'ledger' && !tag
+    isActive && scope === 'ledger' && !hideLedger
       ? `/api/ledger/entries${qs({
           q: parsed.q || undefined,
           after: timeRange.after ?? undefined,
@@ -415,7 +491,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
   );
 
   const transfersUrl =
-    isActive && scope === 'ledger' && !tag
+    isActive && scope === 'ledger' && !hideLedger
       ? `/api/transfers${qs({
           q: parsed.q || undefined,
           after: timeRange.after ?? undefined,
@@ -429,7 +505,20 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
     { staleTimeMs: 30_000, keepPreviousData: true }
   );
 
-  const counts: SearchCountsResponse = overview?.counts || {};
+  const rawCounts = overview?.counts;
+  const counts: SearchCountsResponse = useMemo(
+    () => ({
+      messages: rawCounts?.messages || 0,
+      contacts: hideContacts ? 0 : rawCounts?.contacts || 0,
+      images: rawCounts?.images || 0,
+      files: rawCounts?.files || 0,
+      moments: hideMoments ? 0 : rawCounts?.moments || 0,
+      articles: hideArticles ? 0 : rawCounts?.articles || 0,
+      ledger: hideLedger ? 0 : rawCounts?.ledger || 0,
+    }),
+    [rawCounts, hideContacts, hideMoments, hideArticles, hideLedger]
+  );
+
   const totalAll =
     (counts.messages || 0) +
     (counts.contacts || 0) +
@@ -456,10 +545,47 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
     [counts, totalAll]
   );
 
-  // Build MonthBars dataset for active scope (contacts -> all 0 thin bars!)
+  // Single consistent 12..24 month X-axis across all 8 scopes for the current query
+  const monthAxis = useMemo(() => {
+    const yms: string[] = [];
+    const collect = (m: Record<string, number> | undefined | null) => {
+      if (!m) return;
+      for (const [k, v] of Object.entries(m)) {
+        if (v > 0 && /^\d{4}-\d{2}$/.test(k)) yms.push(k);
+      }
+    };
+    collect(msgFacetsData?.facets?.month);
+    if (!hideMoments) collect(overview?.moments?.month_facets);
+    if (!hideArticles) collect(overview?.articles?.month_facets);
+    if (!hideLedger) collect(overview?.ledger?.month_facets);
+
+    const now = new Date();
+    const nowYm = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    if (yms.length === 0) {
+      return { earliestYm: null as string | null, endYm: nowYm };
+    }
+    yms.sort();
+    const earliestYm = yms[0];
+    const maxYm = yms[yms.length - 1];
+    const toTotal = (ym: string) => Number(ym.slice(0, 4)) * 12 + (Number(ym.slice(5, 7)) - 1);
+    const nowTotal = toTotal(nowYm);
+    const maxTotal = toTotal(maxYm);
+    const endYm = maxTotal > nowTotal || nowTotal - maxTotal >= 12 ? maxYm : nowYm;
+    return { earliestYm, endYm };
+  }, [
+    msgFacetsData?.facets?.month,
+    overview?.moments?.month_facets,
+    overview?.articles?.month_facets,
+    overview?.ledger?.month_facets,
+    hideMoments,
+    hideArticles,
+    hideLedger,
+  ]);
+
+  // Build MonthBars dataset for active scope using the shared (earliestYm, endYm) X-axis
   const monthBarsData = useMemo(() => {
     if (effectiveScope === 'contacts') {
-      return buildRecent12Months({});
+      return buildMonthRange({}, monthAxis.earliestYm, monthAxis.endYm);
     }
     const pick = (...maps: Array<Record<string, number> | undefined | null>) => {
       for (const m of maps) {
@@ -469,32 +595,67 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
     };
     let map: Record<string, number> = {};
     if (effectiveScope === 'moments') {
-      map = pick(momentsInfinite.firstPage?.month_facets, overview?.moments?.month_facets) || {};
+      map = hideMoments
+        ? {}
+        : pick(momentsInfinite.firstPage?.month_facets, overview?.moments?.month_facets) || {};
     } else if (effectiveScope === 'articles') {
-      const serverMap = pick(articlesInfinite.firstPage?.month_facets, overview?.articles?.month_facets);
-      if (serverMap) {
-        map = serverMap;
+      if (hideArticles) {
+        map = {};
       } else {
-        const hits = articlesInfinite.items.length ? articlesInfinite.items : overview?.articles?.hits || [];
-        const bucketed: Record<string, number> = {};
-        for (const a of hits) {
-          if (!a.published_ts) continue;
-          const d = new Date(a.published_ts * 1000);
-          const ym = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-          bucketed[ym] = (bucketed[ym] || 0) + 1;
+        const serverMap = pick(
+          articlesInfinite.firstPage?.month_facets,
+          overview?.articles?.month_facets
+        );
+        if (serverMap) {
+          map = serverMap;
+        } else {
+          const hits = articlesInfinite.items.length
+            ? articlesInfinite.items
+            : overview?.articles?.hits || [];
+          const bucketed: Record<string, number> = {};
+          for (const a of hits) {
+            if (!a.published_ts) continue;
+            const d = new Date(a.published_ts * 1000);
+            const ym = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+            bucketed[ym] = (bucketed[ym] || 0) + 1;
+          }
+          map = bucketed;
         }
-        map = bucketed;
       }
     } else if (effectiveScope === 'ledger') {
-      map = pick(overview?.ledger?.month_facets, ledgerEntriesFull?.month_facets) || {};
+      map = hideLedger
+        ? {}
+        : pick(overview?.ledger?.month_facets, ledgerEntriesFull?.month_facets) || {};
     } else if (effectiveScope === 'images' || effectiveScope === 'files') {
-      map = pick(msgInfinite.firstPage?.facets?.month, msgFacetsData?.facets?.month) || {};
+      map = msgInfinite.firstPage
+        ? msgInfinite.firstPage.facets?.month || {}
+        : msgFacetsData?.facets?.month || {};
     } else {
-      map = msgFacetsData?.facets?.month || {};
+      const msgMap = msgFacetsData?.facets?.month;
+      if (msgMap && Object.keys(msgMap).length > 0) {
+        map = msgMap;
+      } else if (effectiveScope === 'all') {
+        const merged: Record<string, number> = {};
+        const add = (src: Record<string, number> | undefined | null) => {
+          if (!src) return;
+          for (const [k, v] of Object.entries(src)) {
+            if (v > 0) merged[k] = (merged[k] || 0) + v;
+          }
+        };
+        if (!hideMoments) add(overview?.moments?.month_facets);
+        if (!hideArticles) add(overview?.articles?.month_facets);
+        if (!hideLedger) add(overview?.ledger?.month_facets);
+        map = merged;
+      }
     }
-    return buildRecent12Months(map);
+    return buildMonthRange(map, monthAxis.earliestYm, monthAxis.endYm);
   }, [
     effectiveScope,
+    monthAxis.earliestYm,
+    monthAxis.endYm,
+    hideMoments,
+    hideArticles,
+    hideLedger,
     momentsInfinite.firstPage?.month_facets,
     overview?.moments?.month_facets,
     articlesInfinite.firstPage?.month_facets,
@@ -503,22 +664,24 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
     overview?.articles?.hits,
     overview?.ledger?.month_facets,
     ledgerEntriesFull?.month_facets,
-    msgInfinite.firstPage?.facets?.month,
+    msgInfinite.firstPage,
     msgFacetsData?.facets?.month,
   ]);
 
   // Assemble currently visible results per section in strict top-to-bottom order
   const showSec = (k: SearchScope) => effectiveScope === 'all' || effectiveScope === k;
-  const peopleList = showSec('contacts')
-    ? (effectiveScope === 'contacts'
-        ? contactsFull?.people
-        : overview?.directory?.people?.slice(0, 3)) || []
-    : [];
-  const roomsList = showSec('contacts')
-    ? (effectiveScope === 'contacts'
-        ? contactsFull?.rooms
-        : overview?.directory?.rooms?.slice(0, 3)) || []
-    : [];
+  const peopleList =
+    !hideContacts && showSec('contacts')
+      ? (effectiveScope === 'contacts'
+          ? contactsFull?.people
+          : overview?.directory?.people?.slice(0, 3)) || []
+      : [];
+  const roomsList =
+    !hideContacts && showSec('contacts')
+      ? (effectiveScope === 'contacts'
+          ? contactsFull?.rooms
+          : overview?.directory?.rooms?.slice(0, 3)) || []
+      : [];
   const msgHits = showSec('messages')
     ? (effectiveScope === 'messages'
         ? msgInfinite.items
@@ -534,26 +697,52 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
         ? msgInfinite.items
         : overview?.files?.hits?.slice(0, 3)) || []
     : [];
-  const artHits = showSec('articles')
-    ? (effectiveScope === 'articles'
-        ? articlesInfinite.items
-        : overview?.articles?.hits?.slice(0, 3)) || []
-    : [];
-  const momHits = showSec('moments')
-    ? (effectiveScope === 'moments'
-        ? momentsInfinite.items
-        : overview?.moments?.hits?.slice(0, 3)) || []
-    : [];
-  const ledgerEntryHits = showSec('ledger')
-    ? (effectiveScope === 'ledger'
-        ? ledgerEntriesFull?.items
-        : overview?.ledger?.entries?.slice(0, 3)) || []
-    : [];
-  const transferHits = showSec('ledger')
-    ? (effectiveScope === 'ledger'
-        ? transfersFull?.items
-        : overview?.ledger?.transfers?.slice(0, 3)) || []
-    : [];
+  const artHits = useMemo(() => {
+    if (hideArticles || !showSec('articles')) return [];
+    const raw =
+      (effectiveScope === 'articles' ? articlesInfinite.items : overview?.articles?.hits) || [];
+    const ordered = relevance
+      ? raw
+      : raw.slice().sort((a, b) => (b.published_ts ?? 0) - (a.published_ts ?? 0));
+    return effectiveScope === 'articles' ? ordered : ordered.slice(0, 3);
+  }, [hideArticles, effectiveScope, articlesInfinite.items, overview?.articles?.hits, relevance]);
+  const momHits =
+    !hideMoments && showSec('moments')
+      ? (effectiveScope === 'moments'
+          ? momentsInfinite.items
+          : overview?.moments?.hits?.slice(0, 3)) || []
+      : [];
+  const ledgerEntryHits =
+    !hideLedger && showSec('ledger')
+      ? (effectiveScope === 'ledger'
+          ? ledgerEntriesFull?.items
+          : overview?.ledger?.entries?.slice(0, 3)) || []
+      : [];
+  const transferHits =
+    !hideLedger && showSec('ledger')
+      ? (effectiveScope === 'ledger'
+          ? transfersFull?.items
+          : overview?.ledger?.transfers?.slice(0, 3)) || []
+      : [];
+
+  // Room avatar lookup map passed to SearchPreviewPane for cross-room image refs
+  const roomAvatars = useMemo(() => {
+    const map: Record<string, string | null> = {};
+    const addHit = (h: WebSearchHit) => {
+      if (h.room_id && h.room_avatar) map[h.room_id] = h.room_avatar;
+    };
+    overview?.messages?.hits?.forEach(addHit);
+    overview?.images?.hits?.forEach(addHit);
+    overview?.files?.hits?.forEach(addHit);
+    msgInfinite.items.forEach(addHit);
+    overview?.directory?.rooms?.forEach((r) => {
+      if (r.room_id && r.avatar_sha256) map[r.room_id] = r.avatar_sha256;
+    });
+    contactsFull?.rooms?.forEach((r) => {
+      if (r.room_id && r.avatar_sha256) map[r.room_id] = r.avatar_sha256;
+    });
+    return map;
+  }, [overview, msgInfinite.items, contactsFull?.rooms]);
 
   // Flat navigable list for ArrowUp / ArrowDown & default preview selection
   const navItems: PreviewTarget[] = useMemo(() => {
@@ -650,6 +839,10 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
         const botSafe = sb.bottom - 16;
         if (eb.top < topSafe) sc.scrollTop -= topSafe - eb.top;
         else if (eb.bottom > botSafe) sc.scrollTop += eb.bottom - botSafe;
+        if (document.activeElement !== inputRef.current) {
+          const focusable = el.matches('button') ? el : el.querySelector<HTMLElement>('.hit');
+          focusable?.focus({ preventScroll: true });
+        }
       });
     },
     [navItems, effectivePreview]
@@ -657,10 +850,15 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
 
   // Sticky title cache so room/sender tokens stay human-readable even when combined filters return 0 hits
   const facetTitleCacheRef = useRef<Record<string, string>>({});
-  if (msgFacetsData?.facet_titles) {
-    Object.assign(facetTitleCacheRef.current, msgFacetsData.facet_titles);
-  }
-  const facetTitles = facetTitleCacheRef.current;
+  const facetTitles = useMemo(() => {
+    if (baseFacetsData?.facet_titles) {
+      Object.assign(facetTitleCacheRef.current, baseFacetsData.facet_titles);
+    }
+    if (msgFacetsData?.facet_titles) {
+      Object.assign(facetTitleCacheRef.current, msgFacetsData.facet_titles);
+    }
+    return { ...facetTitleCacheRef.current };
+  }, [baseFacetsData?.facet_titles, msgFacetsData?.facet_titles]);
   const tokens = useMemo(() => {
     const list: Array<{ key: string; label: string; remove: () => void }> = [];
     if (room) {
@@ -694,10 +892,20 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
       list.push({ key: 'img', label: '仅含图片', remove: () => setHasImage(false) });
     }
     if (fromDate) {
-      list.push({ key: 'from', label: `${fromDate}起`, remove: () => setFromDate('') });
+      const ts = dayToLocalUnixStart(fromDate);
+      list.push({
+        key: 'from',
+        label: `${ts != null ? fmtDate(ts) : fromDate}起`,
+        remove: () => setFromDate(''),
+      });
     }
     if (toDate) {
-      list.push({ key: 'to', label: `至${toDate}`, remove: () => setToDate('') });
+      const ts = dayToLocalUnixStart(toDate);
+      list.push({
+        key: 'to',
+        label: `至${ts != null ? fmtDate(ts) : toDate}`,
+        remove: () => setToDate(''),
+      });
     }
     return list;
   }, [room, sender, tag, kind, month, hasImage, fromDate, toDate, facetTitles]);
@@ -754,30 +962,51 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
     }
   };
 
-  // Build facet columns for the 4-col Filter Popover
+  // Build stable facet columns for the 4-col Filter Popover (keep zero-count rows in place with .nil)
   const facets = msgFacetsData?.facets;
+  const candidateFacets = hasBaseTextOrTag
+    ? baseFacetsData?.facets || facets
+    : frozenFilterOnlyFacetsRef.current || facets;
+
   const kindFacetList = useMemo(() => {
-    const m = facets?.kind || {};
-    return ['body', 'ocr', 'voice', 'forward', 'file'].map((k) => ({
+    const baseMap = candidateFacets?.kind || {};
+    const curMap = facets?.kind || {};
+    return ALL_KIND_KEYS.filter(
+      (k) => (baseMap[k] || 0) > 0 || (curMap[k] || 0) > 0 || kind === k
+    ).map((k) => ({
       key: k,
       label: KIND_LABELS[k],
-      count: m[k] || 0,
+      count: curMap[k] || 0,
     }));
-  }, [facets?.kind]);
+  }, [candidateFacets?.kind, facets?.kind, kind]);
 
   const roomFacetList = useMemo(() => {
-    return Object.entries(facets?.room || {})
-      .sort((a, b) => b[1] - a[1])
+    const baseMap = candidateFacets?.room || {};
+    const curMap = facets?.room || {};
+    const keys = Object.entries(baseMap)
+      .filter(([, c]) => c > 0)
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
       .slice(0, 6)
-      .map(([k, count]) => ({ key: k, label: facetTitles[k] || k, count }));
-  }, [facets?.room, facetTitles]);
+      .map(([k]) => k);
+    if (room && !keys.includes(room)) {
+      keys.push(room);
+    }
+    return keys.map((k) => ({ key: k, label: facetTitles[k] || k, count: curMap[k] || 0 }));
+  }, [candidateFacets?.room, facets?.room, facetTitles, room]);
 
   const senderFacetList = useMemo(() => {
-    return Object.entries(facets?.sender || {})
-      .sort((a, b) => b[1] - a[1])
+    const baseMap = candidateFacets?.sender || {};
+    const curMap = facets?.sender || {};
+    const keys = Object.entries(baseMap)
+      .filter(([, c]) => c > 0)
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
       .slice(0, 6)
-      .map(([k, count]) => ({ key: k, label: facetTitles[k] || k, count }));
-  }, [facets?.sender, facetTitles]);
+      .map(([k]) => k);
+    if (sender && !keys.includes(sender)) {
+      keys.push(sender);
+    }
+    return keys.map((k) => ({ key: k, label: facetTitles[k] || k, count: curMap[k] || 0 }));
+  }, [candidateFacets?.sender, facets?.sender, facetTitles, sender]);
 
   const isSelected = (id: string) => Boolean(effectivePreview && effectivePreview.id === id);
 
@@ -787,10 +1016,46 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
       class="wx solo"
       onKeyDown={(e) => {
         if (e.key === 'Escape') {
-          setFilterOpen(false);
-        } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+          if (filterOpen) {
+            e.preventDefault();
+            closeFilter(true);
+          }
+          return;
+        }
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
           e.preventDefault();
           inputRef.current?.focus();
+          return;
+        }
+        if (!isActive || filterOpen || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) {
+          return;
+        }
+        const target = e.target as HTMLElement | null;
+        if (
+          (target?.tagName === 'INPUT' && (target as HTMLInputElement).type === 'date') ||
+          target?.tagName === 'TEXTAREA' ||
+          target?.tagName === 'SELECT' ||
+          target?.isContentEditable ||
+          target?.closest('.fpanel')
+        ) {
+          return;
+        }
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          stepSelection(1);
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          stepSelection(-1);
+        } else if (e.key === 'Enter' && effectivePreview) {
+          const canOpenOnEnter =
+            target === inputRef.current ||
+            target === scrollRef.current ||
+            Boolean(target?.closest('.hit, .pic')) ||
+            !target?.closest('button, a, input, select, textarea');
+          if (canOpenOnEnter) {
+            e.preventDefault();
+            openTargetPage(effectivePreview);
+          }
         }
       }}
     >
@@ -813,34 +1078,25 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
                     </p>
                   ) : (
                     recentList.slice(0, 8).map((r, i) => (
-                      <div key={i} class="row svd" style={{ gap: 0 }}>
-                        <button
-                          type="button"
-                          class="fopt"
-                          onClick={() => {
-                            setQInput(r.q || '');
-                            setDebouncedQ(r.q || '');
-                            setRoom(r.filters?.room || null);
-                            setSender(r.filters?.sender || null);
-                            setKind(r.filters?.kind || null);
-                            setTag(r.filters?.tag || null);
-                            setMonth(r.filters?.month || null);
-                            setHasImage(Boolean(r.filters?.has_image));
-                          }}
-                        >
-                          <span class="truncate">
-                            {r.q || (r.filters?.tag ? `#${r.filters.tag}` : '筛选检索')}
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          class="icon-btn"
-                          aria-label="移除最近检索"
-                          onClick={() => setRecentList(removeRecentSearch(i))}
-                        >
-                          <X size={14} aria-hidden="true" />
-                        </button>
-                      </div>
+                      <button
+                        key={i}
+                        type="button"
+                        class="fopt"
+                        onClick={() => {
+                          setQInput(r.q || '');
+                          setDebouncedQ(r.q || '');
+                          setRoom(r.filters?.room || null);
+                          setSender(r.filters?.sender || null);
+                          setKind(r.filters?.kind || null);
+                          setTag(r.filters?.tag || null);
+                          setMonth(r.filters?.month || null);
+                          setHasImage(Boolean(r.filters?.has_image));
+                        }}
+                      >
+                        <span class="truncate">
+                          {r.q || (r.filters?.tag ? `#${r.filters.tag}` : '筛选检索')}
+                        </span>
+                      </button>
                     ))
                   )}
                 </section>
@@ -895,7 +1151,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
                           aria-label={`删除 ${s.name}`}
                           onClick={() => void handleDeleteSaved(s.id)}
                         >
-                          <X size={14} aria-hidden="true" />
+                          <X size={14} strokeWidth={1.6} aria-hidden="true" />
                         </button>
                       </div>
                     ))
@@ -922,9 +1178,8 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
                             setPreviewClosed(false);
                           }}
                         >
-                          <span style={{ opacity: 0.45, marginRight: '2px' }}>#</span>
-                          {t.tag}
-                          <span class="mono" style={{ opacity: 0.7, fontSize: '12px' }}>
+                          #{t.tag}
+                          <span class="mono" style={{ opacity: 0.8, fontSize: '12px' }}>
                             {t.count}
                           </span>
                         </button>
@@ -1029,6 +1284,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
                         {roomsList.map((r) => {
                           const navId = `r:${r.room_id}`;
                           const t: PreviewTarget = { kind: 'room', id: navId, room: r };
+                          const memberCount = getRoomMemberCount(r);
                           return (
                             <div
                               key={navId}
@@ -1064,7 +1320,13 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
                                     {r.title}
                                   </b>
                                   <span class="meta">
-                                    {r.kind === 'group' ? '群聊' : r.kind === 'biz' ? '公众号' : '会话'}
+                                    {r.kind === 'group'
+                                      ? memberCount > 0
+                                        ? `${memberCount} 人`
+                                        : '群聊'
+                                      : r.kind === 'biz'
+                                        ? '公众号'
+                                        : '会话'}
                                   </span>
                                 </span>
                               </button>
@@ -1164,7 +1426,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
                             </button>
                           );
                         })}
-                        {effectiveScope === 'all' && (counts.messages || 0) > 6 && (
+                        {effectiveScope === 'all' && (counts.messages || 0) > msgHits.length && (
                           <button
                             type="button"
                             class="txb go more"
@@ -1245,6 +1507,15 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
                           const ext = fname.includes('.')
                             ? (fname.split('.').pop() || 'FILE').slice(0, 4).toUpperCase()
                             : 'FILE';
+                          const subtitle = [
+                            h.sender_name,
+                            h.room_title,
+                            h.attachment?.size_bytes != null
+                              ? fmtBytes(h.attachment.size_bytes)
+                              : '',
+                          ]
+                            .filter(Boolean)
+                            .join('，');
                           return (
                             <button
                               key={navId}
@@ -1271,7 +1542,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
                                   </span>
                                 </span>
                                 <span class="meta truncate" style={{ display: 'block', marginTop: '2px' }}>
-                                  {h.sender_name}，{h.room_title}
+                                  {subtitle}
                                 </span>
                               </span>
                             </button>
@@ -1435,7 +1706,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
                               onDblClick={() => openTargetPage(t)}
                             >
                               <span class="avatar s40">
-                                <ReceiptText size={18} aria-hidden="true" />
+                                <ReceiptText size={18} strokeWidth={1.6} aria-hidden="true" />
                               </span>
                               <span style={{ minWidth: 0 }}>
                                 <span class="row">
@@ -1447,7 +1718,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
                                   </b>
                                   <span class="mono micro" style={{ flex: 'none' }}>
                                     {sign}
-                                    {e.amount_formatted}
+                                    {fmtLedgerAmount(e)}
                                   </span>
                                 </span>
                                 <span class="meta truncate" style={{ display: 'block', marginTop: '2px' }}>
@@ -1473,7 +1744,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
                               onDblClick={() => openTargetPage(t)}
                             >
                               <span class="avatar s40">
-                                <ReceiptText size={18} aria-hidden="true" />
+                                <ReceiptText size={18} strokeWidth={1.6} aria-hidden="true" />
                               </span>
                               <span style={{ minWidth: 0 }}>
                                 <span class="row">
@@ -1505,15 +1776,15 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
           {filterOpen && isActive && (
             <div
               class="veil"
-              style={{ zIndex: 11 }}
-              onClick={() => setFilterOpen(false)}
+              style={{ position: 'fixed', inset: 0, zIndex: 42 }}
+              onClick={() => closeFilter(true)}
             />
           )}
 
           {/* Floating Search Input + Scope Tabs + Filter Popover */}
-          <div class="fh wrap2">
+          <div class="fh wrap2" style={filterOpen && isActive ? { zIndex: 45 } : undefined}>
             <div class="cap gl sf">
-              <Search size={20} strokeWidth={1.7} aria-hidden="true" style={{ flex: 'none' }} />
+              <Search size={20} strokeWidth={1.6} aria-hidden="true" style={{ flex: 'none' }} />
               {tokens.map((tok) => (
                 <button
                   key={tok.key}
@@ -1526,7 +1797,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
                   }}
                 >
                   <span>{tok.label}</span>
-                  <X size={12} aria-hidden="true" />
+                  <X size={12} strokeWidth={1.6} aria-hidden="true" />
                 </button>
               ))}
               <input
@@ -1543,16 +1814,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
                   setPreviewClosed(false);
                 }}
                 onKeyDown={(e) => {
-                  if (e.key === 'ArrowDown') {
-                    e.preventDefault();
-                    stepSelection(1);
-                  } else if (e.key === 'ArrowUp') {
-                    e.preventDefault();
-                    stepSelection(-1);
-                  } else if (e.key === 'Enter' && effectivePreview) {
-                    e.preventDefault();
-                    openTargetPage(effectivePreview);
-                  } else if (e.key === 'Backspace' && !qInput && tokens.length > 0) {
+                  if (e.key === 'Backspace' && !qInput && tokens.length > 0) {
                     tokens[tokens.length - 1].remove();
                     setSelected(null);
                   }
@@ -1568,7 +1830,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
                     title="清空"
                     onClick={clearAll}
                   >
-                    <X size={16} aria-hidden="true" />
+                    <X size={16} strokeWidth={1.6} aria-hidden="true" />
                   </button>
                   <button
                     type="button"
@@ -1577,15 +1839,19 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
                     title="保存检索"
                     onClick={() => void handleSaveSearch()}
                   >
-                    <Bookmark size={17} aria-hidden="true" />
+                    <Bookmark size={17} strokeWidth={1.6} aria-hidden="true" />
                   </button>
                   <button
+                    ref={filterBtnRef}
                     type="button"
                     class={`btn ${filterOpen ? 'btn-jade' : 'btn-ghost'}`}
                     aria-expanded={filterOpen}
-                    onClick={() => setFilterOpen((v) => !v)}
+                    onClick={() => {
+                      if (filterOpen) closeFilter(true);
+                      else setFilterOpen(true);
+                    }}
                   >
-                    <SlidersHorizontal size={15} aria-hidden="true" />
+                    <ListFilter size={15} strokeWidth={1.6} aria-hidden="true" />
                     <span>筛选</span>
                   </button>
                 </>
@@ -1617,145 +1883,157 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
                 aria-label="筛选"
                 style={{ transformOrigin: 'right top' }}
               >
-                  <div class="fcols">
-                    <section>
-                      <h3>类型</h3>
-                      {kindFacetList
-                        .filter((it) => it.count > 0 || kind === it.key)
-                        .map((it) => {
-                          const on = kind === it.key;
-                          return (
-                            <button
-                              key={it.key}
-                              type="button"
-                              class={`fopt ${on ? 'on' : ''}`}
-                              aria-pressed={on}
-                              onClick={() => {
-                                setKind(on ? null : it.key);
-                                setSelected(null);
-                              }}
-                            >
-                              <span class="truncate">{it.label}</span>
-                              <em>{it.count}</em>
-                            </button>
-                          );
-                        })}
-                    </section>
+                <div class="fcols">
+                  <section>
+                    <h3>类型</h3>
+                    {kindFacetList.length === 0 ? (
+                      <p class="micro" style={{ padding: '6px 10px' }}>
+                        暂无类型
+                      </p>
+                    ) : (
+                      kindFacetList.map((it) => {
+                        const on = kind === it.key;
+                        const nil = it.count === 0 && !on;
+                        return (
+                          <button
+                            key={it.key}
+                            type="button"
+                            class={`fopt ${on ? 'on' : ''} ${nil ? 'nil' : ''}`.trim()}
+                            aria-pressed={on}
+                            onClick={() => {
+                              setKind(on ? null : it.key);
+                              setSelected(null);
+                            }}
+                          >
+                            <span class="truncate">{it.label}</span>
+                            <em>{it.count}</em>
+                          </button>
+                        );
+                      })
+                    )}
+                  </section>
 
-                    <section>
-                      <h3>会话</h3>
-                      {roomFacetList.length === 0 ? (
-                        <p class="micro" style={{ padding: '6px 10px' }}>
-                          暂无会话
-                        </p>
-                      ) : (
-                        roomFacetList.map((it) => {
-                          const on = room === it.key;
-                          return (
-                            <button
-                              key={it.key}
-                              type="button"
-                              class={`fopt ${on ? 'on' : ''}`}
-                              aria-pressed={on}
-                              onClick={() => {
-                                setRoom(on ? null : it.key);
-                                setSelected(null);
-                              }}
-                            >
-                              <span class="truncate">{it.label}</span>
-                              <em>{it.count}</em>
-                            </button>
-                          );
-                        })
-                      )}
-                    </section>
+                  <section>
+                    <h3>会话</h3>
+                    {roomFacetList.length === 0 ? (
+                      <p class="micro" style={{ padding: '6px 10px' }}>
+                        暂无会话
+                      </p>
+                    ) : (
+                      roomFacetList.map((it) => {
+                        const on = room === it.key;
+                        const nil = it.count === 0 && !on;
+                        return (
+                          <button
+                            key={it.key}
+                            type="button"
+                            class={`fopt ${on ? 'on' : ''} ${nil ? 'nil' : ''}`.trim()}
+                            aria-pressed={on}
+                            onClick={() => {
+                              setRoom(on ? null : it.key);
+                              setSelected(null);
+                            }}
+                          >
+                            <span class="truncate">{it.label}</span>
+                            <em>{it.count}</em>
+                          </button>
+                        );
+                      })
+                    )}
+                  </section>
 
-                    <section>
-                      <h3>发送人</h3>
-                      {senderFacetList.length === 0 ? (
-                        <p class="micro" style={{ padding: '6px 10px' }}>
-                          暂无发送人
-                        </p>
-                      ) : (
-                        senderFacetList.map((it) => {
-                          const on = sender === it.key;
-                          return (
-                            <button
-                              key={it.key}
-                              type="button"
-                              class={`fopt ${on ? 'on' : ''}`}
-                              aria-pressed={on}
-                              onClick={() => {
-                                setSender(on ? null : it.key);
-                                setSelected(null);
-                              }}
-                            >
-                              <span class="truncate">{it.label}</span>
-                              <em>{it.count}</em>
-                            </button>
-                          );
-                        })
-                      )}
-                    </section>
+                  <section>
+                    <h3>发送人</h3>
+                    {senderFacetList.length === 0 ? (
+                      <p class="micro" style={{ padding: '6px 10px' }}>
+                        暂无发送人
+                      </p>
+                    ) : (
+                      senderFacetList.map((it) => {
+                        const on = sender === it.key;
+                        const nil = it.count === 0 && !on;
+                        return (
+                          <button
+                            key={it.key}
+                            type="button"
+                            class={`fopt ${on ? 'on' : ''} ${nil ? 'nil' : ''}`.trim()}
+                            aria-pressed={on}
+                            onClick={() => {
+                              setSender(on ? null : it.key);
+                              setSelected(null);
+                            }}
+                          >
+                            <span class="truncate">{it.label}</span>
+                            <em>{it.count}</em>
+                          </button>
+                        );
+                      })
+                    )}
+                  </section>
 
-                    <section>
-                      <h3>日期</h3>
-                      <label style={{ display: 'block', padding: '2px 10px' }}>
-                        <span class="micro">从</span>
-                        <input
-                          class="fld"
-                          type="date"
-                          value={fromDate}
-                          style={{ padding: '7px 10px' }}
-                          onInput={(e) => {
-                            setFromDate(e.currentTarget.value);
-                            setMonth(null);
-                            setSelected(null);
-                          }}
-                        />
-                      </label>
-                      <label style={{ display: 'block', padding: '8px 10px 2px' }}>
-                        <span class="micro">到</span>
-                        <input
-                          class="fld"
-                          type="date"
-                          value={toDate}
-                          style={{ padding: '7px 10px' }}
-                          onInput={(e) => {
-                            setToDate(e.currentTarget.value);
-                            setMonth(null);
-                            setSelected(null);
-                          }}
-                        />
-                      </label>
-                      <button
-                        type="button"
-                        class="row bare"
-                        role="switch"
-                        aria-checked={hasImage}
-                        style={{
-                          width: '100%',
-                          justifyContent: 'space-between',
-                          marginTop: '10px',
-                          padding: '8px 10px',
-                        }}
-                        onClick={() => {
-                          setHasImage((v) => !v);
+                  <section>
+                    <h3>日期</h3>
+                    <label style={{ display: 'block', padding: '2px 10px' }}>
+                      <span class="micro" style={{ display: 'block', marginBottom: '3px' }}>
+                        从
+                      </span>
+                      <input
+                        class="fld"
+                        type="date"
+                        value={fromDate}
+                        style={{ padding: '7px 10px' }}
+                        onInput={(e) => {
+                          setFromDate(e.currentTarget.value);
+                          setMonth(null);
                           setSelected(null);
                         }}
-                      >
-                        <span style={{ fontSize: '13.5px', color: 'var(--ink)' }}>仅含图片</span>
-                        <span class="switch-pill" aria-checked={hasImage} />
-                      </button>
-                    </section>
-                  </div>
+                      />
+                    </label>
+                    <label style={{ display: 'block', padding: '8px 10px 2px' }}>
+                      <span class="micro" style={{ display: 'block', marginBottom: '3px' }}>
+                        到
+                      </span>
+                      <input
+                        class="fld"
+                        type="date"
+                        value={toDate}
+                        style={{ padding: '7px 10px' }}
+                        onInput={(e) => {
+                          setToDate(e.currentTarget.value);
+                          setMonth(null);
+                          setSelected(null);
+                        }}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      class="row bare"
+                      role="switch"
+                      aria-checked={hasImage}
+                      style={{
+                        width: '100%',
+                        justifyContent: 'space-between',
+                        marginTop: '10px',
+                        padding: '8px 10px',
+                      }}
+                      onClick={() => {
+                        setHasImage((v) => !v);
+                        setSelected(null);
+                      }}
+                    >
+                      <span style={{ fontSize: '13.5px', color: 'var(--ink)' }}>仅含图片</span>
+                      <span class="switch-pill" aria-checked={hasImage} />
+                    </button>
+                  </section>
                 </div>
+              </div>
             )}
           </div>
         </main>
 
         <SearchPreviewPane
           target={effectivePreview}
+          roomAvatars={roomAvatars}
           onClose={() => {
             setPreviewClosed(true);
             setSelected(null);

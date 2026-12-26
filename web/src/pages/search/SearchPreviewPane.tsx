@@ -1,18 +1,23 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { X } from 'lucide-preact';
 import {
   apiJson,
   blobUrl,
+  currencySymbol,
   fmtDate,
+  fmtDuration,
   fmtFullDateTime,
+  fmtMinorMoney,
   fmtMonthKey,
   fmtMonthLabel,
   fmtTime,
+  isPlayableVideo,
   navigate,
   parseJsonSafe,
   qs,
+  stripLinkCardPrefix,
 } from '../../lib/api';
-import { useQuery } from '../../lib/query';
+import { queryClient, useQuery } from '../../lib/query';
 import type {
   ArticleDetailResponse,
   ArticleHit,
@@ -23,6 +28,8 @@ import type {
   LedgerEntry,
   LightboxMedia,
   RoomMemberRow,
+  RoomSummary,
+  RoomsPageResponse,
   WebMessageRow,
   WebMomentMediaItem,
   WebMomentRow,
@@ -45,6 +52,143 @@ export interface SearchPreviewPaneProps {
   target: PreviewTarget | null;
   onClose: () => void;
   onOpenLightbox: (media: LightboxMedia) => void;
+  roomAvatars?: Record<string, string | null>;
+}
+
+function getRoomMemberCount(room: DirectoryRoom): number {
+  return (room as DirectoryRoom & { member_count?: number }).member_count ?? 0;
+}
+
+function fmtLedgerAmount(entry: LedgerEntry): string {
+  if (entry.amount?.minor != null) {
+    return fmtMinorMoney(
+      Math.abs(entry.amount.minor),
+      entry.amount.scale ?? 2,
+      entry.amount.currency || 'CNY'
+    );
+  }
+  const raw = entry.amount_formatted || '';
+  if (/^[¥$€£]|^HK\$/.test(raw)) return raw;
+  return `${currencySymbol(entry.amount?.currency || 'CNY')}${raw}`;
+}
+
+function isSystemMessage(m: WebMessageRow): boolean {
+  return m.msg_type === 10000 || m.msg_type === 10002 || m.rich?.kind === 'system';
+}
+
+function getSystemMessageText(m: WebMessageRow): string {
+  return ((m.rich?.kind === 'system' ? m.rich.text : m.text) || '').trim();
+}
+
+/** Format a readable single-bubble summary for non-text messages inside the context thread. */
+function formatContextBubbleText(m: WebMessageRow): string {
+  const rich = m.rich;
+  const trimmedText = (m.text || '').trim();
+
+  if (rich?.kind === 'transfer' || (m.msg_type === 49 && m.sub_type === 2000)) {
+    const detail =
+      rich?.kind === 'transfer'
+        ? [rich.amount, rich.memo].filter(Boolean).join(' ')
+        : '';
+    return detail ? `[转账] ${detail}` : trimmedText || '[转账]';
+  }
+  if (
+    rich?.kind === 'red_packet' ||
+    (m.msg_type === 49 && (m.sub_type === 2001 || m.sub_type === 2003))
+  ) {
+    const isSplit = rich?.kind === 'red_packet' && rich.is_group_split;
+    const label = isSplit ? '群收款' : '红包';
+    const wish = rich?.kind === 'red_packet' ? rich.wish?.trim() : '';
+    return wish ? `[${label}] ${wish}` : trimmedText || `[${label}]`;
+  }
+  if (
+    rich?.kind === 'location' ||
+    m.msg_type === 48 ||
+    (m.msg_type === 49 && m.sub_type === 17)
+  ) {
+    const loc = rich?.kind === 'location' ? (rich.poi || rich.label || '').trim() : '';
+    return loc ? `[位置] ${loc}` : trimmedText || '[位置]';
+  }
+  if (
+    rich?.kind === 'contact_card' ||
+    m.msg_type === 42 ||
+    m.msg_type === 66 ||
+    m.msg_type === 67
+  ) {
+    const nick = rich?.kind === 'contact_card' ? rich.nickname.trim() : '';
+    return nick ? `[名片] ${nick}` : trimmedText || '[名片]';
+  }
+  if (rich?.kind === 'voip_call' || m.msg_type === 50) {
+    const vt = rich?.kind === 'voip_call' ? rich.text.trim() : '';
+    return vt ? `[通话] ${vt}` : trimmedText || '[通话]';
+  }
+  if (
+    rich?.kind === 'channels' ||
+    (m.msg_type === 49 && (m.sub_type === 51 || m.sub_type === 63))
+  ) {
+    const ct = rich?.kind === 'channels' ? (rich.title || rich.author || '').trim() : '';
+    return ct ? `[视频号] ${ct}` : trimmedText || '[视频号]';
+  }
+  if (
+    rich?.kind === 'mini_program' ||
+    (m.msg_type === 49 && (m.sub_type === 33 || m.sub_type === 36))
+  ) {
+    const mt = rich?.kind === 'mini_program' ? (rich.title || rich.app_name || '').trim() : '';
+    return mt ? `[小程序] ${mt}` : trimmedText || '[小程序]';
+  }
+  if (rich?.kind === 'music' || (m.msg_type === 49 && m.sub_type === 3)) {
+    const mu =
+      rich?.kind === 'music' ? [rich.title, rich.artist].filter(Boolean).join(' - ') : '';
+    return mu ? `[音乐] ${mu}` : trimmedText || '[音乐]';
+  }
+  if (rich?.kind === 'announcement' || (m.msg_type === 49 && m.sub_type === 87)) {
+    const ann = rich?.kind === 'announcement' ? rich.text.trim() : '';
+    return ann ? `[群公告] ${ann}` : trimmedText || '[群公告]';
+  }
+  if (rich?.kind === 'gift' || (m.msg_type === 49 && m.sub_type === 124)) {
+    const gt = rich?.kind === 'gift' ? rich.title.trim() : '';
+    return gt ? `[微信礼物] ${gt}` : trimmedText || '[微信礼物]';
+  }
+  if (rich?.kind === 'sticker' || m.sticker_sha256 || m.msg_type === 47) {
+    const cap = rich?.kind === 'sticker' ? rich.caption?.trim() : '';
+    return cap ? `[表情] ${cap}` : '[表情]';
+  }
+  if (m.forwarded_json || (m.msg_type === 49 && m.sub_type === 19)) {
+    const title = trimmedText.replace(/^\[(?:聊天记录|合并转发)\]\s*/, '');
+    return title ? `[合并转发] ${title}` : '[合并转发]';
+  }
+  if (m.articles && m.articles.length > 0) {
+    const title = (m.articles[0]?.title || '').trim();
+    return title ? `[链接] ${title}` : '[链接]';
+  }
+  if (
+    rich?.kind === 'link_card' ||
+    (m.msg_type === 49 && [4, 5, 24, 44, 53, 68, 92, 135].includes(m.sub_type))
+  ) {
+    const title = (rich?.kind === 'link_card' ? rich.title : stripLinkCardPrefix(trimmedText)).trim();
+    return title ? `[链接] ${title}` : '[链接]';
+  }
+
+  const atts = m.attachments || [];
+  const fileAtt = atts.find((a) => a.role === 'file');
+  if (fileAtt || (m.msg_type === 49 && m.sub_type === 6)) {
+    const fname = (fileAtt?.filename || trimmedText.replace(/^\[文件\]\s*/, '')).trim();
+    return fname ? `[文件] ${fname}` : '[文件]';
+  }
+  const voiceAtt = atts.find((a) => a.role === 'voice');
+  if (voiceAtt || m.msg_type === 34) {
+    const vtext = voiceAtt?.transcript_text?.trim();
+    const dur = voiceAtt?.duration_ms ? fmtDuration(voiceAtt.duration_ms) : '';
+    return vtext ? `[语音] ${vtext}` : dur ? `[语音] ${dur}` : '[语音]';
+  }
+  if (m.msg_type === 3 || atts.some((a) => a.role === 'image')) {
+    return trimmedText || '[图片]';
+  }
+  if (m.msg_type === 43 || m.msg_type === 62 || atts.some((a) => a.role === 'video')) {
+    return trimmedText || '[视频]';
+  }
+
+  return trimmedText || '[消息]';
 }
 
 function extractArticleParagraphs(safeHtml: string | null | undefined): string[] {
@@ -54,7 +198,7 @@ function extractArticleParagraphs(safeHtml: string | null | undefined): string[]
     const paras: string[] = [];
     doc.querySelectorAll('p').forEach((p) => {
       const t = (p.textContent || '').trim();
-      if (t && paras.length < 5) paras.push(t);
+      if (t && paras.length < 3) paras.push(t);
     });
     return paras;
   } catch {
@@ -66,67 +210,246 @@ export function SearchPreviewPane({
   target,
   onClose,
   onOpenLightbox,
+  roomAvatars,
 }: SearchPreviewPaneProps) {
   const scrRef = useRef<HTMLDivElement>(null);
   const [ctxRows, setCtxRows] = useState<WebMessageRow[] | null>(null);
+  const [ctxSettledMsgId, setCtxSettledMsgId] = useState<number | null>(null);
   const [ctxLoadingMore, setCtxLoadingMore] = useState(false);
   const [ctxHasOlder, setCtxHasOlder] = useState(true);
   const [ctxHasNewer, setCtxHasNewer] = useState(true);
-  const scrolledTargetRef = useRef<string | null>(null);
+  const ctxRowsRef = useRef<WebMessageRow[] | null>(null);
+  ctxRowsRef.current = ctxRows;
+  const scrolledKeyRef = useRef<string | null>(null);
 
   const isMsgOrImg = target?.kind === 'msg' || target?.kind === 'img';
   const msgHit = isMsgOrImg ? target.hit : null;
   const imgSha = target?.kind === 'img' ? target.sha : null;
 
-  // Fetch ±20 message context window for msg/img preview
+  // Additional detail queries for specific target kinds (declared before early return)
+  const { data: blobRefs } = useQuery<BlobRefItem[]>(
+    imgSha ? `/api/blobs/${encodeURIComponent(imgSha)}/refs` : null,
+    (signal) => apiJson<BlobRefItem[]>(`/api/blobs/${encodeURIComponent(imgSha!)}/refs`, { signal }),
+    { staleTimeMs: 60_000 }
+  );
+
+  const otherImageRefs = useMemo(
+    () =>
+      target?.kind === 'img' && blobRefs
+        ? blobRefs.filter((r) => r.kind === 'message' && r.id !== target.hit.id && r.room_id)
+        : [],
+    [target, blobRefs]
+  );
+
+  const hasMissingRefAvatar = useMemo(
+    () =>
+      otherImageRefs.some((rf) => {
+        const inlineAvatar = (rf as BlobRefItem & { room_avatar?: string | null }).room_avatar;
+        if (inlineAvatar) return false;
+        return Boolean(rf.room_id && !(roomAvatars && rf.room_id in roomAvatars));
+      }),
+    [otherImageRefs, roomAvatars]
+  );
+
+  const { data: roomsForAvatars } = useQuery<RoomsPageResponse>(
+    hasMissingRefAvatar ? '/api/rooms?limit=200' : null,
+    (signal) => apiJson<RoomsPageResponse>('/api/rooms?limit=200', { signal }),
+    { staleTimeMs: 300_000 }
+  );
+
+  const resolvedRoomAvatars = useMemo(() => {
+    const map: Record<string, string | null> = { ...(roomAvatars || {}) };
+    if (roomsForAvatars?.items) {
+      for (const r of roomsForAvatars.items) {
+        if (r.avatar_sha256) map[r.room_id] = r.avatar_sha256;
+      }
+    }
+    return map;
+  }, [roomAvatars, roomsForAvatars]);
+
+  const { data: personProfile } = useQuery<ContactProfile>(
+    target?.kind === 'person'
+      ? `/api/contacts/${encodeURIComponent(target.person.handle)}/profile`
+      : null,
+    (signal) =>
+      apiJson<ContactProfile>(
+        `/api/contacts/${encodeURIComponent(target!.kind === 'person' ? target!.person.handle : '')}/profile`,
+        { signal }
+      ),
+    { staleTimeMs: 60_000 }
+  );
+
+  const { data: roomMembers } = useQuery<RoomMemberRow[]>(
+    target?.kind === 'room' && target.room.kind === 'group'
+      ? `/api/rooms/${encodeURIComponent(target.room.room_id)}/members`
+      : null,
+    (signal) =>
+      apiJson<RoomMemberRow[]>(
+        `/api/rooms/${encodeURIComponent(target!.kind === 'room' ? target!.room.room_id : '')}/members`,
+        { signal }
+      ),
+    { staleTimeMs: 60_000 }
+  );
+
+  const roomIdForSummary = target?.kind === 'room' ? target.room.room_id : null;
+  const { data: roomSummaryResp, loading: roomSummaryLoading } = useQuery<RoomsPageResponse>(
+    roomIdForSummary ? `/api/rooms${qs({ q: roomIdForSummary, limit: 20 })}` : null,
+    (signal) =>
+      apiJson<RoomsPageResponse>(`/api/rooms${qs({ q: roomIdForSummary!, limit: 20 })}`, {
+        signal,
+      }),
+    { staleTimeMs: 60_000 }
+  );
+
+  const roomSummary: RoomSummary | null = useMemo(() => {
+    if (!roomIdForSummary || !roomSummaryResp?.items) return null;
+    return roomSummaryResp.items.find((r) => r.room_id === roomIdForSummary) || null;
+  }, [roomIdForSummary, roomSummaryResp]);
+
+  const needRoomContactProfile = Boolean(
+    target?.kind === 'room' &&
+      target.room.kind !== 'group' &&
+      !roomSummaryLoading &&
+      !roomSummary?.first_ts
+  );
+
+  const { data: roomContactProfile, loading: roomContactLoading } = useQuery<ContactProfile>(
+    needRoomContactProfile
+      ? `/api/contacts/${encodeURIComponent(target!.kind === 'room' ? target!.room.room_id : '')}/profile`
+      : null,
+    (signal) =>
+      apiJson<ContactProfile>(
+        `/api/contacts/${encodeURIComponent(target!.kind === 'room' ? target!.room.room_id : '')}/profile`,
+        { signal }
+      ),
+    { staleTimeMs: 60_000 }
+  );
+
+  const { data: artDetail } = useQuery<ArticleDetailResponse>(
+    target?.kind === 'art' ? `/api/articles/${target.art.id}` : null,
+    (signal) =>
+      apiJson<ArticleDetailResponse>(
+        `/api/articles/${target!.kind === 'art' ? target!.art.id : 0}`,
+        { signal }
+      ),
+    { staleTimeMs: 60_000 }
+  );
+
+  // Fetch +/-20 message context window for msg/img preview without flashing empty state
   useEffect(() => {
     if (!msgHit) {
       setCtxRows(null);
+      setCtxSettledMsgId(null);
+      scrolledKeyRef.current = null;
       return;
     }
+    const curRows = ctxRowsRef.current;
+    const hitIdx =
+      curRows && curRows.length > 0 && curRows[0].room_id === msgHit.room_id
+        ? curRows.findIndex((r) => r.id === msgHit.id)
+        : -1;
+
+    // Fast path: same room and target message already present in loaded context window
+    if (hitIdx >= 0) {
+      setCtxSettledMsgId(msgHit.id);
+      if (hitIdx >= 4 && hitIdx <= curRows!.length - 5) {
+        return;
+      }
+    }
+
+    const ctxUrl = `/api/messages/${msgHit.id}/context?before=20&after=20`;
+    const applyCtxRows = (rows: WebMessageRow[]) => {
+      const prev = ctxRowsRef.current;
+      const sameWindow =
+        prev &&
+        prev.length === rows.length &&
+        (rows.length === 0 ||
+          (prev[0]?.id === rows[0]?.id && prev[prev.length - 1]?.id === rows[rows.length - 1]?.id));
+      if (!sameWindow) {
+        scrolledKeyRef.current = null;
+        setCtxRows(rows);
+      }
+      setCtxHasOlder(true);
+      setCtxHasNewer(true);
+      setCtxSettledMsgId(msgHit.id);
+    };
+
+    const cached = queryClient.get<WebMessageRow[]>(ctxUrl, 60_000);
+    if (cached) {
+      applyCtxRows(Array.isArray(cached) ? cached : []);
+      return;
+    }
+
     let alive = true;
-    setCtxRows(null);
-    setCtxHasOlder(true);
-    setCtxHasNewer(true);
-    scrolledTargetRef.current = null;
-    apiJson<WebMessageRow[]>(`/api/messages/${msgHit.id}/context?before=20&after=20`)
+    const ctrl = new AbortController();
+    queryClient
+      .fetch<WebMessageRow[]>(
+        ctxUrl,
+        (signal) => apiJson<WebMessageRow[]>(ctxUrl, { signal }),
+        { staleTimeMs: 60_000, signal: ctrl.signal }
+      )
       .then((rows) => {
         if (!alive) return;
-        const arr = Array.isArray(rows) ? rows : [];
-        setCtxRows(arr);
+        applyCtxRows(Array.isArray(rows) ? rows : []);
       })
       .catch(() => {
-        if (alive) setCtxRows([]);
+        if (!alive) return;
+        if (hitIdx < 0) {
+          scrolledKeyRef.current = null;
+          setCtxRows([]);
+        }
+        setCtxSettledMsgId(msgHit.id);
       });
     return () => {
       alive = false;
+      ctrl.abort();
     };
-  }, [msgHit?.id]);
+  }, [msgHit?.id, msgHit?.room_id]);
 
-  // Center the highlighted message inside the preview scroll container once loaded
+  const hasTargetInCtx = Boolean(
+    msgHit && ctxRows && ctxRows.some((r) => r.id === msgHit.id)
+  );
+  const scrollKey = target
+    ? isMsgOrImg
+      ? `${target.id}:${otherImageRefs.length}`
+      : target.id
+    : null;
+
+  // Keep the highlighted message anchored ~96px from top once its context (and any cross-room refs) load
   useLayoutEffect(() => {
     const sc = scrRef.current;
-    if (!sc || !target) return;
-    if (scrolledTargetRef.current === target.id) return;
+    if (!sc || !target || !scrollKey) return;
+    if (scrolledKeyRef.current === scrollKey) return;
     if (isMsgOrImg) {
       if (!ctxRows) return;
+      if (!hasTargetInCtx && ctxSettledMsgId !== target.hit.id) return;
       const el = sc.querySelector<HTMLElement>('.cx.on');
-      scrolledTargetRef.current = target.id;
+      scrolledKeyRef.current = scrollKey;
       if (el) {
-        sc.scrollTop = 0;
-        sc.scrollTop = el.getBoundingClientRect().top - sc.getBoundingClientRect().top - 96;
+        const nextTop =
+          sc.scrollTop + (el.getBoundingClientRect().top - sc.getBoundingClientRect().top - 96);
+        sc.scrollTop = Math.max(0, nextTop);
       } else {
         sc.scrollTop = 0;
       }
     } else {
-      scrolledTargetRef.current = target.id;
+      scrolledKeyRef.current = scrollKey;
       sc.scrollTop = 0;
     }
-  }, [target?.id, isMsgOrImg, ctxRows]);
+  }, [
+    scrollKey,
+    isMsgOrImg,
+    ctxRows,
+    hasTargetInCtx,
+    ctxSettledMsgId,
+    msgHit?.id,
+    otherImageRefs.length,
+  ]);
 
   const loadMoreContext = useCallback(
     async (dir: 'older' | 'newer') => {
       if (!msgHit || !ctxRows || ctxRows.length === 0 || ctxLoadingMore) return;
+      if (ctxRows[0].room_id !== msgHit.room_id) return;
       if (dir === 'older' && !ctxHasOlder) return;
       if (dir === 'newer' && !ctxHasNewer) return;
       setCtxLoadingMore(true);
@@ -174,47 +497,6 @@ export function SearchPreviewPane({
     }
   };
 
-  // Additional detail queries for specific target kinds
-  const { data: blobRefs } = useQuery<BlobRefItem[]>(
-    imgSha ? `/api/blobs/${encodeURIComponent(imgSha)}/refs` : null,
-    (signal) => apiJson<BlobRefItem[]>(`/api/blobs/${encodeURIComponent(imgSha!)}/refs`, { signal }),
-    { staleTimeMs: 60_000 }
-  );
-
-  const { data: personProfile } = useQuery<ContactProfile>(
-    target?.kind === 'person'
-      ? `/api/contacts/${encodeURIComponent(target.person.handle)}/profile`
-      : null,
-    (signal) =>
-      apiJson<ContactProfile>(
-        `/api/contacts/${encodeURIComponent(target!.kind === 'person' ? target!.person.handle : '')}/profile`,
-        { signal }
-      ),
-    { staleTimeMs: 60_000 }
-  );
-
-  const { data: roomMembers } = useQuery<RoomMemberRow[]>(
-    target?.kind === 'room' && target.room.kind === 'group'
-      ? `/api/rooms/${encodeURIComponent(target.room.room_id)}/members`
-      : null,
-    (signal) =>
-      apiJson<RoomMemberRow[]>(
-        `/api/rooms/${encodeURIComponent(target!.kind === 'room' ? target!.room.room_id : '')}/members`,
-        { signal }
-      ),
-    { staleTimeMs: 60_000 }
-  );
-
-  const { data: artDetail } = useQuery<ArticleDetailResponse>(
-    target?.kind === 'art' ? `/api/articles/${target.art.id}` : null,
-    (signal) =>
-      apiJson<ArticleDetailResponse>(
-        `/api/articles/${target!.kind === 'art' ? target!.art.id : 0}`,
-        { signal }
-      ),
-    { staleTimeMs: 60_000 }
-  );
-
   if (!target) {
     return <aside class="sheet side wide keep none" aria-label="预览" />;
   }
@@ -243,10 +525,12 @@ export function SearchPreviewPane({
     };
   } else if (target.kind === 'room') {
     headerTitle = target.room.title;
+    const memberCount =
+      roomMembers?.length || roomSummary?.member_count || getRoomMemberCount(target.room);
     headerSub =
       target.room.kind === 'group'
-        ? roomMembers
-          ? `${roomMembers.length} 人`
+        ? memberCount > 0
+          ? `${memberCount} 人`
           : '群聊'
         : target.room.kind === 'biz'
           ? '公众号'
@@ -291,14 +575,24 @@ export function SearchPreviewPane({
     };
   }
 
-  const otherImageRefs =
-    target.kind === 'img' && blobRefs
-      ? blobRefs.filter((r) => r.kind === 'message' && r.id !== target.hit.id && r.room_id)
-      : [];
+  const visibleCtxRows = ctxRows
+    ? ctxRows.filter((m) => !isSystemMessage(m) || Boolean(getSystemMessageText(m)))
+    : null;
+
+  const roomFirstTs = roomSummary?.first_ts || roomContactProfile?.first_ts || null;
+  const roomOwnerRow =
+    roomMembers?.find((m) => m.is_owner) ||
+    (roomSummary?.owner
+      ? roomMembers?.find((m) => m.member_id === roomSummary.owner)
+      : undefined);
+  const roomOwnerName = roomOwnerRow?.display_name || roomSummary?.owner || null;
+  const roomSignature = roomSummary?.signature || roomContactProfile?.signature || null;
+  const artParagraphs =
+    target.kind === 'art' ? extractArticleParagraphs(artDetail?.safe_html) : [];
 
   return (
     <aside class="sheet side wide keep" aria-label="预览">
-      <div class="row" style={{ padding: '14px 16px 10px 20px', gap: '10px' }}>
+      <div class="row" style={{ padding: '14px 20px 10px', gap: '10px' }}>
         <span class="grow">
           <b
             class="truncate"
@@ -325,7 +619,7 @@ export function SearchPreviewPane({
           aria-label="关闭预览"
           onClick={onClose}
         >
-          <X size={18} aria-hidden="true" />
+          <X size={18} strokeWidth={1.6} aria-hidden="true" />
         </button>
       </div>
 
@@ -341,36 +635,77 @@ export function SearchPreviewPane({
             {otherImageRefs.length > 0 && (
               <div style={{ marginBottom: '14px' }}>
                 <h3 style={{ marginTop: '4px' }}>这张图还出现在</h3>
-                {otherImageRefs.slice(0, 6).map((rf) => (
-                  <button
-                    key={`${rf.kind}-${rf.id}`}
-                    type="button"
-                    class="pr"
-                    onClick={() =>
-                      rf.room_id && navigate(`/chat/${encodeURIComponent(rf.room_id)}?around=${rf.id}`)
-                    }
-                  >
-                    <Avatar id={rf.room_id || rf.id} name={rf.room_title || rf.sender_name} size={28} />
-                    <span class="grow truncate">{rf.room_title || rf.sender_name}</span>
-                    <span class="mono micro">{fmtDate(rf.ts)}</span>
-                  </button>
-                ))}
+                {otherImageRefs.slice(0, 6).map((rf) => {
+                  const refAvatar =
+                    (rf as BlobRefItem & { room_avatar?: string | null }).room_avatar ||
+                    (rf.room_id ? resolvedRoomAvatars[rf.room_id] : null) ||
+                    null;
+                  return (
+                    <button
+                      key={`${rf.kind}-${rf.id}`}
+                      type="button"
+                      class="pr"
+                      onClick={() =>
+                        rf.room_id &&
+                        navigate(`/chat/${encodeURIComponent(rf.room_id)}?around=${rf.id}`)
+                      }
+                    >
+                      <Avatar
+                        id={rf.room_id || rf.id}
+                        name={rf.room_title || rf.sender_name}
+                        sha256={refAvatar}
+                        size={28}
+                      />
+                      <span class="grow truncate">{rf.room_title || rf.sender_name}</span>
+                      <span class="mono micro">{fmtDate(rf.ts)}</span>
+                    </button>
+                  );
+                })}
               </div>
             )}
 
-            {ctxRows === null ? (
+            {visibleCtxRows === null ? (
               <LoadingState text="载入上下文…" />
             ) : (
-              ctxRows.map((m, idx) => {
-                const prev = ctxRows[idx - 1];
-                const showDay =
-                  fmtDate(m.sent_ts) !== fmtDate(target.hit.sent_ts) &&
-                  (!prev || fmtDate(prev.sent_ts) !== fmtDate(m.sent_ts));
+              visibleCtxRows.map((m, idx) => {
+                const prev = visibleCtxRows[idx - 1];
+                const showDay = prev
+                  ? fmtDate(prev.sent_ts) !== fmtDate(m.sent_ts)
+                  : fmtDate(m.sent_ts) !== fmtDate(target.hit.sent_ts);
+
+                if (isSystemMessage(m)) {
+                  return (
+                    <div key={m.id}>
+                      {showDay && <p class="sys">{fmtDate(m.sent_ts)}</p>}
+                      <p class="sys">{getSystemMessageText(m)}</p>
+                    </div>
+                  );
+                }
+
                 const isTarget = m.id === target.hit.id;
-                const imgAtts = (m.attachments || []).filter(
-                  (a) => a.role === 'image' && (a.blob_sha256 || a.thumb_sha256)
+                const isForwardMsg =
+                  m.msg_type === 49 && m.sub_type === 19 && Boolean(m.forwarded_json);
+                const mediaAtts = isForwardMsg
+                  ? []
+                  : (m.attachments || []).filter(
+                      (a) =>
+                        (a.role === 'image' || a.role === 'video') &&
+                        (a.thumb_sha256 || a.blob_sha256)
+                    );
+                const firstOcr = isTarget ? mediaAtts.find((a) => a.ocr_text)?.ocr_text : null;
+                const liveVideo = (m.attachments || []).find(
+                  (x) => x.role === 'live_video' || x.slot === 'main_live_video'
                 );
-                const firstOcr = isTarget ? imgAtts.find((a) => a.ocr_text)?.ocr_text : null;
+                const recalledBubStyle = m.recalled
+                  ? {
+                      textDecoration: 'line-through',
+                      color: 'var(--subtle)',
+                      background: 'none',
+                      boxShadow: isTarget
+                        ? 'inset 0 0 0 1px var(--hair), 0 0 0 2px var(--bg), 0 0 0 4px var(--jade)'
+                        : 'inset 0 0 0 1px var(--hair)',
+                    }
+                  : undefined;
 
                 return (
                   <div key={m.id}>
@@ -389,37 +724,73 @@ export function SearchPreviewPane({
                           {m.outgoing ? '' : `${m.sender_name || m.sender} `}
                           {fmtTime(m.sent_ts)}
                         </p>
-                        {imgAtts.length > 0 ? (
+                        {mediaAtts.length > 0 ? (
                           <>
-                            <div class={`cxp ${imgAtts.length > 1 ? 'm' : ''}`}>
-                              {imgAtts.map((a) => {
-                                const sha = a.blob_sha256 || a.thumb_sha256!;
+                            <div class={`cxp ${mediaAtts.length > 1 ? 'm' : ''}`}>
+                              {mediaAtts.map((a) => {
+                                const isVideo = a.role === 'video';
+                                const playable = isVideo && isPlayableVideo(a);
+                                const thumbSha = a.thumb_sha256 || a.blob_sha256!;
+                                const openSha = isVideo
+                                  ? playable
+                                    ? a.blob_sha256!
+                                    : thumbSha
+                                  : a.blob_sha256 || a.thumb_sha256!;
+                                const ratio =
+                                  a.width && a.height && a.width > 0 && a.height > 0
+                                    ? a.width / a.height
+                                    : 1.4;
                                 return (
                                   <img
                                     key={a.slot}
-                                    src={blobUrl(a.thumb_sha256 || sha, { thumb: 480 })}
+                                    src={blobUrl(thumbSha, { thumb: 480 })}
                                     alt=""
                                     style={{
-                                      width: imgAtts.length > 1 ? '78px' : '220px',
-                                      aspectRatio:
-                                        imgAtts.length > 1
-                                          ? '1'
-                                          : a.width && a.height
-                                            ? String(a.width / a.height)
-                                            : '1.33',
+                                      width:
+                                        mediaAtts.length > 1
+                                          ? '78px'
+                                          : ratio < 1
+                                            ? '170px'
+                                            : '250px',
+                                      aspectRatio: mediaAtts.length > 1 ? '1' : String(ratio),
                                       cursor: 'zoom-in',
                                     }}
                                     onClick={(e) =>
-                                      onOpenLightbox({
-                                        sha256: sha,
-                                        kind: 'image',
-                                        roomId: m.room_id,
-                                        messageId: m.id,
-                                        senderName: m.sender_name,
-                                        senderAvatar: m.sender_avatar,
-                                        sentTs: m.sent_ts,
-                                        originRect: e.currentTarget.getBoundingClientRect(),
-                                      })
+                                      isVideo
+                                        ? onOpenLightbox({
+                                            sha256: openSha,
+                                            thumbSha256:
+                                              a.thumb_sha256 ||
+                                              (!playable ? a.blob_sha256 : null),
+                                            kind: 'video',
+                                            coverOnly: !playable,
+                                            notice: playable
+                                              ? undefined
+                                              : '视频没有存下来，只有封面',
+                                            durationMs: a.duration_ms,
+                                            roomId: m.room_id,
+                                            messageId: m.id,
+                                            senderName: m.sender_name,
+                                            senderAvatar: m.sender_avatar,
+                                            sentTs: m.sent_ts,
+                                            width: a.width,
+                                            height: a.height,
+                                            originRect: e.currentTarget.getBoundingClientRect(),
+                                          })
+                                        : onOpenLightbox({
+                                            sha256: openSha,
+                                            thumbSha256: a.thumb_sha256,
+                                            liveVideoSha256: liveVideo?.blob_sha256 || null,
+                                            kind: 'image',
+                                            roomId: m.room_id,
+                                            messageId: m.id,
+                                            senderName: m.sender_name,
+                                            senderAvatar: m.sender_avatar,
+                                            sentTs: m.sent_ts,
+                                            width: a.width,
+                                            height: a.height,
+                                            originRect: e.currentTarget.getBoundingClientRect(),
+                                          })
                                     }
                                   />
                                 );
@@ -428,7 +799,9 @@ export function SearchPreviewPane({
                             {firstOcr && <p class="octx">{firstOcr}</p>}
                           </>
                         ) : (
-                          <p class="bub">{m.text || '[非文本消息]'}</p>
+                          <p class="bub" style={recalledBubStyle}>
+                            {formatContextBubbleText(m)}
+                          </p>
                         )}
                       </div>
                     </div>
@@ -482,16 +855,16 @@ export function SearchPreviewPane({
           </dl>
         )}
 
-        {/* Room / Group Preview */}
+        {/* Room / Group / Official Account Preview */}
         {target.kind === 'room' && (
           <dl class="kv" style={{ padding: '6px 4px' }}>
-            {roomMembers && roomMembers.find((m) => m.is_owner) && (
+            {target.room.kind === 'group' && roomOwnerName && (
               <>
                 <dt>群主</dt>
-                <dd>{roomMembers.find((m) => m.is_owner)?.display_name}</dd>
+                <dd>{roomOwnerName}</dd>
               </>
             )}
-            {roomMembers && roomMembers.length > 0 && (
+            {target.room.kind === 'group' && roomMembers && roomMembers.length > 0 && (
               <>
                 <dt>成员</dt>
                 <dd>
@@ -503,6 +876,29 @@ export function SearchPreviewPane({
                 </dd>
               </>
             )}
+            {roomFirstTs && roomFirstTs > 0 ? (
+              <>
+                <dt>最早一条</dt>
+                <dd>{fmtMonthLabel(fmtMonthKey(roomFirstTs))}</dd>
+              </>
+            ) : target.room.kind !== 'group' && !roomSummaryLoading && !roomContactLoading ? (
+              roomSignature ? (
+                <>
+                  <dt>简介</dt>
+                  <dd>{roomSignature}</dd>
+                </>
+              ) : roomContactProfile?.alias_id ? (
+                <>
+                  <dt>微信号</dt>
+                  <dd>{roomContactProfile.alias_id}</dd>
+                </>
+              ) : (
+                <>
+                  <dt>最早一条</dt>
+                  <dd>暂无消息</dd>
+                </>
+              )
+            ) : null}
           </dl>
         )}
 
@@ -514,9 +910,9 @@ export function SearchPreviewPane({
                 src={blobUrl(target.art.cover_sha256, { thumb: 800 })}
                 alt=""
                 style={{
+                  display: 'block',
                   width: 'calc(100% - 8px)',
-                  aspectRatio: '16 / 9',
-                  maxHeight: '200px',
+                  maxHeight: '420px',
                   objectFit: 'cover',
                   borderRadius: '8px',
                   margin: '0 4px 14px',
@@ -524,14 +920,14 @@ export function SearchPreviewPane({
               />
             )}
             <div style={{ padding: '0 4px', fontSize: '14.5px', lineHeight: 1.8, color: 'var(--ink-2)' }}>
-              {extractArticleParagraphs(artDetail?.safe_html).length > 0 ? (
-                extractArticleParagraphs(artDetail?.safe_html).map((p, i) => (
+              {artParagraphs.length > 0 ? (
+                artParagraphs.map((p, i) => (
                   <p key={i} style={{ marginBottom: '10px' }}>
                     {p}
                   </p>
                 ))
               ) : target.art.snippets?.length ? (
-                target.art.snippets.map((sn, i) => (
+                target.art.snippets.slice(0, 3).map((sn, i) => (
                   <p key={i} style={{ marginBottom: '10px' }}>
                     {sn.text}
                   </p>
@@ -590,7 +986,7 @@ export function SearchPreviewPane({
         {target.kind === 'entry' && (
           <dl class="kv" style={{ padding: '6px 4px' }}>
             <dt>金额</dt>
-            <dd class="mono">{target.entry.amount_formatted}</dd>
+            <dd class="mono">{fmtLedgerAmount(target.entry)}</dd>
             {target.entry.category && (
               <>
                 <dt>分类</dt>
@@ -609,8 +1005,6 @@ export function SearchPreviewPane({
             </dd>
             <dt>来源</dt>
             <dd>{target.entry.source === 'statement' ? '账单文件' : '微信记录'}</dd>
-            <dt>月份</dt>
-            <dd>{fmtMonthLabel(fmtMonthKey(target.entry.occurred_at))}</dd>
           </dl>
         )}
 

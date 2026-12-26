@@ -394,8 +394,8 @@ export function monthToUnixRange(ym: string | null | undefined): {
   if (!m) return { after: null, before: null };
   const year = Number(m[1]);
   const month = Number(m[2]);
-  const after = Math.floor(Date.UTC(year, month - 1, 1) / 1000);
-  const before = Math.floor(Date.UTC(year, month, 1) / 1000);
+  const after = Math.floor(new Date(year, month - 1, 1, 0, 0, 0, 0).getTime() / 1000);
+  const before = Math.floor(new Date(year, month, 1, 0, 0, 0, 0).getTime() / 1000);
   return { after, before };
 }
 

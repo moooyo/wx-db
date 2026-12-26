@@ -168,7 +168,7 @@ Paginated conversation media/files/links for the chat info pane.
 | `cursor` | string | no | Keyset cursor returned in `next_cursor` |
 | `limit` | integer | no | Page size (default `60`, max `200`) |
 
-Response: `{ "total": <int>, "items": [{ "message_id", "sent_ts", "sender_name", "blob_sha256", "thumb_sha256", "filename", "size_bytes", "duration_ms", "width", "height", "link_title", "link_url", "article_id?", "capture_state?" }], "next_cursor": <string | null> }`.
+Response: `{ "total": <int>, "items": [{ "message_id", "sent_ts", "sender_name", "sender_avatar?", "blob_sha256", "thumb_sha256", "live_video_sha256?", "filename", "size_bytes", "duration_ms", "width", "height", "link_title", "link_url", "article_id?", "capture_state?" }], "next_cursor": <string | null> }`.
 
 ### `GET /api/rooms/{room_id}/media/senders`
 

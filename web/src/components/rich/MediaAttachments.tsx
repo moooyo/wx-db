@@ -1,3 +1,4 @@
+import { Fragment } from 'preact';
 import { Download, Play } from 'lucide-preact';
 import { blobUrl, fmtBytes, fmtDuration, isPlayableVideo } from '../../lib/api';
 import type { AttachmentRow, LightboxMedia, WebMessageRow } from '../../lib/ui-types';
@@ -22,38 +23,11 @@ function fitPicStyle(
   };
 }
 
-export function LivePhotoCard({
-  imageSha,
-  liveVideoSha,
-  width,
-  height,
-  onOpenLightbox,
-}: {
-  imageSha: string;
-  liveVideoSha: string | null;
-  width?: number | null;
-  height?: number | null;
-  onOpenLightbox: (rect: DOMRect) => void;
-}) {
-  return (
-    <button
-      type="button"
-      class="pic"
-      data-thumb-sha={imageSha}
-      aria-label="查看实况照片"
-      style={fitPicStyle(width, height, 280)}
-      onClick={(e) => onOpenLightbox(e.currentTarget.getBoundingClientRect())}
-    >
-      <img src={blobUrl(imageSha, { thumb: 480 })} alt="实况照片" loading="lazy" />
-      {liveVideoSha && <span class="tagc">实况</span>}
-    </button>
-  );
-}
-
 export function MessageAttachments({
   message: m,
   roomId,
   hasForwardItems,
+  consumedSlot = null,
   isOcrOpen,
   onToggleOcr,
   onOpenLightbox,
@@ -61,6 +35,7 @@ export function MessageAttachments({
   message: WebMessageRow;
   roomId: string;
   hasForwardItems: boolean;
+  consumedSlot?: string | null;
   isOcrOpen: boolean;
   onToggleOcr: (key: string) => void;
   onOpenLightbox: (media: LightboxMedia) => void;
@@ -77,6 +52,7 @@ export function MessageAttachments({
     <>
       {attachments.map((a) => {
         if (a.role === 'live_video' || a.slot === 'main_live_video') return null;
+        if (consumedSlot && a.slot === consumedSlot) return null;
         if (
           m.msg_type === 49 &&
           m.sub_type === 19 &&
@@ -90,11 +66,12 @@ export function MessageAttachments({
           const sha = a.blob_sha256 || a.thumb_sha256;
           const pairedLiveSha = liveVideo?.blob_sha256 || null;
           return (
-            <div key={a.slot} style={{ display: 'flex', flexDirection: 'column', gap: '4px', alignItems: m.outgoing ? 'flex-end' : 'flex-start' }}>
+            <Fragment key={a.slot}>
               {sha ? (
                 <button
                   type="button"
                   class="pic"
+                  data-thumb-mid={m.id}
                   data-thumb-sha={a.blob_sha256 || sha}
                   aria-label={`查看${m.sender_name || ''}发的${pairedLiveSha ? '实况照片' : '图片'}`}
                   style={fitPicStyle(a.width, a.height, pairedLiveSha ? 280 : 260)}
@@ -130,8 +107,7 @@ export function MessageAttachments({
                 <>
                   <button
                     type="button"
-                    class="txb go"
-                    style={{ marginTop: '4px', padding: '2px 2px', fontSize: '13px' }}
+                    class="chip kind-ocr"
                     aria-expanded={isOcrOpen}
                     onClick={() => onToggleOcr(ocrKey)}
                   >
@@ -146,7 +122,7 @@ export function MessageAttachments({
                   </div>
                 </>
               )}
-            </div>
+            </Fragment>
           );
         }
 
@@ -172,6 +148,7 @@ export function MessageAttachments({
               key={a.slot}
               type="button"
               class="pic"
+              data-thumb-mid={m.id}
               data-thumb-sha={openSha}
               aria-label={playable ? '播放视频' : '查看视频封面'}
               style={fitPicStyle(a.width, a.height, 280)}
@@ -230,13 +207,13 @@ export function MessageAttachments({
             <span class="rm-file-badge">{ext}</span>
             <span class="grow">
               <b
-                class="truncate"
+                class="t2"
                 title={fname}
                 style={{
-                  display: 'block',
                   fontWeight: 600,
                   color: 'var(--ink)',
                   lineHeight: 1.4,
+                  overflowWrap: 'anywhere',
                 }}
               >
                 {fname}
