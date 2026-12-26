@@ -43,10 +43,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     make \
     && rm -rf /var/lib/apt/lists/*
 
-RUN git init /tmp/llama.cpp \
-    && git -C /tmp/llama.cpp remote add origin https://github.com/ggml-org/llama.cpp.git \
-    && git -C /tmp/llama.cpp fetch --depth 1 origin "${LLAMA_CPP_REF}" \
-    && git -C /tmp/llama.cpp checkout --detach FETCH_HEAD \
+ADD https://github.com/ggml-org/llama.cpp/archive/${LLAMA_CPP_REF}.tar.gz /tmp/llama.cpp.tar.gz
+
+RUN mkdir -p /tmp/llama.cpp \
+    && tar -xzf /tmp/llama.cpp.tar.gz --strip-components=1 -C /tmp/llama.cpp \
+    && rm -f /tmp/llama.cpp.tar.gz \
     && cmake -S /tmp/llama.cpp -B /tmp/llama.cpp/build \
        -DCMAKE_BUILD_TYPE=Release \
        -DBUILD_SHARED_LIBS=OFF \
