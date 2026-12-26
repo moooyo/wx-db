@@ -47,6 +47,32 @@ interface LedgerMemState {
   dir: 'all' | 'in' | 'out';
 }
 
+const LEDGER_ISSUE_TITLE: Record<string, string> = {
+  conflicting_observation_uid: '原始账单编号冲突',
+  parse_error: '账单行解析失败',
+  invalid_amount: '金额格式异常',
+  amount_contradiction: '两边记的金额不一致',
+  status_contradiction: '两边记的交易状态不一致',
+  unconfirmed_candidate: '交易尚未确认',
+  excess_refund_allocation: '退款金额超过原单',
+  ambiguous_refund_target: '退款匹配到多笔原单',
+  currency_mismatch_refund: '退款与原单币种不一致',
+  pending_refund_allocation: '退款没有找到原单',
+  statement_control_mismatch: '账单汇总金额与明细不符',
+};
+
+function fmtIssueRefDetail(ref?: LedgerIssueEntryRef): string {
+  if (!ref) return '';
+  const amt = ref.amount_formatted
+    ? /^[¥$€£]|^HK\$/.test(ref.amount_formatted)
+      ? ref.amount_formatted
+      : `${currencySymbol(ref.currency || 'CNY')}${ref.amount_formatted}`
+    : '';
+  return [ref.occurred_at ? fmtDate(ref.occurred_at) : '', ref.counterparty || '', amt]
+    .filter(Boolean)
+    .join(' ');
+}
+
 function fmtMinor(minor: number, currency: string, scale = 2): string {
   const sym = currency === 'HKD' ? 'HK$' : currency === 'USD' ? '$' : '¥';
   const div = Math.pow(10, scale);
@@ -338,54 +364,37 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
       detail: string;
       entryRef?: LedgerIssueEntryRef;
     }> = [];
-    (issuesData.issues || []).forEach((iss, idx) => {
-      const ref = iss.entry_ref;
-      list.push({
-        key: `iss-${iss.id || idx}`,
-        title: iss.message || '账目待核对',
-        detail: ref
-          ? [
-              ref.occurred_at ? fmtDate(ref.occurred_at) : '',
-              ref.counterparty || '',
-              ref.amount_formatted || '',
-            ]
-              .filter(Boolean)
-              .join(' ')
-          : '',
-        entryRef: ref,
-      });
-    });
+    const pendingRefundIds = new Set<string>();
     (issuesData.pending_refunds || []).forEach((pr, idx) => {
-      const ref = pr.entry_ref;
+      if (pr.refund_settlement_id) pendingRefundIds.add(pr.refund_settlement_id);
+      if (pr.entry_ref?.entry_id) pendingRefundIds.add(pr.entry_ref.entry_id);
       list.push({
         key: `pr-${pr.refund_settlement_id || idx}`,
         title: '退款没有找到原单',
-        detail: ref
-          ? [
-              ref.occurred_at ? fmtDate(ref.occurred_at) : '',
-              ref.counterparty || '',
-              ref.amount_formatted || '',
-            ]
-              .filter(Boolean)
-              .join(' ')
-          : pr.reason || '',
-        entryRef: ref,
+        detail: fmtIssueRefDetail(pr.entry_ref),
+        entryRef: pr.entry_ref,
       });
     });
     (issuesData.match_candidates || []).forEach((mc, idx) => {
-      const ref = mc.entry_ref;
       list.push({
         key: `mc-${mc.id || idx}`,
         title: '可能重复记了一笔',
-        detail: ref
-          ? [
-              ref.occurred_at ? fmtDate(ref.occurred_at) : '',
-              ref.counterparty || '',
-              ref.amount_formatted || '',
-            ]
-              .filter(Boolean)
-              .join(' ')
-          : mc.reason || '',
+        detail: fmtIssueRefDetail(mc.entry_ref),
+        entryRef: mc.entry_ref,
+      });
+    });
+    (issuesData.issues || []).forEach((iss, idx) => {
+      const ref = iss.entry_ref;
+      if (
+        iss.kind === 'pending_refund_allocation' ||
+        (ref?.entry_id && pendingRefundIds.has(ref.entry_id))
+      ) {
+        return;
+      }
+      list.push({
+        key: `iss-${iss.id || idx}`,
+        title: (iss.kind && LEDGER_ISSUE_TITLE[iss.kind]) || '账目待核对',
+        detail: fmtIssueRefDetail(ref),
         entryRef: ref,
       });
     });
@@ -396,7 +405,13 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
     if (ref.currency) setCur(ref.currency);
     if (ref.month) setYm(ref.month);
     setHighlightId(ref.entry_id);
-    navigate(`/ledger${qs({ month: ref.month || undefined, highlight: ref.entry_id })}`);
+    navigate(
+      `/ledger${qs({
+        month: ref.month || undefined,
+        currency: ref.currency || undefined,
+        highlight: ref.entry_id,
+      })}`
+    );
   };
 
   const handleScroll = () => {
@@ -798,12 +813,13 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
                           <span
                             class={hasWarn ? 'chip warn' : 'chip'}
                             style={{ fontSize: '14px', minWidth: '72px', textAlign: 'right' }}
+                            title={
+                              mismatch && ctrl?.discrepancies?.length
+                                ? ctrl.discrepancies.join('; ')
+                                : undefined
+                            }
                           >
-                            {mismatch && ctrl?.discrepancies?.[0]
-                              ? ctrl.discrepancies[0]
-                              : bad > 0
-                                ? `${bad} 行异常`
-                                : '已核对'}
+                            {mismatch ? '汇总不符' : bad > 0 ? `${bad} 行异常` : '已核对'}
                           </span>
                         </div>
                       );

@@ -141,11 +141,11 @@ export function ArticlesPage({
   const articles = articlesFeed.items;
 
   useEffect(() => {
-    if (!articles.length) return;
-    if (selectedId == null) {
+    if (articlesFeed.loading || !articles.length) return;
+    if (selectedId == null || !articles.some((a) => a.id === selectedId)) {
       setSelectedId(articles[0].id);
     }
-  }, [articles, selectedId]);
+  }, [articlesFeed.loading, articles, selectedId]);
 
   const detailUrl = selectedId != null ? `/api/articles/${selectedId}` : null;
   const { data: detail, loading: detailLoading } = useQuery<ArticleDetailResponse>(

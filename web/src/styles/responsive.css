@@ -67,7 +67,7 @@
     .rail::before { background: rgba(46, 46, 50, .74); }
   }
 
-  .lbv { --mw: 100cqw; --mh: calc(100% - 148px); }
+  .lbv { --mw: 100cqw; --mh: calc(100cqh - 148px); }
   .cap.lb-info { top: 10px; left: 10px; padding: 0 18px 0 5px; max-width: calc(100cqw - 188px); }
   .lb-acts { top: 10px; right: 10px; }
   .lb-ar { display: none; }
@@ -100,7 +100,7 @@
   .in .list { display: none; }
 
   .fh { top: 10px; left: 10px; right: calc(10px + var(--r, 0px)); gap: 7px; }
-  .fh::before { inset: -10px calc(-10px - var(--r, 0px)) -24px -10px; }
+  .fh::before { inset: -10px calc(-10px - var(--r, 0px)) -32px -10px; }
   .cap { height: 46px; padding: 0 5px; }
   .cap.who-cap { padding: 0 16px; }
   .cap.icon-btn { width: 46px; height: 46px; padding: 0; border-radius: 9999px; }

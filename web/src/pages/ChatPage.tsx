@@ -90,6 +90,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
   const reqSeqRef = useRef(0);
   const flashTimerRef = useRef<number | null>(null);
   const narrowRef = useRef<boolean | undefined>(undefined);
+  const pinnedToBottomRef = useRef(true);
   const pendingScrollRef = useRef<
     | { kind: 'bottom' }
     | { kind: 'msg'; id: number; ratio: number }
@@ -246,6 +247,24 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
     setSenderFilter(null);
   }, [roomId]);
 
+  // Keep latest message fully in view if the timeline resizes while pinned at bottom
+  useEffect(() => {
+    const sc = timelineRef.current;
+    if (!sc || typeof ResizeObserver === 'undefined') return;
+    let prevW = sc.clientWidth;
+    let prevH = sc.clientHeight;
+    const ro = new ResizeObserver(() => {
+      if (sc.clientWidth === prevW && sc.clientHeight === prevH) return;
+      prevW = sc.clientWidth;
+      prevH = sc.clientHeight;
+      if (pinnedToBottomRef.current && !pendingScrollRef.current) {
+        sc.scrollTop = sc.scrollHeight;
+      }
+    });
+    ro.observe(sc);
+    return () => ro.disconnect();
+  }, [roomId]);
+
   // Settle scroll position synchronously after messages render (zero visible jump!)
   useLayoutEffect(() => {
     const sc = timelineRef.current;
@@ -254,9 +273,11 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
     pendingScrollRef.current = null;
 
     if (pend.kind === 'bottom') {
+      pinnedToBottomRef.current = true;
       sc.scrollTop = sc.scrollHeight;
       return;
     }
+    pinnedToBottomRef.current = false;
     if (pend.kind === 'msg') {
       const el = sc.querySelector<HTMLElement>(`[data-mid="${pend.id}"]`);
       if (el) {
@@ -439,6 +460,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
     }
 
     const distBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
+    pinnedToBottomRef.current = !hasNewer && distBottom <= 48;
     setAwayFromBottom(hasNewer || distBottom > 180);
 
     if (sc.scrollTop < 160 && hasOlder && !loadingOlder) {
@@ -451,6 +473,9 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
   // Jump to quote / drawer message: smooth scroll if loaded, else load around anchor with fade-in
   const handleJumpToMessage = useCallback(
     (targetId: number) => {
+      if (rootRef.current && rootRef.current.offsetWidth < 1180) {
+        setInfoOpen(false);
+      }
       const sc = timelineRef.current;
       const existing = sc?.querySelector<HTMLElement>(`[data-mid="${targetId}"]`);
       if (sc && existing) {
@@ -512,6 +537,10 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
           ...vids.items.map((it) => ({ it, kind: 'video' as const })),
         ].sort((a, b) => a.it.sent_ts - b.it.sent_ts || a.it.message_id - b.it.message_id);
 
+        // Cross-enrich gallery items with liveVideoSha256 & senderAvatar from loaded messages
+        const loadedById = new Map<number, WebMessageRow>();
+        for (const msg of messages) loadedById.set(msg.id, msg);
+
         for (const { it, kind } of combined) {
           const playable = kind === 'video' ? isPlayableVideo(it) : false;
           const sha =
@@ -521,9 +550,17 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
                 : it.thumb_sha256 || it.blob_sha256
               : it.blob_sha256 || it.thumb_sha256;
           if (!sha) continue;
+          const loadedMsg = loadedById.get(it.message_id);
+          const pairedLiveSha =
+            kind === 'image' && loadedMsg
+              ? loadedMsg.attachments?.find(
+                  (a) => (a.role === 'live_video' || a.slot === 'main_live_video') && a.blob_sha256
+                )?.blob_sha256 || null
+              : null;
           gallery.push({
             sha256: sha,
             thumbSha256: it.thumb_sha256,
+            liveVideoSha256: pairedLiveSha,
             kind,
             coverOnly: kind === 'video' && !playable,
             notice: kind === 'video' && !playable ? '视频没有存下来，只有封面' : undefined,
@@ -531,6 +568,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
             roomId,
             messageId: it.message_id,
             senderName: it.sender_name,
+            senderAvatar: loadedMsg?.sender_avatar ?? null,
             sentTs: it.sent_ts,
             width: it.width,
             height: it.height,
@@ -561,7 +599,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
 
       onOpenLightbox({ ...clicked, getThumbRect });
     },
-    [roomId, onOpenLightbox]
+    [roomId, messages, onOpenLightbox]
   );
 
   const handleCopyMessage = useCallback(

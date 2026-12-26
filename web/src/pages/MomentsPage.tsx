@@ -292,6 +292,9 @@ export function MomentsPage({
     setMonthFilter(null);
     setJumpTargetId(null);
     setProfilePop(null);
+    if (rootRef.current && rootRef.current.offsetWidth < 1180) {
+      setSide(false);
+    }
     if (scrRef.current) scrRef.current.scrollTop = 0;
   }, []);
 
@@ -384,6 +387,9 @@ export function MomentsPage({
     settledTargetRef.current = null;
     setJumpTargetId(n.moment_id);
     setFlashId(n.moment_id);
+    if (rootRef.current && rootRef.current.offsetWidth < 1180) {
+      setSide(false);
+    }
     window.setTimeout(() => setFlashId(null), 2400);
   };
 
@@ -711,6 +717,9 @@ export function MomentsPage({
                       setJumpTargetId(null);
                       setMonthFilter((prev) => (prev === ym ? null : ym));
                       setCurMonth(ym);
+                      if (rootRef.current && rootRef.current.offsetWidth < 1180) {
+                        setSide(false);
+                      }
                       if (scrRef.current) scrRef.current.scrollTop = 0;
                     }}
                     unit="条"
