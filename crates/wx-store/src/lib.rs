@@ -7,6 +7,7 @@ pub mod db;
 pub mod lexical;
 pub mod objects;
 pub mod search;
+pub mod vector;
 
 pub use wx_protocol as protocol;
 #[cfg(feature = "ledger")]

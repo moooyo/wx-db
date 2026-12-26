@@ -84,6 +84,8 @@ pub struct WebConfig {
     /// Coalesced Tantivy flush interval for `/api/sync/*`. When `None`, reads
     /// `WX_DB_SEARCH_FLUSH_SECS` (default 45s). `Duration::ZERO` flushes synchronously.
     pub search_flush_interval: Option<Duration>,
+    /// Optional OpenAI-compatible embedding endpoint config. When `None`, reads `WX_DB_EMBED_*` env.
+    pub embed: Option<crate::embed::EmbedConfig>,
 }
 
 struct WebState {
@@ -97,6 +99,9 @@ struct WebState {
     upload_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     search: RwLock<Option<SearchReader>>,
     search_refreshed_at: Mutex<Instant>,
+    vectors: RwLock<Option<crate::vector::VectorReader>>,
+    vectors_refreshed_at: Mutex<Instant>,
+    embed_client: Option<crate::embed::EmbedClient>,
     search_metrics: search_metrics::SearchMetrics,
     contacts: RwLock<Arc<ContactIndex>>,
     contacts_refreshing: Mutex<()>,
@@ -139,6 +144,13 @@ impl WebState {
         let write_actor = WriteActor::spawn(root.clone())?;
         let archive_uid = db.meta().archive_uid.clone();
         let search = SearchReader::open(&paths, &archive_uid).ok();
+        let vectors = crate::vector::VectorReader::open_if_present(&paths, &archive_uid)
+            .ok()
+            .flatten();
+        let embed_cfg = config.embed.or_else(crate::embed::EmbedConfig::from_env);
+        let embed_client = embed_cfg
+            .as_ref()
+            .and_then(|cfg| crate::embed::EmbedClient::new(cfg.clone()).ok());
         let contacts = Arc::new(ContactIndex::load(db.conn())?);
         let contact_max_ms = contacts.max_updated_ms();
         let ord_maps = Arc::new(search::load_ord_maps_fast(&db).unwrap_or_default());
@@ -177,6 +189,9 @@ impl WebState {
             upload_locks: Mutex::new(HashMap::new()),
             search: RwLock::new(search),
             search_refreshed_at: Mutex::new(Instant::now()),
+            vectors: RwLock::new(vectors),
+            vectors_refreshed_at: Mutex::new(Instant::now()),
+            embed_client,
             search_metrics: search_metrics::SearchMetrics::default(),
             contacts: RwLock::new(contacts),
             contacts_refreshing: Mutex::new(()),
@@ -232,6 +247,7 @@ pub fn build_router_with_tokens(
             api_token,
             sync_token,
             search_flush_interval: None,
+            embed: None,
         },
     )
 }
@@ -459,6 +475,7 @@ fn build_router_and_state(root: PathBuf, config: WebConfig) -> Result<ServerRunt
             post(api_admin_fetch_emoticons),
         )
         .route("/api/admin/maintenance/enrich", post(api_admin_enrich))
+        .route("/api/admin/maintenance/embed", post(api_admin_embed))
         .route(
             "/api/sync/batch",
             post(api_sync_batch).layer(DefaultBodyLimit::disable()),
@@ -607,6 +624,7 @@ pub async fn serve(
             api_token,
             sync_token,
             search_flush_interval: None,
+            embed: None,
         },
     )?;
     let listener = tokio::net::TcpListener::bind(bind).await?;

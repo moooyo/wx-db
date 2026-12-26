@@ -23,7 +23,10 @@ mod fts;
 mod index;
 mod messages;
 
-pub use fts::{count_articles_fts, count_moments_fts, search_articles, search_moments_query};
+pub use fts::{
+    count_articles_fts, count_moments_fts, hydrate_article_hits_by_ids, hydrate_moments_by_ids,
+    search_articles, search_moments_query,
+};
 use fts::{execute_article_search_fts, execute_moment_search_fts};
 pub(crate) use index::pending_message_count;
 pub use index::{
@@ -33,7 +36,9 @@ pub use index::{
 };
 use messages::execute_message_search;
 pub(crate) use messages::populate_hit_blob_ref_counts;
-pub use messages::{load_ord_maps_fast, load_ord_maps_full, search_messages};
+pub use messages::{
+    hydrate_message_hits_by_ids, load_ord_maps_fast, load_ord_maps_full, search_messages,
+};
 
 const SQL_IN_CHUNK_SIZE: usize = 500;
 
@@ -110,6 +115,8 @@ pub struct MessageHit {
     pub attachment: Option<SearchHitAttachment>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub forward_title: Option<String>,
+    #[serde(default)]
+    pub semantic: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -160,6 +167,8 @@ pub struct ArticleHit {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
     pub snippets: Vec<Snippet>,
+    #[serde(default)]
+    pub semantic: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

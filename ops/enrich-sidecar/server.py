@@ -92,6 +92,26 @@ _whisper_conn_lock = threading.Lock()
 _whisper_proc = None
 _whisper_conn = None
 
+EMBED_SERVER_BIN = os.environ.get("EMBED_SERVER_BIN", "/usr/local/bin/llama-server")
+EMBED_SERVER_PORT = int(os.environ.get("EMBED_SERVER_PORT", "8790"))
+EMBED_MODEL = os.environ.get("EMBED_MODEL", "/models/Qwen3-Embedding-0.6B-Q8_0.gguf")
+EMBED_THREADS = os.environ.get("EMBED_THREADS", "4")
+EMBED_CTX_SIZE = os.environ.get("EMBED_CTX_SIZE", "4096")
+EMBED_BATCH_SIZE = os.environ.get("EMBED_BATCH_SIZE", "2048")
+EMBED_UBATCH_SIZE = os.environ.get("EMBED_UBATCH_SIZE", "2048")
+EMBED_PARALLEL = os.environ.get("EMBED_PARALLEL", "2")
+EMBED_POOLING = os.environ.get("EMBED_POOLING", "").strip()
+EMBED_NO_GPU = os.environ.get("EMBED_NO_GPU", "0") == "1"
+EMBED_GPU_LAYERS = "0" if EMBED_NO_GPU else os.environ.get("EMBED_GPU_LAYERS", "99")
+EMBED_IDLE_UNLOAD_SECS = max(0, int(os.environ.get("EMBED_IDLE_UNLOAD_SECS", "300")))
+EMBED_PREWARM = os.environ.get("EMBED_PREWARM", "0") == "1"
+
+_embed_lock = threading.Lock()
+_embed_state_lock = threading.Lock()
+_embed_proc = None
+_embed_inflight = 0
+_embed_last_used = 0.0
+
 
 class TransientError(RuntimeError):
     """Retryable upstream/subprocess failure mapped to HTTP 503."""
@@ -299,6 +319,192 @@ def _stop_whisper_server():
 
 
 atexit.register(_stop_whisper_server)
+
+
+def _can_use_embed_server() -> bool:
+    return (
+        os.path.isfile(EMBED_SERVER_BIN)
+        and os.access(EMBED_SERVER_BIN, os.X_OK)
+        and os.path.isfile(EMBED_MODEL)
+    )
+
+
+def _embed_health_ready(timeout: float = 0.5) -> bool:
+    conn = None
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", EMBED_SERVER_PORT, timeout=timeout)
+        conn.request("GET", "/health")
+        resp = conn.getresponse()
+        resp.read()
+        return resp.status == 200
+    except OSError:
+        return False
+    except http.client.HTTPException:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _ensure_embed_server() -> bool:
+    global _embed_proc, _embed_last_used
+    if not _can_use_embed_server():
+        return False
+    with _embed_lock:
+        if _embed_proc is not None and _embed_proc.poll() is None:
+            return True
+        cmd = [
+            EMBED_SERVER_BIN,
+            "-m",
+            EMBED_MODEL,
+            "--embedding",
+            "-c",
+            EMBED_CTX_SIZE,
+            "-b",
+            EMBED_BATCH_SIZE,
+            "-ub",
+            EMBED_UBATCH_SIZE,
+            "-np",
+            EMBED_PARALLEL,
+            "-ngl",
+            EMBED_GPU_LAYERS,
+            "-t",
+            EMBED_THREADS,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(EMBED_SERVER_PORT),
+        ]
+        if EMBED_POOLING:
+            cmd.extend(["--pooling", EMBED_POOLING])
+        print(f"starting llama-server (embedding): {' '.join(cmd)}", flush=True)
+        _embed_proc = subprocess.Popen(cmd, stdout=sys.stdout, stderr=sys.stderr)
+        deadline = time.monotonic() + 60.0
+        while time.monotonic() < deadline:
+            if _embed_proc.poll() is not None:
+                print(
+                    f"llama-server exited early with code {_embed_proc.returncode}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                _embed_proc = None
+                return False
+            if _embed_health_ready(timeout=0.5):
+                with _embed_state_lock:
+                    _embed_last_used = time.monotonic()
+                print("llama-server (embedding) is ready", flush=True)
+                return True
+            time.sleep(0.15)
+        print("llama-server timed out waiting for /health 200", file=sys.stderr, flush=True)
+        proc = _embed_proc
+        _embed_proc = None
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        return False
+
+
+def _stop_embed_server(reason: str = "shutdown"):
+    global _embed_proc
+    with _embed_lock:
+        proc = _embed_proc
+        _embed_proc = None
+    if proc is not None and proc.poll() is None:
+        print(f"stopping llama-server (embedding): {reason}", flush=True)
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+atexit.register(_stop_embed_server)
+
+
+def _embed_idle_watchdog(stop_event: threading.Event):
+    while not stop_event.wait(15.0):
+        if EMBED_IDLE_UNLOAD_SECS <= 0:
+            continue
+        should_unload = False
+        with _embed_state_lock:
+            if (
+                _embed_proc is not None
+                and _embed_proc.poll() is None
+                and _embed_inflight == 0
+                and _embed_last_used > 0.0
+                and (time.monotonic() - _embed_last_used) >= EMBED_IDLE_UNLOAD_SECS
+            ):
+                should_unload = True
+        if should_unload:
+            with _embed_lock:
+                with _embed_state_lock:
+                    still_idle = (
+                        _embed_proc is not None
+                        and _embed_proc.poll() is None
+                        and _embed_inflight == 0
+                        and (time.monotonic() - _embed_last_used) >= EMBED_IDLE_UNLOAD_SECS
+                    )
+                    proc = _embed_proc if still_idle else None
+                    if proc is not None:
+                        _embed_proc = None
+                if proc is not None:
+                    print(
+                        f"unloading llama-server after {EMBED_IDLE_UNLOAD_SECS}s idle",
+                        flush=True,
+                    )
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
+
+
+def run_embeddings(raw_json_bytes: bytes) -> tuple[int, bytes]:
+    global _embed_inflight, _embed_last_used
+    if not os.path.isfile(EMBED_MODEL):
+        raise TransientError(f"embedding model not found at {EMBED_MODEL}")
+    with _embed_state_lock:
+        _embed_inflight += 1
+        _embed_last_used = time.monotonic()
+    try:
+        if not _ensure_embed_server():
+            raise TransientError("failed to start llama-server for embeddings")
+        conn = http.client.HTTPConnection("127.0.0.1", EMBED_SERVER_PORT, timeout=180)
+        try:
+            headers = {
+                "Content-Type": "application/json",
+                "Content-Length": str(len(raw_json_bytes)),
+                "Connection": "close",
+            }
+            conn.request("POST", "/v1/embeddings", body=raw_json_bytes, headers=headers)
+            resp = conn.getresponse()
+            body = resp.read()
+            if resp.status >= 500 or resp.status == 429:
+                raise TransientError(
+                    f"llama-server HTTP {resp.status}: {body.decode('utf-8', 'replace')[:300]}"
+                )
+            return resp.status, body
+        except (OSError, TimeoutError, http.client.HTTPException) as exc:
+            _stop_embed_server("connection failure")
+            raise TransientError(f"llama-server connection failed: {exc}") from exc
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    finally:
+        with _embed_state_lock:
+            _embed_inflight = max(0, _embed_inflight - 1)
+            _embed_last_used = time.monotonic()
 
 
 def _encode_multipart(wav_bytes: bytes) -> tuple[bytes, str]:
@@ -545,6 +751,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/health":
             proc = _whisper_proc
             server_ready = proc is not None and proc.poll() is None
+            eproc = _embed_proc
+            embed_loaded = eproc is not None and eproc.poll() is None
             self._send_json(
                 200,
                 {
@@ -552,6 +760,10 @@ class Handler(BaseHTTPRequestHandler):
                     "whisper_model_ready": os.path.isfile(WHISPER_MODEL),
                     "whisper_model": os.path.basename(WHISPER_MODEL),
                     "whisper_backend": "server" if server_ready else "cli",
+                    "embed_model_ready": os.path.isfile(EMBED_MODEL),
+                    "embed_model": os.path.basename(EMBED_MODEL),
+                    "embed_loaded": embed_loaded,
+                    "embed_idle_unload_secs": EMBED_IDLE_UNLOAD_SECS,
                     "ocr_version": OCR_VERSION_STR,
                     "ocr_engine": "onnxruntime",
                     "ocr_instances": OCR_INSTANCES,
@@ -563,6 +775,22 @@ class Handler(BaseHTTPRequestHandler):
             )
         else:
             self._send_json(404, {"error": "not found"})
+
+    def _send_raw_json(self, status: int, body: bytes, close: bool = False):
+        client_wants_close = (self.headers.get("Connection") or "").lower() == "close"
+        should_close = close or client_wants_close or self.server.shutting_down.is_set()
+        if should_close:
+            self.close_connection = True
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        if should_close:
+            self.send_header("Connection", "close")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
 
     def do_POST(self):
         try:
@@ -582,6 +810,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, run_ocr(raw))
             elif self.path == "/transcribe":
                 self._send_json(200, run_transcribe(raw))
+            elif self.path in ("/v1/embeddings", "/embed"):
+                status, body = run_embeddings(raw)
+                self._send_raw_json(status, body)
             else:
                 self._send_json(404, {"error": "unknown endpoint"})
         except (TransientError, subprocess.TimeoutExpired) as exc:
@@ -613,6 +844,18 @@ def main():
         ).start()
     if OCR_PREWARM:
         threading.Thread(target=_prewarm_ocr_engines, name="ocr-prewarm", daemon=True).start()
+    embed_watchdog_stop = threading.Event()
+    if EMBED_IDLE_UNLOAD_SECS > 0:
+        threading.Thread(
+            target=_embed_idle_watchdog,
+            args=(embed_watchdog_stop,),
+            name="embed-idle-watchdog",
+            daemon=True,
+        ).start()
+    elif EMBED_PREWARM and _can_use_embed_server():
+        threading.Thread(
+            target=_ensure_embed_server, name="embed-prewarm", daemon=True
+        ).start()
     shutdown_started = threading.Event()
 
     def _handle_shutdown_signal(signum, _frame):
@@ -642,7 +885,9 @@ def main():
     try:
         server.serve_forever()
     finally:
+        embed_watchdog_stop.set()
         server.server_close()
+        _stop_embed_server("shutdown")
         _stop_whisper_server()
         print("wx-db-enrich stopped", flush=True)
 

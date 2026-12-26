@@ -191,7 +191,11 @@ impl WebState {
         self.invalidate_ord_maps();
         if refresh_search {
             let st = Arc::clone(self);
-            let _ = tokio::task::spawn_blocking(move || st.force_refresh_search()).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                st.force_refresh_search();
+                st.force_refresh_vectors();
+            })
+            .await;
         }
     }
 
@@ -201,6 +205,110 @@ impl WebState {
 
     pub(super) fn force_refresh_search(&self) {
         self.refresh_search_inner(true);
+    }
+
+    pub(super) fn refresh_vectors(&self) {
+        self.refresh_vectors_inner(false);
+    }
+
+    pub(super) fn force_refresh_vectors(&self) {
+        self.refresh_vectors_inner(true);
+    }
+
+    fn refresh_vectors_inner(&self, force: bool) {
+        if !force {
+            let last = self
+                .vectors_refreshed_at
+                .lock()
+                .expect("vectors_refreshed_at lock");
+            if last.elapsed() < SEARCH_REFRESH_MIN_INTERVAL {
+                return;
+            }
+        }
+        let mut guard = self.vectors.write().expect("vectors write lock");
+        match guard.as_mut() {
+            Some(r) => {
+                if r.refresh().is_err() {
+                    *guard =
+                        crate::vector::VectorReader::open_if_present(&self.paths, &self.archive_uid)
+                            .ok()
+                            .flatten();
+                }
+            }
+            None => {
+                *guard =
+                    crate::vector::VectorReader::open_if_present(&self.paths, &self.archive_uid)
+                        .ok()
+                        .flatten();
+            }
+        }
+        *self
+            .vectors_refreshed_at
+            .lock()
+            .expect("vectors_refreshed_at lock") = Instant::now();
+    }
+
+    pub(super) fn vector_status(&self) -> serde_json::Value {
+        self.refresh_vectors();
+        let configured = self.embed_client.is_some();
+        let guard = self.vectors.read().expect("vectors read lock");
+        match guard.as_ref() {
+            Some(vr) => {
+                let s = vr.status();
+                serde_json::json!({
+                    "configured": configured,
+                    "present": s.present,
+                    "model": s.model,
+                    "dims": s.dims,
+                    "chunk_count": s.chunk_count,
+                    "active_chunks": s.active_chunks,
+                    "rooms_tracked": s.rooms_tracked,
+                    "updated_ms": s.updated_ms,
+                })
+            }
+            None => serde_json::json!({
+                "configured": configured,
+                "present": false,
+                "model": self.embed_client.as_ref().map(|c| c.config().model.as_str()),
+                "dims": self.embed_client.as_ref().map(|c| c.config().dims).unwrap_or(crate::vector::DEFAULT_EMBED_DIMS),
+                "chunk_count": 0,
+                "active_chunks": 0,
+                "rooms_tracked": 0,
+                "updated_ms": null,
+            }),
+        }
+    }
+
+    /// Encodes `text` into a query embedding when semantic hybrid search is active, a non-empty
+    /// vector store exists, and the query contains unquoted terms. Gracefully returns `None` on
+    /// timeout or endpoint outage so search falls back to Phase 1 Smart lexical seamlessly.
+    pub(super) async fn embed_query_if_ready(
+        &self,
+        text: &str,
+        mode: search::SearchMode,
+        relevance: bool,
+        same_image: bool,
+    ) -> Option<Arc<Vec<f32>>> {
+        if mode != search::SearchMode::Smart
+            || !relevance
+            || same_image
+            || text.trim().is_empty()
+            || !crate::lexical::query_has_unquoted_clauses(text)
+        {
+            return None;
+        }
+        let client = self.embed_client.as_ref()?;
+        self.refresh_vectors();
+        let has_chunks = self
+            .vectors
+            .read()
+            .expect("vectors read lock")
+            .as_ref()
+            .is_some_and(|vr| vr.chunk_count() > 0);
+        if !has_chunks {
+            return None;
+        }
+        client.embed_query(text).await.ok()
     }
 
     fn refresh_search_inner(&self, force: bool) {

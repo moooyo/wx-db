@@ -76,3 +76,20 @@ No AI model, Python runtime, or GPU library is compiled into `wx-db`. Enrichment
 - **Image OCR (`--kind ocr`):** invokes either the internal Docker sidecar (`ops/enrich-sidecar/`, running `RapidOCR` PP-OCRv6 on ONNX Runtime) or an external OCR CLI/HTTP service, writing results into `blobs.ocr_text`.
 - **Smart filtering & resumability:** processes only `blobs` with `status = 'present'`, skips tiny icons/stickers (< 10 KB), supports `--since`, `--room`, `--limit`, `--retry-errors` (retrying only `err:...` blobs), `--retry-stale-empty` (retrying `empty` blobs recorded under an older or `NULL` model when upgrading `--model`), and `--force --model <name>` for full model upgrades; records failed/empty attempts and their `model` in SQLite `enrich_attempts` so non-text photos are not retried endlessly and `empty` results count toward coverage.
 - **Instant searchability:** writing `ocr_text` or `transcript_text` automatically marks every message referencing that `blob_sha256` in `index_dirty` and commits Tantivy incrementally.
+
+---
+
+## 5. Low-Write-Amplification Offline Semantic Search (`views/vector/`, `wx-db embed`)
+
+Semantic search is an optional derived layer that preserves single-SQLite simplicity, zero AI dependencies in the Rust binary, and ~1.0× write amplification:
+
+- **Decoupled OpenAI-compatible inference (`WX_DB_EMBED_ENDPOINT`):** `ops/enrich-sidecar/` bundles `llama-server --embedding` (Vulkan GPU in `Dockerfile.vulkan`, CPU in `Dockerfile`) exposing standard `POST /v1/embeddings` with lazy start and automatic idle unloading (`EMBED_IDLE_UNLOAD_SECS=300` by default, releasing RAM/VRAM back to 0 when idle without waking on `/health`). Any external OpenAI-compatible endpoint is also supported via `WX_DB_EMBED_ENDPOINT` + optional `WX_DB_EMBED_API_KEY`.
+- **Sealed conversation windows & full-domain coverage:**
+  - Chat messages are grouped per room into immutable conversation windows once silent for ≥ 15 minutes or reaching ~450 chars / 16 turns, folding body text, notes, forwarded passages, OCR text, and voice transcripts while skipping filler/placeholder noise (`"好"`, `"哈哈"`, `[动画表情]`). Active conversations remain unsealed until quiet so each chunk is embedded and written once.
+  - Complete articles (`capture_state = 'complete'`) are chunked into bounded paragraphs, and Moments combine text, link title, location, comments, and owner notes.
+- **Append-only flat quantized storage (`views/vector/`):**
+  - Pure safe Rust (`#![forbid(unsafe_code)]`) stores fixed-stride sequential files: `vectors.b1` (MRL 512d 1-bit sign codes, 64 B/chunk), `vectors.i8` (per-vector full-range symmetric int8 codes, 512 B/chunk), `meta.bin` (48 B pre-filter metadata), `tombstones.log` (8 B deleted slot IDs), and atomically renamed `manifest.json` holding per-room/article/moment cursors (zero writes to `archive.db`, excluded from backups).
+  - `VectorReader` keeps only `vectors.b1` + `meta.bin` + tombstone bitset in memory (~100 B/chunk), pre-filters exact `room`, `sender`, timestamp range, `kind`, and `has_image` before 1-bit XOR+POPCNT coarse top-K selection, and `pread`s only the top candidates from `vectors.i8` for full-precision `f32 × i8` cosine rescoring.
+  - `purge-record` appends slot tombstones and zero-fills matching `b1`/`i8` slices in place.
+- **Hybrid RRF fusion & graceful degradation:** in `mode=smart` (relevance order with unquoted terms), `wx-db web` caches query embeddings in an in-memory LRU and fuses Tantivy/FTS5 results with `views/vector/` hits via Reciprocal Rank Fusion (tagging semantic-only hits with `semantic: true`). Quoted `"..."` queries, `mode=exact`, or an unavailable embedding endpoint fall back cleanly to Phase 1 lexical search.
+

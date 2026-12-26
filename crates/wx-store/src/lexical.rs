@@ -8,7 +8,7 @@
 mod analyzer;
 pub(crate) use analyzer::passage_spans;
 pub use analyzer::{
-    fts5_compile_match_expr, fts5_compile_match_expr_with_mode, fts5_encode_passage,
+    fts5_compile_match_expr, fts5_compile_match_expr_with_mode, fts5_encode_passage, is_han,
     query_has_unquoted_clauses, SearchMode,
 };
 mod collector;

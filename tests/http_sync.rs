@@ -21,6 +21,7 @@ async fn spawn_server(
             api_token,
             sync_token,
             search_flush_interval: Some(std::time::Duration::ZERO),
+            ..Default::default()
         },
     )?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

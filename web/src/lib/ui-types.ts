@@ -212,6 +212,7 @@ export interface WebMomentComment {
 export interface WebMomentRow extends MomentRow {
   like_names?: string[];
   comments_resolved?: WebMomentComment[];
+  semantic?: boolean;
 }
 
 export interface MomentSearchResponse {

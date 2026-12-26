@@ -502,7 +502,7 @@ pub(super) fn spawn_background_maintenance(
         let endpoint = endpoint.trim().to_string();
         if !endpoint.is_empty() {
             let st = Arc::clone(state);
-            let mut shutdown = shutdown_rx;
+            let mut shutdown = shutdown_rx.clone();
             handles.push(tokio::spawn(async move {
                 let mut tick = tokio::time::interval(interval);
                 tick.tick().await;
@@ -527,6 +527,53 @@ pub(super) fn spawn_background_maintenance(
                 }
             }));
         }
+    }
+
+    if let (Some(interval), Some(embed_cfg)) = (
+        env_interval_secs("WX_DB_AUTO_EMBED_SECS"),
+        state.embed_client.as_ref().map(|c| c.config().clone()),
+    ) {
+        let st = Arc::clone(state);
+        let mut shutdown = shutdown_rx;
+        let tick_limit = std::env::var("WX_DB_AUTO_EMBED_LIMIT")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(2048);
+        handles.push(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(interval);
+            tick.tick().await;
+            loop {
+                if *shutdown.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    _ = tick.tick() => {}
+                }
+                if *shutdown.borrow() {
+                    break;
+                }
+                if let Some(job_guard) = st.maintenance.try_start("embed") {
+                    let mut opts = crate::embed::EmbedRunOptions::new(embed_cfg.clone());
+                    opts.limit = tick_limit;
+                    let (changed, err) =
+                        match crate::embed::run_embed_incremental(st.paths.root(), &opts).await {
+                            Ok(rep) => {
+                                if rep.embedded_chunks > 0 {
+                                    let st_r = Arc::clone(&st);
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        st_r.force_refresh_vectors();
+                                    })
+                                    .await;
+                                }
+                                (rep.embedded_chunks > 0, None)
+                            }
+                            Err(e) => (false, Some(format!("{e:#}"))),
+                        };
+                    MaintenanceRegistry::finish(&st, job_guard, changed, err).await;
+                }
+            }
+        }));
     }
 
     handles
@@ -895,6 +942,76 @@ pub(super) async fn api_admin_enrich(
     match run_enrich_job(&st, &endpoint).await {
         Ok((rep, any_enriched)) => {
             MaintenanceRegistry::finish(&st, job_guard, any_enriched, None).await;
+            Json(rep).into_response()
+        }
+        Err(e) => {
+            MaintenanceRegistry::finish(&st, job_guard, false, Some(format!("{e:#}"))).await;
+            err_resp(e)
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct EmbedAdminQuery {
+    #[serde(flatten)]
+    job: AdminJobQuery,
+    limit: Option<usize>,
+    scope: Option<String>,
+    rebuild: Option<String>,
+}
+
+pub(super) async fn api_admin_embed(
+    State(st): State<Arc<WebState>>,
+    AxumQuery(q): AxumQuery<EmbedAdminQuery>,
+) -> Response {
+    let Some(embed_cfg) = st.embed_client.as_ref().map(|c| c.config().clone()) else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "WX_DB_EMBED_ENDPOINT is not configured",
+        )
+            .into_response();
+    };
+    let Some(job_guard) = st.maintenance.try_start("embed") else {
+        return (StatusCode::CONFLICT, "embed already running").into_response();
+    };
+    let mut opts = crate::embed::EmbedRunOptions::new(embed_cfg);
+    opts.limit = q.limit.unwrap_or(0);
+    opts.scope = crate::vector::chunker::EmbedScope::parse(q.scope.as_deref());
+    opts.rebuild = parse_bool_param(q.rebuild.as_deref(), false);
+
+    if q.job.is_async() {
+        let st_bg = Arc::clone(&st);
+        tokio::spawn(async move {
+            let (changed, err) =
+                match crate::embed::run_embed_incremental(st_bg.paths.root(), &opts).await {
+                    Ok(rep) => {
+                        let st_r = Arc::clone(&st_bg);
+                        let _ = tokio::task::spawn_blocking(move || st_r.force_refresh_vectors())
+                            .await;
+                        (rep.embedded_chunks > 0 || opts.rebuild, None)
+                    }
+                    Err(e) => (false, Some(format!("{e:#}"))),
+                };
+            MaintenanceRegistry::finish(&st_bg, job_guard, changed, err).await;
+        });
+        return (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "accepted": true, "job": "embed" })),
+        )
+            .into_response();
+    }
+
+    match crate::embed::run_embed_incremental(st.paths.root(), &opts).await {
+        Ok(rep) => {
+            let st_r = Arc::clone(&st);
+            let _ = tokio::task::spawn_blocking(move || st_r.force_refresh_vectors()).await;
+            MaintenanceRegistry::finish(
+                &st,
+                job_guard,
+                rep.embedded_chunks > 0 || opts.rebuild,
+                None,
+            )
+            .await;
             Json(rep).into_response()
         }
         Err(e) => {

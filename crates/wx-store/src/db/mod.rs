@@ -76,6 +76,14 @@ impl ArchivePaths {
         self.views_dir().join("tantivy")
     }
 
+    pub fn vector_dir(&self) -> PathBuf {
+        self.views_dir().join("vector")
+    }
+
+    pub fn vector_lock_path(&self) -> PathBuf {
+        self.views_dir().join("vector.lock")
+    }
+
     pub fn derivatives_dir(&self) -> PathBuf {
         self.views_dir().join("derivatives")
     }
@@ -1053,14 +1061,19 @@ impl ArchiveDb {
 
         let mut candidate_blobs: BTreeSet<String> = BTreeSet::new();
         let record_key: String;
+        let mut msg_vector_hint: Option<(u64, i64)> = None;
 
         if entity_kind == "message" {
-            record_key = tx
-                .query_row("SELECT msg_key FROM messages WHERE id = ?1", [id], |r| {
-                    r.get(0)
-                })
+            let (mk, rid, ts): (String, String, i64) = tx
+                .query_row(
+                    "SELECT msg_key, room_id, sent_ts FROM messages WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
                 .optional()?
                 .ok_or_else(|| anyhow!("message {id} not found"))?;
+            record_key = mk;
+            msg_vector_hint = Some((crate::search::stable_ord(&rid), ts));
             {
                 let mut stmt = tx.prepare(
                     "SELECT blob_sha256, thumb_sha256 FROM message_attachments WHERE message_id = ?1",
@@ -1144,6 +1157,14 @@ impl ArchiveDb {
         }
 
         tx.commit()?;
+
+        // True deletion: tombstone and zero-fill derived semantic vectors if `views/vector/` exists.
+        let _ = crate::vector::purge_entity_if_present(
+            &self.paths,
+            entity_kind,
+            id,
+            msg_vector_hint,
+        );
 
         if !deleted_blobs.is_empty() {
             let mut state = self.load_local_state()?;

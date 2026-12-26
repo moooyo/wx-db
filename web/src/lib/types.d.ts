@@ -54,15 +54,15 @@ export type Snippet = { kind: string, text: string, spans: Array<[number, number
 
 export type SearchHitAttachment = { blob_sha256: string | null, thumb_sha256: string | null, filename: string | null, size_bytes: number | null, mime: string | null, width: number | null, height: number | null, blob_ref_count: number | null, };
 
-export type MessageHit = { id: number, msg_key: string, room_id: string, sender: string, sent_ts: number, recalled: boolean, snippets: Array<Snippet>, attachment: SearchHitAttachment | null, forward_title: string | null, };
+export type MessageHit = { id: number, msg_key: string, room_id: string, sender: string, sent_ts: number, recalled: boolean, snippets: Array<Snippet>, attachment: SearchHitAttachment | null, forward_title: string | null, semantic: boolean, };
 
-export type WebSearchHit = { sender_name: string, sender_avatar: string | null, room_title: string, room_avatar: string | null, id: number, msg_key: string, room_id: string, sender: string, sent_ts: number, recalled: boolean, snippets: Array<Snippet>, attachment: SearchHitAttachment | null, forward_title: string | null, };
+export type WebSearchHit = { sender_name: string, sender_avatar: string | null, room_title: string, room_avatar: string | null, id: number, msg_key: string, room_id: string, sender: string, sent_ts: number, recalled: boolean, snippets: Array<Snippet>, attachment: SearchHitAttachment | null, forward_title: string | null, semantic: boolean, };
 
 export type StructuredFacets = { room: { [key in string]: number }, sender: { [key in string]: number }, kind: { [key in string]: number }, month: { [key in string]: number }, };
 
 export type MessageSearchResponse = { total: number, facets: StructuredFacets, hits: Array<MessageHit>, next_cursor: string | null, fallback: boolean, };
 
-export type ArticleHit = { id: number, canonical_key: string, publisher_id: string, publisher_name: string | null, title: string | null, published_ts: number | null, capture_state: string, failure_reason: string | null, snippets: Array<Snippet>, };
+export type ArticleHit = { id: number, canonical_key: string, publisher_id: string, publisher_name: string | null, title: string | null, published_ts: number | null, capture_state: string, failure_reason: string | null, snippets: Array<Snippet>, semantic: boolean, };
 
 export type ArticleSearchResponse = { total: number, hits: Array<ArticleHit>, next_cursor: string | null, state_counts: { [key in string]: number }, fallback: boolean, };
 

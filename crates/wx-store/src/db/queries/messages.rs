@@ -509,6 +509,7 @@ impl ArchiveDb {
                 snippets,
                 attachment: hit_attachment,
                 forward_title,
+                semantic: false,
             });
         }
 

@@ -2774,3 +2774,295 @@ async fn web_search_smart_default_exact_mode_quotes_fallback_and_punctuation() -
     Ok(())
 }
 
+#[tokio::test]
+async fn web_semantic_hybrid_search_embed_cache_purge_and_degradation() -> Result<()> {
+    use axum::{routing::post, Json as AxumJson};
+
+    // Deterministic mock OpenAI `/v1/embeddings` server mapping conceptual clusters onto
+    // orthogonal 1024-dim vectors (truncated to MRL 512d by `wx-db`) even with zero lexical overlap.
+    let embed_calls = Arc::new(AtomicUsize::new(0));
+    let embed_calls_srv = Arc::clone(&embed_calls);
+    let mock_embed_app = Router::new().route(
+        "/v1/embeddings",
+        post(move |AxumJson(payload): AxumJson<serde_json::Value>| {
+            let calls = Arc::clone(&embed_calls_srv);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let inputs = payload["input"].as_array().cloned().unwrap_or_default();
+                let data: Vec<serde_json::Value> = inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, val)| {
+                        let s = val.as_str().unwrap_or("");
+                        let mut vec = vec![0.01f32; 1024];
+                        if s.contains("日本")
+                            || s.contains("酒店")
+                            || s.contains("东京")
+                            || s.contains("Hyatt")
+                        {
+                            for x in &mut vec[0..128] {
+                                *x = 1.0;
+                            }
+                        } else if s.contains("体检")
+                            || s.contains("指标")
+                            || s.contains("尿酸")
+                            || s.contains("脂肪肝")
+                        {
+                            for x in &mut vec[128..256] {
+                                *x = 1.0;
+                            }
+                        } else {
+                            for x in &mut vec[256..384] {
+                                *x = 1.0;
+                            }
+                        }
+                        serde_json::json!({ "index": idx, "embedding": vec })
+                    })
+                    .collect();
+                AxumJson(serde_json::json!({ "object": "list", "data": data }))
+            }
+        }),
+    );
+
+    let embed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let embed_addr = embed_listener.local_addr()?;
+    let embed_handle = tokio::spawn(async move {
+        let _ = axum::serve(embed_listener, mock_embed_app).await;
+    });
+
+    let dir = tempfile::tempdir()?;
+    let mut db = ArchiveDb::init(dir.path(), "semantic_web")?;
+    let old_ts = (wx_db::db::now_ms() / 1000) - 7200; // sealed > 15 min ago
+    db.ingest_batch(&[
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:r_travel:1".into(),
+            source_key: None,
+            room_id: "r_travel".into(),
+            sender: "wxid_a".into(),
+            server_id: Some(1),
+            msg_type: 1,
+            sub_type: 0,
+            sent_ts: old_ts,
+            sort_seq: 1,
+            outgoing: false,
+            recalled: false,
+            text: "东京新宿 Hyatt 订好了，离地铁站很近".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![],
+        }),
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:r_work:2".into(),
+            source_key: None,
+            room_id: "r_work".into(),
+            sender: "wxid_b".into(),
+            server_id: Some(2),
+            msg_type: 1,
+            sub_type: 0,
+            sent_ts: old_ts + 10,
+            sort_seq: 2,
+            outgoing: false,
+            recalled: false,
+            text: "报销发票请明天交财务".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![],
+        }),
+        IngestRecord::Article(ArticleInput {
+            canonical_key: "mp:sem:1:1".into(),
+            publisher_id: "pub_med".into(),
+            publisher_name: Some("健康笔记".into()),
+            title: Some("代谢健康科普".into()),
+            author: None,
+            published_ts: Some(old_ts),
+            canonical_url: "https://mp.weixin.qq.com/s/sem1".into(),
+            capture_state: "complete".into(),
+            html_sha256: None,
+            body_text: "尿酸偏高和轻度脂肪肝人群日常饮食与作息调整建议。".into(),
+            assets: Default::default(),
+            force: false,
+            ref_msg_key: None,
+            ref_item_index: 0,
+        }),
+        IngestRecord::Moment(MomentInput {
+            tid: "mom_sem_1".into(),
+            author: "wxid_a".into(),
+            posted_ts: old_ts,
+            text: "医生说今年尿酸偏高要多喝水少熬夜".into(),
+            location: None,
+            link_title: None,
+            link_url: None,
+            media_json: None,
+            likes_json: None,
+            comments_json: None,
+            raw_xml: String::new(),
+        }),
+    ])?;
+    search::rebuild(&db)?;
+    let travel_msg_id: i64 = db.conn().query_row(
+        "SELECT id FROM messages WHERE msg_key = 'srv:r_travel:1'",
+        [],
+        |r| r.get(0),
+    )?;
+    drop(db);
+
+    let embed_cfg = wx_db::embed::EmbedConfig {
+        endpoint: wx_db::embed::EmbedConfig::normalize_endpoint(&format!("http://{embed_addr}")),
+        api_key: None,
+        model: "Qwen3-Embedding-0.6B".into(),
+        dims: 512,
+        query_prefix: wx_db::embed::EmbedConfig::default_query_prefix("Qwen3-Embedding-0.6B"),
+    };
+    let app = web::build_router_with_config(
+        dir.path().to_path_buf(),
+        web::WebConfig {
+            embed: Some(embed_cfg),
+            ..Default::default()
+        },
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let web_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = reqwest::Client::new();
+
+    // 1. Trigger incremental semantic build via admin endpoint and confirm /api/status reports it.
+    let emb_rep: serde_json::Value = client
+        .post(format!("http://{addr}/api/admin/maintenance/embed"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(emb_rep["embedded_chunks"], 4);
+    assert_eq!(emb_rep["dims"], 512);
+
+    let status: serde_json::Value = client
+        .get(format!("http://{addr}/api/status"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(status["vector"]["present"], true);
+    assert_eq!(status["vector"]["chunk_count"], 4);
+
+    // 2. Semantic recall with ZERO shared characters (`去日本住的酒店` -> `东京新宿 Hyatt 订好了`).
+    let calls_before = embed_calls.load(Ordering::SeqCst);
+    let sem_msg: serde_json::Value = client
+        .get(format!("http://{addr}/api/search"))
+        .query(&[("q", "去日本住的酒店")])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(sem_msg["total"], 1);
+    assert_eq!(sem_msg["hits"][0]["msg_key"], "srv:r_travel:1");
+    assert_eq!(sem_msg["hits"][0]["semantic"], true);
+    assert_eq!(embed_calls.load(Ordering::SeqCst), calls_before + 1);
+
+    // 3. Overview search for the SAME query hits the LRU query-vector cache (0 extra GPU calls!).
+    let ov: serde_json::Value = client
+        .get(format!("http://{addr}/api/search/overview"))
+        .query(&[("q", "去日本住的酒店")])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(ov["messages"]["hits"][0]["msg_key"], "srv:r_travel:1");
+    assert_eq!(embed_calls.load(Ordering::SeqCst), calls_before + 1);
+
+    // 4. Exact mode & quoted phrase stay strictly literal (0 semantic hits).
+    let exact: serde_json::Value = client
+        .get(format!("http://{addr}/api/search"))
+        .query(&[("q", "去日本住的酒店"), ("mode", "exact")])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(exact["total"], 0);
+
+    let quoted: serde_json::Value = client
+        .get(format!("http://{addr}/api/search"))
+        .query(&[("q", "\"去日本住的酒店\"")])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(quoted["total"], 0);
+
+    // 5. Semantic recall across Articles and Moments (`体检指标异常` -> `尿酸偏高/脂肪肝`).
+    let art: serde_json::Value = client
+        .get(format!("http://{addr}/api/articles/search"))
+        .query(&[("q", "体检指标异常")])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(art["total"], 1);
+    assert_eq!(art["hits"][0]["canonical_key"], "mp:sem:1:1");
+    assert_eq!(art["hits"][0]["semantic"], true);
+
+    let mom: serde_json::Value = client
+        .get(format!("http://{addr}/api/moments/search"))
+        .query(&[("q", "体检指标异常")])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(mom["total"], 1);
+    assert_eq!(mom["hits"][0]["tid"], "mom_sem_1");
+    assert_eq!(mom["hits"][0]["semantic"], true);
+
+    // 6. True purge immediately tombstones & erases vector slot.
+    let purge_resp = client
+        .post(format!("http://{addr}/api/purge-record"))
+        .json(&serde_json::json!({
+            "kind": "message",
+            "id": travel_msg_id,
+            "block_rescan": false,
+        }))
+        .send()
+        .await?;
+    assert_eq!(purge_resp.status(), 200);
+
+    let after_purge: serde_json::Value = client
+        .get(format!("http://{addr}/api/search"))
+        .query(&[("q", "去日本住的酒店")])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(after_purge["total"], 0);
+
+    // 7. Graceful degradation when embedding endpoint goes offline: lexical search still returns 200.
+    embed_handle.abort();
+    let _ = embed_handle.await;
+    let degraded: serde_json::Value = client
+        .get(format!("http://{addr}/api/search"))
+        .query(&[("q", "报销的发票")])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(degraded["total"], 1);
+    assert_eq!(degraded["hits"][0]["msg_key"], "srv:r_work:2");
+
+    web_handle.abort();
+    Ok(())
+}
+
+

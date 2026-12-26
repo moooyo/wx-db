@@ -210,4 +210,11 @@
   font-size: var(--fs-meta);
 }
 
+.chip.kind-semantic {
+  background: color-mix(in srgb, var(--jade, #10b981) 14%, var(--chip));
+  color: var(--jade, #059669);
+  font-weight: 550;
+}
+
+
 

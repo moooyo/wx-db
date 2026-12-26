@@ -86,6 +86,7 @@ pub(in crate::web) async fn api_status(State(st): State<Arc<WebState>>) -> Respo
                     "ffmpeg_available": st.ffmpeg_available,
                     "silk_decoder_available": st.silk_decoder_available,
                 },
+                "vector": st.vector_status(),
             }))
             .into_response()
         }

@@ -147,6 +147,33 @@ pub enum ServerCmd {
         #[arg(long)]
         no_index: bool,
     },
+    /// Incrementally build or rebuild the append-only semantic vector index (`views/vector/`).
+    Embed {
+        /// OpenAI-compatible embeddings endpoint URL (or set `WX_DB_EMBED_ENDPOINT`).
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Optional Bearer token for the embeddings endpoint (or set `WX_DB_EMBED_API_KEY`).
+        #[arg(long)]
+        api_key: Option<String>,
+        /// Embedding model identifier recorded in `views/vector/manifest.json`.
+        #[arg(long)]
+        model: Option<String>,
+        /// Target MRL vector dimension (multiple of 64, default 512).
+        #[arg(long)]
+        dims: Option<usize>,
+        /// Domain scope: `all`, `messages`, `articles`, or `moments`.
+        #[arg(long, default_value = "all")]
+        scope: String,
+        /// Maximum chunks to embed in this run (`0` = unlimited until caught up).
+        #[arg(long, default_value_t = 0)]
+        limit: usize,
+        /// Texts sent per `/v1/embeddings` HTTP call.
+        #[arg(long, default_value_t = 32)]
+        batch_size: usize,
+        /// Reset `views/vector/` and rebuild from scratch (required when changing model/dims).
+        #[arg(long)]
+        rebuild: bool,
+    },
     /// Start the HTTP/2 backend server: Web UI, read API, and `/api/sync/*` ingestion API.
     Web {
         #[arg(long, default_value = "127.0.0.1:8787")]
@@ -521,6 +548,48 @@ pub async fn dispatch(root: &Path, cmd: ServerCmd) -> Result<()> {
                 no_index,
             };
             let rep = enrich::run_enrich_lock_free(root, &opts).await?;
+            print_json(&rep)
+        }
+        ServerCmd::Embed {
+            endpoint,
+            api_key,
+            model,
+            dims,
+            scope,
+            limit,
+            batch_size,
+            rebuild,
+        } => {
+            let env_cfg = crate::embed::EmbedConfig::from_env();
+            let resolved_ep = endpoint
+                .map(|e| crate::embed::EmbedConfig::normalize_endpoint(&e))
+                .or_else(|| env_cfg.as_ref().map(|c| c.endpoint.clone()))
+                .ok_or_else(|| {
+                    anyhow::anyhow!("set WX_DB_EMBED_ENDPOINT or pass --endpoint <URL>")
+                })?;
+            let resolved_model = model
+                .or_else(|| env_cfg.as_ref().map(|c| c.model.clone()))
+                .unwrap_or_else(|| crate::vector::DEFAULT_EMBED_MODEL.to_string());
+            let resolved_dims = dims
+                .or_else(|| env_cfg.as_ref().map(|c| c.dims))
+                .unwrap_or(crate::vector::DEFAULT_EMBED_DIMS);
+            let resolved_key = api_key.or_else(|| env_cfg.as_ref().and_then(|c| c.api_key.clone()));
+            let query_prefix = env_cfg
+                .as_ref()
+                .and_then(|c| c.query_prefix.clone())
+                .or_else(|| crate::embed::EmbedConfig::default_query_prefix(&resolved_model));
+            let mut opts = crate::embed::EmbedRunOptions::new(crate::embed::EmbedConfig {
+                endpoint: resolved_ep,
+                api_key: resolved_key,
+                model: resolved_model,
+                dims: resolved_dims,
+                query_prefix,
+            });
+            opts.scope = crate::vector::chunker::EmbedScope::parse(Some(&scope));
+            opts.limit = limit;
+            opts.batch_size = batch_size;
+            opts.rebuild = rebuild;
+            let rep = crate::embed::run_embed_incremental(root, &opts).await?;
             print_json(&rep)
         }
         ServerCmd::Web {

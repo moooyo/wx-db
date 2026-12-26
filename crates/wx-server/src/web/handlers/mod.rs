@@ -2,6 +2,7 @@
 use std::collections::HashMap;
 
 mod articles;
+mod hybrid;
 mod messages;
 mod moments;
 mod mutations;

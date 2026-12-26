@@ -86,6 +86,7 @@ export function MessageHitRow({
             {fmtFullDateTime(h.sent_ts)}
           </span>
           {primary && <KindChip kind={primary.kind} />}
+          {h.semantic && <span class="chip kind-semantic">语义</span>}
           {h.recalled && <KindChip kind="recalled" />}
         </div>
         {h.forward_title && (
@@ -528,7 +529,10 @@ export function SearchScopeResults({
             onClick={() => navigate(`/moments?around=${m.id}`)}
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', marginBottom: '6px' }}>
-              <strong style={{ color: 'var(--ink)' }}>{m.author_name}</strong>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                <strong style={{ color: 'var(--ink)' }}>{m.author_name}</strong>
+                {m.semantic && <span class="chip kind-semantic">语义</span>}
+              </span>
               <span class="mono subtle" style={{ fontSize: 'var(--fs-micro)' }}>
                 {fmtFullDateTime(m.posted_ts)} · 定位 →
               </span>
@@ -573,8 +577,21 @@ export function SearchScopeResults({
               >
                 <HighlightText text={a.title || a.canonical_key} query={urlQ} />
               </div>
-              <div class="subtle" style={{ fontSize: 'var(--fs-meta)', marginTop: '4px' }}>
-                {a.publisher_name || a.publisher_id} · {fmtShortDate(a.published_ts)}
+              <div
+                class="subtle"
+                style={{
+                  fontSize: 'var(--fs-meta)',
+                  marginTop: '4px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                  flexWrap: 'wrap',
+                }}
+              >
+                <span>
+                  {a.publisher_name || a.publisher_id} · {fmtShortDate(a.published_ts)}
+                </span>
+                {a.semantic && <span class="chip kind-semantic">语义</span>}
               </div>
               {a.snippets?.[0] && (
                 <div class="muted" style={{ fontSize: 'var(--fs-small)', marginTop: '6px' }}>

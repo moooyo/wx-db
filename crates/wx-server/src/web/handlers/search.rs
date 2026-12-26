@@ -57,16 +57,17 @@ pub(in crate::web) async fn api_search(
     State(st): State<Arc<WebState>>,
     AxumQuery(p): AxumQuery<SearchParams>,
 ) -> Response {
+    let text = p.q.unwrap_or_default();
+    let same_image = p.same_image.unwrap_or(false);
+    let (mode, relevance) =
+        resolve_search_mode_and_relevance(p.mode.as_deref(), p.relevance, &text, same_image);
+    // Compute query embedding BEFORE leasing a SQLite ReadPool connection.
+    let query_vec = st
+        .embed_query_if_ready(&text, mode, relevance, same_image)
+        .await;
+
     run_read(st, move |st, db| {
-        let text = p.q.unwrap_or_default();
         let skip_facets = p.facets == Some(false);
-        let same_image = p.same_image.unwrap_or(false);
-        let (mode, relevance) = resolve_search_mode_and_relevance(
-            p.mode.as_deref(),
-            p.relevance,
-            &text,
-            same_image,
-        );
         let contact_ms = WebState::contacts_latest_ms(db);
         let q = MessageSearchQuery {
             text: text.clone(),
@@ -99,8 +100,15 @@ pub(in crate::web) async fn api_search(
                 st.store_complete_ord_maps(contact_ms, full);
             };
             let started = Instant::now();
-            let result =
-                reader.search_messages_with_maps(db, &q, ord_maps.as_deref(), Some(&mut on_full));
+            let result = super::hybrid::search_messages_hybrid(
+                st,
+                db,
+                reader,
+                &q,
+                query_vec.as_deref().map(Vec::as_slice),
+                ord_maps.as_deref(),
+                Some(&mut on_full),
+            );
             if result.is_ok() && !text.trim().is_empty() {
                 st.search_metrics.record(!skip_facets, started.elapsed());
             }
@@ -379,16 +387,18 @@ pub(in crate::web) async fn api_search_overview(
     State(st): State<Arc<WebState>>,
     AxumQuery(p): AxumQuery<SearchParams>,
 ) -> Response {
+    let text = p.q.unwrap_or_default();
+    let same_image = p.same_image.unwrap_or(false);
+    let (mode, relevance) =
+        resolve_search_mode_and_relevance(p.mode.as_deref(), p.relevance, &text, same_image);
+    // Single cached query embedding reused across Messages, Images (OCR), Articles, and Moments.
+    let query_vec = st
+        .embed_query_if_ready(&text, mode, relevance, same_image)
+        .await;
+
     run_read(st, move |st, db| {
-        let text = p.q.unwrap_or_default();
         let trimmed = text.trim();
-        let same_image = p.same_image.unwrap_or(false);
-        let (mode, relevance) = resolve_search_mode_and_relevance(
-            p.mode.as_deref(),
-            p.relevance,
-            &text,
-            same_image,
-        );
+        let qv_slice = query_vec.as_deref().map(Vec::as_slice);
         let contact_ms = WebState::contacts_latest_ms(db);
         let cmap = st.cached_contact_display_map_at(db, contact_ms);
 
@@ -434,12 +444,14 @@ pub(in crate::web) async fn api_search_overview(
             };
             let guard = st.search.read().expect("search read lock");
             if let Some(reader) = guard.as_ref() {
-                let m = reader
-                    .search_messages_with_maps(db, &base_q, None, None)
-                    .unwrap_or_else(|_| empty_res());
-                let i = reader
-                    .search_messages_with_maps(db, &img_q, None, None)
-                    .unwrap_or_else(|_| empty_res());
+                let m = super::hybrid::search_messages_hybrid(
+                    st, db, reader, &base_q, qv_slice, None, None,
+                )
+                .unwrap_or_else(|_| empty_res());
+                let i = super::hybrid::search_messages_hybrid(
+                    st, db, reader, &img_q, qv_slice, None, None,
+                )
+                .unwrap_or_else(|_| empty_res());
                 let f = reader
                     .search_messages_with_maps(db, &file_q, None, None)
                     .unwrap_or_else(|_| empty_res());
@@ -533,7 +545,8 @@ pub(in crate::web) async fn api_search_overview(
             }
             (total, hits, None::<String>, false)
         } else {
-            match search::search_moments_query(
+            match super::hybrid::search_moments_hybrid(
+                st,
                 db,
                 &MomentSearchQuery {
                     text: text.clone(),
@@ -545,12 +558,18 @@ pub(in crate::web) async fn api_search_overview(
                     relevance,
                     mode,
                 },
+                qv_slice,
             ) {
-                Ok(v) => (
+                Ok((v, sem_ids)) => (
                     v.total,
                     v.hits
                         .into_iter()
-                        .map(|m| super::moments::enrich_moment(m, &cmap))
+                        .map(|m| {
+                            let is_sem = sem_ids.contains(&m.id);
+                            let mut row = super::moments::enrich_moment(m, &cmap);
+                            row.semantic = is_sem;
+                            row
+                        })
                         .collect(),
                     v.next_cursor,
                     v.fallback,
@@ -605,6 +624,7 @@ pub(in crate::web) async fn api_search_overview(
                                 capture_state,
                                 failure_reason: r.get(7).ok().flatten(),
                                 snippets: vec![],
+                                semantic: false,
                             });
                         }
                     }
@@ -612,7 +632,8 @@ pub(in crate::web) async fn api_search_overview(
             }
             (total, hits, None::<String>, false)
         } else {
-            match search::search_articles(
+            match super::hybrid::search_articles_hybrid(
+                st,
                 db,
                 &ArticleSearchQuery {
                     text: text.clone(),
@@ -625,6 +646,7 @@ pub(in crate::web) async fn api_search_overview(
                     relevance,
                     mode,
                 },
+                qv_slice,
             ) {
                 Ok(v) => (v.total, v.hits, v.next_cursor, v.fallback),
                 Err(_) => (0, Vec::new(), None, false),

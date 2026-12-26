@@ -7,6 +7,8 @@ pub(super) struct WebMomentRow {
     moment: MomentRow,
     like_names: Vec<String>,
     comments_resolved: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) semantic: bool,
 }
 
 #[derive(Deserialize)]
@@ -102,6 +104,7 @@ pub(super) fn enrich_moment(
         moment,
         like_names,
         comments_resolved,
+        semantic: false,
     }
 }
 
@@ -160,8 +163,24 @@ pub(in crate::web) async fn api_moments_search(
     State(st): State<Arc<WebState>>,
     AxumQuery(p): AxumQuery<MomentSearchParams>,
 ) -> Response {
+    let text = p.q.unwrap_or_default();
+    let (mode, relevance) = if text.trim().is_empty() {
+        (search::SearchMode::Exact, false)
+    } else {
+        super::search::resolve_search_mode_and_relevance(
+            p.mode.as_deref(),
+            p.relevance,
+            &text,
+            false,
+        )
+    };
+    let query_vec = if text.trim().is_empty() {
+        None
+    } else {
+        st.embed_query_if_ready(&text, mode, relevance, false).await
+    };
+
     run_read(st, move |st, db| {
-        let text = p.q.unwrap_or_default();
         if text.trim().is_empty() {
             // Filter-only moments browse when q is empty.
             let lim = p.limit.unwrap_or(30).clamp(1, 200) as i64;
@@ -259,12 +278,6 @@ pub(in crate::web) async fn api_moments_search(
             };
         }
 
-        let (mode, relevance) = super::search::resolve_search_mode_and_relevance(
-            p.mode.as_deref(),
-            p.relevance,
-            &text,
-            false,
-        );
         let mq = MomentSearchQuery {
             text,
             author: p.author,
@@ -275,13 +288,23 @@ pub(in crate::web) async fn api_moments_search(
             relevance,
             mode,
         };
-        match search::search_moments_query(db, &mq) {
-            Ok(v) => {
+        match super::hybrid::search_moments_hybrid(
+            st,
+            db,
+            &mq,
+            query_vec.as_deref().map(Vec::as_slice),
+        ) {
+            Ok((v, sem_ids)) => {
                 let cmap = st.cached_contact_display_map(db);
                 let hits: Vec<WebMomentRow> = v
                     .hits
                     .into_iter()
-                    .map(|m| enrich_moment(m, &cmap))
+                    .map(|m| {
+                        let is_sem = sem_ids.contains(&m.id);
+                        let mut row = enrich_moment(m, &cmap);
+                        row.semantic = is_sem;
+                        row
+                    })
                     .collect();
                 Json(serde_json::json!({
                     "total": v.total,

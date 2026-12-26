@@ -444,6 +444,19 @@ struct MsgHydrateRow {
     note: Option<String>,
 }
 
+/// Batch-hydrates message hits for an ordered slice of message IDs (used by both Tantivy search
+/// and hybrid RRF semantic fusion).
+pub fn hydrate_message_hits_by_ids(
+    db: &ArchiveDb,
+    ids: &[i64],
+    query_text: &str,
+    kind_filter: Option<&str>,
+    has_image: bool,
+    mode: SearchMode,
+) -> Result<Vec<MessageHit>> {
+    hydrate_message_hits_batch(db, ids, query_text, kind_filter, has_image, mode)
+}
+
 fn hydrate_message_hits_batch(
     db: &ArchiveDb,
     ids: &[i64],
@@ -690,7 +703,56 @@ fn hydrate_message_hits_batch(
             }
         }
         if snippets.is_empty() {
-            if !text.trim().is_empty() {
+            if !text.trim().is_empty() && allow("body") {
+                snippets.push(Snippet {
+                    kind: "body".into(),
+                    text,
+                    spans: vec![],
+                    offset_ms: None,
+                });
+            } else if allow("ocr")
+                && row_atts
+                    .iter()
+                    .any(|a| a.ocr_text.as_deref().is_some_and(|s| !s.trim().is_empty()))
+            {
+                if let Some(att) = row_atts
+                    .iter()
+                    .find(|a| a.ocr_text.as_deref().is_some_and(|s| !s.trim().is_empty()))
+                {
+                    if hit_attachment.is_none() {
+                        hit_attachment = Some(to_hit_att(att));
+                    }
+                    if let Some(ocr) = att.ocr_text.as_deref() {
+                        snippets.push(Snippet {
+                            kind: "ocr".into(),
+                            text: ocr.to_string(),
+                            spans: vec![],
+                            offset_ms: None,
+                        });
+                    }
+                }
+            } else if allow("voice")
+                && row_atts.iter().any(|a| {
+                    a.transcript_text
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                })
+            {
+                if let Some(att) = row_atts.iter().find(|a| {
+                    a.transcript_text
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                }) {
+                    if let Some(tr) = att.transcript_text.as_deref() {
+                        snippets.push(Snippet {
+                            kind: "voice".into(),
+                            text: tr.to_string(),
+                            spans: vec![],
+                            offset_ms: None,
+                        });
+                    }
+                }
+            } else if !text.trim().is_empty() {
                 snippets.push(Snippet {
                     kind: "body".into(),
                     text,
@@ -732,6 +794,7 @@ fn hydrate_message_hits_batch(
             snippets,
             attachment: hit_attachment,
             forward_title,
+            semantic: false,
         });
     }
 
@@ -858,6 +921,7 @@ fn verify_and_hydrate_same_image(
         snippets: matching_snippets,
         attachment: hit_attachment,
         forward_title: None,
+        semantic: false,
     };
     Ok(Some((hit, room_id)))
 }

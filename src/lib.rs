@@ -7,8 +7,8 @@
 
 pub use wx_collector::wechat;
 pub use wx_protocol as protocol;
-pub use wx_server::{articles, emoticons, enrich, media, web};
-pub use wx_store::{contacts, db, lexical, objects, search};
+pub use wx_server::{articles, embed, emoticons, enrich, media, web};
+pub use wx_store::{contacts, db, lexical, objects, search, vector};
 
 #[cfg(feature = "ledger")]
 pub use wx_ledger as ledger;

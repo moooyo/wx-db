@@ -19,8 +19,24 @@ pub(in crate::web) async fn api_article_search(
     State(st): State<Arc<WebState>>,
     AxumQuery(p): AxumQuery<ArticleSearchParams>,
 ) -> Response {
+    let text = p.q.unwrap_or_default();
+    let (mode, relevance) = if text.trim().is_empty() {
+        (search::SearchMode::Exact, false)
+    } else {
+        super::search::resolve_search_mode_and_relevance(
+            p.mode.as_deref(),
+            p.relevance,
+            &text,
+            false,
+        )
+    };
+    let query_vec = if text.trim().is_empty() {
+        None
+    } else {
+        st.embed_query_if_ready(&text, mode, relevance, false).await
+    };
+
     run_read(st, move |st, db| {
-        let text = p.q.unwrap_or_default();
         if text.trim().is_empty() {
             let lim = p.limit.unwrap_or(200).clamp(1, 500) as i64;
             let state_filter = p
@@ -142,6 +158,7 @@ pub(in crate::web) async fn api_article_search(
                         capture_state,
                         failure_reason,
                         snippets: vec![],
+                        semantic: false,
                     });
                 }
                 let next_cursor = if has_more {
@@ -163,12 +180,6 @@ pub(in crate::web) async fn api_article_search(
             };
         }
 
-        let (mode, relevance) = super::search::resolve_search_mode_and_relevance(
-            p.mode.as_deref(),
-            p.relevance,
-            &text,
-            false,
-        );
         let q = ArticleSearchQuery {
             text,
             publisher: p.publisher,
@@ -180,7 +191,12 @@ pub(in crate::web) async fn api_article_search(
             relevance,
             mode,
         };
-        match search::search_articles(db, &q) {
+        match super::hybrid::search_articles_hybrid(
+            st,
+            db,
+            &q,
+            query_vec.as_deref().map(Vec::as_slice),
+        ) {
             Ok(mut v) => {
                 let cmap = st.cached_contact_display_map(db);
                 for h in &mut v.hits {

@@ -31,6 +31,33 @@ RUN git init /tmp/whisper.cpp \
     && install -m 755 /tmp/whisper.cpp/build/bin/whisper-cli /usr/local/bin/whisper-cli \
     && install -m 755 /tmp/whisper.cpp/build/bin/whisper-server /usr/local/bin/whisper-server
 
+FROM debian:bookworm-slim AS llama-builder
+
+ARG LLAMA_CPP_REF=master
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    cmake \
+    g++ \
+    git \
+    make \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN git init /tmp/llama.cpp \
+    && git -C /tmp/llama.cpp remote add origin https://github.com/ggml-org/llama.cpp.git \
+    && git -C /tmp/llama.cpp fetch --depth 1 origin "${LLAMA_CPP_REF}" \
+    && git -C /tmp/llama.cpp checkout --detach FETCH_HEAD \
+    && cmake -S /tmp/llama.cpp -B /tmp/llama.cpp/build \
+       -DCMAKE_BUILD_TYPE=Release \
+       -DBUILD_SHARED_LIBS=OFF \
+       -DLLAMA_BUILD_SERVER=ON \
+       -DLLAMA_BUILD_TESTS=OFF \
+       -DLLAMA_BUILD_EXAMPLES=OFF \
+       -DLLAMA_CURL=OFF \
+       -DGGML_NATIVE=OFF \
+    && cmake --build /tmp/llama.cpp/build --target llama-server -j"$(nproc)" \
+    && install -m 755 /tmp/llama.cpp/build/bin/llama-server /usr/local/bin/llama-server
+
 FROM python:3.11-slim-bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -57,6 +84,7 @@ assert res.txts, f'PP-OCRv6 warmup failed: {res}'"
 
 COPY --from=whisper-builder /usr/local/bin/whisper-cli /usr/local/bin/whisper-cli
 COPY --from=whisper-builder /usr/local/bin/whisper-server /usr/local/bin/whisper-server
+COPY --from=llama-builder /usr/local/bin/llama-server /usr/local/bin/llama-server
 COPY server.py /app/server.py
 RUN useradd --system --create-home --uid 1000 --shell /usr/sbin/nologin wxdb \
     && chown -R wxdb:wxdb /usr/local/lib/python*/site-packages/rapidocr/models
@@ -64,6 +92,9 @@ RUN useradd --system --create-home --uid 1000 --shell /usr/sbin/nologin wxdb \
 ENV WHISPER_MODEL=/models/ggml-large-v3-turbo-q5_0.bin \
     WHISPER_LANG=zh \
     WHISPER_THREADS=6 \
+    EMBED_MODEL=/models/Qwen3-Embedding-0.6B-Q8_0.gguf \
+    EMBED_IDLE_UNLOAD_SECS=300 \
+    EMBED_NO_GPU=1 \
     OCR_VERSION=PP-OCRv6 \
     OCR_INSTANCES=1 \
     OCR_CONCURRENCY=10 \

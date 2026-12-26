@@ -303,6 +303,16 @@ struct ArtHydrateRow {
     body: String,
 }
 
+/// Batch-hydrates article hits for an ordered slice of article IDs (used by FTS5 and RRF fusion).
+pub fn hydrate_article_hits_by_ids(
+    db: &ArchiveDb,
+    ids: &[i64],
+    query_text: &str,
+    mode: SearchMode,
+) -> Result<Vec<ArticleHit>> {
+    hydrate_article_hits_batch(db, ids, query_text, mode)
+}
+
 fn hydrate_article_hits_batch(
     db: &ArchiveDb,
     ids: &[i64],
@@ -391,6 +401,16 @@ fn hydrate_article_hits_batch(
                 });
             }
         }
+        if snippets.is_empty() && !body.trim().is_empty() {
+            let trimmed = body.trim();
+            let end = ceil_char_boundary(trimmed, trimmed.len().min(240));
+            snippets.push(Snippet {
+                kind: "body".into(),
+                text: trimmed[..end].to_string(),
+                spans: vec![],
+                offset_ms: None,
+            });
+        }
         out.push(ArticleHit {
             id,
             canonical_key,
@@ -401,7 +421,62 @@ fn hydrate_article_hits_batch(
             capture_state,
             failure_reason,
             snippets,
+            semantic: false,
         });
+    }
+    Ok(out)
+}
+
+/// Batch-hydrates Moment rows in the exact order of `ids` (used by hybrid RRF semantic fusion).
+pub fn hydrate_moments_by_ids(
+    db: &ArchiveDb,
+    ids: &[i64],
+) -> Result<Vec<crate::db::MomentRow>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut by_id: HashMap<i64, crate::db::MomentRow> = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(SQL_IN_CHUNK_SIZE) {
+        let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT m.id, m.tid, m.author,
+                    COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author),
+                    c.avatar_sha256, m.posted_ts, m.text, m.location, m.link_title, m.link_url,
+                    m.media_json, m.likes_json, m.comments_json, m.note,
+                    (SELECT NULLIF(json_group_array(tag ORDER BY tag), '[]') FROM entity_tags
+                     WHERE entity_kind = 'moment' AND entity_id = m.id)
+             FROM moments m
+             LEFT JOIN contacts c ON c.handle = m.author
+             WHERE m.id IN ({placeholders})"
+        );
+        let mut stmt = db.conn().prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+        while let Some(r) = rows.next()? {
+            let row = crate::db::MomentRow {
+                id: r.get(0)?,
+                tid: r.get(1)?,
+                author: r.get(2)?,
+                author_name: r.get(3)?,
+                author_avatar: r.get(4)?,
+                posted_ts: r.get(5)?,
+                text: r.get(6)?,
+                location: r.get(7)?,
+                link_title: r.get(8)?,
+                link_url: r.get(9)?,
+                media_json: r.get(10)?,
+                likes_json: r.get(11)?,
+                comments_json: r.get(12)?,
+                note: r.get(13)?,
+                tags_json: r.get(14)?,
+            };
+            by_id.insert(row.id, row);
+        }
+    }
+    let mut out = Vec::with_capacity(ids.len());
+    for &id in ids {
+        if let Some(row) = by_id.remove(&id) {
+            out.push(row);
+        }
     }
     Ok(out)
 }
