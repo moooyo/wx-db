@@ -869,20 +869,21 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
               </div>
             )}
 
-            {expRect && (
-              <ContextMenu
-                anchorRect={expRect}
-                width={190}
-                onClose={() => setExpRect(null)}
-                items={[
-                  { label: '导出 Beancount', onSelect: () => triggerExport('beancount') },
-                  { label: '导出 CSV', onSelect: () => triggerExport('csv') },
-                ]}
-              />
-            )}
           </div>
         </main>
       </div>
+
+      {expRect && (
+        <ContextMenu
+          anchorRect={expRect}
+          width={190}
+          onClose={() => setExpRect(null)}
+          items={[
+            { label: '导出 Beancount', onSelect: () => triggerExport('beancount') },
+            { label: '导出 CSV', onSelect: () => triggerExport('csv') },
+          ]}
+        />
+      )}
     </div>
   );
 }

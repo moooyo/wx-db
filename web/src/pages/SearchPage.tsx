@@ -655,8 +655,12 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
     [navItems, effectivePreview]
   );
 
-  // Removable filter tokens inside search input
-  const facetTitles = msgFacetsData?.facet_titles || {};
+  // Sticky title cache so room/sender tokens stay human-readable even when combined filters return 0 hits
+  const facetTitleCacheRef = useRef<Record<string, string>>({});
+  if (msgFacetsData?.facet_titles) {
+    Object.assign(facetTitleCacheRef.current, msgFacetsData.facet_titles);
+  }
+  const facetTitles = facetTitleCacheRef.current;
   const tokens = useMemo(() => {
     const list: Array<{ key: string; label: string; remove: () => void }> = [];
     if (room) {
@@ -998,6 +1002,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
                                 class="txb"
                                 style={{ flex: 'none' }}
                                 onClick={() => {
+                                  facetTitleCacheRef.current[p.handle] = p.display_name;
                                   setSender(p.handle);
                                   setQInput('');
                                   setDebouncedQ('');
@@ -1057,6 +1062,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
                                 class="txb"
                                 style={{ flex: 'none' }}
                                 onClick={() => {
+                                  facetTitleCacheRef.current[r.room_id] = r.title;
                                   setRoom(r.room_id);
                                   setQInput('');
                                   setDebouncedQ('');

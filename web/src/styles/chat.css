@@ -135,7 +135,7 @@
 }
 .msg-row.incoming .msg-bubble { background: var(--bubble-in-bg); color: var(--bubble-in-fg); }
 .msg-row.outgoing .msg-bubble { background: var(--bubble-out-bg); color: var(--bubble-out-fg); }
-.recalled .msg-bubble {
+.msg-row.recalled .msg-bubble {
   background: none;
   box-shadow: inset 0 0 0 1px var(--hair);
   text-decoration: line-through;

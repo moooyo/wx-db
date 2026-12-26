@@ -1,4 +1,3 @@
-import { Gift } from 'lucide-preact';
 import { navigate } from '../../lib/api';
 import type { WebMessageRow } from '../../lib/ui-types';
 
@@ -53,10 +52,23 @@ export function RedPacketCard({ message: m }: { message: WebMessageRow }) {
   return (
     <button type="button" class="rm-redpacket" onClick={() => navigate('/ledger/red-packets')}>
       <span class="rm-redpacket-body">
-        <span class="rm-redpacket-seal">
-          <Gift size={18} aria-hidden="true" />
+        <span class="rm-redpacket-seal" aria-hidden="true">
+          <svg
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path d="M7.5 3.5h9a1 1 0 0 1 1 1v15a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-15a1 1 0 0 1 1-1Z" />
+            <path d="M6.5 8c1.5 1.3 2.8 2 3.6 2.3M17.5 8c-1.5 1.3-2.8 2-3.6 2.3" />
+            <circle cx="12" cy="11" r="2" />
+          </svg>
         </span>
-        <b class="truncate" style={{ fontWeight: 600, fontSize: '15px', flex: 1 }}>
+        <b class="t2" style={{ fontWeight: 600, fontSize: '15px', lineHeight: 1.4, flex: 1 }}>
           {wish}
         </b>
       </span>
