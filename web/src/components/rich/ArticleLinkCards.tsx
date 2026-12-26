@@ -129,14 +129,33 @@ export function ArticleLinkCard({ message: m }: { message: WebMessageRow }) {
 
   const body = (
     <>
-      <b class="t2" style={{ fontWeight: 600, lineHeight: 1.45, color: 'var(--ink)' }}>
-        {cardTitle}
-      </b>
-      {cardDigest && (
-        <span class="meta t2" style={{ display: '-webkit-box' }}>
-          {cardDigest}
+      <span class="row" style={{ alignItems: 'flex-start', gap: '12px' }}>
+        <span class="grow" style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+          <b class="t2" style={{ fontWeight: 600, lineHeight: 1.45, color: 'var(--ink)' }}>
+            {cardTitle}
+          </b>
+          {cardDigest && (
+            <span class="meta t2" style={{ display: '-webkit-box' }}>
+              {cardDigest}
+            </span>
+          )}
         </span>
-      )}
+        {single?.cover_sha256 && (
+          <img
+            src={blobUrl(single.cover_sha256, { thumb: 240 })}
+            alt=""
+            loading="lazy"
+            style={{
+              width: '52px',
+              height: '52px',
+              borderRadius: '6px',
+              objectFit: 'cover',
+              flex: 'none',
+              background: 'var(--fill)',
+            }}
+          />
+        )}
+      </span>
       <span class="row micro" style={{ justifyContent: 'space-between' }}>
         <span class="truncate">{cardSource}</span>
         {st ? <span class={st.cls}>{st.label}</span> : null}

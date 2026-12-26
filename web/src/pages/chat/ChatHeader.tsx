@@ -41,7 +41,14 @@ export function ChatHeader({
         class="cap gl who-cap"
         onClick={(e) => onOpenRoomProfile(e.currentTarget.getBoundingClientRect())}
       >
-        <span style={{ minWidth: 0 }}>
+        <span
+          style={{
+            minWidth: 0,
+            display: 'flex',
+            flexDirection: 'column',
+            justifyContent: 'center',
+          }}
+        >
           <b
             class="truncate"
             style={{

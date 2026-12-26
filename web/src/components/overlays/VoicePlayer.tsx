@@ -209,7 +209,11 @@ export function VoicePlayer({
               <span key={i} class="vg-bar played" style={{ height: `${h}%` }} />
             ))}
           </div>
-          <div ref={handleRef} class="vg-handle">
+          <div
+            ref={handleRef}
+            class="vg-handle"
+            style={{ opacity: playing || curSec > 0 || dragging ? 1 : 0 }}
+          >
             <span class="vg-needle" />
           </div>
         </div>
@@ -226,15 +230,22 @@ export function VoicePlayer({
             const end = seg.end_ms ?? (segments[i + 1]?.start_ms ?? (durSec * 1000 || Infinity));
             const isActive = playing && curMs >= start && curMs < end;
             return (
-              <button
+              <span
                 key={i}
-                type="button"
-                class={isActive ? 'p' : ''}
+                role="button"
+                tabIndex={0}
+                class={`vo-seg ${isActive ? 'p' : ''}`}
                 onClick={() => playFromMs(start)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    playFromMs(start);
+                  }
+                }}
               >
                 {seg.text}
                 {i < segments.length - 1 ? ' ' : ''}
-              </button>
+              </span>
             );
           })}
         </p>

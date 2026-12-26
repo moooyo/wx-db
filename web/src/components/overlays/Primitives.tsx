@@ -38,8 +38,10 @@ export function Popover({
     if (!el) return;
 
     const reposition = () => {
-      const vw = window.innerWidth;
-      const vh = window.innerHeight;
+      const host = (el.offsetParent as HTMLElement | null) || document.documentElement;
+      const hostRect = host.getBoundingClientRect();
+      const vw = host.clientWidth || hostRect.width || window.innerWidth;
+      const vh = host.clientHeight || hostRect.height || window.innerHeight;
       const margin = 14;
       const pw = Math.min(width, vw - margin * 2);
       const availMax = Math.max(200, vh - margin * 2);
@@ -53,50 +55,62 @@ export function Popover({
         return;
       }
 
+      const rel = {
+        left: anchorRect.left - hostRect.left,
+        right: anchorRect.right - hostRect.left,
+        top: anchorRect.top - hostRect.top,
+        bottom: anchorRect.bottom - hostRect.top,
+      };
+
       let left: number;
       let top: number;
       let origin = 'top left';
 
       if (placement === 'below') {
-        left = anchorRect.left;
+        left = rel.left;
         if (left + pw > vw - margin) {
-          left = anchorRect.right - pw;
+          left = rel.right - pw;
           origin = 'top right';
         }
         left = Math.max(margin, Math.min(vw - pw - margin, left));
-        top = anchorRect.bottom + 8;
+        top = rel.bottom + 8;
         if (top + naturalH > vh - margin) {
-          top = Math.max(margin, anchorRect.top - naturalH - 8);
+          top = Math.max(margin, rel.top - naturalH - 8);
           origin = origin.replace('top', 'bottom');
         }
       } else {
         // Side placement: keep inside <main> bounds when anchor is in main column, and clear top floating header
-        const mainEl = document.querySelector<HTMLElement>('.main');
-        const mainRect = mainEl ? mainEl.getBoundingClientRect() : null;
+        const mainEl = host.querySelector<HTMLElement>('.main') || document.querySelector<HTMLElement>('.main');
+        const mainRaw = mainEl ? mainEl.getBoundingClientRect() : null;
+        const mainRect = mainRaw
+          ? {
+              left: mainRaw.left - hostRect.left,
+              right: mainRaw.right - hostRect.left,
+            }
+          : null;
         const inMain =
           mainRect &&
-          anchorRect.left >= mainRect.left - 8 &&
-          anchorRect.right <= mainRect.right + 8;
+          rel.left >= mainRect.left - 8 &&
+          rel.right <= mainRect.right + 8;
         const boundLeft = inMain ? Math.max(margin, mainRect.left + 12) : margin;
         const boundRight = inMain ? Math.min(vw - margin, mainRect.right - 12) : vw - margin;
         const topSafe = inMain ? 72 : margin;
 
-        left = anchorRect.right + 10;
+        left = rel.right + 10;
         origin = 'left top';
         if (left + pw > boundRight) {
-          if (anchorRect.left - pw - 10 >= boundLeft) {
-            left = anchorRect.left - pw - 10;
+          if (rel.left - pw - 10 >= boundLeft) {
+            left = rel.left - pw - 10;
             origin = 'right top';
-          } else if (anchorRect.right + 10 + pw <= vw - margin) {
-            // Stay right of trigger card rather than covering it when <main> is narrow
-            left = anchorRect.right + 10;
+          } else if (rel.right + 10 + pw <= vw - margin) {
+            left = rel.right + 10;
             origin = 'left top';
           } else {
-            left = Math.max(margin, Math.min(vw - pw - margin, anchorRect.left));
+            left = Math.max(margin, Math.min(vw - pw - margin, rel.left));
             origin = 'center top';
           }
         }
-        top = Math.max(topSafe, anchorRect.top);
+        top = Math.max(topSafe, rel.top);
         if (top + naturalH > vh - margin) {
           top = Math.max(topSafe, vh - naturalH - margin);
         }
@@ -157,7 +171,7 @@ export function Popover({
         style={{
           left: `${pos.left}px`,
           top: `${pos.top}px`,
-          width: `${Math.min(width, typeof window !== 'undefined' ? window.innerWidth - 28 : width)}px`,
+          width: `min(${width}px, calc(100% - 28px))`,
           maxHeight: `${pos.maxHeight}px`,
           transformOrigin: pos.origin,
         }}
@@ -189,21 +203,29 @@ export function ContextMenu({ anchorRect, items, onClose, width = 180 }: Context
   const [pos, setPos] = useState({ left: 14, top: 14, origin: 'top left' });
 
   useLayoutEffect(() => {
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
+    const el = menuRef.current;
+    const host = (el?.offsetParent as HTMLElement | null) || document.documentElement;
+    const hostRect = host.getBoundingClientRect();
+    const vw = host.clientWidth || hostRect.width || window.innerWidth;
+    const vh = host.clientHeight || hostRect.height || window.innerHeight;
     const margin = 14;
     const mh = items.length * 36 + 14;
     const mw = Math.min(width, vw - margin * 2);
 
-    let left = anchorRect.left;
+    const relLeft = anchorRect.left - hostRect.left;
+    const relRight = anchorRect.right - hostRect.left;
+    const relTop = anchorRect.top - hostRect.top;
+    const relBottom = anchorRect.bottom - hostRect.top;
+
+    let left = relLeft;
     let origin = 'top left';
     if (left + mw > vw - margin) {
-      left = Math.max(margin, anchorRect.right - mw);
+      left = Math.max(margin, relRight - mw);
       origin = 'top right';
     }
-    let top = anchorRect.bottom + 6;
+    let top = relBottom + 6;
     if (top + mh > vh - margin) {
-      top = Math.max(margin, anchorRect.top - mh - 6);
+      top = Math.max(margin, relTop - mh - 6);
       origin = origin.replace('top', 'bottom');
     }
     if (top < margin) top = margin;

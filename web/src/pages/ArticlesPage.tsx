@@ -260,11 +260,19 @@ export function ArticlesPage({
     [detail?.safe_html]
   );
 
+  const prevSelectedIdRef = useRef<number | null>(selectedId);
   useEffect(() => {
-    setPast(false);
-    if (scrRef.current) scrRef.current.scrollTop = 0;
-    if (ringRef.current) ringRef.current.style.strokeDashoffset = '56.5';
-    if (minsRef.current) minsRef.current.textContent = `剩 ${totalMins} 分钟`;
+    const switched =
+      prevSelectedIdRef.current !== null && prevSelectedIdRef.current !== selectedId;
+    prevSelectedIdRef.current = selectedId;
+    if (switched) {
+      setPast(false);
+      if (scrRef.current) scrRef.current.scrollTop = 0;
+      if (ringRef.current) ringRef.current.style.strokeDashoffset = '56.5';
+    }
+    if (minsRef.current && (!scrRef.current || scrRef.current.scrollTop === 0)) {
+      minsRef.current.textContent = `剩 ${totalMins} 分钟`;
+    }
   }, [selectedId, totalMins]);
 
   const handleReadScroll = () => {
@@ -705,64 +713,64 @@ export function ArticlesPage({
               </div>
             )}
           </div>
-
-          {annRect && detail && (
-            <Popover
-              anchorRect={annRect}
-              onClose={() => setAnnRect(null)}
-              placement="below"
-              width={320}
-              ariaLabel="备注与标签"
-            >
-              <label style={{ display: 'block' }}>
-                <span class="micro" style={{ display: 'block', marginBottom: '5px' }}>
-                  备注
-                </span>
-                <textarea
-                  class="fld"
-                  rows={3}
-                  value={noteDraft}
-                  onInput={(e) => handleNoteChange(e.currentTarget.value)}
-                />
-              </label>
-              <label style={{ display: 'block', marginTop: '11px' }}>
-                <span class="micro" style={{ display: 'block', marginBottom: '5px' }}>
-                  标签
-                </span>
-                <input
-                  class="fld"
-                  type="text"
-                  placeholder="回车添加"
-                  value={tagInput}
-                  onInput={(e) => setTagInput(e.currentTarget.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      addCustomTag();
-                    }
-                  }}
-                />
-              </label>
-              <div class="row" style={{ flexWrap: 'wrap', gap: '6px', marginTop: '9px' }}>
-                {allTagOptions.map((t) => {
-                  const on = tagsDraft.includes(t);
-                  return (
-                    <button
-                      key={t}
-                      type="button"
-                      class={`chip ${on ? 'active' : ''}`}
-                      aria-pressed={on}
-                      onClick={() => toggleTag(t)}
-                    >
-                      #{t}
-                    </button>
-                  );
-                })}
-              </div>
-            </Popover>
-          )}
         </main>
       </div>
+
+      {annRect && detail && (
+        <Popover
+          anchorRect={annRect}
+          onClose={() => setAnnRect(null)}
+          placement="below"
+          width={320}
+          ariaLabel="备注与标签"
+        >
+          <label style={{ display: 'block' }}>
+            <span class="micro" style={{ display: 'block', marginBottom: '5px' }}>
+              备注
+            </span>
+            <textarea
+              class="fld"
+              rows={3}
+              value={noteDraft}
+              onInput={(e) => handleNoteChange(e.currentTarget.value)}
+            />
+          </label>
+          <label style={{ display: 'block', marginTop: '11px' }}>
+            <span class="micro" style={{ display: 'block', marginBottom: '5px' }}>
+              标签
+            </span>
+            <input
+              class="fld"
+              type="text"
+              placeholder="回车添加"
+              value={tagInput}
+              onInput={(e) => setTagInput(e.currentTarget.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  addCustomTag();
+                }
+              }}
+            />
+          </label>
+          <div class="row" style={{ flexWrap: 'wrap', gap: '6px', marginTop: '9px' }}>
+            {allTagOptions.map((t) => {
+              const on = tagsDraft.includes(t);
+              return (
+                <button
+                  key={t}
+                  type="button"
+                  class={`chip ${on ? 'active' : ''}`}
+                  aria-pressed={on}
+                  onClick={() => toggleTag(t)}
+                >
+                  #{t}
+                </button>
+              );
+            })}
+          </div>
+        </Popover>
+      )}
 
       {impOpen && (
         <Popover
@@ -810,12 +818,11 @@ export function ArticlesPage({
               </b>
               <span class="meta">{impBusy ? impFileName : '.mhtml / .mht'}</span>
             </span>
-            <span
-              class="meter"
-              style={{ width: '220px', visibility: impBusy ? 'visible' : 'hidden' }}
-            >
-              <i style={{ width: `${impPct}%` }} />
-            </span>
+            {impBusy && (
+              <span class="meter" style={{ width: '220px' }}>
+                <i style={{ width: `${impPct}%` }} />
+              </span>
+            )}
           </button>
         </Popover>
       )}

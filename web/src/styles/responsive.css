@@ -67,8 +67,8 @@
     .rail::before { background: rgba(46, 46, 50, .74); }
   }
 
-  .lbv { --mw: 100cqw; --mh: calc(100vh - 148px); }
-  .lb-info { top: 10px; left: 10px; padding-right: 16px; max-width: calc(100cqw - 214px); }
+  .lbv { --mw: 100cqw; --mh: calc(100% - 148px); }
+  .cap.lb-info { top: 10px; left: 10px; padding: 0 18px 0 5px; max-width: calc(100cqw - 188px); }
   .lb-acts { top: 10px; right: 10px; }
   .lb-ar { display: none; }
   .lb-x { width: 46px; }
@@ -102,6 +102,7 @@
   .fh { top: 10px; left: 10px; right: calc(10px + var(--r, 0px)); gap: 7px; }
   .fh::before { inset: -10px calc(-10px - var(--r, 0px)) -24px -10px; }
   .cap { height: 46px; padding: 0 5px; }
+  .cap.who-cap { padding: 0 16px; }
   .cap.icon-btn { width: 46px; height: 46px; padding: 0; border-radius: 9999px; }
   .cap-t { padding: 0 16px; }
   .flow { padding: 72px 14px 40px; }

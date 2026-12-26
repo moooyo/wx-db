@@ -104,6 +104,19 @@ export function LocationCard({ message: m }: { message: WebMessageRow }) {
   return (
     <div class="rm-map">
       <div class="rm-map-canvas">
+        <svg class="rm-map-svg" viewBox="0 0 270 112" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+          <rect width="270" height="112" fill="#ECEEE6" />
+          <path d="M-8 18 L78 -4 L112 52 L16 86 Z" fill="#D5E7CE" />
+          <path d="M188 54 L278 24 L278 118 L174 118 Z" fill="#D5E7CE" />
+          <path d="M0 92 Q 74 74 134 94 T 274 72" fill="none" stroke="#B6D7F2" stroke-width="11" stroke-linecap="round" />
+          <rect x="114" y="14" width="38" height="22" rx="3" fill="#E1E2DC" />
+          <rect x="160" y="10" width="46" height="26" rx="3" fill="#E1E2DC" />
+          <rect x="34" y="54" width="34" height="18" rx="3" fill="#E1E2DC" />
+          <path d="M-6 46 L276 34" fill="none" stroke="#FFFFFF" stroke-width="6" />
+          <path d="M98 -6 L142 118" fill="none" stroke="#FFFFFF" stroke-width="5.5" />
+          <path d="M196 -6 L168 118" fill="none" stroke="#FFFFFF" stroke-width="4" />
+          <path d="M-6 78 L276 16" fill="none" stroke="#F4CF87" stroke-width="5" />
+        </svg>
         <span class={`rm-map-pin ${isLive ? 'live' : ''}`}>
           {isLive ? <Radio size={15} aria-hidden="true" /> : <MapPin size={15} aria-hidden="true" />}
         </span>
