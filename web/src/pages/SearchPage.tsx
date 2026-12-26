@@ -461,15 +461,34 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
     if (effectiveScope === 'contacts') {
       return buildRecent12Months({});
     }
+    const pick = (...maps: Array<Record<string, number> | undefined | null>) => {
+      for (const m of maps) {
+        if (m && Object.keys(m).length > 0) return m;
+      }
+      return null;
+    };
     let map: Record<string, number> = {};
     if (effectiveScope === 'moments') {
-      map = momentsInfinite.firstPage?.month_facets || overview?.moments?.month_facets || {};
+      map = pick(momentsInfinite.firstPage?.month_facets, overview?.moments?.month_facets) || {};
     } else if (effectiveScope === 'articles') {
-      map = articlesInfinite.firstPage?.month_facets || overview?.articles?.month_facets || {};
+      const serverMap = pick(articlesInfinite.firstPage?.month_facets, overview?.articles?.month_facets);
+      if (serverMap) {
+        map = serverMap;
+      } else {
+        const hits = articlesInfinite.items.length ? articlesInfinite.items : overview?.articles?.hits || [];
+        const bucketed: Record<string, number> = {};
+        for (const a of hits) {
+          if (!a.published_ts) continue;
+          const d = new Date(a.published_ts * 1000);
+          const ym = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+          bucketed[ym] = (bucketed[ym] || 0) + 1;
+        }
+        map = bucketed;
+      }
     } else if (effectiveScope === 'ledger') {
-      map = overview?.ledger?.month_facets || ledgerEntriesFull?.month_facets || {};
+      map = pick(overview?.ledger?.month_facets, ledgerEntriesFull?.month_facets) || {};
     } else if (effectiveScope === 'images' || effectiveScope === 'files') {
-      map = msgInfinite.firstPage?.facets?.month || msgFacetsData?.facets?.month || {};
+      map = pick(msgInfinite.firstPage?.facets?.month, msgFacetsData?.facets?.month) || {};
     } else {
       map = msgFacetsData?.facets?.month || {};
     }
@@ -479,7 +498,9 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
     momentsInfinite.firstPage?.month_facets,
     overview?.moments?.month_facets,
     articlesInfinite.firstPage?.month_facets,
+    articlesInfinite.items,
     overview?.articles?.month_facets,
+    overview?.articles?.hits,
     overview?.ledger?.month_facets,
     ledgerEntriesFull?.month_facets,
     msgInfinite.firstPage?.facets?.month,
@@ -1464,6 +1485,14 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
             )}
           </div>
 
+          {filterOpen && isActive && (
+            <div
+              class="veil"
+              style={{ zIndex: 11 }}
+              onClick={() => setFilterOpen(false)}
+            />
+          )}
+
           {/* Floating Search Input + Scope Tabs + Filter Popover */}
           <div class="fh wrap2">
             <div class="cap gl sf">
@@ -1565,18 +1594,12 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
             )}
 
             {filterOpen && isActive && (
-              <>
-                <div
-                  class="veil"
-                  style={{ zIndex: 40 }}
-                  onClick={() => setFilterOpen(false)}
-                />
-                <div
-                  class="popover pop-in fpanel"
-                  role="dialog"
-                  aria-label="筛选"
-                  style={{ transformOrigin: 'right top' }}
-                >
+              <div
+                class="popover pop-in fpanel"
+                role="dialog"
+                aria-label="筛选"
+                style={{ transformOrigin: 'right top' }}
+              >
                   <div class="fcols">
                     <section>
                       <h3>类型</h3>
@@ -1710,7 +1733,6 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
                     </section>
                   </div>
                 </div>
-              </>
             )}
           </div>
         </main>

@@ -50,7 +50,7 @@
 .onlyc {
   position: absolute;
   z-index: 11;
-  top: 56px;
+  top: 60px;
   left: 0;
   height: 38px;
   padding: 0 5px 0 6px;
@@ -59,6 +59,7 @@
   color: var(--ink);
   animation: popIn .48s cubic-bezier(.34, 1.32, .5, 1);
 }
+.onlyc .avatar { border-radius: 50% !important; }
 
 /* Timeline */
 .flow:has(> .conv) { overflow-anchor: none; }

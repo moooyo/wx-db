@@ -33,7 +33,7 @@
 
   /* Liquid Glass Materials (floating controls only) */
   --g-fill: linear-gradient(180deg, rgba(255, 255, 255, .72), rgba(255, 255, 255, .56));
-  --g-pop: rgba(252, 252, 253, .84);
+  --g-pop: rgba(252, 252, 253, .78);
   --g-edge:
     inset 0 0 0 .5px rgba(255, 255, 255, .70),
     inset 1.5px 1.5px 1.5px -1px #FFFFFF,

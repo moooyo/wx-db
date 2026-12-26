@@ -30,7 +30,7 @@ export function ChatHeader({
         type="button"
         class="cap gl icon-btn sm"
         aria-label="返回会话列表"
-        style={{ width: '48px', justifyContent: 'center', border: 0 }}
+        style={{ width: '46px', justifyContent: 'center', border: 0 }}
         onClick={onBackMobile}
       >
         <ChevronLeft size={20} aria-hidden="true" />
@@ -82,7 +82,7 @@ export function ChatHeader({
             sha256={senderFilter.avatar}
             size={28}
           />
-          <span>只看{senderFilter.name}</span>
+          <span>只看 {senderFilter.name}</span>
           <button
             type="button"
             class="icon-btn"

@@ -515,7 +515,8 @@ export function SearchPreviewPane({
                 alt=""
                 style={{
                   width: 'calc(100% - 8px)',
-                  maxHeight: '220px',
+                  aspectRatio: '16 / 9',
+                  maxHeight: '200px',
                   objectFit: 'cover',
                   borderRadius: '8px',
                   margin: '0 4px 14px',

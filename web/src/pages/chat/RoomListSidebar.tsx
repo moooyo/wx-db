@@ -1,3 +1,4 @@
+import { Fragment } from 'preact';
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { Pin } from 'lucide-preact';
 import { apiJson, apiPost, fmtShortDate, navigate, prefersReducedMotion, qs } from '../../lib/api';
@@ -187,7 +188,7 @@ export function RoomListSidebar({
                   : r.last_message.preview
                 : r.last_preview || '';
               return (
-                <div key={r.room_id}>
+                <Fragment key={r.room_id}>
                   {showDivider && <div class="room-pin-divider" />}
                   <div
                     class={`room-row ${isPinned ? 'pinned' : ''} ${isActive ? 'active' : ''}`}
@@ -228,7 +229,7 @@ export function RoomListSidebar({
                       </div>
                     </button>
                   </div>
-                </div>
+                </Fragment>
               );
             })}
             <InfiniteScrollFooter

@@ -130,7 +130,7 @@ export function MessageAttachments({
                 <>
                   <button
                     type="button"
-                    class="txb"
+                    class="txb go"
                     style={{ marginTop: '4px', padding: '2px 2px', fontSize: '13px' }}
                     aria-expanded={isOcrOpen}
                     onClick={() => onToggleOcr(ocrKey)}
@@ -139,7 +139,7 @@ export function MessageAttachments({
                   </button>
                   <div class={`exp ${isOcrOpen ? 'on' : ''}`}>
                     <div>
-                      <div class="msg-bubble" style={{ fontSize: '13.5px', background: 'var(--bub)', color: 'var(--ink)' }}>
+                      <div class="msg-bubble" style={{ fontSize: '13.5px' }}>
                         {a.ocr_text}
                       </div>
                     </div>
@@ -230,12 +230,13 @@ export function MessageAttachments({
             <span class="rm-file-badge">{ext}</span>
             <span class="grow">
               <b
-                class="t2"
+                class="truncate"
+                title={fname}
                 style={{
+                  display: 'block',
                   fontWeight: 600,
                   color: 'var(--ink)',
                   lineHeight: 1.4,
-                  overflowWrap: 'anywhere',
                 }}
               >
                 {fname}

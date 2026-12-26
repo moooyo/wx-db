@@ -58,7 +58,7 @@
   .solo, .gray { --l: 0px; }
   .railw { left: 0; right: 0; top: auto; bottom: 0; padding: 0 14px 14px; }
   .rail { width: 100%; height: 58px; flex-direction: row; padding: 4px; border-radius: 29px; }
-  .rail-nav { flex: 1; flex-direction: row; justify-content: space-between; gap: 0; }
+  .rail-nav { flex: 1; min-width: 0; flex-direction: row; justify-content: space-between; gap: 0; overflow: clip; border-radius: 25px; }
   .rail-item { width: auto; flex: 1; height: 50px; border-radius: 25px; }
   .rail-lens { border-radius: 25px; }
   .in > .railw, .host:has(.wx.in) > .railw { display: none; }
@@ -78,7 +78,14 @@
   .wx:not(.in):not(.solo) > .stage > .tbar { display: none; }
   .hasp, .hasp.off { --r: 53px; }
   .hasp.tb, .hasp.tb.off { --r: 133px; }
-  .stage .calp.popover { top: 64px !important; bottom: auto !important; }
+  .stage .calp.popover {
+    left: 10px !important;
+    right: 10px !important;
+    width: auto !important;
+    max-width: none !important;
+    top: 64px !important;
+    bottom: auto !important;
+  }
 
   .list, .list.w { width: 100%; padding-left: 0; --side: var(--bg); box-shadow: none; }
   .dock { left: 12px; right: 12px; top: 10px; }
@@ -93,7 +100,9 @@
   .in .list { display: none; }
 
   .fh { top: 10px; left: 10px; right: calc(10px + var(--r, 0px)); gap: 7px; }
-  .cap { height: 46px; }
+  .fh::before { inset: -10px calc(-10px - var(--r, 0px)) -24px -10px; }
+  .cap { height: 46px; padding: 0 5px; }
+  .cap.icon-btn { width: 46px; height: 46px; padding: 0; border-radius: 9999px; }
   .cap-t { padding: 0 16px; }
   .flow { padding: 72px 14px 40px; }
   .solo .flow, .gray .flow { padding-bottom: 92px; }
@@ -154,7 +163,7 @@
   .paper .scr { padding: 78px 20px 60px; }
   .read h1 { font-size: 23px; }
 
-  .lh { grid-template-columns: 1fr; padding: 4px 4px 10px; gap: 12px; }
+  .lh { grid-template-columns: 1fr; padding: 4px 4px 10px; gap: 0; }
   .tb .hd { display: none; }
   .tb th.wt { width: 21% !important; }
   .tb td { text-overflow: clip; }
@@ -166,7 +175,7 @@
   .tb th.wq { width: 33% !important; }
   .tb .dt { min-width: 0; }
   .lsum { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-  .lsum b { display: block; margin: 2px 0 0; }
+  .lsum b { display: block; margin: 1px 0 0; }
   .tb th, .tb td { padding: 0 4px; }
   .tb th { height: 36px; }
 

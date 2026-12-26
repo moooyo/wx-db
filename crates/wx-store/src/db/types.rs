@@ -93,6 +93,8 @@ pub struct MessageArticleRef {
     pub publisher_name: Option<String>,
     pub canonical_url: String,
     pub capture_state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

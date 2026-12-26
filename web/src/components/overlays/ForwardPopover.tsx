@@ -77,7 +77,7 @@ export function ForwardPopover({
       : [];
 
   return (
-    <Popover anchorRect={anchorRect} onClose={onClose} ariaLabel={current.title} width={410}>
+    <Popover anchorRect={anchorRect} onClose={onClose} ariaLabel={current.title} width={356}>
       <div class="fwd-crumb">
         {depth > 1 ? (
           <button
@@ -93,7 +93,7 @@ export function ForwardPopover({
             {current.title}
           </span>
         )}
-        <span class="micro mono">{current.items.length} 条</span>
+        {depth > 1 && <span class="micro mono">{current.items.length} 条</span>}
       </div>
 
       <div class="fwd-list">

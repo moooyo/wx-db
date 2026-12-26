@@ -216,6 +216,22 @@ export function MessageDetailPopover({
               <dt>消息编号</dt>
               <dd class="mono">{message.id}</dd>
               <dt>类型</dt>
+              <dd>
+                {({
+                  1: '文本',
+                  3: '图片',
+                  34: '语音',
+                  42: '名片',
+                  43: '视频',
+                  47: '表情',
+                  48: '位置',
+                  49: '卡片 / 链接',
+                  50: '通话',
+                  10000: '系统消息',
+                  10002: '系统提示',
+                } as Record<number, string>)[message.msg_type] || '消息'}
+              </dd>
+              <dt>协议类型</dt>
               <dd class="mono">
                 {message.msg_type}
                 {message.sub_type ? ` / ${message.sub_type}` : ''}
