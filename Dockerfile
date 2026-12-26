@@ -70,6 +70,10 @@ RUN chmod +x /usr/local/bin/wx-db /usr/local/bin/wx-db-backup-restic.sh \
     && mkdir -p /data/wx-db \
     && chown wxdb:wxdb /data/wx-db
 
+# Keep glibc per-thread malloc arenas bounded on high-vCPU Linux hosts so long-running
+# background indexing and HTTP workers do not accumulate unused 64 MiB arenas.
+ENV MALLOC_ARENA_MAX=2
+
 USER wxdb
 VOLUME ["/data/wx-db"]
 EXPOSE 8787

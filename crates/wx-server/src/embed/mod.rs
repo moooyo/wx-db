@@ -299,7 +299,7 @@ impl EmbedRunOptions {
             scope: EmbedScope::All,
             limit: 0,
             batch_size: 32,
-            flush_size: 256,
+            flush_size: 1024,
             rebuild: false,
         }
     }
