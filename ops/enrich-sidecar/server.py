@@ -430,6 +430,7 @@ atexit.register(_stop_embed_server)
 
 
 def _embed_idle_watchdog(stop_event: threading.Event):
+    global _embed_proc
     while not stop_event.wait(15.0):
         if EMBED_IDLE_UNLOAD_SECS <= 0:
             continue
