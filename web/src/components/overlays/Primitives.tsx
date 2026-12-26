@@ -10,6 +10,8 @@ export interface PopoverProps {
   placement?: 'side' | 'below' | 'center';
   /** Darken backdrop (only for Article `.mhtml` import modal per spec). */
   dimBackdrop?: boolean;
+  /** Reserve height for expandable content (e.g. `<details>`) so expanding grows downward without shifting top. */
+  reserveHeight?: number;
   className?: string;
   children?: ComponentChildren;
   width?: number;
@@ -25,6 +27,7 @@ export function Popover({
   ariaLabel = '浮层',
   placement = 'side',
   dimBackdrop = false,
+  reserveHeight,
   className = '',
   children,
   width = 320,
@@ -46,7 +49,10 @@ export function Popover({
       const pw = Math.min(width, vw - margin * 2);
       const availMax = Math.max(200, vh - margin * 2);
       const bodyScrollH = bodyRef.current ? bodyRef.current.scrollHeight : 280;
-      const naturalH = Math.min(availMax, bodyScrollH + 2);
+      const naturalH = Math.min(
+        availMax,
+        Math.max(bodyScrollH + 2, reserveHeight ?? 0)
+      );
 
       if (placement === 'center' || !anchorRect) {
         const left = Math.max(margin, Math.round((vw - pw) / 2));
@@ -130,7 +136,7 @@ export function Popover({
     reposition();
     window.addEventListener('resize', reposition);
     let ro: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== 'undefined' && bodyRef.current) {
+    if (!reserveHeight && typeof ResizeObserver !== 'undefined' && bodyRef.current) {
       ro = new ResizeObserver(reposition);
       ro.observe(bodyRef.current);
       if (bodyRef.current.firstElementChild) {
@@ -141,7 +147,7 @@ export function Popover({
       window.removeEventListener('resize', reposition);
       ro?.disconnect();
     };
-  }, [anchorRect, width, placement]);
+  }, [anchorRect, width, placement, reserveHeight]);
 
   useEffect(() => {
     const prevFocus = document.activeElement as HTMLElement | null;
@@ -195,10 +201,19 @@ export interface ContextMenuProps {
   items: ContextMenuItem[];
   onClose: () => void;
   width?: number;
+  gap?: number;
+  className?: string;
 }
 
 /** Compact floating glass action menu (right-click on rooms, message `...` menu, ledger export). */
-export function ContextMenu({ anchorRect, items, onClose, width = 180 }: ContextMenuProps) {
+export function ContextMenu({
+  anchorRect,
+  items,
+  onClose,
+  width = 184,
+  gap = 6,
+  className = '',
+}: ContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ left: 14, top: 14, origin: 'top left' });
 
@@ -223,14 +238,14 @@ export function ContextMenu({ anchorRect, items, onClose, width = 180 }: Context
       left = Math.max(margin, relRight - mw);
       origin = 'top right';
     }
-    let top = relBottom + 6;
+    let top = relBottom + gap;
     if (top + mh > vh - margin) {
-      top = Math.max(margin, relTop - mh - 6);
+      top = Math.max(margin, relTop - mh - gap);
       origin = origin.replace('top', 'bottom');
     }
     if (top < margin) top = margin;
     setPos({ left, top, origin });
-  }, [anchorRect, items.length, width]);
+  }, [anchorRect, items.length, width, gap]);
 
   useEffect(() => {
     const prevFocus = document.activeElement as HTMLElement | null;
@@ -267,7 +282,7 @@ export function ContextMenu({ anchorRect, items, onClose, width = 180 }: Context
       <div
         ref={menuRef}
         role="menu"
-        class="popover sheet-pop pop-in menu"
+        class={`popover sheet-pop pop-in menu ${className}`}
         style={{
           left: `${pos.left}px`,
           top: `${pos.top}px`,

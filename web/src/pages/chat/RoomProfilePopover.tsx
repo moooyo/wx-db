@@ -1,12 +1,10 @@
-import { apiJson, apiPost, fmtDate, navigate, qs } from '../../lib/api';
-import { queryClient, useQuery } from '../../lib/query';
+import { apiJson, fmtMonthKey, fmtMonthLabel, navigate, parseJsonSafe, qs } from '../../lib/api';
+import { useQuery } from '../../lib/query';
 import type {
   AnchorRect,
   ContactProfile,
   RoomMemberRow,
-  RoomPinResponse,
   RoomSummary,
-  ShowToastFn,
   SolitaireRow,
 } from '../../lib/ui-types';
 import { Avatar } from '../../components/Motion';
@@ -15,9 +13,10 @@ import { Popover } from '../../components/Overlays';
 export interface RoomProfilePopoverProps {
   room: RoomSummary;
   anchorRect: AnchorRect;
+  placement?: 'below' | 'side';
+  showPin?: boolean;
   onClose: () => void;
-  onPinnedChange?: (pinnedTs: number | null) => void;
-  showToast: ShowToastFn;
+  onTogglePin?: () => void;
 }
 
 const KIND_LABELS: Record<string, string> = {
@@ -28,15 +27,16 @@ const KIND_LABELS: Record<string, string> = {
 };
 
 /**
- * Room / group profile card opened from clicking the Chat top-left title capsule.
- * Displays owner, member count, announcement, solitaires, and pin switch.
+ * Room / group / biz / DM header profile card opened from the Chat title capsule
+ * or from clicking a biz sender avatar in the timeline.
  */
 export function RoomProfilePopover({
   room,
   anchorRect,
+  placement = 'below',
+  showPin = true,
   onClose,
-  onPinnedChange,
-  showToast,
+  onTogglePin,
 }: RoomProfilePopoverProps) {
   const isGroup = room.kind === 'group';
   const isPerson = room.kind === 'person';
@@ -72,27 +72,14 @@ export function RoomProfilePopover({
   const ownerRow = members?.find((m) => m.is_owner);
   const ownerName = ownerRow?.display_name || room.owner || null;
   const memberCount = members?.length || room.member_count || 0;
-
-  const handleTogglePin = async () => {
-    const nextPinned = !isPinned;
-    try {
-      const res = await apiPost<RoomPinResponse>(
-        `/api/rooms/${encodeURIComponent(room.room_id)}/pin`,
-        { pinned: nextPinned }
-      );
-      onPinnedChange?.(res.pinned_ts);
-      queryClient.invalidate('/api/rooms');
-      showToast(nextPinned ? '已置顶' : '已取消置顶');
-    } catch {
-      showToast('置顶操作失败', 'error');
-    }
-  };
+  const labels = parseJsonSafe<string[]>(contact?.labels_json ?? room.labels_json, []);
+  const wxId = contact?.alias_id || contact?.handle || '';
 
   return (
     <Popover
       anchorRect={anchorRect}
       onClose={onClose}
-      placement="below"
+      placement={placement}
       ariaLabel={room.title}
       width={326}
     >
@@ -149,31 +136,37 @@ export function RoomProfilePopover({
               </dd>
             </>
           )}
-          {isPerson && contact?.alias_id && (
+          {isPerson && wxId && (
             <>
               <dt>微信号</dt>
-              <dd>{contact.alias_id}</dd>
+              <dd>{wxId}</dd>
             </>
           )}
-          {isPerson && contact?.region && (
+          {isPerson && (contact?.region || room.region) && (
             <>
               <dt>地区</dt>
-              <dd>{contact.region}</dd>
+              <dd>{contact?.region || room.region}</dd>
             </>
           )}
-          {isPerson && contact?.signature && (
+          {isPerson && (contact?.signature || room.signature) && (
             <>
               <dt>签名</dt>
-              <dd>{contact.signature}</dd>
+              <dd>{contact?.signature || room.signature}</dd>
             </>
           )}
-          {!isGroup && room.first_ts && (
+          {isPerson && labels.length > 0 && (
+            <>
+              <dt>标签</dt>
+              <dd>{labels.join('、')}</dd>
+            </>
+          )}
+          {!isGroup && !isPerson && room.first_ts && (
             <>
               <dt>最早</dt>
-              <dd>{fmtDate(room.first_ts)}</dd>
+              <dd>{fmtMonthLabel(fmtMonthKey(room.first_ts))}</dd>
             </>
           )}
-          {!isGroup && (
+          {!isGroup && !isPerson && (
             <>
               <dt>消息</dt>
               <dd class="mono">{(room.message_count || 0).toLocaleString('en-US')} 条</dd>
@@ -204,16 +197,34 @@ export function RoomProfilePopover({
           </div>
         )}
 
-        <button
-          type="button"
-          class="swr"
-          role="switch"
-          aria-checked={isPinned}
-          onClick={() => void handleTogglePin()}
-        >
-          <span class="grow">置顶聊天</span>
-          <span class="switch-pill" aria-checked={isPinned} />
-        </button>
+        {showPin && onTogglePin && (
+          <button
+            type="button"
+            class="swr"
+            role="switch"
+            aria-checked={isPinned}
+            onClick={onTogglePin}
+          >
+            <span class="grow">置顶聊天</span>
+            <span class="switch-pill" aria-checked={isPinned} />
+          </button>
+        )}
+
+        {isPerson && (
+          <div class="row" style={{ flexWrap: 'wrap', gap: '8px' }}>
+            <button
+              type="button"
+              class="btn btn-secondary"
+              style={{ flex: '1 1 auto' }}
+              onClick={() => {
+                onClose();
+                navigate(`/search${qs({ sender: contact?.handle || room.room_id })}`);
+              }}
+            >
+              检索 TA 的消息
+            </button>
+          </div>
+        )}
       </div>
     </Popover>
   );

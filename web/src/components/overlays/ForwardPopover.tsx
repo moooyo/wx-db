@@ -1,12 +1,5 @@
-import { useState } from 'preact/hooks';
-import {
-  ChevronLeft,
-  ChevronRight,
-  Download,
-  ExternalLink,
-  Layers,
-  Link2,
-} from 'lucide-preact';
+import { useRef, useState } from 'preact/hooks';
+import { ChevronLeft, Download, ExternalLink, Link2 } from 'lucide-preact';
 import { blobUrl, extractUrlHost, fmtBytes, safeHttpUrl } from '../../lib/api';
 import type {
   AnchorRect,
@@ -45,9 +38,25 @@ export function ForwardPopover({
   const [stack, setStack] = useState<ForwardStackFrame[]>([
     { title: title || '合并转发', items: items || [] },
   ]);
+  const [minHeight, setMinHeight] = useState(0);
+  const contentRef = useRef<HTMLDivElement>(null);
 
   const current = stack[stack.length - 1] || { title: '合并转发', items: [] };
   const depth = stack.length;
+
+  const pushFrame = (frame: ForwardStackFrame) => {
+    const h = contentRef.current?.offsetHeight || 0;
+    if (h > 0) setMinHeight((prev) => Math.max(prev, h));
+    setStack((s) => [...s, frame]);
+  };
+
+  const popFrame = () => {
+    setStack((s) => {
+      const next = s.length > 1 ? s.slice(0, -1) : s;
+      if (next.length <= 1) setMinHeight(0);
+      return next;
+    });
+  };
 
   const findItemAtt = (it: ForwardItem): AttachmentRow | null => {
     if (!attachments.length || !it.dataid) return null;
@@ -77,26 +86,32 @@ export function ForwardPopover({
       : [];
 
   return (
-    <Popover anchorRect={anchorRect} onClose={onClose} ariaLabel={current.title} width={356}>
-      <div class="fwd-crumb">
-        {depth > 1 ? (
-          <button
-            type="button"
-            class="fwd-back"
-            onClick={() => setStack((s) => (s.length > 1 ? s.slice(0, -1) : s))}
+    <Popover anchorRect={anchorRect} onClose={onClose} ariaLabel={current.title} width={360}>
+      <div
+        ref={contentRef}
+        style={depth > 1 && minHeight > 0 ? { minHeight: `${minHeight}px` } : undefined}
+      >
+        <div class="fwd-crumb" style={{ paddingBottom: 0, marginBottom: '12px' }}>
+          {depth > 1 && (
+            <button type="button" class="fwd-back" onClick={popFrame}>
+              <ChevronLeft size={14} aria-hidden="true" />
+              <span>返回</span>
+            </button>
+          )}
+          <b
+            class="grow truncate"
+            style={{ fontSize: '15.5px', fontWeight: 600, color: 'var(--ink)' }}
           >
-            <ChevronLeft size={14} aria-hidden="true" />
-            <span>返回</span>
-          </button>
-        ) : (
-          <span style={{ fontSize: '15px', fontWeight: 600, color: 'var(--ink)' }} class="truncate">
             {current.title}
-          </span>
-        )}
-        {depth > 1 && <span class="micro mono">{current.items.length} 条</span>}
-      </div>
+          </b>
+          {depth > 1 && (
+            <span class="micro mono" style={{ flexShrink: 0 }}>
+              {current.items.length} 条
+            </span>
+          )}
+        </div>
 
-      <div class="fwd-list">
+        <div class="fwd-list">
         {current.items.map((it, i) => {
           const nested = Array.isArray(it.items) && it.items.length > 0 ? it.items : null;
           const isNestedRecord = Boolean(nested || it.datatype === '17');
@@ -119,21 +134,13 @@ export function ForwardPopover({
                   disabled={!nested}
                   onClick={() => {
                     if (nested) {
-                      setStack((s) => [...s, { title: it.title || '嵌套转发', items: nested }]);
+                      pushFrame({ title: it.title || '嵌套转发', items: nested });
                     }
                   }}
                 >
                   <div class="fwd-nested-top">
-                    <span class="fwd-nested-title">
-                      <Layers size={13} aria-hidden="true" />
-                      {it.title || '聊天记录'}
-                    </span>
-                    {nested && (
-                      <span class="fwd-nested-cnt">
-                        {nested.length} 条
-                        <ChevronRight size={13} aria-hidden="true" />
-                      </span>
-                    )}
+                    <span class="fwd-nested-title">{it.title || '聊天记录'}</span>
+                    {nested && <span class="fwd-nested-cnt mono">{nested.length} 条</span>}
                   </div>
                   {it.desc && <div class="fwd-nested-previews">{it.desc}</div>}
                 </button>
@@ -185,7 +192,7 @@ export function ForwardPopover({
               ) : att && att.role === 'file' && att.blob_sha256 ? (
                 <a
                   class="fwd-inline-file"
-                  href={blobUrl(att.blob_sha256)}
+                  href={blobUrl(att.blob_sha256, { raw: true })}
                   download={att.filename || 'file'}
                 >
                   <Download size={14} aria-hidden="true" />
@@ -213,7 +220,7 @@ export function ForwardPopover({
                     <a
                       key={a.slot || idx}
                       class="fwd-inline-file"
-                      href={blobUrl(sha)}
+                      href={blobUrl(sha, { raw: true })}
                       download={a.filename || 'file'}
                     >
                       <Download size={13} />
@@ -244,6 +251,7 @@ export function ForwardPopover({
             </div>
           </div>
         )}
+        </div>
       </div>
     </Popover>
   );

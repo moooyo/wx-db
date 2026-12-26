@@ -40,7 +40,7 @@
   background: rgba(60, 60, 67, .20);
   transition: height .42s cubic-bezier(.19, 1, .22, 1), background-color .15s;
 }
-.glb-col:disabled .glb-bar { min-height: 4px; border-radius: 3px; background: rgba(60, 60, 67, .12); }
+.glb-col:disabled .glb-bar { background: rgba(60, 60, 67, .10); }
 .glb-col.hot:not(:disabled) .glb-bar { background: rgba(60, 60, 67, .52); }
 .glb-col.active:not(:disabled) .glb-bar { background: #2F92FF; }
 
@@ -86,7 +86,7 @@
   border-radius: 12px;
   white-space: nowrap;
   font-size: 12px;
-  color: var(--subtle);
+  color: var(--ink);
   background: var(--g-pop);
   -webkit-backdrop-filter: blur(20px) saturate(180%);
   backdrop-filter: blur(20px) saturate(180%);

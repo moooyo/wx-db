@@ -1,9 +1,9 @@
+import { Fragment } from 'preact';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { Heart, PanelRight, Play, X } from 'lucide-preact';
 import {
   apiJson,
   blobUrl,
-  fmtDate,
   fmtFullDateTime,
   fmtMonthKey,
   fmtMonthLabel,
@@ -12,6 +12,7 @@ import {
   navigate,
   parseJsonSafe,
   qs,
+  safeHttpUrl,
 } from '../lib/api';
 import { getPageState, getSavedScroll, savePageState, saveScroll } from '../lib/pageMemory';
 import { useQuery } from '../lib/query';
@@ -23,7 +24,6 @@ import type {
   LightboxMedia,
   MomentNotificationPage,
   MomentNotificationRow,
-  MomentSearchResponse,
   MomentStatsResponse,
   WebMomentMediaItem,
   WebMomentRow,
@@ -36,6 +36,11 @@ import {
 } from '../components/Motion';
 import { MonthBars, buildYearMonths, yearsGridCols } from '../components/MonthBars';
 import { Popover } from '../components/overlays/Primitives';
+
+interface MomentMediaItem extends WebMomentMediaItem {
+  width?: number | null;
+  height?: number | null;
+}
 
 export interface MomentsPageProps {
   aroundId: string | null;
@@ -67,9 +72,9 @@ export function MomentsPage({
 
   const [author, setAuthor] = useState<string | null>(authorParam ?? mem?.author ?? null);
   const [authorName, setAuthorName] = useState<string | null>(mem?.authorName ?? null);
-  const [monthFilter, setMonthFilter] = useState<string | null>(null);
+  const [jumpBeforeTs, setJumpBeforeTs] = useState<number | null>(null);
   const [side, setSide] = useState<boolean>(
-    mem?.side ?? (typeof window !== 'undefined' ? window.innerWidth >= 1180 : true)
+    mem?.side ?? (typeof window !== 'undefined' ? window.innerWidth > 1180 : true)
   );
   const [sideMoved, setSideMoved] = useState(false);
   const [stab, setStab] = useState<'b' | 'n'>(mem?.stab ?? 'b');
@@ -77,6 +82,7 @@ export function MomentsPage({
   const [curMonth, setCurMonth] = useState<string>(mem?.curMonth ?? nowMonth);
   const [flashId, setFlashId] = useState<number | null>(parsedAround);
   const [jumpTargetId, setJumpTargetId] = useState<number | null>(parsedAround);
+  const [mediaDims, setMediaDims] = useState<Record<string, [number, number]>>({});
   const [profilePop, setProfilePop] = useState<{
     handle: string;
     name: string;
@@ -85,30 +91,77 @@ export function MomentsPage({
   } | null>(null);
 
   const tz = useMemo(() => getLocalTzOffsetMins(), []);
+  const flashTimerRef = useRef<number | null>(null);
+  const pendingJumpYmRef = useRef<string | null>(null);
+  const programmaticScrollUntilRef = useRef<number>(0);
+
+  const clearFlash = useCallback(() => {
+    if (flashTimerRef.current != null) {
+      window.clearTimeout(flashTimerRef.current);
+      flashTimerRef.current = null;
+    }
+    setFlashId(null);
+  }, []);
+
+  const triggerFlash = useCallback((id: number) => {
+    if (flashTimerRef.current != null) {
+      window.clearTimeout(flashTimerRef.current);
+    }
+    setFlashId(id);
+    flashTimerRef.current = window.setTimeout(() => {
+      flashTimerRef.current = null;
+      setFlashId(null);
+    }, 2400);
+  }, []);
 
   useEffect(() => {
-    if (authorParam !== null) {
-      setAuthor(authorParam);
-      setMonthFilter(null);
+    return () => {
+      if (flashTimerRef.current != null) {
+        window.clearTimeout(flashTimerRef.current);
+        flashTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Sync restored pageMemory author filter to URL once on mount.
+  useEffect(() => {
+    if (!aroundId && !authorParam && mem?.author) {
+      navigate(`/moments${qs({ author: mem.author })}`, { replace: true });
     }
-  }, [authorParam]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const authorRef = useRef(author);
+  authorRef.current = author;
+  const prevAuthorParamRef = useRef<string | null>(authorParam);
+  useEffect(() => {
+    if (prevAuthorParamRef.current === authorParam) return;
+    prevAuthorParamRef.current = authorParam;
+    if (authorParam !== authorRef.current) {
+      clearFlash();
+      pendingJumpYmRef.current = null;
+      setAuthor(authorParam);
+      setAuthorName(null);
+      setJumpBeforeTs(null);
+      setJumpTargetId(null);
+    }
+  }, [authorParam, clearFlash]);
 
   useEffect(() => {
     if (parsedAround != null) {
+      settledTargetRef.current = null;
       setJumpTargetId(parsedAround);
-      setFlashId(parsedAround);
-      const t = window.setTimeout(() => setFlashId(null), 2400);
-      return () => window.clearTimeout(t);
+      triggerFlash(parsedAround);
     }
-  }, [parsedAround]);
+  }, [parsedAround, triggerFlash]);
 
-  // Responsive side panel auto-collapse at <1180px
+  // Responsive side panel auto-collapse at <=1180px
   const narrowInitRef = useRef<boolean | undefined>(undefined);
   useEffect(() => {
     const el = rootRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(() => {
-      const n = el.offsetWidth < 1180;
+      const n = el.offsetWidth <= 1180;
       const first = narrowInitRef.current === undefined;
       if (n === narrowInitRef.current) return;
       narrowInitRef.current = n;
@@ -155,7 +208,7 @@ export function MomentsPage({
     { staleTimeMs: 60_000 }
   );
 
-  // Context query when jumping to a specific moment ID
+  // Context query when jumping to a specific moment ID outside the loaded feed
   const ctxUrl =
     jumpTargetId != null
       ? `/api/moments${qs({
@@ -170,64 +223,53 @@ export function MomentsPage({
     { staleTimeMs: 15_000 }
   );
 
-  const monthBounds = useMemo(
-    () => (monthFilter ? monthToUnixRange(monthFilter) : { after: null, before: null }),
-    [monthFilter]
-  );
-
   const feedKey =
     jumpTargetId != null
       ? null
-      : monthFilter
-        ? `/api/moments/search${qs({
-            author: author || undefined,
-            after: monthBounds.after ?? undefined,
-            before: monthBounds.before ?? undefined,
-            limit: 30,
-          })}`
-        : `/api/moments${qs({ author: author || undefined, limit: 25 })}`;
+      : `/api/moments${qs({
+          author: author || undefined,
+          before_ts: jumpBeforeTs ?? undefined,
+          limit: 25,
+        })}`;
 
-  const feed = useInfiniteQuery<WebMomentRow[] | MomentSearchResponse, WebMomentRow, string>({
+  const feed = useInfiniteQuery<WebMomentRow[], WebMomentRow, string>({
     key: feedKey,
     enabled: Boolean(feedKey),
     keepPreviousData: true,
     fetchPage: (cursor, signal) => {
-      if (monthFilter) {
-        return apiJson<MomentSearchResponse>(
-          `/api/moments/search${qs({
-            author: author || undefined,
-            after: monthBounds.after ?? undefined,
-            before: monthBounds.before ?? undefined,
-            cursor: cursor ?? undefined,
-            limit: 30,
-          })}`,
-          { signal }
-        );
-      }
       const [tsStr, idStr] = cursor ? cursor.split('|') : ['', ''];
       return apiJson<WebMomentRow[]>(
         `/api/moments${qs({
           author: author || undefined,
-          before_ts: tsStr ? Number(tsStr) : undefined,
+          before_ts: tsStr ? Number(tsStr) : (jumpBeforeTs ?? undefined),
           before_id: idStr ? Number(idStr) : undefined,
           limit: 25,
         })}`,
         { signal }
       );
     },
-    getItems: (p) => (Array.isArray(p) ? p : p.hits || []),
+    getItems: (p) => p || [],
     getNextCursor: (p) => {
-      if (Array.isArray(p)) {
-        if (p.length < 25) return null;
-        const last = p[p.length - 1];
-        return `${last.posted_ts}|${last.id}`;
-      }
-      return p.next_cursor;
+      if (p.length < 25) return null;
+      const last = p[p.length - 1];
+      return `${last.posted_ts}|${last.id}`;
     },
     getItemKey: (m) => m.id,
   });
 
   const moments = jumpTargetId != null && ctxMoments ? ctxMoments : feed.items;
+
+  // Align a moment element cleanly below the floating top bar, preserving any year header directly above it.
+  const scrollToMomentEl = useCallback((el: HTMLElement) => {
+    const sc = scrRef.current;
+    if (!sc) return;
+    const prev = el.previousElementSibling as HTMLElement | null;
+    const anchor = prev && prev.classList.contains('yr') ? prev : el;
+    const offset = anchor === prev ? 78 : 74;
+    const nextTop =
+      sc.scrollTop + anchor.getBoundingClientRect().top - sc.getBoundingClientRect().top - offset;
+    sc.scrollTop = Math.max(0, nextTop);
+  }, []);
 
   const settledTargetRef = useRef<number | null>(null);
   useLayoutEffect(() => {
@@ -236,10 +278,28 @@ export function MomentsPage({
     const el = scrRef.current.querySelector<HTMLElement>(`[data-id="${jumpTargetId}"]`);
     if (el) {
       settledTargetRef.current = jumpTargetId;
-      const sc = scrRef.current;
-      sc.scrollTop += el.getBoundingClientRect().top - sc.getBoundingClientRect().top - 74;
+      programmaticScrollUntilRef.current = Date.now() + 180;
+      scrollToMomentEl(el);
     }
-  }, [jumpTargetId, ctxMoments]);
+  }, [jumpTargetId, ctxMoments, scrollToMomentEl]);
+
+  useLayoutEffect(() => {
+    const targetYm = pendingJumpYmRef.current;
+    if (!targetYm || jumpTargetId != null || feed.loading || !scrRef.current) return;
+    const target = feed.items.find((m) => fmtMonthKey(m.posted_ts) <= targetYm);
+    if (target) {
+      const el = scrRef.current.querySelector<HTMLElement>(`[data-id="${target.id}"]`);
+      if (el) {
+        pendingJumpYmRef.current = null;
+        programmaticScrollUntilRef.current = Date.now() + 180;
+        scrollToMomentEl(el);
+      }
+    } else if (feed.items.length > 0) {
+      pendingJumpYmRef.current = null;
+      programmaticScrollUntilRef.current = Date.now() + 180;
+      scrRef.current.scrollTop = 0;
+    }
+  }, [feed.items, feed.loading, jumpTargetId, scrollToMomentEl]);
 
   const restoredRef = useRef(false);
   useLayoutEffect(() => {
@@ -250,10 +310,23 @@ export function MomentsPage({
   }, [jumpTargetId]);
 
   const availableYears = useMemo(() => {
-    const ys = stats?.years?.length ? stats.years : allStats?.years || [];
+    const ys = allStats?.years || [];
     if (ys.length > 0) return ys;
     return [nowYear];
-  }, [stats?.years, allStats?.years, nowYear]);
+  }, [allStats?.years, nowYear]);
+
+  const activeYearsSet = useMemo(() => {
+    const ys = stats?.years ?? allStats?.years ?? [];
+    return new Set(ys);
+  }, [stats?.years, allStats?.years]);
+
+  const latestActiveYm = useMemo(() => {
+    const keys = Object.entries(stats?.months || {})
+      .filter(([, count]) => count > 0)
+      .map(([k]) => k)
+      .sort();
+    return keys.length > 0 ? keys[keys.length - 1] : null;
+  }, [stats?.months]);
 
   useEffect(() => {
     if (availableYears.length > 0 && !availableYears.includes(cy)) {
@@ -286,35 +359,99 @@ export function MomentsPage({
     author === 'me' ||
     Boolean(statusData?.self_wxid && author === statusData.self_wxid);
 
-  const selectAuthor = useCallback((handle: string | null, name: string | null) => {
-    setAuthor(handle);
-    setAuthorName(name);
-    setMonthFilter(null);
-    setJumpTargetId(null);
-    setProfilePop(null);
-    if (rootRef.current && rootRef.current.offsetWidth < 1180) {
-      setSide(false);
-    }
-    if (scrRef.current) scrRef.current.scrollTop = 0;
-  }, []);
+  const selectAuthor = useCallback(
+    (handle: string | null, name: string | null) => {
+      clearFlash();
+      pendingJumpYmRef.current = null;
+      setAuthor(handle);
+      setAuthorName(name);
+      setJumpBeforeTs(null);
+      setJumpTargetId(null);
+      setProfilePop(null);
+      navigate(handle ? `/moments${qs({ author: handle })}` : '/moments', { replace: true });
+      if (rootRef.current && rootRef.current.offsetWidth <= 1180) {
+        setSide(false);
+      }
+      if (scrRef.current) scrRef.current.scrollTop = 0;
+    },
+    [clearFlash]
+  );
+
+  const handlePickMonth = useCallback(
+    (targetYm: string) => {
+      clearFlash();
+      setCurMonth(targetYm);
+      const y = Number(targetYm.slice(0, 4));
+      if (availableYears.includes(y)) setCy(y);
+      if (rootRef.current && rootRef.current.offsetWidth <= 1180) {
+        setSide(false);
+      }
+      if (aroundId) {
+        navigate(author ? `/moments${qs({ author })}` : '/moments', { replace: true });
+      }
+
+      const targetBefore = monthToUnixRange(targetYm).before;
+      const isCovered =
+        jumpTargetId == null &&
+        !feed.loading &&
+        feed.items.length > 0 &&
+        (jumpBeforeTs == null || (targetBefore != null && targetBefore <= jumpBeforeTs)) &&
+        feed.items.some((m) => fmtMonthKey(m.posted_ts) <= targetYm);
+
+      if (isCovered && scrRef.current) {
+        const target = feed.items.find((m) => fmtMonthKey(m.posted_ts) <= targetYm);
+        if (target) {
+          const el = scrRef.current.querySelector<HTMLElement>(`[data-id="${target.id}"]`);
+          if (el) {
+            pendingJumpYmRef.current = null;
+            programmaticScrollUntilRef.current = Date.now() + 180;
+            scrollToMomentEl(el);
+            return;
+          }
+        }
+      }
+
+      setJumpTargetId(null);
+      pendingJumpYmRef.current = targetYm;
+      if (latestActiveYm && targetYm >= latestActiveYm) {
+        setJumpBeforeTs(null);
+      } else {
+        setJumpBeforeTs(targetBefore);
+      }
+    },
+    [
+      aroundId,
+      author,
+      availableYears,
+      clearFlash,
+      feed.items,
+      feed.loading,
+      jumpBeforeTs,
+      jumpTargetId,
+      latestActiveYm,
+      scrollToMomentEl,
+    ]
+  );
 
   const handleScroll = () => {
     const sc = scrRef.current;
     if (!sc) return;
     saveScroll('moments:feed', sc.scrollTop);
-    const top = sc.getBoundingClientRect().top;
-    let cur = curMonth;
-    for (const el of sc.querySelectorAll<HTMLElement>('[data-ym]')) {
-      if (el.getBoundingClientRect().top - top <= 160) {
-        cur = el.dataset.ym || cur;
-      } else {
-        break;
+    if (Date.now() >= programmaticScrollUntilRef.current) {
+      const top = sc.getBoundingClientRect().top;
+      let cur = curMonth;
+      for (const el of sc.querySelectorAll<HTMLElement>('[data-ym]')) {
+        if (el.getBoundingClientRect().top - top <= 160) {
+          cur = el.dataset.ym || cur;
+        } else {
+          break;
+        }
       }
-    }
-    if (cur !== curMonth) {
-      setCurMonth(cur);
-      const y = Number(cur.slice(0, 4));
-      if (availableYears.includes(y)) setCy(y);
+      if (cur !== curMonth) {
+        setCurMonth(cur);
+        const y = Number(cur.slice(0, 4));
+        if (availableYears.includes(y)) setCy(y);
+      }
     }
     if (
       jumpTargetId == null &&
@@ -328,7 +465,7 @@ export function MomentsPage({
 
   const openMomentMedia = (
     m: WebMomentRow,
-    items: WebMomentMediaItem[],
+    items: MomentMediaItem[],
     idx: number,
     el: HTMLElement
   ) => {
@@ -336,11 +473,14 @@ export function MomentsPage({
     const gallery: LightboxMedia[] = valid.map((it) => {
       const s = it.blob_sha256 || it.thumb_sha256!;
       const vid = it.kind === 'video';
+      const dims = mediaDims[s];
       return {
         sha256: s,
         thumbSha256: it.thumb_sha256,
         kind: vid ? 'video' : 'image',
         coverOnly: vid && !it.blob_sha256,
+        width: it.width ?? dims?.[0] ?? null,
+        height: it.height ?? dims?.[1] ?? null,
         senderName: m.author_name,
         senderAvatar: m.author_avatar,
         sentTs: m.posted_ts,
@@ -381,16 +521,38 @@ export function MomentsPage({
 
   const jumpToNotification = (n: MomentNotificationRow) => {
     if (n.moment_id == null) return;
-    setAuthor(null);
-    setAuthorName(null);
-    setMonthFilter(null);
-    settledTargetRef.current = null;
-    setJumpTargetId(n.moment_id);
-    setFlashId(n.moment_id);
-    if (rootRef.current && rootRef.current.offsetWidth < 1180) {
+    const targetId = n.moment_id;
+    pendingJumpYmRef.current = null;
+    if (rootRef.current && rootRef.current.offsetWidth <= 1180) {
       setSide(false);
     }
-    window.setTimeout(() => setFlashId(null), 2400);
+
+    // If the target moment is already loaded in the continuous feed, scroll directly to it.
+    if (jumpTargetId == null && feed.items.some((m) => m.id === targetId) && scrRef.current) {
+      const el = scrRef.current.querySelector<HTMLElement>(`[data-id="${targetId}"]`);
+      if (el) {
+        const ym = el.dataset.ym;
+        if (ym) {
+          programmaticScrollUntilRef.current = Date.now() + 180;
+          setCurMonth(ym);
+          const y = Number(ym.slice(0, 4));
+          if (availableYears.includes(y)) setCy(y);
+        }
+        scrollToMomentEl(el);
+        triggerFlash(targetId);
+        return;
+      }
+    }
+
+    if (author) {
+      setAuthor(null);
+      setAuthorName(null);
+      navigate('/moments', { replace: true });
+    }
+    setJumpBeforeTs(null);
+    settledTargetRef.current = null;
+    setJumpTargetId(targetId);
+    triggerFlash(targetId);
   };
 
   return (
@@ -420,16 +582,11 @@ export function MomentsPage({
               ) : moments.length === 0 ? (
                 <div class="empty">
                   <p>没有朋友圈动态</p>
-                  {(author || monthFilter || jumpTargetId != null) && (
+                  {(author || jumpBeforeTs != null || jumpTargetId != null) && (
                     <button
                       type="button"
                       class="btn btn-secondary"
-                      onClick={() => {
-                        setAuthor(null);
-                        setAuthorName(null);
-                        setMonthFilter(null);
-                        setJumpTargetId(null);
-                      }}
+                      onClick={() => selectAuthor(null, null)}
                     >
                       显示全部
                     </button>
@@ -441,17 +598,27 @@ export function MomentsPage({
                   const yr = String(new Date(m.posted_ts * 1000).getFullYear());
                   const prevYr = prev ? String(new Date(prev.posted_ts * 1000).getFullYear()) : null;
                   const ym = fmtMonthKey(m.posted_ts);
-                  const media = parseJsonSafe<WebMomentMediaItem[]>(m.media_json, []).filter(
+                  const media = parseJsonSafe<MomentMediaItem[]>(m.media_json, []).filter(
                     (it) => it.blob_sha256 || it.thumb_sha256
                   );
-                  const one = media.length === 1;
+                  const hasLink = Boolean(m.link_title || m.link_url);
+                  const isLinkCoverOnly =
+                    hasLink && media.length === 1 && media[0].kind !== 'video';
+                  const displayMedia = isLinkCoverOnly ? [] : media;
+                  const one = displayMedia.length === 1;
+                  const gridCls =
+                    displayMedia.length === 1
+                      ? 'n1'
+                      : displayMedia.length === 2 || displayMedia.length === 4
+                        ? 'n2'
+                        : 'n3';
                   const likes = m.like_names || [];
                   const comments = m.comments_resolved || [];
                   const hasSoc = likes.length > 0 || comments.length > 0;
-                  const hasLink = Boolean(m.link_title || m.link_url);
+                  const safeLink = safeHttpUrl(m.link_url);
 
                   return (
-                    <div key={m.id}>
+                    <Fragment key={m.id}>
                       {yr !== prevYr && <h2 class="yr">{yr}</h2>}
                       <article
                         class={`mo ${flashId === m.id ? 'fl' : ''}`}
@@ -476,7 +643,7 @@ export function MomentsPage({
                             id={m.author}
                             name={m.author_name}
                             sha256={m.author_avatar}
-                            size={40}
+                            size={44}
                           />
                         </button>
 
@@ -498,11 +665,15 @@ export function MomentsPage({
 
                           {m.text && <p class="tx">{m.text}</p>}
 
-                          {media.length > 0 && (
-                            <div class={`ph n${Math.min(4, media.length)}`}>
-                              {media.map((it, j) => {
+                          {displayMedia.length > 0 && (
+                            <div class={`ph ${gridCls}`}>
+                              {displayMedia.map((it, j) => {
                                 const sha = it.blob_sha256 || it.thumb_sha256!;
                                 const isVid = it.kind === 'video';
+                                const rawW = it.width || mediaDims[sha]?.[0];
+                                const rawH = it.height || mediaDims[sha]?.[1];
+                                const hasDims = Boolean(rawW && rawH && rawW > 0 && rawH > 0);
+                                const isPortrait = hasDims && rawH! > rawW!;
                                 return (
                                   <button
                                     key={`${sha}-${j}`}
@@ -513,21 +684,38 @@ export function MomentsPage({
                                     style={
                                       one
                                         ? {
-                                            width: '280px',
+                                            width: isPortrait ? '210px' : '300px',
                                             maxWidth: '100%',
-                                            aspectRatio: '1.33',
+                                            aspectRatio: hasDims
+                                              ? String(Math.max(0.5, Math.min(2.2, rawW! / rawH!)))
+                                              : '1.333',
                                           }
                                         : undefined
                                     }
-                                    onClick={(e) => openMomentMedia(m, media, j, e.currentTarget)}
+                                    onClick={(e) =>
+                                      openMomentMedia(m, displayMedia, j, e.currentTarget)
+                                    }
                                   >
                                     <img
                                       src={blobUrl(it.thumb_sha256 || sha, { thumb: one ? 800 : 480 })}
                                       alt=""
                                       loading="lazy"
+                                      onLoad={
+                                        one && !hasDims
+                                          ? (e) => {
+                                              const nw = e.currentTarget.naturalWidth;
+                                              const nh = e.currentTarget.naturalHeight;
+                                              if (nw > 0 && nh > 0) {
+                                                setMediaDims((prev) =>
+                                                  prev[sha] ? prev : { ...prev, [sha]: [nw, nh] }
+                                                );
+                                              }
+                                            }
+                                          : undefined
+                                      }
                                     />
                                     {isVid && (
-                                      <span class="play-badge" aria-hidden="true">
+                                      <span class="play" aria-hidden="true">
                                         <Play size={18} fill="currentColor" stroke="none" />
                                       </span>
                                     )}
@@ -542,8 +730,8 @@ export function MomentsPage({
                               type="button"
                               class="lkc"
                               onClick={() => {
-                                if (m.link_url) {
-                                  window.open(m.link_url, '_blank', 'noopener,noreferrer');
+                                if (safeLink) {
+                                  window.open(safeLink, '_blank', 'noopener,noreferrer');
                                 }
                               }}
                             >
@@ -568,7 +756,7 @@ export function MomentsPage({
                             <div class="soc">
                               {likes.length > 0 && (
                                 <p class="lk">
-                                  <Heart size={14} aria-label="赞" />
+                                  <Heart size={15} strokeWidth={1.6} aria-label="赞" />
                                   <span>{likes.join('，')}</span>
                                 </p>
                               )}
@@ -577,8 +765,7 @@ export function MomentsPage({
                                   <b>{c.name}</b>
                                   {c.reply_to_name ? (
                                     <>
-                                      <span style={{ margin: '0 3px' }}>回复</span>
-                                      <b>{c.reply_to_name}</b>
+                                      回复<b>{c.reply_to_name}</b>
                                     </>
                                   ) : null}
                                   ：{c.content}
@@ -588,7 +775,7 @@ export function MomentsPage({
                           )}
                         </div>
                       </article>
-                    </div>
+                    </Fragment>
                   );
                 })
               )}
@@ -612,7 +799,15 @@ export function MomentsPage({
                   <button
                     type="button"
                     class="btn btn-secondary"
-                    onClick={() => setJumpTargetId(null)}
+                    onClick={() => {
+                      clearFlash();
+                      setJumpTargetId(null);
+                      if (aroundId) {
+                        navigate(author ? `/moments${qs({ author })}` : '/moments', {
+                          replace: true,
+                        });
+                      }
+                    }}
                   >
                     返回完整时间线
                   </button>
@@ -639,7 +834,7 @@ export function MomentsPage({
                 class="cap gl pop-in"
                 style={{ fontSize: '14px', color: 'var(--ink)', paddingLeft: '16px' }}
               >
-                只看 {activeWhoLabel}
+                {`只看${activeWhoLabel}`}
                 <button
                   type="button"
                   class="icon-btn"
@@ -651,22 +846,6 @@ export function MomentsPage({
               </div>
             )}
 
-            {monthFilter && (
-              <div
-                class="cap gl pop-in"
-                style={{ fontSize: '14px', color: 'var(--ink)', paddingLeft: '16px' }}
-              >
-                {fmtMonthLabel(monthFilter)}
-                <button
-                  type="button"
-                  class="icon-btn"
-                  aria-label="清除月份筛选"
-                  onClick={() => setMonthFilter(null)}
-                >
-                  <X size={15} aria-hidden="true" />
-                </button>
-              </div>
-            )}
             <span class="grow" />
           </div>
         </main>
@@ -701,7 +880,7 @@ export function MomentsPage({
                     <button
                       key={y}
                       type="button"
-                      class={`chip yr1 ${y === cy ? 'active' : ''}`}
+                      class={`chip yr1 ${y === cy ? 'active' : ''} ${activeYearsSet.has(y) ? '' : 'nil'}`}
                       onClick={() => setCy(y)}
                     >
                       {y}
@@ -712,16 +891,8 @@ export function MomentsPage({
                 <div style={{ padding: '0 8px' }}>
                   <MonthBars
                     months={yearMonths}
-                    active={monthFilter || curMonth}
-                    onPick={(ym) => {
-                      setJumpTargetId(null);
-                      setMonthFilter((prev) => (prev === ym ? null : ym));
-                      setCurMonth(ym);
-                      if (rootRef.current && rootRef.current.offsetWidth < 1180) {
-                        setSide(false);
-                      }
-                      if (scrRef.current) scrRef.current.scrollTop = 0;
-                    }}
+                    active={curMonth}
+                    onPick={handlePickMonth}
                     unit="条"
                   />
                 </div>

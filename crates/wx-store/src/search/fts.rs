@@ -184,10 +184,18 @@ fn query_article_month_facets(
     tag_filter: Option<&str>,
     state_filter: Option<&str>,
 ) -> Result<BTreeMap<String, usize>> {
+    let mut binds: Vec<rusqlite::types::Value> = vec![
+        match_expr.to_string().into(),
+        pub_filter.map(str::to_string).into(),
+        tag_filter.map(str::to_string).into(),
+    ];
     let state_clause = match state_filter {
         None => "",
         Some("todo") => " AND a.capture_state IN ('pending', 'partial', 'blocked', 'failed')",
-        Some(_) => " AND a.capture_state = ?4",
+        Some(s) => {
+            binds.push(s.to_string().into());
+            " AND a.capture_state = ?4"
+        }
     };
     let sql = format!(
         "SELECT strftime('%Y-%m', COALESCE(a.published_ts, a.updated_ms / 1000), 'unixepoch') AS ym, COUNT(*)
@@ -200,7 +208,7 @@ fn query_article_month_facets(
          GROUP BY ym"
     );
     let mut st = db.conn().prepare(&sql)?;
-    let mut rows = st.query(params![match_expr, pub_filter, tag_filter, state_filter])?;
+    let mut rows = st.query(rusqlite::params_from_iter(binds.iter()))?;
     let mut out = BTreeMap::new();
     while let Some(r) = rows.next()? {
         if let Some(ym) = r.get::<_, Option<String>>(0)? {

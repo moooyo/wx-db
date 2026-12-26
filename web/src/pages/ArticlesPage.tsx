@@ -10,7 +10,9 @@ import {
   fmtMonthLabel,
   navigate,
   parseJsonSafe,
+  prefersReducedMotion,
   qs,
+  safeHttpUrl,
 } from '../lib/api';
 import { getPageState, getSavedScroll, savePageState, saveScroll } from '../lib/pageMemory';
 import { queryClient, useQuery } from '../lib/query';
@@ -22,7 +24,6 @@ import type {
   ArticleImportResponse,
   ArticleSearchResponse,
   ShowToastFn,
-  TagCountRow,
 } from '../lib/ui-types';
 import {
   ARTICLE_STATE_CHIP,
@@ -31,6 +32,7 @@ import {
   LoadingState,
   SegmentedControl,
 } from '../components/Motion';
+import { MessageDetailPopover } from '../components/overlays/MessageDetailPopover';
 import { Popover } from '../components/overlays/Primitives';
 
 export interface ArticlesPageProps {
@@ -46,7 +48,25 @@ interface ArticlesMemState {
   selectedId: number | null;
 }
 
-const DEFAULT_TAGS = ['旅行', '凭证', '待办', '菜谱', '城市'];
+function parseStateParam(raw: string | null): ArticleFilter | null {
+  if (!raw) return null;
+  if (raw === 'all') return 'all';
+  if (raw === 'complete' || raw === 'ok') return 'ok';
+  if (raw === 'deleted' || raw === 'del') return 'del';
+  return 'todo';
+}
+
+function filterToStateParam(f: ArticleFilter): string | undefined {
+  if (f === 'ok') return 'complete';
+  if (f === 'del') return 'deleted';
+  if (f === 'todo') return 'todo';
+  return undefined;
+}
+
+function buildArticlesUrl(id: number | null, f: ArticleFilter): string {
+  const path = id != null ? `/articles/${id}` : '/articles';
+  return `${path}${qs({ state: filterToStateParam(f) })}`;
+}
 
 function estimateReadMinutes(html: string | null | undefined): number {
   if (!html) return 2;
@@ -59,24 +79,17 @@ export function ArticlesPage({
   stateParam,
   showToast,
 }: ArticlesPageProps) {
+  const rootRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const scrRef = useRef<HTMLDivElement>(null);
   const ringRef = useRef<SVGCircleElement>(null);
   const minsRef = useRef<HTMLSpanElement>(null);
-  const tagBtnRef = useRef<HTMLButtonElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const mem =
     !articleId && !stateParam ? getPageState<ArticlesMemState>('articles:state') : undefined;
 
-  const initialFilter: ArticleFilter =
-    stateParam === 'complete'
-      ? 'ok'
-      : stateParam === 'deleted'
-        ? 'del'
-        : stateParam && stateParam !== 'all'
-          ? 'todo'
-          : mem?.filter ?? 'all';
+  const initialFilter: ArticleFilter = parseStateParam(stateParam) ?? mem?.filter ?? 'all';
 
   const [filter, setFilter] = useState<ArticleFilter>(initialFilter);
   const [selectedId, setSelectedId] = useState<number | null>(
@@ -85,12 +98,7 @@ export function ArticlesPage({
   const [mobileReading, setMobileReading] = useState<boolean>(Boolean(articleId));
   const [past, setPast] = useState(false);
 
-  const [annRect, setAnnRect] = useState<AnchorRect | null>(null);
-  const [noteDraft, setNoteDraft] = useState('');
-  const [tagsDraft, setTagsDraft] = useState<string[]>([]);
-  const [tagInput, setTagInput] = useState('');
-  const [sessionTags, setSessionTags] = useState<string[]>([]);
-  const saveTimerRef = useRef<number | null>(null);
+  const [annAnchor, setAnnAnchor] = useState<AnchorRect | null>(null);
 
   const [queuedMap, setQueuedMap] = useState<Record<number, boolean>>({});
   const [impOpen, setImpOpen] = useState(false);
@@ -98,10 +106,51 @@ export function ArticlesPage({
   const [impFileName, setImpFileName] = useState<string>('');
   const [impPct, setImpPct] = useState<number>(0);
 
+  const isPhone = useCallback(() => {
+    const w =
+      rootRef.current?.offsetWidth || (typeof window !== 'undefined' ? window.innerWidth : 1200);
+    return w <= 760;
+  }, []);
+
+  const explicitUrlIdRef = useRef<number | null>(articleId);
+  const selfNavRef = useRef<number | null>(null);
+  const filterRef = useRef(filter);
+  filterRef.current = filter;
+
+  // Sync restored pageMemory filter to URL on mount if needed.
   useEffect(() => {
+    if (!articleId && !stateParam && mem?.filter && mem.filter !== 'all') {
+      navigate(buildArticlesUrl(null, mem.filter), { replace: true });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const prevStateParamRef = useRef<string | null>(stateParam);
+  useEffect(() => {
+    if (prevStateParamRef.current === stateParam) return;
+    prevStateParamRef.current = stateParam;
+    const next = parseStateParam(stateParam) ?? 'all';
+    if (next !== filterRef.current) {
+      explicitUrlIdRef.current = null;
+      setFilter(next);
+    }
+  }, [stateParam]);
+
+  const prevArticleIdRef = useRef<number | null>(articleId);
+  useEffect(() => {
+    if (prevArticleIdRef.current === articleId) return;
+    prevArticleIdRef.current = articleId;
     if (articleId != null) {
       setSelectedId(articleId);
-      setMobileReading(true);
+      if (selfNavRef.current === articleId) {
+        selfNavRef.current = null;
+      } else {
+        explicitUrlIdRef.current = articleId;
+        setMobileReading(true);
+      }
+    } else {
+      explicitUrlIdRef.current = null;
+      setMobileReading(false);
     }
   }, [articleId]);
 
@@ -110,14 +159,7 @@ export function ArticlesPage({
   }, [filter, selectedId]);
 
   // Article list via `/api/articles/search` (supports `state=complete|todo|deleted`)
-  const stateQuery =
-    filter === 'ok'
-      ? 'complete'
-      : filter === 'del'
-        ? 'deleted'
-        : filter === 'todo'
-          ? 'todo'
-          : undefined;
+  const stateQuery = filterToStateParam(filter);
 
   const listKey = `/api/articles/search${qs({ state: stateQuery, limit: 60 })}`;
   const articlesFeed = useInfiniteQuery<ArticleSearchResponse, ArticleHit, string>({
@@ -141,95 +183,71 @@ export function ArticlesPage({
   const articles = articlesFeed.items;
 
   useEffect(() => {
-    if (articlesFeed.loading || !articles.length) return;
-    if (selectedId == null || !articles.some((a) => a.id === selectedId)) {
-      setSelectedId(articles[0].id);
+    if (articlesFeed.loading) return;
+    const phone = isPhone();
+
+    if (articles.length === 0) {
+      if (selectedId != null && explicitUrlIdRef.current !== selectedId) {
+        setSelectedId(null);
+      }
+      if (!phone || !mobileReading) {
+        navigate(buildArticlesUrl(null, filter), { replace: true });
+      }
+      return;
     }
-  }, [articlesFeed.loading, articles, selectedId]);
+
+    const inList = selectedId != null && articles.some((a) => a.id === selectedId);
+    const keepExplicit = selectedId != null && explicitUrlIdRef.current === selectedId;
+
+    if (selectedId == null || (!inList && !keepExplicit)) {
+      const nextId = articles[0].id;
+      setSelectedId(nextId);
+      if (!phone || mobileReading) {
+        selfNavRef.current = nextId;
+        navigate(buildArticlesUrl(nextId, filter), { replace: true });
+      }
+    } else if (!phone && articleId == null) {
+      // Desktop restored selectedId while URL is `/articles` — keep URL in sync.
+      selfNavRef.current = selectedId;
+      navigate(buildArticlesUrl(selectedId, filter), { replace: true });
+    }
+  }, [articlesFeed.loading, articles, selectedId, filter, mobileReading, articleId, isPhone]);
 
   const detailUrl = selectedId != null ? `/api/articles/${selectedId}` : null;
-  const { data: detail, loading: detailLoading } = useQuery<ArticleDetailResponse>(
+  const { data: rawDetail, loading: detailLoading } = useQuery<ArticleDetailResponse>(
     detailUrl,
     (signal) => apiJson<ArticleDetailResponse>(detailUrl!, { signal }),
     { staleTimeMs: 30_000, keepPreviousData: true }
   );
+  const detail = selectedId != null ? rawDetail : undefined;
 
-  const { data: allTagsData } = useQuery<TagCountRow[]>(
-    annRect ? '/api/tags' : null,
-    (signal) => apiJson<TagCountRow[]>('/api/tags', { signal }),
-    { staleTimeMs: 30_000 }
+  const noteText = detail?.note || '';
+  const tagList = useMemo(
+    () => parseJsonSafe<string[]>(detail?.tags_json, []),
+    [detail?.tags_json]
   );
 
-  // Sync draft note & tags from article detail
-  useEffect(() => {
-    if (detail) {
-      setNoteDraft(detail.note || '');
-      setTagsDraft(parseJsonSafe<string[]>(detail.tags_json, []));
-    } else {
-      setNoteDraft('');
-      setTagsDraft([]);
-    }
-  }, [detail?.id, detail?.note, detail?.tags_json]);
+  const closeAnn = useCallback(() => setAnnAnchor(null), []);
 
-  const persistAnn = useCallback(
-    (nextNote: string, nextTags: string[]) => {
-      if (selectedId == null) return;
-      void apiPost('/api/annotate', {
-        kind: 'article',
-        id: selectedId,
-        note: nextNote.trim() ? nextNote : null,
-        tags: nextTags,
-      })
-        .then(() => {
-          queryClient.invalidate(`/api/articles/${selectedId}`);
-          queryClient.invalidate('/api/tags');
-        })
-        .catch(() => {});
-    },
-    [selectedId]
-  );
-
-  const handleNoteChange = (val: string) => {
-    setNoteDraft(val);
-    if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = window.setTimeout(() => persistAnn(val, tagsDraft), 400);
-  };
-
-  const toggleTag = (t: string) => {
-    const next = tagsDraft.includes(t)
-      ? tagsDraft.filter((x) => x !== t)
-      : [...tagsDraft, t];
-    setTagsDraft(next);
-    persistAnn(noteDraft, next);
-  };
-
-  const addCustomTag = () => {
-    const v = tagInput.trim().replace(/^#/, '');
-    if (!v) return;
-    if (!tagsDraft.includes(v)) {
-      const next = [...tagsDraft, v];
-      setTagsDraft(next);
-      persistAnn(noteDraft, next);
-    }
-    if (!sessionTags.includes(v)) setSessionTags((prev) => [...prev, v]);
-    setTagInput('');
-  };
-
-  const allTagOptions = useMemo(() => {
-    const seen = new Set<string>();
-    const out: string[] = [];
-    const push = (t: string) => {
-      if (t && !seen.has(t)) {
-        seen.add(t);
-        out.push(t);
+  const detailId = detail?.id ?? null;
+  const handleAnnSaved = useCallback(
+    ({ note, tags }: { note: string | null; tags: string[] }) => {
+      if (detailId == null) return;
+      const tagsJson = tags.length ? JSON.stringify(tags) : null;
+      const key = `/api/articles/${detailId}`;
+      const cached = queryClient.getEntry<ArticleDetailResponse>(key);
+      if (cached) {
+        queryClient.set<ArticleDetailResponse>(key, {
+          ...cached.data,
+          note,
+          tags_json: tagsJson,
+        });
+      } else {
+        queryClient.invalidate(key);
       }
-    };
-    DEFAULT_TAGS.forEach(push);
-    (allTagsData || []).forEach((r) => push(r.tag));
-    tagsDraft.forEach(push);
-    sessionTags.forEach(push);
-    return out;
-  }, [allTagsData, tagsDraft, sessionTags]);
+    },
+    [detailId]
+  );
 
   const groups = useMemo(() => {
     const out: Array<{ label: string; items: ArticleHit[] }> = [];
@@ -291,11 +309,12 @@ export function ArticlesPage({
   };
 
   const openArticle = (id: number, enterMobile = true) => {
+    explicitUrlIdRef.current = id;
     setSelectedId(id);
-    setAnnRect(null);
-    setTagInput('');
+    setAnnAnchor(null);
     if (enterMobile) setMobileReading(true);
-    navigate(`/articles/${id}`, { replace: true });
+    selfNavRef.current = enterMobile ? null : id;
+    navigate(buildArticlesUrl(id, filter), { replace: true });
   };
 
   const handleRetry = async () => {
@@ -328,7 +347,7 @@ export function ArticlesPage({
       setImpPct(100);
       queryClient.invalidate('/api/articles');
       if (detail?.id) queryClient.invalidate(`/api/articles/${detail.id}`);
-      if (imported.article_id) setSelectedId(imported.article_id);
+      if (imported.article_id) openArticle(imported.article_id, true);
       setImpOpen(false);
       showToast('已导入');
     } catch {
@@ -373,10 +392,13 @@ export function ArticlesPage({
       };
     }
     if (s === 'deleted') {
+      const hasOfflineCopy = Boolean(detail.safe_html?.trim());
       return {
-        text: '原文已被发布者删除，这里是离线副本',
+        text: hasOfflineCopy
+          ? '原文已被发布者删除，这里是离线副本'
+          : '原文已被发布者删除，未保存离线副本',
         canRetry: false,
-        canImport: false,
+        canImport: !hasOfflineCopy,
         queued: false,
       };
     }
@@ -390,25 +412,28 @@ export function ArticlesPage({
   );
   const pubRoomRef = detail?.refs?.find((r) => r.room_id === detail.publisher_id);
   const shareRefs = (detail?.refs || []).filter((r) => r.room_id !== detail?.publisher_id);
-  const activeCover = articles.find((a) => a.id === detail?.id)?.cover_sha256 || null;
+  const safeCanonicalUrl = safeHttpUrl(detail?.canonical_url);
 
   return (
     <div
+      ref={rootRef}
       class={`wx ${mobileReading ? 'in' : ''}`}
       onKeyDown={(e) => {
         if (e.key === 'Escape') {
           setImpOpen(false);
-          setAnnRect(null);
+          setAnnAnchor(null);
         } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
           e.preventDefault();
           navigate('/search');
         }
       }}
       onDragOver={(e) => {
+        if (!e.dataTransfer?.types?.includes('Files')) return;
         e.preventDefault();
         if (!impOpen) setImpOpen(true);
       }}
       onDrop={(e) => {
+        if (!e.dataTransfer?.types?.includes('Files')) return;
         e.preventDefault();
         const file = e.dataTransfer?.files?.[0];
         if (file) void uploadMhtmlFile(file);
@@ -438,7 +463,7 @@ export function ArticlesPage({
                       <button
                         key={a.id}
                         type="button"
-                        class={`aitem ${isCur ? 'on' : ''}`}
+                        class={`aitem ${isCur ? 'on' : ''} ${a.cover_sha256 ? '' : 'nocover'}`}
                         aria-current={isCur ? 'true' : undefined}
                         onClick={() => openArticle(a.id, true)}
                       >
@@ -458,14 +483,12 @@ export function ArticlesPage({
                             )}
                           </span>
                         </span>
-                        {a.cover_sha256 ? (
+                        {a.cover_sha256 && (
                           <img
                             src={blobUrl(a.cover_sha256, { thumb: 240 })}
                             alt=""
                             loading="lazy"
                           />
-                        ) : (
-                          <span class="aitem-ph" aria-hidden="true" />
                         )}
                       </button>
                     );
@@ -494,8 +517,13 @@ export function ArticlesPage({
                 ]}
                 value={filter}
                 onChange={(v) => {
+                  explicitUrlIdRef.current = null;
+                  setAnnAnchor(null);
                   setFilter(v);
                   if (listRef.current) listRef.current.scrollTop = 0;
+                  const nextId = isPhone() && !mobileReading ? null : selectedId;
+                  if (nextId != null) selfNavRef.current = nextId;
+                  navigate(buildArticlesUrl(nextId, v), { replace: true });
                 }}
                 ariaLabel="状态"
               />
@@ -526,7 +554,7 @@ export function ArticlesPage({
               ) : !detail ? (
                 <p class="empty">选择一篇文章开始阅读</p>
               ) : (
-                <article class="read">
+                <article key={detail.id} class="read">
                   <h1>{detail.title || '未命名文章'}</h1>
                   <p class="by">
                     <button
@@ -550,19 +578,17 @@ export function ArticlesPage({
 
                   <button
                     type="button"
-                    class={`an ${noteDraft || tagsDraft.length ? '' : 'nil'}`}
+                    class={`an ${noteText || tagList.length ? '' : 'nil'}`}
                     aria-label="编辑备注与标签"
                     onClick={(e) => {
-                      const r =
-                        tagBtnRef.current?.getBoundingClientRect() ||
-                        e.currentTarget.getBoundingClientRect();
-                      setAnnRect((prev) => (prev ? null : r));
+                      const r = e.currentTarget.getBoundingClientRect();
+                      setAnnAnchor((prev) => (prev ? null : r));
                     }}
                   >
-                    <span class="truncate">
-                      {noteDraft || (tagsDraft.length ? '' : '添加备注与标签')}
-                    </span>
-                    {tagsDraft.map((t) => (
+                    {(noteText || tagList.length === 0) && (
+                      <span class="truncate">{noteText || '添加备注与标签'}</span>
+                    )}
+                    {tagList.map((t) => (
                       <em key={t}>#{t}</em>
                     ))}
                   </button>
@@ -594,14 +620,12 @@ export function ArticlesPage({
                     </div>
                   )}
 
-                  {hasBody && detail.safe_html ? (
+                  {hasBody && detail.safe_html && (
                     <div
                       class="article-html"
                       dangerouslySetInnerHTML={{ __html: detail.safe_html }}
                     />
-                  ) : hasBody && activeCover ? (
-                    <img class="hero" src={blobUrl(activeCover)} alt="" />
-                  ) : null}
+                  )}
 
                   {shareRefs.length > 0 && (
                     <section class="refs">
@@ -644,7 +668,8 @@ export function ArticlesPage({
               style={{ width: '46px', justifyContent: 'center', border: 0 }}
               onClick={() => {
                 setMobileReading(false);
-                setAnnRect(null);
+                setAnnAnchor(null);
+                navigate(buildArticlesUrl(null, filter), { replace: true });
               }}
             >
               <ChevronLeft size={20} aria-hidden="true" />
@@ -659,10 +684,14 @@ export function ArticlesPage({
                   border: 0,
                   padding: '0 20px',
                   minWidth: 0,
-                  maxWidth: 'min(260px, 34vw)',
                   cursor: 'pointer',
                 }}
-                onClick={() => scrRef.current?.scrollTo({ top: 0, behavior: 'smooth' })}
+                onClick={() =>
+                  scrRef.current?.scrollTo({
+                    top: 0,
+                    behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+                  })
+                }
               >
                 <b class="truncate" style={{ fontSize: '15px', fontWeight: 600, color: 'var(--ink)' }}>
                   {detail.title || '未命名文章'}
@@ -673,7 +702,7 @@ export function ArticlesPage({
             <span class="grow" />
 
             {detail && (
-              <div class="cap gl">
+              <div class="cap gl" style={{ flex: 'none' }}>
                 {hasBody && (
                   <span class="row micro" style={{ padding: '0 8px 0 9px', color: 'var(--ink-2)' }}>
                     <svg class="ring" viewBox="0 0 22 22" aria-hidden="true">
@@ -685,27 +714,28 @@ export function ArticlesPage({
                     </span>
                   </span>
                 )}
-                {detail.canonical_url && (
+                {safeCanonicalUrl && (
                   <button
                     type="button"
                     class="btn btn-ghost"
                     onClick={() =>
-                      window.open(detail.canonical_url!, '_blank', 'noopener,noreferrer')
+                      window.open(safeCanonicalUrl, '_blank', 'noopener,noreferrer')
                     }
                   >
                     原文
                   </button>
                 )}
                 <button
-                  ref={tagBtnRef}
                   type="button"
-                  class={`icon-btn ${annRect ? 'active' : ''}`}
-                  aria-expanded={Boolean(annRect)}
+                  class={`icon-btn ${annAnchor ? 'active' : ''}`}
+                  aria-expanded={Boolean(annAnchor)}
                   aria-label="备注与标签"
                   title="备注与标签"
                   onClick={(e) => {
-                    const r = e.currentTarget.getBoundingClientRect();
-                    setAnnRect((prev) => (prev ? null : r));
+                    const r =
+                      e.currentTarget.closest('.cap')?.getBoundingClientRect() ??
+                      e.currentTarget.getBoundingClientRect();
+                    setAnnAnchor((prev) => (prev ? null : r));
                   }}
                 >
                   <Tag size={17} strokeWidth={1.7} aria-hidden="true" />
@@ -716,60 +746,18 @@ export function ArticlesPage({
         </main>
       </div>
 
-      {annRect && detail && (
-        <Popover
-          anchorRect={annRect}
-          onClose={() => setAnnRect(null)}
+      {annAnchor && detail && (
+        <MessageDetailPopover
+          article={{
+            id: detail.id,
+            note: detail.note ?? null,
+            tags_json: detail.tags_json ?? null,
+          }}
+          anchorRect={annAnchor}
           placement="below"
-          width={320}
-          ariaLabel="备注与标签"
-        >
-          <label style={{ display: 'block' }}>
-            <span class="micro" style={{ display: 'block', marginBottom: '5px' }}>
-              备注
-            </span>
-            <textarea
-              class="fld"
-              rows={3}
-              value={noteDraft}
-              onInput={(e) => handleNoteChange(e.currentTarget.value)}
-            />
-          </label>
-          <label style={{ display: 'block', marginTop: '11px' }}>
-            <span class="micro" style={{ display: 'block', marginBottom: '5px' }}>
-              标签
-            </span>
-            <input
-              class="fld"
-              type="text"
-              placeholder="回车添加"
-              value={tagInput}
-              onInput={(e) => setTagInput(e.currentTarget.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  addCustomTag();
-                }
-              }}
-            />
-          </label>
-          <div class="row" style={{ flexWrap: 'wrap', gap: '6px', marginTop: '9px' }}>
-            {allTagOptions.map((t) => {
-              const on = tagsDraft.includes(t);
-              return (
-                <button
-                  key={t}
-                  type="button"
-                  class={`chip ${on ? 'active' : ''}`}
-                  aria-pressed={on}
-                  onClick={() => toggleTag(t)}
-                >
-                  #{t}
-                </button>
-              );
-            })}
-          </div>
-        </Popover>
+          onClose={closeAnn}
+          onSaved={handleAnnSaved}
+        />
       )}
 
       {impOpen && (
@@ -812,17 +800,25 @@ export function ArticlesPage({
             <span class="ldz-ico" style={{ width: '40px', height: '40px' }}>
               <Download size={24} strokeWidth={1.6} aria-hidden="true" />
             </span>
-            <span>
+            <span style={{ maxWidth: '100%' }}>
               <b class="ldz-title" style={{ display: 'block', fontSize: '16px' }}>
                 {impBusy ? '正在提取正文与图片' : '拖放文件，或点击选取'}
               </b>
-              <span class="meta">{impBusy ? impFileName : '.mhtml / .mht'}</span>
-            </span>
-            {impBusy && (
-              <span class="meter" style={{ width: '220px' }}>
-                <i style={{ width: `${impPct}%` }} />
+              <span class="meta truncate" style={{ display: 'block' }}>
+                {impBusy ? impFileName : '.mhtml / .mht'}
               </span>
-            )}
+            </span>
+            <span
+              class="meter"
+              aria-hidden={!impBusy}
+              style={{
+                width: '220px',
+                marginTop: '4px',
+                visibility: impBusy ? 'visible' : 'hidden',
+              }}
+            >
+              <i style={{ width: `${impPct}%` }} />
+            </span>
           </button>
         </Popover>
       )}

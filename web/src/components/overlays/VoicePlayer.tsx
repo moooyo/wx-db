@@ -14,6 +14,22 @@ export interface VoicePlayerProps {
 
 const BAR_COUNT = 34;
 
+// Ensure only one VoicePlayer plays audio at a time across the app
+let activeAudio: HTMLAudioElement | null = null;
+
+function claimPlayback(el: HTMLAudioElement) {
+  if (activeAudio && activeAudio !== el) {
+    activeAudio.pause();
+  }
+  activeAudio = el;
+}
+
+function releasePlayback(el: HTMLAudioElement | null) {
+  if (el && activeAudio === el) {
+    activeAudio = null;
+  }
+}
+
 function buildBars(seed: string): number[] {
   let h = 2166136261;
   for (let i = 0; i < seed.length; i++) {
@@ -88,7 +104,18 @@ export function VoicePlayer({
   }, [playing, curSec, durSec]);
 
   useEffect(() => {
+    return () => {
+      const a = audioRef.current;
+      if (a) {
+        a.pause();
+        releasePlayback(a);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     if (autoPlayFromMs != null && audioRef.current && src) {
+      claimPlayback(audioRef.current);
       audioRef.current.currentTime = autoPlayFromMs / 1000;
       void audioRef.current.play().catch(() => {});
     }
@@ -98,6 +125,7 @@ export function VoicePlayer({
     const a = audioRef.current;
     if (!a || !src) return;
     if (a.paused) {
+      claimPlayback(a);
       void a.play().catch(() => {});
     } else {
       a.pause();
@@ -122,6 +150,7 @@ export function VoicePlayer({
   const playFromMs = (ms: number) => {
     const a = audioRef.current;
     if (!a || !src) return;
+    claimPlayback(a);
     a.currentTime = Math.max(0, ms / 1000);
     setCurSec(a.currentTime);
     void a.play().catch(() => {});
@@ -154,9 +183,16 @@ export function VoicePlayer({
           ref={audioRef}
           src={src}
           preload="metadata"
-          onPlay={() => setPlaying(true)}
-          onPause={() => setPlaying(false)}
-          onEnded={() => {
+          onPlay={(e) => {
+            claimPlayback(e.currentTarget);
+            setPlaying(true);
+          }}
+          onPause={(e) => {
+            releasePlayback(e.currentTarget);
+            setPlaying(false);
+          }}
+          onEnded={(e) => {
+            releasePlayback(e.currentTarget);
             setPlaying(false);
             setCurSec(0);
             paintRatio(0);
@@ -228,24 +264,17 @@ export function VoicePlayer({
           {segments.map((seg, i) => {
             const start = seg.start_ms ?? 0;
             const end = seg.end_ms ?? (segments[i + 1]?.start_ms ?? (durSec * 1000 || Infinity));
-            const isActive = playing && curMs >= start && curMs < end;
+            const isActive = (playing || curSec > 0) && curMs >= start && curMs < end;
             return (
-              <span
+              <button
                 key={i}
-                role="button"
-                tabIndex={0}
-                class={`vo-seg ${isActive ? 'p' : ''}`}
+                type="button"
+                class={`vo-seg${isActive ? ' p' : ''}`}
                 onClick={() => playFromMs(start)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    playFromMs(start);
-                  }
-                }}
               >
                 {seg.text}
                 {i < segments.length - 1 ? ' ' : ''}
-              </span>
+              </button>
             );
           })}
         </p>

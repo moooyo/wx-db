@@ -73,6 +73,8 @@
   top: 60px;
   width: auto;
   max-width: 828px;
+  max-height: calc(100cqh - 84px);
+  overflow-y: auto;
   margin: 0 auto;
   padding: 18px;
   z-index: 50;

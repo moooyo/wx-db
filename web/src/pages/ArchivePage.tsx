@@ -1,7 +1,8 @@
 import { Fragment } from 'preact';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { ChevronRight } from 'lucide-preact';
 import {
+  ApiError,
   apiJson,
   apiPost,
   blobUrl,
@@ -10,7 +11,7 @@ import {
   navigate,
   qs,
 } from '../lib/api';
-import { getPageState, savePageState } from '../lib/pageMemory';
+import { getPageState, getSavedScroll, savePageState, saveScroll } from '../lib/pageMemory';
 import { useQuery } from '../lib/query';
 import { useInfiniteQuery } from '../lib/useInfiniteQuery';
 import type {
@@ -53,19 +54,36 @@ function parseTab(raw: string | null): ArchiveTab | null {
 function sceneLabel(scene: number | null): string {
   switch (scene) {
     case 1:
-      return '微信号搜索';
+      return 'QQ 搜索';
     case 3:
-      return '手机号';
+    case 1000003:
+      return '微信号搜索';
     case 6:
-      return '名片分享';
+      return '好友验证';
+    case 10:
+    case 13:
+      return '手机通讯录';
     case 14:
+    case 1000014:
       return '群聊';
     case 15:
       return '手机号';
     case 17:
+    case 1000017:
       return '名片分享';
+    case 18:
+      return '附近的人';
+    case 25:
+      return '漂流瓶';
     case 30:
+    case 1000030:
       return '扫一扫';
+    case 48:
+      return '雷达';
+    case 58:
+      return '通讯录';
+    case 65:
+      return '企业微信';
     default:
       return '';
   }
@@ -88,18 +106,32 @@ export function ArchivePage({ tabParam, showToast }: ArchivePageProps) {
   const [pack, setPack] = useState<string>(mem?.pack ?? 'all');
   const [dir, setDir] = useState<'all' | 'in' | 'out'>(mem?.dir ?? 'all');
   const [justDone, setJustDone] = useState<Record<string, boolean>>({});
-  const [runningTick, setRunningTick] = useState<Record<string, number>>({});
+  const [pendingJobs, setPendingJobs] = useState<Record<string, { label: string; prevRuns: number }>>(
+    {}
+  );
+  const [syncRunningJob, setSyncRunningJob] = useState<string | null>(null);
+  const [enrichUnavailable, setEnrichUnavailable] = useState(false);
   const prevRunningRef = useRef<Record<string, boolean>>({});
   const pendingJobsRef = useRef<Record<string, { label: string; prevRuns: number }>>({});
 
   useEffect(() => {
     const parsed = parseTab(tabParam);
-    if (parsed) setTab(parsed);
-  }, [tabParam]);
+    if (parsed) {
+      setTab(parsed);
+    } else if (!tabParam && tab !== 'status') {
+      navigate(`/archive?tab=${tab}`, { replace: true });
+    }
+  }, [tabParam, tab]);
 
   useEffect(() => {
     savePageState<ArchiveMemState>('archive:state', { tab, pack, dir });
   }, [tab, pack, dir]);
+
+  useLayoutEffect(() => {
+    const sc = scrRef.current;
+    if (!sc) return;
+    sc.scrollTop = getSavedScroll(`archive:${tab}`);
+  }, [tab]);
 
   // Status & maintenance jobs
   const { data: status, refetch: refetchStatus } = useQuery<ArchiveStatusResponse>(
@@ -119,8 +151,8 @@ export function ArchivePage({ tabParam, showToast }: ArchivePageProps) {
   const hasRunningJob = useMemo(
     () =>
       Object.values(jobs).some((j) => j.running) ||
-      Object.keys(pendingJobsRef.current).length > 0,
-    [jobs, runningTick]
+      Object.keys(pendingJobs).length > 0,
+    [jobs, pendingJobs]
   );
 
   useEffect(() => {
@@ -136,13 +168,14 @@ export function ArchivePage({ tabParam, showToast }: ArchivePageProps) {
       enrich: '识别图片与语音',
     };
     const next: Record<string, boolean> = {};
+    const completedKeys: string[] = [];
     for (const [k, j] of Object.entries(jobs)) {
       next[k] = j.running;
       const pend = pending[k];
       const finishedFromRunning = prev[k] && !j.running;
       const finishedFast = Boolean(pend && !j.running && j.run_count > pend.prevRuns);
       if (finishedFromRunning || finishedFast) {
-        delete pending[k];
+        if (pend) completedKeys.push(k);
         if (j.last_error) {
           showToast(`${labels[k] || pend?.label || k}失败`, 'error');
         } else {
@@ -152,38 +185,83 @@ export function ArchivePage({ tabParam, showToast }: ArchivePageProps) {
         }
       }
     }
+    if (completedKeys.length > 0) {
+      const copy = { ...pendingJobsRef.current };
+      let changed = false;
+      for (const k of completedKeys) {
+        if (k in copy) {
+          delete copy[k];
+          changed = true;
+        }
+      }
+      if (changed) {
+        pendingJobsRef.current = copy;
+        setPendingJobs(copy);
+      }
+    }
     prevRunningRef.current = next;
   }, [maint, jobs, showToast, refetchStatus]);
 
+  // Poll maintenance job status every 2 seconds while any job is running
   useEffect(() => {
     if (tab !== 'status' || !hasRunningJob) return;
     const iv = window.setInterval(() => {
-      setRunningTick((prev) => {
-        const out: Record<string, number> = {};
-        for (const [k, j] of Object.entries(jobs)) {
-          if (j.running) out[k] = Math.min(92, (prev[k] || 18) + 9);
-        }
-        return out;
-      });
-      refetchJobs();
-    }, 1200);
+      void refetchJobs();
+    }, 2000);
     return () => window.clearInterval(iv);
-  }, [tab, hasRunningJob, jobs, refetchJobs]);
+  }, [tab, hasRunningJob, refetchJobs]);
+
+  const markPending = useCallback((jobKey: string, label: string, prevRuns: number) => {
+    const next = { ...pendingJobsRef.current, [jobKey]: { label, prevRuns } };
+    pendingJobsRef.current = next;
+    setPendingJobs(next);
+  }, []);
 
   const startJob = useCallback(
     async (jobKey: string, label: string) => {
       const prevRuns = jobs[jobKey]?.run_count ?? 0;
+      setJustDone((d) => (d[jobKey] ? { ...d, [jobKey]: false } : d));
+
+      if (jobKey === 'flush-index') {
+        // flush-index is synchronous on the server (no ?async=1)
+        setSyncRunningJob(jobKey);
+        try {
+          await apiPost('/api/admin/maintenance/flush-index');
+          prevRunningRef.current[jobKey] = false;
+          setJustDone((d) => ({ ...d, [jobKey]: true }));
+          showToast(`${label}已完成`);
+          void refetchStatus();
+          void refetchJobs();
+        } catch (e) {
+          if (e instanceof ApiError && e.status === 409) {
+            markPending(jobKey, label, prevRuns);
+            void refetchJobs();
+          } else {
+            showToast(`${label}失败`, 'error');
+          }
+        } finally {
+          setSyncRunningJob((cur) => (cur === jobKey ? null : cur));
+        }
+        return;
+      }
+
       try {
         await apiPost(`/api/admin/maintenance/${encodeURIComponent(jobKey)}?async=1`);
-        pendingJobsRef.current[jobKey] = { label, prevRuns };
-        setRunningTick((prev) => ({ ...prev, [jobKey]: 18 }));
-        refetchJobs();
-        window.setTimeout(() => refetchJobs(), 400);
-      } catch {
-        showToast(`${label}启动失败`, 'error');
+        markPending(jobKey, label, prevRuns);
+        void refetchJobs();
+        window.setTimeout(() => void refetchJobs(), 400);
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 409) {
+          markPending(jobKey, label, prevRuns);
+          void refetchJobs();
+        } else if (jobKey === 'enrich' && e instanceof ApiError && e.status === 503) {
+          setEnrichUnavailable(true);
+        } else {
+          showToast(`${label}启动失败`, 'error');
+        }
       }
     },
-    [jobs, refetchJobs, showToast]
+    [jobs, markPending, refetchJobs, refetchStatus, showToast]
   );
 
   // Stickers tab: packages + paginated emoticons
@@ -242,7 +320,7 @@ export function ArchivePage({ tabParam, showToast }: ArchivePageProps) {
 
   const stickerPacks = useMemo(() => {
     const items = [{ value: 'all', label: '全部' }];
-    (packages || []).slice(0, 4).forEach((p, idx) => {
+    (packages || []).forEach((p, idx) => {
       items.push({
         value: p.package_id,
         label: p.name || (p.package_id === 'custom' ? '自己做的' : `表情组 ${idx + 1}`),
@@ -264,7 +342,7 @@ export function ArchivePage({ tabParam, showToast }: ArchivePageProps) {
 
   const maintenanceJobs = useMemo(() => {
     const artTodo = status?.articles_pending || 0;
-    const enrConfigured = status?.enrich?.configured ?? false;
+    const enrUnconfigured = status?.enrich?.configured === false || enrichUnavailable;
     const ocrRemain = Math.max(0, (status?.enrich?.ocr_total || 0) - (status?.enrich?.ocr_done || 0));
     const voiceRemain = Math.max(
       0,
@@ -277,7 +355,7 @@ export function ArchivePage({ tabParam, showToast }: ArchivePageProps) {
       name: string;
       idleText: string;
       warn?: boolean;
-      disabled?: boolean;
+      unconfigured?: boolean;
     }> = [
       {
         key: 'verify',
@@ -321,30 +399,30 @@ export function ArchivePage({ tabParam, showToast }: ArchivePageProps) {
       {
         key: 'enrich',
         name: '识别图片与语音',
-        idleText: !enrConfigured
-          ? '未配置'
-          : enrRemain > 0
-            ? `余 ${enrRemain.toLocaleString('en-US')} 项`
-            : '全部完成',
-        warn: enrConfigured && enrRemain > 0,
-        disabled: !enrConfigured,
+        idleText: enrUnconfigured
+          ? ''
+          : status
+            ? enrRemain > 0
+              ? `余 ${enrRemain.toLocaleString('en-US')} 项`
+              : '全部完成'
+            : '',
+        warn: !enrUnconfigured && enrRemain > 0,
+        unconfigured: enrUnconfigured,
       },
     ];
 
     return defs.map((d) => {
       const live = jobs[d.key];
-      const running = Boolean(live?.running);
-      const pct = running ? runningTick[d.key] || 24 : 0;
-      const st = justDone[d.key] ? '刚刚完成' : d.idleText;
+      const running = Boolean(live?.running) || Boolean(pendingJobs[d.key]) || syncRunningJob === d.key;
+      const st = d.unconfigured ? '' : justDone[d.key] ? '刚刚完成' : d.idleText;
       return {
         ...d,
         running,
-        pct,
         st,
         warnStyle: d.warn && !justDone[d.key] ? { color: 'var(--warn-ink)' } : undefined,
       };
     });
-  }, [status, jobs, justDone, runningTick]);
+  }, [status, jobs, justDone, pendingJobs, syncRunningJob, enrichUnavailable]);
 
   const contentRows = useMemo(() => {
     const fmt = (n: number | undefined) => (n != null ? n.toLocaleString('en-US') : '—');
@@ -362,6 +440,12 @@ export function ArchivePage({ tabParam, showToast }: ArchivePageProps) {
   const voiceDone = status?.enrich?.voice_done || 0;
   const voiceTotal = status?.enrich?.voice_total || 0;
 
+  const handleScroll = () => {
+    const sc = scrRef.current;
+    if (!sc) return;
+    saveScroll(`archive:${tab}`, sc.scrollTop);
+  };
+
   return (
     <div
       class="wx gray solo"
@@ -374,7 +458,13 @@ export function ArchivePage({ tabParam, showToast }: ArchivePageProps) {
     >
       <div class="stage">
         <main class="main" aria-label="档案">
-          <div ref={scrRef} class="scr flow" tabIndex={0} aria-label="档案内容">
+          <div
+            ref={scrRef}
+            class="scr flow"
+            tabIndex={0}
+            aria-label="档案内容"
+            onScroll={handleScroll}
+          >
             <div class="set">
               {tab === 'status' && (
                 <>
@@ -417,22 +507,28 @@ export function ArchivePage({ tabParam, showToast }: ArchivePageProps) {
                       <div key={j.key} class="job">
                         <span class="grow">{j.name}</span>
                         {j.running ? (
-                          <span class="meter" style={{ width: '110px' }}>
-                            <i style={{ width: `${j.pct}%` }} />
+                          <span class="meter indet" style={{ width: '110px' }}>
+                            <i />
                           </span>
-                        ) : (
+                        ) : j.st ? (
                           <span class="v" style={j.warnStyle}>
                             {j.st}
                           </span>
-                        )}
+                        ) : null}
                         <button
                           type="button"
                           class="run"
-                          disabled={j.running || j.disabled}
-                          aria-label={`运行${j.name}`}
+                          disabled={j.running || j.unconfigured}
+                          aria-label={
+                            j.unconfigured
+                              ? `${j.name}未配置`
+                              : j.running
+                                ? `${j.name}运行中`
+                                : `运行${j.name}`
+                          }
                           onClick={() => void startJob(j.key, j.name)}
                         >
-                          {j.running ? `${j.pct}%` : '运行'}
+                          {j.running ? '运行中' : j.unconfigured ? '未配置' : '运行'}
                         </button>
                       </div>
                     ))}
@@ -450,7 +546,8 @@ export function ArchivePage({ tabParam, showToast }: ArchivePageProps) {
                         <span class="grow">{n.label}</span>
                         <span class="v">{n.value}</span>
                         <ChevronRight
-                          size={15}
+                          size={12}
+                          strokeWidth={2}
                           aria-hidden="true"
                           style={{ color: 'var(--faint)' }}
                         />
@@ -474,7 +571,7 @@ export function ArchivePage({ tabParam, showToast }: ArchivePageProps) {
                     </div>
                     <div class="job">
                       <span class="grow">缺失的文件</span>
-                      <span class="v">{status?.blobs_missing ?? 0}</span>
+                      <span class="v">{(status?.blobs_missing ?? 0).toLocaleString('en-US')}</span>
                     </div>
                     <div class="job">
                       <span class="grow">解码器</span>
@@ -499,13 +596,23 @@ export function ArchivePage({ tabParam, showToast }: ArchivePageProps) {
               {tab === 'stickers' && (
                 <>
                   {stickerPacks.length > 1 && (
-                    <div class="dirs">
-                      <SegmentedControl
-                        items={stickerPacks}
-                        value={pack}
-                        onChange={setPack}
-                        ariaLabel="表情包"
-                      />
+                    <div
+                      class="dirs"
+                      style={{
+                        maxWidth: '100%',
+                        overflowX: 'auto',
+                        scrollbarWidth: 'none',
+                        borderRadius: '9999px',
+                      }}
+                    >
+                      <div style={{ width: 'max-content' }}>
+                        <SegmentedControl
+                          items={stickerPacks}
+                          value={pack}
+                          onChange={setPack}
+                          ariaLabel="表情包"
+                        />
+                      </div>
                     </div>
                   )}
                   {stickersFeed.loading && stickersFeed.items.length === 0 ? (
@@ -529,7 +636,20 @@ export function ArchivePage({ tabParam, showToast }: ArchivePageProps) {
                                 loading="lazy"
                               />
                             ) : (
-                              <span class="micro">缺失</span>
+                              <span
+                                class="micro"
+                                style={{
+                                  width: '100%',
+                                  aspectRatio: '1',
+                                  borderRadius: '10px',
+                                  background: 'var(--fill-2)',
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                }}
+                              >
+                                缺失
+                              </span>
                             )}
                           </button>
                         ))}
@@ -576,14 +696,14 @@ export function ArchivePage({ tabParam, showToast }: ArchivePageProps) {
                               id={r.username || String(r.id)}
                               name={name}
                               sha256={r.avatar_sha256}
-                              size={40}
+                              size={44}
                             />
                             <div class="grow" style={{ minWidth: 0 }}>
                               <p style={{ fontWeight: 500 }}>{name}</p>
                               <p class="meta truncate">{r.content || '请求添加好友'}</p>
                             </div>
                             <div style={{ textAlign: 'right', flex: 'none' }}>
-                              <p class="meta">{fmtDate(r.ts)}</p>
+                              <p class="meta mono">{fmtDate(r.ts)}</p>
                               {src && <p class="meta">{src}</p>}
                             </div>
                           </div>
@@ -629,7 +749,7 @@ export function ArchivePage({ tabParam, showToast }: ArchivePageProps) {
                           </div>
                           {lines.map((line, idx) => (
                             <div key={idx} class="job" style={{ minHeight: '42px' }}>
-                              <span class="v" style={{ width: '16px' }}>
+                              <span class="v" style={{ minWidth: '16px', flex: 'none' }}>
                                 {idx + 1}
                               </span>
                               <span>{line}</span>
@@ -656,7 +776,6 @@ export function ArchivePage({ tabParam, showToast }: ArchivePageProps) {
                 onChange={(v) => {
                   setTab(v);
                   setDir('all');
-                  if (scrRef.current) scrRef.current.scrollTop = 0;
                   navigate(v === 'status' ? '/archive' : `/archive?tab=${v}`, { replace: true });
                 }}
                 ariaLabel="档案分类"

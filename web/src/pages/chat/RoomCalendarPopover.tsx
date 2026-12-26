@@ -1,8 +1,13 @@
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { apiJson, fmtMonthLabel, getLocalTzOffsetMins, qs } from '../../lib/api';
 import { useQuery } from '../../lib/query';
 import type { RoomCalendarResponse } from '../../lib/ui-types';
 import { MonthBars, buildYearMonths, yearsGridCols } from '../../components/MonthBars';
+
+interface ScopedCalendarResponse {
+  year: number;
+  data: RoomCalendarResponse;
+}
 
 export interface RoomCalendarPopoverProps {
   roomId: string;
@@ -29,28 +34,44 @@ export function RoomCalendarPopover({
   const initYear = Number(activeYm.slice(0, 4)) || new Date().getFullYear();
   const [selectedYear, setSelectedYear] = useState(initYear);
   const [selectedYm, setSelectedYm] = useState(activeYm);
+  const desiredMonthRef = useRef<string>(activeYm.slice(5, 7) || '01');
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
+  // Save & restore trigger focus on mount/unmount and dismiss on Escape
   useEffect(() => {
+    const prevFocus = document.activeElement as HTMLElement | null;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      if (prevFocus && prevFocus.isConnected && typeof prevFocus.focus === 'function') {
+        prevFocus.focus({ preventScroll: true });
+      }
+    };
+  }, []);
 
   const calUrl = `/api/rooms/${encodeURIComponent(roomId)}/calendar${qs({
     year: selectedYear,
     tz,
   })}`;
 
-  const { data } = useQuery<RoomCalendarResponse>(
+  const { data: scoped } = useQuery<ScopedCalendarResponse>(
     calUrl,
-    (signal) => apiJson<RoomCalendarResponse>(calUrl, { signal }),
+    async (signal) => ({
+      year: selectedYear,
+      data: await apiJson<RoomCalendarResponse>(calUrl, { signal }),
+    }),
     { staleTimeMs: 60_000, keepPreviousData: true }
   );
+
+  const data = scoped?.data;
+  const isCurrentYearData = scoped?.year === selectedYear;
 
   const years = useMemo(() => {
     const ys = data?.years?.length ? data.years : [selectedYear];
@@ -63,30 +84,37 @@ export function RoomCalendarPopover({
     if (!data.years.includes(selectedYear)) {
       const latestY = data.years[data.years.length - 1];
       setSelectedYear(latestY);
-      const monthsInY = Object.keys(data.months || {})
-        .filter((k) => k.startsWith(`${latestY}-`))
-        .sort();
-      if (monthsInY.length) setSelectedYm(monthsInY[monthsInY.length - 1]);
     }
-  }, [data?.years]);
+  }, [data?.years, selectedYear]);
 
-  const yearMonths = useMemo(
-    () => buildYearMonths(selectedYear, data?.months || {}),
-    [selectedYear, data?.months]
-  );
-
-  const handlePickYear = (y: number) => {
-    setSelectedYear(y);
-    const monthsMap = data?.months || {};
-    const sameMonthKey = `${y}-${selectedYm.slice(5, 7)}`;
+  // Reconcile selectedYm once the selected year's own month counts arrive
+  useEffect(() => {
+    if (!isCurrentYearData || !data) return;
+    const monthsMap = data.months || {};
+    const prefix = `${selectedYear}-`;
+    if (selectedYm.startsWith(prefix) && (monthsMap[selectedYm] || 0) > 0) {
+      return;
+    }
+    const targetMonth = desiredMonthRef.current || selectedYm.slice(5, 7) || '01';
+    const sameMonthKey = `${selectedYear}-${targetMonth}`;
     if ((monthsMap[sameMonthKey] || 0) > 0) {
       setSelectedYm(sameMonthKey);
       return;
     }
     const avail = Object.keys(monthsMap)
-      .filter((k) => k.startsWith(`${y}-`) && (monthsMap[k] || 0) > 0)
+      .filter((k) => k.startsWith(prefix) && (monthsMap[k] || 0) > 0)
       .sort();
-    setSelectedYm(avail[avail.length - 1] || `${y}-01`);
+    setSelectedYm(avail[avail.length - 1] || `${selectedYear}-01`);
+  }, [isCurrentYearData, data, selectedYear, selectedYm]);
+
+  const yearMonths = useMemo(
+    () => buildYearMonths(selectedYear, isCurrentYearData ? data?.months || {} : {}),
+    [selectedYear, isCurrentYearData, data?.months]
+  );
+
+  const handlePickYear = (y: number) => {
+    desiredMonthRef.current = selectedYm.slice(5, 7) || '01';
+    setSelectedYear(y);
   };
 
   // Build fixed 42-cell (6-row) calendar grid starting Monday
@@ -167,7 +195,10 @@ export function RoomCalendarPopover({
         <MonthBars
           months={yearMonths}
           active={selectedYm}
-          onPick={(ym) => setSelectedYm(ym)}
+          onPick={(ym) => {
+            desiredMonthRef.current = ym.slice(5, 7) || '01';
+            setSelectedYm(ym);
+          }}
           unit="条"
         />
 

@@ -174,5 +174,30 @@ async fn handoff_section8_calendar_moments_stats_tag_search_and_covers() -> Resu
         .await?;
     assert_eq!(tr["summary"]["by_month"]["2025-12"]["out_count"], 1);
 
+    // 6. Article search month_facets works for unfiltered (state=None) and state=todo queries
+    let art_q: Value = client
+        .get(format!("{base}/api/articles/search"))
+        .query(&[("q", "Guide")])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(art_q["month_facets"]["2025-12"], 1);
+
+    // 7. Overview search zeroes out non-chat domains when a chat-only filter (room) is active
+    let scoped_ov: Value = client
+        .get(format!("{base}/api/search/overview"))
+        .query(&[("q", "Guide"), ("room", "wxid_alice")])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(scoped_ov["counts"]["articles"], 0);
+    assert_eq!(scoped_ov["counts"]["moments"], 0);
+    assert_eq!(scoped_ov["counts"]["contacts"], 0);
+    assert_eq!(scoped_ov["counts"]["ledger"], 0);
+
     Ok(())
 }

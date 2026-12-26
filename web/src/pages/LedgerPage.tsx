@@ -74,7 +74,7 @@ function fmtIssueRefDetail(ref?: LedgerIssueEntryRef): string {
 }
 
 function fmtMinor(minor: number, currency: string, scale = 2): string {
-  const sym = currency === 'HKD' ? 'HK$' : currency === 'USD' ? '$' : '¥';
+  const sym = currencySymbol(currency);
   const div = Math.pow(10, scale);
   const v = (Math.abs(minor) / div).toLocaleString('en-US', {
     minimumFractionDigits: scale,
@@ -95,6 +95,7 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
   }, []);
 
+  const userPickedYmRef = useRef(Boolean(params.get('month')));
   const [ym, setYm] = useState<string | null>(
     params.get('month') ??
       (subroute === 'entries' ? (mem?.ym !== undefined ? mem.ym : nowYm) : null)
@@ -108,8 +109,15 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
 
   useEffect(() => {
     const pm = params.get('month');
+    const pc = params.get('currency');
     const ph = params.get('highlight');
-    if (pm !== null) setYm(pm || null);
+    if (pm !== null) {
+      userPickedYmRef.current = true;
+      setYm(pm || null);
+    }
+    if (pc) {
+      setCur((prev) => (prev !== pc ? pc : prev));
+    }
     if (ph) {
       setHighlightId(ph);
       const t = window.setTimeout(() => setHighlightId(null), 2600);
@@ -143,6 +151,14 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
     (signal) => apiJson<LedgerSummaryResponse>(summaryUrl!, { signal }),
     { staleTimeMs: 30_000, keepPreviousData: true }
   );
+
+  // Fall back to the latest available statement month when the default calendar month has no entries
+  useEffect(() => {
+    if (!isE || userPickedYmRef.current || !ym) return;
+    if (summary?.months?.length && !summary.months.includes(ym)) {
+      setYm(summary.months[0]);
+    }
+  }, [isE, ym, summary]);
 
   // Entries infinite table
   const entriesKey = isE
@@ -258,7 +274,7 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
 
   const entryScale = summary?.scale ?? 2;
 
-  // Build 12-month bars dataset
+  // Build 12-month bars dataset, keeping the active month inside the visible window
   const monthBarsData = useMemo(() => {
     const map: Record<string, number> = {};
     if (isE && summary?.by_month) {
@@ -274,8 +290,19 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
         map[m] = tot.total_count;
       }
     }
-    return buildRecent12Months(map);
-  }, [isE, isT, isR, summary?.by_month, transfersMeta?.summary?.by_month]);
+    const dataMonths = Object.keys(map)
+      .filter((k) => /^\d{4}-\d{2}$/.test(k))
+      .sort();
+    const latestDataYm = dataMonths[dataMonths.length - 1] ?? null;
+    let endYm: string | null = latestDataYm;
+    if (ym && /^\d{4}-\d{2}$/.test(ym)) {
+      const toMonthIdx = (s: string) => Number(s.slice(0, 4)) * 12 + (Number(s.slice(5, 7)) - 1);
+      if (!endYm || ym > endYm || toMonthIdx(endYm) - toMonthIdx(ym) >= 12) {
+        endYm = ym;
+      }
+    }
+    return buildRecent12Months(map, endYm);
+  }, [isE, isT, isR, summary?.by_month, transfersMeta?.summary?.by_month, ym]);
 
   const headerSums = useMemo(() => {
     if (isE) {
@@ -327,6 +354,7 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
   const switchSubroute = (v: LedgerSubroute) => {
     if (scrRef.current) scrRef.current.scrollTop = 0;
     setDir('all');
+    userPickedYmRef.current = false;
     setYm(v === 'entries' ? nowYm : null);
     setExpRect(null);
     const path =
@@ -403,7 +431,10 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
 
   const jumpToEntry = (ref: LedgerIssueEntryRef) => {
     if (ref.currency) setCur(ref.currency);
-    if (ref.month) setYm(ref.month);
+    if (ref.month) {
+      userPickedYmRef.current = true;
+      setYm(ref.month);
+    }
     setHighlightId(ref.entry_id);
     navigate(
       `/ledger${qs({
@@ -468,7 +499,10 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
                     <MonthBars
                       months={monthBarsData}
                       active={ym}
-                      onPick={(k) => setYm((prev) => (prev === k ? null : k))}
+                      onPick={(k) => {
+                        userPickedYmRef.current = true;
+                        setYm((prev) => (prev === k ? null : k));
+                      }}
                       formatValue={
                         isR
                           ? (n: number) => `${n} 个`
@@ -484,6 +518,7 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
                         value={isE ? cur : dir}
                         onChange={(v) => {
                           if (isE) {
+                            userPickedYmRef.current = true;
                             setCur(v);
                             setYm(null);
                           } else {
@@ -606,6 +641,7 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
                           const isPending = t.status_code === 1 || t.status_text === '待收款';
                           const isOff =
                             t.status_code === 4 ||
+                            t.status_code === 5 ||
                             t.status_text === '已退还' ||
                             t.status_text === '已过期';
                           const go = () => {
@@ -683,10 +719,10 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
                           <th scope="col" class="wt" style={{ width: '21%' }}>
                             时间
                           </th>
-                          <th scope="col" style={{ width: '35%' }}>
+                          <th scope="col" class="wr" style={{ width: '35%' }}>
                             祝福语
                           </th>
-                          <th scope="col" style={{ width: '15%' }}>
+                          <th scope="col" class="wf" style={{ width: '15%' }}>
                             谁发的
                           </th>
                           <th scope="col" class="hd" style={{ width: '17%' }}>
@@ -725,14 +761,14 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
                               <td>
                                 <button
                                   type="button"
-                                  class="bare"
+                                  class="bare hb-btn"
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     go();
                                   }}
                                 >
                                   <span class="hbi hm" aria-hidden="true" />
-                                  <b>{r.memo || '恭喜发财，大吉大利'}</b>
+                                  <b class="truncate">{r.memo || '恭喜发财，大吉大利'}</b>
                                 </button>
                               </td>
                               <td>{r.payer_is_self ? '我' : r.payer_name || r.counterpart_name || '好友'}</td>
@@ -858,7 +894,9 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
                   title="导出"
                   aria-expanded={Boolean(expRect)}
                   onClick={(e) => {
-                    const r = e.currentTarget.getBoundingClientRect();
+                    const r =
+                      e.currentTarget.closest('.cap')?.getBoundingClientRect() ??
+                      e.currentTarget.getBoundingClientRect();
                     setExpRect((prev) => (prev ? null : r));
                   }}
                 >
@@ -874,6 +912,7 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
                   value={isE ? cur : dir}
                   onChange={(v) => {
                     if (isE) {
+                      userPickedYmRef.current = true;
                       setCur(v);
                       setYm(null);
                     } else {
@@ -892,7 +931,8 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
       {expRect && (
         <ContextMenu
           anchorRect={expRect}
-          width={190}
+          gap={8}
+          className="top-drop"
           onClose={() => setExpRect(null)}
           items={[
             { label: '导出 Beancount', onSelect: () => triggerExport('beancount') },

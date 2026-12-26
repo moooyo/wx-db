@@ -48,7 +48,44 @@ export function RedPacketCard({ message: m }: { message: WebMessageRow }) {
   const wish =
     (rich?.kind === 'red_packet' && rich.wish) ||
     (isGroupSplit ? '群收款' : '恭喜发财，大吉大利');
-  const cardLabel = isGroupSplit ? '群收款' : '微信红包';
+
+  if (isGroupSplit) {
+    const rawStatus = m.transfer_info?.status_text || m.transfer_status || '';
+    const statusText =
+      rawStatus && rawStatus !== '群收款' && rawStatus !== '红包'
+        ? rawStatus
+        : m.outgoing
+          ? '已发起'
+          : '查看';
+    const statusCls = statusText === '待收款' ? 'chip warn' : 'chip';
+    return (
+      <button type="button" class="rm-transfer" onClick={() => navigate('/ledger/transfers')}>
+        <span class="rm-transfer-top">
+          <span class="rm-transfer-orb">¥</span>
+          <span class="grow">
+            <b class="mny g truncate" style={{ display: 'block' }}>
+              {wish}
+            </b>
+            <span class="meta truncate" style={{ display: 'block' }}>
+              {wish !== '群收款' ? '群收款' : '微信群收款'}
+            </span>
+          </span>
+        </span>
+        <span class="rm-transfer-flow">
+          <span>群收款</span>
+          {statusText && <span class={statusCls}>{statusText}</span>}
+        </span>
+      </button>
+    );
+  }
+
+  const footStatus =
+    !m.transfer_status || m.transfer_status === '红包'
+      ? m.outgoing
+        ? '已发出'
+        : '查看'
+      : m.transfer_status;
+
   return (
     <button type="button" class="rm-redpacket" onClick={() => navigate('/ledger/red-packets')}>
       <span class="rm-redpacket-body">
@@ -73,8 +110,8 @@ export function RedPacketCard({ message: m }: { message: WebMessageRow }) {
         </b>
       </span>
       <span class="rm-redpacket-foot">
-        <span>{cardLabel}</span>
-        <span>{m.transfer_status || (m.outgoing ? '已发出' : '查看')}</span>
+        <span>微信红包</span>
+        <span>{footStatus}</span>
       </span>
     </button>
   );

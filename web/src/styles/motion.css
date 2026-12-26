@@ -123,7 +123,8 @@
   white-space: nowrap;
   transition: color 180ms ease;
 }
-.seg-btn[aria-selected="true"] { font-weight: 600; }
+.seg-btn[aria-selected="true"],
+.seg-btn[aria-checked="true"] { font-weight: 600; }
 .seg-btn.dim { color: var(--faint); }
 .seg-btn:disabled { cursor: default; }
 .seg-count {
@@ -220,13 +221,19 @@
 @keyframes spin360 { to { transform: rotate(360deg); } }
 
 @keyframes meterSlide {
-  0% { transform: translateX(-100%); }
-  100% { transform: translateX(300%); }
+  0% { transform: translateX(0%); }
+  100% { transform: translateX(178%); }
+}
+
+@keyframes pingPulse {
+  0% { opacity: .7; transform: scale(.6); }
+  100% { opacity: 0; transform: scale(1.65); }
 }
 
 /* Reduced motion & reduced transparency accessibility */
 @media (prefers-reduced-motion: reduce) {
-  .wx *, .wx *::before, .wx *::after {
+  .wx *, .wx *::before, .wx *::after,
+  .login-page *, .login-page *::before, .login-page *::after {
     animation-duration: .01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: .01ms !important;

@@ -1,16 +1,13 @@
 import { Fragment } from 'preact';
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { Pin } from 'lucide-preact';
-import { apiJson, apiPost, fmtShortDate, navigate, prefersReducedMotion, qs } from '../../lib/api';
+import { apiJson, fmtShortDate, prefersReducedMotion, qs } from '../../lib/api';
 import { getPageState, getSavedScroll, savePageState, saveScroll } from '../../lib/pageMemory';
-import { queryClient } from '../../lib/query';
 import { useInfiniteQuery } from '../../lib/useInfiniteQuery';
 import type {
   AnchorRect,
-  RoomPinResponse,
   RoomSummary,
   RoomsPageResponse,
-  ShowToastFn,
 } from '../../lib/ui-types';
 import {
   Avatar,
@@ -20,7 +17,6 @@ import {
   SegmentedControl,
   type SegmentedItem,
 } from '../../components/Motion';
-import { ContextMenu } from '../../components/Overlays';
 
 export type RoomFilterKind = 'all' | 'person' | 'group' | 'biz';
 
@@ -33,22 +29,24 @@ const FILTER_ITEMS: SegmentedItem<RoomFilterKind>[] = [
 
 export interface RoomListSidebarProps {
   activeRoomId: string | null;
+  pinOverrides: Record<string, number | null>;
+  onRegisterFlipPrep?: (fn: () => void) => void;
   onSelectRoom: (room: RoomSummary) => void;
-  onRoomsLoaded?: (rooms: RoomSummary[]) => void;
-  showToast: ShowToastFn;
+  onRoomContextMenu: (room: RoomSummary, rect: AnchorRect) => void;
+  onRoomsLoaded?: (rooms: RoomSummary[], rawItems: RoomSummary[]) => void;
 }
 
 export function RoomListSidebar({
   activeRoomId,
+  pinOverrides,
+  onRegisterFlipPrep,
   onSelectRoom,
+  onRoomContextMenu,
   onRoomsLoaded,
-  showToast,
 }: RoomListSidebarProps) {
   const [filter, setFilter] = useState<RoomFilterKind>(
     () => getPageState<RoomFilterKind>('chat:filter') || 'all'
   );
-  const [pinOverrides, setPinOverrides] = useState<Record<string, number | null>>({});
-  const [menu, setMenu] = useState<{ room: RoomSummary; rect: AnchorRect } | null>(null);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const flipBeforeRef = useRef<Map<string, number> | null>(null);
@@ -58,6 +56,20 @@ export function RoomListSidebar({
     setFilter(v);
     savePageState('chat:filter', v);
   };
+
+  // Expose synchronous pre-update row position snapshot for 340ms FLIP pin animation
+  useEffect(() => {
+    if (!onRegisterFlipPrep) return;
+    onRegisterFlipPrep(() => {
+      const container = scrollRef.current;
+      if (!container) return;
+      const snap = new Map<string, number>();
+      container.querySelectorAll<HTMLElement>('[data-rid]').forEach((el) => {
+        if (el.dataset.rid) snap.set(el.dataset.rid, el.getBoundingClientRect().top);
+      });
+      flipBeforeRef.current = snap;
+    });
+  }, [onRegisterFlipPrep]);
 
   const queryKey = `/api/rooms${qs({ kind: filter === 'all' ? undefined : filter, limit: 80 })}`;
 
@@ -93,8 +105,8 @@ export function RoomListSidebar({
   }, [items, pinOverrides]);
 
   useLayoutEffect(() => {
-    if (rooms.length > 0) onRoomsLoaded?.(rooms);
-  }, [rooms, onRoomsLoaded]);
+    if (rooms.length > 0) onRoomsLoaded?.(rooms, items);
+  }, [rooms, items, onRoomsLoaded]);
 
   // Restore saved scroll position once items arrive
   useLayoutEffect(() => {
@@ -128,42 +140,6 @@ export function RoomListSidebar({
     });
   }, [rooms]);
 
-  const togglePin = useCallback(
-    async (room: RoomSummary) => {
-      const wasPinned = (room.pinned_ts || 0) > 0;
-      const nextPinned = !wasPinned;
-      const container = scrollRef.current;
-      if (container) {
-        const snap = new Map<string, number>();
-        container.querySelectorAll<HTMLElement>('[data-rid]').forEach((el) => {
-          if (el.dataset.rid) snap.set(el.dataset.rid, el.getBoundingClientRect().top);
-        });
-        flipBeforeRef.current = snap;
-      }
-      setPinOverrides((prev) => ({
-        ...prev,
-        [room.room_id]: nextPinned ? Math.floor(Date.now() / 1000) : null,
-      }));
-      try {
-        const res = await apiPost<RoomPinResponse>(
-          `/api/rooms/${encodeURIComponent(room.room_id)}/pin`,
-          { pinned: nextPinned }
-        );
-        setPinOverrides((prev) => ({ ...prev, [room.room_id]: res.pinned_ts }));
-        queryClient.invalidate('/api/rooms');
-        showToast(nextPinned ? '已置顶' : '已取消置顶');
-      } catch {
-        setPinOverrides((prev) => {
-          const copy = { ...prev };
-          delete copy[room.room_id];
-          return copy;
-        });
-        showToast('置顶操作失败', 'error');
-      }
-    },
-    [showToast]
-  );
-
   return (
     <aside class="sheet list" aria-label="会话列表">
       <div
@@ -183,7 +159,9 @@ export function RoomListSidebar({
               const showDivider = !isPinned && prevPinned;
               const isActive = r.room_id === activeRoomId;
               const previewText = r.last_message
-                ? r.kind === 'group' && r.last_message.sender_name
+                ? r.kind === 'group' &&
+                  r.last_message.sender_name &&
+                  r.last_message.sender_name !== '我'
                   ? `${r.last_message.sender_name}：${r.last_message.preview}`
                   : r.last_message.preview
                 : r.last_preview || '';
@@ -195,16 +173,13 @@ export function RoomListSidebar({
                     data-rid={r.room_id}
                     onContextMenu={(e) => {
                       e.preventDefault();
-                      setMenu({
-                        room: r,
-                        rect: {
-                          top: e.clientY,
-                          bottom: e.clientY,
-                          left: e.clientX,
-                          right: e.clientX,
-                          width: 0,
-                          height: 0,
-                        },
+                      onRoomContextMenu(r, {
+                        top: e.clientY,
+                        bottom: e.clientY,
+                        left: e.clientX,
+                        right: e.clientX,
+                        width: 0,
+                        height: 0,
                       });
                     }}
                   >
@@ -254,23 +229,6 @@ export function RoomListSidebar({
           />
         </div>
       </div>
-
-      {menu && (
-        <ContextMenu
-          anchorRect={menu.rect}
-          onClose={() => setMenu(null)}
-          items={[
-            {
-              label: (menu.room.pinned_ts || 0) > 0 ? '取消置顶' : '置顶',
-              onSelect: () => void togglePin(menu.room),
-            },
-            {
-              label: '在此会话中检索',
-              onSelect: () => navigate(`/search${qs({ room: menu.room.room_id })}`),
-            },
-          ]}
-        />
-      )}
     </aside>
   );
 }

@@ -183,8 +183,12 @@ pub struct RoomMediaItem {
     pub sender: String,
     pub outgoing: bool,
     pub sender_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender_avatar: Option<String>,
     pub blob_sha256: Option<String>,
     pub thumb_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_video_sha256: Option<String>,
     pub filename: Option<String>,
     pub size_bytes: Option<i64>,
     pub duration_ms: Option<i64>,

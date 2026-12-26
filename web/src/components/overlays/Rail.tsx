@@ -1,8 +1,8 @@
 import { useEffect, useLayoutEffect, useRef } from 'preact/hooks';
 import {
-  Archive,
   Aperture,
   BookOpen,
+  HardDrive,
   MessageSquare,
   ReceiptText,
   Search,
@@ -23,7 +23,7 @@ export const RAIL_ITEMS: RailNavItem[] = [
   { id: 'moments', label: '朋友圈', to: '/moments', Icon: Aperture },
   { id: 'articles', label: '文章', to: '/articles', Icon: BookOpen },
   { id: 'ledger', label: '账单', to: '/ledger', Icon: ReceiptText },
-  { id: 'archive', label: '档案', to: '/archive', Icon: Archive },
+  { id: 'archive', label: '档案', to: '/archive', Icon: HardDrive },
 ];
 
 export interface RailProps {
@@ -144,7 +144,7 @@ export function Rail({ active }: RailProps) {
                 aria-current={isActive ? 'page' : undefined}
                 onClick={() => navigate(to)}
               >
-                <Icon size={21} strokeWidth={1.65} aria-hidden="true" />
+                <Icon size={21} strokeWidth={1.6} aria-hidden="true" />
                 <span>{label}</span>
               </button>
             );

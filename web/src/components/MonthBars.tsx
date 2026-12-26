@@ -57,9 +57,38 @@ export function buildRecent12Months(
   return out;
 }
 
-/** Column count for year grids: <=6 -> 6 columns, 7..12 -> ceil(n/2) per row. */
+/** Build a dynamic 12..24 month window ending at `endYm` covering `earliestYm` (for Search). */
+export function buildMonthRange(
+  counts: Record<string, number> = {},
+  earliestYm?: string | null,
+  endYm?: string | null
+): MonthBarEntry[] {
+  const parseYm = (s: string | null | undefined): number | null => {
+    const m = /^(\d{4})-(\d{2})$/.exec(s || '');
+    return m ? Number(m[1]) * 12 + (Number(m[2]) - 1) : null;
+  };
+  const now = new Date();
+  const nowTotal = now.getFullYear() * 12 + now.getMonth();
+  const endTotal = parseYm(endYm) ?? nowTotal;
+  const startCand = parseYm(earliestYm);
+  const span =
+    startCand != null && startCand <= endTotal
+      ? Math.max(12, Math.min(24, endTotal - startCand + 1))
+      : 12;
+  const out: MonthBarEntry[] = [];
+  for (let i = span - 1; i >= 0; i--) {
+    const total = endTotal - i;
+    const yy = Math.floor(total / 12);
+    const mm = ((total % 12) + 12) % 12 + 1;
+    const key = `${yy}-${String(mm).padStart(2, '0')}`;
+    out.push({ key, value: counts[key] ?? 0 });
+  }
+  return out;
+}
+
+/** Column count for year grids: <=6 or >12 -> 6 columns, 7..12 -> ceil(n/2) per row. */
 export function yearsGridCols(count: number): number {
-  if (count <= 6) return 6;
+  if (count <= 6 || count > 12) return 6;
   return Math.ceil(count / 2);
 }
 
@@ -151,7 +180,7 @@ export function MonthBars({
     const p = physRef.current;
     p.t = (b.left + b.width / 2 - r.left) * scale;
     p.w = Math.min(40, b.width * scale + 5);
-    p.tw = tip.offsetWidth;
+    p.tw = Math.ceil(tip.getBoundingClientRect().width * scale);
     p.sw = stage.offsetWidth;
     pill.style.width = `${p.w}px`;
 

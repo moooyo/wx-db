@@ -1,4 +1,5 @@
-import { Gift, MapPin, Megaphone, Phone, Radio } from 'lucide-preact';
+import { Gift, MapPin, Megaphone, Phone, Radio, Video } from 'lucide-preact';
+import { blobUrl } from '../../lib/api';
 import type {
   AnchorRect,
   AttachmentRow,
@@ -7,6 +8,72 @@ import type {
   WebMessageRow,
 } from '../../lib/ui-types';
 import { Avatar } from '../Motion';
+
+export interface ParsedSolitaire {
+  title: string;
+  rows: string[];
+}
+
+export function parseSolitaireText(raw: string | null | undefined): ParsedSolitaire | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!/^#接龙(?:\r?\n|\s)/.test(trimmed)) return null;
+  const lines = trimmed.split(/\r?\n/);
+  const firstRest = lines[0].replace(/^#接龙\s*/, '').trim();
+  const headerLines: string[] = firstRest ? [firstRest] : [];
+  const rows: string[] = [];
+  let inRows = false;
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    const match = /^\d+[.、．]\s*(.+)$/.exec(line);
+    if (match) {
+      inRows = true;
+      rows.push(match[1].trim());
+    } else if (!inRows) {
+      headerLines.push(line);
+    }
+  }
+  if (rows.length === 0) return null;
+  return {
+    title: headerLines[0] || '群接龙',
+    rows,
+  };
+}
+
+export function findCardCoverAttachment(attachments: AttachmentRow[] | undefined): AttachmentRow | null {
+  if (!attachments || attachments.length === 0) return null;
+  return (
+    attachments.find(
+      (a) =>
+        (a.role === 'image' || a.role === 'thumb' || a.slot === 'thumb') &&
+        Boolean(a.blob_sha256 || a.thumb_sha256)
+    ) || null
+  );
+}
+
+export function SolitaireCard({ title, rows }: { title: string; rows: string[] }) {
+  return (
+    <div class="rm-article" style={{ cursor: 'default', width: '280px' }}>
+      <span class="row">
+        <b class="grow" style={{ fontWeight: 600, color: 'var(--ink)' }}>
+          {title}
+        </b>
+        <span class="chip">{rows.length} 人</span>
+      </span>
+      <ol>
+        {rows.map((item, i) => (
+          <li key={i} class="row" style={{ padding: '3px 0', fontSize: '13.5px' }}>
+            <span class="mono micro" style={{ width: '16px', flexShrink: 0 }}>
+              {i + 1}
+            </span>
+            <span class="grow">{item}</span>
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
 
 export function QuoteReplyCard({
   reply,
@@ -141,15 +208,29 @@ export function ContactCard({
   const rich = m.rich || null;
   const isWecom = m.msg_type === 66 || m.msg_type === 67;
   const cleanName = (rich?.kind === 'contact_card' && rich.nickname) || m.text || '联系人';
+  const alias =
+    rich?.kind === 'contact_card' &&
+    rich.alias &&
+    rich.alias.trim() &&
+    rich.alias.trim() !== cleanName
+      ? rich.alias.trim()
+      : null;
   const username = rich?.kind === 'contact_card' ? rich.username : null;
 
   const inner = (
     <>
       <span class="rm-contact-top">
-        <Avatar id={username || cleanName} name={cleanName} size={40} />
-        <b class="truncate" style={{ fontWeight: 600, color: 'var(--ink)', flex: 1 }}>
-          {cleanName}
-        </b>
+        <Avatar id={username || cleanName} name={cleanName} size={44} />
+        <span class="grow" style={{ minWidth: 0 }}>
+          <b class="truncate" style={{ display: 'block', fontWeight: 600, color: 'var(--ink)' }}>
+            {cleanName}
+          </b>
+          {alias && (
+            <span class="meta truncate" style={{ display: 'block' }}>
+              {alias}
+            </span>
+          )}
+        </span>
       </span>
       <span class="rm-contact-foot">{isWecom ? '企业微信名片' : '个人名片'}</span>
     </>
@@ -171,44 +252,95 @@ export function ContactCard({
 
 export function VoipCallPill({ message: m }: { message: WebMessageRow }) {
   const rich = m.rich || null;
+  const isVideo = rich?.kind === 'voip_call' && rich.media_type === 'video';
   const label = (rich?.kind === 'voip_call' && rich.text) || m.text || '语音/视频通话';
   return (
     <div class="rm-call-pill">
       <span class="rm-call-icon">
-        <Phone size={15} aria-hidden="true" />
+        {isVideo ? <Video size={15} aria-hidden="true" /> : <Phone size={15} aria-hidden="true" />}
       </span>
       <span>{label}</span>
     </div>
   );
 }
 
-export function ChannelsCard({ message: m }: { message: WebMessageRow }) {
+export function ChannelsCard({
+  message: m,
+  coverSha,
+}: {
+  message: WebMessageRow;
+  coverSha?: string | null;
+}) {
   const rich = m.rich || null;
   const chRich = rich?.kind === 'channels' ? rich : null;
   const isLive = chRich ? chRich.is_live : m.sub_type === 63;
   const author = chRich?.author || '';
   const title = chRich?.title || m.text || '视频号内容';
+  const fallbackCover = findCardCoverAttachment(m.attachments);
+  const resolvedCover =
+    coverSha !== undefined
+      ? coverSha
+      : fallbackCover?.thumb_sha256 || fallbackCover?.blob_sha256 || null;
   return (
     <div class="rm-miniapp" style={{ cursor: 'default' }}>
       {author && <span class="micro">{author}</span>}
       <b class="t2" style={{ fontWeight: 600, color: 'var(--ink)', lineHeight: 1.45 }}>
         {title}
       </b>
+      {resolvedCover && (
+        <img
+          src={blobUrl(resolvedCover, { thumb: 480 })}
+          alt=""
+          loading="lazy"
+          style={{
+            width: '100%',
+            height: '128px',
+            objectFit: 'cover',
+            borderRadius: '8px',
+            background: 'var(--fill)',
+          }}
+        />
+      )}
       <span class="micro">{isLive ? '视频号直播' : '视频号'}</span>
     </div>
   );
 }
 
-export function MiniProgramCard({ message: m }: { message: WebMessageRow }) {
+export function MiniProgramCard({
+  message: m,
+  coverSha,
+}: {
+  message: WebMessageRow;
+  coverSha?: string | null;
+}) {
   const rich = m.rich || null;
-  const appName = (rich?.kind === 'mini_program' && rich.app_name) || '小程序';
-  const desc = (rich?.kind === 'mini_program' && rich.title) || '';
+  const appName = (rich?.kind === 'mini_program' && rich.app_name?.trim()) || '';
+  const desc = (rich?.kind === 'mini_program' && rich.title?.trim()) || '';
+  const fallbackCover = findCardCoverAttachment(m.attachments);
+  const resolvedCover =
+    coverSha !== undefined
+      ? coverSha
+      : fallbackCover?.thumb_sha256 || fallbackCover?.blob_sha256 || null;
   return (
     <div class="rm-miniapp" style={{ cursor: 'default' }}>
-      <span class="micro">{appName}</span>
+      {appName && <span class="micro">{appName}</span>}
       <b class="t2" style={{ fontWeight: 600, color: 'var(--ink)', lineHeight: 1.45 }}>
-        {desc || appName}
+        {desc || appName || '小程序'}
       </b>
+      {resolvedCover && (
+        <img
+          src={blobUrl(resolvedCover, { thumb: 480 })}
+          alt=""
+          loading="lazy"
+          style={{
+            width: '100%',
+            height: '128px',
+            objectFit: 'cover',
+            borderRadius: '8px',
+            background: 'var(--fill)',
+          }}
+        />
+      )}
       <span class="micro">小程序</span>
     </div>
   );

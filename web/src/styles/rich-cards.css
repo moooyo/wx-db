@@ -8,7 +8,7 @@
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   margin: 0;
   padding: 3px 0 3px 10px;
   border: 0;
@@ -41,8 +41,6 @@
 .rm-contact,
 .rm-miniapp,
 .rm-vinyl,
-.rm-finder,
-.rm-gift,
 .rm-article,
 .rm-announce,
 .rm-digest,
@@ -138,7 +136,7 @@
 .rm-redpacket-foot {
   margin: 0 16px;
   padding: 8px 0;
-  border-top: .5px solid rgba(255, 255, 255, .36);
+  border-top: .5px solid rgba(255, 255, 255, .28);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -232,16 +230,24 @@
   justify-content: center;
   box-shadow: 0 2px 8px rgba(0, 0, 0, .28);
 }
+.rm-map-pin.live::after {
+  content: "";
+  position: absolute;
+  inset: -8px;
+  border-radius: 50%;
+  border: 2px solid var(--jade);
+  animation: pingPulse 2s var(--ease-glide) infinite;
+}
 .rm-map-info { padding: 10px 14px 12px; display: flex; flex-direction: column; gap: 2px; }
 
 /* Music Card */
 .rm-vinyl {
   width: 270px;
   max-width: 100%;
-  padding: 12px 14px;
+  padding: 13px 16px;
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 14px;
   text-decoration: none;
   color: inherit;
   cursor: pointer;
@@ -252,43 +258,14 @@
   height: 44px;
   flex: 0 0 44px;
   border-radius: 8px;
-  background: linear-gradient(135deg, #5A7BA0 0%, #314C6C 100%);
+  background: #3A5473;
   color: #FFFFFF;
   display: flex;
   align-items: center;
   justify-content: center;
 }
 
-/* Channels / Finder & Gift Cards */
-.rm-finder {
-  width: 270px;
-  max-width: 100%;
-  padding: 12px 15px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.rm-gift {
-  width: 260px;
-  max-width: 100%;
-  padding: 12px 15px;
-  display: flex;
-  align-items: center;
-  gap: 11px;
-}
-.rm-gift-icon {
-  width: 36px;
-  height: 36px;
-  flex: 0 0 36px;
-  border-radius: 10px;
-  background: var(--card);
-  color: var(--ink);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-/* Mini-Program Card */
+/* Mini-Program & Channels Card */
 .rm-miniapp {
   width: 250px;
   max-width: 100%;
@@ -307,7 +284,7 @@
   padding: 0;
 }
 .rm-contact:hover { filter: brightness(.975); }
-.rm-contact-top { padding: 13px 16px; display: flex; align-items: center; gap: 11px; }
+.rm-contact-top { padding: 14px 16px; display: flex; align-items: center; gap: 12px; }
 .rm-contact-foot {
   margin: 0 16px;
   padding: 7px 0;
@@ -385,14 +362,14 @@
   background: var(--fill);
 }
 .rm-digest-hero-body {
-  padding: 12px 15px 13px;
+  padding: 13px 15px;
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 .rm-digest-thumb {
-  width: 48px;
-  height: 48px;
+  width: 44px;
+  height: 44px;
   border-radius: 6px;
   object-fit: cover;
   flex: none;
