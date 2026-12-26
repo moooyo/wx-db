@@ -12,6 +12,7 @@ pub(in crate::web) struct ArticleSearchParams {
     limit: Option<usize>,
     relevance: Option<bool>,
     count: Option<bool>,
+    mode: Option<String>,
 }
 
 pub(in crate::web) async fn api_article_search(
@@ -153,6 +154,7 @@ pub(in crate::web) async fn api_article_search(
                     hits,
                     next_cursor,
                     state_counts,
+                    fallback: false,
                 })
             })();
             return match res {
@@ -161,6 +163,12 @@ pub(in crate::web) async fn api_article_search(
             };
         }
 
+        let (mode, relevance) = super::search::resolve_search_mode_and_relevance(
+            p.mode.as_deref(),
+            p.relevance,
+            &text,
+            false,
+        );
         let q = ArticleSearchQuery {
             text,
             publisher: p.publisher,
@@ -169,7 +177,8 @@ pub(in crate::web) async fn api_article_search(
             before: p.before,
             cursor: p.cursor,
             limit: p.limit.unwrap_or(20),
-            relevance: p.relevance.unwrap_or(false),
+            relevance,
+            mode,
         };
         match search::search_articles(db, &q) {
             Ok(mut v) => {

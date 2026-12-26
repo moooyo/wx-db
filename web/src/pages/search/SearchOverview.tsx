@@ -9,7 +9,7 @@ import type {
   WebSearchResponse,
 } from '../../lib/ui-types';
 import { Avatar, EmptyState, SheenCard } from '../../components/Motion';
-import { MessageHitRow } from './SearchHitCards';
+import { FallbackNotice, MessageHitRow } from './SearchHitCards';
 
 export interface SearchOverviewProps {
   loading: boolean;
@@ -52,8 +52,19 @@ export function SearchOverview({
     !momRes?.hits?.length &&
     ledgerCount === 0;
 
+  const anyFallback = Boolean(
+    msgRes?.fallback ||
+      imgRes?.fallback ||
+      fileRes?.fallback ||
+      artRes?.fallback ||
+      momRes?.fallback
+  );
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
+      {anyFallback && (
+        <FallbackNotice onSwitchExact={() => onUpdateUrl({ mode: 'exact', relevance: '' })} />
+      )}
       {(dirRes.rooms.length > 0 || dirRes.people.length > 0) && (
         <section>
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '10px' }}>

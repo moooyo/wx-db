@@ -149,9 +149,12 @@ export interface DirectoryResponse {
   rooms: DirectoryRoom[];
 }
 
+export type SearchModeValue = 'smart' | 'exact';
+
 export interface WebSearchResponse extends Omit<MessageSearchResponse, 'hits'> {
   hits: WebSearchHit[];
   facet_titles?: Record<string, string>;
+  mode?: SearchModeValue;
 }
 
 export interface SearchCountsResponse {
@@ -215,6 +218,8 @@ export interface MomentSearchResponse {
   total: number;
   hits: WebMomentRow[];
   next_cursor: string | null;
+  mode?: SearchModeValue;
+  fallback?: boolean;
 }
 
 export interface ArticleRefItem {
@@ -380,6 +385,7 @@ export interface SearchLedgerBundle {
 }
 
 export interface SearchOverviewResponse {
+  mode?: SearchModeValue;
   counts: SearchCountsResponse | null;
   messages: WebSearchResponse | null;
   directory: DirectoryResponse;

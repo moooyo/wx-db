@@ -7,9 +7,14 @@
 
 mod analyzer;
 pub(crate) use analyzer::passage_spans;
-pub use analyzer::{fts5_compile_match_expr, fts5_encode_passage};
+pub use analyzer::{
+    fts5_compile_match_expr, fts5_compile_match_expr_with_mode, fts5_encode_passage,
+    query_has_unquoted_clauses, SearchMode,
+};
 mod collector;
+mod min_should;
 mod schema;
+mod st_table;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -23,14 +28,19 @@ use tantivy::collector::Count;
 use tantivy::directory::MmapDirectory;
 use tantivy::merge_policy::NoMergePolicy;
 use tantivy::query::{
-    AllQuery, BooleanQuery, ConstScoreQuery, DisjunctionMaxQuery, Occur, PhraseQuery,
-    Query as TantivyQuery, RangeQuery, TermQuery,
+    AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, DisjunctionMaxQuery, FuzzyTermQuery,
+    Occur, PhraseQuery, Query as TantivyQuery, RangeQuery, TermQuery,
 };
 use tantivy::schema::{IndexRecordOption, Term};
 use tantivy::{Index, IndexReader, IndexSettings, IndexWriter, ReloadPolicy, Searcher, SegmentId};
 
-use self::analyzer::{encode_pair, encode_unit, match_spans, parse_query_clauses, Unit};
+use self::analyzer::{
+    encode_pair, encode_unit, expand_pair_variants, expand_phrase_variants, expand_unit_variants,
+    match_spans, match_spans_for_mode, parse_query_clauses, parse_smart_query_clauses, QueryClause,
+    Unit, UnitClass, MIN_ASCII_FUZZY_LEN,
+};
 use self::collector::{ChronologicalFacetCollector, RelevanceFacetCollector};
+use self::min_should::min_should_match_query;
 #[allow(unused_imports)]
 pub(crate) use self::collector::{
     FACET_ALL, FACET_KIND, FACET_MONTH, FACET_NONE, FACET_ROOM, FACET_SENDER,
@@ -184,6 +194,10 @@ pub struct Query {
     pub exclude: Option<String>,
     pub limit: usize,
     pub relevance: bool,
+    #[serde(default)]
+    pub mode: SearchMode,
+    #[serde(default)]
+    pub fallback: bool,
 }
 
 #[derive(Clone)]
@@ -890,15 +904,50 @@ impl LexicalReader {
             || q.has_image
             || q.kind.is_some();
 
-        let positive_clauses = if q.text.trim().is_empty() && (has_structural_filter || allow_unfiltered) {
-            Vec::new()
-        } else {
-            parse_query_clauses(&q.text)?
-        };
-        let negative_clauses = match q.exclude.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(ex) => parse_query_clauses(ex)?,
-            None => Vec::new(),
-        };
+        let (positive_clauses, negative_clauses): (Vec<QueryClause>, Vec<Vec<Unit>>) =
+            match q.mode {
+                SearchMode::Exact => {
+                    let pos = if q.text.trim().is_empty()
+                        && (has_structural_filter || allow_unfiltered)
+                    {
+                        Vec::new()
+                    } else {
+                        parse_query_clauses(&q.text)?
+                            .into_iter()
+                            .map(|units| QueryClause { units, exact: true })
+                            .collect()
+                    };
+                    let neg = match q.exclude.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(ex) => parse_query_clauses(ex)?,
+                        None => Vec::new(),
+                    };
+                    (pos, neg)
+                }
+                SearchMode::Smart => {
+                    let pos = if q.text.trim().is_empty() {
+                        if has_structural_filter || allow_unfiltered {
+                            Vec::new()
+                        } else {
+                            return Ok(None);
+                        }
+                    } else {
+                        let parsed = parse_smart_query_clauses(&q.text)?;
+                        if parsed.is_empty() {
+                            // Pure punctuation/unsupported input in Smart mode yields 0 hits cleanly.
+                            return Ok(None);
+                        }
+                        parsed
+                    };
+                    let neg = match q.exclude.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(ex) => parse_smart_query_clauses(ex)?
+                            .into_iter()
+                            .map(|c| c.units)
+                            .collect(),
+                        None => Vec::new(),
+                    };
+                    (pos, neg)
+                }
+            };
 
         // Half-open [after, before) empty range short-circuit after validating query syntax.
         if let (Some(a), Some(b)) = (q.after, q.before) {
@@ -913,9 +962,54 @@ impl LexicalReader {
 
         let mut root_clauses: Vec<(Occur, Box<dyn TantivyQuery>)> = Vec::new();
 
-        for clause in &positive_clauses {
-            let compiled = compile_clause(&self.fields, clause, &eligible_kinds, q.relevance)?;
-            root_clauses.push((Occur::Must, compiled));
+        if q.mode == SearchMode::Exact {
+            for clause in &positive_clauses {
+                let compiled =
+                    compile_clause(&self.fields, &clause.units, &eligible_kinds, q.relevance)?;
+                root_clauses.push((Occur::Must, compiled));
+            }
+        } else {
+            let mut smart_unquoted: Vec<Box<dyn TantivyQuery>> = Vec::new();
+            for clause in &positive_clauses {
+                if clause.exact {
+                    let compiled =
+                        compile_clause(&self.fields, &clause.units, &eligible_kinds, q.relevance)?;
+                    root_clauses.push((Occur::Must, compiled));
+                } else {
+                    let compiled = compile_smart_clause(
+                        &self.fields,
+                        &clause.units,
+                        &eligible_kinds,
+                        q.relevance,
+                        q.fallback,
+                    )?;
+                    smart_unquoted.push(compiled);
+                }
+            }
+            if !smart_unquoted.is_empty() {
+                let k = smart_unquoted.len();
+                if k == 1 {
+                    root_clauses.push((Occur::Must, smart_unquoted.pop().unwrap()));
+                } else if q.fallback {
+                    let min_match = (k / 2).max(1);
+                    root_clauses.push((
+                        Occur::Must,
+                        min_should_match_query(smart_unquoted, min_match),
+                    ));
+                } else if k == 2 {
+                    for sub in smart_unquoted {
+                        root_clauses.push((Occur::Must, sub));
+                    }
+                } else {
+                    // For 3+ unquoted clauses, require ~2/3 quorum (`3->2, 4->3, 5->4, 6->4`);
+                    // additive BM25 scoring naturally ranks full-match docs highest.
+                    let min_match = (k * 2).div_ceil(3);
+                    root_clauses.push((
+                        Occur::Must,
+                        min_should_match_query(smart_unquoted, min_match),
+                    ));
+                }
+            }
         }
 
         // When filtering by `kind` without text clauses, intersect against indexed `kind_mask`.
@@ -1061,12 +1155,345 @@ pub fn spans(text: &str, query: &str) -> Result<Vec<(usize, usize)>> {
     match_spans(text, query)
 }
 
+/// Computes original UTF-8 byte spans `(start, end)` in `text` under `mode`.
+pub fn spans_for_mode(text: &str, query: &str, mode: SearchMode) -> Result<Vec<(usize, usize)>> {
+    match_spans_for_mode(text, query, mode)
+}
+
 fn maybe_neutralize(query: Box<dyn TantivyQuery>, relevance: bool) -> Box<dyn TantivyQuery> {
     if relevance {
         Box::new(ConstScoreQuery::new(query, 0.0))
     } else {
         query
     }
+}
+
+fn maybe_boost(query: Box<dyn TantivyQuery>, boost: f32, relevance: bool) -> Box<dyn TantivyQuery> {
+    if relevance {
+        Box::new(BoostQuery::new(query, boost))
+    } else {
+        query
+    }
+}
+
+fn union_or_dismax(
+    mut subqueries: Vec<Box<dyn TantivyQuery>>,
+    relevance: bool,
+) -> Box<dyn TantivyQuery> {
+    if subqueries.len() == 1 {
+        subqueries.pop().unwrap()
+    } else if relevance {
+        Box::new(DisjunctionMaxQuery::new(subqueries))
+    } else {
+        Box::new(BooleanQuery::union(subqueries))
+    }
+}
+
+fn compile_unit_query(
+    fields: &SchemaFields,
+    unit: &Unit,
+    kind: SourceKind,
+    allow_st: bool,
+    allow_ascii_fuzzy: bool,
+    relevance: bool,
+) -> Result<Box<dyn TantivyQuery>> {
+    let field = fields.unit(kind);
+    if unit.class == UnitClass::Han && allow_st {
+        let vars = expand_unit_variants(unit);
+        let subqueries: Vec<Box<dyn TantivyQuery>> = vars
+            .into_iter()
+            .map(|v| {
+                Box::new(TermQuery::new(
+                    Term::from_field_text(field, &v),
+                    IndexRecordOption::Basic,
+                )) as Box<dyn TantivyQuery>
+            })
+            .collect();
+        return Ok(union_or_dismax(subqueries, relevance));
+    }
+
+    let encoded = encode_unit(unit)?;
+    if unit.class == UnitClass::Letter
+        && allow_ascii_fuzzy
+        && encoded.len() >= MIN_ASCII_FUZZY_LEN
+    {
+        let term = Term::from_field_text(field, encoded);
+        let fuzzy: Box<dyn TantivyQuery> = Box::new(FuzzyTermQuery::new(term.clone(), 1, true));
+        if relevance {
+            let exact: Box<dyn TantivyQuery> = Box::new(BoostQuery::new(
+                Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
+                6.0,
+            ));
+            return Ok(Box::new(BooleanQuery::union(vec![exact, fuzzy])));
+        }
+        return Ok(fuzzy);
+    }
+
+    Ok(Box::new(TermQuery::new(
+        Term::from_field_text(field, encoded),
+        IndexRecordOption::Basic,
+    )))
+}
+
+fn compile_pair_query(
+    fields: &SchemaFields,
+    left: &Unit,
+    right: &Unit,
+    kind: SourceKind,
+    allow_st: bool,
+    relevance: bool,
+) -> Result<Box<dyn TantivyQuery>> {
+    let field = fields.pair(kind);
+    let opt = if relevance {
+        IndexRecordOption::WithFreqs
+    } else {
+        IndexRecordOption::Basic
+    };
+    let vars = if allow_st {
+        expand_pair_variants(left, right)?
+    } else {
+        vec![encode_pair(left, right)?]
+    };
+    let subqueries: Vec<Box<dyn TantivyQuery>> = vars
+        .into_iter()
+        .map(|v| {
+            Box::new(TermQuery::new(Term::from_field_text(field, &v), opt))
+                as Box<dyn TantivyQuery>
+        })
+        .collect();
+    Ok(union_or_dismax(subqueries, relevance))
+}
+
+fn compile_exact_phrase_variants(
+    fields: &SchemaFields,
+    units: &[Unit],
+    kind: SourceKind,
+    allow_st: bool,
+    relevance: bool,
+) -> Result<Box<dyn TantivyQuery>> {
+    let field = fields.pair(kind);
+    let phrases = if allow_st {
+        expand_phrase_variants(units)?
+    } else {
+        let mut pairs = Vec::with_capacity(units.len() - 1);
+        for pair in units.windows(2) {
+            pairs.push(encode_pair(&pair[0], &pair[1])?);
+        }
+        vec![pairs]
+    };
+    let subqueries: Vec<Box<dyn TantivyQuery>> = phrases
+        .into_iter()
+        .map(|pairs| {
+            let terms: Vec<Term> = pairs
+                .into_iter()
+                .map(|p| Term::from_field_text(field, &p))
+                .collect();
+            Box::new(PhraseQuery::new(terms)) as Box<dyn TantivyQuery>
+        })
+        .collect();
+    Ok(union_or_dismax(subqueries, relevance))
+}
+
+fn compile_relaxed_clause_for_kind(
+    fields: &SchemaFields,
+    units: &[Unit],
+    kind: SourceKind,
+    relevance: bool,
+    fallback: bool,
+) -> Result<Box<dyn TantivyQuery>> {
+    let m = units.len();
+    match m {
+        0 => bail!("cannot compile empty clause"),
+        1 => compile_unit_query(fields, &units[0], kind, true, true, relevance),
+        2 => {
+            let all_units = BooleanQuery::intersection(vec![
+                compile_unit_query(fields, &units[0], kind, true, true, relevance)?,
+                compile_unit_query(fields, &units[1], kind, true, true, relevance)?,
+            ]);
+            if relevance {
+                let exact_pair = maybe_boost(
+                    compile_pair_query(fields, &units[0], &units[1], kind, true, true)?,
+                    8.0,
+                    true,
+                );
+                let relaxed = maybe_boost(Box::new(all_units), 1.5, true);
+                Ok(Box::new(BooleanQuery::union(vec![exact_pair, relaxed])))
+            } else {
+                Ok(Box::new(all_units))
+            }
+        }
+        3 => {
+            let pair_queries: Vec<Box<dyn TantivyQuery>> = units
+                .windows(2)
+                .map(|w| compile_pair_query(fields, &w[0], &w[1], kind, true, relevance))
+                .collect::<Result<Vec<_>>>()?;
+            let unit_queries: Vec<Box<dyn TantivyQuery>> = units
+                .iter()
+                .map(|u| compile_unit_query(fields, u, kind, true, true, relevance))
+                .collect::<Result<Vec<_>>>()?;
+
+            if fallback {
+                let any_pair = maybe_boost(
+                    Box::new(BooleanQuery::union(pair_queries)),
+                    4.0,
+                    relevance,
+                );
+                let two_of_three_units = maybe_boost(
+                    min_should_match_query(unit_queries, 2),
+                    1.0,
+                    relevance,
+                );
+                Ok(Box::new(BooleanQuery::union(vec![
+                    any_pair,
+                    two_of_three_units,
+                ])))
+            } else {
+                let all_units: Box<dyn TantivyQuery> =
+                    Box::new(BooleanQuery::intersection(unit_queries));
+                if relevance {
+                    let exact = maybe_boost(
+                        compile_exact_phrase_variants(fields, units, kind, true, true)?,
+                        10.0,
+                        true,
+                    );
+                    let pair_signal = maybe_boost(
+                        Box::new(BooleanQuery::union(pair_queries)),
+                        3.0,
+                        true,
+                    );
+                    // Require all 3 units (no single-pair noise), while boosting exact phrase
+                    // and adjacent-pair hits strongly above scattered co-occurrences.
+                    Ok(Box::new(BooleanQuery::new(vec![
+                        (Occur::Must, all_units),
+                        (Occur::Should, exact),
+                        (Occur::Should, pair_signal),
+                    ])))
+                } else {
+                    Ok(all_units)
+                }
+            }
+        }
+        4 => {
+            let pair_queries: Vec<Box<dyn TantivyQuery>> = units
+                .windows(2)
+                .map(|w| compile_pair_query(fields, &w[0], &w[1], kind, true, relevance))
+                .collect::<Result<Vec<_>>>()?;
+            let unit_queries: Vec<Box<dyn TantivyQuery>> = units
+                .iter()
+                .map(|u| compile_unit_query(fields, u, kind, true, true, relevance))
+                .collect::<Result<Vec<_>>>()?;
+
+            if fallback {
+                let any_pair = maybe_boost(
+                    Box::new(BooleanQuery::union(pair_queries)),
+                    3.0,
+                    relevance,
+                );
+                let three_units = maybe_boost(
+                    min_should_match_query(unit_queries, 3),
+                    1.5,
+                    relevance,
+                );
+                Ok(Box::new(BooleanQuery::union(vec![any_pair, three_units])))
+            } else {
+                let pair_queries_clone: Vec<Box<dyn TantivyQuery>> =
+                    pair_queries.iter().map(|q| q.box_clone()).collect();
+                let two_pairs = maybe_boost(
+                    min_should_match_query(pair_queries, 2),
+                    4.0,
+                    relevance,
+                );
+                // Interior 1-char typo guard: 1/3 pair AND 3/4 units (catches `报消发票`, `身价证号`
+                // while rejecting unrelated messages containing only a single 2-char word).
+                let interior_typo: Box<dyn TantivyQuery> = maybe_boost(
+                    Box::new(BooleanQuery::intersection(vec![
+                        Box::new(BooleanQuery::union(pair_queries_clone)),
+                        min_should_match_query(unit_queries, 3),
+                    ])),
+                    2.5,
+                    relevance,
+                );
+                let mut branches = vec![two_pairs, interior_typo];
+                if relevance {
+                    branches.push(maybe_boost(
+                        compile_exact_phrase_variants(fields, units, kind, true, true)?,
+                        12.0,
+                        true,
+                    ));
+                }
+                Ok(Box::new(BooleanQuery::union(branches)))
+            }
+        }
+        _ => {
+            let p = m - 1;
+            let pair_queries: Vec<Box<dyn TantivyQuery>> = units
+                .windows(2)
+                .map(|w| compile_pair_query(fields, &w[0], &w[1], kind, true, relevance))
+                .collect::<Result<Vec<_>>>()?;
+
+            if fallback {
+                let min_pairs = (p / 3).max(1);
+                Ok(maybe_boost(
+                    min_should_match_query(pair_queries, min_pairs),
+                    2.5,
+                    relevance,
+                ))
+            } else {
+                let min_pairs = if m <= 7 {
+                    // 5->2/4, 6->3/5, 7->3/6 (survives any 1-char typo or insertion/reorder)
+                    p.div_ceil(2)
+                } else {
+                    // Longer natural-language sentences: ~40% bigram coverage (min 3)
+                    (p * 40).div_ceil(100).max(3)
+                };
+                let quorum = maybe_boost(
+                    min_should_match_query(pair_queries, min_pairs),
+                    4.0,
+                    relevance,
+                );
+                if relevance {
+                    let exact = maybe_boost(
+                        compile_exact_phrase_variants(fields, units, kind, true, true)?,
+                        14.0,
+                        true,
+                    );
+                    Ok(Box::new(BooleanQuery::union(vec![exact, quorum])))
+                } else {
+                    Ok(quorum)
+                }
+            }
+        }
+    }
+}
+
+fn compile_smart_clause(
+    fields: &SchemaFields,
+    units: &[Unit],
+    eligible_kinds: &[SourceKind],
+    relevance: bool,
+    fallback: bool,
+) -> Result<Box<dyn TantivyQuery>> {
+    if eligible_kinds.len() == 1 {
+        return compile_relaxed_clause_for_kind(
+            fields,
+            units,
+            eligible_kinds[0],
+            relevance,
+            fallback,
+        );
+    }
+
+    let mut subqueries = Vec::with_capacity(eligible_kinds.len());
+    for &kind in eligible_kinds {
+        subqueries.push(compile_relaxed_clause_for_kind(
+            fields,
+            units,
+            kind,
+            relevance,
+            fallback,
+        )?);
+    }
+    Ok(union_or_dismax(subqueries, relevance))
 }
 
 fn compile_clause_for_kind(

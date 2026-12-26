@@ -482,3 +482,143 @@ fn complete_ord_maps_do_not_trigger_redundant_full_fallback() -> Result<()> {
     assert_eq!(complete_fallbacks, 0);
     Ok(())
 }
+
+#[test]
+fn smart_search_fallback_and_fts5_parity_across_messages_articles_and_moments() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = ArchiveDb::init(dir.path(), "smart-parity")?;
+    db.ingest_batch(&[
+        message(101, "报销发票原件"),
+        message(102, "报销的发票已经发邮箱了"),
+        message(103, "身份证原件照片在这里"),
+        IngestRecord::Article(wx_protocol::ArticleInput {
+            canonical_key: "mp:test:1:1".into(),
+            publisher_id: "pub1".into(),
+            publisher_name: Some("科技周刊".into()),
+            title: Some("开源软件归档指南".into()),
+            author: None,
+            published_ts: Some(1_700_000_400),
+            canonical_url: "https://mp.weixin.qq.com/s/test1".into(),
+            capture_state: "complete".into(),
+            html_sha256: None,
+            body_text: "关于报销的发票与身份证扫描件的长期保存建议。".into(),
+            assets: BTreeMap::new(),
+            force: false,
+            ref_msg_key: None,
+            ref_item_index: 0,
+        }),
+        IngestRecord::Moment(wx_protocol::MomentInput {
+            tid: "mom1".into(),
+            author: "alice".into(),
+            posted_ts: 1_700_000_500,
+            text: "今天去星巴克喝咖啡，顺手整理报销的发票。".into(),
+            location: None,
+            link_title: None,
+            link_url: None,
+            media_json: None,
+            likes_json: None,
+            comments_json: None,
+            raw_xml: String::new(),
+        }),
+    ])?;
+    sync_dirty(&db)?;
+    let reader = SearchReader::open(db.paths(), &db.meta().archive_uid)?;
+
+    // Messages: primary Smart matches both exact & inserted char, exact ranked first, non-empty spans.
+    let msg_q = MessageSearchQuery {
+        text: "报销发票".into(),
+        limit: 10,
+        relevance: true,
+        mode: SearchMode::Smart,
+        ..Default::default()
+    };
+    let mres = reader.search_messages(&db, &msg_q)?;
+    assert_eq!(mres.total, 2);
+    assert!(!mres.fallback);
+    assert_eq!(mres.hits[0].msg_key, "srv:room:101");
+    assert_eq!(mres.hits[1].msg_key, "srv:room:102");
+    assert!(!mres.hits[1].snippets[0].spans.is_empty());
+    assert_eq!(reader.count_messages(&msg_q)?, 2);
+
+    // Messages: zero-hit 3-char typo (`身分证`) automatically triggers fallback and matches `count_messages`.
+    let fb_q = MessageSearchQuery {
+        text: "身分证".into(),
+        limit: 10,
+        relevance: true,
+        mode: SearchMode::Smart,
+        ..Default::default()
+    };
+    let fb_res = reader.search_messages(&db, &fb_q)?;
+    assert_eq!(fb_res.total, 1);
+    assert!(fb_res.fallback);
+    assert_eq!(fb_res.hits[0].msg_key, "srv:room:103");
+    assert_eq!(reader.count_messages(&fb_q)?, 1);
+
+    // Quoted typo must NOT trigger fallback.
+    let quoted_typo = reader.search_messages(
+        &db,
+        &MessageSearchQuery {
+            text: "\"身分证\"".into(),
+            limit: 10,
+            mode: SearchMode::Smart,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(quoted_typo.total, 0);
+    assert!(!quoted_typo.fallback);
+
+    // Articles FTS5 Smart: S/T folding, inserted char, fallback typo, and punctuation safety.
+    let art_st = search_articles(
+        &db,
+        &ArticleSearchQuery {
+            text: "軟件".into(),
+            limit: 10,
+            relevance: true,
+            mode: SearchMode::Smart,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(art_st.total, 1);
+    assert!(!art_st.fallback);
+
+    let art_ins = search_articles(
+        &db,
+        &ArticleSearchQuery {
+            text: "报销发票？".into(),
+            limit: 10,
+            relevance: true,
+            mode: SearchMode::Smart,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(art_ins.total, 1);
+    assert!(!art_ins.hits[0].snippets.is_empty());
+
+    let art_fb_q = ArticleSearchQuery {
+        text: "身分证".into(),
+        limit: 10,
+        relevance: true,
+        mode: SearchMode::Smart,
+        ..Default::default()
+    };
+    let art_fb = search_articles(&db, &art_fb_q)?;
+    assert_eq!(art_fb.total, 1);
+    assert!(art_fb.fallback);
+    assert_eq!(count_articles_fts(&db, &art_fb_q)?, 1);
+
+    // Moments FTS5 Smart: inserted char + fallback typo (`星吧克` -> `星巴克`).
+    let mom_fb_q = MomentSearchQuery {
+        text: "星吧克".into(),
+        limit: 10,
+        relevance: true,
+        mode: SearchMode::Smart,
+        ..Default::default()
+    };
+    let mom_fb = search_moments_query(&db, &mom_fb_q)?;
+    assert_eq!(mom_fb.total, 1);
+    assert!(mom_fb.fallback);
+    assert_eq!(count_moments_fts(&db, &mom_fb_q)?, 1);
+
+    Ok(())
+}
+

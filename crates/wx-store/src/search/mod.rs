@@ -17,6 +17,8 @@ use crate::{
     lexical::{self, LexicalReadOnly, Query},
 };
 
+pub use crate::lexical::SearchMode;
+
 mod fts;
 mod index;
 mod messages;
@@ -57,6 +59,8 @@ pub struct MessageSearchQuery {
     pub cursor: Option<String>,
     #[serde(default)]
     pub skip_facets: bool,
+    #[serde(default)]
+    pub mode: SearchMode,
 }
 
 /// Cached ordinal -> identifier lookup maps for resolving Tantivy facet keys without scanning `messages`.
@@ -125,6 +129,8 @@ pub struct MessageSearchResponse {
     pub hits: Vec<MessageHit>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub fallback: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -137,6 +143,8 @@ pub struct ArticleSearchQuery {
     pub cursor: Option<String>,
     pub limit: usize,
     pub relevance: bool,
+    #[serde(default)]
+    pub mode: SearchMode,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -163,6 +171,8 @@ pub struct ArticleSearchResponse {
     pub next_cursor: Option<String>,
     #[serde(default)]
     pub state_counts: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub fallback: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -173,6 +183,10 @@ pub struct MomentSearchQuery {
     pub before: Option<i64>,
     pub cursor: Option<String>,
     pub limit: usize,
+    #[serde(default)]
+    pub relevance: bool,
+    #[serde(default)]
+    pub mode: SearchMode,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -181,6 +195,8 @@ pub struct MomentSearchResponse {
     pub hits: Vec<crate::db::MomentRow>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub fallback: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -290,7 +306,7 @@ impl SearchReader {
         if q.text.trim().is_empty() && !has_filter {
             return Ok(0);
         }
-        let lex_q = Query {
+        let mut lex_q = Query {
             text: q.text.clone(),
             room: q.room.as_deref().map(stable_ord),
             sender: q.sender.as_deref().map(stable_ord),
@@ -301,9 +317,27 @@ impl SearchReader {
             exclude: q.exclude.clone(),
             limit: 0,
             relevance: false,
+            mode: q.mode,
+            fallback: false,
         };
-        self.messages.count(&lex_q)
+        let cnt = self.messages.count(&lex_q)?;
+        if cnt == 0
+            && !q.same_image
+            && q.mode == SearchMode::Smart
+            && !q.text.trim().is_empty()
+            && lexical::query_has_unquoted_clauses(&q.text)
+        {
+            lex_q.fallback = true;
+            return self.messages.count(&lex_q);
+        }
+        Ok(cnt)
     }
+}
+
+pub(super) fn can_try_smart_fallback(mode: SearchMode, text: &str) -> bool {
+    mode == SearchMode::Smart
+        && !text.trim().is_empty()
+        && lexical::query_has_unquoted_clauses(text)
 }
 
 fn extract_forwarded_texts(json_str: &str) -> Vec<String> {

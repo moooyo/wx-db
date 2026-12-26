@@ -1654,3 +1654,291 @@ fn relevance_cursor_parses_hex_bits_and_paginates_without_overlap() {
     );
     assert_eq!(paginated_hits, all.hits);
 }
+
+#[test]
+fn smart_mode_tolerates_insertions_reordering_typos_st_variants_and_punctuation() {
+    let dir = TempDir::new().unwrap();
+    let mut lex = Lexical::open(dir.path(), "smart-lexical-epoch").unwrap();
+    let doc = |key: u64, room: u64, text: &str| Document {
+        key,
+        version: 1,
+        room,
+        sender: 1,
+        time: 1_700_000_000 + key as i64,
+        order: key as i64,
+        has_image: false,
+        passages: vec![Passage {
+            kind: "body".into(),
+            text: text.into(),
+        }],
+    };
+
+    let docs = vec![
+        doc(1, 10, "请把报销发票发我一下"),
+        doc(2, 10, "报销的发票已经寄出了"),
+        doc(3, 10, "发票报销流程在哪看"),
+        doc(4, 10, "报销发飘是识别错字"),
+        doc(5, 10, "保销发票开头错字"),
+        doc(6, 10, "报消发票中间错字"),
+        doc(7, 10, "那张发票先放桌子上"),
+        doc(8, 20, "我的身份证号码记一下"),
+        doc(9, 20, "这个软件非常顺手"),
+        doc(10, 20, "昨天去北京吃了四季民福烤鸭"),
+        doc(11, 20, "东京新宿 Hyatt 酒店订好了 Docker 也在跑"),
+        doc(12, 20, "订单号 2025 已经确认 ai 接口正常"),
+        doc(13, 30, "喝了一杯星巴克美式"),
+        doc(14, 30, "北京烤鸭真好吃"),
+        doc(15, 30, "北京旅游烤鸭攻略全集"),
+    ];
+    lex.apply(&docs, &[], 1).unwrap();
+
+    // 1. 4-char smart query catches exact, inserted char, reordered, start/end/middle 1-char typo,
+    //    ranks exact #1, and rejects unrelated single-word `那张发票` (doc 7).
+    let res = lex
+        .search(&Query {
+            text: "报销发票".into(),
+            limit: 20,
+            relevance: true,
+            mode: SearchMode::Smart,
+            ..Default::default()
+        })
+        .unwrap();
+    let keys: Vec<u64> = res.hits.iter().map(|h| h.key).collect();
+    assert_eq!(keys[0], 1, "exact match must rank first");
+    for expected in [1, 2, 3, 4, 5, 6] {
+        assert!(keys.contains(&expected), "expected doc {expected} in {keys:?}");
+    }
+    assert!(!keys.contains(&7), "unrelated single-word doc 7 must not match");
+
+    // 2. Quoted `"报销发票"` stays strictly exact even in Smart mode.
+    let quoted = lex
+        .search(&Query {
+            text: "\"报销发票\"".into(),
+            limit: 20,
+            relevance: false,
+            mode: SearchMode::Smart,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(quoted.hits.iter().map(|h| h.key).collect::<Vec<_>>(), vec![1]);
+
+    // 3. Simplified <-> Traditional query-time folding (zero index rebuild).
+    let trad = lex
+        .search(&Query {
+            text: "軟件".into(),
+            limit: 10,
+            relevance: true,
+            mode: SearchMode::Smart,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(trad.hits.iter().map(|h| h.key).collect::<Vec<_>>(), vec![9]);
+
+    let st_id = lex
+        .search(&Query {
+            text: "身份証號".into(),
+            limit: 10,
+            relevance: true,
+            mode: SearchMode::Smart,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(st_id.hits.iter().map(|h| h.key).collect::<Vec<_>>(), vec![8]);
+
+    // 4. Long natural Chinese query matches without segmentation or embeddings.
+    let long_q = lex
+        .search(&Query {
+            text: "上次去北京吃的烤鸭店？".into(),
+            limit: 10,
+            relevance: true,
+            mode: SearchMode::Smart,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        long_q.hits.iter().any(|h| h.key == 10),
+        "long query should match doc 10, got {:?}",
+        long_q.hits
+    );
+
+    // 5. Pure punctuation yields 0 hits cleanly (no parse error) in Smart mode.
+    let punct_only = lex
+        .search(&Query {
+            text: "？？？！！！".into(),
+            limit: 10,
+            relevance: true,
+            mode: SearchMode::Smart,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(punct_only.total, 0);
+
+    // 6. ASCII typo tolerance (len >= 4) including transposition, while digits & short ASCII stay exact.
+    let hyat = lex
+        .search(&Query {
+            text: "hyat".into(),
+            limit: 10,
+            relevance: true,
+            mode: SearchMode::Smart,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(hyat.hits.iter().map(|h| h.key).collect::<Vec<_>>(), vec![11]);
+
+    let dokcer = lex
+        .search(&Query {
+            text: "dokcer".into(),
+            limit: 10,
+            relevance: true,
+            mode: SearchMode::Smart,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(dokcer.hits.iter().map(|h| h.key).collect::<Vec<_>>(), vec![11]);
+
+    let num_exact = lex
+        .search(&Query {
+            text: "2024".into(),
+            limit: 10,
+            relevance: true,
+            mode: SearchMode::Smart,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(num_exact.total, 0, "digits must stay exact");
+
+    let short_ascii = lex
+        .search(&Query {
+            text: "at".into(),
+            limit: 10,
+            relevance: true,
+            mode: SearchMode::Smart,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(short_ascii.total, 0, "short ASCII <= 3 chars must stay exact");
+
+    // 7. 3-char typo rescues cleanly in fallback tier (`身分证` -> `身份证`, `星吧克` -> `星巴克`).
+    let fb_id = lex
+        .search(&Query {
+            text: "身分证".into(),
+            limit: 10,
+            relevance: true,
+            mode: SearchMode::Smart,
+            fallback: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(fb_id.hits.iter().any(|h| h.key == 8));
+
+    let fb_sbux = lex
+        .search(&Query {
+            text: "星吧克".into(),
+            limit: 10,
+            relevance: true,
+            mode: SearchMode::Smart,
+            fallback: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(fb_sbux.hits.iter().any(|h| h.key == 13));
+
+    // 8. Multi-clause quorum (3 clauses -> >= 2 match) ranks full 3/3 match above 2/3 match.
+    let multi = lex
+        .search(&Query {
+            text: "北京 烤鸭 攻略".into(),
+            limit: 10,
+            relevance: true,
+            mode: SearchMode::Smart,
+            ..Default::default()
+        })
+        .unwrap();
+    let multi_keys: Vec<u64> = multi.hits.iter().map(|h| h.key).collect();
+    assert_eq!(multi_keys[0], 15, "3/3 clause match must rank first");
+    assert!(multi_keys.contains(&14), "2/3 clause match doc 14 must also match");
+    assert!(multi_keys.contains(&10), "2/3 clause match doc 10 must also match");
+
+    // 9. Smart highlighting covers relaxed bigrams, S/T variants, and fuzzy ASCII.
+    let sp_ins = spans_for_mode("请把报销的发票发我", "报销发票", SearchMode::Smart).unwrap();
+    let matched_pieces: Vec<&str> = sp_ins.iter().map(|&(s, e)| &"请把报销的发票发我"[s..e]).collect();
+    assert!(matched_pieces.contains(&"报销") && matched_pieces.contains(&"发票"));
+
+    let sp_st = spans_for_mode("这个软件不错", "軟件", SearchMode::Smart).unwrap();
+    assert_eq!(sp_st.iter().map(|&(s, e)| &"这个软件不错"[s..e]).collect::<Vec<_>>(), vec!["软件"]);
+
+    let sp_fuzzy = spans_for_mode("新宿 Hyatt 订好了", "hyat", SearchMode::Smart).unwrap();
+    assert_eq!(
+        sp_fuzzy.iter().map(|&(s, e)| &"新宿 Hyatt 订好了"[s..e]).collect::<Vec<_>>(),
+        vec!["Hyatt"]
+    );
+}
+
+#[test]
+fn smart_mode_min_should_match_paginates_and_respects_room_and_time_filters() {
+    let dir = TempDir::new().unwrap();
+    let mut lex = Lexical::open(dir.path(), "smart-seek-epoch").unwrap();
+    let mut docs = Vec::new();
+    for i in 1u64..=20 {
+        let room = if i % 2 == 0 { 100 } else { 200 };
+        let text = match i % 4 {
+            0 => "报销发票完整匹配",
+            1 => "报销的发票插字匹配",
+            2 => "发票报销倒序匹配",
+            _ => "那张发票无关消息",
+        };
+        docs.push(Document {
+            key: i,
+            version: 1,
+            room,
+            sender: 1,
+            time: 1_700_000_000 + (i as i64) * 60,
+            order: i as i64,
+            has_image: false,
+            passages: vec![Passage {
+                kind: "body".into(),
+                text: text.into(),
+            }],
+        });
+    }
+    lex.apply(&docs, &[], 1).unwrap();
+    drop(lex);
+
+    let ro = LexicalReadOnly::open(dir.path(), "smart-seek-epoch").unwrap();
+    let q = Query {
+        text: "报销发票".into(),
+        room: Some(100),
+        after: Some(1_700_000_000 + 2 * 60),
+        before: Some(1_700_000_000 + 19 * 60),
+        limit: 3,
+        relevance: true,
+        mode: SearchMode::Smart,
+        ..Default::default()
+    };
+
+    // Full unpaged set for comparison.
+    let mut full_q = q.clone();
+    full_q.limit = 50;
+    let full = ro.search(&full_q).unwrap();
+    // Room 100 = even keys in 2..=18 -> 2,4,6,8,10,12,14,16,18 (9 docs, all match 报销发票 or 发票报销).
+    assert_eq!(full.total, 9);
+    // Exact `报销发票` (multiples of 4: 4,8,12,16) must all rank before `发票报销` (2,6,10,14,18).
+    for h in &full.hits[..4] {
+        assert_eq!(h.key % 4, 0, "exact hits should occupy top 4, got {:?}", full.hits);
+    }
+
+    // Cursor pagination across pages must reproduce `full.hits` with zero duplicates or gaps.
+    let mut cursor: Option<String> = None;
+    let mut collected = Vec::new();
+    loop {
+        let page = ro.search_cursor(&q, cursor.as_deref()).unwrap();
+        assert_eq!(page.total, full.total);
+        collected.extend(page.hits);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(collected, full.hits);
+}
+
+

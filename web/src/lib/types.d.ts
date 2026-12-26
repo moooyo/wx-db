@@ -44,7 +44,7 @@ export type TagCountRow = { tag: string, count: number, };
 
 export type SavedSearchRow = { id: number, name: string, q: string, filters_json: string, last_seen_ts: number, created_ms: number, updated_ms: number, };
 
-export type MomentNotificationRow = { id: number, local_id: number, feed_id: string | null, notif_type: number | null, ts: number, from_user: string | null, from_nick: string | null, to_user: string | null, to_nick: string | null, content: string | null, from_avatar?: string | null, moment_id?: number | null, moment_text?: string | null, moment_thumb_sha256?: string | null, };
+export type MomentNotificationRow = { id: number, local_id: number, feed_id: string | null, notif_type: number | null, ts: number, from_user: string | null, from_nick: string | null, to_user: string | null, to_nick: string | null, content: string | null, from_avatar: string | null, moment_id: number | null, moment_text: string | null, moment_thumb_sha256: string | null, };
 
 export type MomentNotificationPage = { total: number, items: Array<MomentNotificationRow>, next_cursor: string | null, };
 
@@ -60,11 +60,11 @@ export type WebSearchHit = { sender_name: string, sender_avatar: string | null, 
 
 export type StructuredFacets = { room: { [key in string]: number }, sender: { [key in string]: number }, kind: { [key in string]: number }, month: { [key in string]: number }, };
 
-export type MessageSearchResponse = { total: number, facets: StructuredFacets, hits: Array<MessageHit>, next_cursor: string | null, };
+export type MessageSearchResponse = { total: number, facets: StructuredFacets, hits: Array<MessageHit>, next_cursor: string | null, fallback: boolean, };
 
-export type ArticleHit = { id: number, canonical_key: string, publisher_id: string, publisher_name: string | null, title: string | null, published_ts: number | null, capture_state: string, failure_reason?: string | null, snippets: Array<Snippet>, };
+export type ArticleHit = { id: number, canonical_key: string, publisher_id: string, publisher_name: string | null, title: string | null, published_ts: number | null, capture_state: string, failure_reason: string | null, snippets: Array<Snippet>, };
 
-export type ArticleSearchResponse = { total: number, hits: Array<ArticleHit>, next_cursor: string | null, state_counts: { [key in string]: number }, };
+export type ArticleSearchResponse = { total: number, hits: Array<ArticleHit>, next_cursor: string | null, state_counts: { [key in string]: number }, fallback: boolean, };
 
 export type MaintenanceJobState = { running: boolean, last_run_ms: number | null, last_error: string | null, run_count: number, };
 

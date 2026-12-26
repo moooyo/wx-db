@@ -24,8 +24,14 @@ Uses the `crates/wx-store/src/lexical/{analyzer,collector,schema}.rs` implementa
 - **Soft space bridging:** horizontal spaces bridge only between *different* unit classes (`A 座 101` matches `A座101`), never between two Han characters (`优 惠券` never synthesizes `优惠券`).
 - **Dual posting layout:** standalone units indexed with `Basic` (no norms) for single-character/word lookup; adjacent pairs indexed with positions (`zero slop` phrase queries for 3+ contiguous units, preserving repeats like `哈哈哈`).
 - **Exact highlighting:** re-scan hydrated original UTF-8 text from `archive.db` with the identical unit scanner so `101` never highlights the prefix of `1010`, and offsets stay grapheme-safe.
+- **Query-time `Smart` vs `Exact` modes (zero rebuild / zero write amplification):**
+  - Web UI and HTTP search endpoints default to `mode=smart`, which operates purely at query compilation time over the existing `mixed-clause-v1` postings without altering the index schema or writing extra bytes:
+    - Quoted `"..."` spans and `-exclude` terms remain strictly literal exact clauses; punctuation and unsupported symbols outside quotes split into valid runs instead of rejecting the query.
+    - Unquoted Han units and bigrams expand across Simplified/Traditional equivalence classes (`st_table.rs`); unquoted ASCII letter runs of 4+ chars allow edit-distance-1 fuzzy matching (with transpositions), while digits stay exact.
+    - Multi-unit unquoted clauses combine boosted exact phrases with bigram quorum (`MinShouldMatchQuery` in Tantivy, linear even/odd pair splits in FTS5) so insertions, reordering, and single-character typos match while ranking exact hits first. When primary `Smart` returns 0 hits for unquoted input, a bounded typo-rescue fallback tier runs automatically and sets `fallback: true` in the response.
+  - Passing `mode=exact` (or `--exact` on CLI, or quoting the entire query) restores strict `mixed-clause-v1` zero-slop matching and chronological default order.
 - **Ordering, facets & same-image OCR:**
-  - Default sort is descending chronological `(sent_ts, sort_seq, entity_id)`; relevance sort is an explicit opt-in.
+  - `Exact` mode (and purely quoted queries) defaults to descending chronological `(sent_ts, sort_seq, entity_id)`; `Smart` mode defaults to relevance order so exact hits rank above relaxed matches, with explicit `relevance=false` / `按时间` opt-in back to chronological order.
   - Per-room exact counts (facets) are collected in one pass over matching root documents using bounded dense/sparse `room_ord` counters.
   - `--same-image` (`same_image=true`) verifies that all positive OCR clauses match inside the **same** attachment blob rather than across two unrelated images on the same message, failing explicitly above the bounded candidate limit instead of returning partial counts.
 

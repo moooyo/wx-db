@@ -29,6 +29,28 @@ pub(in crate::web) struct SearchParams {
     relevance: Option<bool>,
     cursor: Option<String>,
     facets: Option<bool>,
+    mode: Option<String>,
+}
+
+pub(super) fn resolve_search_mode_and_relevance(
+    mode_param: Option<&str>,
+    relevance_param: Option<bool>,
+    text: &str,
+    same_image: bool,
+) -> (search::SearchMode, bool) {
+    if same_image {
+        return (search::SearchMode::Exact, false);
+    }
+    let mode = search::SearchMode::parse_api(mode_param);
+    let relevance = match relevance_param {
+        Some(explicit) => explicit,
+        None => {
+            mode == search::SearchMode::Smart
+                && !text.trim().is_empty()
+                && crate::lexical::query_has_unquoted_clauses(text)
+        }
+    };
+    (mode, relevance)
 }
 
 pub(in crate::web) async fn api_search(
@@ -38,6 +60,13 @@ pub(in crate::web) async fn api_search(
     run_read(st, move |st, db| {
         let text = p.q.unwrap_or_default();
         let skip_facets = p.facets == Some(false);
+        let same_image = p.same_image.unwrap_or(false);
+        let (mode, relevance) = resolve_search_mode_and_relevance(
+            p.mode.as_deref(),
+            p.relevance,
+            &text,
+            same_image,
+        );
         let contact_ms = WebState::contacts_latest_ms(db);
         let q = MessageSearchQuery {
             text: text.clone(),
@@ -47,12 +76,13 @@ pub(in crate::web) async fn api_search(
             before: p.before,
             kind: p.kind,
             has_image: p.has_image.unwrap_or(false),
-            same_image: p.same_image.unwrap_or(false),
+            same_image,
             exclude: p.exclude,
             limit: p.limit.unwrap_or(30),
-            relevance: p.relevance.unwrap_or(false),
+            relevance,
             cursor: p.cursor,
             skip_facets,
+            mode,
         };
 
         st.refresh_search();
@@ -118,6 +148,8 @@ pub(in crate::web) async fn api_search(
                     "facets": v.facets,
                     "facet_titles": facet_titles,
                     "next_cursor": v.next_cursor,
+                    "mode": mode.as_str(),
+                    "fallback": v.fallback,
                 }))
                 .into_response()
             }
@@ -134,6 +166,13 @@ pub(in crate::web) async fn api_search_counts(
     run_read(st, move |st, db| {
         let text = p.q.unwrap_or_default();
         let trimmed = text.trim();
+        let same_image = p.same_image.unwrap_or(false);
+        let (mode, _) = resolve_search_mode_and_relevance(
+            p.mode.as_deref(),
+            Some(false),
+            &text,
+            same_image,
+        );
         let contact_ms = WebState::contacts_latest_ms(db);
 
         let base_q = MessageSearchQuery {
@@ -144,12 +183,13 @@ pub(in crate::web) async fn api_search_counts(
             before: p.before,
             kind: p.kind.clone(),
             has_image: p.has_image.unwrap_or(false),
-            same_image: p.same_image.unwrap_or(false),
+            same_image,
             exclude: p.exclude.clone(),
             limit: 1,
             relevance: false,
             cursor: None,
             skip_facets: true,
+            mode,
         };
 
         // 1. Messages, Images, Files counts (prefer Tantivy for both text and filter-only queries)
@@ -232,6 +272,8 @@ pub(in crate::web) async fn api_search_counts(
                     before: p.before,
                     cursor: None,
                     limit: 0,
+                    relevance: false,
+                    mode,
                 },
             )
             .unwrap_or(0);
@@ -246,6 +288,7 @@ pub(in crate::web) async fn api_search_counts(
                     cursor: None,
                     limit: 0,
                     relevance: false,
+                    mode,
                 },
             )
             .unwrap_or(0);
@@ -339,6 +382,13 @@ pub(in crate::web) async fn api_search_overview(
     run_read(st, move |st, db| {
         let text = p.q.unwrap_or_default();
         let trimmed = text.trim();
+        let same_image = p.same_image.unwrap_or(false);
+        let (mode, relevance) = resolve_search_mode_and_relevance(
+            p.mode.as_deref(),
+            p.relevance,
+            &text,
+            same_image,
+        );
         let contact_ms = WebState::contacts_latest_ms(db);
         let cmap = st.cached_contact_display_map_at(db, contact_ms);
 
@@ -350,12 +400,13 @@ pub(in crate::web) async fn api_search_overview(
             before: p.before,
             kind: p.kind.clone(),
             has_image: p.has_image.unwrap_or(false),
-            same_image: p.same_image.unwrap_or(false),
+            same_image,
             exclude: p.exclude.clone(),
             limit: 5,
-            relevance: p.relevance.unwrap_or(false),
+            relevance,
             cursor: None,
             skip_facets: true,
+            mode,
         };
 
         let mut img_q = base_q.clone();
@@ -374,52 +425,29 @@ pub(in crate::web) async fn api_search_overview(
         // 1. Messages, Images, Files previews + exact totals (prefer Tantivy even for empty-text filters)
         st.refresh_search();
         let (msg_res, img_res, file_res) = {
+            let empty_res = || search::MessageSearchResponse {
+                total: 0,
+                facets: Default::default(),
+                hits: vec![],
+                next_cursor: None,
+                fallback: false,
+            };
             let guard = st.search.read().expect("search read lock");
             if let Some(reader) = guard.as_ref() {
                 let m = reader
                     .search_messages_with_maps(db, &base_q, None, None)
-                    .unwrap_or_else(|_| search::MessageSearchResponse {
-                        total: 0,
-                        facets: Default::default(),
-                        hits: vec![],
-                        next_cursor: None,
-                    });
+                    .unwrap_or_else(|_| empty_res());
                 let i = reader
                     .search_messages_with_maps(db, &img_q, None, None)
-                    .unwrap_or_else(|_| search::MessageSearchResponse {
-                        total: 0,
-                        facets: Default::default(),
-                        hits: vec![],
-                        next_cursor: None,
-                    });
+                    .unwrap_or_else(|_| empty_res());
                 let f = reader
                     .search_messages_with_maps(db, &file_q, None, None)
-                    .unwrap_or_else(|_| search::MessageSearchResponse {
-                        total: 0,
-                        facets: Default::default(),
-                        hits: vec![],
-                        next_cursor: None,
-                    });
+                    .unwrap_or_else(|_| empty_res());
                 (m, i, f)
             } else if trimmed.is_empty() {
-                let m = db.filter_messages(&base_q).unwrap_or_else(|_| search::MessageSearchResponse {
-                    total: 0,
-                    facets: Default::default(),
-                    hits: vec![],
-                    next_cursor: None,
-                });
-                let i = db.filter_messages(&img_q).unwrap_or_else(|_| search::MessageSearchResponse {
-                    total: 0,
-                    facets: Default::default(),
-                    hits: vec![],
-                    next_cursor: None,
-                });
-                let f = db.filter_messages(&file_q).unwrap_or_else(|_| search::MessageSearchResponse {
-                    total: 0,
-                    facets: Default::default(),
-                    hits: vec![],
-                    next_cursor: None,
-                });
+                let m = db.filter_messages(&base_q).unwrap_or_else(|_| empty_res());
+                let i = db.filter_messages(&img_q).unwrap_or_else(|_| empty_res());
+                let f = db.filter_messages(&file_q).unwrap_or_else(|_| empty_res());
                 (m, i, f)
             } else {
                 return (
@@ -441,7 +469,7 @@ pub(in crate::web) async fn api_search_overview(
         };
 
         // 3. Moments preview (limit 4) + total
-        let (mom_total, mom_hits, mom_cursor) = if trimmed.is_empty() {
+        let (mom_total, mom_hits, mom_cursor, mom_fallback) = if trimmed.is_empty() {
             let total: usize = db
                 .conn()
                 .query_row(
@@ -503,7 +531,7 @@ pub(in crate::web) async fn api_search_overview(
                     }
                 }
             }
-            (total, hits, None::<String>)
+            (total, hits, None::<String>, false)
         } else {
             match search::search_moments_query(
                 db,
@@ -514,6 +542,8 @@ pub(in crate::web) async fn api_search_overview(
                     before: p.before,
                     cursor: None,
                     limit: 4,
+                    relevance,
+                    mode,
                 },
             ) {
                 Ok(v) => (
@@ -523,13 +553,14 @@ pub(in crate::web) async fn api_search_overview(
                         .map(|m| super::moments::enrich_moment(m, &cmap))
                         .collect(),
                     v.next_cursor,
+                    v.fallback,
                 ),
-                Err(_) => (0, Vec::new(), None),
+                Err(_) => (0, Vec::new(), None, false),
             }
         };
 
         // 4. Articles preview (limit 4) + total
-        let (art_total, art_hits, art_cursor) = if trimmed.is_empty() {
+        let (art_total, art_hits, art_cursor, art_fallback) = if trimmed.is_empty() {
             let total: usize = db
                 .conn()
                 .query_row(
@@ -579,7 +610,7 @@ pub(in crate::web) async fn api_search_overview(
                     }
                 }
             }
-            (total, hits, None::<String>)
+            (total, hits, None::<String>, false)
         } else {
             match search::search_articles(
                 db,
@@ -591,11 +622,12 @@ pub(in crate::web) async fn api_search_overview(
                     before: p.before,
                     cursor: None,
                     limit: 4,
-                    relevance: p.relevance.unwrap_or(false),
+                    relevance,
+                    mode,
                 },
             ) {
-                Ok(v) => (v.total, v.hits, v.next_cursor),
-                Err(_) => (0, Vec::new(), None),
+                Ok(v) => (v.total, v.hits, v.next_cursor, v.fallback),
+                Err(_) => (0, Vec::new(), None, false),
             }
         };
 
@@ -694,6 +726,7 @@ pub(in crate::web) async fn api_search_overview(
         });
 
         Json(serde_json::json!({
+            "mode": mode.as_str(),
             "counts": counts,
             "messages": {
                 "total": msg_res.total,
@@ -701,6 +734,7 @@ pub(in crate::web) async fn api_search_overview(
                 "facets": msg_res.facets,
                 "facet_titles": serde_json::json!({}),
                 "next_cursor": msg_res.next_cursor,
+                "fallback": msg_res.fallback,
             },
             "directory": dir_preview,
             "images": {
@@ -709,6 +743,7 @@ pub(in crate::web) async fn api_search_overview(
                 "facets": img_res.facets,
                 "facet_titles": serde_json::json!({}),
                 "next_cursor": img_res.next_cursor,
+                "fallback": img_res.fallback,
             },
             "files": {
                 "total": file_res.total,
@@ -716,16 +751,19 @@ pub(in crate::web) async fn api_search_overview(
                 "facets": file_res.facets,
                 "facet_titles": serde_json::json!({}),
                 "next_cursor": file_res.next_cursor,
+                "fallback": file_res.fallback,
             },
             "moments": {
                 "total": mom_total,
                 "hits": mom_hits,
                 "next_cursor": mom_cursor,
+                "fallback": mom_fallback,
             },
             "articles": {
                 "total": art_total,
                 "hits": art_hits,
                 "next_cursor": art_cursor,
+                "fallback": art_fallback,
             },
             "ledger": {
                 "transfers": transfer_items,
@@ -826,6 +864,7 @@ pub(in crate::web) async fn api_saved_searches_list(State(st): State<Arc<WebStat
                     relevance: false,
                     cursor: None,
                     skip_facets: true,
+                    mode: search::SearchMode::Smart,
                 };
                 let new_count = if let Some(rd) = reader {
                     rd.count_messages(&mq).unwrap_or(0)

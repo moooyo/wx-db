@@ -1,4 +1,4 @@
-import { FileText, Image as ImageIcon, Layers } from 'lucide-preact';
+import { FileText, Image as ImageIcon, Layers, Sparkles } from 'lucide-preact';
 import {
   blobUrl,
   fmtBytes,
@@ -26,6 +26,24 @@ import {
 } from '../../components/Motion';
 import type { LoupeMonthDatum } from './GlassLoupeBars';
 import { SearchFacetsSidebar, SearchHistogramCard } from './SearchFacetsSidebar';
+
+export function FallbackNotice({
+  onSwitchExact,
+}: {
+  onSwitchExact: () => void;
+}) {
+  return (
+    <div class="search-fallback-banner">
+      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+        <Sparkles size={14} aria-hidden="true" />
+        <span>未找到完全一致的记录，已自动容错匹配近似结果</span>
+      </span>
+      <button type="button" class="btn btn-ghost btn-sm" onClick={onSwitchExact}>
+        改用精确模式
+      </button>
+    </div>
+  );
+}
 
 export function MessageHitRow({
   hit: h,
@@ -179,11 +197,17 @@ export function SearchScopeResults({
             histYear={histYear}
             onSelectYear={onSelectYear}
             urlRel={urlRel}
-            onChangeRelevance={(rel) => onUpdateUrl({ relevance: rel ? '1' : '' })}
+            onChangeRelevance={(rel) => onUpdateUrl({ relevance: rel ? '1' : '0' })}
             monthsOfYear={monthsOfYear}
             activeMonth={urlMonth}
             onSelectMonth={(ym) => onUpdateUrl({ month: ym })}
           />
+
+          {msgRes?.fallback && (
+            <FallbackNotice
+              onSwitchExact={() => onUpdateUrl({ mode: 'exact', relevance: '' })}
+            />
+          )}
 
           {!msgRes?.hits?.length ? (
             <div class="card">
@@ -313,6 +337,9 @@ export function SearchScopeResults({
     }
     return (
       <>
+        {imgRes.fallback && (
+          <FallbackNotice onSwitchExact={() => onUpdateUrl({ mode: 'exact', relevance: '' })} />
+        )}
         <div class="card-grid-3">
           {imgRes.hits.map((h) => {
             const sha = h.attachment?.blob_sha256;
@@ -425,6 +452,9 @@ export function SearchScopeResults({
     }
     return (
       <>
+        {fileRes.fallback && (
+          <FallbackNotice onSwitchExact={() => onUpdateUrl({ mode: 'exact', relevance: '' })} />
+        )}
         <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
           {fileRes.hits.map((h) => {
             const snippet = h.snippets?.[0];
@@ -486,6 +516,9 @@ export function SearchScopeResults({
     }
     return (
       <>
+        {momRes.fallback && (
+          <FallbackNotice onSwitchExact={() => onUpdateUrl({ mode: 'exact', relevance: '' })} />
+        )}
         {momRes.hits.map((m) => (
           <button
             key={m.id}
@@ -523,6 +556,9 @@ export function SearchScopeResults({
     }
     return (
       <>
+        {artRes.fallback && (
+          <FallbackNotice onSwitchExact={() => onUpdateUrl({ mode: 'exact', relevance: '' })} />
+        )}
         {artRes.hits.map((a) => (
           <button
             key={a.id}

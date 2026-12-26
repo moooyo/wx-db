@@ -2621,3 +2621,156 @@ async fn article_fetcher_skips_svg_extracts_cgi_data_and_retries_intermittent_ve
 
     Ok(())
 }
+
+#[tokio::test]
+async fn web_search_smart_default_exact_mode_quotes_fallback_and_punctuation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = ArchiveDb::init(dir.path(), "smart_web")?;
+    db.ingest_batch(&[
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:r1:1".into(),
+            source_key: None,
+            room_id: "r1".into(),
+            sender: "wxid_a".into(),
+            server_id: Some(1),
+            msg_type: 1,
+            sub_type: 0,
+            sent_ts: 1_700_000_100,
+            sort_seq: 1,
+            outgoing: false,
+            recalled: false,
+            text: "报销发票请今天提交".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![],
+        }),
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:r1:2".into(),
+            source_key: None,
+            room_id: "r1".into(),
+            sender: "wxid_a".into(),
+            server_id: Some(2),
+            msg_type: 1,
+            sub_type: 0,
+            sent_ts: 1_700_000_200,
+            sort_seq: 2,
+            outgoing: false,
+            recalled: false,
+            text: "报销的发票已经发给财务了".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![],
+        }),
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:r1:3".into(),
+            source_key: None,
+            room_id: "r1".into(),
+            sender: "wxid_a".into(),
+            server_id: Some(3),
+            msg_type: 1,
+            sub_type: 0,
+            sent_ts: 1_700_000_300,
+            sort_seq: 3,
+            outgoing: false,
+            recalled: false,
+            text: "身份证扫描件已归档".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![],
+        }),
+    ])?;
+    search::rebuild(&db)?;
+    drop(db);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let router = web::build_router(dir.path().to_path_buf())?;
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let client = reqwest::Client::new();
+
+    // 1. Default Smart mode matches both exact & inserted char, ranking exact #1.
+    let smart: serde_json::Value = client
+        .get(format!("http://{addr}/api/search"))
+        .query(&[("q", "报销发票")])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(smart["mode"], "smart");
+    assert_eq!(smart["fallback"], false);
+    assert_eq!(smart["total"], 2);
+    assert_eq!(smart["hits"][0]["msg_key"], "srv:r1:1");
+    assert_eq!(smart["hits"][1]["msg_key"], "srv:r1:2");
+
+    // 2. Explicit `mode=exact` matches only exact literal phrase.
+    let exact: serde_json::Value = client
+        .get(format!("http://{addr}/api/search"))
+        .query(&[("q", "报销发票"), ("mode", "exact")])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(exact["mode"], "exact");
+    assert_eq!(exact["total"], 1);
+    assert_eq!(exact["hits"][0]["msg_key"], "srv:r1:1");
+
+    // 3. Quoted phrase in default Smart mode stays strictly exact.
+    let quoted: serde_json::Value = client
+        .get(format!("http://{addr}/api/search"))
+        .query(&[("q", "\"报销发票\"")])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(quoted["total"], 1);
+    assert_eq!(quoted["hits"][0]["msg_key"], "srv:r1:1");
+
+    // 4. 3-char typo (`身分证`) triggers automatic fallback and matches `/api/search/counts`.
+    let fb: serde_json::Value = client
+        .get(format!("http://{addr}/api/search"))
+        .query(&[("q", "身分证")])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(fb["fallback"], true);
+    assert_eq!(fb["total"], 1);
+    assert_eq!(fb["hits"][0]["msg_key"], "srv:r1:3");
+
+    let fb_counts: serde_json::Value = client
+        .get(format!("http://{addr}/api/search/counts"))
+        .query(&[("q", "身分证")])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(fb_counts["messages"], 1);
+
+    // 5. Query with trailing punctuation succeeds with HTTP 200 in default Smart mode.
+    let punct: serde_json::Value = client
+        .get(format!("http://{addr}/api/search"))
+        .query(&[("q", "报销发票？")])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(punct["total"], 2);
+
+    handle.abort();
+    Ok(())
+}
+

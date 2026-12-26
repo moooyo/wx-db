@@ -5,8 +5,8 @@ use anyhow::Result;
 use rusqlite::params;
 
 use super::{
-    ArticleHit, ArticleSearchQuery, ArticleSearchResponse, MomentSearchQuery, MomentSearchResponse,
-    Snippet, SQL_IN_CHUNK_SIZE,
+    can_try_smart_fallback, ArticleHit, ArticleSearchQuery, ArticleSearchResponse,
+    MomentSearchQuery, MomentSearchResponse, SearchMode, Snippet, SQL_IN_CHUNK_SIZE,
 };
 use crate::{db::ArchiveDb, lexical};
 
@@ -20,19 +20,13 @@ pub fn search_moments_query(db: &ArchiveDb, q: &MomentSearchQuery) -> Result<Mom
     execute_moment_search_fts(db, q)
 }
 
-/// Count-only SQLite FTS5 query for articles matching `q`.
-pub fn count_articles_fts(db: &ArchiveDb, q: &ArticleSearchQuery) -> Result<usize> {
-    let match_expr = lexical::fts5_compile_match_expr(
-        &q.text,
-        None,
-        &["body_pair"],
-        &["body_unit"],
-    )?;
-    let pub_filter = q
-        .publisher
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+fn query_article_count_expr(
+    db: &ArchiveDb,
+    match_expr: &str,
+    pub_filter: Option<&str>,
+    after: Option<i64>,
+    before: Option<i64>,
+) -> Result<usize> {
     let cnt: i64 = db.conn().query_row(
         "SELECT COUNT(*)
          FROM articles_fts f
@@ -41,25 +35,53 @@ pub fn count_articles_fts(db: &ArchiveDb, q: &ArticleSearchQuery) -> Result<usiz
            AND (?2 IS NULL OR a.publisher_id = ?2)
            AND (?3 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) >= ?3)
            AND (?4 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) < ?4)",
-        params![match_expr, pub_filter, q.after, q.before],
+        params![match_expr, pub_filter, after, before],
         |r| r.get(0),
     )?;
     Ok(cnt.max(0) as usize)
 }
 
-/// Count-only SQLite FTS5 query for moments matching `q`.
-pub fn count_moments_fts(db: &ArchiveDb, q: &MomentSearchQuery) -> Result<usize> {
-    let match_expr = lexical::fts5_compile_match_expr(
+/// Count-only SQLite FTS5 query for articles matching `q`.
+pub fn count_articles_fts(db: &ArchiveDb, q: &ArticleSearchQuery) -> Result<usize> {
+    let Some(match_expr) = lexical::fts5_compile_match_expr_with_mode(
         &q.text,
         None,
-        &["body_pair", "comment_pair"],
-        &["body_unit", "comment_unit"],
-    )?;
-    let author_filter = q
-        .author
+        &["body_pair"],
+        &["body_unit"],
+        q.mode,
+        false,
+    )?
+    else {
+        return Ok(0);
+    };
+    let pub_filter = q
+        .publisher
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let cnt = query_article_count_expr(db, &match_expr, pub_filter, q.after, q.before)?;
+    if cnt == 0 && can_try_smart_fallback(q.mode, &q.text) {
+        if let Some(fb_expr) = lexical::fts5_compile_match_expr_with_mode(
+            &q.text,
+            None,
+            &["body_pair"],
+            &["body_unit"],
+            q.mode,
+            true,
+        )? {
+            return query_article_count_expr(db, &fb_expr, pub_filter, q.after, q.before);
+        }
+    }
+    Ok(cnt)
+}
+
+fn query_moment_count_expr(
+    db: &ArchiveDb,
+    match_expr: &str,
+    author_filter: Option<&str>,
+    after: Option<i64>,
+    before: Option<i64>,
+) -> Result<usize> {
     let cnt: i64 = db.conn().query_row(
         "SELECT COUNT(*)
          FROM moments_fts f
@@ -68,10 +90,73 @@ pub fn count_moments_fts(db: &ArchiveDb, q: &MomentSearchQuery) -> Result<usize>
            AND (?2 IS NULL OR m.author = ?2)
            AND (?3 IS NULL OR m.posted_ts >= ?3)
            AND (?4 IS NULL OR m.posted_ts < ?4)",
-        params![match_expr, author_filter, q.after, q.before],
+        params![match_expr, author_filter, after, before],
         |r| r.get(0),
     )?;
     Ok(cnt.max(0) as usize)
+}
+
+/// Count-only SQLite FTS5 query for moments matching `q`.
+pub fn count_moments_fts(db: &ArchiveDb, q: &MomentSearchQuery) -> Result<usize> {
+    let Some(match_expr) = lexical::fts5_compile_match_expr_with_mode(
+        &q.text,
+        None,
+        &["body_pair", "comment_pair"],
+        &["body_unit", "comment_unit"],
+        q.mode,
+        false,
+    )?
+    else {
+        return Ok(0);
+    };
+    let author_filter = q
+        .author
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cnt = query_moment_count_expr(db, &match_expr, author_filter, q.after, q.before)?;
+    if cnt == 0 && can_try_smart_fallback(q.mode, &q.text) {
+        if let Some(fb_expr) = lexical::fts5_compile_match_expr_with_mode(
+            &q.text,
+            None,
+            &["body_pair", "comment_pair"],
+            &["body_unit", "comment_unit"],
+            q.mode,
+            true,
+        )? {
+            return query_moment_count_expr(db, &fb_expr, author_filter, q.after, q.before);
+        }
+    }
+    Ok(cnt)
+}
+
+fn query_article_state_counts(
+    db: &ArchiveDb,
+    match_expr: &str,
+    pub_filter: Option<&str>,
+    after: Option<i64>,
+    before: Option<i64>,
+) -> Result<(BTreeMap<String, usize>, usize)> {
+    let mut state_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut unfiltered_total = 0usize;
+    let mut st = db.conn().prepare(
+        "SELECT a.capture_state, COUNT(*)
+         FROM articles_fts f
+         JOIN articles a ON a.id = f.rowid
+         WHERE articles_fts MATCH ?1
+           AND (?2 IS NULL OR a.publisher_id = ?2)
+           AND (?3 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) >= ?3)
+           AND (?4 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) < ?4)
+         GROUP BY a.capture_state",
+    )?;
+    let mut rows = st.query(params![match_expr, pub_filter, after, before])?;
+    while let Some(r) = rows.next()? {
+        let cs: String = r.get(0)?;
+        let c = r.get::<_, i64>(1)?.max(0) as usize;
+        unfiltered_total += c;
+        state_counts.insert(cs, c);
+    }
+    Ok((state_counts, unfiltered_total))
 }
 
 pub(super) fn execute_article_search_fts(
@@ -95,33 +180,45 @@ pub(super) fn execute_article_search_fts(
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "all");
 
-    let match_expr = lexical::fts5_compile_match_expr(
+    let Some(mut match_expr) = lexical::fts5_compile_match_expr_with_mode(
         &q.text,
         None,
         &["body_pair"],
         &["body_unit"],
-    )?;
+        q.mode,
+        false,
+    )?
+    else {
+        return Ok(ArticleSearchResponse {
+            total: 0,
+            hits: Vec::new(),
+            next_cursor: None,
+            state_counts: BTreeMap::new(),
+            fallback: false,
+        });
+    };
 
     // 1. Exact state counts across ALL matching articles (no 2,000-row cap!).
-    let mut state_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut unfiltered_total = 0usize;
-    {
-        let mut st = db.conn().prepare(
-            "SELECT a.capture_state, COUNT(*)
-             FROM articles_fts f
-             JOIN articles a ON a.id = f.rowid
-             WHERE articles_fts MATCH ?1
-               AND (?2 IS NULL OR a.publisher_id = ?2)
-               AND (?3 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) >= ?3)
-               AND (?4 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) < ?4)
-             GROUP BY a.capture_state",
-        )?;
-        let mut rows = st.query(params![match_expr, pub_filter, q.after, q.before])?;
-        while let Some(r) = rows.next()? {
-            let cs: String = r.get(0)?;
-            let c = r.get::<_, i64>(1)?.max(0) as usize;
-            unfiltered_total += c;
-            state_counts.insert(cs, c);
+    let (mut state_counts, mut unfiltered_total) =
+        query_article_state_counts(db, &match_expr, pub_filter, q.after, q.before)?;
+    let mut used_fallback = false;
+    if unfiltered_total == 0 && can_try_smart_fallback(q.mode, &q.text) {
+        if let Some(fb_expr) = lexical::fts5_compile_match_expr_with_mode(
+            &q.text,
+            None,
+            &["body_pair"],
+            &["body_unit"],
+            q.mode,
+            true,
+        )? {
+            let (fb_counts, fb_total) =
+                query_article_state_counts(db, &fb_expr, pub_filter, q.after, q.before)?;
+            if fb_total > 0 {
+                match_expr = fb_expr;
+                state_counts = fb_counts;
+                unfiltered_total = fb_total;
+                used_fallback = true;
+            }
         }
     }
 
@@ -139,6 +236,7 @@ pub(super) fn execute_article_search_fts(
             hits: Vec::new(),
             next_cursor: None,
             state_counts,
+            fallback: used_fallback,
         });
     }
 
@@ -181,7 +279,7 @@ pub(super) fn execute_article_search_fts(
         )?
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
-    let hits = hydrate_article_hits_batch(db, &hit_ids, &q.text)?;
+    let hits = hydrate_article_hits_batch(db, &hit_ids, &q.text, q.mode)?;
     let next_offset = offset + hits.len();
     let next_cursor = (next_offset < total && !hits.is_empty()).then(|| next_offset.to_string());
 
@@ -190,6 +288,7 @@ pub(super) fn execute_article_search_fts(
         hits,
         next_cursor,
         state_counts,
+        fallback: used_fallback,
     })
 }
 
@@ -208,6 +307,7 @@ fn hydrate_article_hits_batch(
     db: &ArchiveDb,
     ids: &[i64],
     query_text: &str,
+    mode: SearchMode,
 ) -> Result<Vec<ArticleHit>> {
     if ids.is_empty() {
         return Ok(Vec::new());
@@ -260,7 +360,7 @@ fn hydrate_article_hits_batch(
 
         let mut snippets = Vec::new();
         if let Some(t) = &title {
-            let spans = lexical::spans(t, query_text).unwrap_or_default();
+            let spans = lexical::spans_for_mode(t, query_text, mode).unwrap_or_default();
             if !spans.is_empty() {
                 snippets.push(Snippet {
                     kind: "title".into(),
@@ -271,7 +371,7 @@ fn hydrate_article_hits_batch(
             }
         }
         if !body.is_empty() {
-            let spans = lexical::spans(&body, query_text).unwrap_or_default();
+            let spans = lexical::spans_for_mode(&body, query_text, mode).unwrap_or_default();
             if !spans.is_empty() {
                 // Return bounded excerpt around first match.
                 let (s0, e0) = spans[0];
@@ -322,37 +422,58 @@ pub(super) fn execute_moment_search_fts(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let match_expr = lexical::fts5_compile_match_expr(
+    let Some(mut match_expr) = lexical::fts5_compile_match_expr_with_mode(
         &q.text,
         None,
         &["body_pair", "comment_pair"],
         &["body_unit", "comment_unit"],
-    )?;
+        q.mode,
+        false,
+    )?
+    else {
+        return Ok(MomentSearchResponse {
+            total: 0,
+            hits: Vec::new(),
+            next_cursor: None,
+            fallback: false,
+        });
+    };
 
-    let total: usize = db
-        .conn()
-        .query_row(
-            "SELECT COUNT(*)
-             FROM moments_fts f
-             JOIN moments m ON m.id = f.rowid
-             WHERE moments_fts MATCH ?1
-               AND (?2 IS NULL OR m.author = ?2)
-               AND (?3 IS NULL OR m.posted_ts >= ?3)
-               AND (?4 IS NULL OR m.posted_ts < ?4)",
-            params![match_expr, author_filter, q.after, q.before],
-            |r| r.get::<_, i64>(0),
-        )?
-        .max(0) as usize;
+    let mut total = query_moment_count_expr(db, &match_expr, author_filter, q.after, q.before)?;
+    let mut used_fallback = false;
+    if total == 0 && can_try_smart_fallback(q.mode, &q.text) {
+        if let Some(fb_expr) = lexical::fts5_compile_match_expr_with_mode(
+            &q.text,
+            None,
+            &["body_pair", "comment_pair"],
+            &["body_unit", "comment_unit"],
+            q.mode,
+            true,
+        )? {
+            let fb_total = query_moment_count_expr(db, &fb_expr, author_filter, q.after, q.before)?;
+            if fb_total > 0 {
+                match_expr = fb_expr;
+                total = fb_total;
+                used_fallback = true;
+            }
+        }
+    }
 
     if total == 0 || offset >= total {
         return Ok(MomentSearchResponse {
             total,
             hits: Vec::new(),
             next_cursor: None,
+            fallback: used_fallback,
         });
     }
 
-    let mut stmt = db.conn().prepare(
+    let order_clause = if q.relevance {
+        "ORDER BY bm25(moments_fts) ASC, m.posted_ts DESC, m.id DESC"
+    } else {
+        "ORDER BY m.posted_ts DESC, m.id DESC"
+    };
+    let sql = format!(
         "SELECT m.id, m.tid, m.author,
                 COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author),
                 c.avatar_sha256, m.posted_ts, m.text, m.location, m.link_title, m.link_url,
@@ -366,9 +487,10 @@ pub(super) fn execute_moment_search_fts(
            AND (?2 IS NULL OR m.author = ?2)
            AND (?3 IS NULL OR m.posted_ts >= ?3)
            AND (?4 IS NULL OR m.posted_ts < ?4)
-         ORDER BY m.posted_ts DESC, m.id DESC
-         LIMIT ?5 OFFSET ?6",
-    )?;
+         {order_clause}
+         LIMIT ?5 OFFSET ?6"
+    );
+    let mut stmt = db.conn().prepare(&sql)?;
     let hits: Vec<crate::db::MomentRow> = stmt
         .query_map(
             params![
@@ -408,6 +530,7 @@ pub(super) fn execute_moment_search_fts(
         total,
         hits,
         next_cursor,
+        fallback: used_fallback,
     })
 }
 

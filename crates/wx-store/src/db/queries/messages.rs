@@ -185,6 +185,7 @@ impl ArchiveDb {
                 facets: crate::search::StructuredFacets::default(),
                 hits: Vec::new(),
                 next_cursor: None,
+                fallback: false,
             });
         }
 
@@ -524,6 +525,7 @@ impl ArchiveDb {
             facets,
             hits,
             next_cursor,
+            fallback: false,
         })
     }
 

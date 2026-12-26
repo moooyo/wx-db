@@ -195,3 +195,19 @@
   }
 }
 
+.search-fallback-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 9px 14px;
+  margin-bottom: 12px;
+  border-radius: 12px;
+  background: var(--chip);
+  box-shadow: var(--ring);
+  color: var(--ink-2);
+  font-size: var(--fs-meta);
+}
+
+

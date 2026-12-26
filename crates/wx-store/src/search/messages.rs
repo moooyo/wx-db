@@ -5,8 +5,9 @@ use anyhow::{bail, ensure, Result};
 use rusqlite::OptionalExtension;
 
 use super::{
-    extract_forwarded_texts, stable_ord, MessageHit, MessageSearchQuery, MessageSearchResponse,
-    OrdMaps, SearchHitAttachment, SearchReader, Snippet, StructuredFacets, SQL_IN_CHUNK_SIZE,
+    can_try_smart_fallback, extract_forwarded_texts, stable_ord, MessageHit, MessageSearchQuery,
+    MessageSearchResponse, OrdMaps, SearchHitAttachment, SearchMode, SearchReader, Snippet,
+    StructuredFacets, SQL_IN_CHUNK_SIZE,
 };
 use crate::{
     db::ArchiveDb,
@@ -55,10 +56,11 @@ pub(super) fn execute_message_search(
             facets: StructuredFacets::default(),
             hits: Vec::new(),
             next_cursor: None,
+            fallback: false,
         });
     }
 
-    let lex_q = Query {
+    let mut lex_q = Query {
         text: q.text.clone(),
         room: q.room.as_deref().map(stable_ord),
         sender: q.sender.as_deref().map(stable_ord),
@@ -81,6 +83,12 @@ pub(super) fn execute_message_search(
         } else {
             q.relevance
         },
+        mode: if q.same_image {
+            SearchMode::Exact
+        } else {
+            q.mode
+        },
+        fallback: false,
     };
 
     let main_facet_mask = if q.same_image || q.skip_facets {
@@ -102,10 +110,26 @@ pub(super) fn execute_message_search(
         mask
     };
 
+    let mut used_fallback = false;
     let res = if q.same_image {
         reader.search_with_facets(&lex_q, FACET_NONE)?
     } else {
-        reader.search_cursor_with_facets(&lex_q, q.cursor.as_deref(), main_facet_mask)?
+        let primary =
+            reader.search_cursor_with_facets(&lex_q, q.cursor.as_deref(), main_facet_mask)?;
+        if primary.total == 0 && can_try_smart_fallback(lex_q.mode, &q.text) {
+            lex_q.fallback = true;
+            let fb =
+                reader.search_cursor_with_facets(&lex_q, q.cursor.as_deref(), main_facet_mask)?;
+            if fb.total > 0 {
+                used_fallback = true;
+                fb
+            } else {
+                lex_q.fallback = false;
+                primary
+            }
+        } else {
+            primary
+        }
     };
 
     if q.same_image {
@@ -140,6 +164,7 @@ pub(super) fn execute_message_search(
             facets,
             hits: verified_hits,
             next_cursor: None,
+            fallback: false,
         });
     }
 
@@ -301,13 +326,21 @@ pub(super) fn execute_message_search(
     };
 
     let hit_ids: Vec<i64> = res.hits.iter().map(|h| h.key as i64).collect();
-    let hits = hydrate_message_hits_batch(db, &hit_ids, &q.text, q.kind.as_deref(), q.has_image)?;
+    let hits = hydrate_message_hits_batch(
+        db,
+        &hit_ids,
+        &q.text,
+        q.kind.as_deref(),
+        q.has_image,
+        lex_q.mode,
+    )?;
 
     Ok(MessageSearchResponse {
         total: res.total,
         facets,
         hits,
         next_cursor: res.next_cursor,
+        fallback: used_fallback,
     })
 }
 
@@ -417,6 +450,7 @@ fn hydrate_message_hits_batch(
     query_text: &str,
     kind_filter: Option<&str>,
     has_image: bool,
+    mode: SearchMode,
 ) -> Result<Vec<MessageHit>> {
     if ids.is_empty() {
         return Ok(Vec::new());
@@ -472,7 +506,7 @@ fn hydrate_message_hits_batch(
 
         if allow("body") {
             if !text.is_empty() {
-                let spans = lexical::spans(&text, query_text).unwrap_or_default();
+                let spans = lexical::spans_for_mode(&text, query_text, mode).unwrap_or_default();
                 if !spans.is_empty() || query_text.trim().is_empty() {
                     snippets.push(Snippet {
                         kind: "body".into(),
@@ -483,7 +517,7 @@ fn hydrate_message_hits_batch(
                 }
             }
             if let Some(n) = note.filter(|s| !s.is_empty()) {
-                let spans = lexical::spans(&n, query_text).unwrap_or_default();
+                let spans = lexical::spans_for_mode(&n, query_text, mode).unwrap_or_default();
                 if !spans.is_empty() {
                     snippets.push(Snippet {
                         kind: "note".into(),
@@ -497,7 +531,8 @@ fn hydrate_message_hits_batch(
         if allow("forward") {
             if let Some(fj) = &fwd_json {
                 for piece in extract_forwarded_texts(fj) {
-                    let spans = lexical::spans(&piece, query_text).unwrap_or_default();
+                    let spans =
+                        lexical::spans_for_mode(&piece, query_text, mode).unwrap_or_default();
                     if !spans.is_empty() {
                         if forward_title.is_none() {
                             forward_title = extract_forward_title(fj, &text);
@@ -601,7 +636,8 @@ fn hydrate_message_hits_batch(
             for att in &row_atts {
                 if allow("ocr") {
                     if let Some(ocr) = att.ocr_text.as_deref().filter(|s| !s.is_empty()) {
-                        let spans = lexical::spans(ocr, query_text).unwrap_or_default();
+                        let spans =
+                            lexical::spans_for_mode(ocr, query_text, mode).unwrap_or_default();
                         if !spans.is_empty() {
                             if hit_attachment.is_none() {
                                 hit_attachment = Some(to_hit_att(att));
@@ -617,11 +653,13 @@ fn hydrate_message_hits_batch(
                 }
                 if allow("voice") {
                     if let Some(tr) = att.transcript_text.as_deref().filter(|s| !s.is_empty()) {
-                        let spans = lexical::spans(tr, query_text).unwrap_or_default();
+                        let spans =
+                            lexical::spans_for_mode(tr, query_text, mode).unwrap_or_default();
                         if !spans.is_empty() {
                             let offset_ms = find_voice_segment_offset(
                                 att.transcript_segments_json.as_deref(),
                                 query_text,
+                                mode,
                             );
                             snippets.push(Snippet {
                                 kind: "voice".into(),
@@ -634,7 +672,8 @@ fn hydrate_message_hits_batch(
                 }
                 if allow("file") {
                     if let Some(fname) = att.filename.as_deref().filter(|s| !s.is_empty()) {
-                        let spans = lexical::spans(fname, query_text).unwrap_or_default();
+                        let spans =
+                            lexical::spans_for_mode(fname, query_text, mode).unwrap_or_default();
                         if !spans.is_empty() {
                             if hit_attachment.is_none() {
                                 hit_attachment = Some(to_hit_att(att));
@@ -721,13 +760,17 @@ pub(crate) fn populate_hit_blob_ref_counts(db: &ArchiveDb, hits: &mut [MessageHi
     }
 }
 
-fn find_voice_segment_offset(segments_json: Option<&str>, query_text: &str) -> Option<i64> {
+fn find_voice_segment_offset(
+    segments_json: Option<&str>,
+    query_text: &str,
+    mode: SearchMode,
+) -> Option<i64> {
     let raw = segments_json?;
     let segs: Vec<serde_json::Value> = serde_json::from_str(raw).ok()?;
     for seg in segs {
         let seg_text = seg.get("text").and_then(|v| v.as_str()).unwrap_or("");
         if !seg_text.is_empty()
-            && lexical::spans(seg_text, query_text)
+            && lexical::spans_for_mode(seg_text, query_text, mode)
                 .map(|sp| !sp.is_empty())
                 .unwrap_or(false)
         {

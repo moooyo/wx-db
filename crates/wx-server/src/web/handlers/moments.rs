@@ -152,6 +152,8 @@ pub(in crate::web) struct MomentSearchParams {
     before: Option<i64>,
     cursor: Option<String>,
     limit: Option<usize>,
+    relevance: Option<bool>,
+    mode: Option<String>,
 }
 
 pub(in crate::web) async fn api_moments_search(
@@ -257,6 +259,12 @@ pub(in crate::web) async fn api_moments_search(
             };
         }
 
+        let (mode, relevance) = super::search::resolve_search_mode_and_relevance(
+            p.mode.as_deref(),
+            p.relevance,
+            &text,
+            false,
+        );
         let mq = MomentSearchQuery {
             text,
             author: p.author,
@@ -264,6 +272,8 @@ pub(in crate::web) async fn api_moments_search(
             before: p.before,
             cursor: p.cursor,
             limit: p.limit.unwrap_or(30).clamp(1, 200),
+            relevance,
+            mode,
         };
         match search::search_moments_query(db, &mq) {
             Ok(v) => {
@@ -277,6 +287,8 @@ pub(in crate::web) async fn api_moments_search(
                     "total": v.total,
                     "hits": hits,
                     "next_cursor": v.next_cursor,
+                    "mode": mode.as_str(),
+                    "fallback": v.fallback,
                 }))
                 .into_response()
             }

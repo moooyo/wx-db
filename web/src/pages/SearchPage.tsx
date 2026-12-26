@@ -27,6 +27,7 @@ import type {
   SameImageDrawerState,
   SearchCountsResponse,
   SearchLedgerBundle,
+  SearchModeValue,
   SearchOverviewResponse,
   ShowToastFn,
   TransfersResponse,
@@ -87,7 +88,8 @@ export function SearchPage({
   const urlKind = params.get('kind') || '';
   const urlHasImage = params.get('has_image') === '1';
   const urlScope = params.get('scope') || 'all';
-  const urlRel = params.get('relevance') === '1';
+  const urlMode: SearchModeValue = params.get('mode') === 'exact' ? 'exact' : 'smart';
+  const urlRelParam = params.get('relevance');
 
   const [inputVal, setInputVal] = useState(urlQ);
   const [isComposing, setIsComposing] = useState(false);
@@ -182,7 +184,8 @@ export function SearchPage({
       kind: urlKind,
       has_image: urlHasImage ? '1' : '',
       scope: urlScope,
-      relevance: urlRel ? '1' : '',
+      mode: urlMode === 'exact' ? 'exact' : '',
+      relevance: urlRelParam || '',
       ...patch,
     };
     navigate(`/search${qs(next)}`, { replace });
@@ -233,8 +236,24 @@ export function SearchPage({
       kind: urlKind,
       has_image: urlHasImage ? 'true' : '',
       exclude: exclude.join(' '),
+      mode: urlMode,
     };
-  }, [urlQ, urlRoom, urlSender, urlMonth, urlAfter, urlBefore, urlKind, urlHasImage]);
+  }, [urlQ, urlRoom, urlSender, urlMonth, urlAfter, urlBefore, urlKind, urlHasImage, urlMode]);
+
+  const hasUnquotedTerms = useMemo(() => {
+    const stripped = commonParams.q.replace(/"[^"]*"/g, '').trim();
+    return stripped.length > 0;
+  }, [commonParams.q]);
+
+  const urlRel =
+    urlRelParam === '1'
+      ? true
+      : urlRelParam === '0'
+        ? false
+        : urlMode === 'smart' && hasUnquotedTerms;
+
+  const relApiParam =
+    urlRelParam === '1' ? 'true' : urlRelParam === '0' ? 'false' : '';
 
   // Fetch scope counts when viewing a non-'all' scope tab (via unified query layer)
   const countsUrl =
@@ -298,7 +317,7 @@ export function SearchPage({
       cachedApiJson<SearchOverviewResponse>(
         `/api/search/overview${qs({
           ...commonParams,
-          relevance: urlRel ? 'true' : '',
+          relevance: relApiParam,
         })}`,
         { signal }
       )
@@ -338,7 +357,7 @@ export function SearchPage({
           `/api/search${qs({
             ...commonParams,
             limit: 30,
-            relevance: urlRel ? 'true' : '',
+            relevance: relApiParam,
           })}`,
           { signal }
         )
@@ -392,6 +411,8 @@ export function SearchPage({
             author: urlSender,
             after: commonParams.after,
             before: commonParams.before,
+            mode: urlMode,
+            relevance: relApiParam,
             limit: 25,
           })}`,
           { signal }
@@ -407,6 +428,8 @@ export function SearchPage({
             q: commonParams.q,
             after: commonParams.after,
             before: commonParams.before,
+            mode: urlMode,
+            relevance: relApiParam,
             limit: 25,
           })}`,
           { signal }
@@ -452,7 +475,18 @@ export function SearchPage({
       alive = false;
       controller.abort();
     };
-  }, [hasUrlCriteria, commonParams, urlMonth, urlAfter, urlBefore, urlRoom, urlSender, urlScope, urlRel]);
+  }, [
+    hasUrlCriteria,
+    commonParams,
+    urlMonth,
+    urlAfter,
+    urlBefore,
+    urlRoom,
+    urlSender,
+    urlScope,
+    urlMode,
+    relApiParam,
+  ]);
 
   const commitRecent = () => {
     pushRecentSearch({
@@ -610,7 +644,7 @@ export function SearchPage({
           `/api/search${qs({
             ...commonParams,
             limit: 30,
-            relevance: urlRel ? 'true' : '',
+            relevance: relApiParam,
             facets: 'false',
             cursor,
           })}`,
@@ -649,6 +683,8 @@ export function SearchPage({
             author: urlSender,
             after: commonParams.after,
             before: commonParams.before,
+            mode: urlMode,
+            relevance: relApiParam,
             limit: 25,
             cursor,
           })}`,
@@ -662,6 +698,8 @@ export function SearchPage({
             q: commonParams.q,
             after: commonParams.after,
             before: commonParams.before,
+            mode: urlMode,
+            relevance: relApiParam,
             limit: 25,
             cursor,
           })}`,
@@ -780,6 +818,7 @@ export function SearchPage({
           urlAfter={urlAfter}
           urlBefore={urlBefore}
           urlScope={urlScope}
+          urlMode={urlMode}
           counts={counts}
           tokens={tokens}
           dirRes={dirRes}

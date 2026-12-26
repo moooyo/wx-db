@@ -6,7 +6,56 @@
 use std::collections::HashSet;
 
 use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
 use tantivy::tokenizer::{PreTokenizedString, Token};
+
+use super::st_table;
+
+/// Search matching mode controlling strict literal vs query-time relaxed matching.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "lowercase")]
+pub enum SearchMode {
+    /// Strict `mixed-clause-v1` literal phrase and boolean matching.
+    #[default]
+    Exact,
+    /// Query-time relaxed matching: punctuation resilience, Simplified/Traditional folding,
+    /// bigram quorum coverage, ASCII typo tolerance, and `"..."` exact phrase pins.
+    Smart,
+}
+
+impl SearchMode {
+    /// Parses an API/CLI mode string (`"exact"` or `"smart"`), defaulting to `Smart` when absent.
+    pub fn parse_api(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("exact") => SearchMode::Exact,
+            _ => SearchMode::Smart,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SearchMode::Exact => "exact",
+            SearchMode::Smart => "smart",
+        }
+    }
+}
+
+/// One parsed query clause carrying whether strict exact phrase semantics were requested.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryClause {
+    pub units: Vec<Unit>,
+    pub exact: bool,
+}
+
+/// Minimum ASCII letter length eligible for query-time distance-1 fuzzy matching.
+pub(crate) const MIN_ASCII_FUZZY_LEN: usize = 4;
+
+/// Maximum Simplified/Traditional variant combinations generated for a single adjacent pair.
+const MAX_PAIR_VARIANTS: usize = 16;
+
+/// Maximum Simplified/Traditional full phrase variants generated for exact phrase boosting.
+const MAX_PHRASE_VARIANTS: usize = 8;
 
 /// Version identifier committed into index metadata.
 pub const ANALYZER_VERSION: &str = "mixed-clause-v1";
@@ -893,4 +942,635 @@ pub fn fts5_compile_match_expr(
     }
 
     Ok(expr)
+}
+
+/// Parses a query string in `Smart` mode:
+/// - Quoted `"..."` spans emit `exact: true` clauses (preserving strict literal matching).
+/// - Unquoted spans tolerate punctuation, emoji, and hard boundaries by splitting into valid
+///   `mixed-clause-v1` runs instead of rejecting the query.
+/// - Returns an empty `Vec` (never an error) when the input contains only punctuation/whitespace.
+pub fn parse_smart_query_clauses(input: &str) -> Result<Vec<QueryClause>> {
+    if input.len() > MAX_QUERY_BYTES {
+        bail!(
+            "query byte length {} exceeds budget {}",
+            input.len(),
+            MAX_QUERY_BYTES
+        );
+    }
+
+    let mut clauses: Vec<QueryClause> = Vec::new();
+    let mut iter = input.char_indices().peekable();
+
+    let push_scanned = |slice: &str, exact: bool, out: &mut Vec<QueryClause>| {
+        let scan = scan_text(slice);
+        for mut run in scan.runs {
+            if run.is_empty() {
+                continue;
+            }
+            if run.len() > MAX_UNITS_PER_CLAUSE {
+                run.truncate(MAX_UNITS_PER_CLAUSE);
+            }
+            let valid = if run.len() == 1 {
+                encode_unit(&run[0]).is_ok()
+            } else {
+                run.iter().all(|u| encode_unit(u).is_ok())
+                    && run.windows(2).all(|p| encode_pair(&p[0], &p[1]).is_ok())
+            };
+            if valid && out.len() < MAX_QUERY_CLAUSES {
+                out.push(QueryClause { units: run, exact });
+            }
+        }
+    };
+
+    while let Some(&(start, ch)) = iter.peek() {
+        if is_query_separator(ch) {
+            iter.next();
+            continue;
+        }
+
+        if ch == '"' {
+            iter.next();
+            let content_start = start + 1;
+            let mut content_end = None;
+            for (idx, c) in iter.by_ref() {
+                if c == '"' {
+                    content_end = Some(idx);
+                    break;
+                }
+            }
+            if let Some(end) = content_end {
+                push_scanned(&input[content_start..end], true, &mut clauses);
+            } else {
+                // Unclosed quote: degrade gracefully to unquoted smart parsing.
+                push_scanned(&input[content_start..], false, &mut clauses);
+                break;
+            }
+        } else {
+            let token_start = start;
+            let mut token_end = input.len();
+            while let Some(&(idx, c)) = iter.peek() {
+                if is_query_separator(c) || c == '"' {
+                    token_end = idx;
+                    break;
+                }
+                iter.next();
+            }
+            push_scanned(&input[token_start..token_end], false, &mut clauses);
+        }
+
+        if clauses.len() >= MAX_QUERY_CLAUSES {
+            break;
+        }
+    }
+
+    Ok(clauses)
+}
+
+/// Returns `true` if `input` parses into at least one unquoted clause in `Smart` mode.
+pub fn query_has_unquoted_clauses(input: &str) -> bool {
+    parse_smart_query_clauses(input)
+        .map(|clauses| clauses.iter().any(|c| !c.exact))
+        .unwrap_or(false)
+}
+
+/// Expands a single normalized unit into its Simplified/Traditional query variants (original first).
+pub(crate) fn expand_unit_variants(unit: &Unit) -> Vec<String> {
+    if unit.class == UnitClass::Han {
+        if let Some(ch) = unit.norm.chars().next() {
+            if let Some(group) = st_table::han_variants(ch) {
+                let mut out = Vec::with_capacity(group.chars().count());
+                out.push(unit.norm.clone());
+                for v in group.chars() {
+                    if v != ch {
+                        out.push(v.to_string());
+                    }
+                }
+                return out;
+            }
+        }
+    }
+    vec![unit.norm.clone()]
+}
+
+/// Expands an adjacent pair into its Simplified/Traditional encoded pair variants (original first).
+pub(crate) fn expand_pair_variants(left: &Unit, right: &Unit) -> Result<Vec<String>> {
+    let orig = encode_pair(left, right)?;
+    let left_vars = expand_unit_variants(left);
+    let right_vars = expand_unit_variants(right);
+    if left_vars.len() == 1 && right_vars.len() == 1 {
+        return Ok(vec![orig]);
+    }
+    let mut out = Vec::with_capacity((left_vars.len() * right_vars.len()).min(MAX_PAIR_VARIANTS));
+    out.push(orig);
+    for lv in &left_vars {
+        for rv in &right_vars {
+            if out.len() >= MAX_PAIR_VARIANTS {
+                return Ok(out);
+            }
+            let lu = Unit {
+                class: left.class,
+                norm: lv.clone(),
+                start: left.start,
+                end: left.end,
+            };
+            let ru = Unit {
+                class: right.class,
+                norm: rv.clone(),
+                start: right.start,
+                end: right.end,
+            };
+            if let Ok(enc) = encode_pair(&lu, &ru) {
+                if !out.contains(&enc) {
+                    out.push(enc);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Expands a 3+ unit phrase into up to [`MAX_PHRASE_VARIANTS`] Simplified/Traditional pair sequences
+/// (with the original query phrase always first).
+pub(crate) fn expand_phrase_variants(units: &[Unit]) -> Result<Vec<Vec<String>>> {
+    let mut orig_pairs = Vec::with_capacity(units.len().saturating_sub(1));
+    for pair in units.windows(2) {
+        orig_pairs.push(encode_pair(&pair[0], &pair[1])?);
+    }
+
+    let unit_choices: Vec<Vec<String>> = units.iter().map(expand_unit_variants).collect();
+    if unit_choices.iter().all(|v| v.len() == 1) {
+        return Ok(vec![orig_pairs]);
+    }
+
+    let mut combos: Vec<Vec<usize>> = vec![vec![0; units.len()]];
+    for (pos, choices) in unit_choices.iter().enumerate() {
+        if choices.len() <= 1 || combos.len() >= MAX_PHRASE_VARIANTS {
+            continue;
+        }
+        let existing_len = combos.len();
+        'outer: for alt_idx in 1..choices.len() {
+            for base_idx in 0..existing_len {
+                if combos.len() >= MAX_PHRASE_VARIANTS {
+                    break 'outer;
+                }
+                let mut next = combos[base_idx].clone();
+                next[pos] = alt_idx;
+                combos.push(next);
+            }
+        }
+    }
+
+    let mut phrases = Vec::with_capacity(combos.len());
+    phrases.push(orig_pairs);
+    for combo in combos.into_iter().skip(1) {
+        let mut pairs = Vec::with_capacity(units.len() - 1);
+        let mut ok = true;
+        for idx in 0..units.len() - 1 {
+            let lu = Unit {
+                class: units[idx].class,
+                norm: unit_choices[idx][combo[idx]].clone(),
+                start: units[idx].start,
+                end: units[idx].end,
+            };
+            let ru = Unit {
+                class: units[idx + 1].class,
+                norm: unit_choices[idx + 1][combo[idx + 1]].clone(),
+                start: units[idx + 1].start,
+                end: units[idx + 1].end,
+            };
+            match encode_pair(&lu, &ru) {
+                Ok(enc) => pairs.push(enc),
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && !phrases.contains(&pairs) {
+            phrases.push(pairs);
+        }
+    }
+    Ok(phrases)
+}
+
+/// Returns `true` if two normalized ASCII letter runs are within optimal-string-alignment
+/// (Damerau-Levenshtein) edit distance <= 1 (1 substitution, insertion, deletion, or adjacent
+/// transposition). Only applies when `query_norm.len() >= MIN_ASCII_FUZZY_LEN`.
+#[inline]
+pub(crate) fn ascii_fuzzy_match(query_norm: &str, candidate_norm: &str) -> bool {
+    if query_norm == candidate_norm {
+        return true;
+    }
+    if query_norm.len() < MIN_ASCII_FUZZY_LEN {
+        return false;
+    }
+    let a = query_norm.as_bytes();
+    let b = candidate_norm.as_bytes();
+    let la = a.len();
+    let lb = b.len();
+    if la.abs_diff(lb) > 1 {
+        return false;
+    }
+    let prefix = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
+    if la == lb {
+        if prefix == la {
+            return true;
+        }
+        // Single substitution
+        if a[prefix + 1..] == b[prefix + 1..] {
+            return true;
+        }
+        // Adjacent transposition
+        prefix + 1 < la
+            && a[prefix] == b[prefix + 1]
+            && a[prefix + 1] == b[prefix]
+            && a[prefix + 2..] == b[prefix + 2..]
+    } else if la + 1 == lb {
+        a[prefix..] == b[prefix + 1..]
+    } else {
+        a[prefix + 1..] == b[prefix..]
+    }
+}
+
+#[inline]
+fn unit_matches(query_unit: &Unit, text_unit: &Unit, allow_st: bool, allow_ascii_fuzzy: bool) -> bool {
+    if query_unit.class != text_unit.class {
+        return false;
+    }
+    if query_unit.norm == text_unit.norm {
+        return true;
+    }
+    match query_unit.class {
+        UnitClass::Han if allow_st => match (query_unit.norm.chars().next(), text_unit.norm.chars().next()) {
+            (Some(a), Some(b)) => st_table::han_equiv(a, b),
+            _ => false,
+        },
+        UnitClass::Letter if allow_ascii_fuzzy => ascii_fuzzy_match(&query_unit.norm, &text_unit.norm),
+        _ => false,
+    }
+}
+
+/// Computes original UTF-8 byte spans `(start, end)` in `text` matching `query` under `mode`.
+///
+/// - `SearchMode::Exact`: identical to [`match_spans`].
+/// - `SearchMode::Smart`: highlights exact clause matches (including Simplified/Traditional
+///   equivalents), and for unquoted clauses without an exact contiguous match highlights matching
+///   bigrams, fuzzy ASCII letter units, and co-occurring units.
+pub fn match_spans_for_mode(
+    text: &str,
+    query: &str,
+    mode: SearchMode,
+) -> Result<Vec<(usize, usize)>> {
+    if mode == SearchMode::Exact {
+        return match_spans(text, query);
+    }
+
+    let clauses = parse_smart_query_clauses(query)?;
+    if clauses.is_empty() {
+        return Ok(Vec::new());
+    }
+    let scan = scan_text(text);
+    let mut raw_spans: Vec<(usize, usize)> = Vec::new();
+
+    for clause in &clauses {
+        let m = clause.units.len();
+        let allow_st = !clause.exact;
+        let allow_fuzzy_single = !clause.exact && m == 1;
+        let before_exact = raw_spans.len();
+
+        // 1. Full contiguous clause match (exact, or S/T equivalent when unquoted).
+        for run in &scan.runs {
+            if run.len() < m {
+                continue;
+            }
+            for window in run.windows(m) {
+                let matched = window
+                    .iter()
+                    .zip(clause.units.iter())
+                    .all(|(tu, qu)| unit_matches(qu, tu, allow_st, allow_fuzzy_single));
+                if matched {
+                    raw_spans.push((window[0].start, window[m - 1].end));
+                }
+            }
+        }
+
+        if clause.exact || raw_spans.len() > before_exact || m < 2 {
+            continue;
+        }
+
+        // 2. Relaxed bigram span highlights for unquoted multi-unit clauses.
+        let before_pairs = raw_spans.len();
+        for run in &scan.runs {
+            if run.len() < 2 {
+                continue;
+            }
+            for window in run.windows(2) {
+                let matched = clause.units.windows(2).any(|qp| {
+                    unit_matches(&qp[0], &window[0], true, false)
+                        && unit_matches(&qp[1], &window[1], true, false)
+                });
+                if matched {
+                    raw_spans.push((window[0].start, window[1].end));
+                }
+            }
+        }
+
+        // 3. Co-occurring unit highlights (catches reordered 2/3-char phrases, interior typos, and
+        //    mixed ASCII typos like `hyat酒店` -> `Hyatt 酒店`) when at least 2 distinct query
+        //    units appear in this passage.
+        if raw_spans.len() == before_pairs || m <= 4 {
+            let mut matched_q_indices = HashSet::new();
+            let mut unit_spans = Vec::new();
+            for run in &scan.runs {
+                for tu in run {
+                    for (qi, qu) in clause.units.iter().enumerate() {
+                        if unit_matches(qu, tu, true, true) {
+                            matched_q_indices.insert(qi);
+                            unit_spans.push((tu.start, tu.end));
+                            break;
+                        }
+                    }
+                }
+            }
+            if matched_q_indices.len() >= 2.min(m) {
+                raw_spans.extend(unit_spans);
+            }
+        }
+    }
+
+    raw_spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(raw_spans.len());
+    for (start, end) in raw_spans {
+        if let Some((_, last_end)) = merged.last_mut() {
+            if start < *last_end {
+                if end > *last_end {
+                    *last_end = end;
+                }
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+
+    Ok(merged)
+}
+
+fn compile_fts5_unit_variants(unit: &Unit, unit_filter: &str, expand_st: bool) -> Result<String> {
+    let vars = if expand_st {
+        expand_unit_variants(unit)
+    } else {
+        vec![encode_unit(unit)?.to_owned()]
+    };
+    if vars.len() == 1 {
+        let mut expr = String::with_capacity(unit_filter.len() + vars[0].len() * 2 + 8);
+        expr.push('(');
+        expr.push_str(unit_filter);
+        expr.push_str(" : ");
+        push_fts5_token(&mut expr, 'u', &vars[0]);
+        expr.push(')');
+        return Ok(expr);
+    }
+    let mut parts = Vec::with_capacity(vars.len());
+    for v in &vars {
+        let mut tok = String::with_capacity(v.len() * 2 + 1);
+        push_fts5_token(&mut tok, 'u', v);
+        parts.push(tok);
+    }
+    Ok(format!("({unit_filter} : ({}))", parts.join(" OR ")))
+}
+
+fn compile_fts5_pair_variants(
+    left: &Unit,
+    right: &Unit,
+    pair_filter: &str,
+    expand_st: bool,
+) -> Result<String> {
+    let vars = if expand_st {
+        expand_pair_variants(left, right)?
+    } else {
+        vec![encode_pair(left, right)?]
+    };
+    if vars.len() == 1 {
+        let mut expr = String::with_capacity(pair_filter.len() + vars[0].len() * 2 + 8);
+        expr.push('(');
+        expr.push_str(pair_filter);
+        expr.push_str(" : ");
+        push_fts5_token(&mut expr, 'p', &vars[0]);
+        expr.push(')');
+        return Ok(expr);
+    }
+    let mut parts = Vec::with_capacity(vars.len());
+    for v in &vars {
+        let mut tok = String::with_capacity(v.len() * 2 + 1);
+        push_fts5_token(&mut tok, 'p', v);
+        parts.push(tok);
+    }
+    Ok(format!("({pair_filter} : ({}))", parts.join(" OR ")))
+}
+
+fn compile_fts5_smart_clause(
+    clause: &QueryClause,
+    pair_filter: Option<&str>,
+    unit_filter: Option<&str>,
+    fallback: bool,
+) -> Result<String> {
+    if clause.exact {
+        return compile_fts5_clause(&clause.units, pair_filter, unit_filter);
+    }
+    let m = clause.units.len();
+    let uf = unit_filter.ok_or_else(|| anyhow::anyhow!("unit_cols must not be empty"))?;
+    if m == 1 {
+        return compile_fts5_unit_variants(&clause.units[0], uf, true);
+    }
+    let pf = pair_filter.ok_or_else(|| anyhow::anyhow!("pair_cols must not be empty"))?;
+    let pair_exprs: Vec<String> = clause
+        .units
+        .windows(2)
+        .map(|w| compile_fts5_pair_variants(&w[0], &w[1], pf, true))
+        .collect::<Result<Vec<_>>>()?;
+    let unit_exprs: Vec<String> = clause
+        .units
+        .iter()
+        .map(|u| compile_fts5_unit_variants(u, uf, true))
+        .collect::<Result<Vec<_>>>()?;
+
+    match m {
+        2 => Ok(format!(
+            "({} OR ({} AND {}))",
+            pair_exprs[0], unit_exprs[0], unit_exprs[1]
+        )),
+        3 => {
+            if fallback {
+                Ok(format!(
+                    "({} OR {} OR ({} AND {}) OR ({} AND {}) OR ({} AND {}))",
+                    pair_exprs[0],
+                    pair_exprs[1],
+                    unit_exprs[0],
+                    unit_exprs[1],
+                    unit_exprs[0],
+                    unit_exprs[2],
+                    unit_exprs[1],
+                    unit_exprs[2]
+                ))
+            } else {
+                let exact_phrase = compile_fts5_clause(&clause.units, pair_filter, unit_filter)?;
+                Ok(format!(
+                    "({exact_phrase} OR ({} AND {} AND {}))",
+                    unit_exprs[0], unit_exprs[1], unit_exprs[2]
+                ))
+            }
+        }
+        4 => {
+            if fallback {
+                Ok(format!("({})", pair_exprs.join(" OR ")))
+            } else {
+                let exact_phrase = compile_fts5_clause(&clause.units, pair_filter, unit_filter)?;
+                let any_two_pairs = format!(
+                    "(({} AND {}) OR ({} AND {}) OR ({} AND {}))",
+                    pair_exprs[0],
+                    pair_exprs[1],
+                    pair_exprs[0],
+                    pair_exprs[2],
+                    pair_exprs[1],
+                    pair_exprs[2]
+                );
+                let any_pair = format!("({})", pair_exprs.join(" OR "));
+                let any_three_units = format!(
+                    "(({} AND {} AND {}) OR ({} AND {} AND {}) OR ({} AND {} AND {}) OR ({} AND {} AND {}))",
+                    unit_exprs[0], unit_exprs[1], unit_exprs[2],
+                    unit_exprs[0], unit_exprs[1], unit_exprs[3],
+                    unit_exprs[0], unit_exprs[2], unit_exprs[3],
+                    unit_exprs[1], unit_exprs[2], unit_exprs[3]
+                );
+                Ok(format!(
+                    "({exact_phrase} OR {any_two_pairs} OR ({any_pair} AND {any_three_units}))"
+                ))
+            }
+        }
+        _ => {
+            if fallback {
+                Ok(format!("({})", pair_exprs.join(" OR ")))
+            } else {
+                let exact_phrase = compile_fts5_clause(&clause.units, pair_filter, unit_filter)?;
+                // Linear O(P) split into even-indexed and odd-indexed pairs: requires >= 2
+                // distinct pairs and survives any 1-char substitution at any position.
+                let even: Vec<&str> = pair_exprs
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| i % 2 == 0)
+                    .map(|(_, s)| s.as_str())
+                    .collect();
+                let odd: Vec<&str> = pair_exprs
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| i % 2 == 1)
+                    .map(|(_, s)| s.as_str())
+                    .collect();
+                Ok(format!(
+                    "({exact_phrase} OR (({}) AND ({})))",
+                    even.join(" OR "),
+                    odd.join(" OR ")
+                ))
+            }
+        }
+    }
+}
+
+/// Compiles `text` and optional `exclude` into a SQLite FTS5 `MATCH` expression under `mode`.
+///
+/// Returns `Ok(None)` in `SearchMode::Smart` when `text` contains no searchable lexical units
+/// (e.g. pure punctuation), allowing callers to return 0 hits cleanly instead of a parse error.
+pub fn fts5_compile_match_expr_with_mode(
+    text: &str,
+    exclude: Option<&str>,
+    pair_cols: &[&str],
+    unit_cols: &[&str],
+    mode: SearchMode,
+    fallback: bool,
+) -> Result<Option<String>> {
+    if mode == SearchMode::Exact {
+        return fts5_compile_match_expr(text, exclude, pair_cols, unit_cols).map(Some);
+    }
+
+    let pair_filter = format_fts5_col_filter(pair_cols)?;
+    let unit_filter = format_fts5_col_filter(unit_cols)?;
+
+    let positive_clauses = parse_smart_query_clauses(text)?;
+    if positive_clauses.is_empty() {
+        return Ok(None);
+    }
+    let negative_clauses = match exclude.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ex) => parse_smart_query_clauses(ex)?,
+        None => Vec::new(),
+    };
+
+    let mut exact_parts = Vec::new();
+    let mut smart_parts = Vec::new();
+    for clause in &positive_clauses {
+        let compiled = compile_fts5_smart_clause(
+            clause,
+            pair_filter.as_deref(),
+            unit_filter.as_deref(),
+            fallback,
+        )?;
+        if clause.exact {
+            exact_parts.push(compiled);
+        } else {
+            smart_parts.push(compiled);
+        }
+    }
+
+    let mut root_parts = exact_parts;
+    if !smart_parts.is_empty() {
+        let combined = if smart_parts.len() == 1 {
+            smart_parts.pop().unwrap()
+        } else if fallback {
+            format!("({})", smart_parts.join(" OR "))
+        } else if smart_parts.len() == 2 {
+            format!("({} AND {})", smart_parts[0], smart_parts[1])
+        } else if smart_parts.len() == 3 {
+            format!(
+                "(({} AND {}) OR ({} AND {}) OR ({} AND {}))",
+                smart_parts[0],
+                smart_parts[1],
+                smart_parts[0],
+                smart_parts[2],
+                smart_parts[1],
+                smart_parts[2]
+            )
+        } else {
+            let even: Vec<&str> = smart_parts
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % 2 == 0)
+                .map(|(_, s)| s.as_str())
+                .collect();
+            let odd: Vec<&str> = smart_parts
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % 2 == 1)
+                .map(|(_, s)| s.as_str())
+                .collect();
+            format!("(({}) AND ({}))", even.join(" OR "), odd.join(" OR "))
+        };
+        root_parts.push(combined);
+    }
+
+    let mut expr = if root_parts.len() == 1 {
+        root_parts.pop().unwrap()
+    } else {
+        format!("({})", root_parts.join(" AND "))
+    };
+
+    for clause in &negative_clauses {
+        let neg = compile_fts5_clause(
+            &clause.units,
+            pair_filter.as_deref(),
+            unit_filter.as_deref(),
+        )?;
+        expr.push_str(" NOT ");
+        expr.push_str(&neg);
+    }
+
+    Ok(Some(expr))
 }

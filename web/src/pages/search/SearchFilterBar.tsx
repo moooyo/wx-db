@@ -6,6 +6,7 @@ import type {
   DirectoryResponse,
   RecentSearchEntry,
   SearchCountsResponse,
+  SearchModeValue,
   WebSavedSearchRow,
 } from '../../lib/ui-types';
 import { Avatar, EmptyState, SegmentedControl } from '../../components/Motion';
@@ -52,6 +53,7 @@ export interface SearchFilterBarProps {
   urlAfter: number | null;
   urlBefore: number | null;
   urlScope: string;
+  urlMode: SearchModeValue;
   counts: SearchCountsResponse | null;
   tokens: ActiveFilterToken[];
   dirRes: DirectoryResponse;
@@ -83,6 +85,7 @@ export function SearchFilterBar({
   urlAfter,
   urlBefore,
   urlScope,
+  urlMode,
   counts,
   tokens,
   dirRes,
@@ -118,6 +121,22 @@ export function SearchFilterBar({
       <div class="page-head">
         <h1 class="page-title">检索</h1>
         <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+          <div style={{ width: '132px' }}>
+            <SegmentedControl
+              ariaLabel="匹配模式"
+              value={urlMode}
+              onChange={(m) =>
+                onUpdateUrl({
+                  mode: m === 'exact' ? 'exact' : '',
+                  relevance: '',
+                })
+              }
+              items={[
+                { value: 'smart', label: '智能' },
+                { value: 'exact', label: '精确' },
+              ]}
+            />
+          </div>
           <DateRangePillPicker
             align="right"
             after={urlAfter}
@@ -125,7 +144,7 @@ export function SearchFilterBar({
             onChange={onChangeDateRange}
           />
           <span class="mono subtle search-shortcut-hint" style={{ fontSize: 'var(--fs-micro)' }}>
-            ⌘K / 聚焦 · &quot;短语&quot; · -排除
+            ⌘K / 聚焦 · &quot;精确短语&quot; · -排除
           </span>
         </div>
       </div>

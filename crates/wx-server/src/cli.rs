@@ -184,6 +184,9 @@ pub enum ServerCmd {
         limit: usize,
         #[arg(long)]
         relevance: bool,
+        /// Use strict literal `exact` matching instead of query-time relaxed `smart` matching.
+        #[arg(long)]
+        exact: bool,
     },
     /// Search captured official-account articles via the unified Tantivy index.
     ArticleSearch {
@@ -194,6 +197,9 @@ pub enum ServerCmd {
         limit: usize,
         #[arg(long)]
         relevance: bool,
+        /// Use strict literal `exact` matching instead of query-time relaxed `smart` matching.
+        #[arg(long)]
+        exact: bool,
     },
     /// Show conversation context around a message ID.
     Context {
@@ -559,8 +565,14 @@ pub async fn dispatch(root: &Path, cmd: ServerCmd) -> Result<()> {
             exclude,
             limit,
             relevance,
+            exact,
         } => {
             let db = ArchiveDb::open_readonly(root)?;
+            let mode = if exact || same_image {
+                search::SearchMode::Exact
+            } else {
+                search::SearchMode::Smart
+            };
             let q = MessageSearchQuery {
                 text,
                 room,
@@ -575,6 +587,7 @@ pub async fn dispatch(root: &Path, cmd: ServerCmd) -> Result<()> {
                 relevance,
                 cursor: None,
                 skip_facets: false,
+                mode,
             };
             let res = search::search_messages(&db, &q)?;
             print_json(&res)
@@ -584,13 +597,20 @@ pub async fn dispatch(root: &Path, cmd: ServerCmd) -> Result<()> {
             publisher,
             limit,
             relevance,
+            exact,
         } => {
             let db = ArchiveDb::open_readonly(root)?;
+            let mode = if exact {
+                search::SearchMode::Exact
+            } else {
+                search::SearchMode::Smart
+            };
             let q = ArticleSearchQuery {
                 text,
                 publisher,
                 limit,
                 relevance,
+                mode,
                 ..Default::default()
             };
             let res = search::search_articles(&db, &q)?;
