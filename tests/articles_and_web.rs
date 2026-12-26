@@ -2811,8 +2811,19 @@ async fn web_semantic_hybrid_search_embed_cache_purge_and_degradation() -> Resul
                             for x in &mut vec[128..256] {
                                 *x = 1.0;
                             }
-                        } else {
+                        } else if s.contains("死机")
+                            || s.contains("黑屏")
+                            || s.contains("电脑坏了")
+                        {
                             for x in &mut vec[256..384] {
+                                *x = 1.0;
+                            }
+                        } else if s.contains("感冒") || s.contains("布洛芬") {
+                            for x in &mut vec[384..448] {
+                                *x = 1.0;
+                            }
+                        } else {
+                            for x in &mut vec[448..512] {
                                 *x = 1.0;
                             }
                         }
@@ -2866,6 +2877,90 @@ async fn web_semantic_hybrid_search_embed_cache_purge_and_degradation() -> Resul
             outgoing: false,
             recalled: false,
             text: "报销发票请明天交财务".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![],
+        }),
+        // Merged forward whose `text` is only the generic title (`群聊的聊天记录`).
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:r_fwd:3".into(),
+            source_key: None,
+            room_id: "r_fwd".into(),
+            sender: "wxid_a".into(),
+            server_id: Some(3),
+            msg_type: 49,
+            sub_type: 19,
+            sent_ts: old_ts + 20,
+            sort_seq: 3,
+            outgoing: false,
+            recalled: false,
+            text: "群聊的聊天记录".into(),
+            reply_to_key: None,
+            forwarded_json: Some(
+                serde_json::json!([
+                    {"sender": "A", "text": "发烧先吃布洛芬退热"},
+                    {"sender": "B", "text": "多喝温水休息"}
+                ])
+                .to_string(),
+            ),
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![],
+        }),
+        // Short multi-turn sealed window where the first tied anchor turn is generic (`这下好了`).
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:r_short:4".into(),
+            source_key: None,
+            room_id: "r_short".into(),
+            sender: "wxid_a".into(),
+            server_id: Some(4),
+            msg_type: 1,
+            sub_type: 0,
+            sent_ts: old_ts + 30,
+            sort_seq: 4,
+            outgoing: false,
+            recalled: false,
+            text: "这下好了".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![],
+        }),
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:r_short:5".into(),
+            source_key: None,
+            room_id: "r_short".into(),
+            sender: "wxid_a".into(),
+            server_id: Some(5),
+            msg_type: 1,
+            sub_type: 0,
+            sent_ts: old_ts + 32,
+            sort_seq: 5,
+            outgoing: false,
+            recalled: false,
+            text: "电脑坏了".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![],
+        }),
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:r_short:6".into(),
+            source_key: None,
+            room_id: "r_short".into(),
+            sender: "wxid_a".into(),
+            server_id: Some(6),
+            msg_type: 1,
+            sub_type: 0,
+            sent_ts: old_ts + 35,
+            sort_seq: 6,
+            outgoing: false,
+            recalled: false,
+            text: "黑屏了".into(),
             reply_to_key: None,
             forwarded_json: None,
             recall_target_server_id: None,
@@ -2939,7 +3034,7 @@ async fn web_semantic_hybrid_search_embed_cache_purge_and_degradation() -> Resul
         .error_for_status()?
         .json()
         .await?;
-    assert_eq!(emb_rep["embedded_chunks"], 4);
+    assert_eq!(emb_rep["embedded_chunks"], 6);
     assert_eq!(emb_rep["dims"], 512);
 
     let status: serde_json::Value = client
@@ -2950,7 +3045,7 @@ async fn web_semantic_hybrid_search_embed_cache_purge_and_degradation() -> Resul
         .json()
         .await?;
     assert_eq!(status["vector"]["present"], true);
-    assert_eq!(status["vector"]["chunk_count"], 4);
+    assert_eq!(status["vector"]["chunk_count"], 6);
 
     // 2. Semantic recall with ZERO shared characters (`去日本住的酒店` -> `东京新宿 Hyatt 订好了`).
     let calls_before = embed_calls.load(Ordering::SeqCst);
@@ -3024,6 +3119,45 @@ async fn web_semantic_hybrid_search_embed_cache_purge_and_degradation() -> Resul
     assert_eq!(mom["total"], 1);
     assert_eq!(mom["hits"][0]["tid"], "mom_sem_1");
     assert_eq!(mom["hits"][0]["semantic"], true);
+
+    // 5b. Pure semantic merged-forward hit surfaces forwarded dialogue + forward_title,
+    //     and short multi-turn window hit combines neighboring turns (`这下好了 · 电脑坏了 · 黑屏了`).
+    let fwd_sem: serde_json::Value = client
+        .get(format!("http://{addr}/api/search"))
+        .query(&[("q", "感冒吃药")])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(fwd_sem["hits"][0]["msg_key"], "srv:r_fwd:3");
+    assert_eq!(fwd_sem["hits"][0]["semantic"], true);
+    assert_eq!(fwd_sem["hits"][0]["snippets"][0]["kind"], "forward");
+    assert_eq!(fwd_sem["hits"][0]["forward_title"], "群聊的聊天记录");
+    assert!(fwd_sem["hits"][0]["snippets"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("布洛芬"));
+
+    let short_sem: serde_json::Value = client
+        .get(format!("http://{addr}/api/search"))
+        .query(&[("q", "设备死机维修")])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(short_sem["hits"][0]["msg_key"], "srv:r_short:4");
+    assert_eq!(short_sem["hits"][0]["semantic"], true);
+    let short_text = short_sem["hits"][0]["snippets"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        short_text.contains("这下好了")
+            && short_text.contains("电脑坏了")
+            && short_text.contains("黑屏了"),
+        "expected combined multi-turn window excerpt, got {short_text:?}"
+    );
 
     // 6. True purge immediately tombstones & erases vector slot.
     let purge_resp = client

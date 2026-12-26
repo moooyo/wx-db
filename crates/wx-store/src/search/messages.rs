@@ -703,84 +703,141 @@ fn hydrate_message_hits_batch(
             }
         }
         if snippets.is_empty() {
-            if !text.trim().is_empty() && allow("body") {
-                snippets.push(Snippet {
-                    kind: "body".into(),
-                    text,
-                    spans: vec![],
-                    offset_ms: None,
-                });
-            } else if allow("ocr")
-                && row_atts
-                    .iter()
-                    .any(|a| a.ocr_text.as_deref().is_some_and(|s| !s.trim().is_empty()))
-            {
+            let trimmed_body = text.trim();
+            let body_is_placeholder = trimmed_body.is_empty()
+                || matches!(
+                    trimmed_body,
+                    "[图片]" | "[语音]" | "[视频]" | "[动画表情]" | "[表情]" | "[文件]" | "[实况照片]"
+                );
+            let body_chars = trimmed_body.chars().count();
+
+            // 1. Merged forward messages carry only a generic title (`群聊的聊天记录`) in `text`;
+            //    surface the actual forwarded dialogue excerpt + `forward_title` on semantic hits.
+            if allow("forward") {
+                if let Some(fj) = &fwd_json {
+                    let pieces: Vec<String> = extract_forwarded_texts(fj)
+                        .into_iter()
+                        .map(|p| p.trim().to_string())
+                        .filter(|p| !p.is_empty())
+                        .collect();
+                    if !pieces.is_empty() {
+                        forward_title = extract_forward_title(fj, &text);
+                        snippets.push(Snippet {
+                            kind: "forward".into(),
+                            text: truncate_snippet_chars(&pieces.join(" · "), 240),
+                            spans: vec![],
+                            offset_ms: None,
+                        });
+                    }
+                }
+            }
+
+            // 2. When `body` is empty, a media placeholder, or a tiny caption on an OCR/voice
+            //    attachment, prefer the richer OCR/voice text so semantic hits show why they matched.
+            if snippets.is_empty() && allow("ocr") {
                 if let Some(att) = row_atts
                     .iter()
                     .find(|a| a.ocr_text.as_deref().is_some_and(|s| !s.trim().is_empty()))
                 {
+                    let ocr = att.ocr_text.as_deref().unwrap_or("").trim();
+                    if body_is_placeholder || (body_chars < 16 && ocr.chars().count() > body_chars)
+                    {
+                        if hit_attachment.is_none() {
+                            hit_attachment = Some(to_hit_att(att));
+                        }
+                        snippets.push(Snippet {
+                            kind: "ocr".into(),
+                            text: truncate_snippet_chars(ocr, 240),
+                            spans: vec![],
+                            offset_ms: None,
+                        });
+                    }
+                }
+            }
+            if snippets.is_empty() && allow("voice") {
+                if let Some(att) = row_atts.iter().find(|a| {
+                    a.transcript_text
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                }) {
+                    let tr = att.transcript_text.as_deref().unwrap_or("").trim();
+                    if body_is_placeholder || (body_chars < 16 && tr.chars().count() > body_chars) {
+                        snippets.push(Snippet {
+                            kind: "voice".into(),
+                            text: truncate_snippet_chars(tr, 240),
+                            spans: vec![],
+                            offset_ms: None,
+                        });
+                    }
+                }
+            }
+
+            if snippets.is_empty() {
+                if !trimmed_body.is_empty() && allow("body") {
+                    snippets.push(Snippet {
+                        kind: "body".into(),
+                        text,
+                        spans: vec![],
+                        offset_ms: None,
+                    });
+                } else if let Some(att) = row_atts.iter().find(|a| {
+                    allow("ocr") && a.ocr_text.as_deref().is_some_and(|s| !s.trim().is_empty())
+                }) {
                     if hit_attachment.is_none() {
                         hit_attachment = Some(to_hit_att(att));
                     }
                     if let Some(ocr) = att.ocr_text.as_deref() {
                         snippets.push(Snippet {
                             kind: "ocr".into(),
-                            text: ocr.to_string(),
+                            text: truncate_snippet_chars(ocr.trim(), 240),
                             spans: vec![],
                             offset_ms: None,
                         });
                     }
-                }
-            } else if allow("voice")
-                && row_atts.iter().any(|a| {
-                    a.transcript_text
-                        .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty())
-                })
-            {
-                if let Some(att) = row_atts.iter().find(|a| {
-                    a.transcript_text
-                        .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty())
+                } else if let Some(att) = row_atts.iter().find(|a| {
+                    allow("voice")
+                        && a.transcript_text
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
                 }) {
                     if let Some(tr) = att.transcript_text.as_deref() {
                         snippets.push(Snippet {
                             kind: "voice".into(),
-                            text: tr.to_string(),
+                            text: truncate_snippet_chars(tr.trim(), 240),
                             spans: vec![],
                             offset_ms: None,
                         });
                     }
+                } else if !trimmed_body.is_empty() {
+                    snippets.push(Snippet {
+                        kind: "body".into(),
+                        text,
+                        spans: vec![],
+                        offset_ms: None,
+                    });
+                } else if let Some(att) = row_atts.first() {
+                    let fallback = if let Some(fname) =
+                        att.filename.as_deref().filter(|s| !s.trim().is_empty())
+                    {
+                        format!("[文件] {fname}")
+                    } else {
+                        let has_live = row_atts.iter().any(|a| a.role == "live_video");
+                        match att.role.as_str() {
+                            "image" if has_live => "[实况照片]".to_string(),
+                            "image" => "[图片]".to_string(),
+                            "video" | "live_video" => "[视频]".to_string(),
+                            "audio" | "voice" => "[语音]".to_string(),
+                            "file" => "[文件]".to_string(),
+                            _ => "[附件]".to_string(),
+                        }
+                    };
+                    snippets.push(Snippet {
+                        kind: "body".into(),
+                        text: fallback,
+                        spans: vec![],
+                        offset_ms: None,
+                    });
                 }
-            } else if !text.trim().is_empty() {
-                snippets.push(Snippet {
-                    kind: "body".into(),
-                    text,
-                    spans: vec![],
-                    offset_ms: None,
-                });
-            } else if let Some(att) = row_atts.first() {
-                let fallback = if let Some(fname) =
-                    att.filename.as_deref().filter(|s| !s.trim().is_empty())
-                {
-                    format!("[文件] {fname}")
-                } else {
-                    let has_live = row_atts.iter().any(|a| a.role == "live_video");
-                    match att.role.as_str() {
-                        "image" if has_live => "[实况照片]".to_string(),
-                        "image" => "[图片]".to_string(),
-                        "video" | "live_video" => "[视频]".to_string(),
-                        "audio" | "voice" => "[语音]".to_string(),
-                        "file" => "[文件]".to_string(),
-                        _ => "[附件]".to_string(),
-                    }
-                };
-                snippets.push(Snippet {
-                    kind: "body".into(),
-                    text: fallback,
-                    spans: vec![],
-                    offset_ms: None,
-                });
             }
         }
 
@@ -800,6 +857,16 @@ fn hydrate_message_hits_batch(
 
     populate_hit_blob_ref_counts(db, &mut hits);
     Ok(hits)
+}
+
+fn truncate_snippet_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
 }
 
 pub(crate) fn populate_hit_blob_ref_counts(db: &ArchiveDb, hits: &mut [MessageHit]) {

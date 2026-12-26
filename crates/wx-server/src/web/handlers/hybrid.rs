@@ -73,8 +73,11 @@ pub(super) fn search_messages_hybrid(
     }
 
     // Resolve concrete message IDs from sealed conversation windows, enforcing exact `sender`
-    // membership on multi-sender windows and honoring `-exclude`.
+    // membership on multi-sender windows and honoring `-exclude`. Also preserve each resolved
+    // window's `[start_ts, end_ts]` bounds so short multi-turn semantic hits can render a concise
+    // conversation-window excerpt without any extra index data.
     let mut vec_ids = Vec::with_capacity(vec_hits.len());
+    let mut vec_windows: HashMap<i64, (i64, i64)> = HashMap::with_capacity(vec_hits.len());
     for vh in &vec_hits {
         let resolved_id = if let Some(ref sender) = q.sender {
             if vh.sender_ord == 0 {
@@ -99,6 +102,7 @@ pub(super) fn search_messages_hybrid(
         };
         if let Some(mid) = resolved_id {
             vec_ids.push(mid);
+            vec_windows.entry(mid).or_insert((vh.end_id, vh.ts));
         }
     }
 
@@ -148,6 +152,11 @@ pub(super) fn search_messages_hybrid(
     )?;
     for h in &mut hits {
         h.semantic = sem_flags.get(&h.id).copied().unwrap_or(false);
+        if h.semantic {
+            if let Some(&(start_ts, end_ts)) = vec_windows.get(&h.id) {
+                enrich_short_semantic_window_snippet(db, h, start_ts, end_ts);
+            }
+        }
     }
 
     let next_cursor = (end < fused.len() && !hits.is_empty()).then(|| format!("h:{end}"));
@@ -159,6 +168,67 @@ pub(super) fn search_messages_hybrid(
         // Keep lexical fallback flag only if no semantic hits enriched the page.
         fallback: lex_res.fallback && extra_sem == 0,
     })
+}
+
+fn enrich_short_semantic_window_snippet(
+    db: &ArchiveDb,
+    hit: &mut search::MessageHit,
+    start_ts: i64,
+    end_ts: i64,
+) {
+    let Some(first) = hit.snippets.first_mut() else {
+        return;
+    };
+    if first.kind != "body" || !first.spans.is_empty() || first.text.trim().chars().count() >= 36 {
+        return;
+    }
+    if start_ts > end_ts {
+        return;
+    }
+    let Ok(mut stmt) = db.conn().prepare_cached(
+        "SELECT text FROM messages
+         WHERE room_id = ?1 AND sent_ts >= ?2 AND sent_ts <= ?3
+         ORDER BY sent_ts ASC, sort_seq ASC, id ASC
+         LIMIT 8",
+    ) else {
+        return;
+    };
+    let Ok(rows) = stmt.query_map(params![&hit.room_id, start_ts, end_ts], |r| {
+        r.get::<_, String>(0)
+    }) else {
+        return;
+    };
+    let mut lines: Vec<String> = Vec::new();
+    for raw in rows.flatten() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || matches!(
+                trimmed,
+                "[图片]" | "[语音]" | "[视频]" | "[动画表情]" | "[表情]" | "[文件]" | "[实况照片]"
+            )
+        {
+            continue;
+        }
+        let single_line = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+        if lines.last().is_some_and(|prev| prev == &single_line) {
+            continue;
+        }
+        lines.push(single_line);
+        if lines.len() >= 5 {
+            break;
+        }
+    }
+    if lines.len() < 2 {
+        return;
+    }
+    let joined = lines.join(" · ");
+    let mut chars = joined.chars();
+    let excerpt: String = chars.by_ref().take(180).collect();
+    first.text = if chars.next().is_some() {
+        format!("{excerpt}…")
+    } else {
+        excerpt
+    };
 }
 
 fn message_matches_exclude(db: &ArchiveDb, id: i64, exclude: &str) -> bool {
