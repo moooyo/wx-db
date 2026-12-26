@@ -90,6 +90,7 @@ export function ArchivePage({ tabParam, showToast }: ArchivePageProps) {
   const [justDone, setJustDone] = useState<Record<string, boolean>>({});
   const [runningTick, setRunningTick] = useState<Record<string, number>>({});
   const prevRunningRef = useRef<Record<string, boolean>>({});
+  const pendingJobsRef = useRef<Record<string, { label: string; prevRuns: number }>>({});
 
   useEffect(() => {
     const parsed = parseTab(tabParam);
@@ -113,15 +114,19 @@ export function ArchivePage({ tabParam, showToast }: ArchivePageProps) {
     { staleTimeMs: 4_000 }
   );
 
-  const jobs = maint?.jobs || {};
+  const jobs = useMemo(() => maint?.jobs || {}, [maint?.jobs]);
 
   const hasRunningJob = useMemo(
-    () => Object.values(jobs).some((j) => j.running),
-    [jobs]
+    () =>
+      Object.values(jobs).some((j) => j.running) ||
+      Object.keys(pendingJobsRef.current).length > 0,
+    [jobs, runningTick]
   );
 
   useEffect(() => {
+    if (!maint) return;
     const prev = prevRunningRef.current;
+    const pending = pendingJobsRef.current;
     const labels: Record<string, string> = {
       verify: '校验完整性',
       'flush-index': '更新检索索引',
@@ -133,18 +138,22 @@ export function ArchivePage({ tabParam, showToast }: ArchivePageProps) {
     const next: Record<string, boolean> = {};
     for (const [k, j] of Object.entries(jobs)) {
       next[k] = j.running;
-      if (prev[k] && !j.running) {
+      const pend = pending[k];
+      const finishedFromRunning = prev[k] && !j.running;
+      const finishedFast = Boolean(pend && !j.running && j.run_count > pend.prevRuns);
+      if (finishedFromRunning || finishedFast) {
+        delete pending[k];
         if (j.last_error) {
-          showToast(`${labels[k] || k}失败`, 'error');
+          showToast(`${labels[k] || pend?.label || k}失败`, 'error');
         } else {
           setJustDone((d) => ({ ...d, [k]: true }));
-          showToast(`${labels[k] || k}已完成`);
+          showToast(`${labels[k] || pend?.label || k}已完成`);
           refetchStatus();
         }
       }
     }
     prevRunningRef.current = next;
-  }, [jobs, showToast, refetchStatus]);
+  }, [maint, jobs, showToast, refetchStatus]);
 
   useEffect(() => {
     if (tab !== 'status' || !hasRunningJob) return;
@@ -157,22 +166,24 @@ export function ArchivePage({ tabParam, showToast }: ArchivePageProps) {
         return out;
       });
       refetchJobs();
-    }, 2000);
+    }, 1200);
     return () => window.clearInterval(iv);
   }, [tab, hasRunningJob, jobs, refetchJobs]);
 
   const startJob = useCallback(
     async (jobKey: string, label: string) => {
+      const prevRuns = jobs[jobKey]?.run_count ?? 0;
       try {
         await apiPost(`/api/admin/maintenance/${encodeURIComponent(jobKey)}?async=1`);
-        prevRunningRef.current[jobKey] = true;
-        setRunningTick((prev) => ({ ...prev, [jobKey]: 15 }));
+        pendingJobsRef.current[jobKey] = { label, prevRuns };
+        setRunningTick((prev) => ({ ...prev, [jobKey]: 18 }));
         refetchJobs();
+        window.setTimeout(() => refetchJobs(), 400);
       } catch {
         showToast(`${label}启动失败`, 'error');
       }
     },
-    [refetchJobs, showToast]
+    [jobs, refetchJobs, showToast]
   );
 
   // Stickers tab: packages + paginated emoticons

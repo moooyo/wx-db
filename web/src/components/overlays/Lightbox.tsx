@@ -587,7 +587,7 @@ export function Lightbox({ media, onClose, onLocate }: LightboxProps) {
             id={cur.senderName || cur.sha256}
             name={cur.senderName || '?'}
             sha256={cur.senderAvatar}
-            size={34}
+            size={36}
             round
           />
           <span style={{ minWidth: 0 }}>

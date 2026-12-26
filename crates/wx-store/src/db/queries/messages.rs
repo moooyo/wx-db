@@ -903,7 +903,11 @@ impl ArchiveDb {
             let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
             let sql = format!(
                 "SELECT r.message_id, a.id, r.item_index, COALESCE(a.title, ''), a.author,
-                        a.publisher_name, a.canonical_url, a.capture_state
+                        a.publisher_name, a.canonical_url, a.capture_state,
+                        (SELECT aa.blob_sha256 FROM article_assets aa
+                         WHERE aa.article_id = a.id AND aa.blob_sha256 != ''
+                         ORDER BY aa.url ASC
+                         LIMIT 1) AS cover_sha256
                  FROM article_refs r
                  JOIN articles a ON a.id = r.article_id
                  WHERE r.message_id IN ({placeholders})
@@ -921,6 +925,7 @@ impl ArchiveDb {
                     publisher_name: r.get(5)?,
                     canonical_url: r.get(6)?,
                     capture_state: r.get(7)?,
+                    cover_sha256: r.get(8)?,
                 });
             }
         }

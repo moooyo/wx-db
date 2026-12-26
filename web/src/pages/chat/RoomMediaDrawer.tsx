@@ -405,7 +405,23 @@ export function RoomMediaDrawer({
                     else onJumpToMessage(it.message_id);
                   }}
                 >
-                  <span class="rm-file-badge">{ext}</span>
+                  {effectiveTab === 'link' && it.thumb_sha256 ? (
+                    <img
+                      src={blobUrl(it.thumb_sha256, { thumb: 240 })}
+                      alt=""
+                      loading="lazy"
+                      style={{
+                        width: '36px',
+                        height: '36px',
+                        borderRadius: '7px',
+                        objectFit: 'cover',
+                        flex: 'none',
+                        background: 'var(--fill)',
+                      }}
+                    />
+                  ) : (
+                    <span class="rm-file-badge">{ext}</span>
+                  )}
                   <span class="grow">
                     <span
                       class="t2"

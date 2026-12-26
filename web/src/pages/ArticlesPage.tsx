@@ -63,6 +63,7 @@ export function ArticlesPage({
   const scrRef = useRef<HTMLDivElement>(null);
   const ringRef = useRef<SVGCircleElement>(null);
   const minsRef = useRef<HTMLSpanElement>(null);
+  const tagBtnRef = useRef<HTMLButtonElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const mem =
@@ -376,8 +377,8 @@ export function ArticlesPage({
 
   const hasBody = Boolean(
     detail &&
-      (detail.safe_html ||
-        ['complete', 'partial', 'deleted'].includes(detail.capture_state))
+      !['pending', 'blocked', 'failed'].includes(detail.capture_state) &&
+      detail.safe_html?.trim()
   );
   const pubRoomRef = detail?.refs?.find((r) => r.room_id === detail.publisher_id);
   const shareRefs = (detail?.refs || []).filter((r) => r.room_id !== detail?.publisher_id);
@@ -544,7 +545,9 @@ export function ArticlesPage({
                     class={`an ${noteDraft || tagsDraft.length ? '' : 'nil'}`}
                     aria-label="编辑备注与标签"
                     onClick={(e) => {
-                      const r = e.currentTarget.getBoundingClientRect();
+                      const r =
+                        tagBtnRef.current?.getBoundingClientRect() ||
+                        e.currentTarget.getBoundingClientRect();
                       setAnnRect((prev) => (prev ? null : r));
                     }}
                   >
@@ -644,7 +647,13 @@ export function ArticlesPage({
                 type="button"
                 class="cap gl pop-in"
                 title="回到开头"
-                style={{ border: 0, padding: '0 20px', minWidth: 0, cursor: 'pointer' }}
+                style={{
+                  border: 0,
+                  padding: '0 20px',
+                  minWidth: 0,
+                  maxWidth: 'min(260px, 34vw)',
+                  cursor: 'pointer',
+                }}
                 onClick={() => scrRef.current?.scrollTo({ top: 0, behavior: 'smooth' })}
               >
                 <b class="truncate" style={{ fontSize: '15px', fontWeight: 600, color: 'var(--ink)' }}>
@@ -680,6 +689,7 @@ export function ArticlesPage({
                   </button>
                 )}
                 <button
+                  ref={tagBtnRef}
                   type="button"
                   class={`icon-btn ${annRect ? 'active' : ''}`}
                   aria-expanded={Boolean(annRect)}

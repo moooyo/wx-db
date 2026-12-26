@@ -271,6 +271,7 @@ impl ArchiveDb {
                    END AS last_preview,
                    CASE
                      WHEN lm.id IS NULL THEN NULL
+                     WHEN lm.outgoing != 0 THEN COALESCE(NULLIF(sc.remark,''), NULLIF(sc.nickname,''), '我')
                      ELSE COALESCE(NULLIF(sc.remark,''), NULLIF(sc.nickname,''), lm.sender)
                    END AS last_sender_name,
                    lm.msg_type AS last_msg_type
@@ -618,7 +619,10 @@ impl ArchiveDb {
                      ORDER BY sent_ts DESC, sort_seq DESC, id DESC LIMIT ?{lim_bind}
                  )
                  SELECT cand.id, cand.sent_ts, cand.sort_seq, m.sender, m.outgoing,
-                        COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), NULLIF(rm.display_name,''), m.sender),
+                        CASE
+                          WHEN m.outgoing != 0 THEN COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), NULLIF(rm.display_name,''), '我')
+                          ELSE COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), NULLIF(rm.display_name,''), m.sender)
+                        END,
                         m.text
                  FROM cand
                  JOIN messages m ON m.id = cand.id
@@ -676,7 +680,11 @@ impl ArchiveDb {
                 let placeholders: Vec<String> =
                     (1..=items.len()).map(|i| format!("?{i}")).collect();
                 let art_sql = format!(
-                    "SELECT r.message_id, a.id, a.title, a.canonical_url, a.capture_state
+                    "SELECT r.message_id, a.id, a.title, a.canonical_url, a.capture_state,
+                            (SELECT aa.blob_sha256 FROM article_assets aa
+                             WHERE aa.article_id = a.id AND aa.blob_sha256 != ''
+                             ORDER BY aa.url ASC
+                             LIMIT 1) AS cover_sha256
                      FROM article_refs r
                      JOIN articles a ON a.id = r.article_id
                      WHERE r.message_id IN ({}) AND r.room_id = ?{}
@@ -691,7 +699,7 @@ impl ArchiveDb {
                     .collect();
                 let mut ast = self.conn.prepare(&art_sql)?;
                 let mut arows = ast.query(rusqlite::params_from_iter(id_params.iter()))?;
-                type ArticleSummaryRow = (i64, Option<String>, Option<String>, Option<String>);
+                type ArticleSummaryRow = (i64, Option<String>, Option<String>, Option<String>, Option<String>);
                 let mut art_by_msg: BTreeMap<i64, ArticleSummaryRow> = BTreeMap::new();
                 while let Some(r) = arows.next()? {
                     let mid: i64 = r.get(0)?;
@@ -700,16 +708,20 @@ impl ArchiveDb {
                         r.get(2)?,
                         r.get(3)?,
                         r.get(4)?,
+                        r.get(5)?,
                     ));
                 }
                 for it in &mut items {
-                    if let Some((aid, title, url, state)) = art_by_msg.remove(&it.message_id) {
+                    if let Some((aid, title, url, state, cover)) = art_by_msg.remove(&it.message_id) {
                         it.article_id = Some(aid);
                         if title.as_deref().is_some_and(|s| !s.trim().is_empty()) {
                             it.link_title = title;
                         }
                         it.link_url = url;
                         it.capture_state = state;
+                        if cover.is_some() {
+                            it.thumb_sha256 = cover;
+                        }
                     }
                 }
                 let external_ids: Vec<i64> = items
@@ -763,7 +775,10 @@ impl ArchiveDb {
 
         let mut sql = String::from(
             "SELECT rm.message_id, rm.sent_ts, rm.sort_seq, rm.slot, rm.sender, rm.outgoing,
-                    COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), NULLIF(gm.display_name,''), rm.sender),
+                    CASE
+                      WHEN rm.outgoing != 0 THEN COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), NULLIF(gm.display_name,''), '我')
+                      ELSE COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), NULLIF(gm.display_name,''), rm.sender)
+                    END,
                     ma.blob_sha256, ma.thumb_sha256, ma.filename, b.bytes,
                     ma.duration_ms, ma.width, ma.height,
                     ma.quality, b.mime, b.status

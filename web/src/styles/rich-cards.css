@@ -147,7 +147,7 @@
 }
 
 /* Merged Forward Card */
-.rm-stack-wrap { position: relative; width: min(290px, 100%); margin: 0; }
+.rm-stack-wrap { position: relative; width: 290px; max-width: 100%; margin: 0; }
 .rm-stack-front {
   width: 100%;
   padding: 12px 15px;
@@ -160,7 +160,8 @@
 
 /* File Attachment Card */
 .rm-file {
-  width: min(290px, 100%);
+  width: 290px;
+  max-width: 100%;
   padding: 12px 14px;
   display: flex;
   align-items: center;
@@ -196,7 +197,7 @@
 .rm-file:hover .rm-file-action { color: var(--ink); }
 
 /* Location Card */
-.rm-map { width: min(270px, 100%); overflow: hidden; }
+.rm-map { width: 270px; max-width: 100%; overflow: hidden; }
 .rm-map-canvas {
   height: 112px;
   position: relative;
@@ -233,7 +234,8 @@
 
 /* Music Card */
 .rm-vinyl {
-  width: min(270px, 100%);
+  width: 270px;
+  max-width: 100%;
   padding: 12px 14px;
   display: flex;
   align-items: center;
@@ -257,14 +259,16 @@
 
 /* Channels / Finder & Gift Cards */
 .rm-finder {
-  width: min(270px, 100%);
+  width: 270px;
+  max-width: 100%;
   padding: 12px 15px;
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 .rm-gift {
-  width: min(260px, 100%);
+  width: 260px;
+  max-width: 100%;
   padding: 12px 15px;
   display: flex;
   align-items: center;
@@ -284,7 +288,8 @@
 
 /* Mini-Program Card */
 .rm-miniapp {
-  width: min(250px, 100%);
+  width: 250px;
+  max-width: 100%;
   padding: 12px 13px;
   display: flex;
   flex-direction: column;
@@ -293,7 +298,8 @@
 
 /* Contact Card */
 .rm-contact {
-  width: min(230px, 100%);
+  width: 230px;
+  max-width: 100%;
   overflow: hidden;
   cursor: pointer;
   padding: 0;
@@ -339,7 +345,8 @@
 
 /* Article Share & Multi-Article Digest */
 .rm-article {
-  width: min(310px, 100%);
+  width: 310px;
+  max-width: 100%;
   padding: 13px 15px;
   display: flex;
   flex-direction: column;
@@ -351,22 +358,43 @@
 .rm-article:hover { filter: brightness(.975); }
 
 .rm-digest {
-  width: min(340px, 100%);
+  width: 340px;
+  max-width: 100%;
   overflow: hidden;
   display: flex;
   flex-direction: column;
 }
 .rm-digest-hero {
   width: 100%;
-  padding: 13px 15px;
+  padding: 0;
   border: 0;
   background: none;
   text-align: left;
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 6px;
   color: inherit;
+}
+.rm-digest-cover {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  display: block;
+  background: var(--fill);
+}
+.rm-digest-hero-body {
+  padding: 12px 15px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.rm-digest-thumb {
+  width: 48px;
+  height: 48px;
+  border-radius: 6px;
+  object-fit: cover;
+  flex: none;
+  background: var(--fill);
 }
 .rm-digest-pub { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--subtle); }
 .rm-digest-title { font-size: 16px; font-weight: 600; color: var(--ink); line-height: 1.4; }

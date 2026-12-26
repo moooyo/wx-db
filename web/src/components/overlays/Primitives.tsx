@@ -84,12 +84,17 @@ export function Popover({
         left = anchorRect.right + 10;
         origin = 'left top';
         if (left + pw > boundRight) {
-          left = anchorRect.left - pw - 10;
-          origin = 'right top';
-        }
-        if (left < boundLeft) {
-          left = Math.max(boundLeft, Math.min(boundRight - pw, anchorRect.left));
-          origin = 'center top';
+          if (anchorRect.left - pw - 10 >= boundLeft) {
+            left = anchorRect.left - pw - 10;
+            origin = 'right top';
+          } else if (anchorRect.right + 10 + pw <= vw - margin) {
+            // Stay right of trigger card rather than covering it when <main> is narrow
+            left = anchorRect.right + 10;
+            origin = 'left top';
+          } else {
+            left = Math.max(margin, Math.min(vw - pw - margin, anchorRect.left));
+            origin = 'center top';
+          }
         }
         top = Math.max(topSafe, anchorRect.top);
         if (top + naturalH > vh - margin) {

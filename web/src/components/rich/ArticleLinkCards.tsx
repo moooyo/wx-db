@@ -1,5 +1,6 @@
 import { Music2 } from 'lucide-preact';
 import {
+  blobUrl,
   extractUrlHost,
   navigate,
   safeHttpUrl,
@@ -50,10 +51,7 @@ export function ArticleLinkCard({ message: m }: { message: WebMessageRow }) {
   if (arts.length > 1) {
     const hero = arts[0];
     const rest = arts.slice(1);
-    const heroSt = ARTICLE_STATE_CHIP[hero.capture_state] || {
-      label: hero.capture_state,
-      cls: '',
-    };
+    const heroSt = ARTICLE_STATE_CHIP[hero.capture_state] || null;
     return (
       <div class="rm-digest">
         <button
@@ -61,20 +59,31 @@ export function ArticleLinkCard({ message: m }: { message: WebMessageRow }) {
           class="rm-digest-hero"
           onClick={() => navigate(`/articles/${hero.article_id}`)}
         >
-          <div class="row" style={{ justifyContent: 'space-between' }}>
-            <span class="rm-digest-pub">
-              {hero.publisher_name || '公众号'} · {arts.length} 篇
-            </span>
-            <span class={`chip ${heroSt.cls}`}>{heroSt.label}</span>
+          {hero.cover_sha256 && (
+            <img
+              class="rm-digest-cover"
+              src={blobUrl(hero.cover_sha256, { thumb: 480 })}
+              alt=""
+              loading="lazy"
+            />
+          )}
+          <div class="rm-digest-hero-body">
+            {(!hero.cover_sha256 || heroSt) && (
+              <div class="row" style={{ justifyContent: 'space-between' }}>
+                {!hero.cover_sha256 && (
+                  <span class="rm-digest-pub">
+                    {hero.publisher_name || '公众号'} · {arts.length} 篇
+                  </span>
+                )}
+                {heroSt && <span class={heroSt.cls}>{heroSt.label}</span>}
+              </div>
+            )}
+            <span class="rm-digest-title">{hero.title || '头条文章'}</span>
           </div>
-          <span class="rm-digest-title">{hero.title || '头条文章'}</span>
         </button>
         <div class="rm-digest-list">
           {rest.map((art) => {
-            const st = ARTICLE_STATE_CHIP[art.capture_state] || {
-              label: art.capture_state,
-              cls: '',
-            };
+            const st = ARTICLE_STATE_CHIP[art.capture_state] || null;
             return (
               <button
                 key={`${art.article_id}-${art.item_index}`}
@@ -82,8 +91,22 @@ export function ArticleLinkCard({ message: m }: { message: WebMessageRow }) {
                 class="rm-digest-item"
                 onClick={() => navigate(`/articles/${art.article_id}`)}
               >
-                <span class="rm-digest-item-title">{art.title || art.canonical_url}</span>
-                <span class={`chip ${st.cls}`}>{st.label}</span>
+                <span class="rm-digest-item-title">
+                  {art.title || art.canonical_url}
+                  {st && (
+                    <span class={st.cls} style={{ marginLeft: '6px', fontSize: '12px' }}>
+                      {st.label}
+                    </span>
+                  )}
+                </span>
+                {art.cover_sha256 && (
+                  <img
+                    class="rm-digest-thumb"
+                    src={blobUrl(art.cover_sha256, { thumb: 240 })}
+                    alt=""
+                    loading="lazy"
+                  />
+                )}
               </button>
             );
           })}
@@ -93,9 +116,7 @@ export function ArticleLinkCard({ message: m }: { message: WebMessageRow }) {
   }
 
   const single = arts[0];
-  const st = single
-    ? ARTICLE_STATE_CHIP[single.capture_state] || { label: single.capture_state, cls: '' }
-    : null;
+  const st = single ? ARTICLE_STATE_CHIP[single.capture_state] || null : null;
   const linkRich = rich?.kind === 'link_card' ? rich : null;
   const externalUrl = !single ? safeHttpUrl(linkRich?.url || m.link_url) : null;
   const cardTitle = single?.title || linkRich?.title || stripLinkCardPrefix(m.text) || '链接';
@@ -118,7 +139,7 @@ export function ArticleLinkCard({ message: m }: { message: WebMessageRow }) {
       )}
       <span class="row micro" style={{ justifyContent: 'space-between' }}>
         <span class="truncate">{cardSource}</span>
-        {st ? <span class={`chip ${st.cls}`}>{st.label}</span> : null}
+        {st ? <span class={st.cls}>{st.label}</span> : null}
       </span>
     </>
   );

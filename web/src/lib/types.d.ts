@@ -12,7 +12,7 @@ export type AttachmentRow = { slot: string, role: string, quality: string, blob_
 
 export type ReplyPreview = { msg_id: number | null, sender_name: string, text: string, };
 
-export type MessageArticleRef = { article_id: number, item_index: number, title: string, author: string | null, publisher_name: string | null, canonical_url: string, capture_state: string, };
+export type MessageArticleRef = { article_id: number, item_index: number, title: string, author: string | null, publisher_name: string | null, canonical_url: string, capture_state: string, cover_sha256: string | null, };
 
 export type MessageRow = { id: number, msg_key: string, room_id: string, sender: string, server_id: number | null, msg_type: number, sub_type: number, sent_ts: number, sort_seq: number, outgoing: boolean, recalled: boolean, text: string, reply_to_key: string | null, forwarded_json: string | null, note: string | null, tags_json: string | null, attachments: Array<AttachmentRow>, };
 

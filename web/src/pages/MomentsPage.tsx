@@ -622,7 +622,7 @@ export function MomentsPage({
                   { value: 'all', label: '全部' },
                   { value: 'me', label: '我发布的' },
                 ]}
-                value={activeWhoLabel ? ('' as 'all') : isSelfFilter ? 'me' : 'all'}
+                value={isSelfFilter ? 'me' : 'all'}
                 onChange={(v) => selectAuthor(v === 'me' ? 'self' : null, null)}
                 ariaLabel="范围"
               />
@@ -633,7 +633,7 @@ export function MomentsPage({
                 class="cap gl pop-in"
                 style={{ fontSize: '14px', color: 'var(--ink)', paddingLeft: '16px' }}
               >
-                只看{activeWhoLabel}
+                只看 {activeWhoLabel}
                 <button
                   type="button"
                   class="icon-btn"
