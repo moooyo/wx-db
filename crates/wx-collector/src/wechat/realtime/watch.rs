@@ -700,7 +700,7 @@ pub async fn run_watch_session(
                             }
                         }
                         Err(err) => {
-                            let msg = err.to_string();
+                            let msg = format!("{err:#}");
                             *catchup_error = Some(msg.clone());
                             for reply in pending_sync_replies.drain(..) {
                                 let _ = reply.send(Err(anyhow::anyhow!("{msg}")));

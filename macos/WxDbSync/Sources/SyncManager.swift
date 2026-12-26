@@ -76,6 +76,7 @@ final class SyncManager {
     let backend: any CollectorBackend
     let wechatKeyLoader: @Sendable (String) -> String?
     let permissionProbe: (@Sendable (String) -> Bool)?
+    let connectionTester: (@Sendable (String, String) async -> ConnectionTestResult)?
     private let queueReader = QueueStateReader()
     var scheduledSyncTask: Task<Void, Never>?
     var syncDoneFlashTask: Task<Void, Never>?
@@ -97,10 +98,12 @@ final class SyncManager {
         skipAutoStart: Bool = false,
         backend: any CollectorBackend = makeDefaultCollectorBackend(),
         wechatKeyLoader: (@Sendable (String) -> String?)? = nil,
-        permissionProbe: (@Sendable (String) -> Bool)? = nil
+        permissionProbe: (@Sendable (String) -> Bool)? = nil,
+        connectionTester: (@Sendable (String, String) async -> ConnectionTestResult)? = nil
     ) {
         self.backend = backend
         self.permissionProbe = permissionProbe
+        self.connectionTester = connectionTester
         if let wechatKeyLoader {
             self.wechatKeyLoader = wechatKeyLoader
         } else if skipAutoStart {
@@ -277,6 +280,9 @@ final class SyncManager {
             return true
         }
         let lower = text.lowercased()
+        if lower.range(of: #"\bhttp\s+[45]\d\d\b"#, options: .regularExpression) != nil {
+            return true
+        }
         return lower.contains("timed out")
             || lower.contains("timeout")
             || lower.contains("cannot connect")
@@ -287,6 +293,14 @@ final class SyncManager {
             || lower.contains("dns")
             || lower.contains("network")
             || lower.contains("error sending request")
+            || lower.contains("https sync failed")
+            || lower.contains("/api/sync/")
+            || lower.contains("bad gateway")
+            || lower.contains("gateway timeout")
+            || lower.contains("host unreachable")
+            || lower.contains("broken pipe")
+            || lower.contains("tls handshake")
+            || lower.contains("certificate")
             || text.contains("超时")
             || text.contains("无法连接")
             || text.contains("连接失败")
@@ -308,8 +322,17 @@ final class SyncManager {
     }
 
     var detectedOfflineReason: String? {
-        for raw in [remoteError, realtimeError, realtimeSpool?.last_error, phaseErrorText] {
+        for raw in [remoteError, realtimeSpool?.last_error] {
             if let err = raw, !err.isEmpty, Self.detectAuthErrorCode(in: err) == nil {
+                return summarizeOfflineReason(err)
+            }
+        }
+        for raw in [realtimeError, phaseErrorText] {
+            if let err = raw,
+               !err.isEmpty,
+               Self.detectAuthErrorCode(in: err) == nil,
+               Self.isRemoteConnectivityOrAuthError(err)
+            {
                 return summarizeOfflineReason(err)
             }
         }
@@ -756,6 +779,9 @@ final class SyncManager {
     func testConnection(baseURL: String, token: String) async -> ConnectionTestResult {
         isTestingAPI = true
         defer { isTestingAPI = false }
+        if let connectionTester {
+            return await connectionTester(baseURL, token)
+        }
         return await RemoteStatusClient.testConnection(baseURL: baseURL, token: token)
     }
 
@@ -797,7 +823,7 @@ final class SyncManager {
             if case .failed(let msg) = phase, Self.isRemoteConnectivityOrAuthError(msg) {
                 phase = .succeeded
             }
-            if realtimeError == nil && phaseErrorText == nil {
+            if detectedOfflineReason == nil {
                 offlineSince = nil
             }
         } else {

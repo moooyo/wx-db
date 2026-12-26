@@ -362,24 +362,41 @@ fn walk_files(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
 
 /// Extract Moments incrementally directly from an already-open (including VFS read-only) `sns.db`
 /// SQLite connection with zero temporary disk I/O and on-demand media decoding.
-pub fn extract_moments_from_conn(
+/// Parsed Moments rows extracted strictly from `sns.db` so the read-only VFS connection can be
+/// closed before walking and decoding `cache/*/Sns` media files on disk.
+#[derive(Debug, Default)]
+pub struct RawMomentsBatch {
+    pending_moments: Vec<(MomentInput, Vec<MomentMedia>)>,
+    needed_md5s: HashSet<String>,
+    media_posted_ts: Vec<i64>,
+    max_tid: Option<String>,
+}
+
+impl RawMomentsBatch {
+    pub fn has_media(&self) -> bool {
+        !self.needed_md5s.is_empty()
+    }
+}
+
+/// Phase 1: read and XML-parse incremental Moments rows from `sns.db` with zero disk media I/O.
+pub fn read_moments_from_conn(
     conn: &Connection,
-    sns_cache: &mut SnsMediaCache,
-    last_tid: &mut Option<String>,
+    last_tid: Option<&str>,
     since_ts: Option<i64>,
-    records: &mut Vec<IngestRecord>,
-    staged_blobs: &mut HashMap<String, Vec<u8>>,
-) -> Result<usize> {
+) -> Result<RawMomentsBatch> {
     if !table_exists(conn, "SnsTimeLine")? {
-        return Ok(0);
+        return Ok(RawMomentsBatch {
+            max_tid: last_tid.map(str::to_string),
+            ..RawMomentsBatch::default()
+        });
     }
 
     let mut stmt = conn.prepare("SELECT tid, user_name, content FROM SnsTimeLine")?;
     let mut rows = stmt.query([])?;
-    let mut pending_moments: Vec<(MomentInput, Vec<MomentMedia>)> = Vec::new();
-    let mut needed_md5s: HashSet<String> = HashSet::new();
-    let mut media_posted_ts: Vec<i64> = Vec::new();
-    let mut max_tid: Option<String> = last_tid.clone();
+    let mut batch = RawMomentsBatch {
+        max_tid: last_tid.map(str::to_string),
+        ..RawMomentsBatch::default()
+    };
 
     while let Some(r) = rows.next()? {
         let tid: String = match r.get_ref(0)? {
@@ -393,15 +410,16 @@ pub fn extract_moments_from_conn(
             continue;
         }
 
-        if max_tid
+        if batch
+            .max_tid
             .as_deref()
             .is_none_or(|cur| compare_tid(&tid, cur) == Ordering::Greater)
         {
-            max_tid = Some(tid.clone());
+            batch.max_tid = Some(tid.clone());
         }
 
         if since_ts.is_none() {
-            if let Some(prev) = last_tid.as_deref() {
+            if let Some(prev) = last_tid {
                 if compare_tid(&tid, prev) != Ordering::Greater {
                     continue;
                 }
@@ -417,20 +435,33 @@ pub fn extract_moments_from_conn(
         let mut moment_has_md5 = false;
         for m in &media_list {
             if let Some(md5) = &m.md5 {
-                needed_md5s.insert(md5.clone());
+                batch.needed_md5s.insert(md5.clone());
                 moment_has_md5 = true;
             }
         }
         if moment_has_md5 && parsed.posted_ts > 0 {
-            media_posted_ts.push(parsed.posted_ts);
+            batch.media_posted_ts.push(parsed.posted_ts);
         }
-        pending_moments.push((parsed, media_list));
+        batch.pending_moments.push((parsed, media_list));
     }
 
-    let candidate_months = sns_candidate_months(media_posted_ts, now_ms() / 1000);
-    let md5_to_sha = sns_cache.resolve_needed(&needed_md5s, &candidate_months, staged_blobs);
+    Ok(batch)
+}
+
+/// Phase 2: resolve cached Moments media on disk and emit Moment + Article records without holding
+/// any SQLite connection open.
+pub fn resolve_and_emit_moments(
+    batch: RawMomentsBatch,
+    sns_cache: &mut SnsMediaCache,
+    last_tid: &mut Option<String>,
+    since_ts: Option<i64>,
+    records: &mut Vec<IngestRecord>,
+    staged_blobs: &mut HashMap<String, Vec<u8>>,
+) -> usize {
+    let candidate_months = sns_candidate_months(batch.media_posted_ts, now_ms() / 1000);
+    let md5_to_sha = sns_cache.resolve_needed(&batch.needed_md5s, &candidate_months, staged_blobs);
     let mut count = 0usize;
-    for (mut parsed, mut media_list) in pending_moments {
+    for (mut parsed, mut media_list) in batch.pending_moments {
         for m in &mut media_list {
             if let Some(md5) = &m.md5 {
                 if let Some(sha) = md5_to_sha.get(md5) {
@@ -471,10 +502,29 @@ pub fn extract_moments_from_conn(
     }
 
     if since_ts.is_none() {
-        *last_tid = max_tid;
+        *last_tid = batch.max_tid;
     }
 
-    Ok(count)
+    count
+}
+
+pub fn extract_moments_from_conn(
+    conn: &Connection,
+    sns_cache: &mut SnsMediaCache,
+    last_tid: &mut Option<String>,
+    since_ts: Option<i64>,
+    records: &mut Vec<IngestRecord>,
+    staged_blobs: &mut HashMap<String, Vec<u8>>,
+) -> Result<usize> {
+    let batch = read_moments_from_conn(conn, last_tid.as_deref(), since_ts)?;
+    Ok(resolve_and_emit_moments(
+        batch,
+        sns_cache,
+        last_tid,
+        since_ts,
+        records,
+        staged_blobs,
+    ))
 }
 
 fn parse_sns_xml(

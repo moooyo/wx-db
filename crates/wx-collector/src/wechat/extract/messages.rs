@@ -97,27 +97,15 @@ fn read_sql_msg_row(r: &rusqlite::Row<'_>) -> Result<RawMsgRow> {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn extract_msg_table(
+/// Read incremental `RawMsgRow`s from one `Msg_*` table using strictly SQLite queries (no media I/O)
+/// so the caller can close the read-only VFS connection before decoding attachments on disk.
+pub(super) fn read_msg_table_rows(
     conn: &Connection,
-    shard_name: &str,
     table: &str,
-    room_id: &str,
-    self_wxid: &str,
-    id_to_name: &HashMap<i64, String>,
-    is_biz: bool,
-    source_batch: &str,
     cursor: &TableCursor,
     since_ts: Option<i64>,
     now_secs: i64,
-    now_ms: i64,
-    voices: &mut LazyVoiceStore<'_>,
-    media_index: &mut LazyMediaIndex<'_>,
-    emoticon_captions: &HashMap<String, String>,
-    v2_key: Option<[u8; 16]>,
-    pending_upgrades: &mut Vec<PendingUpgrade>,
-    out: &mut ExtractOutput,
-) -> Result<(TableCursor, bool)> {
+) -> Result<(i64, Vec<RawMsgRow>)> {
     let has_packed = column_exists(conn, table, "packed_info_data")?;
     let has_status = column_exists(conn, table, "status")?;
     let has_wcdb_ct = column_exists(conn, table, "WCDB_CT_message_content")?;
@@ -181,16 +169,14 @@ pub(super) fn extract_msg_table(
             )
             .optional()?;
         let Some((Some(max_rowid_in_tbl), max_tail_ts_opt)) = tail else {
-            return Ok((cursor.clone(), false));
+            return Ok((cursor.max_local_id, Vec::new()));
         };
         if effective_max_local_id == 0 && cursor.last_sort_seq > 0 {
             effective_max_local_id = max_rowid_in_tbl;
         }
         let max_tail_ts = max_tail_ts_opt.unwrap_or(0);
         if max_rowid_in_tbl <= effective_max_local_id && max_tail_ts < lookback_ts {
-            let mut next_cur = cursor.clone();
-            next_cur.max_local_id = effective_max_local_id;
-            return Ok((next_cur, false));
+            return Ok((effective_max_local_id, Vec::new()));
         }
 
         // Active room: exponentially widen backward window with O(log N) `WHERE local_id > ?`
@@ -237,6 +223,33 @@ pub(super) fn extract_msg_table(
         raw_rows.sort_by_key(|r| (r.sort_seq, r.local_id));
     }
 
+    Ok((effective_max_local_id, raw_rows))
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn extract_msg_table(
+    conn: &Connection,
+    shard_name: &str,
+    table: &str,
+    room_id: &str,
+    self_wxid: &str,
+    id_to_name: &HashMap<i64, String>,
+    is_biz: bool,
+    source_batch: &str,
+    cursor: &TableCursor,
+    since_ts: Option<i64>,
+    now_secs: i64,
+    now_ms: i64,
+    voices: &mut LazyVoiceStore<'_>,
+    media_index: &mut LazyMediaIndex<'_>,
+    emoticon_captions: &HashMap<String, String>,
+    v2_key: Option<[u8; 16]>,
+    pending_upgrades: &mut Vec<PendingUpgrade>,
+    out: &mut ExtractOutput,
+) -> Result<(TableCursor, bool)> {
+    let (effective_max_local_id, raw_rows) =
+        read_msg_table_rows(conn, table, cursor, since_ts, now_secs)?;
     process_msg_rows(
         raw_rows,
         shard_name,
@@ -260,7 +273,7 @@ pub(super) fn extract_msg_table(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn process_msg_rows(
+pub(super) fn process_msg_rows(
     raw_rows: Vec<RawMsgRow>,
     shard_name: &str,
     table: &str,

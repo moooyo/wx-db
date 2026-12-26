@@ -233,12 +233,13 @@ struct AppStatusStateTests {
         )
 
         m.phase = .failed("WeChat key not found in macOS Keychain")
-        m.offlineSince = Date()
         m.applyRemoteStatusResult(okPing)
         #expect(m.phase == .failed("WeChat key not found in macOS Keychain"))
-        #expect(m.offlineSince != nil)
+        #expect(m.offlineSince == nil)
+        #expect(!m.appStatus.isOffline)
 
         m.phase = .failed("The request timed out.")
+        m.offlineSince = Date()
         m.applyRemoteStatusResult(okPing)
         #expect(m.phase == .succeeded)
         #expect(m.offlineSince == nil)
@@ -630,6 +631,7 @@ private final class MockCollectorBackend: CollectorBackend, @unchecked Sendable 
     var syncProgressScript: [CollectorProgressUpdate] = []
     var onEachSyncProgressDispatched: (@MainActor @Sendable () -> Void)?
     var nextSyncReport: SyncReport?
+    var nextSyncError: Error?
 
     func recordEvent(_ event: String) {
         lock.withLock { events.append(event) }
@@ -664,12 +666,14 @@ private final class MockCollectorBackend: CollectorBackend, @unchecked Sendable 
         onLog: (@Sendable (LogLevel, String, String) -> Void)?,
         onProgress: (@Sendable (CollectorProgressUpdate) -> Void)?
     ) async throws -> SyncReport {
-        let (script, observer, customReport): ([CollectorProgressUpdate], (@MainActor @Sendable () -> Void)?, SyncReport?) = lock.withLock {
+        let (script, observer, customReport, customError): ([CollectorProgressUpdate], (@MainActor @Sendable () -> Void)?, SyncReport?, Error?) = lock.withLock {
             oneShotSyncCount += 1
             lastSyncKeyHex = config.keyHex
             let rep = nextSyncReport
             nextSyncReport = nil
-            return (syncProgressScript, onEachSyncProgressDispatched, rep)
+            let err = nextSyncError
+            nextSyncError = nil
+            return (syncProgressScript, onEachSyncProgressDispatched, rep, err)
         }
         for update in script {
             onProgress?(update)
@@ -678,6 +682,9 @@ private final class MockCollectorBackend: CollectorBackend, @unchecked Sendable 
             await MainActor.run {
                 observer?()
             }
+        }
+        if let customError {
+            throw customError
         }
         if let customReport {
             return customReport
@@ -1395,5 +1402,123 @@ struct CollectorBridgeAndQueueTests {
         #expect(combinedEntry.blobsStaged == 3)
         #expect(combinedEntry.batchesDelivered == 5)
         #expect(combinedEntry.summary == "15 条记录，3 个媒体")
+    }
+
+    @Test("Local SQLite read failures do not mark server offline or turn next manual sync into recovery")
+    func localDbFailureDoesNotTriggerOfflineOrRecovery() async throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("wx-db-local-err-\(UUID().uuidString)")
+        let wxDir = tmp.appendingPathComponent("wx")
+        let dbStorage = wxDir.appendingPathComponent("db_storage")
+        let spoolDir = tmp.appendingPathComponent("spool")
+        try fm.createDirectory(at: dbStorage, withIntermediateDirectories: true)
+        try fm.createDirectory(at: spoolDir, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: dbStorage.appendingPathComponent("marker"))
+        defer { try? fm.removeItem(at: tmp) }
+
+        let mock = MockCollectorBackend()
+        let okStatus = RemoteStatus(
+            archive_uid: "uid-test",
+            account: "default",
+            messages: 100,
+            contacts: 10,
+            blobs_present: 5,
+            blobs_missing: 0,
+            blobs_purged: 0,
+            articles_total: 0,
+            articles_pending: 0,
+            moments: 0,
+            statements: 0,
+            index_dirty: 0,
+            last_message_ts: nil,
+            last_verify_ms: nil,
+            last_backup_ms: nil,
+            corrupt_blobs: 0
+        )
+        let cfg = AppConfig(
+            apiBaseURL: "https://wx.example.com",
+            wechatDir: wxDir.path,
+            wxid: "wxid_test",
+            account: "default",
+            spoolDir: spoolDir.path,
+            syncIntervalSeconds: 300,
+            autoSyncEnabled: false,
+            realtimeEnabled: false,
+            pureMemoryMode: true,
+            maxMemorySpoolMiB: 64,
+            spillAfterSeconds: 60,
+            flushIntervalSeconds: 5
+        )
+        let m = SyncManager(
+            skipAutoStart: true,
+            backend: mock,
+            permissionProbe: { _ in true },
+            connectionTester: { _, _ in
+                ConnectionTestResult(
+                    succeeded: true,
+                    httpStatus: 200,
+                    latencyMs: 8,
+                    title: "连接成功",
+                    subtitle: "ok",
+                    testedAt: Date(),
+                    remoteStatus: okStatus
+                )
+            }
+        )
+        m.config = cfg
+        m.apiToken = "tok"
+        m.hasFullDiskAccess = true
+        m.hasSavedConfigFile = true
+        m.remoteStatus = okStatus
+
+        // 1. Local WeChat DB read failure must NOT mark appStatus as .offline or set offlineSince.
+        mock.nextSyncError = CollectorBridgeError.collectorFailed(
+            "failed to read message_0.db: database disk image is malformed"
+        )
+        await m.performSync(trigger: .manual)
+        #expect(m.phase == .failed("failed to read message_0.db: database disk image is malformed"))
+        #expect(m.offlineSince == nil)
+        #expect(!m.appStatus.isOffline)
+        #expect(m.history.first?.success == false)
+        #expect(m.history.first?.trigger == .manual)
+        #expect(m.logEntries.first(where: { $0.level == .error })?.module == "sync")
+
+        // 2. Clicking sync again must stay .manual (NOT .recovery).
+        m.triggerSyncOrRetry()
+        for _ in 0 ..< 50 where m.history.count < 2 {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        let nextEntry = try #require(m.history.first)
+        #expect(nextEntry.success == true)
+        #expect(nextEntry.trigger == .manual)
+
+        // 3. Remote HTTPS delivery failure MUST still mark appStatus as .offline and set offlineSince.
+        mock.nextSyncError = CollectorBridgeError.collectorFailed(
+            "HTTPS sync failed; persisted batch to local disk spool for retry: POST /api/sync/ingest-stream failed with HTTP 502 Bad Gateway"
+        )
+        let failPingManager = SyncManager(
+            skipAutoStart: true,
+            backend: mock,
+            permissionProbe: { _ in true },
+            connectionTester: { _, _ in
+                ConnectionTestResult(
+                    succeeded: false,
+                    httpStatus: 502,
+                    latencyMs: 25,
+                    title: "HTTP 502 · 服务异常",
+                    subtitle: "bad gateway",
+                    testedAt: Date(),
+                    remoteStatus: nil
+                )
+            }
+        )
+        failPingManager.config = cfg
+        failPingManager.apiToken = "tok"
+        failPingManager.hasFullDiskAccess = true
+        failPingManager.hasSavedConfigFile = true
+        await failPingManager.performSync(trigger: .manual)
+        #expect(failPingManager.offlineSince != nil)
+        #expect(failPingManager.appStatus.isOffline)
+        #expect(failPingManager.logEntries.first(where: { $0.level == .error })?.module == "push")
     }
 }

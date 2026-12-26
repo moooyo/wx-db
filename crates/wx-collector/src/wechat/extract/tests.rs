@@ -579,3 +579,60 @@ fn text_only_incremental_tick_skips_media_dir_and_hardlink_scan() -> Result<()> 
     assert_eq!(fallback_msg.attachments[0].quality, "original");
     Ok(())
 }
+
+#[test]
+fn db_read_retry_recovers_transient_corrupt_and_preserves_db_label_on_failure() -> Result<()> {
+    let make_corrupt = || -> anyhow::Error {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::DatabaseCorrupt,
+                extended_code: rusqlite::ffi::SQLITE_CORRUPT,
+            },
+            Some("database disk image is malformed".into()),
+        )
+        .into()
+    };
+
+    // 1. Transient SQLITE_CORRUPT + wrapped checkpoint change recover within retry budget.
+    let mut attempts = 0usize;
+    let val = with_db_read_retry("message_0.db", || {
+        attempts += 1;
+        match attempts {
+            1 => Err(make_corrupt()),
+            2 => Err(anyhow::anyhow!(
+                "database file changed during snapshot open (concurrent checkpoint)"
+            )
+            .context("failed to open snapshot of message_0.db")),
+            _ => Ok(42usize),
+        }
+    })?;
+    assert_eq!(val, 42);
+    assert_eq!(attempts, 3);
+
+    // 2. Persistent SQLITE_CORRUPT exhausts retries and surfaces DB label + root message.
+    let mut corrupt_attempts = 0usize;
+    let err = with_db_read_retry("contact.db", || -> Result<()> {
+        corrupt_attempts += 1;
+        Err(make_corrupt())
+    })
+    .expect_err("persistent corrupt DB must fail");
+    assert_eq!(corrupt_attempts, DB_READ_RETRY_BACKOFFS.len() + 1);
+    let full = format!("{err:#}");
+    assert!(full.contains("failed to read contact.db"), "got: {full}");
+    assert!(
+        full.contains("database disk image is malformed"),
+        "got: {full}"
+    );
+
+    // 3. Non-transient error fails immediately without waiting through retries.
+    let mut non_transient_attempts = 0usize;
+    let err = with_db_read_retry("sns.db", || -> Result<()> {
+        non_transient_attempts += 1;
+        anyhow::bail!("WeChat schema changed")
+    })
+    .expect_err("non-transient error must fail");
+    assert_eq!(non_transient_attempts, 1);
+    assert!(format!("{err:#}").contains("failed to read sns.db"));
+    Ok(())
+}
+

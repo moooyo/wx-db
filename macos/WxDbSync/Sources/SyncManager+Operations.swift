@@ -241,14 +241,18 @@ extension SyncManager {
         } else {
             let shortErr = errSummary.isEmpty ? "同步失败" : String(errSummary.prefix(240))
             let shortReason = Self.shortFailureTitle(for: shortErr)
+            let isRemoteErr = Self.isRemoteConnectivityOrAuthError(shortErr)
             phase = .failed(shortErr)
-            lastRemoteErrorDate = finishedAt
             if let authCode = Self.detectAuthErrorCode(in: shortErr) {
+                lastRemoteErrorDate = finishedAt
                 remoteHTTPStatus = authCode
-            } else if offlineSince == nil {
-                offlineSince = finishedAt
+            } else if isRemoteErr {
+                lastRemoteErrorDate = finishedAt
+                if offlineSince == nil {
+                    offlineSince = finishedAt
+                }
             }
-            appendLog("同步失败：\(shortErr)", level: .error, module: "push")
+            appendLog("同步失败：\(shortErr)", level: .error, module: isRemoteErr ? "push" : "sync")
             recordHistory(
                 SyncHistoryEntry(
                     timestamp: finishedAt,

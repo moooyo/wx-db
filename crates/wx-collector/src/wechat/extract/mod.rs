@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 
 pub use crate::wechat::normalize::md5_hex;
 pub(crate) use crate::wechat::normalize::*;
@@ -40,7 +40,9 @@ use media_upgrades::{
     check_pending_upgrades, check_pending_upgrades_targeted, index_msg_media_dirs,
     upsert_pending_upgrade,
 };
-use messages::{extract_msg_table, populate_name2id, verify_msg_table_schema};
+#[cfg(test)]
+use messages::extract_msg_table;
+use messages::{populate_name2id, process_msg_rows, read_msg_table_rows, verify_msg_table_schema};
 
 pub(super) const UPGRADE_WINDOW_MS: i64 = 30 * 24 * 3600 * 1000;
 
@@ -100,29 +102,40 @@ impl<'a> LazyVoiceStore<'a> {
             if missing.is_empty() {
                 break;
             }
-            let conn = open_decrypted_db_ro(media_db, self.raw_key, self.key_cache)?;
-            if !table_exists(&conn, "VoiceInfo")? {
-                continue;
-            }
+            let db_label = media_db
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
             let ids: Vec<i64> = missing.iter().copied().collect();
-            for chunk in ids.chunks(500) {
-                let placeholders = std::iter::repeat_n("?", chunk.len())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let sql = format!(
-                    "SELECT svr_id, voice_data FROM VoiceInfo WHERE svr_id IN ({placeholders}) AND voice_data IS NOT NULL"
-                );
-                let mut stmt = conn.prepare(&sql)?;
-                let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
-                while let Some(r) = rows.next()? {
-                    let svrid: i64 = r.get(0)?;
-                    let bytes: Vec<u8> = r.get(1)?;
-                    if svrid > 0 && !bytes.is_empty() && missing.remove(&svrid) {
-                        self.voices.insert(svrid, bytes);
+            let found = with_db_read_retry(&db_label, || {
+                let conn = open_decrypted_db_ro(media_db, self.raw_key, self.key_cache)?;
+                if !table_exists(&conn, "VoiceInfo")? {
+                    return Ok(Vec::new());
+                }
+                let mut found = Vec::new();
+                for chunk in ids.chunks(500) {
+                    let placeholders = std::iter::repeat_n("?", chunk.len())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let sql = format!(
+                        "SELECT svr_id, voice_data FROM VoiceInfo WHERE svr_id IN ({placeholders}) AND voice_data IS NOT NULL"
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
+                    let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
+                    while let Some(r) = rows.next()? {
+                        let svrid: i64 = r.get(0)?;
+                        let bytes: Vec<u8> = r.get(1)?;
+                        if svrid > 0 && !bytes.is_empty() {
+                            found.push((svrid, bytes));
+                        }
                     }
                 }
-                if missing.is_empty() {
-                    break;
+                Ok(found)
+            })?;
+            for (svrid, bytes) in found {
+                if missing.remove(&svrid) {
+                    self.voices.insert(svrid, bytes);
                 }
             }
         }
@@ -152,29 +165,35 @@ fn load_md5_map(
     key_cache: &mut DerivedKeyCache,
     md5_to_room: &mut HashMap<String, String>,
 ) {
-    let Ok(conn) = open_decrypted_db_ro(db_path, raw_key, key_cache) else {
-        return;
-    };
-    for &(tbl, col) in tables_and_cols {
-        if !table_exists(&conn, tbl).unwrap_or(false)
-            || !column_exists(&conn, tbl, col).unwrap_or(false)
-        {
-            continue;
-        }
-        if let Ok(mut stmt) = conn.prepare(&format!(
-            "SELECT \"{col}\" FROM \"{tbl}\" WHERE \"{col}\" IS NOT NULL"
-        )) {
-            if let Ok(mut rows) = stmt.query([]) {
-                while let Ok(Some(r)) = rows.next() {
-                    if let Ok(name) = r.get::<_, String>(0) {
-                        if !name.is_empty() {
-                            md5_to_room.insert(md5_hex(&name), name);
-                        }
+    let db_label = db_path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    let Ok(loaded) = with_db_read_retry(&db_label, || {
+        let conn = open_decrypted_db_ro(db_path, raw_key, key_cache)?;
+        let mut local = HashMap::new();
+        for &(tbl, col) in tables_and_cols {
+            if !table_exists(&conn, tbl)? || !column_exists(&conn, tbl, col)? {
+                continue;
+            }
+            let mut stmt = conn.prepare(&format!(
+                "SELECT \"{col}\" FROM \"{tbl}\" WHERE \"{col}\" IS NOT NULL"
+            ))?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                if let Ok(name) = r.get::<_, String>(0) {
+                    if !name.is_empty() {
+                        local.insert(md5_hex(&name), name);
                     }
                 }
             }
         }
-    }
+        Ok(local)
+    }) else {
+        return;
+    };
+    md5_to_room.extend(loaded);
 }
 
 pub struct ExtractOutput {
@@ -281,8 +300,15 @@ impl<'a> LazyMediaIndex<'a> {
             return Ok(());
         }
         self.stats.hardlink_loads += 1;
-        let conn = open_decrypted_db_ro(&self.hardlink_db, self.raw_key, key_cache)?;
-        load_hardlinks(&conn, self.wechat_dir, &mut self.hardlink_map)?;
+        let loaded = with_db_read_retry("hardlink.db", || {
+            let conn = open_decrypted_db_ro(&self.hardlink_db, self.raw_key, key_cache)?;
+            let mut local_map = HashMap::new();
+            load_hardlinks(&conn, self.wechat_dir, &mut local_map)?;
+            Ok(local_map)
+        })?;
+        for (k, paths) in loaded {
+            self.hardlink_map.entry(k).or_default().extend(paths);
+        }
         self.hardlinks_loaded = true;
         Ok(())
     }
@@ -536,8 +562,15 @@ pub(super) fn extract_incremental_inner_with_progress(
     // 0. Avatars from head_image.db (2,200+ contact/group avatars, ~12 MB total) — decrypted in RAM.
     let mut avatars_by_user: HashMap<String, String> = HashMap::new();
     if run_head_img {
-        let conn = open_decrypted_db_ro(&head_img_db, raw_key, key_cache)?;
-        extract_head_images(&conn, &mut avatars_by_user, &mut out.staged_blobs)?;
+        let (local_avatars, local_blobs) = with_db_read_retry("head_image.db", || {
+            let conn = open_decrypted_db_ro(&head_img_db, raw_key, key_cache)?;
+            let mut local_avatars = HashMap::new();
+            let mut local_blobs = HashMap::new();
+            extract_head_images(&conn, &mut local_avatars, &mut local_blobs)?;
+            Ok((local_avatars, local_blobs))
+        })?;
+        avatars_by_user.extend(local_avatars);
+        out.staged_blobs.extend(local_blobs);
         if let Some(st) = head_img_stamp {
             state.shard_stamps.insert("head_image.db".into(), st);
         }
@@ -551,14 +584,23 @@ pub(super) fn extract_incremental_inner_with_progress(
     let mut label_names: HashMap<String, String> = HashMap::new();
     if contact_db.exists() {
         if run_contact {
-            let conn = open_decrypted_db_ro(&contact_db, raw_key, key_cache)?;
-            extract_contacts(
-                &conn,
-                &avatars_by_user,
-                &mut md5_to_room,
-                &mut label_names,
-                &mut out.records,
-            )?;
+            let (local_md5, local_labels, local_records) = with_db_read_retry("contact.db", || {
+                let conn = open_decrypted_db_ro(&contact_db, raw_key, key_cache)?;
+                let mut local_md5 = HashMap::new();
+                let mut local_labels = HashMap::new();
+                let mut local_records = Vec::new();
+                extract_contacts(
+                    &conn,
+                    &avatars_by_user,
+                    &mut local_md5,
+                    &mut local_labels,
+                    &mut local_records,
+                )?;
+                Ok((local_md5, local_labels, local_records))
+            })?;
+            md5_to_room.extend(local_md5);
+            label_names.extend(local_labels);
+            out.records.extend(local_records);
             if let Some(st) = contact_stamp {
                 state.shard_stamps.insert("contact.db".into(), st);
             }
@@ -578,9 +620,16 @@ pub(super) fn extract_incremental_inner_with_progress(
     let mut deferred_session_stamp: Option<ShardStamp> = None;
     if session_db.exists() {
         if run_session {
-            let conn = open_decrypted_db_ro(&session_db, raw_key, key_cache)?;
             let before_len = out.records.len();
-            extract_sessions(&conn, &mut md5_to_room, &mut out.records)?;
+            let (local_md5, local_records) = with_db_read_retry("session.db", || {
+                let conn = open_decrypted_db_ro(&session_db, raw_key, key_cache)?;
+                let mut local_md5 = HashMap::new();
+                let mut local_records = Vec::new();
+                extract_sessions(&conn, &mut local_md5, &mut local_records)?;
+                Ok((local_md5, local_records))
+            })?;
+            md5_to_room.extend(local_md5);
+            out.records.extend(local_records);
             if let Some(st) = session_stamp {
                 if out.records.len() > before_len || !state.shard_stamps.contains_key("session.db") {
                     state.shard_stamps.insert("session.db".into(), st);
@@ -609,13 +658,18 @@ pub(super) fn extract_incremental_inner_with_progress(
     let mut emoticon_captions: HashMap<String, String> = HashMap::new();
     if emoticon_db.exists() {
         if run_emoticon {
-            let ok = open_decrypted_db_ro(&emoticon_db, raw_key, key_cache).and_then(|conn| {
-                load_emoticon_captions(&conn, &mut emoticon_captions)?;
-                extract_emoticons(&conn, &emoticon_captions, &mut out.records)?;
-                Ok(())
+            let ok = with_db_read_retry("emoticon.db", || {
+                let conn = open_decrypted_db_ro(&emoticon_db, raw_key, key_cache)?;
+                let mut local_captions = HashMap::new();
+                let mut local_records = Vec::new();
+                load_emoticon_captions(&conn, &mut local_captions)?;
+                extract_emoticons(&conn, &local_captions, &mut local_records)?;
+                Ok((local_captions, local_records))
             });
             match ok {
-                Ok(()) => {
+                Ok((local_captions, local_records)) => {
+                    emoticon_captions.extend(local_captions);
+                    out.records.extend(local_records);
                     if let Some(st) = emoticon_stamp {
                         state.shard_stamps.insert("emoticon.db".into(), st);
                     }
@@ -628,8 +682,13 @@ pub(super) fn extract_incremental_inner_with_progress(
                 rep.advance_extract_unit(out.records.len(), out.staged_blobs.len());
             }
         } else if !changed_shards.is_empty() {
-            if let Ok(conn) = open_decrypted_db_ro(&emoticon_db, raw_key, key_cache) {
-                let _ = load_emoticon_captions(&conn, &mut emoticon_captions);
+            if let Ok(local_captions) = with_db_read_retry("emoticon.db", || {
+                let conn = open_decrypted_db_ro(&emoticon_db, raw_key, key_cache)?;
+                let mut local_captions = HashMap::new();
+                load_emoticon_captions(&conn, &mut local_captions)?;
+                Ok(local_captions)
+            }) {
+                emoticon_captions.extend(local_captions);
             }
         }
     }
@@ -637,13 +696,16 @@ pub(super) fn extract_incremental_inner_with_progress(
     // 1c. Transfers, red envelopes, and friend requests from general.db.
     //     Only advance shard_stamp when decrypt + extract succeed!
     if run_general {
-        let ok = open_decrypted_db_ro(&general_db, raw_key, key_cache).and_then(|conn| {
-            extract_transfers(&conn, &mut out.records)?;
-            extract_friend_requests(&conn, &label_names, &mut out.records)?;
-            Ok(())
+        let ok = with_db_read_retry("general.db", || {
+            let conn = open_decrypted_db_ro(&general_db, raw_key, key_cache)?;
+            let mut local_records = Vec::new();
+            extract_transfers(&conn, &mut local_records)?;
+            extract_friend_requests(&conn, &label_names, &mut local_records)?;
+            Ok(local_records)
         });
         match ok {
-            Ok(()) => {
+            Ok(local_records) => {
+                out.records.extend(local_records);
                 if let Some(st) = general_stamp {
                     state.shard_stamps.insert("general.db".into(), st);
                 }
@@ -658,25 +720,45 @@ pub(super) fn extract_incremental_inner_with_progress(
     }
 
     // 1d. Moments & Moment interaction notifications from sns/sns.db + on-demand cache/*/Sns media.
+    //     Phase 1 reads all SQLite rows and closes `sns.db` immediately; Phase 2 scans and decodes
+    //     `cache/*/Sns` media without holding the VFS connection open.
     if run_sns {
-        let conn = open_decrypted_db_ro(&sns_db, raw_key, key_cache)?;
-        let sns_xor = media_index.xor_tail();
+        let (moments_batch, notif_res) = with_db_read_retry("sns.db", || {
+            let conn = open_decrypted_db_ro(&sns_db, raw_key, key_cache)?;
+            let moments_batch = crate::wechat::sns::read_moments_from_conn(
+                &conn,
+                state.sns_last_tid.as_deref(),
+                since_ts,
+            )?;
+            let mut notif_id = state.sns_last_notif_local_id;
+            let mut notif_records = Vec::new();
+            let notif_res = extract_moment_notifications(
+                &conn,
+                &mut notif_id,
+                since_ts,
+                &mut notif_records,
+            )
+            .map(|()| (notif_id, notif_records));
+            Ok((moments_batch, notif_res))
+        })?;
+        let sns_xor = if moments_batch.has_media() {
+            media_index.xor_tail()
+        } else {
+            media_index.cached_xor_tail()
+        };
         let mut sns_cache = crate::wechat::sns::SnsMediaCache::index(wechat_dir, v2_key, sns_xor);
-        let _ = crate::wechat::sns::extract_moments_from_conn(
-            &conn,
+        let _ = crate::wechat::sns::resolve_and_emit_moments(
+            moments_batch,
             &mut sns_cache,
             &mut state.sns_last_tid,
             since_ts,
             &mut out.records,
             &mut out.staged_blobs,
-        )?;
-        match extract_moment_notifications(
-            &conn,
-            &mut state.sns_last_notif_local_id,
-            since_ts,
-            &mut out.records,
-        ) {
-            Ok(()) => {
+        );
+        match notif_res {
+            Ok((notif_id, notif_records)) => {
+                out.records.extend(notif_records);
+                state.sns_last_notif_local_id = notif_id;
                 if let Some(st) = sns_stamp {
                     state.shard_stamps.insert("sns.db".into(), st);
                 }
@@ -695,10 +777,15 @@ pub(super) fn extract_incremental_inner_with_progress(
     // 1e. Group Solitaires from solitaire/solitaire.db.
     //     Only advance shard_stamp when decrypt + extract succeed!
     if run_solitaire {
-        let ok = open_decrypted_db_ro(&solitaire_db, raw_key, key_cache)
-            .and_then(|conn| extract_solitaires(&conn, &md5_to_room, &mut out.records));
+        let ok = with_db_read_retry("solitaire.db", || {
+            let conn = open_decrypted_db_ro(&solitaire_db, raw_key, key_cache)?;
+            let mut local_records = Vec::new();
+            extract_solitaires(&conn, &md5_to_room, &mut local_records)?;
+            Ok(local_records)
+        });
         match ok {
-            Ok(()) => {
+            Ok(local_records) => {
+                out.records.extend(local_records);
                 if let Some(st) = solitaire_stamp {
                     state.shard_stamps.insert("solitaire.db".into(), st);
                 }
@@ -737,106 +824,101 @@ pub(super) fn extract_incremental_inner_with_progress(
 
     // 4. Scan changed message_*.db and biz_message_*.db shards incrementally via the read-only
     //    SQLCipher VFS (`WHERE local_id > ?` O(log N) B-tree seek, ~1 MiB RAM, ZERO temp files!).
-    const MAX_SHARD_READ_RETRIES: usize = 3;
-    const SHARD_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
-
+    //    Phase 1 reads incremental rows for all tables and drops the VFS connection immediately;
+    //    Phase 2 normalizes rows and decodes media/voices/hardlinks without holding the shard open.
     for (shard_path, shard_name, stamp) in changed_shards {
         out.shards_scanned += 1;
 
-        let mut attempt = 0usize;
-        loop {
-            let mut shard_out = ExtractOutput {
-                records: Vec::new(),
-                staged_blobs: HashMap::new(),
-                shards_scanned: 0,
-                shards_skipped: 0,
-            };
-            let mut shard_cursors: Vec<(String, TableCursor)> = Vec::new();
-            let mut shard_pending: Vec<PendingUpgrade> = Vec::new();
+        let (shard_md5, id_to_name, scanned_tables) = with_db_read_retry(&shard_name, || {
+            let conn = open_decrypted_db_ro(&shard_path, raw_key, voice_store.key_cache)?;
 
-            let scan_res: Result<bool> = (|| {
-                let conn = open_decrypted_db_ro(&shard_path, raw_key, voice_store.key_cache)?;
+            // Load Name2Id inside shard for both md5(user_name) -> room_id and rowid -> real_sender.
+            let mut shard_md5 = HashMap::new();
+            let id_to_name = populate_name2id(&conn, &mut shard_md5);
 
-                // Load Name2Id inside shard for both md5(user_name) -> room_id and rowid -> real_sender.
-                let id_to_name = populate_name2id(&conn, &mut md5_to_room);
-
-                let mut tables = Vec::new();
-                {
-                    let mut stmt = conn.prepare(
-                        "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'Msg\\_%' ESCAPE '\\' ORDER BY name",
-                    )?;
-                    let mut rows = stmt.query([])?;
-                    while let Some(r) = rows.next()? {
-                        tables.push(r.get::<_, String>(0)?);
-                    }
+            let mut tables = Vec::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'Msg\\_%' ESCAPE '\\' ORDER BY name",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    tables.push(r.get::<_, String>(0)?);
                 }
-                let mut shard_had_deferred = false;
-                for tbl in tables {
-                    verify_msg_table_schema(&conn, &tbl)?;
-                    let room_id = resolve_room_id(&tbl, &md5_to_room);
-                    let is_biz = shard_name.starts_with("biz_message_");
-                    let cursor_key = format!("{shard_name}:{tbl}");
-                    let cur = state.cursors.get(&cursor_key).cloned().unwrap_or_default();
-
-                    let (new_cur, table_had_deferred) = extract_msg_table(
-                        &conn,
-                        &shard_name,
-                        &tbl,
-                        &room_id,
-                        wxid,
-                        &id_to_name,
-                        is_biz,
-                        &state.source_batch,
-                        &cur,
-                        since_ts,
-                        now_secs,
-                        now_ms,
-                        &mut voice_store,
-                        &mut media_index,
-                        &emoticon_captions,
-                        v2_key,
-                        &mut shard_pending,
-                        &mut shard_out,
-                    )?;
-                    if table_had_deferred {
-                        shard_had_deferred = true;
-                    }
-                    if new_cur != cur {
-                        shard_cursors.push((cursor_key, new_cur));
-                    }
-                }
-                Ok(shard_had_deferred)
-            })();
-
-            match scan_res {
-                Ok(shard_had_deferred) => {
-                    out.records.extend(shard_out.records);
-                    out.staged_blobs.extend(shard_out.staged_blobs);
-                    for (k, c) in shard_cursors {
-                        state.cursors.insert(k, c);
-                    }
-                    for p in shard_pending {
-                        upsert_pending_upgrade(&mut state.pending_upgrades, p);
-                    }
-                    // Only save shard_stamp if no recent `server_id <= 0` row was deferred for 60s;
-                    // otherwise keep stamp old so the next tick revisits the shard and captures the
-                    // deferred row.
-                    if !shard_had_deferred {
-                        state.shard_stamps.insert(shard_name, stamp);
-                    }
-                    if let Some(rep) = progress {
-                        rep.advance_extract_unit(out.records.len(), out.staged_blobs.len());
-                    }
-                    break;
-                }
-                Err(err)
-                    if attempt < MAX_SHARD_READ_RETRIES && is_transient_shard_read_error(&err) =>
-                {
-                    attempt += 1;
-                    std::thread::sleep(SHARD_RETRY_BACKOFF);
-                }
-                Err(err) => return Err(err),
             }
+            let mut scanned_tables = Vec::new();
+            for tbl in tables {
+                verify_msg_table_schema(&conn, &tbl)?;
+                let cursor_key = format!("{shard_name}:{tbl}");
+                let cur = state.cursors.get(&cursor_key).cloned().unwrap_or_default();
+                let (effective_max_local_id, raw_rows) =
+                    read_msg_table_rows(&conn, &tbl, &cur, since_ts, now_secs)?;
+                if !raw_rows.is_empty() || effective_max_local_id != cur.max_local_id {
+                    scanned_tables.push((tbl, cursor_key, cur, effective_max_local_id, raw_rows));
+                }
+            }
+            Ok((shard_md5, id_to_name, scanned_tables))
+        })?;
+
+        md5_to_room.extend(shard_md5);
+
+        let is_biz = shard_name.starts_with("biz_message_");
+        let mut shard_out = ExtractOutput {
+            records: Vec::new(),
+            staged_blobs: HashMap::new(),
+            shards_scanned: 0,
+            shards_skipped: 0,
+        };
+        let mut shard_cursors: Vec<(String, TableCursor)> = Vec::new();
+        let mut shard_pending: Vec<PendingUpgrade> = Vec::new();
+        let mut shard_had_deferred = false;
+
+        for (tbl, cursor_key, cur, effective_max_local_id, raw_rows) in scanned_tables {
+            let room_id = resolve_room_id(&tbl, &md5_to_room);
+            let (new_cur, table_had_deferred) = process_msg_rows(
+                raw_rows,
+                &shard_name,
+                &tbl,
+                &room_id,
+                wxid,
+                &id_to_name,
+                is_biz,
+                &state.source_batch,
+                &cur,
+                effective_max_local_id,
+                now_secs,
+                now_ms,
+                &mut voice_store,
+                &mut media_index,
+                &emoticon_captions,
+                v2_key,
+                &mut shard_pending,
+                &mut shard_out,
+            )?;
+            if table_had_deferred {
+                shard_had_deferred = true;
+            }
+            if new_cur != cur {
+                shard_cursors.push((cursor_key, new_cur));
+            }
+        }
+
+        out.records.extend(shard_out.records);
+        out.staged_blobs.extend(shard_out.staged_blobs);
+        for (k, c) in shard_cursors {
+            state.cursors.insert(k, c);
+        }
+        for p in shard_pending {
+            upsert_pending_upgrade(&mut state.pending_upgrades, p);
+        }
+        // Only save shard_stamp if no recent `server_id <= 0` row was deferred for 60s;
+        // otherwise keep stamp old so the next tick revisits the shard and captures the
+        // deferred row.
+        if !shard_had_deferred {
+            state.shard_stamps.insert(shard_name, stamp);
+        }
+        if let Some(rep) = progress {
+            rep.advance_extract_unit(out.records.len(), out.staged_blobs.len());
         }
     }
 
@@ -870,15 +952,41 @@ pub(super) fn extract_incremental_inner_with_progress(
     Ok((out, media_index.stats))
 }
 
-fn is_transient_shard_read_error(err: &anyhow::Error) -> bool {
+const DB_READ_RETRY_BACKOFFS: [std::time::Duration; 3] = [
+    std::time::Duration::from_millis(50),
+    std::time::Duration::from_millis(150),
+    std::time::Duration::from_millis(350),
+];
+
+fn with_db_read_retry<T>(db_label: &str, mut op: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err)
+                if attempt < DB_READ_RETRY_BACKOFFS.len() && is_transient_db_read_error(&err) =>
+            {
+                std::thread::sleep(DB_READ_RETRY_BACKOFFS[attempt]);
+                attempt += 1;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to read {db_label}"));
+            }
+        }
+    }
+}
+
+fn is_transient_db_read_error(err: &anyhow::Error) -> bool {
     for cause in err.chain() {
         if let Some(rusqlite::Error::SqliteFailure(ffi_err, _)) =
             cause.downcast_ref::<rusqlite::Error>()
         {
-            if matches!(
-                ffi_err.extended_code,
-                rusqlite::ffi::SQLITE_IOERR_READ | rusqlite::ffi::SQLITE_IOERR_SHORT_READ
-            ) {
+            if ffi_err.code == rusqlite::ErrorCode::DatabaseCorrupt
+                || matches!(
+                    ffi_err.extended_code,
+                    rusqlite::ffi::SQLITE_IOERR_READ | rusqlite::ffi::SQLITE_IOERR_SHORT_READ
+                )
+            {
                 return true;
             }
         }
@@ -888,7 +996,8 @@ fn is_transient_shard_read_error(err: &anyhow::Error) -> bool {
             }
         }
     }
-    err.to_string().contains("WAL header checksum mismatch")
+    let full = format!("{err:#}");
+    full.contains("WAL header checksum mismatch") || full.contains("database file changed")
 }
 
 pub(super) fn resolve_xor_tail_cached(wechat_dir: &Path, state: &mut CollectorState) -> Option<u8> {

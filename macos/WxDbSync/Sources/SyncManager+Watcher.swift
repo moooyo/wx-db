@@ -261,8 +261,9 @@ extension SyncManager {
         if realtimeError != combinedError {
             realtimeError = combinedError
             if let err = combinedError {
-                recordRemoteFailureTimestamp(err)
-            } else if remoteError == nil && phaseErrorText == nil {
+                let isSpoolErr = st.catchup_error == nil && st.spool.last_error != nil
+                recordRemoteFailureTimestamp(err, assumeRemote: isSpoolErr)
+            } else if detectedOfflineReason == nil {
                 offlineSince = nil
             }
         }
@@ -288,7 +289,7 @@ extension SyncManager {
 
         if st.type == "flush", let fl = st.flush {
             if let err = fl.error {
-                recordRemoteFailureTimestamp(err)
+                recordRemoteFailureTimestamp(err, assumeRemote: true)
                 if fl.spilled_to_disk {
                     lastSpillDate = Date()
                     appendLog("写入硬盘队列：\(err)", level: .warn, module: "spool")
@@ -314,7 +315,8 @@ extension SyncManager {
         }
     }
 
-    private func recordRemoteFailureTimestamp(_ err: String) {
+    private func recordRemoteFailureTimestamp(_ err: String, assumeRemote: Bool = false) {
+        guard assumeRemote || Self.isRemoteConnectivityOrAuthError(err) else { return }
         lastRemoteErrorDate = Date()
         if Self.detectAuthErrorCode(in: err) == nil && offlineSince == nil {
             offlineSince = Date()

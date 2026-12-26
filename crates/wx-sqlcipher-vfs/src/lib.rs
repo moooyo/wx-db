@@ -367,8 +367,32 @@ pub fn scan_committed_wal(wal: &mut File, page_size: usize) -> Result<Option<Com
     }))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DbFileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn db_file_stamp(file: &File) -> Result<DbFileStamp> {
+    let meta = file.metadata()?;
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    Ok(DbFileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        ino,
+    })
+}
+
 struct OpenSpec {
     db_file: File,
+    db_stamp: DbFileStamp,
     wal_file: Option<File>,
     /// Map of 0-based `page_num` -> byte offset of the `page_size`-byte page inside `wal_file`.
     wal_page_offsets: HashMap<u32, u64>,
@@ -381,6 +405,7 @@ struct OpenSpec {
 
 struct FileState {
     db_file: File,
+    db_stamp: DbFileStamp,
     wal_file: Option<File>,
     wal_page_offsets: HashMap<u32, u64>,
     wal_salts: Option<([u8; 4], [u8; 4])>,
@@ -398,6 +423,7 @@ impl FileState {
         let lru_cap = (MAX_CACHE_BYTES / spec.page_size).clamp(MIN_LRU_PAGES, MAX_LRU_PAGES);
         Self {
             db_file: spec.db_file,
+            db_stamp: spec.db_stamp,
             wal_file: spec.wal_file,
             wal_page_offsets: spec.wal_page_offsets,
             wal_salts: spec.wal_salts,
@@ -408,6 +434,19 @@ impl FileState {
             cache: HashMap::with_capacity(lru_cap.min(64)),
             clock: 0,
         }
+    }
+
+    fn read_main_db_page(&mut self, page_num: u32) -> Result<Vec<u8>> {
+        let mut buf = vec![0u8; self.page_size];
+        let off = (page_num as u64) * (self.page_size as u64);
+        self.db_file.seek(SeekFrom::Start(off))?;
+        self.db_file.read_exact(&mut buf)?;
+        let current_stamp = db_file_stamp(&self.db_file)?;
+        ensure!(
+            current_stamp == self.db_stamp,
+            "database file changed while reading page {page_num} (concurrent checkpoint)"
+        );
+        Ok(buf)
     }
 
     fn read_page(&mut self, page_num: u32) -> Result<&[u8]> {
@@ -444,18 +483,10 @@ impl FileState {
                 frame.truncate(self.page_size);
                 frame
             } else {
-                let mut buf = vec![0u8; self.page_size];
-                let off = (page_num as u64) * (self.page_size as u64);
-                self.db_file.seek(SeekFrom::Start(off))?;
-                self.db_file.read_exact(&mut buf)?;
-                buf
+                self.read_main_db_page(page_num)?
             }
         } else {
-            let mut buf = vec![0u8; self.page_size];
-            let off = (page_num as u64) * (self.page_size as u64);
-            self.db_file.seek(SeekFrom::Start(off))?;
-            self.db_file.read_exact(&mut buf)?;
-            buf
+            self.read_main_db_page(page_num)?
         };
 
         let mut plain = match self.decrypt_page {
@@ -562,12 +593,13 @@ pub fn open_readonly_snapshot(
     mut wal_file: Option<File>,
     decrypt_page: Option<PageDecryptFn>,
 ) -> Result<Connection> {
+    let db_stamp_before = db_file_stamp(&db_file)?;
     let page_size = if decrypt_page.is_some() {
         PAGE_SIZE
     } else {
         read_plaintext_page_size(&mut db_file)?
     };
-    let len = db_file.metadata()?.len();
+    let len = db_stamp_before.len;
     ensure!(
         len >= page_size as u64 && len.is_multiple_of(page_size as u64),
         "invalid database length {len} for page size {page_size}"
@@ -585,8 +617,14 @@ pub fn open_readonly_snapshot(
     } else {
         (main_pages, HashMap::new(), None)
     };
+    let db_stamp = db_file_stamp(&db_file)?;
+    ensure!(
+        db_stamp == db_stamp_before,
+        "database file changed during snapshot open (concurrent checkpoint)"
+    );
     open_readonly_with_wal(OpenSpec {
         db_file,
+        db_stamp,
         wal_file,
         wal_page_offsets,
         wal_salts,
@@ -1031,8 +1069,11 @@ mod tests {
                     .into_iter()
                     .map(|(pgno, (frame, ()))| (pgno - 1, wal_page_offset(frame, page_size))),
             );
+            let db_file = File::open(&db_path)?;
+            let db_stamp = db_file_stamp(&db_file)?;
             let reader = open_readonly_with_wal(OpenSpec {
-                db_file: File::open(&db_path)?,
+                db_file,
+                db_stamp,
                 wal_file: Some(File::open(&wal_path)?),
                 wal_page_offsets: offsets.clone(),
                 wal_salts,
@@ -1112,6 +1153,55 @@ mod tests {
             let err = ro
                 .query_row("SELECT v FROM kv WHERE k = 2", [], |r| r.get::<_, String>(0))
                 .expect_err("overwritten WAL frame salt must fail with SQLITE_IOERR_READ");
+            match err {
+                rusqlite::Error::SqliteFailure(ffi_err, _) => {
+                    assert_eq!(ffi_err.extended_code, ffi::SQLITE_IOERR_READ);
+                }
+                other => bail!("expected SqliteFailure(SQLITE_IOERR_READ), got {other:?}"),
+            }
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn main_db_concurrent_checkpoint_returns_ioerr_read() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "wx_vfs_db_checkpoint_{}",
+            NEXT_VIRTUAL_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let db_path = dir.join("sample.db");
+        let wal_path = dir.join("sample.db-wal");
+
+        let res: Result<()> = (|| {
+            let writer = Connection::open(&db_path)?;
+            writer.execute_batch(
+                "PRAGMA page_size = 4096;
+                 PRAGMA journal_mode = WAL;
+                 PRAGMA wal_autocheckpoint = 0;
+                 CREATE TABLE kv(k INTEGER PRIMARY KEY, v TEXT);
+                 INSERT INTO kv VALUES (1, 'base');",
+            )?;
+            writer.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+
+            let ro =
+                open_readonly_snapshot(File::open(&db_path)?, Some(File::open(&wal_path)?), None)?;
+            // Prime only sqlite_master (page 0); table `kv`'s data page remains uncached in main .db.
+            let _: i64 =
+                ro.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
+
+            // Wait past coarse filesystem mtime ticks (e.g. Linux ext4 1-4ms jiffies), then run an
+            // in-place PASSIVE checkpoint that mutates the main .db file without changing WAL salts.
+            std::thread::sleep(Duration::from_millis(25));
+            writer.execute("UPDATE kv SET v = 'checkpointed' WHERE k = 1", [])?;
+            writer.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;
+
+            let err = ro
+                .query_row("SELECT v FROM kv WHERE k = 1", [], |r| r.get::<_, String>(0))
+                .expect_err("concurrent main .db checkpoint must fail with SQLITE_IOERR_READ");
             match err {
                 rusqlite::Error::SqliteFailure(ffi_err, _) => {
                     assert_eq!(ffi_err.extended_code, ffi::SQLITE_IOERR_READ);
