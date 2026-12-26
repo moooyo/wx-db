@@ -34,6 +34,7 @@ pub use wx_protocol::sync_wire::{
 };
 
 use crate::wechat::{
+    progress::SyncProgressReporter,
     realtime::{RealtimeEvent, RealtimeEventKind},
     try_lock_deliver,
 };
@@ -139,6 +140,7 @@ pub struct DeliveryResult {
 pub async fn execute_delivery_async(
     transport: &HttpSyncTransport,
     delivery: &PendingDelivery,
+    disk_progress: Option<SyncProgressReporter>,
 ) -> DeliveryResult {
     let mut res = DeliveryResult {
         disk_batches_delivered: 0,
@@ -148,7 +150,8 @@ pub async fn execute_delivery_async(
     };
 
     if delivery.drain_disk {
-        match transport.deliver_disk_spool_async(&delivery.spool_dir).await {
+        let disk_tx = transport.clone().with_progress(disk_progress);
+        match disk_tx.deliver_disk_spool_async(&delivery.spool_dir).await {
             Ok(n) => res.disk_batches_delivered = n,
             Err(e) => {
                 res.disk_error = Some(e.to_string());
@@ -655,6 +658,7 @@ pub struct HttpSyncTransport {
     no_index: bool,
     chunked_threshold: u64,
     chunk_size: usize,
+    progress: Option<SyncProgressReporter>,
 }
 
 impl HttpSyncTransport {
@@ -674,6 +678,7 @@ impl HttpSyncTransport {
             no_index: false,
             chunked_threshold: CHUNKED_UPLOAD_THRESHOLD_BYTES,
             chunk_size: UPLOAD_CHUNK_BYTES,
+            progress: None,
         })
     }
 
@@ -686,6 +691,15 @@ impl HttpSyncTransport {
         self.chunked_threshold = threshold.max(1);
         self.chunk_size = chunk_size.max(1024);
         self
+    }
+
+    pub fn with_progress(mut self, progress: Option<SyncProgressReporter>) -> Self {
+        self.progress = progress;
+        self
+    }
+
+    pub fn progress(&self) -> Option<&SyncProgressReporter> {
+        self.progress.as_ref()
     }
 
     fn run_async<F, T>(&self, fut: F) -> Result<T>
@@ -959,6 +973,9 @@ impl HttpSyncTransport {
     ) -> Result<()> {
         let init = self.init_chunked_upload_async(sha256, total_bytes).await?;
         if init.status == "complete" {
+            if let Some(ref rep) = self.progress {
+                rep.finish_media_item(total_bytes);
+            }
             return Ok(());
         }
         let chunk_sz = init
@@ -966,6 +983,12 @@ impl HttpSyncTransport {
             .map(|s| s.min(self.chunk_size).max(1024))
             .unwrap_or(self.chunk_size);
         let mut offset = init.offset;
+        let mut reported_bytes = offset.min(total_bytes);
+        if reported_bytes > 0 {
+            if let Some(ref rep) = self.progress {
+                rep.add_media_bytes(reported_bytes);
+            }
+        }
         let mut conflicts = 0u8;
         let mut buf = vec![0u8; chunk_sz];
         while offset < total_bytes {
@@ -979,6 +1002,13 @@ impl HttpSyncTransport {
                 Ok(new_offset) => {
                     offset = new_offset;
                     conflicts = 0;
+                    let clamped = new_offset.min(total_bytes);
+                    if clamped > reported_bytes {
+                        if let Some(ref rep) = self.progress {
+                            rep.add_media_bytes(clamped - reported_bytes);
+                        }
+                        reported_bytes = clamped;
+                    }
                 }
                 Err(expected) => {
                     conflicts += 1;
@@ -990,7 +1020,11 @@ impl HttpSyncTransport {
                 }
             }
         }
-        self.complete_chunked_upload_async(sha256).await
+        self.complete_chunked_upload_async(sha256).await?;
+        if let Some(ref rep) = self.progress {
+            rep.finish_media_item(total_bytes.saturating_sub(reported_bytes));
+        }
+        Ok(())
     }
 
     async fn upload_blob_chunked_bytes_async(&self, sha256: &str, data: &[u8]) -> Result<()> {
@@ -1110,8 +1144,22 @@ impl HttpSyncTransport {
         if staged_files.is_empty() {
             return Ok((0, Vec::new()));
         }
+        if let Some(ref rep) = self.progress {
+            rep.begin_media_dedup(staged_files.len());
+        }
         let all_shas: Vec<String> = staged_files.iter().map(|(s, _, _)| s.clone()).collect();
         let missing = self.check_missing_blobs_async(&all_shas).await?;
+        let mut missing_count = 0usize;
+        let mut missing_bytes = 0u64;
+        for (sha, _, size) in &staged_files {
+            if missing.contains(sha) {
+                missing_count += 1;
+                missing_bytes = missing_bytes.saturating_add(*size);
+            }
+        }
+        if let Some(ref rep) = self.progress {
+            rep.set_media_plan(missing_count, missing_bytes);
+        }
         let mut uploaded = 0usize;
         for (sha, path, size) in &staged_files {
             if !missing.contains(sha) {
@@ -1121,6 +1169,9 @@ impl HttpSyncTransport {
                 self.upload_blob_chunked_file_async(sha, path, *size).await?;
             } else {
                 self.upload_blob_put_file_async(sha, path, *size).await?;
+                if let Some(ref rep) = self.progress {
+                    rep.finish_media_item(*size);
+                }
             }
             uploaded += 1;
         }
@@ -1153,34 +1204,56 @@ impl HttpSyncTransport {
         records_json: &[Vec<u8>],
     ) -> Result<()> {
         let mut inline_blobs: Vec<(&str, &[u8])> = Vec::new();
+        let mut inline_bytes = 0u64;
         if !blobs.is_empty() {
+            if let Some(ref rep) = self.progress {
+                rep.begin_media_dedup(blobs.len());
+            }
             let all_shas: Vec<String> = blobs.keys().cloned().collect();
             let missing = self.check_missing_blobs_async(&all_shas).await?;
 
+            let mut large_missing: Vec<(&str, &[u8])> = Vec::new();
             let mut small_missing: Vec<(&str, &[u8])> = Vec::new();
             let mut small_total = 0usize;
+            let mut missing_bytes = 0u64;
             for sha in &missing {
                 let Some((key, bytes)) = blobs.get_key_value(sha) else {
                     continue;
                 };
+                missing_bytes = missing_bytes.saturating_add(bytes.len() as u64);
                 if (bytes.len() as u64) > self.chunked_threshold {
-                    self.upload_blob_chunked_bytes_async(key, bytes).await?;
+                    large_missing.push((key.as_str(), bytes.as_slice()));
                 } else {
                     small_total = small_total.saturating_add(bytes.len());
                     small_missing.push((key.as_str(), bytes.as_slice()));
                 }
             }
+            let missing_count = large_missing.len() + small_missing.len();
+            if let Some(ref rep) = self.progress {
+                rep.set_media_plan(missing_count, missing_bytes);
+            }
+
+            for (sha, bytes) in large_missing {
+                self.upload_blob_chunked_bytes_async(sha, bytes).await?;
+            }
 
             if small_total <= INLINE_STREAM_MAX_BLOB_BYTES {
                 inline_blobs = small_missing;
+                inline_bytes = small_total as u64;
             } else {
                 for (sha, bytes) in small_missing {
                     self.upload_blob_put_bytes_async(sha, bytes.to_vec()).await?;
+                    if let Some(ref rep) = self.progress {
+                        rep.finish_media_item(bytes.len() as u64);
+                    }
                 }
             }
         }
 
         if !inline_blobs.is_empty() || !records_json.is_empty() {
+            if let Some(ref rep) = self.progress {
+                rep.begin_ack(inline_blobs.len(), inline_bytes);
+            }
             self.post_ingest_stream_refs_async(&inline_blobs, records_json)
                 .await?;
         }
@@ -1207,7 +1280,15 @@ impl HttpSyncTransport {
             return Ok(0);
         }
 
+        if let Some(ref rep) = self.progress {
+            rep.begin_backfill(batches.len());
+        }
+
         let (_, synced_blobs) = self.upload_staged_dir_tracked_async(&staged_dir).await?;
+
+        if let Some(ref rep) = self.progress {
+            rep.begin_batches(batches.len());
+        }
 
         let mut delivered = 0usize;
         for batch in &batches {
@@ -1218,6 +1299,13 @@ impl HttpSyncTransport {
                 Err(e) => return Err(e.into()),
             }
             delivered += 1;
+            if let Some(ref rep) = self.progress {
+                rep.advance_batch();
+            }
+        }
+
+        if let Some(ref rep) = self.progress {
+            rep.begin_ack(0, 0);
         }
 
         // Remove only the exact staged blob files verified present on the server so any blob
@@ -1737,6 +1825,156 @@ mod tests {
         assert_eq!(outcome.mem_records_delivered, 1);
         assert_eq!(transport.log, vec!["disk:1", "mem:1"]);
         assert!(!spool.stats().has_disk_spillover);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_transport_emits_real_backfill_and_chunked_media_progress() -> Result<()> {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        use crate::wechat::progress::{SyncProgress, SyncProgressMode, SyncStage};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+
+        let srv = tokio::spawn(async move {
+            let mut offsets: HashMap<String, u64> = HashMap::new();
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end;
+                loop {
+                    let n = match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let header_str = String::from_utf8_lossy(&req_buf[..header_end]).to_string();
+                let first_line = header_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let content_len: usize = header_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while req_buf.len() < header_end + content_len {
+                    let n = match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    req_buf.extend_from_slice(&tmp[..n]);
+                }
+                let body = &req_buf[header_end..req_buf.len().min(header_end + content_len)];
+
+                let resp_body = if method == "POST" && path == "/api/sync/blobs/missing" {
+                    let req_json: serde_json::Value =
+                        serde_json::from_slice(body).unwrap_or_default();
+                    let shas = req_json["sha256"].clone();
+                    serde_json::json!({ "missing": shas }).to_string()
+                } else if method == "POST" && path == "/api/sync/uploads" {
+                    let req_json: serde_json::Value =
+                        serde_json::from_slice(body).unwrap_or_default();
+                    let sha = req_json["sha256"].as_str().unwrap_or("").to_string();
+                    offsets.insert(sha, 0);
+                    serde_json::json!({ "status": "open", "offset": 0, "chunk_size": 1024 })
+                        .to_string()
+                } else if method == "PATCH" && path.starts_with("/api/sync/uploads/") {
+                    let sha = path.trim_start_matches("/api/sync/uploads/").to_string();
+                    let entry = offsets.entry(sha).or_insert(0);
+                    *entry += body.len() as u64;
+                    serde_json::json!({ "offset": *entry }).to_string()
+                } else if method == "POST" && path.ends_with("/complete") {
+                    r#"{"ok":true}"#.to_string()
+                } else if method == "POST" && path == "/api/sync/batch" {
+                    r#"{"ok":true}"#.to_string()
+                } else {
+                    serde_json::to_string(&IngestStreamReport {
+                        blobs_received: 0,
+                        records_received: 0,
+                        stats: Default::default(),
+                        indexed: 0,
+                    })
+                    .unwrap()
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let tmp = tempfile::tempdir()?;
+        let spool_dir = tmp.path().join("spool");
+        let staged_dir = spool_dir.join("staged");
+        let outbox_dir = spool_dir.join("outbox");
+        fs::create_dir_all(&staged_dir)?;
+        fs::create_dir_all(&outbox_dir)?;
+
+        // Stage one chunked blob (2500 bytes, threshold 2000, chunk 1024 -> 3 PATCH chunks) and
+        // two disk outbox JSONL batches.
+        let big_blob = vec![0xABu8; 2500];
+        let big_sha = sha256_bytes(&big_blob);
+        stage_blob_atomic(&staged_dir, &big_sha, &big_blob)?;
+        fs::write(outbox_dir.join("batch-0001.jsonl"), b"{}\n")?;
+        fs::write(outbox_dir.join("batch-0002.jsonl"), b"{}\n")?;
+
+        let events: Arc<Mutex<Vec<SyncProgress>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let reporter = SyncProgressReporter::with_min_interval(Duration::ZERO, move |p| {
+            events_cb.lock().unwrap().push(p);
+        });
+        let tx = HttpSyncTransport::new(&format!("http://{addr}"), "tok")?
+            .with_chunk_config(2000, 1024)
+            .with_progress(Some(reporter));
+
+        let delivered = tx.deliver_disk_spool_async(&spool_dir).await?;
+        assert_eq!(delivered, 2);
+
+        let recorded = events.lock().unwrap().clone();
+        assert!(recorded.iter().all(|e| e.mode == SyncProgressMode::Backfill));
+        let stages: Vec<SyncStage> = recorded.iter().map(|e| e.stage).collect();
+        assert_eq!(stages.first(), Some(&SyncStage::Cursor));
+        assert_eq!(stages.last(), Some(&SyncStage::Ack));
+        let first_media = stages.iter().position(|s| *s == SyncStage::Media).unwrap();
+        let first_batches = stages.iter().position(|s| *s == SyncStage::Batches).unwrap();
+        assert!(
+            first_media < first_batches,
+            "backfill must upload staged media before JSONL batches"
+        );
+        // Verify chunked byte progress increased before item completion.
+        let media_bytes: Vec<u64> = recorded
+            .iter()
+            .filter(|e| e.stage == SyncStage::Media)
+            .map(|e| e.uploaded_media_bytes)
+            .collect();
+        assert!(media_bytes.contains(&1024));
+        assert!(media_bytes.contains(&2048));
+        assert_eq!(media_bytes.last(), Some(&2500));
+        assert_eq!(recorded.last().unwrap().completed_media, 1);
+        assert_eq!(recorded.last().unwrap().total_media, 1);
+        assert_eq!(recorded.last().unwrap().completed_batches, 2);
+        assert_eq!(recorded.last().unwrap().total_batches, 2);
+        for pair in recorded.windows(2) {
+            assert!(pair[1].fraction >= pair[0].fraction);
+        }
+
+        srv.abort();
         Ok(())
     }
 }

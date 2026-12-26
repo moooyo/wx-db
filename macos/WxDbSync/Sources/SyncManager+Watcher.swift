@@ -17,6 +17,7 @@ extension SyncManager {
         lastCatchupSyncMs = 0
         pendingManualSyncEchoes = 0
         manualSyncEchoDeadline = .distantPast
+        watcherBackfillProgress = nil
 
         let previousStop = stoppingWatcherTask
         if let oldHandle {
@@ -93,6 +94,12 @@ extension SyncManager {
                     self.handleWatchStatus(status)
                 }
             },
+            onProgress: { [weak self] update in
+                Task { @MainActor [weak self] in
+                    guard let self, self.watchGeneration == generation else { return }
+                    self.handleSyncProgress(update)
+                }
+            },
             onExited: { [weak self] errorMessage in
                 Task { @MainActor [weak self] in
                     self?.handleWatcherExited(generation: generation, errorMessage: errorMessage)
@@ -164,6 +171,7 @@ extension SyncManager {
         lastCatchupSyncMs = 0
         pendingManualSyncEchoes = 0
         manualSyncEchoDeadline = .distantPast
+        watcherBackfillProgress = nil
 
         if let handle {
             handle.stop(waitForExit: waitForExit)
@@ -182,6 +190,7 @@ extension SyncManager {
         lastCatchupSyncMs = 0
         pendingManualSyncEchoes = 0
         manualSyncEchoDeadline = .distantPast
+        watcherBackfillProgress = nil
         scheduleNextSync()
 
         // HANDOFF §9: Keep global status unchanged during auto-restart; log WARN first, ERROR on consecutive failures.
@@ -203,6 +212,11 @@ extension SyncManager {
     }
 
     func handleWatchStatus(_ st: WatchStatusLine) {
+        if st.type == "flush" || st.type == "catchup" {
+            if watcherBackfillProgress != nil {
+                watcherBackfillProgress = nil
+            }
+        }
         if realtimeMessageShards != st.message_shards { realtimeMessageShards = st.message_shards }
         if realtimeMediaShards != st.media_shards { realtimeMediaShards = st.media_shards }
         if realtimePendingMedia != st.pending_media { realtimePendingMedia = st.pending_media }

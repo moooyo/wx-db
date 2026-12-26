@@ -507,83 +507,189 @@ enum SyncKind: String, Equatable, Sendable {
 
 typealias SyncTrigger = SyncKind
 
-enum SyncStepStage: Int, CaseIterable, Equatable, Sendable {
-    case cursor = 0
-    case extract = 1
-    case media = 2
-    case ack = 3
+enum SyncStepStage: Equatable, Hashable, Sendable {
+    case cursor
+    case extract
+    case media
+    case batches
+    case ack
+
+    static func orderedSteps(isBackfill: Bool) -> [SyncStepStage] {
+        isBackfill
+            ? [.cursor, .media, .batches, .ack]
+            : [.cursor, .extract, .media, .ack]
+    }
 
     func title(isBackfill: Bool) -> String {
         switch self {
         case .cursor: isBackfill ? "连接服务器" : "读取游标"
-        case .extract: isBackfill ? "补传批次" : "提取变更"
+        case .extract: "提取变更"
         case .media: "上传媒体"
+        case .batches: "补传批次"
         case .ack: "送达确认"
         }
     }
+
+    func stepIndex(isBackfill: Bool) -> Int {
+        Self.orderedSteps(isBackfill: isBackfill).firstIndex(of: self) ?? 0
+    }
+}
+
+/// Strongly-typed progress snapshot bridged from the embedded Rust `wx-collector` engine.
+struct CollectorProgressUpdate: Equatable, Sendable {
+    let isBackfill: Bool
+    let stage: SyncStepStage
+    let fraction: Double
+    let trackedTables: Int
+    let completedShards: Int
+    let totalShards: Int
+    let extractedRecords: Int
+    let completedMedia: Int
+    let totalMedia: Int
+    let uploadedMediaBytes: Int64
+    let totalMediaBytes: Int64
+    let completedBatches: Int
+    let totalBatches: Int
 }
 
 struct SyncProgress: Equatable, Sendable {
     let kind: SyncKind
     let startedAt: Date
+    let isBackfillMode: Bool
     let step: SyncStepStage?
     let fraction: Double?
+    let trackedTables: Int
+    let completedShards: Int
+    let totalShards: Int
     let completedRecords: Int
     let totalRecords: Int
     let completedMedia: Int
     let totalMedia: Int
+    let uploadedMediaBytes: Int64
+    let totalMediaBytes: Int64
     let completedBatches: Int
     let totalBatches: Int
 
     init(
         kind: SyncKind,
         startedAt: Date,
+        isBackfillMode: Bool? = nil,
         step: SyncStepStage? = nil,
         fraction: Double? = nil,
+        trackedTables: Int = 0,
+        completedShards: Int = 0,
+        totalShards: Int = 0,
         completedRecords: Int = 0,
         totalRecords: Int = 0,
         completedMedia: Int = 0,
         totalMedia: Int = 0,
+        uploadedMediaBytes: Int64 = 0,
+        totalMediaBytes: Int64 = 0,
         completedBatches: Int = 0,
         totalBatches: Int = 0
     ) {
         self.kind = kind
         self.startedAt = startedAt
+        self.isBackfillMode = isBackfillMode ?? (kind == .backfill)
         self.step = step
         self.fraction = fraction
+        self.trackedTables = trackedTables
+        self.completedShards = completedShards
+        self.totalShards = totalShards
         self.completedRecords = completedRecords
         self.totalRecords = totalRecords
         self.completedMedia = completedMedia
         self.totalMedia = totalMedia
+        self.uploadedMediaBytes = uploadedMediaBytes
+        self.totalMediaBytes = totalMediaBytes
         self.completedBatches = completedBatches
         self.totalBatches = totalBatches
     }
 
-    var isBackfill: Bool { kind == .backfill }
+    var isBackfill: Bool { isBackfillMode }
     var isInitial: Bool { kind == .initial }
+
+    var liveTitle: String {
+        isBackfillMode ? "补传积压数据" : kind.liveTitle
+    }
 
     var percent: Int? {
         guard let fraction else { return nil }
-        return min(99, max(0, Int(floor(fraction * 100))))
+        return min(99, max(0, Int((fraction * 100).rounded())))
     }
 
-    func stepNote(for stage: SyncStepStage, trackedTables: Int) -> String {
-        let currentIndex = step?.rawValue ?? -1
+    func applying(_ update: CollectorProgressUpdate) -> SyncProgress {
+        SyncProgress(
+            kind: kind,
+            startedAt: startedAt,
+            isBackfillMode: update.isBackfill,
+            step: update.stage,
+            fraction: update.fraction,
+            trackedTables: update.trackedTables,
+            completedShards: update.completedShards,
+            totalShards: update.totalShards,
+            completedRecords: update.extractedRecords,
+            totalRecords: 0,
+            completedMedia: update.completedMedia,
+            totalMedia: update.totalMedia,
+            uploadedMediaBytes: update.uploadedMediaBytes,
+            totalMediaBytes: update.totalMediaBytes,
+            completedBatches: update.completedBatches,
+            totalBatches: update.totalBatches
+        )
+    }
+
+    func stepNote(for stage: SyncStepStage, trackedTables fallbackTables: Int) -> String {
+        let currentIndex = step?.stepIndex(isBackfill: isBackfill) ?? -1
+        let stageIndex = stage.stepIndex(isBackfill: isBackfill)
         switch stage {
         case .cursor:
-            return isBackfill ? "已恢复" : "\(trackedTables) 张表"
-        case .extract:
             if isBackfill {
-                return "\(completedBatches) / \(totalBatches) 批"
+                return totalBatches > 0 ? "\(totalBatches) 批待传" : "已连接"
             }
-            return "\(Format.int(completedRecords)) / \(Format.int(totalRecords)) 条"
+            let tables = trackedTables > 0 ? trackedTables : fallbackTables
+            return tables > 0 ? "\(Format.int(tables)) 张表" : "检查分片"
+
+        case .extract:
+            if totalRecords > 0 {
+                return "\(Format.int(completedRecords)) / \(Format.int(totalRecords)) 条"
+            }
+            if totalShards > 0 {
+                if stageIndex < currentIndex {
+                    return "\(Format.int(completedRecords)) 条"
+                }
+                if stageIndex == currentIndex {
+                    if completedRecords > 0 {
+                        return "\(Format.int(completedRecords)) 条 · \(completedShards)/\(totalShards) 分片"
+                    }
+                    return "\(completedShards) / \(totalShards) 分片"
+                }
+                return "\(totalShards) 个分片"
+            }
+            return completedRecords > 0 ? "\(Format.int(completedRecords)) 条" : ""
+
         case .media:
-            if currentIndex > 1 {
+            if stageIndex > currentIndex {
+                return totalMedia > 0 ? "\(Format.int(totalMedia)) 个" : ""
+            }
+            if stageIndex == currentIndex {
+                if totalMedia == 0 {
+                    return "检查去重"
+                }
+                if totalMedia == 1 && totalMediaBytes >= 16 * 1024 * 1024 {
+                    return "\(Format.mbDecimal(uploadedMediaBytes)) / \(Format.mbDecimal(totalMediaBytes)) MB"
+                }
                 return "\(Format.int(completedMedia)) / \(Format.int(totalMedia)) 个"
             }
-            return "\(Format.int(totalMedia)) 个"
+            return totalMedia > 0
+                ? "\(Format.int(completedMedia)) / \(Format.int(totalMedia)) 个"
+                : "无需上传"
+
+        case .batches:
+            return "\(completedBatches) / \(totalBatches) 批"
+
         case .ack:
-            return currentIndex > 2 ? "等待回执" : ""
+            return stageIndex == currentIndex ? "等待回执" : ""
         }
     }
 

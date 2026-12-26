@@ -162,6 +162,7 @@ extension SyncManager {
         isSyncing = true
         syncDoneFlash = false
         retryFailedBanner = false
+        watcherBackfillProgress = nil
         activeSyncTrigger = trigger
         activeSyncStartedAt = started
         activeSyncProgress = SyncProgress(kind: trigger, startedAt: started)
@@ -178,11 +179,19 @@ extension SyncManager {
                 defer { manualSyncEchoDeadline = Date().addingTimeInterval(2.0) }
                 parsedReport = try await watcher.syncNow()
             } else {
-                parsedReport = try await backend.runSyncOnce(config: runConfig) { [weak self] level, module, message in
-                    Task { @MainActor [weak self] in
-                        self?.appendLog(message, level: level, module: module)
+                parsedReport = try await backend.runSyncOnce(
+                    config: runConfig,
+                    onLog: { [weak self] level, module, message in
+                        Task { @MainActor [weak self] in
+                            self?.appendLog(message, level: level, module: module)
+                        }
+                    },
+                    onProgress: { [weak self] update in
+                        Task { @MainActor [weak self] in
+                            self?.handleSyncProgress(update)
+                        }
                     }
-                }
+                )
             }
         } catch {
             errSummary = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -312,10 +312,29 @@ pub fn extract_incremental_with_key_cache(
     since_ts: Option<i64>,
     key_cache: &mut DerivedKeyCache,
 ) -> Result<ExtractOutput> {
-    extract_incremental_inner(wechat_dir, wxid, raw_key, state, since_ts, key_cache)
-        .map(|(out, _)| out)
+    extract_incremental_with_progress(
+        wechat_dir, wxid, raw_key, state, since_ts, key_cache, None,
+    )
 }
 
+/// Same as [`extract_incremental_with_key_cache`], optionally reporting per-shard/DB extraction
+/// progress to an in-memory [`crate::wechat::progress::SyncProgressReporter`].
+pub fn extract_incremental_with_progress(
+    wechat_dir: &Path,
+    wxid: &str,
+    raw_key: &[u8; 32],
+    state: &mut CollectorState,
+    since_ts: Option<i64>,
+    key_cache: &mut DerivedKeyCache,
+    progress: Option<&crate::wechat::progress::SyncProgressReporter>,
+) -> Result<ExtractOutput> {
+    extract_incremental_inner_with_progress(
+        wechat_dir, wxid, raw_key, state, since_ts, key_cache, progress,
+    )
+    .map(|(out, _)| out)
+}
+
+#[cfg(test)]
 pub(super) fn extract_incremental_inner(
     wechat_dir: &Path,
     wxid: &str,
@@ -323,6 +342,20 @@ pub(super) fn extract_incremental_inner(
     state: &mut CollectorState,
     since_ts: Option<i64>,
     key_cache: &mut DerivedKeyCache,
+) -> Result<(ExtractOutput, MediaScanStats)> {
+    extract_incremental_inner_with_progress(
+        wechat_dir, wxid, raw_key, state, since_ts, key_cache, None,
+    )
+}
+
+pub(super) fn extract_incremental_inner_with_progress(
+    wechat_dir: &Path,
+    wxid: &str,
+    raw_key: &[u8; 32],
+    state: &mut CollectorState,
+    since_ts: Option<i64>,
+    key_cache: &mut DerivedKeyCache,
+    progress: Option<&crate::wechat::progress::SyncProgressReporter>,
 ) -> Result<(ExtractOutput, MediaScanStats)> {
     let db_storage = wechat_dir.join("db_storage");
     ensure!(
@@ -476,16 +509,40 @@ pub(super) fn extract_incremental_inner(
         return Ok((out, MediaScanStats::default()));
     }
 
+    let run_head_img = head_img_db.exists() && head_img_changed;
+    let run_contact = contact_db.exists() && (contact_changed || head_img_changed);
+    let run_session = session_db.exists() && session_changed;
+    let run_emoticon = emoticon_db.exists() && emoticon_changed;
+    let run_general = general_db.exists() && general_changed;
+    let run_sns = sns_db.exists() && sns_changed;
+    let run_solitaire = solitaire_db.exists() && solitaire_changed;
+    let aux_and_shard_units = usize::from(run_head_img)
+        + usize::from(run_contact)
+        + usize::from(run_session)
+        + usize::from(run_emoticon)
+        + usize::from(run_general)
+        + usize::from(run_sns)
+        + usize::from(run_solitaire)
+        + changed_shards.len();
+    let total_extract_units = aux_and_shard_units.max(1);
+    if let Some(rep) = progress {
+        rep.begin_incremental(state.cursors.len(), total_extract_units);
+        rep.begin_extract(total_extract_units);
+    }
+
     let v2_key = discover_v2_aes_key(wechat_dir, wxid);
     let mut media_index = LazyMediaIndex::new(wechat_dir, hardlink_db, raw_key, state.cached_xor_tail);
 
     // 0. Avatars from head_image.db (2,200+ contact/group avatars, ~12 MB total) — decrypted in RAM.
     let mut avatars_by_user: HashMap<String, String> = HashMap::new();
-    if head_img_db.exists() && head_img_changed {
+    if run_head_img {
         let conn = open_decrypted_db_ro(&head_img_db, raw_key, key_cache)?;
         extract_head_images(&conn, &mut avatars_by_user, &mut out.staged_blobs)?;
         if let Some(st) = head_img_stamp {
             state.shard_stamps.insert("head_image.db".into(), st);
+        }
+        if let Some(rep) = progress {
+            rep.advance_extract_unit(out.records.len(), out.staged_blobs.len());
         }
     }
 
@@ -493,7 +550,7 @@ pub(super) fn extract_incremental_inner(
     let mut md5_to_room: HashMap<String, String> = HashMap::new();
     let mut label_names: HashMap<String, String> = HashMap::new();
     if contact_db.exists() {
-        if contact_changed || head_img_changed {
+        if run_contact {
             let conn = open_decrypted_db_ro(&contact_db, raw_key, key_cache)?;
             extract_contacts(
                 &conn,
@@ -504,6 +561,9 @@ pub(super) fn extract_incremental_inner(
             )?;
             if let Some(st) = contact_stamp {
                 state.shard_stamps.insert("contact.db".into(), st);
+            }
+            if let Some(rep) = progress {
+                rep.advance_extract_unit(out.records.len(), out.staged_blobs.len());
             }
         } else if solitaire_changed || !changed_shards.is_empty() {
             load_md5_map(
@@ -517,7 +577,7 @@ pub(super) fn extract_incremental_inner(
     }
     let mut deferred_session_stamp: Option<ShardStamp> = None;
     if session_db.exists() {
-        if session_changed {
+        if run_session {
             let conn = open_decrypted_db_ro(&session_db, raw_key, key_cache)?;
             let before_len = out.records.len();
             extract_sessions(&conn, &mut md5_to_room, &mut out.records)?;
@@ -529,6 +589,9 @@ pub(super) fn extract_incremental_inner(
                     // are already dirtying state.json on this tick.
                     deferred_session_stamp = Some(st);
                 }
+            }
+            if let Some(rep) = progress {
+                rep.advance_extract_unit(out.records.len(), out.staged_blobs.len());
             }
         } else if !changed_shards.is_empty() {
             load_md5_map(
@@ -545,7 +608,7 @@ pub(super) fn extract_incremental_inner(
     //     Only advance shard_stamp when decrypt + extract succeed!
     let mut emoticon_captions: HashMap<String, String> = HashMap::new();
     if emoticon_db.exists() {
-        if emoticon_changed {
+        if run_emoticon {
             let ok = open_decrypted_db_ro(&emoticon_db, raw_key, key_cache).and_then(|conn| {
                 load_emoticon_captions(&conn, &mut emoticon_captions)?;
                 extract_emoticons(&conn, &emoticon_captions, &mut out.records)?;
@@ -561,6 +624,9 @@ pub(super) fn extract_incremental_inner(
                     eprintln!("wx-db sync warning: emoticon.db extract failed (will retry): {err:#}");
                 }
             }
+            if let Some(rep) = progress {
+                rep.advance_extract_unit(out.records.len(), out.staged_blobs.len());
+            }
         } else if !changed_shards.is_empty() {
             if let Ok(conn) = open_decrypted_db_ro(&emoticon_db, raw_key, key_cache) {
                 let _ = load_emoticon_captions(&conn, &mut emoticon_captions);
@@ -570,7 +636,7 @@ pub(super) fn extract_incremental_inner(
 
     // 1c. Transfers, red envelopes, and friend requests from general.db.
     //     Only advance shard_stamp when decrypt + extract succeed!
-    if general_db.exists() && general_changed {
+    if run_general {
         let ok = open_decrypted_db_ro(&general_db, raw_key, key_cache).and_then(|conn| {
             extract_transfers(&conn, &mut out.records)?;
             extract_friend_requests(&conn, &label_names, &mut out.records)?;
@@ -586,10 +652,13 @@ pub(super) fn extract_incremental_inner(
                 eprintln!("wx-db sync warning: general.db extract failed (will retry): {err:#}");
             }
         }
+        if let Some(rep) = progress {
+            rep.advance_extract_unit(out.records.len(), out.staged_blobs.len());
+        }
     }
 
     // 1d. Moments & Moment interaction notifications from sns/sns.db + on-demand cache/*/Sns media.
-    if sns_db.exists() && sns_changed {
+    if run_sns {
         let conn = open_decrypted_db_ro(&sns_db, raw_key, key_cache)?;
         let sns_xor = media_index.xor_tail();
         let mut sns_cache = crate::wechat::sns::SnsMediaCache::index(wechat_dir, v2_key, sns_xor);
@@ -618,11 +687,14 @@ pub(super) fn extract_incremental_inner(
                 );
             }
         }
+        if let Some(rep) = progress {
+            rep.advance_extract_unit(out.records.len(), out.staged_blobs.len());
+        }
     }
 
     // 1e. Group Solitaires from solitaire/solitaire.db.
     //     Only advance shard_stamp when decrypt + extract succeed!
-    if solitaire_db.exists() && solitaire_changed {
+    if run_solitaire {
         let ok = open_decrypted_db_ro(&solitaire_db, raw_key, key_cache)
             .and_then(|conn| extract_solitaires(&conn, &md5_to_room, &mut out.records));
         match ok {
@@ -634,6 +706,9 @@ pub(super) fn extract_incremental_inner(
             Err(err) => {
                 eprintln!("wx-db sync warning: solitaire.db extract failed (will retry): {err:#}");
             }
+        }
+        if let Some(rep) = progress {
+            rep.advance_extract_unit(out.records.len(), out.staged_blobs.len());
         }
     }
 
@@ -654,6 +729,11 @@ pub(super) fn extract_incremental_inner(
         now_ms,
         &mut out,
     )?;
+    if aux_and_shard_units == 0 {
+        if let Some(rep) = progress {
+            rep.advance_extract_unit(out.records.len(), out.staged_blobs.len());
+        }
+    }
 
     // 4. Scan changed message_*.db and biz_message_*.db shards incrementally via the read-only
     //    SQLCipher VFS (`WHERE local_id > ?` O(log N) B-tree seek, ~1 MiB RAM, ZERO temp files!).
@@ -743,6 +823,9 @@ pub(super) fn extract_incremental_inner(
                     // deferred row.
                     if !shard_had_deferred {
                         state.shard_stamps.insert(shard_name, stamp);
+                    }
+                    if let Some(rep) = progress {
+                        rep.advance_extract_unit(out.records.len(), out.staged_blobs.len());
                     }
                     break;
                 }

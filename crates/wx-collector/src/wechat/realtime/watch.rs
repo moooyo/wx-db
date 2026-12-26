@@ -290,10 +290,12 @@ async fn coalesce_fs_event_controlled(
     }
 }
 
-/// Sink receiving live status snapshots and structured log lines from an in-process watcher loop.
+/// Sink receiving live status snapshots, sync step progress, and structured log lines from an
+/// in-process watcher loop.
 pub trait WatchEventSink: Send + Sync + 'static {
     fn on_status(&self, status: &WatchStatus);
     fn on_log(&self, level: &str, module: &str, message: &str);
+    fn on_sync_progress(&self, _progress: &crate::wechat::progress::SyncProgress) {}
 }
 
 struct StdoutWatchEventSink;
@@ -888,8 +890,23 @@ pub async fn run_watch_session(
                 let arc_delivery = Arc::new(delivery);
                 let worker_delivery = Arc::clone(&arc_delivery);
                 let tx = transport.clone();
+                let disk_progress = if worker_delivery.drain_disk {
+                    let progress_sink = Arc::clone(&sink);
+                    Some(crate::wechat::progress::SyncProgressReporter::new(
+                        move |progress| {
+                            progress_sink.on_sync_progress(&progress);
+                        },
+                    ))
+                } else {
+                    None
+                };
                 let handle = tokio::spawn(async move {
-                    crate::wechat::spool::execute_delivery_async(&tx, &worker_delivery).await
+                    crate::wechat::spool::execute_delivery_async(
+                        &tx,
+                        &worker_delivery,
+                        disk_progress,
+                    )
+                    .await
                 });
                 inflight = Some((arc_delivery, handle));
             } else {
@@ -904,7 +921,12 @@ pub async fn run_watch_session(
                     let wxid = cfg.wxid.clone();
                     let raw_key = cfg.raw_key;
                     let sd = spool_dir.clone();
-                    let mut tx = transport.clone();
+                    let progress_sink = Arc::clone(&sink);
+                    let reporter =
+                        crate::wechat::progress::SyncProgressReporter::new(move |progress| {
+                            progress_sink.on_sync_progress(&progress);
+                        });
+                    let mut tx = transport.clone().with_progress(Some(reporter));
                     let mut kc = collector.clone_key_cache();
                     let sp_stats = mem_spool.stats();
                     let rt_cursors = if sp_stats.pending_records == 0

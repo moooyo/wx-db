@@ -48,7 +48,20 @@ struct CollectorRunConfig: Equatable, Sendable {
 struct CollectorWatchCallbacks: Sendable {
     let onLog: @Sendable (LogLevel, String, String) -> Void
     let onStatus: @Sendable (WatchStatusLine) -> Void
+    let onProgress: @Sendable (CollectorProgressUpdate) -> Void
     let onExited: @Sendable (String?) -> Void
+
+    init(
+        onLog: @escaping @Sendable (LogLevel, String, String) -> Void,
+        onStatus: @escaping @Sendable (WatchStatusLine) -> Void,
+        onProgress: @escaping @Sendable (CollectorProgressUpdate) -> Void = { _ in },
+        onExited: @escaping @Sendable (String?) -> Void
+    ) {
+        self.onLog = onLog
+        self.onStatus = onStatus
+        self.onProgress = onProgress
+        self.onExited = onExited
+    }
 }
 
 /// Errors surfaced by the in-process collector bridge.
@@ -88,7 +101,8 @@ protocol CollectorBackend: Sendable {
 
     func runSyncOnce(
         config: CollectorRunConfig,
-        onLog: (@Sendable (LogLevel, String, String) -> Void)?
+        onLog: (@Sendable (LogLevel, String, String) -> Void)?,
+        onProgress: (@Sendable (CollectorProgressUpdate) -> Void)?
     ) async throws -> SyncReport
 
     func startWatcher(
@@ -117,7 +131,8 @@ private struct UnavailableCollectorBackend: CollectorBackend {
 
     func runSyncOnce(
         config: CollectorRunConfig,
-        onLog: (@Sendable (LogLevel, String, String) -> Void)?
+        onLog: (@Sendable (LogLevel, String, String) -> Void)?,
+        onProgress: (@Sendable (CollectorProgressUpdate) -> Void)?
     ) async throws -> SyncReport {
         throw CollectorBridgeError.backendUnavailable
     }
@@ -180,6 +195,31 @@ private func toFFIConfig(_ cfg: CollectorRunConfig) -> CollectorConfig {
     )
 }
 
+private func toProgressUpdate(_ p: CollectorSyncProgress) -> CollectorProgressUpdate {
+    let stage: SyncStepStage = switch p.stage {
+    case .cursor: .cursor
+    case .extract: .extract
+    case .media: .media
+    case .batches: .batches
+    case .ack: .ack
+    }
+    return CollectorProgressUpdate(
+        isBackfill: p.mode == .backfill,
+        stage: stage,
+        fraction: p.fraction,
+        trackedTables: Int(p.trackedTables),
+        completedShards: Int(p.completedShards),
+        totalShards: Int(p.totalShards),
+        extractedRecords: Int(clamping: p.extractedRecords),
+        completedMedia: Int(p.completedMedia),
+        totalMedia: Int(p.totalMedia),
+        uploadedMediaBytes: Int64(clamping: p.uploadedMediaBytes),
+        totalMediaBytes: Int64(clamping: p.totalMediaBytes),
+        completedBatches: Int(p.completedBatches),
+        totalBatches: Int(p.totalBatches)
+    )
+}
+
 private final class UniFFICallbackAdapter: CollectorCallback, @unchecked Sendable {
     private let callbacks: CollectorWatchCallbacks
 
@@ -203,23 +243,37 @@ private final class UniFFICallbackAdapter: CollectorCallback, @unchecked Sendabl
         }
     }
 
+    func onSyncProgress(progress: CollectorSyncProgress) {
+        callbacks.onProgress(toProgressUpdate(progress))
+    }
+
     func onWatchExited(errorMessage: String?) {
         callbacks.onExited(errorMessage)
     }
 }
 
-private final class UniFFISyncLogAdapter: CollectorCallback, @unchecked Sendable {
-    private let onLogHandler: @Sendable (LogLevel, String, String) -> Void
+private final class UniFFISyncCallbackAdapter: CollectorCallback, @unchecked Sendable {
+    private let onLogHandler: (@Sendable (LogLevel, String, String) -> Void)?
+    private let onProgressHandler: (@Sendable (CollectorProgressUpdate) -> Void)?
 
-    init(onLog: @escaping @Sendable (LogLevel, String, String) -> Void) {
+    init(
+        onLog: (@Sendable (LogLevel, String, String) -> Void)?,
+        onProgress: (@Sendable (CollectorProgressUpdate) -> Void)?
+    ) {
         self.onLogHandler = onLog
+        self.onProgressHandler = onProgress
     }
 
     func onLog(level: String, module: String, message: String) {
-        onLogHandler(parseCollectorLogLevel(level), module, message)
+        onLogHandler?(parseCollectorLogLevel(level), module, message)
     }
 
     func onWatchStatus(statusJson: String) {}
+
+    func onSyncProgress(progress: CollectorSyncProgress) {
+        onProgressHandler?(toProgressUpdate(progress))
+    }
+
     func onWatchExited(errorMessage: String?) {}
 }
 
@@ -272,10 +326,13 @@ struct UniFFICollectorBackend: CollectorBackend {
 
     func runSyncOnce(
         config: CollectorRunConfig,
-        onLog: (@Sendable (LogLevel, String, String) -> Void)?
+        onLog: (@Sendable (LogLevel, String, String) -> Void)?,
+        onProgress: (@Sendable (CollectorProgressUpdate) -> Void)?
     ) async throws -> SyncReport {
         let ffiConfig = toFFIConfig(config)
-        let cb: CollectorCallback? = onLog.map { UniFFISyncLogAdapter(onLog: $0) }
+        let cb: CollectorCallback? = (onLog != nil || onProgress != nil)
+            ? UniFFISyncCallbackAdapter(onLog: onLog, onProgress: onProgress)
+            : nil
         return try await runOffMain {
             let json = try runSyncOnceJson(config: ffiConfig, callback: cb)
             return try decodeCollectorJSON(json, as: SyncReport.self)

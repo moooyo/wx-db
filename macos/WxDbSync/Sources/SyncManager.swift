@@ -27,6 +27,7 @@ final class SyncManager {
     var activeSyncTrigger: SyncKind = .manual
     var activeSyncStartedAt: Date?
     var activeSyncProgress: SyncProgress?
+    var watcherBackfillProgress: SyncProgress?
     var lastSyncDate: Date?
     var lastSyncRecordCount: Int?
     var nextSyncDate: Date?
@@ -231,6 +232,9 @@ final class SyncManager {
             )
             return .syncing(progress)
         }
+        if let backfill = watcherBackfillProgress {
+            return .syncing(backfill)
+        }
         if detectedOfflineReason != nil {
             return .offline(
                 since: offlineSince ?? lastRemoteErrorDate ?? Date(),
@@ -347,10 +351,29 @@ final class SyncManager {
     }
 
     var completedBackfillBatches: Int {
-        if isSyncing, let progress = activeSyncProgress, progress.isBackfill {
+        if let progress = (isSyncing ? activeSyncProgress : watcherBackfillProgress), progress.isBackfill {
             return progress.completedBatches
         }
         return 0
+    }
+
+    func handleSyncProgress(_ update: CollectorProgressUpdate) {
+        if isSyncing {
+            let base = activeSyncProgress ?? SyncProgress(
+                kind: activeSyncTrigger,
+                startedAt: activeSyncStartedAt ?? Date()
+            )
+            activeSyncProgress = base.applying(update)
+            return
+        }
+        if update.isBackfill {
+            let base = watcherBackfillProgress ?? SyncProgress(
+                kind: .backfill,
+                startedAt: Date(),
+                isBackfillMode: true
+            )
+            watcherBackfillProgress = base.applying(update)
+        }
     }
 
     var remainingOutboxBatches: [OutboxBatchFile] {

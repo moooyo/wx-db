@@ -18,10 +18,13 @@ use std::{
 
 use wx_collector::wechat::{
     self,
+    crypto::DerivedKeyCache,
+    progress::{SyncProgress, SyncProgressMode, SyncProgressReporter, SyncStage},
     realtime::{
         open_watch_session, run_watch_session, WatchConfig, WatchControlHandle, WatchEventSink,
         WatchStatus,
     },
+    spool::HttpSyncTransport,
 };
 
 uniffi::setup_scaffolding!();
@@ -86,11 +89,76 @@ pub struct CollectorConfig {
     pub idle_poll_ms: u64,
 }
 
-/// Callback interface implemented by Swift to receive live watcher telemetry and logs.
+/// Operating mode of a live sync progress update delivered across UniFFI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum CollectorSyncMode {
+    Incremental,
+    Backfill,
+}
+
+/// Real execution stage emitted by `wx-collector` during sync or disk backfill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum CollectorSyncStage {
+    Cursor,
+    Extract,
+    Media,
+    Batches,
+    Ack,
+}
+
+/// Strongly-typed live progress snapshot delivered across UniFFI.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct CollectorSyncProgress {
+    pub mode: CollectorSyncMode,
+    pub stage: CollectorSyncStage,
+    pub fraction: f64,
+    pub tracked_tables: u32,
+    pub completed_shards: u32,
+    pub total_shards: u32,
+    pub extracted_records: u64,
+    pub completed_media: u32,
+    pub total_media: u32,
+    pub uploaded_media_bytes: u64,
+    pub total_media_bytes: u64,
+    pub completed_batches: u32,
+    pub total_batches: u32,
+}
+
+impl From<&SyncProgress> for CollectorSyncProgress {
+    fn from(p: &SyncProgress) -> Self {
+        Self {
+            mode: match p.mode {
+                SyncProgressMode::Incremental => CollectorSyncMode::Incremental,
+                SyncProgressMode::Backfill => CollectorSyncMode::Backfill,
+            },
+            stage: match p.stage {
+                SyncStage::Cursor => CollectorSyncStage::Cursor,
+                SyncStage::Extract => CollectorSyncStage::Extract,
+                SyncStage::Media => CollectorSyncStage::Media,
+                SyncStage::Batches => CollectorSyncStage::Batches,
+                SyncStage::Ack => CollectorSyncStage::Ack,
+            },
+            fraction: p.fraction,
+            tracked_tables: p.tracked_tables,
+            completed_shards: p.completed_shards,
+            total_shards: p.total_shards,
+            extracted_records: p.extracted_records,
+            completed_media: p.completed_media,
+            total_media: p.total_media,
+            uploaded_media_bytes: p.uploaded_media_bytes,
+            total_media_bytes: p.total_media_bytes,
+            completed_batches: p.completed_batches,
+            total_batches: p.total_batches,
+        }
+    }
+}
+
+/// Callback interface implemented by Swift to receive live watcher telemetry, progress, and logs.
 #[uniffi::export(callback_interface)]
 pub trait CollectorCallback: Send + Sync + 'static {
     fn on_log(&self, level: String, module: String, message: String);
     fn on_watch_status(&self, status_json: String);
+    fn on_sync_progress(&self, progress: CollectorSyncProgress);
     fn on_watch_exited(&self, error_message: Option<String>);
 }
 
@@ -108,6 +176,11 @@ impl WatchEventSink for FfiWatchEventSink {
     fn on_log(&self, level: &str, module: &str, message: &str) {
         self.callback
             .on_log(level.to_string(), module.to_string(), message.to_string());
+    }
+
+    fn on_sync_progress(&self, progress: &SyncProgress) {
+        self.callback
+            .on_sync_progress(CollectorSyncProgress::from(progress));
     }
 }
 
@@ -176,17 +249,29 @@ pub fn run_sync_once_json(
     let raw_key = resolve_raw_key(&config.account, config.key_hex.as_deref())?;
     let sync_token = resolve_token(&config.sync_token);
 
+    let callback: Option<Arc<dyn CollectorCallback>> = callback.map(Arc::from);
+    let progress = callback.as_ref().map(|cb| {
+        let cb = Arc::clone(cb);
+        SyncProgressReporter::new(move |p| {
+            cb.on_sync_progress(CollectorSyncProgress::from(&p));
+        })
+    });
+
     let rt = shared_runtime()?;
     let report = rt
         .block_on(async move {
             tokio::task::spawn_blocking(move || {
-                wechat::sync_to_remote(
+                let mut key_cache = DerivedKeyCache::default();
+                let mut transport =
+                    HttpSyncTransport::new(&server_url, &sync_token)?.with_progress(progress);
+                wechat::sync_to_remote_with_transport(
                     &wechat_dir,
                     &wxid,
                     &raw_key,
                     &spool_dir,
-                    &server_url,
-                    &sync_token,
+                    &mut transport,
+                    None,
+                    &mut key_cache,
                     None,
                 )
             })
@@ -389,6 +474,7 @@ mod tests {
     struct RecordedEvents {
         logs: Mutex<Vec<(String, String, String)>>,
         statuses: Mutex<Vec<String>>,
+        progress: Mutex<Vec<CollectorSyncProgress>>,
         exited: Mutex<Option<Option<String>>>,
     }
 
@@ -421,6 +507,10 @@ mod tests {
             self.events.statuses.lock().unwrap().push(status_json);
         }
 
+        fn on_sync_progress(&self, progress: CollectorSyncProgress) {
+            self.events.progress.lock().unwrap().push(progress);
+        }
+
         fn on_watch_exited(&self, error_message: Option<String>) {
             *self.events.exited.lock().unwrap() = Some(error_message);
         }
@@ -437,8 +527,8 @@ mod tests {
         contact_conn
             .execute_batch(
                 "PRAGMA page_size = 4096; PRAGMA journal_mode = WAL;
-                 CREATE TABLE contact(username TEXT PRIMARY KEY, nick_name TEXT);
-                 INSERT INTO contact VALUES ('wxid_peer', 'Demo Peer');",
+                 CREATE TABLE contact(username TEXT PRIMARY KEY, alias TEXT, remark TEXT, nick_name TEXT);
+                 INSERT INTO contact VALUES ('wxid_peer', '', '', 'Demo Peer');",
             )
             .unwrap();
 
@@ -580,5 +670,175 @@ mod tests {
         };
         let res = run_sync_once_json(cfg, None);
         assert!(matches!(res, Err(CollectorFfiError::InvalidConfig { .. })));
+    }
+
+    fn spawn_mock_sync_http_server() -> (String, Arc<AtomicBool>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        std::thread::spawn(move || {
+            let ingest_ok = serde_json::to_string(&wechat::spool::IngestStreamReport {
+                blobs_received: 0,
+                records_received: 1,
+                stats: Default::default(),
+                indexed: 0,
+            })
+            .unwrap();
+            while !stop_srv.load(Ordering::Relaxed) {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = sock.set_nonblocking(false);
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                while header_end.is_none() {
+                    let Ok(n) = sock.read(&mut tmp) else { break };
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                    }
+                }
+                let Some(hend) = header_end else { continue };
+                let header_str = String::from_utf8_lossy(&req_buf[..hend]).to_string();
+                let first_line = header_str.lines().next().unwrap_or("");
+                let content_len: usize = header_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while req_buf.len() < hend + content_len {
+                    let Ok(n) = sock.read(&mut tmp) else { break };
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                }
+
+                let body = if first_line.contains("/api/sync/batch") {
+                    r#"{"ok":true}"#
+                } else {
+                    ingest_ok.as_str()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        });
+
+        (format!("http://{addr}"), stop)
+    }
+
+    #[test]
+    fn sync_once_and_watcher_emit_typed_progress_and_skip_no_change_fast_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wx_dir = create_sample_wechat_dir(tmp.path());
+        let spool_dir = tmp.path().join("spool");
+        let zero_key = "0".repeat(64);
+        let (server_url, stop_srv) = spawn_mock_sync_http_server();
+
+        let cfg = CollectorConfig {
+            wechat_dir: wx_dir.display().to_string(),
+            wxid: "wxid_me".into(),
+            account: "demo".into(),
+            key_hex: Some(zero_key),
+            server_url,
+            sync_token: String::new(),
+            spool_dir: spool_dir.display().to_string(),
+            spool_max_ram_mb: 16,
+            spill_after_secs: 60,
+            flush_secs: 5,
+            catchup_interval_secs: 0,
+            poll_ms: 100,
+            idle_poll_ms: 500,
+        };
+
+        // 1. Initial sync_once emits Cursor -> Extract -> Ack with extracted records.
+        let (cb1, ev1) = RecordingCallback::new();
+        let report1_json = run_sync_once_json(cfg.clone(), Some(Box::new(cb1))).unwrap();
+        let report1: serde_json::Value = serde_json::from_str(&report1_json).unwrap();
+        assert!(report1["collected"]["records_extracted"].as_u64().unwrap() >= 1);
+        let p1 = ev1.progress.lock().unwrap().clone();
+        assert!(
+            p1.iter()
+                .all(|u| u.mode == CollectorSyncMode::Incremental),
+            "expected incremental progress events: {p1:?}"
+        );
+        assert_eq!(p1.first().map(|u| u.stage), Some(CollectorSyncStage::Cursor));
+        assert!(p1.iter().any(|u| u.stage == CollectorSyncStage::Extract));
+        assert_eq!(p1.last().map(|u| u.stage), Some(CollectorSyncStage::Ack));
+        assert!(p1.last().unwrap().extracted_records >= 1);
+
+        // 2. Second sync_once with no DB changes hits fast path -> zero progress callbacks.
+        let (cb2, ev2) = RecordingCallback::new();
+        let report2_json = run_sync_once_json(cfg.clone(), Some(Box::new(cb2))).unwrap();
+        let report2: serde_json::Value = serde_json::from_str(&report2_json).unwrap();
+        assert_eq!(report2["collected"]["records_extracted"], 0);
+        assert!(
+            ev2.progress.lock().unwrap().is_empty(),
+            "no-change fast path must not emit progress flicker"
+        );
+
+        // 3a. Watcher startup auto-drains pre-existing disk spool via `execute_delivery_async`
+        //     and emits Backfill progress across `WatchEventSink`.
+        let outbox = spool_dir.join("outbox");
+        std::fs::create_dir_all(&outbox).unwrap();
+        let batch1 = outbox.join("batch-0001.jsonl");
+        std::fs::write(&batch1, b"{}\n").unwrap();
+        let (cb3, ev3) = RecordingCallback::new();
+        let watcher = CollectorWatcher::start(cfg, Box::new(cb3)).unwrap();
+        let _ = watcher.sync_now_json().unwrap();
+        assert!(
+            !batch1.exists(),
+            "watcher must drain pre-existing disk outbox batch"
+        );
+        let p3_auto = ev3.progress.lock().unwrap().clone();
+        assert!(
+            p3_auto.iter().any(|u| u.mode == CollectorSyncMode::Backfill
+                && u.stage == CollectorSyncStage::Batches
+                && u.completed_batches == 1
+                && u.total_batches == 1),
+            "expected watcher background backfill progress: {p3_auto:?}"
+        );
+
+        // 3b. Manual `sync_now_json` drains newly appeared outbox batch via `catchup_inflight`
+        //     and emits Backfill progress too.
+        ev3.progress.lock().unwrap().clear();
+        let batch2 = outbox.join("batch-0002.jsonl");
+        std::fs::write(&batch2, b"{}\n").unwrap();
+        let watch_sync_json = watcher.sync_now_json().unwrap();
+        let watch_sync: serde_json::Value = serde_json::from_str(&watch_sync_json).unwrap();
+        assert_eq!(watch_sync["batches_delivered"], 1);
+        assert!(!batch2.exists());
+        watcher.stop(3_000);
+
+        let p3_sync = ev3.progress.lock().unwrap().clone();
+        assert!(
+            p3_sync.iter().any(|u| u.mode == CollectorSyncMode::Backfill
+                && u.stage == CollectorSyncStage::Batches
+                && u.completed_batches == 1
+                && u.total_batches == 1),
+            "expected watcher sync_now backfill progress: {p3_sync:?}"
+        );
+
+        stop_srv.store(true, Ordering::Relaxed);
     }
 }

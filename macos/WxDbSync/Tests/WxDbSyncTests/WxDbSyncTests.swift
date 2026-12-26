@@ -270,7 +270,7 @@ struct AppStatusStateTests {
         m.activeSyncProgress = SyncProgress(
             kind: .backfill,
             startedAt: Date(),
-            step: .extract,
+            step: .batches,
             fraction: 0.4,
             completedBatches: 1,
             totalBatches: 3
@@ -627,6 +627,8 @@ private final class MockCollectorBackend: CollectorBackend, @unchecked Sendable 
     var lastHandle: MockWatcherHandle?
     var events: [String] = []
     var nextStopGate: DispatchSemaphore?
+    var syncProgressScript: [CollectorProgressUpdate] = []
+    var onEachSyncProgressDispatched: (@MainActor @Sendable () -> Void)?
 
     func recordEvent(_ event: String) {
         lock.withLock { events.append(event) }
@@ -658,11 +660,21 @@ private final class MockCollectorBackend: CollectorBackend, @unchecked Sendable 
 
     func runSyncOnce(
         config: CollectorRunConfig,
-        onLog: (@Sendable (LogLevel, String, String) -> Void)?
+        onLog: (@Sendable (LogLevel, String, String) -> Void)?,
+        onProgress: (@Sendable (CollectorProgressUpdate) -> Void)?
     ) async throws -> SyncReport {
-        lock.withLock {
+        let (script, observer): ([CollectorProgressUpdate], (@MainActor @Sendable () -> Void)?) = lock.withLock {
             oneShotSyncCount += 1
             lastSyncKeyHex = config.keyHex
+            return (syncProgressScript, onEachSyncProgressDispatched)
+        }
+        for update in script {
+            onProgress?(update)
+            // Let the enqueued `@MainActor` progress handler execute deterministically.
+            await Task.yield()
+            await MainActor.run {
+                observer?()
+            }
         }
         return SyncReport(
             collected: CollectReport(
@@ -1036,5 +1048,278 @@ struct CollectorBridgeAndQueueTests {
         m.handleWatcherExited(generation: 7, errorMessage: "broken pipe again")
         #expect(m.appStatus == .healthy)
         #expect(m.logEntries.first?.level == .error)
+    }
+
+    @Test("SyncStepStage ordering and step notes match real Rust incremental and backfill pipelines")
+    func syncStepOrderAndNotesMatchRealPipeline() {
+        #expect(SyncStepStage.orderedSteps(isBackfill: false) == [.cursor, .extract, .media, .ack])
+        #expect(SyncStepStage.orderedSteps(isBackfill: true) == [.cursor, .media, .batches, .ack])
+
+        let base = SyncProgress(kind: .manual, startedAt: Date())
+
+        // Incremental extract uses real shard counts + extracted record total (no fake denominator).
+        let extracting = base.applying(
+            CollectorProgressUpdate(
+                isBackfill: false,
+                stage: .extract,
+                fraction: 0.29,
+                trackedTables: 46,
+                completedShards: 4,
+                totalShards: 12,
+                extractedRecords: 1240,
+                completedMedia: 0,
+                totalMedia: 8,
+                uploadedMediaBytes: 0,
+                totalMediaBytes: 0,
+                completedBatches: 0,
+                totalBatches: 0
+            )
+        )
+        #expect(extracting.percent == 29)
+        #expect(extracting.stepNote(for: .cursor, trackedTables: 0) == "46 张表")
+        #expect(extracting.stepNote(for: .extract, trackedTables: 0) == "1,240 条 · 4/12 分片")
+        #expect(extracting.stepNote(for: .media, trackedTables: 0) == "8 个")
+
+        // Single large video chunked upload shows MB progress.
+        let bigVideo = base.applying(
+            CollectorProgressUpdate(
+                isBackfill: false,
+                stage: .media,
+                fraction: 0.65,
+                trackedTables: 46,
+                completedShards: 12,
+                totalShards: 12,
+                extractedRecords: 1240,
+                completedMedia: 0,
+                totalMedia: 1,
+                uploadedMediaBytes: 24_000_000,
+                totalMediaBytes: 64_000_000,
+                completedBatches: 0,
+                totalBatches: 0
+            )
+        )
+        #expect(bigVideo.stepNote(for: .extract, trackedTables: 0) == "1,240 条")
+        #expect(bigVideo.stepNote(for: .media, trackedTables: 0) == "24.0 / 64.0 MB")
+
+        // Zero-media Ack marks media cleanly as "无需上传".
+        let zeroMediaAck = base.applying(
+            CollectorProgressUpdate(
+                isBackfill: false,
+                stage: .ack,
+                fraction: 0.92,
+                trackedTables: 46,
+                completedShards: 12,
+                totalShards: 12,
+                extractedRecords: 12,
+                completedMedia: 0,
+                totalMedia: 0,
+                uploadedMediaBytes: 0,
+                totalMediaBytes: 0,
+                completedBatches: 0,
+                totalBatches: 0
+            )
+        )
+        #expect(zeroMediaAck.stepNote(for: .media, trackedTables: 0) == "无需上传")
+        #expect(zeroMediaAck.stepNote(for: .ack, trackedTables: 0) == "等待回执")
+
+        // Backfill reports media before batches and renders cleanly offscreen in Light & Dark.
+        let backfill = base.applying(
+            CollectorProgressUpdate(
+                isBackfill: true,
+                stage: .batches,
+                fraction: 0.72,
+                trackedTables: 0,
+                completedShards: 0,
+                totalShards: 0,
+                extractedRecords: 0,
+                completedMedia: 3,
+                totalMedia: 3,
+                uploadedMediaBytes: 5_000_000,
+                totalMediaBytes: 5_000_000,
+                completedBatches: 2,
+                totalBatches: 5
+            )
+        )
+        #expect(backfill.isBackfill)
+        #expect(backfill.liveTitle == "补传积压数据")
+        #expect(backfill.stepNote(for: .cursor, trackedTables: 0) == "5 批待传")
+        #expect(backfill.stepNote(for: .media, trackedTables: 0) == "3 / 3 个")
+        #expect(backfill.stepNote(for: .batches, trackedTables: 0) == "2 / 5 批")
+
+        let m = makeConfiguredManager()
+        m.isSyncing = true
+        m.activeSyncProgress = backfill
+        for dark in [false, true] {
+            let rep = renderHeadless(HistoryPage(manager: m), size: NSSize(width: 900, height: 640), dark: dark)
+            #expect(rep != nil)
+        }
+    }
+
+    @Test("Watcher background backfill drives live queue countdown while silent background catchup does not flicker")
+    func watcherBackgroundBackfillProgressAndCompletion() async throws {
+        let m = makeConfiguredManager()
+        m.queue.outboxBatches = [
+            OutboxBatchFile(id: "b1", name: "batch-1.jsonl", bytes: 1000, modified: Date()),
+            OutboxBatchFile(id: "b2", name: "batch-2.jsonl", bytes: 1000, modified: Date()),
+            OutboxBatchFile(id: "b3", name: "batch-3.jsonl", bytes: 1000, modified: Date()),
+        ]
+        #expect(!m.isSyncing)
+
+        // Silent periodic incremental update when not user-syncing must NOT flip UI to .syncing.
+        m.handleSyncProgress(
+            CollectorProgressUpdate(
+                isBackfill: false,
+                stage: .extract,
+                fraction: 0.3,
+                trackedTables: 10,
+                completedShards: 1,
+                totalShards: 2,
+                extractedRecords: 3,
+                completedMedia: 0,
+                totalMedia: 0,
+                uploadedMediaBytes: 0,
+                totalMediaBytes: 0,
+                completedBatches: 0,
+                totalBatches: 0
+            )
+        )
+        #expect(m.appStatus == .healthy)
+        #expect(m.watcherBackfillProgress == nil)
+
+        // Automatic background backfill drives .syncing and decrements remaining queue badge.
+        m.handleSyncProgress(
+            CollectorProgressUpdate(
+                isBackfill: true,
+                stage: .batches,
+                fraction: 0.65,
+                trackedTables: 0,
+                completedShards: 0,
+                totalShards: 0,
+                extractedRecords: 0,
+                completedMedia: 2,
+                totalMedia: 2,
+                uploadedMediaBytes: 2048,
+                totalMediaBytes: 2048,
+                completedBatches: 1,
+                totalBatches: 3
+            )
+        )
+        #expect(m.appStatus.isSyncing)
+        #expect(m.remainingBatchCount == 2)
+        #expect(m.queueBadgeCount == 2)
+
+        // Flush completion clears background backfill cleanly.
+        m.handleWatchStatus(
+            WatchStatusLine(
+                type: "flush",
+                ts_ms: 1_765_936_805_000,
+                message_shards: 12,
+                media_shards: 2,
+                pending_media: 0,
+                pending_voices: 0,
+                spool: m.realtimeSpool!,
+                flush: WatchFlushOutcome(
+                    disk_batches_delivered: 3,
+                    mem_records_delivered: 0,
+                    mem_blobs_delivered: 0,
+                    spilled_to_disk: false,
+                    error: nil
+                ),
+                last_catchup_sync_ms: nil,
+                catchup_syncs: 0,
+                catchup_error: nil,
+                watch_mode: "fsevents"
+            )
+        )
+        #expect(m.watcherBackfillProgress == nil)
+        #expect(m.appStatus == .healthy)
+    }
+
+    @Test("One-shot performSync applies live progress callbacks into activeSyncProgress and resets on finish")
+    func performSyncAppliesLiveOneShotProgressUpdates() async throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("wx-db-progress-test-\(UUID().uuidString)")
+        let wxDir = tmp.appendingPathComponent("wx")
+        let dbStorage = wxDir.appendingPathComponent("db_storage")
+        let spoolDir = tmp.appendingPathComponent("spool")
+        try fm.createDirectory(at: dbStorage, withIntermediateDirectories: true)
+        try fm.createDirectory(at: spoolDir, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: dbStorage.appendingPathComponent("marker"))
+        defer { try? fm.removeItem(at: tmp) }
+
+        let mock = MockCollectorBackend()
+        mock.syncProgressScript = [
+            CollectorProgressUpdate(
+                isBackfill: false,
+                stage: .cursor,
+                fraction: 0.05,
+                trackedTables: 22,
+                completedShards: 0,
+                totalShards: 2,
+                extractedRecords: 0,
+                completedMedia: 0,
+                totalMedia: 0,
+                uploadedMediaBytes: 0,
+                totalMediaBytes: 0,
+                completedBatches: 0,
+                totalBatches: 0
+            ),
+            CollectorProgressUpdate(
+                isBackfill: false,
+                stage: .extract,
+                fraction: 0.50,
+                trackedTables: 22,
+                completedShards: 2,
+                totalShards: 2,
+                extractedRecords: 5,
+                completedMedia: 0,
+                totalMedia: 1,
+                uploadedMediaBytes: 0,
+                totalMediaBytes: 0,
+                completedBatches: 0,
+                totalBatches: 0
+            ),
+            CollectorProgressUpdate(
+                isBackfill: false,
+                stage: .ack,
+                fraction: 0.92,
+                trackedTables: 22,
+                completedShards: 2,
+                totalShards: 2,
+                extractedRecords: 5,
+                completedMedia: 1,
+                totalMedia: 1,
+                uploadedMediaBytes: 512,
+                totalMediaBytes: 512,
+                completedBatches: 0,
+                totalBatches: 0
+            ),
+        ]
+
+        let m = SyncManager(skipAutoStart: true, backend: mock, permissionProbe: { _ in true })
+        m.config = AppConfig(
+            apiBaseURL: "http://127.0.0.1:9",
+            wechatDir: wxDir.path,
+            wxid: "wxid_mock",
+            account: "demo",
+            spoolDir: spoolDir.path,
+            syncIntervalSeconds: 600,
+            autoSyncEnabled: true,
+            realtimeEnabled: false
+        )
+        m.hasSavedConfigFile = true
+
+        var observedStages: [SyncStepStage] = []
+        mock.onEachSyncProgressDispatched = {
+            if let step = m.activeSyncProgress?.step {
+                observedStages.append(step)
+            }
+        }
+
+        await m.performSync(trigger: .manual)
+
+        #expect(observedStages == [.cursor, .extract, .ack])
+        #expect(m.activeSyncProgress == nil)
+        #expect(!m.isSyncing)
     }
 }

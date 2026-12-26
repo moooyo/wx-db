@@ -75,7 +75,7 @@ struct HistoryPage: View {
             WxGroupBox(cornerRadius: DS.groupRadius, paddingHorizontal: 20, paddingTop: 16, paddingBottom: 18) {
                 VStack(alignment: .leading, spacing: 14) {
                     HStack(spacing: 8) {
-                        Text(progress.kind.liveTitle)
+                        Text(progress.liveTitle)
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(.primary)
                         Spacer()
@@ -87,10 +87,12 @@ struct HistoryPage: View {
 
                     // HANDOFF §9: Omit the 4-step breakdown when the engine cannot report step progress.
                     if let activeStep = progress.step {
+                        let orderedSteps = SyncStepStage.orderedSteps(isBackfill: progress.isBackfill)
+                        let activeIndex = activeStep.stepIndex(isBackfill: progress.isBackfill)
                         HStack(alignment: .top, spacing: 16) {
-                            ForEach(SyncStepStage.allCases, id: \.rawValue) { stage in
-                                let isDone = stage.rawValue < activeStep.rawValue
-                                let isCurrent = stage == activeStep
+                            ForEach(Array(orderedSteps.enumerated()), id: \.element) { idx, stage in
+                                let isDone = idx < activeIndex
+                                let isCurrent = idx == activeIndex
                                 let dotState: CheckIconState = isDone ? .ok : (isCurrent ? .running : .pendingOutline)
                                 let note = progress.stepNote(for: stage, trackedTables: manager.trackedTableCount)
 
@@ -103,7 +105,7 @@ struct HistoryPage: View {
                                     VStack(alignment: .leading, spacing: 0) {
                                         Text(stage.title(isBackfill: progress.isBackfill))
                                             .font(.system(size: 13, weight: .semibold))
-                                            .foregroundStyle(stage.rawValue > activeStep.rawValue ? DS.secondaryLabel : Color.primary)
+                                            .foregroundStyle(idx > activeIndex ? DS.secondaryLabel : Color.primary)
                                             .frame(height: 22, alignment: .leading)
                                         if !note.isEmpty {
                                             Text(note)

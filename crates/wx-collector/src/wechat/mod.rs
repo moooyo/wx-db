@@ -7,6 +7,7 @@ pub mod ios;
 pub mod keychain;
 pub mod media;
 pub mod normalize;
+pub mod progress;
 pub mod realtime;
 pub use wx_protocol::rich;
 pub mod sns;
@@ -452,8 +453,14 @@ pub fn sync_to_remote_with_transport(
             }
         }
 
-        let extracted = extract::extract_incremental_with_key_cache(
-            wechat_dir, wxid, raw_key, &mut state, since_ts, key_cache,
+        let extracted = extract::extract_incremental_with_progress(
+            wechat_dir,
+            wxid,
+            raw_key,
+            &mut state,
+            since_ts,
+            key_cache,
+            transport.progress(),
         )?;
         if extracted.records.is_empty() {
             state.save_if_dirty(&state_path, Some(&prev_state), state_existed)?;
