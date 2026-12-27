@@ -249,8 +249,8 @@ enum DS {
         darkHC: hex(0x1C1C1E)
     )
     static let fieldBorder = dynamic(
-        light: hex(0x000000, alpha: 0.16),
-        dark: hex(0xFFFFFF, alpha: 0.16),
+        light: hex(0x000000, alpha: 0.12),
+        dark: hex(0xFFFFFF, alpha: 0.12),
         lightHC: hex(0x000000, alpha: 0.60),
         darkHC: hex(0xFFFFFF, alpha: 0.60)
     )
@@ -558,11 +558,47 @@ struct WxLogoView: View {
     }
 }
 
-// MARK: - Neutral Capsule Segmented Control (HANDOFF §1, §4.5–4.7, §6)
+// MARK: - Equal-Width Horizontal Layout & Neutral Capsule Segmented Control (HANDOFF §1, §4.5–4.7, §6)
+
+/// Lays out children horizontally with strictly equal width matching the widest child.
+struct EqualWidthHStack: Layout {
+    var spacing: CGFloat = 0
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard !subviews.isEmpty else { return .zero }
+        var maxWidth: CGFloat = 0
+        var maxHeight: CGFloat = 0
+        for subview in subviews {
+            let sz = subview.sizeThatFits(.unspecified)
+            maxWidth = max(maxWidth, ceil(sz.width))
+            maxHeight = max(maxHeight, sz.height)
+        }
+        let count = CGFloat(subviews.count)
+        let totalSpacing = spacing * max(0, count - 1)
+        return CGSize(width: maxWidth * count + totalSpacing, height: maxHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard !subviews.isEmpty else { return }
+        let count = CGFloat(subviews.count)
+        let totalSpacing = spacing * max(0, count - 1)
+        let itemWidth = max(0, (bounds.width - totalSpacing) / count)
+        var x = bounds.minX
+        for subview in subviews {
+            subview.place(
+                at: CGPoint(x: x, y: bounds.midY),
+                anchor: .leading,
+                proposal: ProposedViewSize(width: itemWidth, height: bounds.height)
+            )
+            x += itemWidth + spacing
+        }
+    }
+}
 
 struct WxSegmentOption<Value: Hashable>: Identifiable {
     let value: Value
     let label: String
+    var isDisabled: Bool = false
     var id: Value { value }
 }
 
@@ -577,18 +613,32 @@ struct WxSegmentedPicker<Selection: Hashable>: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @Namespace private var thumbNamespace
     @State private var hoveredValue: Selection?
+    @State private var isDragging = false
+    @State private var dragTargetIndex: Int?
+    @State private var trackWidth: CGFloat = 0
+
+    private var displayedSelection: Selection {
+        if let idx = dragTargetIndex, options.indices.contains(idx) {
+            return options[idx].value
+        }
+        return selection
+    }
 
     var body: some View {
-        HStack(spacing: 0) {
+        let activeValue = displayedSelection
+
+        EqualWidthHStack(spacing: 0) {
             ForEach(options) { option in
-                let isSelected = option.value == selection
+                let isSelected = option.value == activeValue
+                let segmentEnabled = isEnabled && !option.isDisabled
                 Button {
-                    guard isEnabled, selection != option.value else { return }
+                    guard segmentEnabled, selection != option.value else { return }
                     selection = option.value
                 } label: {
                     Text(option.label)
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(Color.primary)
+                        .opacity(option.isDisabled ? 0.42 : 1.0)
                         .monospacedDigit()
                         .lineLimit(1)
                         .padding(.horizontal, 13)
@@ -597,37 +647,103 @@ struct WxSegmentedPicker<Selection: Hashable>: View {
                         .background {
                             if isSelected {
                                 Capsule()
-                                    .fill(DS.segmentThumb)
+                                    .fill(
+                                        isDragging
+                                            ? DS.segmentThumb.opacity(colorScheme == .dark ? 0.72 : 0.78)
+                                            : DS.segmentThumb
+                                    )
+                                    .overlay {
+                                        if isDragging {
+                                            Capsule().fill(.ultraThinMaterial.opacity(0.45))
+                                        }
+                                    }
                                     .shadow(
-                                        color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.16),
-                                        radius: 2.5,
+                                        color: Color.black.opacity(
+                                            isDragging
+                                                ? (colorScheme == .dark ? 0.36 : 0.22)
+                                                : (colorScheme == .dark ? 0.28 : 0.16)
+                                        ),
+                                        radius: isDragging ? 4 : 2.5,
                                         x: 0,
-                                        y: 1
+                                        y: isDragging ? 1.5 : 1
                                     )
                                     .overlay {
                                         if contrast == .increased {
                                             Capsule().strokeBorder(DS.fieldBorder, lineWidth: 1)
+                                        } else if isDragging {
+                                            Capsule().strokeBorder(
+                                                Color.white.opacity(colorScheme == .dark ? 0.28 : 0.65),
+                                                lineWidth: 0.75
+                                            )
                                         }
                                     }
+                                    .scaleEffect(isDragging && !reduceMotion ? 1.03 : 1.0)
                                     .matchedGeometryEffect(id: "seg-thumb", in: thumbNamespace)
-                            } else if hoveredValue == option.value && isEnabled {
+                            } else if hoveredValue == option.value && segmentEnabled && !isDragging {
                                 Capsule().fill(DS.hoverOverlay)
                             }
                         }
                         .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .disabled(!isEnabled)
+                .disabled(!segmentEnabled)
+                .focusable(!option.isDisabled && isEnabled)
                 .onHover { hovering in
+                    guard segmentEnabled else {
+                        if hoveredValue == option.value { hoveredValue = nil }
+                        return
+                    }
                     hoveredValue = hovering ? option.value : (hoveredValue == option.value ? nil : hoveredValue)
                 }
                 .accessibilityAddTraits(isSelected ? [.isSelected] : [])
             }
         }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            if newWidth > 0 {
+                trackWidth = newWidth
+            }
+        }
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    guard let idx = segmentIndex(at: value.location.x) else { return }
+                    guard !options[idx].isDisabled else { return }
+                    if !isDragging {
+                        isDragging = true
+                    }
+                    if dragTargetIndex != idx {
+                        dragTargetIndex = idx
+                    }
+                }
+                .onEnded { value in
+                    defer {
+                        isDragging = false
+                        dragTargetIndex = nil
+                    }
+                    guard isEnabled else { return }
+                    let targetIndex: Int?
+                    if let idx = segmentIndex(at: value.location.x), !options[idx].isDisabled {
+                        targetIndex = idx
+                    } else {
+                        targetIndex = dragTargetIndex
+                    }
+                    if let idx = targetIndex, options.indices.contains(idx), !options[idx].isDisabled {
+                        if selection != options[idx].value {
+                            selection = options[idx].value
+                        }
+                    }
+                }
+        )
         .padding(2)
         .animation(
             reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.84),
-            value: selection
+            value: activeValue
+        )
+        .animation(
+            reduceMotion ? nil : .easeOut(duration: 0.14),
+            value: isDragging
         )
         .background(DS.sunken, in: Capsule())
         .overlay {
@@ -635,7 +751,6 @@ struct WxSegmentedPicker<Selection: Hashable>: View {
                 Capsule().strokeBorder(DS.fieldBorder, lineWidth: 1)
             }
         }
-        .fixedSize(horizontal: true, vertical: false)
         .onKeyPress(.leftArrow) {
             moveSelection(delta: -1)
         }
@@ -646,13 +761,28 @@ struct WxSegmentedPicker<Selection: Hashable>: View {
         .accessibilityLabel(accessibilityLabelText)
     }
 
+    private func segmentIndex(at x: CGFloat) -> Int? {
+        guard isEnabled, !options.isEmpty, trackWidth > 0 else { return nil }
+        let segmentWidth = trackWidth / CGFloat(options.count)
+        guard segmentWidth > 0 else { return nil }
+        let raw = Int(floor(x / segmentWidth))
+        return min(options.count - 1, max(0, raw))
+    }
+
     private func moveSelection(delta: Int) -> KeyPress.Result {
-        guard isEnabled, let idx = options.firstIndex(where: { $0.value == selection }) else {
+        guard isEnabled, !options.isEmpty,
+              let idx = options.firstIndex(where: { $0.value == selection })
+        else {
             return .ignored
         }
-        let next = (idx + delta + options.count) % options.count
-        selection = options[next].value
-        return .handled
+        for step in 1 ... options.count {
+            let candidate = (idx + delta * step + options.count * step) % options.count
+            if !options[candidate].isDisabled {
+                selection = options[candidate].value
+                return .handled
+            }
+        }
+        return .ignored
     }
 }
 
@@ -689,12 +819,12 @@ struct WxCapsuleButtonStyle: ButtonStyle {
                         }
                     }
                     .overlay {
-                        if prominent {
-                            Capsule()
-                                .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.5)
-                        } else if contrast == .increased {
+                        if contrast == .increased {
                             Capsule()
                                 .strokeBorder(DS.fieldBorder, lineWidth: 1)
+                        } else if prominent {
+                            Capsule()
+                                .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.5)
                         }
                     }
             }
@@ -774,7 +904,7 @@ struct WxTextField: View {
                 .onSubmit { onSubmit?() }
         }
         .padding(.horizontal, 12)
-        .frame(height: 32)
+        .frame(height: 30)
         .background(DS.fieldBackground, in: shape)
         .overlay(
             shape
@@ -871,7 +1001,7 @@ struct WxTokenField: View {
         }
         .padding(.leading, 12)
         .padding(.trailing, 5)
-        .frame(height: 32)
+        .frame(height: 30)
         .background(DS.fieldBackground, in: shape)
         .overlay(
             shape
@@ -892,23 +1022,34 @@ private struct InlineFieldIconButton: View {
     let helpText: String
     let accessibilityLabelText: String
     let action: () -> Void
-    @State private var isHovered = false
 
     var body: some View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 13, weight: .regular))
-                .foregroundStyle(isHovered ? Color.primary : DS.secondaryLabel)
-                .frame(width: 26, height: 24)
-                .background(
-                    isHovered ? DS.hoverOverlay : .clear,
-                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                )
+                .frame(width: 26, height: 22)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(InlineFieldIconButtonStyle())
         .help(helpText)
         .accessibilityLabel(accessibilityLabelText)
-        .onHover { isHovered = $0 }
+    }
+}
+
+private struct InlineFieldIconButtonStyle: ButtonStyle {
+    @State private var isHovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        configuration.label
+            .foregroundStyle((isHovered || configuration.isPressed) ? Color.primary : DS.secondaryLabel)
+            .background(
+                configuration.isPressed
+                    ? DS.pressedOverlay
+                    : (isHovered ? DS.hoverOverlay : .clear),
+                in: shape
+            )
+            .contentShape(shape)
+            .onHover { isHovered = $0 }
     }
 }
 
@@ -919,6 +1060,7 @@ struct WxProgressTrack: View {
     let tint: Color
     var height: CGFloat = 6
     var accessibilityLabelText: String = "进度"
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let clamped = min(1.0, max(0.0, fraction))
@@ -929,6 +1071,7 @@ struct WxProgressTrack: View {
                 Capsule()
                     .fill(tint)
                     .frame(width: fillWidth)
+                    .animation(reduceMotion ? nil : .linear(duration: 0.25), value: clamped)
             }
         }
         .frame(height: height)
@@ -1040,7 +1183,7 @@ struct TopPinnedWindowChromeConfigurator: NSViewRepresentable {
                 window.setFrame(targetFrame, display: true, animate: false)
             } else {
                 NSAnimationContext.runAnimationGroup { ctx in
-                    ctx.duration = 0.20
+                    ctx.duration = 0.24
                     ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
                     window.animator().setFrame(targetFrame, display: true)
                 }
@@ -1064,7 +1207,11 @@ enum MenuBarIconRenderer {
     /// - `.paused` / `.setup`: monochrome template `WxMenuBarIcon` at 50% opacity
     /// - `.offline` / `.authError` / `.serviceUnavailable`: non-template dynamic-appearance composite
     ///   matching light/dark menu bar with a 1.5pt transparent halo gap around the 11pt colored badge.
-    static func image(for status: AppStatus) -> NSImage {
+    static func image(
+        for status: AppStatus,
+        colorScheme: ColorScheme? = nil,
+        contrast: ColorSchemeContrast? = nil
+    ) -> NSImage {
         switch status {
         case .syncing:
             let config = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
@@ -1084,14 +1231,22 @@ enum MenuBarIconRenderer {
 
         case .offline:
             return badgedIcon(
-                badgeColor: NSColor(srgbRed: 0xB3 / 255.0, green: 0x55 / 255.0, blue: 0, alpha: 1.0),
-                symbol: "–"
+                colorName: "WxOrangeFill",
+                fallbackNormal: NSColor(srgbRed: 0xB3 / 255.0, green: 0x55 / 255.0, blue: 0, alpha: 1.0),
+                fallbackHighContrast: NSColor(srgbRed: 0x8A / 255.0, green: 0x3D / 255.0, blue: 0, alpha: 1.0),
+                symbol: "–",
+                colorSchemeHint: colorScheme,
+                contrastHint: contrast
             )
 
         case .authError, .serviceUnavailable:
             return badgedIcon(
-                badgeColor: NSColor(srgbRed: 0xE0 / 255.0, green: 0x24 / 255.0, blue: 0x2B / 255.0, alpha: 1.0),
-                symbol: "!"
+                colorName: "WxRedFill",
+                fallbackNormal: NSColor(srgbRed: 0xE0 / 255.0, green: 0x24 / 255.0, blue: 0x2B / 255.0, alpha: 1.0),
+                fallbackHighContrast: NSColor(srgbRed: 0xB3 / 255.0, green: 0, blue: 0x1B / 255.0, alpha: 1.0),
+                symbol: "!",
+                colorSchemeHint: colorScheme,
+                contrastHint: contrast
             )
         }
     }
@@ -1114,10 +1269,40 @@ enum MenuBarIconRenderer {
         return img
     }
 
-    private static func badgedIcon(badgeColor: NSColor, symbol: String) -> NSImage {
+    private static func badgedIcon(
+        colorName: String,
+        fallbackNormal: NSColor,
+        fallbackHighContrast: NSColor,
+        symbol: String,
+        colorSchemeHint: ColorScheme?,
+        contrastHint: ColorSchemeContrast?
+    ) -> NSImage {
         let canvasSize = NSSize(width: 24, height: 18)
         let img = NSImage(size: canvasSize, flipped: false) { _ in
-            let isDarkBar = NSAppearance.currentDrawing().bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let currentAppearance = NSAppearance.currentDrawing()
+            let match = currentAppearance.bestMatch(from: [
+                .accessibilityHighContrastDarkAqua,
+                .accessibilityHighContrastVibrantDark,
+                .accessibilityHighContrastAqua,
+                .accessibilityHighContrastVibrantLight,
+                .darkAqua,
+                .vibrantDark,
+                .aqua,
+                .vibrantLight,
+            ])
+            let isDarkBar: Bool = switch match {
+            case .darkAqua, .vibrantDark, .accessibilityHighContrastDarkAqua, .accessibilityHighContrastVibrantDark:
+                true
+            case .aqua, .vibrantLight, .accessibilityHighContrastAqua, .accessibilityHighContrastVibrantLight:
+                false
+            default:
+                colorSchemeHint == .dark
+            }
+            let isHighContrast = contrastHint == .increased
+                || match == .accessibilityHighContrastDarkAqua
+                || match == .accessibilityHighContrastVibrantDark
+                || match == .accessibilityHighContrastAqua
+                || match == .accessibilityHighContrastVibrantLight
             let glyphColor = isDarkBar
                 ? NSColor(white: 1.0, alpha: 0.92)
                 : NSColor(white: 0.0, alpha: 0.88)
@@ -1150,7 +1335,24 @@ enum MenuBarIconRenderer {
             NSBezierPath(ovalIn: cutoutRect).fill()
             NSGraphicsContext.restoreGraphicsState()
 
-            // Fill colored badge circle
+            // Resolve badge fill dynamically from Assets.xcassets (`WxOrangeFill` / `WxRedFill`)
+            let badgeColor: NSColor
+            if let catalogColor = NSColor(named: NSColor.Name(colorName)) {
+                let targetAppearanceName: NSAppearance.Name = isHighContrast
+                    ? (isDarkBar ? .accessibilityHighContrastDarkAqua : .accessibilityHighContrastAqua)
+                    : (isDarkBar ? .darkAqua : .aqua)
+                if let targetAppearance = NSAppearance(named: targetAppearanceName) {
+                    var resolved = catalogColor
+                    targetAppearance.performAsCurrentDrawingAppearance {
+                        resolved = catalogColor.usingColorSpace(.sRGB) ?? catalogColor
+                    }
+                    badgeColor = resolved
+                } else {
+                    badgeColor = catalogColor
+                }
+            } else {
+                badgeColor = isHighContrast ? fallbackHighContrast : fallbackNormal
+            }
             badgeColor.setFill()
             NSBezierPath(ovalIn: badgeRect).fill()
 

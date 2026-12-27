@@ -13,6 +13,35 @@ struct HistoryPage: View {
 
     @Bindable var manager: SyncManager
     @State private var filter: Filter = .all
+    @State private var stackTopY: CGFloat = 0
+    @State private var headerTopY: CGFloat = 0
+    @State private var liveGroupHeight: CGFloat = 0
+
+    static func emptyStateMessage(totalHistoryCount: Int) -> String {
+        totalHistoryCount == 0
+            ? "首次同步完成后，记录会显示在这里"
+            : "当前筛选条件下暂无同步记录"
+    }
+
+    static func formattedCountCells(for item: SyncHistoryEntry) -> (records: String, media: String, batches: String) {
+        let hideCounts = !item.success || item.isNoChange
+        let recText = (hideCounts || item.recordsExtracted == 0) ? "" : Format.int(item.recordsExtracted)
+        let medText = (hideCounts || item.blobsStaged == 0) ? "" : Format.int(item.blobsStaged)
+        let batText = (hideCounts || item.batchesDelivered == 0) ? "" : Format.int(item.batchesDelivered)
+        return (recText, medText, batText)
+    }
+
+    private var hasLiveSyncGroup: Bool {
+        if case .syncing = manager.appStatus { return true }
+        return false
+    }
+
+    private var headerTopShieldHeight: CGFloat {
+        guard hasLiveSyncGroup else { return DS.headerHeight }
+        let pinnedOverflow = headerTopY - (stackTopY + liveGroupHeight)
+        guard pinnedOverflow > 0.5 else { return 0 }
+        return min(DS.headerHeight, ceil(pinnedOverflow) + 2)
+    }
 
     private var succeededCount: Int {
         manager.history.filter(\.success).count
@@ -40,11 +69,18 @@ struct HistoryPage: View {
             if case .syncing(let progress) = manager.appStatus {
                 liveSyncGroup(progress: progress)
                     .padding(.bottom, 14)
+                    .onGeometryChange(for: CGFloat.self) { proxy in
+                        proxy.size.height
+                    } action: { newHeight in
+                        if newHeight > 0 && abs(newHeight - liveGroupHeight) >= 0.5 {
+                            liveGroupHeight = newHeight
+                        }
+                    }
             }
 
             Section {
                 if filteredEntries.isEmpty {
-                    Text("首次同步完成后，记录会显示在这里")
+                    Text(Self.emptyStateMessage(totalHistoryCount: manager.history.count))
                         .font(.system(size: 12))
                         .foregroundStyle(DS.secondaryLabel)
                         .padding(.vertical, 14)
@@ -63,6 +99,13 @@ struct HistoryPage: View {
                 }
             } header: {
                 pinnedHeader
+            }
+        }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.frame(in: .scrollView).minY
+        } action: { newY in
+            if abs(newY - stackTopY) >= 0.5 {
+                stackTopY = newY
             }
         }
     }
@@ -167,8 +210,19 @@ struct HistoryPage: View {
 
             WxDivider()
         }
-        .background(DS.window)
-        .zIndex(1)
+        .background(alignment: .bottom) {
+            DS.window
+                .padding(.horizontal, -DS.pagePaddingX)
+                .padding(.top, -headerTopShieldHeight)
+        }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.frame(in: .scrollView).minY
+        } action: { newY in
+            if abs(newY - headerTopY) >= 0.5 {
+                headerTopY = newY
+            }
+        }
+        .zIndex(10)
     }
 
     private func tableHeaderText(_ title: String, alignment: Alignment) -> some View {
@@ -182,18 +236,20 @@ struct HistoryPage: View {
     // MARK: - Table Row
 
     private func historyRow(item: SyncHistoryEntry, dayLabel: String, showDay: Bool) -> some View {
-        let hideCounts = !item.success || item.isNoChange
-        let recText = hideCounts ? "" : Format.int(item.recordsExtracted)
-        let medText = (hideCounts || item.blobsStaged == 0) ? "" : Format.int(item.blobsStaged)
-        let batText = hideCounts ? "" : Format.int(item.batchesDelivered)
+        let counts = Self.formattedCountCells(for: item)
+        let recText = counts.records
+        let medText = counts.media
+        let batText = counts.batches
 
         return MainGrid(alignment: .top) {
             ProportionalRowLayout(weights: leadWeights, alignment: .top) {
-                Text(showDay ? dayLabel : "")
+                Text(dayLabel)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.primary)
+                    .opacity(showDay ? 1 : 0)
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityElement(children: .ignore)
                     .accessibilityLabel(dayLabel)
 
                 Text(Format.hms(item.timestamp))

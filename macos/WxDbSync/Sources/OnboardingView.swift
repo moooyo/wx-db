@@ -11,6 +11,7 @@ struct OnboardingWindowView: View {
     var initialStep: Int = 1
     let onDismiss: () -> Void
     let onFinishAndShowPanel: () -> Void
+    var onFinishRerun: (() -> Void)? = nil
 
     @State private var step: Int = 1
     @State private var serverURL: String = ""
@@ -24,6 +25,7 @@ struct OnboardingWindowView: View {
     @State private var measuredContentHeight: CGFloat = 0
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.openWindow) private var openWindow
 
     private let stepTitles = [
         "欢迎使用 WxDbSync",
@@ -39,9 +41,36 @@ struct OnboardingWindowView: View {
 
     private let stepNames = ["磁盘权限", "归档服务器", "开始同步"]
 
-    private var hasDetectedWeChat: Bool {
-        manager.wechatVersion != nil
-            || !manager.config.wechatDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    @MainActor
+    static func hasDetectedWeChatAccount(for manager: SyncManager) -> Bool {
+        !manager.config.wechatDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !manager.config.wxid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    @MainActor
+    static func canProceedStep1(for manager: SyncManager) -> Bool {
+        manager.hasFullDiskAccess && hasDetectedWeChatAccount(for: manager)
+    }
+
+    @MainActor
+    static func step1PermissionStatusText(for manager: SyncManager, recheckTimestamp: Date?) -> String {
+        if manager.hasFullDiskAccess {
+            return hasDetectedWeChatAccount(for: manager)
+                ? "已授权"
+                : "已授权，但尚未检测到微信账号目录"
+        }
+        if let ts = recheckTimestamp {
+            return "仍未授权，\(Format.hms(ts)) 检测"
+        }
+        return "macOS 需要你手动允许，才能读取微信数据"
+    }
+
+    private var hasDetectedWeChatAccount: Bool {
+        Self.hasDetectedWeChatAccount(for: manager)
+    }
+
+    private var canProceedStep1: Bool {
+        Self.canProceedStep1(for: manager)
     }
 
     var body: some View {
@@ -55,11 +84,12 @@ struct OnboardingWindowView: View {
                     .foregroundStyle(.primary)
                     .padding(.top, 12)
 
-                Text(step == 3 && !manager.needsInitialSetup ? "新配置会立即生效，同步进度可在菜单栏查看。" : stepLeads[step - 1])
+                Text(stepLeads[step - 1])
                     .font(.system(size: 13))
                     .foregroundStyle(DS.secondaryLabel)
                     .multilineTextAlignment(.center)
-                    .frame(maxWidth: 440, minHeight: 34, alignment: .top)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 440, alignment: .top)
                     .padding(.top, 4)
             }
             .padding(.top, 2)
@@ -67,7 +97,7 @@ struct OnboardingWindowView: View {
 
             // 3-Step Horizontal Stepper
             stepperBar
-                .padding(.top, 16)
+                .padding(.top, 20)
 
             // Step Body
             VStack(alignment: .leading, spacing: 0) {
@@ -83,7 +113,7 @@ struct OnboardingWindowView: View {
             .padding(.top, 22)
             .padding(.horizontal, 36)
             .padding(.bottom, 24)
-            .frame(maxWidth: .infinity, minHeight: 184, alignment: .topLeading)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
             .transaction { $0.animation = nil }
 
             // Footer Bar
@@ -91,6 +121,7 @@ struct OnboardingWindowView: View {
             HStack {
                 if step == 1 {
                     Button("稍后") {
+                        manager.consumePendingFDARelaunchOnboarding()
                         manager.onboardingDismissed = true
                         onDismiss()
                     }
@@ -142,8 +173,13 @@ struct OnboardingWindowView: View {
             step = min(3, max(1, initialStep))
             serverURL = manager.config.apiBaseURL
             token = manager.apiToken
+            revealToken = false
+            step2Outcome = nil
+            recheckTimestamp = nil
+            isFinishing = false
             enableRealtime = manager.config.realtimeEnabled
-            enableLoginItem = true
+            manager.loginItemEnabled = LoginItemService.isInstalled()
+            enableLoginItem = manager.needsInitialSetup ? true : manager.loginItemEnabled
             manager.refreshPermissions()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -159,7 +195,7 @@ struct OnboardingWindowView: View {
         HStack(spacing: 12) {
             ForEach(Array(stepNames.enumerated()), id: \.offset) { idx, label in
                 let num = idx + 1
-                let done = num < step || (num == 1 && manager.hasFullDiskAccess)
+                let done = num < step || (num == 1 && canProceedStep1)
                 let current = num == step
 
                 if idx > 0 {
@@ -209,25 +245,27 @@ struct OnboardingWindowView: View {
 
     private var step1PermissionContent: some View {
         let granted = manager.hasFullDiskAccess
-        let permStatusText: String = {
-            if granted {
-                return "已授权"
-            }
-            if let ts = recheckTimestamp {
-                return "仍未授权，\(Format.hms(ts)) 检测"
-            }
-            return "macOS 需要你手动允许，才能读取微信数据"
-        }()
+        let hasAccount = hasDetectedWeChatAccount
+        let ready = granted && hasAccount
+        let permStatusText = Self.step1PermissionStatusText(for: manager, recheckTimestamp: recheckTimestamp)
 
         let accountStatusText: String = {
-            let ver = manager.wechatVersion ?? "4.2.1"
-            if !hasDetectedWeChat {
-                return "没有找到微信 \(ver)"
+            if hasAccount {
+                if let ver = manager.wechatVersion {
+                    return "已识别 \(manager.config.wxid)，微信 \(ver)"
+                }
+                return "已识别 \(manager.config.wxid)"
             }
-            if granted && !manager.config.wxid.isEmpty {
-                return "已识别 \(manager.config.wxid)，微信 \(ver)"
+            if granted {
+                if let ver = manager.wechatVersion {
+                    return "已找到微信 \(ver)，但尚未检测到账号目录，请登录微信后重新检测"
+                }
+                return "尚未检测到微信账号目录，请先安装并登录微信"
             }
-            return "已找到微信 \(ver)，授权后自动识别账号"
+            if let ver = manager.wechatVersion {
+                return "已找到微信 \(ver)，授权后自动识别账号"
+            }
+            return "授权后自动检测本机微信账号"
         }()
 
         return WxGroupBox {
@@ -235,11 +273,11 @@ struct OnboardingWindowView: View {
                 HStack(spacing: 12) {
                     ZStack {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(granted ? DS.greenTint : DS.orangeTint)
+                            .fill(ready ? DS.greenTint : DS.orangeTint)
                             .frame(width: 34, height: 34)
                         Image(systemName: "lock")
                             .font(.system(size: 16, weight: .medium))
-                            .foregroundStyle(granted ? DS.greenText : DS.orangeText)
+                            .foregroundStyle(ready ? DS.greenText : DS.orangeText)
                     }
 
                     VStack(alignment: .leading, spacing: 1) {
@@ -248,24 +286,31 @@ struct OnboardingWindowView: View {
                             .foregroundStyle(.primary)
                         Text(permStatusText)
                             .font(.system(size: 12))
-                            .foregroundStyle(granted ? DS.greenText : DS.secondaryLabel)
+                            .foregroundStyle(ready ? DS.greenText : (granted ? DS.orangeText : DS.secondaryLabel))
                             .monospacedDigit()
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                    if !granted {
+                    if !ready {
                         Button("重新检测") {
                             manager.refreshPermissions()
                             if !manager.hasFullDiskAccess {
                                 recheckTimestamp = Date()
+                            } else {
+                                recheckTimestamp = nil
                             }
                         }
-                        .buttonStyle(WxCapsuleButtonStyle(prominent: false, height: 28, horizontalPadding: 13))
+                        .buttonStyle(WxCapsuleButtonStyle(prominent: granted, small: true))
+                        .defaultActionShortcut(granted)
 
-                        Button("打开系统设置…") {
-                            manager.openFullDiskAccessSettings()
+                        if !granted {
+                            Button("打开系统设置…") {
+                                manager.markPendingFDARelaunchOnboarding()
+                                manager.openFullDiskAccessSettings()
+                            }
+                            .buttonStyle(WxCapsuleButtonStyle(prominent: true, small: true))
+                            .defaultActionShortcut(true)
                         }
-                        .buttonStyle(WxCapsuleButtonStyle(prominent: true, height: 28, horizontalPadding: 13))
                     }
                 }
                 .frame(minHeight: 62)
@@ -413,7 +458,7 @@ struct OnboardingWindowView: View {
     private var canProceed: Bool {
         switch step {
         case 1:
-            return manager.hasFullDiskAccess && hasDetectedWeChat
+            return canProceedStep1
         case 2:
             return step2Outcome?.isRunning != true
                 && !serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -424,7 +469,7 @@ struct OnboardingWindowView: View {
     }
 
     private var isFooterProminent: Bool {
-        !(step == 1 && !manager.hasFullDiskAccess)
+        step == 1 ? canProceedStep1 : true
     }
 
     private var footerButtonTitle: String {
@@ -448,6 +493,7 @@ struct OnboardingWindowView: View {
             .frame(minWidth: 56)
         }
         .buttonStyle(WxCapsuleButtonStyle(prominent: isFooterProminent))
+        .defaultActionShortcut(isFooterProminent)
         .disabled(!canProceed)
     }
 
@@ -504,10 +550,32 @@ struct OnboardingWindowView: View {
                 startInitialSync: wasSetup
             )
             isFinishing = false
-            onDismiss()
             if wasSetup {
+                onDismiss()
                 onFinishAndShowPanel()
+            } else {
+                if let onFinishRerun {
+                    onFinishRerun()
+                } else {
+                    if NSApp.activationPolicy() != .regular {
+                        NSApp.setActivationPolicy(.regular)
+                    }
+                    openWindow(id: "main")
+                    NSApp.activate()
+                }
+                onDismiss()
             }
+        }
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func defaultActionShortcut(_ isActive: Bool) -> some View {
+        if isActive {
+            self.keyboardShortcut(.defaultAction)
+        } else {
+            self
         }
     }
 }

@@ -311,6 +311,7 @@ pub async fn dispatch(sub: WechatCmd, #[allow(unused)] archive_root: Option<&std
                 spool_dir: spool,
                 server_url,
                 sync_token: resolved_token,
+                pure_memory_mode: true,
                 max_mem_mb,
                 spill_after_secs,
                 flush_secs,

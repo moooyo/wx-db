@@ -26,7 +26,10 @@ struct WxDbSyncApp: App {
                     wireDelegateActions()
                     guard !checkedInitialLaunch else { return }
                     checkedInitialLaunch = true
-                    if manager.shouldPresentOnboardingOnLaunch {
+                    if manager.hasPendingFDARelaunchOnboarding {
+                        manager.consumePendingFDARelaunchOnboarding()
+                        showOnboarding()
+                    } else if manager.shouldPresentOnboardingOnLaunch {
                         showOnboarding()
                     }
                 }
@@ -71,23 +74,16 @@ struct WxDbSyncApp: App {
                 .keyboardShortcut(",", modifiers: .command)
             }
 
-            // File menu: keep Close Window (⌘W), omit New item
+            // File menu: omit New and Save items (macOS native Close Window ⌘W handles closing the key window)
             CommandGroup(replacing: .newItem) {}
-            CommandGroup(replacing: .saveItem) {
-                Button("关闭窗口") {
-                    NSApp.keyWindow?.performClose(nil)
-                }
-                .keyboardShortcut("w", modifiers: .command)
-                .disabled(NSApp.keyWindow == nil)
-            }
+            CommandGroup(replacing: .saveItem) {}
 
             // View menu: 概览 ⌘1 / 同步记录 ⌘2 / 传输队列 ⌘3 / 诊断 ⌘4 (with current page checkmark)
             CommandGroup(replacing: .sidebar) {
                 ForEach(Array(SidebarSection.allCases.enumerated()), id: \.element.id) { index, section in
                     Toggle(section.rawValue, isOn: Binding(
                         get: { manager.selectedSection == section },
-                        set: { selected in
-                            guard selected else { return }
+                        set: { _ in
                             manager.selectedSection = section
                             showMainOrOnboarding()
                         }
@@ -95,6 +91,7 @@ struct WxDbSyncApp: App {
                     .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
                 }
             }
+            CommandGroup(replacing: .toolbar) {}
 
             // Sync menu: 立即同步 ⌘R; 实时监听 / 定期兜底同步 toggles
             CommandMenu("同步") {
@@ -102,7 +99,7 @@ struct WxDbSyncApp: App {
                     manager.triggerSyncOrRetry()
                 }
                 .keyboardShortcut("r", modifiers: .command)
-                .disabled(manager.isSyncing || manager.appStatus.isSetup)
+                .disabled(manager.appStatus.isSyncing || manager.isRetryingSync || manager.appStatus.isSetup)
 
                 Divider()
 
@@ -201,7 +198,23 @@ struct WxDbSyncApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var reopenPrimaryWindow: (() -> Void)?
     private var openWindowIDs: Set<String> = []
-    private var closeObservers: [ObjectIdentifier: NSObjectProtocol] = [:]
+    private var windowIDByKey: [ObjectIdentifier: String] = [:]
+    private var globalWindowCloseObserver: NSObjectProtocol?
+
+    override init() {
+        super.init()
+        globalWindowCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let closingWindow = notification.object as? NSWindow
+            let closingKey = closingWindow.map(ObjectIdentifier.init)
+            MainActor.assumeIsolated {
+                self?.handleAnyWindowWillClose(windowKey: closingKey)
+            }
+        }
+    }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
@@ -222,25 +235,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func registerOpenWindow(id: String, window: NSWindow) {
         openWindowIDs.insert(id)
+        windowIDByKey[ObjectIdentifier(window)] = id
         promoteToRegular()
-
-        let key = ObjectIdentifier(window)
-        guard closeObservers[key] == nil else { return }
-        closeObservers[key] = NotificationCenter.default.addObserver(
-            forName: NSWindow.willCloseNotification,
-            object: window,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.handleWindowClosed(id: id, windowKey: key)
-            }
-        }
     }
 
-    private func handleWindowClosed(id: String, windowKey: ObjectIdentifier) {
-        openWindowIDs.remove(id)
-        if let token = closeObservers.removeValue(forKey: windowKey) {
-            NotificationCenter.default.removeObserver(token)
+    private func handleAnyWindowWillClose(windowKey: ObjectIdentifier?) {
+        if let windowKey, let id = windowIDByKey.removeValue(forKey: windowKey) {
+            openWindowIDs.remove(id)
         }
         DispatchQueue.main.async { [weak self] in
             self?.demoteToAccessoryIfNoStandardWindows()
@@ -270,27 +271,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Programmatically opens the `MenuBarExtra(.window)` popover by clicking its visible
-    /// `NSStatusBarWindow` center once (SwiftUI on macOS 26/27 leaves `NSStatusBarButton.action == nil`).
+    private func hasVisibleMenuBarExtraPopover() -> Bool {
+        NSApp.windows.contains { win in
+            win.isVisible && NSStringFromClass(type(of: win)).contains("MenuBarExtra")
+        }
+    }
+
+    private func findStatusBarButton(in view: NSView?) -> NSStatusBarButton? {
+        guard let view else { return nil }
+        if let button = view as? NSStatusBarButton {
+            return button
+        }
+        for subview in view.subviews {
+            if let found = findStatusBarButton(in: subview) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    /// Programmatically opens the `MenuBarExtra(.window)` popover in-process via the app's own
+    /// `NSStatusBarWindow` / `NSStatusBarButton` without requiring Accessibility permissions.
     func openMenuBarExtraPanel() {
         NSApp.activate(ignoringOtherApps: true)
-        DispatchQueue.main.async {
-            guard let screenHeight = NSScreen.screens.first?.frame.height else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.hasVisibleMenuBarExtraPopover() else { return }
             for win in NSApp.windows {
                 let cls = NSStringFromClass(type(of: win))
                 guard cls.contains("StatusBar"),
                       win.isVisible,
-                      win.frame.width > 0,
-                      win.frame.origin.y > 0
+                      win.frame.width > 0
                 else { continue }
-                let pt = CGPoint(x: win.frame.midX, y: screenHeight - win.frame.midY)
-                if let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
-                   let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left)
-                {
-                    down.post(tap: .cghidEventTap)
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
-                        up.post(tap: .cghidEventTap)
+
+                let button = self.findStatusBarButton(in: win.contentView)
+                if let button {
+                    button.performClick(nil)
+                    if self.hasVisibleMenuBarExtraPopover() {
+                        return
                     }
+                }
+
+                let locInWindow: NSPoint
+                if let button {
+                    locInWindow = button.convert(
+                        NSPoint(x: button.bounds.midX, y: button.bounds.midY),
+                        to: nil
+                    )
+                } else {
+                    locInWindow = NSPoint(x: win.frame.width / 2, y: win.frame.height / 2)
+                }
+                let ts = ProcessInfo.processInfo.systemUptime
+                if let down = NSEvent.mouseEvent(
+                    with: .leftMouseDown,
+                    location: locInWindow,
+                    modifierFlags: [],
+                    timestamp: ts,
+                    windowNumber: win.windowNumber,
+                    context: nil,
+                    eventNumber: 0,
+                    clickCount: 1,
+                    pressure: 1.0
+                ), let up = NSEvent.mouseEvent(
+                    with: .leftMouseUp,
+                    location: locInWindow,
+                    modifierFlags: [],
+                    timestamp: ts + 0.02,
+                    windowNumber: win.windowNumber,
+                    context: nil,
+                    eventNumber: 0,
+                    clickCount: 1,
+                    pressure: 0.0
+                ) {
+                    win.sendEvent(down)
+                    win.sendEvent(up)
                 }
                 return
             }

@@ -4,10 +4,16 @@ import SwiftUI
 /// Dynamic menu bar icon rendered in `MenuBarExtra`'s label.
 struct MenuBarIconLabel: View {
     let status: AppStatus
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
-        Image(nsImage: MenuBarIconRenderer.image(for: status))
-            .accessibilityLabel("WxDbSync：\(status.title)")
+        Image(nsImage: MenuBarIconRenderer.image(
+            for: status,
+            colorScheme: colorScheme,
+            contrast: contrast
+        ))
+        .accessibilityLabel("WxDbSync：\(status.title)")
     }
 }
 
@@ -20,9 +26,16 @@ struct MenuBarPanelView: View {
     let openOnboarding: () -> Void
     let quitApp: () -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
+    @FocusState private var focusedMenuItem: PanelMenuItem?
+
+    private enum PanelMenuItem: Int, CaseIterable, Hashable {
+        case openMain = 0
+        case settings = 1
+        case quit = 2
+    }
 
     private struct MetricItem: Identifiable {
         let id: String
@@ -129,24 +142,80 @@ struct MenuBarPanelView: View {
                 WxDivider()
                     .padding(.bottom, 8)
 
-                PanelMenuRow(title: "打开主窗口", shortcut: nil) {
-                    if status.isSetup {
-                        openOnboarding()
-                    } else {
-                        openMainWindow()
-                    }
+                PanelMenuRow(
+                    title: "打开主窗口",
+                    shortcut: nil,
+                    isFocused: focusedMenuItem == .openMain
+                ) {
+                    triggerPanelMenuItem(.openMain, status: status)
                 }
+                .focusable()
+                .focusEffectDisabled()
+                .focused($focusedMenuItem, equals: .openMain)
 
-                PanelMenuRow(title: "设置…", shortcut: "⌘,") {
-                    openSettings()
+                PanelMenuRow(
+                    title: "设置…",
+                    shortcut: "⌘,",
+                    isFocused: focusedMenuItem == .settings
+                ) {
+                    triggerPanelMenuItem(.settings, status: status)
                 }
+                .focusable()
+                .focusEffectDisabled()
+                .focused($focusedMenuItem, equals: .settings)
+                .keyboardShortcut(",", modifiers: .command)
 
-                PanelMenuRow(title: "退出 WxDbSync", shortcut: "⌘Q") {
-                    quitApp()
+                PanelMenuRow(
+                    title: "退出 WxDbSync",
+                    shortcut: "⌘Q",
+                    isFocused: focusedMenuItem == .quit
+                ) {
+                    triggerPanelMenuItem(.quit, status: status)
                 }
+                .focusable()
+                .focusEffectDisabled()
+                .focused($focusedMenuItem, equals: .quit)
+                .keyboardShortcut("q", modifiers: .command)
             }
         }
         .padding(12)
+        .onKeyPress(.upArrow) {
+            movePanelMenuFocus(delta: -1)
+        }
+        .onKeyPress(.downArrow) {
+            movePanelMenuFocus(delta: 1)
+        }
+        .onKeyPress(.return) {
+            guard let item = focusedMenuItem else { return .ignored }
+            triggerPanelMenuItem(item, status: status)
+            return .handled
+        }
+    }
+
+    private func movePanelMenuFocus(delta: Int) -> KeyPress.Result {
+        let all = PanelMenuItem.allCases
+        if let current = focusedMenuItem, let idx = all.firstIndex(of: current) {
+            let next = all[(idx + delta + all.count) % all.count]
+            focusedMenuItem = next
+        } else {
+            focusedMenuItem = delta >= 0 ? all.first : all.last
+        }
+        return .handled
+    }
+
+    private func triggerPanelMenuItem(_ item: PanelMenuItem, status: AppStatus) {
+        switch item {
+        case .openMain:
+            if status.isSetup {
+                openOnboarding()
+            } else {
+                openMainWindow()
+            }
+        case .settings:
+            openSettings()
+        case .quit:
+            quitApp()
+        }
     }
 
     @ViewBuilder
@@ -175,8 +244,9 @@ struct MenuBarPanelView: View {
                             .fill(DS.track)
                         HStack(spacing: 0) {
                             Rectangle()
-                                .fill(Color(red: 0, green: 0.533, blue: 1.0, opacity: colorScheme == .dark ? 0.30 : 0.20))
+                                .fill(DS.accentTint)
                                 .frame(width: geo.size.width * CGFloat(pct) / 100.0)
+                                .animation(reduceMotion ? nil : .linear(duration: 0.25), value: pct)
                             Spacer(minLength: 0)
                         }
                         .clipShape(Capsule())
@@ -184,6 +254,11 @@ struct MenuBarPanelView: View {
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(.primary)
                             .monospacedDigit()
+                    }
+                    .overlay {
+                        if contrast == .increased {
+                            Capsule().strokeBorder(DS.fieldBorder, lineWidth: 1)
+                        }
                     }
                 }
                 .frame(height: 36)
@@ -200,6 +275,11 @@ struct MenuBarPanelView: View {
                             .foregroundStyle(.primary)
                     }
                 }
+                .overlay {
+                    if contrast == .increased {
+                        Capsule().strokeBorder(DS.fieldBorder, lineWidth: 1)
+                    }
+                }
                 .frame(height: 36)
                 .accessibilityLabel("正在同步")
             }
@@ -207,6 +287,11 @@ struct MenuBarPanelView: View {
             ZStack {
                 Capsule().fill(DS.track)
                 WxSpinnerArc(size: 17, lineWidth: 2.2, color: DS.accent)
+            }
+            .overlay {
+                if contrast == .increased {
+                    Capsule().strokeBorder(DS.fieldBorder, lineWidth: 1)
+                }
             }
             .frame(height: 36)
             .accessibilityLabel("正在重试")
@@ -220,6 +305,11 @@ struct MenuBarPanelView: View {
                         .font(.system(size: 13, weight: .semibold))
                 }
                 .foregroundStyle(DS.greenText)
+            }
+            .overlay {
+                if contrast == .increased {
+                    Capsule().strokeBorder(DS.fieldBorder, lineWidth: 1)
+                }
             }
             .frame(height: 36)
             .accessibilityLabel("已同步")
@@ -301,35 +391,64 @@ struct MenuBarPanelView: View {
     }
 }
 
+private extension EnvironmentValues {
+    @Entry var panelMenuRowHighlighted: Bool = false
+}
+
 private struct PanelMenuRow: View {
     let title: String
     let shortcut: String?
+    var isFocused: Bool = false
     let action: () -> Void
-    @State private var isHovered = false
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 8) {
-                Text(title)
-                    .font(.system(size: 13))
-                    .foregroundStyle(isHovered ? Color.white : Color.primary)
-                Spacer(minLength: 8)
-                if let shortcut {
-                    Text(shortcut)
-                        .font(.system(size: 13))
-                        .foregroundStyle(isHovered ? Color.white.opacity(0.9) : DS.secondaryLabel)
-                }
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 28)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                isHovered ? DS.action : Color.clear,
-                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            PanelMenuRowLabel(title: title, shortcut: shortcut)
         }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
+        .buttonStyle(PanelMenuRowButtonStyle(isFocused: isFocused))
+    }
+}
+
+private struct PanelMenuRowLabel: View {
+    let title: String
+    let shortcut: String?
+    @Environment(\.panelMenuRowHighlighted) private var isHighlighted
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.system(size: 13))
+                .foregroundStyle(isHighlighted ? Color.white : Color.primary)
+            Spacer(minLength: 8)
+            if let shortcut {
+                Text(shortcut)
+                    .font(.system(size: 13))
+                    .foregroundStyle(isHighlighted ? Color.white.opacity(0.9) : DS.secondaryLabel)
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 28)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct PanelMenuRowButtonStyle: ButtonStyle {
+    let isFocused: Bool
+    @State private var isHovered = false
+
+    private static let pressedBlue = Color(red: 0, green: 0.376, blue: 0.761)
+
+    func makeBody(configuration: Configuration) -> some View {
+        let isHighlighted = configuration.isPressed || isHovered || isFocused
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let bg: Color = configuration.isPressed
+            ? Self.pressedBlue
+            : ((isHovered || isFocused) ? DS.action : Color.clear)
+
+        configuration.label
+            .environment(\.panelMenuRowHighlighted, isHighlighted)
+            .background(bg, in: shape)
+            .contentShape(shape)
+            .onHover { isHovered = $0 }
     }
 }

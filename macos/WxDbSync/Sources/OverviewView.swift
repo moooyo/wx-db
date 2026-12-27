@@ -6,6 +6,7 @@ import SwiftUI
 /// 3. Recent Syncs (lead) + Auto Sync & To-Do groups (side)
 struct OverviewPage: View {
     @Bindable var manager: SyncManager
+    var viewportHeight: CGFloat = 760
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
 
@@ -218,10 +219,11 @@ struct OverviewPage: View {
     private var archiveTotalsSection: some View {
         let remote = manager.remoteStatus
         let status = manager.appStatus
-        let isInitialSync: Bool = {
-            if case .syncing(let p) = status { return p.isInitial }
-            return false
+        let initialProgress: SyncProgress? = {
+            if case .syncing(let p) = status, p.isInitial { return p }
+            return nil
         }()
+        let isInitialSync = initialProgress != nil
         let staleNote: String = {
             if isInitialSync { return "正在写入" }
             if status.isOffline || status.isServerRejected {
@@ -230,6 +232,28 @@ struct OverviewPage: View {
                 }
             }
             return ""
+        }()
+
+        let messagesDisplay: String = {
+            if let prog = initialProgress {
+                let live = max(remote?.messages ?? 0, prog.completedRecords)
+                if live > 0 || remote != nil {
+                    return Format.int(live)
+                }
+                return "—"
+            }
+            return remote.map { Format.int($0.messages) } ?? "—"
+        }()
+
+        let mediaDisplay: String = {
+            if let prog = initialProgress {
+                let live = max(remote?.blobs_present ?? 0, prog.completedMedia)
+                if live > 0 || remote != nil {
+                    return Format.int(live)
+                }
+                return "—"
+            }
+            return remote.map { Format.int($0.blobs_present) } ?? "—"
         }()
 
         let corrupt = remote?.corrupt_blobs ?? 0
@@ -254,7 +278,7 @@ struct OverviewPage: View {
             MainGrid(alignment: .top) {
                 HStack(spacing: 0) {
                     ArchiveFigureCell(
-                        value: remote.map { Format.int($0.messages) } ?? "—",
+                        value: messagesDisplay,
                         caption: "消息"
                     )
                     ArchiveFigureCell(
@@ -269,7 +293,7 @@ struct OverviewPage: View {
             } side: {
                 HStack(spacing: 0) {
                     ArchiveFigureCell(
-                        value: remote.map { Format.int($0.blobs_present) } ?? "—",
+                        value: mediaDisplay,
                         caption: mediaCaption
                     )
                     ArchiveFigureCell(
@@ -284,7 +308,9 @@ struct OverviewPage: View {
     // MARK: - 3. Recent Syncs (Lead Column)
 
     private var recentSyncsSection: some View {
-        let maxRows = manager.remainingBatchCount > 0 ? 8 : 10
+        let baseRows = manager.remainingBatchCount > 0 ? 8 : 10
+        let extraRows = max(0, Int((viewportHeight - 760) / 37))
+        let maxRows = min(30, baseRows + extraRows)
         let entries = Array(manager.history.prefix(maxRows))
 
         return VStack(alignment: .leading, spacing: 0) {
@@ -308,20 +334,27 @@ struct OverviewPage: View {
                     .padding(.vertical, 14)
             } else {
                 ForEach(entries) { entry in
+                    let timeStr = Format.shortRecentTime(entry.timestamp)
+                    let summaryStr = recentSummaryText(entry)
+                    let triggerStr = entry.trigger.rawValue
+                    let durationStr = Format.durationSeconds(entry.durationSeconds)
+
                     WxDivider()
                     ProportionalRowLayout(weights: [18, 50, 16, 16], alignment: .center) {
-                        Text(Format.shortRecentTime(entry.timestamp))
+                        Text(timeStr)
                             .font(.system(size: 13))
                             .foregroundStyle(.primary)
                             .monospacedDigit()
                             .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .accessibilityLabel("时间 \(timeStr)")
 
                         HStack(spacing: 7) {
                             if !entry.success {
                                 WxCheckDot(state: .bad, size: 16)
                             }
-                            Text(recentSummaryText(entry))
+                            Text(summaryStr)
                                 .font(.system(size: 13))
                                 .foregroundStyle(
                                     !entry.success
@@ -333,19 +366,23 @@ struct OverviewPage: View {
                                 .truncationMode(.tail)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(entry.success ? "结果 \(summaryStr)" : "结果 失败 \(summaryStr)")
 
-                        Text(entry.trigger.rawValue)
+                        Text(triggerStr)
                             .font(.system(size: 13))
                             .foregroundStyle(DS.secondaryLabel)
                             .lineLimit(1)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .accessibilityLabel("触发 \(triggerStr)")
 
-                        Text(Format.durationSeconds(entry.durationSeconds))
+                        Text(durationStr)
                             .font(.system(size: 13))
                             .foregroundStyle(DS.secondaryLabel)
                             .monospacedDigit()
                             .lineLimit(1)
                             .frame(maxWidth: .infinity, alignment: .trailing)
+                            .accessibilityLabel("耗时 \(durationStr)")
                     }
                     .padding(.vertical, 9)
                     .accessibilityElement(children: .combine)
@@ -666,15 +703,17 @@ private struct FlowHorizontalLine: View {
             let pitch: CGFloat = 8.0
             let radius: CGFloat = 1.4
             let y = size.height / 2
-            var x = phase.truncatingRemainder(dividingBy: pitch)
-            if x < radius { x += 0 }
-            while x <= size.width - radius {
-                let dotRect = CGRect(x: x - radius, y: y - radius, width: radius * 2, height: radius * 2)
-                ctx.fill(Path(ellipseIn: dotRect), with: .color(color))
+            var x = radius + phase.truncatingRemainder(dividingBy: pitch) - pitch
+            while x <= size.width + radius {
+                if x >= -radius && x <= size.width + radius {
+                    let dotRect = CGRect(x: x - radius, y: y - radius, width: radius * 2, height: radius * 2)
+                    ctx.fill(Path(ellipseIn: dotRect), with: .color(color))
+                }
                 x += pitch
             }
         }
         .frame(height: 3)
+        .clipped()
     }
 }
 

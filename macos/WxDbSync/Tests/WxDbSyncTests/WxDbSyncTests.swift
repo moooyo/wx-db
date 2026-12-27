@@ -227,7 +227,6 @@ struct AppStatusStateTests {
             httpStatus: 200,
             latencyMs: 12,
             title: "连接成功",
-            subtitle: "ok",
             testedAt: Date(),
             remoteStatus: status
         )
@@ -1466,7 +1465,6 @@ struct CollectorBridgeAndQueueTests {
                     httpStatus: 200,
                     latencyMs: 8,
                     title: "连接成功",
-                    subtitle: "ok",
                     testedAt: Date(),
                     remoteStatus: okStatus
                 )
@@ -1513,7 +1511,6 @@ struct CollectorBridgeAndQueueTests {
                     httpStatus: 502,
                     latencyMs: 25,
                     title: "HTTP 502 · 服务异常",
-                    subtitle: "bad gateway",
                     testedAt: Date(),
                     remoteStatus: nil
                 )
@@ -1551,5 +1548,262 @@ struct CollectorBridgeAndQueueTests {
         #expect(m.doctorFailureCount == 1)
         #expect(m.logEntries.contains(where: { $0.level == .error && $0.message.contains("V2 AES") }))
         #expect(!m.logEntries.contains(where: { $0.message.contains("自检通过") }))
+    }
+}
+
+// MARK: - 5. Design Audit Wave 1 & Wave 2 Regression Tests
+
+@Suite("Design Audit Wave 1 & 2 Behavior")
+@MainActor
+struct DesignAuditWaveTests {
+    @Test("makeCollectorRunConfig forwards pureMemoryMode accurately for true and false")
+    func collectorRunConfigForwardsPureMemoryMode() {
+        let m = makeConfiguredManager()
+        m.config.pureMemoryMode = true
+        #expect(m.makeCollectorRunConfig(catchupIntervalSeconds: 600).pureMemoryMode == true)
+
+        m.config.pureMemoryMode = false
+        #expect(m.makeCollectorRunConfig(catchupIntervalSeconds: 600).pureMemoryMode == false)
+
+        // Headless smoke render of QueuePage in disk-first mode.
+        let rep = renderHeadless(QueuePage(manager: m), size: NSSize(width: 900, height: 640), dark: false)
+        #expect(rep != nil)
+    }
+
+    @Test("clearStaleRealtimeErrors clears watcher errors and paused state ignores stale spool error")
+    func staleRealtimeErrorsClearedAndIgnoredWhenStopped() {
+        let m = makeConfiguredManager()
+        m.realtimeError = "401 · Token 无效"
+        m.realtimeCatchupError = "The request timed out."
+        m.realtimeSpool?.last_error = "HTTP 503 Service Unavailable"
+
+        // When realtime is disabled and stopped, stale realtimeSpool.last_error must not pollute auth/offline detection.
+        m.realtimeError = nil
+        m.realtimeCatchupError = nil
+        m.config.realtimeEnabled = false
+        m.realtimeRunning = false
+        #expect(m.detectedAuthErrorCode == nil)
+        #expect(m.detectedOfflineReason == nil)
+
+        // When realtime is active, spool error is visible until cleared explicitly.
+        m.config.realtimeEnabled = true
+        m.realtimeRunning = true
+        m.realtimeError = "connection refused"
+        m.realtimeCatchupError = "timeout"
+        #expect(m.detectedAuthErrorCode == 503)
+
+        m.clearStaleRealtimeErrors()
+        #expect(m.realtimeError == nil)
+        #expect(m.realtimeCatchupError == nil)
+        #expect(m.realtimeSpool?.last_error == nil)
+        #expect(m.detectedAuthErrorCode == nil)
+        #expect(m.detectedOfflineReason == nil)
+    }
+
+    @Test("ServerVerificationOutcome highlights Token only on 401 and never on 503")
+    func serverOutcomeTokenHighlightRules() {
+        #expect(ServerVerificationOutcome.unauthorized401.highlightsToken == true)
+        #expect(ServerVerificationOutcome.unavailable503.highlightsToken == false)
+        #expect(ServerVerificationOutcome.unavailable503.highlightsURL == false)
+        #expect(ServerVerificationOutcome.timeout.highlightsToken == false)
+        #expect(ServerVerificationOutcome.timeout.highlightsURL == true)
+        #expect(ServerVerificationOutcome.badURL.highlightsURL == true)
+    }
+
+    @Test("detectAuthErrorCode matches relaxed 401/503 diagnostics and ignores unrelated numbers")
+    func detectAuthErrorCodeRelaxedAndSafe() {
+        #expect(SyncManager.detectAuthErrorCode(in: "HTTP 401 Unauthorized") == 401)
+        #expect(SyncManager.detectAuthErrorCode(in: "status: 401") == 401)
+        #expect(SyncManager.detectAuthErrorCode(in: "401 · Token 无效") == 401)
+        #expect(SyncManager.detectAuthErrorCode(in: "401，鉴权失败") == 401)
+        #expect(SyncManager.detectAuthErrorCode(in: "token rejected with 401") == 401)
+
+        #expect(SyncManager.detectAuthErrorCode(in: "HTTP 503") == 503)
+        #expect(SyncManager.detectAuthErrorCode(in: "status=503") == 503)
+        #expect(SyncManager.detectAuthErrorCode(in: "503 · 同步接口未开启") == 503)
+        #expect(SyncManager.detectAuthErrorCode(in: "503 sync disabled") == 503)
+
+        #expect(SyncManager.detectAuthErrorCode(in: "synced 4010 records") == nil)
+        #expect(SyncManager.detectAuthErrorCode(in: "delivered 503 records in batch") == nil)
+        #expect(SyncManager.detectAuthErrorCode(in: "processed 401 messages") == nil)
+    }
+
+    @Test("pendingFDARelaunchOnboarding mark and consume lifecycle persists and clears cleanly")
+    func pendingFDARelaunchLifecycle() {
+        let m = makeConfiguredManager()
+        defer { m.consumePendingFDARelaunchOnboarding() }
+
+        m.consumePendingFDARelaunchOnboarding()
+        #expect(!m.hasPendingFDARelaunchOnboarding)
+
+        m.markPendingFDARelaunchOnboarding()
+        #expect(m.hasPendingFDARelaunchOnboarding)
+
+        m.consumePendingFDARelaunchOnboarding()
+        #expect(!m.hasPendingFDARelaunchOnboarding)
+    }
+
+    @Test("nextCatchupDate anchors to realtimeLastCatchupDate or realtimeStartedAt instead of lastSyncDate")
+    func nextCatchupDateAnchorStability() {
+        let m = makeConfiguredManager()
+        m.config.autoSyncEnabled = true
+        m.config.syncIntervalSeconds = 600
+        m.realtimeRunning = true
+        m.nextSyncDate = nil
+
+        let startedAt = Date(timeIntervalSince1970: 1_765_936_000)
+        let manualSyncAt = startedAt.addingTimeInterval(180)
+        m.realtimeStartedAt = startedAt
+        m.realtimeLastCatchupDate = nil
+        m.lastSyncDate = manualSyncAt
+        #expect(m.nextCatchupDate == startedAt.addingTimeInterval(600))
+
+        let catchupAt = startedAt.addingTimeInterval(600)
+        m.realtimeLastCatchupDate = catchupAt
+        m.lastSyncDate = catchupAt.addingTimeInterval(120)
+        #expect(m.nextCatchupDate == catchupAt.addingTimeInterval(600))
+    }
+
+    @Test("Diagnostics checks 503 skips Sync Token, unmasks syncing errors, avoids lastSyncDate fallback, and checks xor_tail_key")
+    func diagnosticsChecklistAccuracy() async throws {
+        let m = makeConfiguredManager()
+
+        // 1. HTTP 503 marks Sync Token as .skipped ("未检查"), NOT .ok, even while syncing.
+        m.remoteHTTPStatus = 503
+        m.remoteError = "503 · 服务端未开启同步接口"
+        m.remoteLatencyMs = 24
+        m.isSyncing = true
+        m.activeSyncStartedAt = Date()
+        m.lastSuccessfulPushDate = nil
+        m.lastSyncDate = Date()
+
+        let rows503 = DiagnosticsPage.makeConnectionRows(for: m)
+        let hostRow = try #require(rows503.first { $0.id == "host" })
+        let tokenRow = try #require(rows503.first { $0.id == "token" })
+        let apiRow = try #require(rows503.first { $0.id == "api" })
+        let pushRow = try #require(rows503.first { $0.id == "last-push" })
+
+        #expect(hostRow.state == .ok)
+        #expect(tokenRow.state == .skipped)
+        #expect(tokenRow.value == "未检查")
+        #expect(apiRow.state == .bad)
+        #expect(apiRow.value == "503 未开启")
+        #expect(pushRow.state == .skipped)
+        #expect(pushRow.value == "尚未推送")
+
+        // 2. Progressive re-check never shows stale rows above "检查中" and stops at earlier failed step.
+        m.connectionRunningStep = 0
+        let runningStep0 = DiagnosticsPage.makeConnectionRows(for: m)
+        #expect(runningStep0[0].state == .running)
+        #expect(runningStep0[1].value == "等待")
+        #expect(runningStep0[2].value == "等待")
+
+        m.remoteHTTPStatus = nil
+        m.remoteError = "连接超时"
+        m.connectionRunningStep = 2
+        let blockedAfterFail = DiagnosticsPage.makeConnectionRows(for: m)
+        #expect(blockedAfterFail[0].state == .bad)
+        #expect(blockedAfterFail[2].state != .running)
+        m.connectionRunningStep = nil
+
+        // 3. Missing xor_tail_key fails local check and increments doctorFailureCount; multiple errors & v2/fda notes surface.
+        m.hasFullDiskAccess = false
+        m.doctorReport = DoctorReport(
+            wechat_dir: m.config.wechatDir,
+            shards_found: 4,
+            shards_decrypted: 2,
+            v2_key_detected: false,
+            xor_tail_key: nil,
+            errors: ["message_0.db：hmac check failed", "message_1.db：file is not a database", "contact.db：bad key"]
+        )
+        #expect(m.doctorFailureCount == 5)
+        let docRows = DiagnosticsPage.makeDoctorRows(for: m)
+        let sqlRow = try #require(docRows.first { $0.id == "sql" })
+        let v2Row = try #require(docRows.first { $0.id == "v2" })
+        let xorRow = try #require(docRows.first { $0.id == "xor" })
+        let fdaRow = try #require(docRows.first { $0.id == "fda" })
+
+        #expect(sqlRow.state == .bad)
+        #expect(sqlRow.note?.contains("message_0.db") == true)
+        #expect(sqlRow.note?.contains("message_1.db") == true)
+        #expect(sqlRow.note?.contains("另有 1 项错误") == true)
+        #expect(v2Row.state == .bad)
+        #expect(v2Row.note != nil)
+        #expect(xorRow.state == .bad)
+        #expect(xorRow.value == "未找到")
+        #expect(xorRow.note != nil)
+        #expect(fdaRow.state == .bad)
+        #expect(fdaRow.note != nil)
+    }
+
+    @Test("Onboarding Step 1 blocks proceeding without wxid and distinguishes FDA-granted missing account")
+    func onboardingStep1RequiresWeChatAccount() {
+        let m = makeConfiguredManager()
+        m.hasFullDiskAccess = true
+        m.wechatVersion = "4.2.1"
+        m.config.wxid = ""
+        #expect(!OnboardingWindowView.canProceedStep1(for: m))
+        #expect(
+            OnboardingWindowView.step1PermissionStatusText(for: m, recheckTimestamp: nil)
+                == "已授权，但尚未检测到微信账号目录"
+        )
+
+        m.config.wxid = "wxid_test1234"
+        m.config.wechatDir = "   "
+        #expect(!OnboardingWindowView.canProceedStep1(for: m))
+
+        m.config.wechatDir = "/tmp/wxid_test1234"
+        #expect(OnboardingWindowView.canProceedStep1(for: m))
+        #expect(OnboardingWindowView.step1PermissionStatusText(for: m, recheckTimestamp: nil) == "已授权")
+
+        m.hasFullDiskAccess = false
+        #expect(!OnboardingWindowView.canProceedStep1(for: m))
+
+        for step in 1 ... 3 {
+            let rep = renderHeadless(
+                OnboardingWindowView(manager: m, initialStep: step, onDismiss: {}, onFinishAndShowPanel: {}),
+                size: NSSize(width: 640, height: 434),
+                dark: step == 2
+            )
+            #expect(rep != nil)
+        }
+    }
+
+    @Test("HistoryPage blanks zero count cells and separates empty history from empty filter")
+    func historyZeroBlankingAndEmptyMessages() {
+        let zeroRecords = SyncHistoryEntry(
+            timestamp: Date(),
+            trigger: .manual,
+            durationSeconds: 0.4,
+            recordsExtracted: 0,
+            blobsStaged: 3,
+            batchesDelivered: 0,
+            success: true,
+            summary: "3 个媒体",
+            isNoChange: false
+        )
+        let cells = HistoryPage.formattedCountCells(for: zeroRecords)
+        #expect(cells.records == "")
+        #expect(cells.media == "3")
+        #expect(cells.batches == "")
+
+        let normal = SyncHistoryEntry(
+            timestamp: Date(),
+            trigger: .scheduled,
+            durationSeconds: 1.5,
+            recordsExtracted: 42,
+            blobsStaged: 0,
+            batchesDelivered: 2,
+            success: true,
+            summary: "42 条记录",
+            isNoChange: false
+        )
+        let normalCells = HistoryPage.formattedCountCells(for: normal)
+        #expect(normalCells.records == "42")
+        #expect(normalCells.media == "")
+        #expect(normalCells.batches == "2")
+
+        #expect(HistoryPage.emptyStateMessage(totalHistoryCount: 0) == "首次同步完成后，记录会显示在这里")
+        #expect(HistoryPage.emptyStateMessage(totalHistoryCount: 5) == "当前筛选条件下暂无同步记录")
     }
 }

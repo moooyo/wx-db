@@ -15,6 +15,9 @@ struct QueuePage: View {
     let manager: SyncManager
     @State private var upgradeFilter: UpgradeFilter = .all
     @State private var revealedFeedback: Bool = false
+    @State private var stackTopY: CGFloat = 0
+    @State private var headerTopY: CGFloat = 0
+    @State private var preHeaderHeight: CGFloat = 0
 
     private var imageCount: Int {
         manager.queue.pendingUpgrades.filter(\.isImage).count
@@ -37,23 +40,38 @@ struct QueuePage: View {
 
     private let upgradeLeadWeights: [CGFloat] = [18, 22, 26.7]
 
+    private var upgradesHeaderTopShieldHeight: CGFloat {
+        let pinnedOverflow = headerTopY - (stackTopY + preHeaderHeight)
+        guard pinnedOverflow > 0.5 else { return 0 }
+        return min(DS.headerHeight, ceil(pinnedOverflow) + 2)
+    }
+
     var body: some View {
         LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
-            topBufferGrid
+            VStack(alignment: .leading, spacing: 0) {
+                topBufferGrid
 
-            Text(trackingSummaryText)
-                .font(.system(size: 12))
-                .foregroundStyle(DS.secondaryLabel)
-                .monospacedDigit()
-                .padding(.top, 10)
-                .padding(.leading, 20)
+                Text(trackingSummaryText)
+                    .font(.system(size: 12))
+                    .foregroundStyle(DS.secondaryLabel)
+                    .monospacedDigit()
+                    .padding(.top, 10)
+                    .padding(.leading, 20)
 
-            if !manager.remainingOutboxBatches.isEmpty {
-                pendingBatchesSection
-                    .padding(.top, 26)
+                if !manager.remainingOutboxBatches.isEmpty {
+                    pendingBatchesSection
+                        .padding(.top, 26)
+                }
+
+                Color.clear.frame(height: 14)
             }
-
-            Color.clear.frame(height: 14)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { newHeight in
+                if newHeight > 0 && abs(newHeight - preHeaderHeight) >= 0.5 {
+                    preHeaderHeight = newHeight
+                }
+            }
 
             Section {
                 if filteredUpgrades.isEmpty {
@@ -73,13 +91,20 @@ struct QueuePage: View {
                 pinnedUpgradesHeader
             }
         }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.frame(in: .scrollView).minY
+        } action: { newY in
+            if abs(newY - stackTopY) >= 0.5 {
+                stackTopY = newY
+            }
+        }
     }
 
     // MARK: - Top Two Groups (MainGrid, Equal Height)
 
     @ViewBuilder
     private var topBufferGrid: some View {
-        if case .offline(let since, let batches) = manager.appStatus, batches == 0 {
+        if manager.config.pureMemoryMode, case .offline(let since, let batches) = manager.appStatus, batches == 0 {
             TimelineView(.periodic(from: .now, by: 1.0)) { context in
                 bufferGridContent(now: context.date, offlineSince: since)
             }
@@ -90,6 +115,7 @@ struct QueuePage: View {
 
     private func bufferGridContent(now: Date, offlineSince: Date?) -> some View {
         let status = manager.appStatus
+        let pureMemory = manager.config.pureMemoryMode
         let remainingBatches = manager.remainingBatchCount
         let maxMiB = max(1, Int((Double(manager.memoryMaxBytes) / (1024.0 * 1024.0)).rounded()))
         let pendingRecords = manager.realtimeSpool?.pending_records ?? 0
@@ -98,6 +124,15 @@ struct QueuePage: View {
         let barColor: Color = status.isOffline ? DS.orange : (status.isServerRejected ? DS.red : DS.accent)
 
         let memTopNote: String = {
+            if !pureMemory {
+                if status.isOffline, remainingBatches > 0, let lastSpill = manager.lastDiskSpillTime {
+                    return "上次写入硬盘 \(Format.hms(lastSpill))"
+                }
+                if status.isServerRejected {
+                    return "推送已暂停"
+                }
+                return "纯内存已关闭"
+            }
             if status.isOffline {
                 if remainingBatches > 0, let lastSpill = manager.lastDiskSpillTime {
                     return "上次写入硬盘 \(Format.hms(lastSpill))"
@@ -117,7 +152,7 @@ struct QueuePage: View {
 
         let memWaitNote: String = {
             if pendingRecords < 1 && pendingBlobs < 1 {
-                return "没有待发送的数据"
+                return pureMemory ? "没有待发送的数据" : "纯内存缓冲已关闭，新消息直接写入硬盘队列"
             }
             if pendingBlobs > 0 {
                 return "待发送 \(Format.int(pendingRecords)) 条记录、\(Format.int(pendingBlobs)) 个媒体"
@@ -127,7 +162,9 @@ struct QueuePage: View {
 
         let diskSubtitle: String = {
             if remainingBatches == 0 {
-                return "断网超过 \(Format.spillIntervalLabel(manager.config.spillAfterSeconds))时启用"
+                return pureMemory
+                    ? "断网超过 \(Format.spillIntervalLabel(manager.config.spillAfterSeconds))时启用"
+                    : "纯内存已关闭，新消息直接写入硬盘队列"
             }
             let mb = Format.mbDecimal(manager.remainingDiskBytes)
             if manager.queue.stagedFileCount > 0 {
@@ -261,8 +298,8 @@ struct QueuePage: View {
                 MainGrid(alignment: .center) {
                     HStack(spacing: 8) {
                         Image(systemName: "doc")
-                            .font(.system(size: 13))
-                            .foregroundStyle(DS.secondaryLabel)
+                            .font(.system(size: 15))
+                            .foregroundStyle(.primary)
                         Text(batch.name)
                             .font(.system(size: 12, design: .monospaced))
                             .foregroundStyle(.primary)
@@ -341,8 +378,19 @@ struct QueuePage: View {
 
             WxDivider()
         }
-        .background(DS.window)
-        .zIndex(1)
+        .background(alignment: .bottom) {
+            DS.window
+                .padding(.horizontal, -DS.pagePaddingX)
+                .padding(.top, -upgradesHeaderTopShieldHeight)
+        }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.frame(in: .scrollView).minY
+        } action: { newY in
+            if abs(newY - headerTopY) >= 0.5 {
+                headerTopY = newY
+            }
+        }
+        .zIndex(10)
     }
 
     private func headerCell(_ title: String) -> some View {
@@ -362,8 +410,8 @@ struct QueuePage: View {
             ProportionalRowLayout(weights: upgradeLeadWeights, alignment: .center) {
                 HStack(spacing: 8) {
                     Image(systemName: item.roleIcon)
-                        .font(.system(size: 13))
-                        .foregroundStyle(DS.secondaryLabel)
+                        .font(.system(size: 15))
+                        .foregroundStyle(.primary)
                     Text(item.roleDisplay)
                         .font(.system(size: 13))
                         .foregroundStyle(.primary)
