@@ -72,12 +72,12 @@ pub(in crate::web) async fn api_article_search(
                 if let Some(ref tf) = tag_filter {
                     binds.push(tf.clone().into());
                     conds.push(format!(
-                        "EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'article' AND et.entity_id = articles.id AND et.tag = ?{})",
+                        "id IN (SELECT et.entity_id FROM entity_tags et WHERE et.entity_kind = 'article' AND et.tag = ?{})",
                         binds.len()
                     ));
                     facet_binds.push(tf.clone().into());
                     facet_conds.push(format!(
-                        "EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'article' AND et.entity_id = articles.id AND et.tag = ?{})",
+                        "id IN (SELECT et.entity_id FROM entity_tags et WHERE et.entity_kind = 'article' AND et.tag = ?{})",
                         facet_binds.len()
                     ));
                 }
@@ -118,15 +118,22 @@ pub(in crate::web) async fn api_article_search(
                         } else {
                             facet_conds.join(" AND ")
                         };
+                        // Cover `idx_articles_sort_ts` / `idx_articles_state_sort_ts` / `idx_articles_pub_sort_ts`
+                        // without opening wide `articles` rows or building a SQLite temp B-tree.
                         let mut mstmt = db.conn().prepare(&format!(
-                            "SELECT strftime('%Y-%m', COALESCE(published_ts, updated_ms / 1000), 'unixepoch') AS ym, COUNT(*)
-                             FROM articles WHERE {fw} GROUP BY ym"
+                            "SELECT COALESCE(published_ts, updated_ms / 1000) FROM articles WHERE {fw}"
                         ))?;
                         let mut mrows = mstmt.query(rusqlite::params_from_iter(facet_binds.iter()))?;
+                        let mut ym_counts: std::collections::BTreeMap<(i32, u32), usize> =
+                            std::collections::BTreeMap::new();
                         while let Some(r) = mrows.next()? {
-                            if let Some(ym) = r.get::<_, Option<String>>(0)? {
-                                mfacets.insert(ym, r.get::<_, i64>(1)?.max(0) as usize);
+                            if let Some(ts) = r.get::<_, Option<i64>>(0)? {
+                                let (y, m, _) = crate::db::civil_from_unix_secs(ts);
+                                *ym_counts.entry((y, m)).or_insert(0) += 1;
                             }
+                        }
+                        for ((y, m), cnt) in ym_counts {
+                            mfacets.insert(format!("{y:04}-{m:02}"), cnt);
                         }
                     }
                     (total, db.article_state_counts()?, mfacets)
@@ -141,7 +148,7 @@ pub(in crate::web) async fn api_article_search(
                     binds.push(cur_sort.into());
                     binds.push(cur_id.into());
                     conds.push(format!(
-                        "(COALESCE(published_ts, updated_ms / 1000) < ?{i1} OR (COALESCE(published_ts, updated_ms / 1000) = ?{i1} AND id < ?{i2}))"
+                        "COALESCE(published_ts, updated_ms / 1000) <= ?{i1} AND (COALESCE(published_ts, updated_ms / 1000) < ?{i1} OR id < ?{i2})"
                     ));
                 }
                 binds.push((lim + 1).into());
@@ -155,7 +162,7 @@ pub(in crate::web) async fn api_article_search(
                             capture_state, COALESCE(published_ts, updated_ms / 1000) AS sort_ts, canonical_url,
                             (SELECT blob_sha256 FROM article_assets WHERE article_id = articles.id ORDER BY url ASC LIMIT 1),
                             (SELECT last_error FROM article_fetch_state WHERE article_id = articles.id)
-                     FROM articles WHERE {where_sql} ORDER BY sort_ts DESC, id DESC LIMIT ?{}",
+                     FROM articles WHERE {where_sql} ORDER BY COALESCE(published_ts, updated_ms / 1000) DESC, id DESC LIMIT ?{}",
                     binds.len()
                 );
                 let mut stmt = db.conn().prepare(&sql)?;

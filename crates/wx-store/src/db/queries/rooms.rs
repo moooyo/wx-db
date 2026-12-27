@@ -1034,53 +1034,71 @@ impl ArchiveDb {
         tz_offset_mins: i32,
     ) -> Result<RoomCalendarResponse> {
         let tz_secs = (tz_offset_mins.clamp(-840, 840) as i64) * 60;
-        let mut months: BTreeMap<String, usize> = BTreeMap::new();
+        let mut month_counts: BTreeMap<(i32, u32), usize> = BTreeMap::new();
+        let mut day_counts: BTreeMap<(i32, u32, u32), usize> = BTreeMap::new();
         let mut years_set: std::collections::BTreeSet<i32> = std::collections::BTreeSet::new();
-        {
-            let mut stmt = self.conn.prepare(
-                "SELECT strftime('%Y-%m', sent_ts + ?2, 'unixepoch') AS ym, COUNT(*)
-                 FROM messages
-                 WHERE room_id = ?1
-                 GROUP BY ym
-                 ORDER BY ym ASC",
-            )?;
-            let mut rows = stmt.query(params![room_id, tz_secs])?;
-            while let Some(r) = rows.next()? {
-                if let Some(ym) = r.get::<_, Option<String>>(0)? {
-                    let cnt = r.get::<_, i64>(1)?.max(0) as usize;
-                    if let Some(y) = ym.get(..4).and_then(|s| s.parse::<i32>().ok()) {
-                        years_set.insert(y);
+        let mut latest_year: Option<i32> = None;
+
+        let mut flush_day = |day_num: i64, count: usize| {
+            let (cy, cm, cd) = civil_from_unix_secs(day_num.saturating_mul(86_400));
+            years_set.insert(cy);
+            *month_counts.entry((cy, cm)).or_insert(0) += count;
+            match year {
+                Some(target) => {
+                    if cy == target {
+                        *day_counts.entry((cy, cm, cd)).or_insert(0) += count;
                     }
-                    months.insert(ym, cnt);
+                }
+                None => {
+                    if latest_year != Some(cy) {
+                        day_counts.clear();
+                        latest_year = Some(cy);
+                    }
+                    *day_counts.entry((cy, cm, cd)).or_insert(0) += count;
                 }
             }
-        }
-        let years: Vec<i32> = years_set.into_iter().collect();
-        let target_year = year.or_else(|| years.last().copied());
-        let mut days: BTreeMap<String, usize> = BTreeMap::new();
-        if let Some(y) = target_year {
-            let start_local_str = format!("{y:04}-01-01 00:00:00");
-            let end_local_str = format!("{:04}-01-01 00:00:00", y + 1);
-            let (start_utc, end_utc): (i64, i64) = self.conn.query_row(
-                "SELECT CAST(strftime('%s', ?1) AS INTEGER) - ?3,
-                        CAST(strftime('%s', ?2) AS INTEGER) - ?3",
-                params![start_local_str, end_local_str, tz_secs],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+        };
+
+        // Single covering-index pass over `idx_messages_timeline` (already ordered by `sent_ts`):
+        // bucket consecutive same-day runs in integer arithmetic without per-row SQLite `strftime`
+        // calls or temp B-trees, computing both monthly and target-year daily counts in one scan.
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT sent_ts
+                 FROM messages INDEXED BY idx_messages_timeline
+                 WHERE room_id = ?1
+                 ORDER BY sent_ts ASC",
             )?;
-            let mut stmt = self.conn.prepare(
-                "SELECT strftime('%Y-%m-%d', sent_ts + ?4, 'unixepoch') AS d, COUNT(*)
-                 FROM messages
-                 WHERE room_id = ?1 AND sent_ts >= ?2 AND sent_ts < ?3
-                 GROUP BY d
-                 ORDER BY d ASC",
-            )?;
-            let mut rows = stmt.query(params![room_id, start_utc, end_utc, tz_secs])?;
+            let mut rows = stmt.query([room_id])?;
+            let mut cur_day: Option<i64> = None;
+            let mut run_count: usize = 0;
             while let Some(r) = rows.next()? {
-                if let Some(d) = r.get::<_, Option<String>>(0)? {
-                    days.insert(d, r.get::<_, i64>(1)?.max(0) as usize);
+                let sent_ts: i64 = r.get(0)?;
+                let day_num = sent_ts.saturating_add(tz_secs).div_euclid(86_400);
+                if cur_day == Some(day_num) {
+                    run_count += 1;
+                } else {
+                    if let Some(prev) = cur_day {
+                        flush_day(prev, run_count);
+                    }
+                    cur_day = Some(day_num);
+                    run_count = 1;
                 }
             }
+            if let Some(prev) = cur_day {
+                flush_day(prev, run_count);
+            }
         }
+
+        let years: Vec<i32> = years_set.into_iter().collect();
+        let months: BTreeMap<String, usize> = month_counts
+            .into_iter()
+            .map(|((y, m), cnt)| (format!("{y:04}-{m:02}"), cnt))
+            .collect();
+        let days: BTreeMap<String, usize> = day_counts
+            .into_iter()
+            .map(|((y, m, d), cnt)| (format!("{y:04}-{m:02}-{d:02}"), cnt))
+            .collect();
         Ok(RoomCalendarResponse {
             years,
             months,

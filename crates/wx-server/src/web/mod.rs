@@ -111,7 +111,7 @@ struct WebState {
     media_senders_cache: RwLock<HashMap<(String, String), CachedMediaSenders>>,
     media_senders_refreshing: Mutex<()>,
     article_html_cache: ArticleHtmlLru,
-    self_wxid_cache: RwLock<Option<String>>,
+    self_wxid_cache: RwLock<Option<(Option<String>, bool)>>,
     /// `(refreshed_at, stale, summary)` supporting lock-free Stale-While-Revalidate.
     status_cache: RwLock<Option<(Instant, bool, crate::db::StatusSummary)>>,
     status_refreshing: AtomicBool,
@@ -155,6 +155,9 @@ impl WebState {
         let contact_max_ms = contacts.max_updated_ms();
         let ord_maps = Arc::new(search::load_ord_maps_fast(&db).unwrap_or_default());
         let self_wxid = db.self_wxid();
+        let self_wxid_confirmed = self_wxid
+            .as_deref()
+            .is_some_and(|id| !id.is_empty() && id != db.meta().account.trim());
         let persisted_jobs = db.list_maintenance_jobs().unwrap_or_default();
         // Retain this already-warmed read-only handle in `ReadPool` so WAL stays coalesced
         // immediately on startup and the first request avoids a cold SQLite open.
@@ -201,7 +204,7 @@ impl WebState {
             media_senders_cache: RwLock::new(HashMap::new()),
             media_senders_refreshing: Mutex::new(()),
             article_html_cache: ArticleHtmlLru::new(),
-            self_wxid_cache: RwLock::new(self_wxid),
+            self_wxid_cache: RwLock::new(Some((self_wxid, self_wxid_confirmed))),
             status_cache: RwLock::new(None),
             status_refreshing: AtomicBool::new(false),
             #[cfg(feature = "ledger")]
