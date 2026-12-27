@@ -57,11 +57,12 @@ export function buildRecent12Months(
   return out;
 }
 
-/** Build a dynamic 12..24 month window ending at `endYm` covering `earliestYm` (for Search). */
+/** Build a dynamic 12..maxMonths month window ending at `endYm` covering `earliestYm` (for Search). */
 export function buildMonthRange(
   counts: Record<string, number> = {},
   earliestYm?: string | null,
-  endYm?: string | null
+  endYm?: string | null,
+  maxMonths = 24
 ): MonthBarEntry[] {
   const parseYm = (s: string | null | undefined): number | null => {
     const m = /^(\d{4})-(\d{2})$/.exec(s || '');
@@ -71,9 +72,10 @@ export function buildMonthRange(
   const nowTotal = now.getFullYear() * 12 + now.getMonth();
   const endTotal = parseYm(endYm) ?? nowTotal;
   const startCand = parseYm(earliestYm);
+  const cap = Math.max(12, maxMonths);
   const span =
     startCand != null && startCand <= endTotal
-      ? Math.max(12, Math.min(24, endTotal - startCand + 1))
+      ? Math.max(12, Math.min(cap, endTotal - startCand + 1))
       : 12;
   const out: MonthBarEntry[] = [];
   for (let i = span - 1; i >= 0; i--) {

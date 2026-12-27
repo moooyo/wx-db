@@ -149,6 +149,9 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
   const [isNarrow, setIsNarrow] = useState<boolean>(
     typeof window !== 'undefined' ? window.innerWidth <= 1180 : false
   );
+  const [isPhone, setIsPhone] = useState<boolean>(
+    typeof window !== 'undefined' ? window.innerWidth <= 760 : false
+  );
   const [recentList, setRecentList] = useState<RecentSearchEntry[]>(loadRecentSearches);
 
   const closeFilter = useCallback((restoreFocus = true) => {
@@ -204,11 +207,16 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
     });
   }, [qInput, room, sender, kind, tag, month, fromDate, toDate, hasImage, scope, relevance]);
 
-  // Observe width <= 1180px for narrow overlay preview rule
+  // Observe width <= 1180px (overlay preview) and <= 760px (12-month phone histogram)
   useEffect(() => {
     const el = rootRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => setIsNarrow(el.offsetWidth <= 1180));
+    const sync = () => {
+      setIsNarrow(el.offsetWidth <= 1180);
+      setIsPhone(el.offsetWidth <= 760);
+    };
+    sync();
+    const ro = new ResizeObserver(sync);
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
@@ -584,8 +592,9 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
 
   // Build MonthBars dataset for active scope using the shared (earliestYm, endYm) X-axis
   const monthBarsData = useMemo(() => {
+    const maxCols = isPhone ? 12 : 24;
     if (effectiveScope === 'contacts') {
-      return buildMonthRange({}, monthAxis.earliestYm, monthAxis.endYm);
+      return buildMonthRange({}, monthAxis.earliestYm, monthAxis.endYm, maxCols);
     }
     const pick = (...maps: Array<Record<string, number> | undefined | null>) => {
       for (const m of maps) {
@@ -648,8 +657,9 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
         map = merged;
       }
     }
-    return buildMonthRange(map, monthAxis.earliestYm, monthAxis.endYm);
+    return buildMonthRange(map, monthAxis.earliestYm, monthAxis.endYm, maxCols);
   }, [
+    isPhone,
     effectiveScope,
     monthAxis.earliestYm,
     monthAxis.endYm,
@@ -1773,14 +1783,6 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
             )}
           </div>
 
-          {filterOpen && isActive && (
-            <div
-              class="veil"
-              style={{ position: 'fixed', inset: 0, zIndex: 42 }}
-              onClick={() => closeFilter(true)}
-            />
-          )}
-
           {/* Floating Search Input + Scope Tabs + Filter Popover */}
           <div class="fh wrap2" style={filterOpen && isActive ? { zIndex: 45 } : undefined}>
             <div class="cap gl sf">
@@ -1981,7 +1983,10 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
                         class="fld"
                         type="date"
                         value={fromDate}
-                        style={{ padding: '7px 10px' }}
+                        style={{
+                          padding: '7px 10px',
+                          color: fromDate ? 'var(--ink)' : 'var(--faint)',
+                        }}
                         onInput={(e) => {
                           setFromDate(e.currentTarget.value);
                           setMonth(null);
@@ -1997,7 +2002,10 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
                         class="fld"
                         type="date"
                         value={toDate}
-                        style={{ padding: '7px 10px' }}
+                        style={{
+                          padding: '7px 10px',
+                          color: toDate ? 'var(--ink)' : 'var(--faint)',
+                        }}
                         onInput={(e) => {
                           setToDate(e.currentTarget.value);
                           setMonth(null);
@@ -2040,6 +2048,10 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
           }}
           onOpenLightbox={onOpenLightbox}
         />
+
+        {filterOpen && isActive && (
+          <div class="veil" style={{ zIndex: 42 }} onClick={() => closeFilter(true)} />
+        )}
       </div>
     </div>
   );

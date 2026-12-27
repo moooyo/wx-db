@@ -89,7 +89,7 @@ export function ChatHeader({
             sha256={senderFilter.avatar}
             size={28}
           />
-          <span>只看 {senderFilter.name}</span>
+          <span>只看{senderFilter.name}</span>
           <button
             type="button"
             class="icon-btn"

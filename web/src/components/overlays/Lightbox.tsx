@@ -164,7 +164,7 @@ export function Lightbox({ media, onClose, onLocate }: LightboxProps) {
     setLiveOn(false);
     setVidTime(0);
     setVidDur(active?.durationMs ? active.durationMs / 1000 : 0);
-    setPlaying(Boolean(active && active.kind === 'video' && !active.coverOnly && !active.notice));
+    setPlaying(false);
     tfRef.current = { z: 1, x: 0, y: 0, r: 0 };
 
     prevFocusRef.current = document.activeElement as HTMLElement | null;
@@ -329,7 +329,7 @@ export function Lightbox({ media, onClose, onLocate }: LightboxProps) {
       setLiveOn(false);
       setVidTime(0);
       setVidDur(item?.durationMs ? item.durationMs / 1000 : 0);
-      setPlaying(Boolean(item && item.kind === 'video' && !item.coverOnly && !item.notice));
+      setPlaying(false);
       if (!prefersReducedMotion()) {
         requestAnimationFrame(() => {
           mediaRef.current?.animate(
@@ -350,7 +350,7 @@ export function Lightbox({ media, onClose, onLocate }: LightboxProps) {
     if (!v) return;
     if (v.paused) {
       if (v.ended) v.currentTime = 0;
-      void v.play().catch(() => {});
+      void v.play().catch(() => setPlaying(false));
     } else {
       v.pause();
     }
@@ -534,6 +534,7 @@ export function Lightbox({ media, onClose, onLocate }: LightboxProps) {
             onTimeUpdate={(e) => setVidTime(e.currentTarget.currentTime)}
             onLoadedMetadata={(e) => {
               const v = e.currentTarget;
+              setPlaying(!v.paused && !v.ended);
               if (v.duration && isFinite(v.duration)) setVidDur(v.duration);
               if (v.videoWidth > 0 && v.videoHeight > 0) {
                 setAspectMap((prev) => ({
