@@ -192,7 +192,7 @@ fn collect_articles(
                 COALESCE(published_ts, updated_ms / 1000), updated_ms
          FROM articles
          WHERE capture_state = 'complete'
-           AND (updated_ms > ?1 OR (updated_ms = ?1 AND id > ?2))
+           AND (updated_ms, id) > (?1, ?2)
          ORDER BY updated_ms ASC, id ASC
          LIMIT ?3",
     )?;
@@ -585,11 +585,7 @@ fn collect_chat_windows(
             "SELECT id, sender, sent_ts, sort_seq, text, forwarded_json, note
              FROM messages
              WHERE room_id = ?1
-               AND (
-                    sent_ts > ?2
-                    OR (sent_ts = ?2 AND sort_seq > ?3)
-                    OR (sent_ts = ?2 AND sort_seq = ?3 AND id > ?4)
-               )
+               AND (sent_ts, sort_seq, id) > (?2, ?3, ?4)
              ORDER BY sent_ts ASC, sort_seq ASC, id ASC
              LIMIT ?5",
         )?;

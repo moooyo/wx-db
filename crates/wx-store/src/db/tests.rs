@@ -1396,6 +1396,118 @@ mod sysmsg_tests {
             "expected idx_messages_room_link without ANALYZE, got: {link_sender_plan}"
         );
 
+        let explain_all = |sql: &str| -> Result<String> {
+            let mut st = db.conn().prepare(sql)?;
+            let mut rows = st.query([])?;
+            let mut lines = Vec::new();
+            while let Some(r) = rows.next()? {
+                lines.push(r.get::<_, String>(3)?);
+            }
+            Ok(lines.join(" | "))
+        };
+        let tag_plan = explain_all(
+            "EXPLAIN QUERY PLAN
+             SELECT COUNT(*) FROM messages m
+             WHERE m.id IN (SELECT et.entity_id FROM entity_tags et WHERE et.entity_kind = 'message' AND et.tag = 'vip')",
+        )?;
+        assert!(
+            tag_plan.contains("idx_entity_tags_tag") && !tag_plan.contains("SCAN m"),
+            "expected tag IN query to drive from idx_entity_tags_tag, got: {tag_plan}"
+        );
+        let chunker_plan = explain_all(
+            "EXPLAIN QUERY PLAN
+             SELECT id FROM messages
+             WHERE room_id = '200@chatroom' AND (sent_ts, sort_seq, id) > (1000, 1000, 1)
+             ORDER BY sent_ts ASC, sort_seq ASC, id ASC LIMIT 100",
+        )?;
+        assert!(
+            chunker_plan.contains("idx_messages_timeline")
+                && !chunker_plan.contains("TEMP B-TREE")
+                && !chunker_plan.contains("MULTI-INDEX"),
+            "expected row-value cursor seek on idx_messages_timeline, got: {chunker_plan}"
+        );
+        let art_browse_plan = explain_all(
+            "EXPLAIN QUERY PLAN
+             SELECT id FROM articles
+             ORDER BY COALESCE(published_ts, updated_ms / 1000) DESC, id DESC LIMIT 40",
+        )?;
+        assert!(
+            art_browse_plan.contains("idx_articles_sort_ts")
+                && !art_browse_plan.contains("TEMP B-TREE"),
+            "expected articles browse to use idx_articles_sort_ts without temp sort, got: {art_browse_plan}"
+        );
+        let art_facet_plan = explain_all(
+            "EXPLAIN QUERY PLAN SELECT COALESCE(published_ts, updated_ms / 1000) FROM articles",
+        )?;
+        assert!(
+            art_facet_plan.contains("COVERING INDEX idx_articles_sort_ts"),
+            "expected articles month facets to use covering idx_articles_sort_ts, got: {art_facet_plan}"
+        );
+        let art_capture_plan = explain_all(
+            "EXPLAIN QUERY PLAN
+             SELECT a.id FROM articles a
+             WHERE a.capture_state = 'pending' AND a.published_ts IS NOT NULL AND a.published_ts BETWEEN 1000 AND 2000
+             ORDER BY a.published_ts DESC, a.id DESC LIMIT 5",
+        )?;
+        assert!(
+            art_capture_plan.contains("idx_articles_capture_pub")
+                && !art_capture_plan.contains("TEMP B-TREE"),
+            "expected ScheduledCapture to use idx_articles_capture_pub, got: {art_capture_plan}"
+        );
+        let audio_cov_plan = explain_all(
+            "EXPLAIN QUERY PLAN
+             SELECT COUNT(*), COALESCE(SUM(transcript_text IS NOT NULL), 0)
+             FROM blobs INDEXED BY idx_blobs_present_audio
+             WHERE status = 'present' AND (mime LIKE 'audio/%' OR transcript_text IS NOT NULL)",
+        )?;
+        assert!(
+            audio_cov_plan.contains("USING INDEX idx_blobs_present_audio"),
+            "expected audio coverage to use idx_blobs_present_audio, got: {audio_cov_plan}"
+        );
+        // Verify VM bytecode reads `transcript_text IS NOT NULL` directly from index cursor 1
+        // (zero `Column` reads from table cursor 0, so `DeferredSeek` never touches `blobs` rows).
+        let mut table_col_reads = Vec::new();
+        {
+            let mut st = db.conn().prepare(
+                "EXPLAIN
+                 SELECT COUNT(*), COALESCE(SUM(transcript_text IS NOT NULL), 0)
+                 FROM blobs INDEXED BY idx_blobs_present_audio
+                 WHERE status = 'present' AND (mime LIKE 'audio/%' OR transcript_text IS NOT NULL)",
+            )?;
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                let op: String = r.get(1)?;
+                let p1: i64 = r.get(2)?;
+                let p2: i64 = r.get(3)?;
+                if op == "Column" && p1 == 0 {
+                    table_col_reads.push((p1, p2));
+                }
+            }
+        }
+        assert!(
+            table_col_reads.is_empty(),
+            "expected zero Column reads from blobs table cursor 0, got: {table_col_reads:?}"
+        );
+
+        // Verify civil_from_unix_secs matches SQLite strftime across leap years, pre-1970, and modern dates.
+        for ts in [
+            -86_400i64,
+            -1,
+            0,
+            1_709_164_800, // 2024-02-29 00:00:00 UTC (leap day)
+            1_709_251_199, // 2024-02-29 23:59:59 UTC
+            1_798_347_059, // 2026-12-27 UTC
+            1_798_347_059 + 8 * 3600,
+        ] {
+            let expected: String = db.conn().query_row(
+                "SELECT strftime('%Y-%m-%d', ?1, 'unixepoch')",
+                [ts],
+                |r| r.get(0),
+            )?;
+            let (y, m, d) = civil_from_unix_secs(ts);
+            assert_eq!(format!("{y:04}-{m:02}-{d:02}"), expected, "mismatch for ts={ts}");
+        }
+
         // Populate sqlite_stat1 so SQLite's cost planner sees partial-index selectivity.
         db.conn().execute("ANALYZE", [])?;
         // Verify query plans use the new indexes (no full table scan on article_refs or messages)

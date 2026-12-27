@@ -219,6 +219,11 @@ CREATE TABLE articles (
 CREATE INDEX idx_articles_state ON articles (capture_state, updated_ms);
 CREATE INDEX idx_articles_updated ON articles (updated_ms DESC, id DESC);
 CREATE INDEX idx_articles_html ON articles (html_sha256) WHERE html_sha256 IS NOT NULL;
+CREATE INDEX idx_articles_sort_ts ON articles (COALESCE(published_ts, updated_ms / 1000) DESC, id DESC, published_ts, updated_ms);
+CREATE INDEX idx_articles_state_sort_ts ON articles (capture_state, COALESCE(published_ts, updated_ms / 1000) DESC, id DESC);
+CREATE INDEX idx_articles_pub_sort_ts ON articles (publisher_id, COALESCE(published_ts, updated_ms / 1000) DESC, id DESC);
+CREATE INDEX idx_articles_capture_pub ON articles (capture_state, published_ts DESC, id DESC)
+    WHERE published_ts IS NOT NULL;
 
 CREATE TABLE article_assets (
     article_id  INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
@@ -499,6 +504,22 @@ pub(super) fn ensure_extensions(conn: &mut Connection) -> Result<()> {
             tx.execute_batch("ALTER TABLE article_fetch_state ADD COLUMN last_error TEXT;")?;
         }
         tx.pragma_update(None, "user_version", 14)?;
+        tx.commit()?;
+    }
+    if cur_ver < 15 {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_articles_sort_ts
+                 ON articles (COALESCE(published_ts, updated_ms / 1000) DESC, id DESC, published_ts, updated_ms);
+             CREATE INDEX IF NOT EXISTS idx_articles_state_sort_ts
+                 ON articles (capture_state, COALESCE(published_ts, updated_ms / 1000) DESC, id DESC);
+             CREATE INDEX IF NOT EXISTS idx_articles_pub_sort_ts
+                 ON articles (publisher_id, COALESCE(published_ts, updated_ms / 1000) DESC, id DESC);
+             CREATE INDEX IF NOT EXISTS idx_articles_capture_pub
+                 ON articles (capture_state, published_ts DESC, id DESC)
+                 WHERE published_ts IS NOT NULL;",
+        )?;
+        tx.pragma_update(None, "user_version", 15)?;
         tx.commit()?;
     }
     Ok(())

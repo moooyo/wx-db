@@ -177,8 +177,10 @@ impl ArchiveDb {
             }
             if let Some(tag) = q.tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 binds.push(rusqlite::types::Value::Text(tag.to_string()));
+                // Uncorrelated IN subquery lets SQLite drive from `idx_entity_tags_tag` and seek
+                // `messages` by PK instead of scanning all messages rows.
                 conds.push(format!(
-                    "EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'message' AND et.entity_id = m.id AND et.tag = ?{})",
+                    "m.id IN (SELECT et.entity_id FROM entity_tags et WHERE et.entity_kind = 'message' AND et.tag = ?{})",
                     binds.len()
                 ));
             }

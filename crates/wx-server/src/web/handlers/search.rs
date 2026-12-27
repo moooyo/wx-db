@@ -289,15 +289,37 @@ pub(in crate::web) async fn api_search_counts(
         let (moments, articles) = if chat_only {
             (0, 0)
         } else if trimmed.is_empty() {
+            let mut mom_conds: Vec<String> = Vec::new();
+            let mut mom_binds: Vec<rusqlite::types::Value> = Vec::new();
+            if let Some(author) = p.sender.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                mom_binds.push(author.to_string().into());
+                mom_conds.push(format!("m.author = ?{}", mom_binds.len()));
+            }
+            if let Some(after) = p.after {
+                mom_binds.push(after.into());
+                mom_conds.push(format!("m.posted_ts >= ?{}", mom_binds.len()));
+            }
+            if let Some(before) = p.before {
+                mom_binds.push(before.into());
+                mom_conds.push(format!("m.posted_ts < ?{}", mom_binds.len()));
+            }
+            if let Some(ref tf) = tag_filter {
+                mom_binds.push(tf.clone().into());
+                mom_conds.push(format!(
+                    "m.id IN (SELECT et.entity_id FROM entity_tags et WHERE et.entity_kind = 'moment' AND et.tag = ?{})",
+                    mom_binds.len()
+                ));
+            }
+            let mom_where = if mom_conds.is_empty() {
+                "1=1".to_string()
+            } else {
+                mom_conds.join(" AND ")
+            };
             let mom = db
                 .conn()
                 .query_row(
-                    "SELECT COUNT(*) FROM moments m
-                     WHERE (?1 IS NULL OR m.author = ?1)
-                       AND (?2 IS NULL OR m.posted_ts >= ?2)
-                       AND (?3 IS NULL OR m.posted_ts < ?3)
-                       AND (?4 IS NULL OR EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'moment' AND et.entity_id = m.id AND et.tag = ?4))",
-                    rusqlite::params![p.sender.as_deref(), p.after, p.before, tag_filter.as_deref()],
+                    &format!("SELECT COUNT(*) FROM moments m WHERE {mom_where}"),
+                    rusqlite::params_from_iter(mom_binds.iter()),
                     |r| r.get::<_, i64>(0),
                 )
                 .unwrap_or(0)
@@ -305,13 +327,38 @@ pub(in crate::web) async fn api_search_counts(
             let art = if has_sender {
                 0
             } else {
+                let mut art_conds: Vec<String> = Vec::new();
+                let mut art_binds: Vec<rusqlite::types::Value> = Vec::new();
+                if let Some(after) = p.after {
+                    art_binds.push(after.into());
+                    art_conds.push(format!(
+                        "COALESCE(a.published_ts, a.updated_ms / 1000) >= ?{}",
+                        art_binds.len()
+                    ));
+                }
+                if let Some(before) = p.before {
+                    art_binds.push(before.into());
+                    art_conds.push(format!(
+                        "COALESCE(a.published_ts, a.updated_ms / 1000) < ?{}",
+                        art_binds.len()
+                    ));
+                }
+                if let Some(ref tf) = tag_filter {
+                    art_binds.push(tf.clone().into());
+                    art_conds.push(format!(
+                        "a.id IN (SELECT et.entity_id FROM entity_tags et WHERE et.entity_kind = 'article' AND et.tag = ?{})",
+                        art_binds.len()
+                    ));
+                }
+                let art_where = if art_conds.is_empty() {
+                    "1=1".to_string()
+                } else {
+                    art_conds.join(" AND ")
+                };
                 db.conn()
                     .query_row(
-                        "SELECT COUNT(*) FROM articles a
-                         WHERE (?1 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) >= ?1)
-                           AND (?2 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) < ?2)
-                           AND (?3 IS NULL OR EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'article' AND et.entity_id = a.id AND et.tag = ?3))",
-                        rusqlite::params![p.after, p.before, tag_filter.as_deref()],
+                        &format!("SELECT COUNT(*) FROM articles a WHERE {art_where}"),
+                        rusqlite::params_from_iter(art_binds.iter()),
                         |r| r.get::<_, i64>(0),
                     )
                     .unwrap_or(0)
@@ -706,49 +753,82 @@ pub(in crate::web) async fn api_search_overview(
         let (art_total, art_hits, art_months, art_cursor, art_fallback) = if chat_only || has_sender {
             (0, Vec::new(), Default::default(), None::<String>, false)
         } else if trimmed.is_empty() {
+            let mut art_conds: Vec<String> = Vec::new();
+            let mut art_binds: Vec<rusqlite::types::Value> = Vec::new();
+            if let Some(after) = p.after {
+                art_binds.push(after.into());
+                art_conds.push(format!(
+                    "COALESCE(published_ts, updated_ms / 1000) >= ?{}",
+                    art_binds.len()
+                ));
+            }
+            if let Some(before) = p.before {
+                art_binds.push(before.into());
+                art_conds.push(format!(
+                    "COALESCE(published_ts, updated_ms / 1000) < ?{}",
+                    art_binds.len()
+                ));
+            }
+            if let Some(ref tf) = tag_filter {
+                art_binds.push(tf.clone().into());
+                art_conds.push(format!(
+                    "id IN (SELECT et.entity_id FROM entity_tags et WHERE et.entity_kind = 'article' AND et.tag = ?{})",
+                    art_binds.len()
+                ));
+            }
+            let art_where = if art_conds.is_empty() {
+                "1=1".to_string()
+            } else {
+                art_conds.join(" AND ")
+            };
             let total: usize = db
                 .conn()
                 .query_row(
-                    "SELECT COUNT(*) FROM articles a
-                     WHERE (?1 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) >= ?1)
-                       AND (?2 IS NULL OR COALESCE(a.published_ts, a.updated_ms / 1000) < ?2)
-                       AND (?3 IS NULL OR EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'article' AND et.entity_id = a.id AND et.tag = ?3))",
-                    rusqlite::params![p.after, p.before, tag_filter.as_deref()],
+                    &format!("SELECT COUNT(*) FROM articles WHERE {art_where}"),
+                    rusqlite::params_from_iter(art_binds.iter()),
                     |r| r.get::<_, i64>(0),
                 )
                 .unwrap_or(0)
                 .max(0) as usize;
             let mut afacets: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-            if let Ok(mut ms) = db.conn().prepare(
-                "SELECT strftime('%Y-%m', COALESCE(a.published_ts, a.updated_ms / 1000), 'unixepoch') AS ym, COUNT(*)
-                 FROM articles a
-                 WHERE (?1 IS NULL OR EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'article' AND et.entity_id = a.id AND et.tag = ?1))
-                 GROUP BY ym",
-            ) {
-                if let Ok(mut mr) = ms.query(rusqlite::params![tag_filter.as_deref()]) {
+            let (facet_where, facet_binds): (String, Vec<rusqlite::types::Value>) =
+                if let Some(ref tf) = tag_filter {
+                    (
+                        "id IN (SELECT et.entity_id FROM entity_tags et WHERE et.entity_kind = 'article' AND et.tag = ?1)".to_string(),
+                        vec![tf.clone().into()],
+                    )
+                } else {
+                    ("1=1".to_string(), Vec::new())
+                };
+            if let Ok(mut ms) = db.conn().prepare(&format!(
+                "SELECT COALESCE(published_ts, updated_ms / 1000) FROM articles WHERE {facet_where}"
+            )) {
+                if let Ok(mut mr) = ms.query(rusqlite::params_from_iter(facet_binds.iter())) {
+                    let mut ym_counts: std::collections::BTreeMap<(i32, u32), usize> =
+                        std::collections::BTreeMap::new();
                     while let Ok(Some(r)) = mr.next() {
-                        if let (Ok(Some(ym)), Ok(c)) = (r.get::<_, Option<String>>(0), r.get::<_, i64>(1)) {
-                            afacets.insert(ym, c.max(0) as usize);
+                        if let Ok(Some(ts)) = r.get::<_, Option<i64>>(0) {
+                            let (y, m, _) = crate::db::civil_from_unix_secs(ts);
+                            *ym_counts.entry((y, m)).or_insert(0) += 1;
                         }
+                    }
+                    for ((y, m), cnt) in ym_counts {
+                        afacets.insert(format!("{y:04}-{m:02}"), cnt);
                     }
                 }
             }
             let mut hits = Vec::new();
-            if let Ok(mut stmt) = db.conn().prepare(
+            if let Ok(mut stmt) = db.conn().prepare(&format!(
                 "SELECT id, canonical_key, publisher_id, publisher_name, title, published_ts,
                         capture_state,
                         (SELECT blob_sha256 FROM article_assets WHERE article_id = articles.id ORDER BY url ASC LIMIT 1),
                         (SELECT last_error FROM article_fetch_state WHERE article_id = articles.id)
                  FROM articles
-                 WHERE (?1 IS NULL OR COALESCE(published_ts, updated_ms / 1000) >= ?1)
-                   AND (?2 IS NULL OR COALESCE(published_ts, updated_ms / 1000) < ?2)
-                   AND (?3 IS NULL OR EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'article' AND et.entity_id = articles.id AND et.tag = ?3))
+                 WHERE {art_where}
                  ORDER BY COALESCE(published_ts, updated_ms / 1000) DESC, id DESC
-                 LIMIT 4",
-            ) {
-                if let Ok(mut rows) =
-                    stmt.query(rusqlite::params![p.after, p.before, tag_filter.as_deref()])
-                {
+                 LIMIT 4"
+            )) {
+                if let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(art_binds.iter())) {
                     while let Ok(Some(r)) = rows.next() {
                         if let (Ok(id), Ok(canonical_key), Ok(publisher_id), Ok(capture_state)) =
                             (r.get(0), r.get(1), r.get::<_, String>(2), r.get(6))

@@ -188,6 +188,15 @@ impl WebState {
         if let Some(entry) = self.status_cache.write().expect("status_cache write").as_mut() {
             entry.1 = true;
         }
+        {
+            let mut guard = self
+                .self_wxid_cache
+                .write()
+                .expect("self_wxid_cache write lock");
+            if guard.as_ref().is_some_and(|(_, confirmed)| !confirmed) {
+                *guard = None;
+            }
+        }
         self.invalidate_ord_maps();
         if refresh_search {
             let st = Arc::clone(self);
@@ -483,20 +492,19 @@ impl WebState {
                 .self_wxid_cache
                 .read()
                 .expect("self_wxid_cache read lock");
-            if let Some(id) = guard.as_ref() {
-                if !id.is_empty() && id != &db.meta().account {
-                    return Some(id.clone());
-                }
+            if let Some((cached, _)) = guard.as_ref() {
+                return cached.clone();
             }
         }
         let resolved = db.self_wxid();
-        if let Some(ref id) = resolved {
-            let mut guard = self
-                .self_wxid_cache
-                .write()
-                .expect("self_wxid_cache write lock");
-            *guard = Some(id.clone());
-        }
+        let confirmed = resolved
+            .as_deref()
+            .is_some_and(|id| !id.is_empty() && id != db.meta().account.trim());
+        let mut guard = self
+            .self_wxid_cache
+            .write()
+            .expect("self_wxid_cache write lock");
+        *guard = Some((resolved.clone(), confirmed));
         resolved
     }
 

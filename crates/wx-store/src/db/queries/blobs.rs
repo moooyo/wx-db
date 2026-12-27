@@ -385,9 +385,12 @@ impl ArchiveDb {
     /// (10 KiB), plus any smaller chat image that already has recognized text or an `empty`
     /// attempt. Both non-null texts and completed `empty` outcomes count toward `done`.
     pub fn enrich_coverage(&self) -> Result<(i64, i64, i64, i64)> {
+        // Explicit `INDEXED BY` prevents SQLite from falling back to wide-row `SCAN blobs` after
+        // `ANALYZE`, and `SUM(transcript_text IS NOT NULL)` reads directly from the expression
+        // column in `idx_blobs_present_audio` without touching the `blobs` table.
         let ge10k_total: i64 = self.conn.query_row(
             "SELECT COUNT(*)
-             FROM blobs b
+             FROM blobs b INDEXED BY idx_blobs_present_ge10k
              WHERE b.status = 'present'
                AND b.bytes >= 10240
                AND EXISTS (
@@ -403,7 +406,7 @@ impl ArchiveDb {
             "SELECT
                COUNT(*),
                COALESCE(SUM(CASE WHEN b.bytes < 10240 THEN 1 ELSE 0 END), 0)
-             FROM blobs b
+             FROM blobs b INDEXED BY idx_blobs_present_ocr_done
              WHERE b.status = 'present'
                AND b.ocr_text IS NOT NULL
                AND EXISTS (
@@ -418,8 +421,8 @@ impl ArchiveDb {
         let (voice_total_base, voice_text_done): (i64, i64) = self.conn.query_row(
             "SELECT
                COUNT(*),
-               COALESCE(SUM(CASE WHEN transcript_text IS NOT NULL THEN 1 ELSE 0 END), 0)
-             FROM blobs
+               COALESCE(SUM(transcript_text IS NOT NULL), 0)
+             FROM blobs INDEXED BY idx_blobs_present_audio
              WHERE status = 'present'
                AND (mime LIKE 'audio/%' OR transcript_text IS NOT NULL)",
             [],

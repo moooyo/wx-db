@@ -57,7 +57,8 @@ pub(in crate::web) async fn api_status(State(st): State<Arc<WebState>>) -> Respo
                 .self_wxid_cache
                 .read()
                 .expect("self_wxid_cache read")
-                .clone();
+                .as_ref()
+                .and_then(|(id, _)| id.clone());
             let enrich_configured = std::env::var("WX_DB_ENRICH_ENDPOINT")
                 .ok()
                 .is_some_and(|s| !s.trim().is_empty());

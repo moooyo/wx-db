@@ -20,8 +20,24 @@ pub const SCHEMA_VERSION: i64 = 1;
 
 /// Default minimum blob size (10 KiB) eligible for automatic chat-image OCR and coverage metrics.
 pub const DEFAULT_OCR_MIN_BYTES: i64 = 10_240;
-const EXTENSIONS_VERSION: i64 = 14;
+const EXTENSIONS_VERSION: i64 = 15;
 const STALE_INCOMING_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// Convert Unix seconds to proleptic Gregorian `(year, month, day)` in UTC without invoking
+/// SQLite `strftime` per row (matches `strftime('%Y-%m-%d', ts, 'unixepoch')`).
+pub fn civil_from_unix_secs(unix_secs: i64) -> (i32, u32, u32) {
+    let z = unix_secs.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year as i32, m as u32, d as u32)
+}
 
 mod maintenance;
 mod queries;

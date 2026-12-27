@@ -254,89 +254,106 @@ fn query_pending_rows(
             binds,
         )
     };
-    let (sql, binds) = match selection {
-        FetchSelection::ScheduledCapture => {
-            let limit = limit.min(SCHEDULED_CAPTURE_LIMIT) as i64;
-            if limit == 0 {
-                return Ok(Vec::new());
-            }
-            // Capture recent articles (last 30 days) newest-first without scanning older historical
-            // backlog: prioritize fresh `pending` rows, then retry due `failed`/`blocked` rows
-            // according to `article_fetch_state` backoff. Always skip unsigned long `/s?...`
-            // WeChat URLs lacking `chksm=`, which reliably redirect to verification prompts.
-            const UNSIGNED_WECHAT_GUARD: &str =
-                "NOT (a.canonical_url LIKE '%://mp.weixin.qq.com/s?%' AND a.canonical_url NOT LIKE '%chksm=%')";
-            let now_secs = now / 1000;
-            select(
+    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<PendingRow> {
+        Ok(PendingRow {
+            id: r.get(0)?,
+            attempts: r.get(1)?,
+            canonical_key: r.get(2)?,
+            publisher_id: r.get(3)?,
+            publisher_name: r.get(4)?,
+            canonical_url: r.get(5)?,
+            capture_state: r.get(6)?,
+            html_sha256: r.get(7)?,
+            assets: BTreeMap::new(),
+        })
+    };
+    let mut collected = if matches!(selection, FetchSelection::ScheduledCapture) {
+        let cap = limit.min(SCHEDULED_CAPTURE_LIMIT);
+        if cap == 0 {
+            return Ok(Vec::new());
+        }
+        // Capture recent articles (last 30 days) newest-first using partial index
+        // `idx_articles_capture_pub` (`(capture_state, published_ts DESC, id DESC) WHERE published_ts IS NOT NULL`):
+        // prioritize fresh `pending` rows first, then fill any remaining budget with due `failed`/`blocked` retries.
+        // Always skip unsigned long `/s?...` WeChat URLs lacking `chksm=`.
+        const UNSIGNED_WECHAT_GUARD: &str =
+            "NOT (a.canonical_url LIKE '%://mp.weixin.qq.com/s?%' AND a.canonical_url NOT LIKE '%chksm=%')";
+        let now_secs = now / 1000;
+        let min_pub = now_secs - SCHEDULED_CAPTURE_MAX_AGE_SECS;
+        let (pending_sql, pending_binds) = select(
+            &format!(
+                "WHERE a.capture_state = 'pending'
+                   AND a.published_ts IS NOT NULL
+                   AND a.published_ts BETWEEN ?1 AND ?2
+                   AND {UNSIGNED_WECHAT_GUARD}
+                 ORDER BY a.published_ts DESC, a.id DESC
+                 LIMIT ?3"
+            ),
+            vec![min_pub, now_secs, cap as i64],
+        );
+        let mut rows = db
+            .conn()
+            .prepare(&pending_sql)?
+            .query_map(rusqlite::params_from_iter(pending_binds), map_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if rows.len() < cap {
+            let rem = (cap - rows.len()) as i64;
+            let (retry_sql, retry_binds) = select(
                 &format!(
-                    "WHERE {UNSIGNED_WECHAT_GUARD}
+                    "WHERE a.capture_state IN ('failed', 'blocked')
+                       AND a.published_ts IS NOT NULL
                        AND a.published_ts BETWEEN ?1 AND ?2
-                       AND (
-                         a.capture_state = 'pending'
-                         OR (
-                           a.capture_state IN ('failed', 'blocked')
-                           AND COALESCE(fs.attempts, 0) < ?3
-                           AND COALESCE(fs.next_retry_ms, 0) <= ?4
-                         )
-                       )
-                     ORDER BY CASE a.capture_state WHEN 'pending' THEN 0 ELSE 1 END,
-                              a.published_ts DESC, a.id DESC
+                       AND {UNSIGNED_WECHAT_GUARD}
+                       AND COALESCE(fs.attempts, 0) < ?3
+                       AND COALESCE(fs.next_retry_ms, 0) <= ?4
+                     ORDER BY a.published_ts DESC, a.id DESC
                      LIMIT ?5"
                 ),
-                vec![
-                    now_secs - SCHEDULED_CAPTURE_MAX_AGE_SECS,
-                    now_secs,
-                    MAX_ARTICLE_FETCH_ATTEMPTS,
-                    now,
-                    limit,
-                ],
-            )
+                vec![min_pub, now_secs, MAX_ARTICLE_FETCH_ATTEMPTS, now, rem],
+            );
+            let retries = db
+                .conn()
+                .prepare(&retry_sql)?
+                .query_map(rusqlite::params_from_iter(retry_binds), map_row)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows.extend(retries);
         }
-        FetchSelection::Pending => select(
-            "WHERE a.capture_state IN ('pending', 'partial', 'failed', 'blocked')
-               AND (a.capture_state = 'pending' OR (
-                   COALESCE(fs.attempts, 0) < ?1 AND COALESCE(fs.next_retry_ms, 0) <= ?2
-               ))
-             ORDER BY CASE a.capture_state
-                        WHEN 'pending' THEN 0 WHEN 'partial' THEN 1 WHEN 'failed' THEN 2 ELSE 3
-                      END, COALESCE(fs.attempts, 0), a.updated_ms
-             LIMIT ?3",
-            vec![MAX_ARTICLE_FETCH_ATTEMPTS, now, limit as i64],
-        ),
-        FetchSelection::RefillNext => select(
-            "WHERE a.capture_state = 'partial' AND a.html_sha256 IS NOT NULL
-               AND COALESCE(fs.attempts, 0) < ?1 AND COALESCE(fs.next_retry_ms, 0) <= ?2
-             ORDER BY a.updated_ms, a.id LIMIT 1",
-            vec![MAX_ARTICLE_FETCH_ATTEMPTS, now],
-        ),
-        FetchSelection::RefillArticle(id) => select(
-            "WHERE a.id = ?1 AND a.capture_state = 'partial' AND a.html_sha256 IS NOT NULL",
-            vec![id],
-        ),
-        FetchSelection::SingleArticle(id) => select(
-            "WHERE a.id = ?1 AND a.capture_state != 'complete'",
-            vec![id],
-        ),
+        rows
+    } else {
+        let (sql, binds) = match selection {
+            FetchSelection::ScheduledCapture => unreachable!(),
+            FetchSelection::Pending => select(
+                "WHERE a.capture_state IN ('pending', 'partial', 'failed', 'blocked')
+                   AND (a.capture_state = 'pending' OR (
+                       COALESCE(fs.attempts, 0) < ?1 AND COALESCE(fs.next_retry_ms, 0) <= ?2
+                   ))
+                 ORDER BY CASE a.capture_state
+                            WHEN 'pending' THEN 0 WHEN 'partial' THEN 1 WHEN 'failed' THEN 2 ELSE 3
+                          END, COALESCE(fs.attempts, 0), a.updated_ms
+                 LIMIT ?3",
+                vec![MAX_ARTICLE_FETCH_ATTEMPTS, now, limit as i64],
+            ),
+            FetchSelection::RefillNext => select(
+                "WHERE a.capture_state = 'partial' AND a.html_sha256 IS NOT NULL
+                   AND COALESCE(fs.attempts, 0) < ?1 AND COALESCE(fs.next_retry_ms, 0) <= ?2
+                 ORDER BY a.updated_ms, a.id LIMIT 1",
+                vec![MAX_ARTICLE_FETCH_ATTEMPTS, now],
+            ),
+            FetchSelection::RefillArticle(id) => select(
+                "WHERE a.id = ?1 AND a.capture_state = 'partial' AND a.html_sha256 IS NOT NULL",
+                vec![id],
+            ),
+            FetchSelection::SingleArticle(id) => select(
+                "WHERE a.id = ?1 AND a.capture_state != 'complete'",
+                vec![id],
+            ),
+        };
+        let mut stmt = db.conn().prepare(&sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(binds), map_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows
     };
-    let mut stmt = db.conn().prepare(&sql)?;
-    let mut collected = stmt
-        .query_map(
-            rusqlite::params_from_iter(binds),
-            |r| {
-                Ok(PendingRow {
-                    id: r.get(0)?,
-                    attempts: r.get(1)?,
-                    canonical_key: r.get(2)?,
-                    publisher_id: r.get(3)?,
-                    publisher_name: r.get(4)?,
-                    canonical_url: r.get(5)?,
-                    capture_state: r.get(6)?,
-                    html_sha256: r.get(7)?,
-                    assets: BTreeMap::new(),
-                })
-            },
-        )?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
     for row in &mut collected {
         row.assets = db.article_assets_map(row.id)?;
     }
