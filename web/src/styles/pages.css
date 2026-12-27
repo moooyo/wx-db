@@ -37,7 +37,7 @@
 .mo .tm { margin-top: 10px; font-size: 13px; color: var(--subtle); font-variant-numeric: tabular-nums; }
 .ph { display: grid; gap: 4px; margin-top: 10px; width: max-content; max-width: 100%; }
 .ph .pic { border-radius: 4px; }
-.ph.n2, .ph.n4 { grid-template-columns: repeat(2, 132px); }
+.ph.n2 { grid-template-columns: repeat(2, 132px); }
 .ph.n3 { grid-template-columns: repeat(3, 132px); }
 .ph:not(.n1) .pic { aspect-ratio: 1; }
 .lkc {

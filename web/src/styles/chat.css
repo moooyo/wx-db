@@ -117,10 +117,6 @@
 .msg-row.outgoing .msg-body { align-items: flex-end; }
 .msg-head { display: flex; align-items: baseline; gap: 8px; margin: 0 0 1px 2px; }
 .msg-sender { font-size: 12.5px; font-weight: 400; color: var(--subtle); }
-.msg-text {
-  white-space: pre-wrap;
-  word-break: break-word;
-}
 .msg-bubble {
   display: inline-block;
   max-width: 460px;
@@ -157,8 +153,7 @@
 }
 .msg-row.outgoing .msg-tools { flex-direction: row-reverse; margin-left: 0; margin-right: -2px; }
 .msg-row:hover .msg-tools,
-.msg-row:focus-within .msg-tools,
-.msg-tools.open {
+.msg-row:focus-within .msg-tools {
   opacity: 1;
   pointer-events: auto;
 }
@@ -357,16 +352,6 @@
 }
 .strip.sel button:not(.on) { opacity: .35; }
 .strip.sel button:hover { opacity: 1; }
-.strip .all {
-  height: 32px;
-  padding: 0 9px;
-  border-radius: 9px;
-  font-size: 13px;
-  background: var(--fill);
-  color: var(--ink);
-  display: flex;
-  align-items: center;
-}
 
 .pr {
   display: flex;

@@ -1019,7 +1019,7 @@ export function MomentsPage({
           <div class="row" style={{ marginTop: '16px' }}>
             <button
               type="button"
-              class="btn btn-primary press"
+              class="btn btn-primary"
               style={{ flex: 1 }}
               onClick={() => selectAuthor(profilePop.handle, profilePop.name)}
             >
@@ -1028,7 +1028,7 @@ export function MomentsPage({
             {popProfile?.dm_room_id && (
               <button
                 type="button"
-                class="btn btn-secondary press"
+                class="btn btn-secondary"
                 style={{ flex: 1 }}
                 onClick={() => {
                   const dm = popProfile.dm_room_id!;

@@ -141,7 +141,7 @@ export function RoomListSidebar({
   }, [rooms]);
 
   return (
-    <aside class="sheet list" aria-label="会话列表">
+    <aside class="list" aria-label="会话列表">
       <div
         ref={scrollRef}
         class="scr lscr"
@@ -213,7 +213,6 @@ export function RoomListSidebar({
               error={Boolean(moreError)}
               cursor={nextCursor}
               onLoadMore={() => void loadMore()}
-              compact
             />
           </>
         )}

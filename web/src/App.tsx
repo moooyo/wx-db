@@ -68,10 +68,6 @@ export function App() {
   const toastSeqRef = useRef(1);
   const toastPausedRef = useRef(false);
 
-  const dismissToast = useCallback((id: number) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
-  }, []);
-
   const showToast = useCallback((msg: string, tone?: ToastTone) => {
     const text = String(msg || '');
     const inferred: ToastTone =
@@ -246,7 +242,6 @@ export function App() {
 
       <ToastDeck
         toasts={toasts}
-        onDismiss={dismissToast}
         onHoverChange={(paused) => {
           toastPausedRef.current = paused;
         }}

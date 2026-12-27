@@ -309,7 +309,7 @@ export function RoomMediaDrawer({
   };
 
   return (
-    <aside class={`sheet side ${open ? '' : 'off'}`} aria-label="会话资料">
+    <aside class={`side ${open ? '' : 'off'}`} aria-label="会话资料">
       <div class="side-h row two">
         <div class="segw">
           <SegmentedControl
@@ -446,7 +446,6 @@ export function RoomMediaDrawer({
               error={Boolean(mediaMoreError)}
               cursor={mediaCursor}
               onLoadMore={() => void loadMoreMedia()}
-              compact
             />
           </>
         ) : (
@@ -529,7 +528,6 @@ export function RoomMediaDrawer({
               error={Boolean(mediaMoreError)}
               cursor={mediaCursor}
               onLoadMore={() => void loadMoreMedia()}
-              compact
             />
           </>
         )}

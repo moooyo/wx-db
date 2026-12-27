@@ -3,7 +3,6 @@ export * from './types';
 import type {
   ArticleSearchResponse,
   AttachmentRow,
-  BlobRefItem,
   MessageSearchResponse,
   MomentRow,
   RoomSummary,
@@ -67,21 +66,9 @@ export interface LightboxMedia {
   index?: number;
 }
 
-export interface DateRangeValue {
-  after: number | null;
-  before: number | null;
-}
-
 export interface SenderFilterState {
   handle: string;
   name: string;
-}
-
-export interface MediaSenderFilterValue {
-  mode: 'all' | 'self' | 'other' | 'handle';
-  handle: string | null;
-  name: string | null;
-  avatar: string | null;
 }
 
 export interface ForwardItem {
@@ -461,16 +448,6 @@ export interface SearchOverviewResponse {
   moments: MomentSearchResponse | null;
   articles: ArticleSearchResponse | null;
   ledger: SearchLedgerBundle;
-}
-
-export interface ContextDrawerState {
-  hit: WebSearchHit;
-  rows: WebMessageRow[] | null;
-}
-
-export interface SameImageDrawerState {
-  sha256: string;
-  refs: BlobRefItem[] | null;
 }
 
 export interface ArchiveIndexStatus {

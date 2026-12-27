@@ -26,18 +26,6 @@ export interface UseQueryResult<T> {
   setData: (updater: T | ((prev: T | undefined) => T)) => void;
 }
 
-export interface UseMutationOptions<TInput, TResult> {
-  invalidate?: string[];
-  onSuccess?: (result: TResult, input: TInput) => void;
-  onError?: (error: Error, input: TInput) => void;
-}
-
-export interface UseMutationResult<TInput, TResult> {
-  mutate: (input: TInput) => Promise<TResult>;
-  loading: boolean;
-  error: Error | null;
-}
-
 const DEFAULT_STALE_TIME_MS = 30_000;
 const DEFAULT_MAX_ENTRIES = 192;
 
@@ -129,26 +117,6 @@ export class QueryClient {
     this.entries.delete(key);
     this.entries.set(key, { data, updatedAt: Date.now() });
     this.notify(key);
-  }
-
-  /** Drop matching cached entries without forcing mounted subscribers to refetch immediately. */
-  evict(target?: InvalidationTarget): void {
-    const matches = (k: string): boolean => {
-      if (!target) return true;
-      return typeof target === 'function' ? target(k) : k.startsWith(target);
-    };
-    for (const k of Array.from(this.entries.keys())) {
-      if (matches(k)) {
-        this.entries.delete(k);
-      }
-    }
-  }
-
-  /** Clear all cached entries and inflight map (e.g., on logout). */
-  clear(): void {
-    this.entries.clear();
-    this.inflight.forEach((entry) => entry.ctrl.abort());
-    this.inflight.clear();
   }
 
   invalidate(target?: InvalidationTarget): void {
@@ -419,42 +387,4 @@ export function useQuery<T>(
     refetch,
     setData,
   };
-}
-
-/**
- * Typed mutation hook with automatic prefix/tag invalidation via `queryClient`.
- */
-export function useMutation<TInput, TResult>(
-  fn: (input: TInput) => Promise<TResult>,
-  options: UseMutationOptions<TInput, TResult> = {}
-): UseMutationResult<TInput, TResult> {
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<Error | null>(null);
-  const fnRef = useRef(fn);
-  fnRef.current = fn;
-  const optsRef = useRef(options);
-  optsRef.current = options;
-
-  const mutate = useCallback(async (input: TInput): Promise<TResult> => {
-    setLoading(true);
-    setError(null);
-    try {
-      const result = await fnRef.current(input);
-      const tags = optsRef.current.invalidate;
-      if (tags && tags.length > 0) {
-        tags.forEach((prefix) => queryClient.invalidate(prefix));
-      }
-      optsRef.current.onSuccess?.(result, input);
-      return result;
-    } catch (err) {
-      const e = err instanceof Error ? err : new Error(String(err));
-      setError(e);
-      optsRef.current.onError?.(e, input);
-      throw e;
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  return { mutate, loading, error };
 }

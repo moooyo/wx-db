@@ -33,7 +33,6 @@
   align-items: center;
   pointer-events: none;
 }
-.railw > *:not(.rail) { display: contents; }
 .rail {
   pointer-events: auto;
   flex: none;

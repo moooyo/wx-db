@@ -66,7 +66,7 @@
   .rail-nav { flex: 1; min-width: 0; flex-direction: row; justify-content: space-between; gap: 0; overflow: clip; border-radius: 25px; }
   .rail-item { width: auto; flex: 1; height: 50px; border-radius: 25px; }
   .rail-lens { border-radius: 25px; }
-  .in > .railw, .host:has(.wx.in) > .railw { display: none; }
+  .host:has(.wx.in) > .railw { display: none; }
   .rail::before { background: rgba(255, 255, 255, .76); }
   @media (prefers-color-scheme: dark) {
     .rail::before { background: rgba(46, 46, 50, .74); }
@@ -109,7 +109,6 @@
   .cap { height: 46px; padding: 0 5px; }
   .cap.who-cap { padding: 0 16px; }
   .cap.icon-btn { width: 46px; height: 46px; padding: 0; border-radius: 9999px; }
-  .cap-t { padding: 0 16px; }
   .flow { padding: 72px 14px 40px; }
   .solo .flow, .gray .flow { padding-bottom: 92px; }
   .flow.tall { padding-top: 128px; }
@@ -172,7 +171,7 @@
   .yr { margin-left: 52px; font-size: 24px; }
   .mo { grid-template-columns: 40px minmax(0, 1fr); }
   .ph.n3 { grid-template-columns: repeat(3, 92px); }
-  .ph.n2, .ph.n4 { grid-template-columns: repeat(2, 108px); }
+  .ph.n2 { grid-template-columns: repeat(2, 108px); }
 
   .paper .scr { padding: 78px 20px 60px; }
   .read h1 { font-size: 23px; }

@@ -153,7 +153,7 @@ export function ChatToolbar({
 
       <button
         type="button"
-        class={`icon-btn ptg ${infoOpen ? 'active' : ''}`}
+        class={`icon-btn ${infoOpen ? 'active' : ''}`}
         aria-pressed={infoOpen}
         aria-label="会话资料"
         title="会话资料"

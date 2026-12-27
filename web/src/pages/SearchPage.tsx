@@ -1455,7 +1455,6 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
                             error={Boolean(msgInfinite.moreError)}
                             cursor={msgInfinite.nextCursor}
                             onLoadMore={() => void msgInfinite.loadMore()}
-                            compact
                           />
                         )}
                       </>
@@ -1500,7 +1499,6 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
                             error={Boolean(msgInfinite.moreError)}
                             cursor={msgInfinite.nextCursor}
                             onLoadMore={() => void msgInfinite.loadMore()}
-                            compact
                           />
                         )}
                       </>
@@ -1565,7 +1563,6 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
                             error={Boolean(msgInfinite.moreError)}
                             cursor={msgInfinite.nextCursor}
                             onLoadMore={() => void msgInfinite.loadMore()}
-                            compact
                           />
                         )}
                       </>
@@ -1632,7 +1629,6 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
                             error={Boolean(articlesInfinite.moreError)}
                             cursor={articlesInfinite.nextCursor}
                             onLoadMore={() => void articlesInfinite.loadMore()}
-                            compact
                           />
                         )}
                       </>
@@ -1689,7 +1685,6 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
                             error={Boolean(momentsInfinite.moreError)}
                             cursor={momentsInfinite.nextCursor}
                             onLoadMore={() => void momentsInfinite.loadMore()}
-                            compact
                           />
                         )}
                       </>
